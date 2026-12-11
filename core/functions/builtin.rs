@@ -770,7 +770,7 @@ pub fn call_builtin_scalar(
 
                 let mut json = json::jsonb::Jsonb::make_empty_array(table.columns().len() * 10)?;
                 for column in table.columns() {
-                    let name = column.name.as_ref().expect("column should have a name");
+                    let name = column.name.as_str();
                     let name_json = json::convert_ref_dbtype_to_jsonb(
                         ValueRef::Text(TextRef::new(name, TextSubtype::Text)),
                         json::Conv::ToString,

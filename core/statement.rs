@@ -1358,9 +1358,7 @@ impl Statement {
                                 let col_name = match reference {
                                     crate::ast::Expr::Column {
                                         column: col_idx, ..
-                                    } => table_ref
-                                        .get_column_at(*col_idx)
-                                        .and_then(|c| c.name.as_deref()),
+                                    } => table_ref.get_column_at(*col_idx).map(|c| c.name.as_str()),
                                     // The rowid alias column, else rowid.
                                     _ => column.name(&self.program.table_references),
                                 }
@@ -1499,7 +1497,7 @@ impl Statement {
         };
         let (column, declared_type) = match table_column {
             Some(table_column) => (
-                table_column.name.clone()?,
+                table_column.name.clone(),
                 Some(table_column.declared_type()).filter(|ty| !ty.is_empty()),
             ),
             None => ("rowid".to_string(), Some("INTEGER".to_string())),

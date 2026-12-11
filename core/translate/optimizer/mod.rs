@@ -4671,7 +4671,7 @@ fn ephemeral_index_build(
             GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
         };
         IndexColumn {
-            name: c.name.clone().unwrap(),
+            name: c.name.clone(),
             order: SortOrder::Asc,
             nulls_order: None,
             pos_in_table: i,
