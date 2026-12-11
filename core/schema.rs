@@ -1516,6 +1516,16 @@ impl SchemaBuilder {
         self
     }
 
+    /// Makes room for `additional` more tables in the root namespace, so that
+    /// the map of its tables does not grow again for each of them.
+    pub(crate) fn reserve_tables(mut self, additional: usize) -> Self {
+        self.schema
+            .namespace_mut(NamespaceId::ROOT)
+            .tables
+            .reserve(additional);
+        self
+    }
+
     /// Adds `table` to the root namespace under `name`.
     pub fn table(mut self, name: impl Into<Arc<str>>, table: Arc<Table>) -> Self {
         self.schema.insert_table(NamespaceId::ROOT, name, table);
