@@ -11558,6 +11558,11 @@ fn is_begin_visible<A: ConcurrentAllocator>(
             );
             tx.begin_ts > rv_begin_ts
         }
+        Some(TxTimestampOrID::TxID(rv_begin))
+            if rv_begin == tx.tx_id && tx.state == TransactionState::Active =>
+        {
+            rv.end().is_none()
+        }
         Some(TxTimestampOrID::TxID(rv_begin)) => {
             let visible = match txs.get(&rv_begin) {
                 Some(tb_entry) => {
@@ -11643,6 +11648,11 @@ fn is_end_visible<A: ConcurrentAllocator>(
 ) -> bool {
     match row_version.end() {
         Some(TxTimestampOrID::Timestamp(rv_end_ts)) => current_tx.begin_ts < rv_end_ts,
+        Some(TxTimestampOrID::TxID(rv_end))
+            if rv_end == current_tx.tx_id && current_tx.state == TransactionState::Active =>
+        {
+            false
+        }
         Some(TxTimestampOrID::TxID(rv_end)) => {
             let visible = match txs.get(&rv_end) {
                 Some(other_tx_entry) => {
