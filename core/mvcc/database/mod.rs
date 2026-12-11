@@ -7218,7 +7218,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn get_new_transaction_database_header(&self, pager: &Arc<Pager>) -> DatabaseHeader {
-        if self.global_header.read().is_none() {
+        // The copy ends the read lock, because the code below takes the write lock.
+        let global_header = *self.global_header.read();
+        let Some(header) = global_header else {
             pager
                 .io
                 .block(|| pager.maybe_allocate_page1())
@@ -7233,20 +7235,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "get_transaction_database_header create: header={:?}",
                 header
             );
-            header
-        } else {
-            let header = self
-                .global_header
-                .read()
-                .expect("global_header should be initialized");
-            // The header could be stored, but not persisted yet
-            pager
-                .io
-                .block(|| pager.maybe_allocate_page1())
-                .expect("failed to allocate page1");
-            tracing::debug!("get_transaction_database_header read: header={:?}", header);
-            header
-        }
+            return header;
+        };
+        // The header could be stored, but not persisted yet
+        pager
+            .io
+            .block(|| pager.maybe_allocate_page1())
+            .expect("failed to allocate page1");
+        tracing::debug!("get_transaction_database_header read: header={:?}", header);
+        header
     }
 
     pub fn get_transaction_database_header(&self, tx_id: &TxID) -> DatabaseHeader {
