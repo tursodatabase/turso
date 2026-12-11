@@ -6008,11 +6008,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         self.end_visible_version(tx, &mut locked_row_versions)?
                     {
                         drop(locked_row_versions);
-                        self.bump_index_rows_epoch();
                         if !chain_in_write_set {
-                            tx.add_to_write_set(id, row_versions);
+                            tx.add_to_write_set(id.clone(), row_versions);
                         }
-                        tx.record_deleted_index_version((index_id, arc_key), version_id);
+                        self.record_delete(tx, id, version_id);
                         return Ok(true);
                     }
                     if btree_record.is_none() {
@@ -6047,11 +6046,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let chain_in_write_set = chain_has_version_written_by(&locked_row_versions, tx_id);
                 if let Some(version_id) = self.end_visible_version(tx, &mut locked_row_versions)? {
                     drop(locked_row_versions);
-                    self.bump_table_rows_epoch();
                     if !chain_in_write_set {
                         tx.add_to_write_set(id.clone(), row_versions);
                     }
-                    tx.record_deleted_table_version(id, version_id);
+                    self.record_delete(tx, id, version_id);
                     return Ok(true);
                 }
                 let Some(record) = btree_record else {
@@ -6076,6 +6074,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }
                 return Ok(true);
             },
+        }
+    }
+
+    /// Records that `tx` ended the version `version_id` of the row `id`.
+    fn record_delete(&self, tx: &Transaction<A>, id: RowID, version_id: u64) {
+        match id.row_id {
+            RowKey::Int(_) => {
+                self.bump_table_rows_epoch();
+                tx.record_deleted_table_version(id, version_id);
+            }
+            RowKey::Record(key) => {
+                self.bump_index_rows_epoch();
+                tx.record_deleted_index_version((id.table_id, key), version_id);
+            }
         }
     }
 
