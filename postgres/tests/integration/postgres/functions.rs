@@ -599,6 +599,43 @@ fn test_pg_backend_pid_is_positive_integer(db: TempDatabase) {
     assert!(pids[0] > 0, "pg_backend_pid() must be a positive pid");
 }
 
+/// `pg_get_expr` prints the expressions of an index only for the table of
+/// the index. The stored form of `indexprs` is text that a user can also
+/// write, so the relation argument must be the table that the form names.
+#[turso_macros::test(mvcc)]
+fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t (a int, name text)",
+        "CREATE TABLE u (a int)",
+        "CREATE INDEX t_idx ON t (lower(name))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "SELECT pg_get_expr(indexprs, indrelid) FROM pg_index \
+             WHERE indexrelid = 't_idx'::regclass",
+            Value::build_text("lower(name)"),
+        ),
+        (
+            "SELECT pg_get_expr(indexprs, 'u'::regclass) FROM pg_index \
+             WHERE indexrelid = 't_idx'::regclass",
+            Value::Null,
+        ),
+        (
+            "SELECT pg_get_expr('{\"indexprs\":' || 't_idx'::regclass::oid::text || '}', 'u'::regclass)",
+            Value::Null,
+        ),
+    ] {
+        assert_eq!(
+            conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
+            vec![vec![expected]],
+            "{sql}"
+        );
+    }
+}
+
 #[turso_macros::test(mvcc)]
 fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     let conn = db.connect_limbo();
