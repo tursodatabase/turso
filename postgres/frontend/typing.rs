@@ -1,6 +1,6 @@
 //! The type of an expression, by the rules of SQLite.
 
-use crate::resolve::{resolve_result_type, ArgType, PgCatalog};
+use crate::resolve::{resolve_call_result, ArgType, CallResult, PgCatalog};
 use turso_core::ast;
 use turso_core::dialect::{
     array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
@@ -302,7 +302,11 @@ fn pg_proc_type(name: &str, args: &[Box<ast::Expr>], typer: &ExprTyper) -> Optio
         .iter()
         .map(|arg| pg_proc_argument_type(arg, typer))
         .collect::<Option<Vec<_>>>()?;
-    let result = resolve_result_type(&PgCatalog, &name.to_ascii_lowercase(), &types)?;
+    let CallResult::Type(result) =
+        resolve_call_result(&PgCatalog, &name.to_ascii_lowercase(), &types)?
+    else {
+        return None;
+    };
     let row = turso_pg_catalog::PgType::by_oid(u32::try_from(result).ok()?)?;
     typer.registered_type(row.typname)
 }

@@ -10,6 +10,7 @@ mod pg_catalog;
 
 pub(crate) use catalog::{CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow};
 pub(crate) use error::ResolveError;
+pub(crate) use function::CallResult;
 #[allow(unused_imports)]
 pub(crate) use pg_catalog::PgCatalog;
 
@@ -71,14 +72,14 @@ pub(crate) enum Reason {
     MissingType,
 }
 
-/// The result type of the call, for a function, an aggregate or a window
-/// function: the `prorettype` of the row that PostgreSQL picks.
-pub(crate) fn resolve_result_type(
+/// What the result type of the call is: the type of the row that PostgreSQL
+/// picks, or the argument that decides it.
+pub(crate) fn resolve_call_result(
     catalog: &dyn Catalog,
     name: &str,
     arguments: &[ArgType],
-) -> Option<i64> {
-    function::result_type(catalog, name, arguments)
+) -> Option<CallResult> {
+    function::call_result(catalog, name, arguments)
 }
 
 /// Chooses the function that PostgreSQL runs for `name(arguments)`.
@@ -125,7 +126,11 @@ mod tests {
 
     #[test]
     fn the_result_type_of_a_call_is_the_prorettype_of_its_row() {
-        let result = |name: &str, args: &[ArgType]| resolve_result_type(&PgCatalog, name, args);
+        let result =
+            |name: &str, args: &[ArgType]| match resolve_call_result(&PgCatalog, name, args) {
+                Some(CallResult::Type(oid)) => Some(oid),
+                _ => None,
+            };
         let (int8, numeric, float8) = (20, 1700, 701);
         assert_eq!(result("count", &[]), Some(int8));
         assert_eq!(result("count", &[ArgType::Known(INT4)]), Some(int8));
@@ -194,6 +199,32 @@ mod tests {
             panic!("a function that does not exist is not an error");
         };
         assert_eq!(error.sqlstate(), "42883");
+    }
+
+    #[test]
+    fn the_result_of_an_aggregate_over_anyelement_is_the_type_of_its_argument() {
+        const FLOAT8: i64 = 701;
+        let result = |name: &str, args: &[ArgType]| resolve_call_result(&PgCatalog, name, args);
+        for argument in [DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL, INT4] {
+            assert_eq!(
+                result(
+                    "percentile_disc",
+                    &[ArgType::Known(FLOAT8), ArgType::Known(argument)]
+                ),
+                Some(CallResult::Argument(1))
+            );
+        }
+        assert_eq!(
+            result(
+                "percentile_disc",
+                &[ArgType::Known(FLOAT8), ArgType::Unknown]
+            ),
+            None
+        );
+        assert_eq!(
+            result("abs", &[ArgType::Known(INT4)]),
+            Some(CallResult::Type(INT4))
+        );
     }
 
     #[test]

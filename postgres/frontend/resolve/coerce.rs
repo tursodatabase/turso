@@ -164,7 +164,7 @@ pub(crate) fn can_coerce_type(
     Ok(true)
 }
 
-fn is_element_polymorphic_type(type_id: i64) -> bool {
+pub(crate) fn is_element_polymorphic_type(type_id: i64) -> bool {
     [ANYELEMENTOID, ANYNONARRAYOID, ANYENUMOID].contains(&type_id)
 }
 
