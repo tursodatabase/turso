@@ -312,8 +312,9 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "pg_function_is_visible" | "pg_type_is_visible"(
             FunctionArity::Exact(1), true
         ) => oid_arg(args, 0)?.map(exec_pg_is_visible),
-        "pg_encoding_to_char"(FunctionArity::Exact(1), true) => {
-            exec_pg_encoding_to_char(int_arg(args, 0, 0))
+        "pg_encoding_to_char"(FunctionArity::Exact(1), true) => match args[0].get_value() {
+            Value::Null => None,
+            _ => Some(exec_pg_encoding_to_char(int_arg(args, 0, -1))),
         },
         "pg_get_function_result"
         | "pg_get_function_arguments"
@@ -2836,12 +2837,61 @@ fn exec_similar_to_escape(args: &[Register]) -> Result<Option<String>> {
         .map_err(crate::error::sql_parse_error)
 }
 
+/// The names of the encodings of PostgreSQL, in the order of their IDs (the
+/// `pg_enc` enum in PostgreSQL's `mb/pg_wchar.h`).
+const PG_ENCODING_NAMES: [&str; 42] = [
+    "SQL_ASCII",
+    "EUC_JP",
+    "EUC_CN",
+    "EUC_KR",
+    "EUC_TW",
+    "EUC_JIS_2004",
+    "UTF8",
+    "MULE_INTERNAL",
+    "LATIN1",
+    "LATIN2",
+    "LATIN3",
+    "LATIN4",
+    "LATIN5",
+    "LATIN6",
+    "LATIN7",
+    "LATIN8",
+    "LATIN9",
+    "LATIN10",
+    "WIN1256",
+    "WIN1258",
+    "WIN866",
+    "WIN874",
+    "KOI8R",
+    "WIN1251",
+    "WIN1252",
+    "ISO_8859_5",
+    "ISO_8859_6",
+    "ISO_8859_7",
+    "ISO_8859_8",
+    "WIN1250",
+    "WIN1253",
+    "WIN1254",
+    "WIN1255",
+    "WIN1257",
+    "KOI8U",
+    "SJIS",
+    "BIG5",
+    "GBK",
+    "UHC",
+    "GB18030",
+    "JOHAB",
+    "SHIFT_JIS_2004",
+];
+
+/// The name of an encoding ID, or an empty name for an ID that is not an
+/// encoding, as PostgreSQL gives.
 fn exec_pg_encoding_to_char(encoding: i64) -> &'static str {
-    match encoding {
-        6 => "UTF8",
-        0 => "SQL_ASCII",
-        _ => "UTF8",
-    }
+    usize::try_from(encoding)
+        .ok()
+        .and_then(|i| PG_ENCODING_NAMES.get(i))
+        .copied()
+        .unwrap_or("")
 }
 
 /// The name of a type as `format_type` prints it, where the connection also
