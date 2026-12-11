@@ -4865,6 +4865,9 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// database live in one process. Multi-process MVCC will need a shared
     /// coordination mechanism before sync can rely on this watermark.
     sequence_allocations: Mutex<HashMap<String, StdHashMap<TxID, i64>>>,
+    /// The number of sequences in `sequence_allocations`. It changes under that lock, so
+    /// that a transaction that ends can skip the lock when the count is zero.
+    sequences_with_allocations: AtomicUsize,
 
     /// Approximate count of live row versions across `rows` + `index_rows`.
     /// Incremented on every inserted version, decremented when versions are
@@ -5037,6 +5040,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             table_id_to_last_rowid: RwLock::new(HashMap::default()),
             sequence_watermarks: Mutex::new(HashMap::default()),
             sequence_allocations: Mutex::new(HashMap::default()),
+            sequences_with_allocations: AtomicUsize::new(0),
             live_version_count_approx: AtomicUsize::new(0),
             live_versions_at_last_gc: AtomicUsize::new(0),
             gc_version_threshold: AtomicI64::new(Self::DEFAULT_GC_VERSION_THRESHOLD),
@@ -7121,6 +7125,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .entry(tx_id)
             .and_modify(|value| *value = (*value).min(sequence_value))
             .or_insert(sequence_value);
+        self.sequences_with_allocations
+            .store(allocations.len(), Ordering::Release);
         Ok(())
     }
 
@@ -7170,6 +7176,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         };
         if remove_allocations {
             allocations.remove(&sequence_name);
+            self.sequences_with_allocations
+                .store(allocations.len(), Ordering::Release);
         }
         let current_watermark = self.sequence_watermarks.lock().get(&sequence_name).copied();
         match (current_watermark, active_watermark) {
@@ -7180,11 +7188,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn remove_sequence_allocations(&self, tx_id: TxID) {
+        if self.sequences_with_allocations.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut allocations = self.sequence_allocations.lock();
         allocations.retain(|_, tx_allocations| {
             tx_allocations.remove(&tx_id);
             !tx_allocations.is_empty()
         });
+        self.sequences_with_allocations
+            .store(allocations.len(), Ordering::Release);
     }
 
     /// Atomically retire a committed tx: clear the connection's mv_tx_id cache
