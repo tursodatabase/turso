@@ -3634,7 +3634,6 @@ expect {
 
 # The role postgres owns the function. A member of postgres has the
 # privileges of postgres, so it can drop the function.
-@compat-gap "syntax:drop-function"
 test drop-function-by-a-member-of-the-role-that-owns-it {
     CREATE FUNCTION bf() RETURNS int LANGUAGE sql AS 'SELECT 1';
     CREATE ROLE cf_owner_member;
@@ -3645,10 +3644,6 @@ test drop-function-by-a-member-of-the-role-that-owns-it {
 }
 expect {
     0
-}
-@sqlstate 42501
-expect @tursopg error {
-    must be owner of function bf
 }
 
 test drop-function-with-a-list-by-a-role-that-owns-none-of-them-errors {

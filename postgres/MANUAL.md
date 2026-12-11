@@ -370,9 +370,11 @@ A function is created in the schema that its name gives, or else in the
 first schema of the search path. A call without a schema finds a built-in
 function of that name first, then looks in the schemas of the search path.
 `CREATE OR REPLACE` keeps the function's oid and cannot change its return
-type or the name of a parameter. Only a superuser creates, replaces or drops
-a function. Every role may call a function, and the body runs with the
-privileges of the caller.
+type or the name of a parameter. A role needs `CREATE` on the schema to
+create a function, and the function belongs to that role. Only its owner, a
+role with the owner's privileges, or a superuser replaces or drops a function.
+Every role may call a function, and the body runs with the privileges of the
+caller.
 
 Functions are listed in `pg_proc`. Creating a function can be rolled back.
 
@@ -686,6 +688,17 @@ it. A column default, a `CHECK` constraint and a policy keep the objects that
 they name, so a statement that uses them needs no `USAGE` on the schemas of
 those objects.
 
+A role that is not a superuser needs `CREATE` on a schema to create an
+object in it, also without `USAGE`, or to rename an object of the schema or
+index one of its tables. Without it, the statement fails with `permission
+denied for schema` (SQLSTATE 42501). The statement still needs `USAGE` on the
+schemas of the objects that it names, such as the table that a foreign key
+references or a function that a column default calls. As in PostgreSQL, the
+check of what the statement creates or alters comes first: `CREATE TABLE
+public.t (m auth.mood)` by a role without `CREATE` on `public` fails for
+`public`, also when the role has no `USAGE` on `auth`, and `ALTER TABLE` of a
+table that the role does not own fails with `must be owner of table`.
+
 **Examples:**
 
 ```sql
@@ -887,14 +900,14 @@ Ownership is supported (see `ALTER TABLE ... OWNER TO`), and `GRANT` and
 `REVOKE` on tables (see `GRANT` and `REVOKE`). A role that is not a superuser may read and write the
 tables it owns or was granted privileges on, and it may alter and drop the
 relations it owns, except that renaming a relation or creating an index on
-it also needs CREATE on the schema, which only a superuser has; it may call
-`nextval` and `setval` on the sequences it owns or was granted privileges
-on; it cannot create objects or roles, or `COPY FROM` a file. A role with
-`INHERIT` may also do all of this with what the roles it is a member of own
-or were granted.
-Creating objects stays superuser-only because PostgreSQL gates it on the
-schema's CREATE privilege, which does not exist yet. Catalog tables and
-sequences read as tables are not checked.
+it also needs CREATE on the schema; it may call `nextval` and `setval` on the
+sequences it owns or was granted privileges on; with CREATE on a schema, it
+may create tables, sequences, indexes and functions there, which it
+then owns; it cannot create types, domains or roles, or `COPY FROM` a file.
+A role with `INHERIT` may also do all of this with what the roles it is a
+member of own or were granted. A type or a domain keeps no owner, so creating
+one as a role that is not a superuser fails as not supported (SQLSTATE
+0A000). Catalog tables and sequences read as tables are not checked.
 
 **Examples:**
 
@@ -979,10 +992,9 @@ of another kind, for example `"t" is not a sequence` (SQLSTATE `42809`).
 A superuser may give a relation to any role. The relation's owner, or a
 role with the owner's privileges, may give it to a role it may `SET ROLE`
 to, such as a role it is a member of. As in PostgreSQL, the new owner also
-needs `CREATE` on the relation's schema, which only a superuser has, so
-anyone else gets `permission denied for schema public` (SQLSTATE 42501)
-unless it gives the relation to a superuser role or to the role that
-already owns it.
+needs `CREATE` on the relation's schema, or else the statement fails with
+`permission denied for schema` (SQLSTATE 42501), unless the new owner is a
+superuser or already owns the relation.
 
 **Examples:**
 

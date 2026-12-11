@@ -118,11 +118,23 @@ pub(crate) fn resolve_user_type(
             Some(ResolvedType::User(type_def)) => Some(type_def.stored_name().to_string()),
             _ => None,
         }),
-        TypeResolution::Dropped => match resolve_type(conn, schema, name) {
-            Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
-            Some(_) => Ok(None),
-            None => Ok(missing_type_key(conn, schema, name)),
-        },
+        TypeResolution::Dropped => {
+            // As in PostgreSQL, a role without USAGE on the schema learns
+            // that, not whether the schema has the type.
+            if let Some(schema) = schema {
+                if namespace_exists(conn, schema) && !has_schema_usage(conn, schema) {
+                    return Err(ParseError::sqlstate(
+                        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                        format!("permission denied for schema {schema}"),
+                    ));
+                }
+            }
+            match resolve_type(conn, schema, name) {
+                Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
+                Some(_) => Ok(None),
+                None => Ok(missing_type_key(conn, schema, name)),
+            }
+        }
         TypeResolution::Created => created_type_key(conn, schema, name).map(Some),
         TypeResolution::CastTarget { dimensions } => {
             cast_target_key(conn, schema, name, dimensions)

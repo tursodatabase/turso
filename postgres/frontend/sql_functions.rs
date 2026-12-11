@@ -19,7 +19,6 @@ use turso_core::ast;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
 use turso_core::native_ext::ReturnType;
 use turso_core::schema::Schema;
-use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
 use turso_core::{
     walk_expr_mut, Connection, Dialect, FunctionScope, LimboError, WalkControl, MAIN_DB_ID,
@@ -38,7 +37,9 @@ use turso_pg_parser::translator::{
 };
 
 use crate::error::{not_supported, sqlstate_error};
-use crate::namespace::acl::{check_schema_usage, role_has_namespace_privilege};
+use crate::namespace::acl::{
+    check_schema_usage, role_has_namespace_privilege, schema_permission_denied,
+};
 use crate::schema_state;
 
 /// A function that a user defined in SQL.
@@ -242,9 +243,7 @@ fn check_function_schema_usage(
     if role_has_namespace_privilege(scope.schema, namespace, role, ast::Privilege::Usage) {
         return Ok(());
     }
-    Err(LimboError::PermissionDenied(Box::new(
-        PermissionDenied::privilege(Action::Read, Object::Schema(name.to_string())),
-    )))
+    Err(schema_permission_denied(name, ast::Privilege::Usage))
 }
 
 /// The namespace of schema `name`, given `qualifier`, which is what looking
@@ -316,6 +315,9 @@ pub(crate) fn create_statement(
                 None,
             ));
         }
+        // As in PostgreSQL's ProcedureCreate, only an owner may replace the
+        // function, and that comes before the checks of the new definition.
+        check_owner(conn, &schema, existing)?;
         if existing_definition.return_type != definition.return_type {
             return Err(crate::error::sqlstate_error_with_hint(
                 SQLSTATE_INVALID_FUNCTION_DEFINITION,

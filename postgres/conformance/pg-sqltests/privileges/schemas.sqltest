@@ -61,6 +61,573 @@ expect error {
     permission denied for schema public
 }
 
+# CREATE on a schema: a role needs it to create an object in the schema.
+
+test a-role-with-create-on-public-creates-a-table-that-it-owns {
+    CREATE ROLE sc_table_creator;
+    GRANT CREATE ON SCHEMA public TO sc_table_creator;
+    SET ROLE sc_table_creator;
+    CREATE TABLE sc_created (x int);
+    INSERT INTO sc_created VALUES (1);
+    SELECT x FROM sc_created;
+    RESET ROLE;
+    SELECT tableowner FROM pg_tables WHERE tablename = 'sc_created';
+}
+expect {
+    1
+    sc_table_creator
+}
+
+test a-role-with-create-creates-each-kind-of-object {
+    CREATE ROLE sc_every_kind;
+    GRANT CREATE ON SCHEMA public TO sc_every_kind;
+    SET ROLE sc_every_kind;
+    CREATE TABLE sc_kinds (x int);
+    CREATE INDEX sc_kinds_x ON sc_kinds (x);
+    CREATE SEQUENCE sc_kinds_seq;
+    CREATE FUNCTION sc_kinds_answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    ALTER TABLE sc_kinds RENAME TO sc_kinds_renamed;
+    SELECT sc_kinds_answer(), nextval('sc_kinds_seq');
+}
+expect {
+    42|1
+}
+
+test a-role-with-create-owns-the-objects-that-it-creates {
+    CREATE ROLE sc_object_owner;
+    GRANT CREATE ON SCHEMA public TO sc_object_owner;
+    SET ROLE sc_object_owner;
+    CREATE TABLE sc_owned (x int);
+    CREATE SEQUENCE sc_owned_seq;
+    CREATE FUNCTION sc_owned_answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    RESET ROLE;
+    SELECT relname, pg_get_userbyid(relowner) FROM pg_class
+    WHERE relname IN ('sc_owned', 'sc_owned_seq') ORDER BY relname;
+    SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE proname = 'sc_owned_answer';
+}
+expect {
+    sc_owned|sc_object_owner
+    sc_owned_seq|sc_object_owner
+    sc_object_owner
+}
+
+test a-role-with-create-replaces-and-drops-the-objects-that-it-creates {
+    CREATE ROLE sc_object_dropper;
+    GRANT CREATE ON SCHEMA public TO sc_object_dropper;
+    SET ROLE sc_object_dropper;
+    CREATE FUNCTION sc_dropped_answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION sc_dropped_answer() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    SELECT sc_dropped_answer();
+    DROP FUNCTION sc_dropped_answer();
+    CREATE TABLE sc_dropped (x int);
+    DROP TABLE sc_dropped;
+    CREATE SEQUENCE sc_dropped_seq;
+    DROP SEQUENCE sc_dropped_seq;
+    RESET ROLE;
+    SELECT count(*) FROM pg_proc WHERE proname = 'sc_dropped_answer';
+}
+expect {
+    2
+    0
+}
+
+test replace-of-a-function-of-another-role-is-refused {
+    CREATE FUNCTION sc_others_answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE ROLE sc_replacer;
+    GRANT CREATE ON SCHEMA public TO sc_replacer;
+    SET ROLE sc_replacer;
+    CREATE OR REPLACE FUNCTION sc_others_answer() RETURNS int LANGUAGE sql AS 'SELECT 2';
+}
+@sqlstate 42501
+expect error {
+    must be owner of function sc_others_answer
+}
+
+# tursopg keeps no owner for a type or a domain, so only a superuser could
+# alter or drop one. It refuses to create them as another role.
+@compat-gap "syntax:create-type"
+test a-role-with-create-creates-a-type {
+    CREATE ROLE sc_type_maker;
+    GRANT CREATE ON SCHEMA public TO sc_type_maker;
+    SET ROLE sc_type_maker;
+    CREATE TYPE sc_made_mood AS ENUM ('happy', 'sad');
+    SELECT 'sad'::sc_made_mood;
+}
+expect {
+    sad
+}
+@sqlstate 0A000
+expect @tursopg error {
+    creating a type or a domain as a role that is not a superuser is not supported
+}
+
+@compat-gap "syntax:create-domain"
+test a-role-with-create-creates-a-domain {
+    CREATE ROLE sc_domain_maker;
+    GRANT CREATE ON SCHEMA public TO sc_domain_maker;
+    SET ROLE sc_domain_maker;
+    CREATE DOMAIN sc_made_positive AS int CHECK (VALUE > 0);
+    SELECT 3::sc_made_positive;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    creating a type or a domain as a role that is not a superuser is not supported
+}
+
+test create-after-it-is-revoked-is-refused {
+    CREATE ROLE sc_revoked_creator;
+    GRANT CREATE ON SCHEMA public TO sc_revoked_creator;
+    SET ROLE sc_revoked_creator;
+    CREATE TABLE sc_before_revoke (x int);
+    RESET ROLE;
+    REVOKE CREATE ON SCHEMA public FROM sc_revoked_creator;
+    SET ROLE sc_revoked_creator;
+    CREATE TABLE sc_after_revoke (x int);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+test create-in-a-schema-without-create-is-refused {
+    CREATE SCHEMA sc_closed;
+    CREATE ROLE sc_closed_creator;
+    GRANT USAGE ON SCHEMA sc_closed TO sc_closed_creator;
+    SET ROLE sc_closed_creator;
+    CREATE TABLE sc_closed.t (x int);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema sc_closed
+}
+
+test create-type-in-a-schema-without-create-is-refused {
+    CREATE SCHEMA sc_closed_types;
+    CREATE ROLE sc_type_creator;
+    GRANT USAGE ON SCHEMA sc_closed_types TO sc_type_creator;
+    SET ROLE sc_type_creator;
+    CREATE TYPE sc_closed_types.mood AS ENUM ('happy');
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema sc_closed_types
+}
+
+test create-function-in-a-schema-without-create-is-refused {
+    CREATE SCHEMA sc_closed_functions;
+    CREATE ROLE sc_function_creator;
+    GRANT USAGE ON SCHEMA sc_closed_functions TO sc_function_creator;
+    SET ROLE sc_function_creator;
+    CREATE FUNCTION sc_closed_functions.f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema sc_closed_functions
+}
+
+# As in PostgreSQL, CREATE without USAGE is enough to create an object, but
+# not to look it up afterwards.
+test create-without-usage-creates-the-table {
+    CREATE SCHEMA sc_blind;
+    CREATE ROLE sc_blind_creator;
+    GRANT CREATE ON SCHEMA sc_blind TO sc_blind_creator;
+    SET ROLE sc_blind_creator;
+    CREATE TABLE sc_blind.t (x int);
+    RESET ROLE;
+    SELECT tableowner FROM pg_tables WHERE schemaname = 'sc_blind';
+}
+expect {
+    sc_blind_creator
+}
+
+test create-granted-to-public-is-create-for-every-role {
+    CREATE SCHEMA sc_open;
+    GRANT USAGE, CREATE ON SCHEMA sc_open TO PUBLIC;
+    CREATE ROLE sc_public_creator;
+    SET ROLE sc_public_creator;
+    CREATE TABLE sc_open.t (x int);
+    INSERT INTO sc_open.t VALUES (1);
+    SELECT x FROM sc_open.t;
+}
+expect {
+    1
+}
+
+test a-member-that-inherits-has-the-create-of-its-role {
+    CREATE ROLE sc_group;
+    CREATE ROLE sc_inheriting_member;
+    GRANT sc_group TO sc_inheriting_member;
+    GRANT CREATE ON SCHEMA public TO sc_group;
+    SET ROLE sc_inheriting_member;
+    CREATE TABLE sc_inherited (x int);
+    RESET ROLE;
+    SELECT tableowner FROM pg_tables WHERE tablename = 'sc_inherited';
+}
+expect {
+    sc_inheriting_member
+}
+
+test a-member-that-does-not-inherit-lacks-the-create-of-its-role {
+    CREATE ROLE sc_group_noinherit;
+    CREATE ROLE sc_noinherit_member NOINHERIT;
+    GRANT sc_group_noinherit TO sc_noinherit_member;
+    GRANT CREATE ON SCHEMA public TO sc_group_noinherit;
+    SET ROLE sc_noinherit_member;
+    CREATE TABLE sc_not_inherited (x int);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+# ALTER ... OWNER TO needs CREATE on the schema for the new owner.
+test a-new-owner-without-create-on-the-schema-is-refused {
+    CREATE ROLE sc_giver;
+    CREATE ROLE sc_receiver;
+    GRANT sc_receiver TO sc_giver;
+    CREATE TABLE sc_given (x int);
+    ALTER TABLE sc_given OWNER TO sc_giver;
+    SET ROLE sc_giver;
+    ALTER TABLE sc_given OWNER TO sc_receiver;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+test a-new-owner-with-create-on-the-schema-gets-the-table {
+    CREATE ROLE sc_giver2;
+    CREATE ROLE sc_receiver2;
+    GRANT sc_receiver2 TO sc_giver2;
+    GRANT CREATE ON SCHEMA public TO sc_receiver2;
+    CREATE TABLE sc_given2 (x int);
+    ALTER TABLE sc_given2 OWNER TO sc_giver2;
+    SET ROLE sc_giver2;
+    ALTER TABLE sc_given2 OWNER TO sc_receiver2;
+    RESET ROLE;
+    SELECT tableowner FROM pg_tables WHERE tablename = 'sc_given2';
+}
+expect {
+    sc_receiver2
+}
+
+# Creating an object that names another needs USAGE on the schema of the
+# other object too.
+setup create_needs_usage {
+    CREATE SCHEMA sc_other;
+    CREATE TABLE sc_other.t (x int PRIMARY KEY);
+    GRANT SELECT, REFERENCES ON sc_other.t TO PUBLIC;
+}
+
+@setup create_needs_usage
+test a-foreign-key-to-a-table-of-a-schema-without-usage-is-refused {
+    CREATE ROLE sc_fk_creator;
+    GRANT CREATE ON SCHEMA public TO sc_fk_creator;
+    SET ROLE sc_fk_creator;
+    CREATE TABLE sc_fk (x int REFERENCES sc_other.t (x));
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema sc_other
+}
+
+@setup create_needs_usage
+test a-foreign-key-to-a-table-of-a-schema-with-usage-is-created {
+    CREATE ROLE sc_fk_creator2;
+    GRANT CREATE ON SCHEMA public TO sc_fk_creator2;
+    GRANT USAGE ON SCHEMA sc_other TO sc_fk_creator2;
+    SET ROLE sc_fk_creator2;
+    CREATE TABLE sc_fk2 (x int REFERENCES sc_other.t (x));
+    RESET ROLE;
+    SELECT tableowner FROM pg_tables WHERE tablename = 'sc_fk2';
+}
+expect {
+    sc_fk_creator2
+}
+
+# A column or a parameter of a type of a schema without USAGE.
+
+@setup usage_objects
+test a-column-type-of-a-schema-without-usage-is-refused {
+    CREATE ROLE su_column_typer;
+    GRANT CREATE ON SCHEMA public TO su_column_typer;
+    SET ROLE su_column_typer;
+    CREATE TABLE public.typed (m su.mood);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
+test an-added-column-of-a-type-of-a-schema-without-usage-is-refused {
+    CREATE ROLE su_column_adder;
+    GRANT CREATE ON SCHEMA public TO su_column_adder;
+    SET ROLE su_column_adder;
+    CREATE TABLE public.typed2 (x int);
+    ALTER TABLE public.typed2 ADD COLUMN m su.mood;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
+test a-parameter-type-of-a-schema-without-usage-is-refused {
+    CREATE ROLE su_parameter_typer;
+    GRANT CREATE ON SCHEMA public TO su_parameter_typer;
+    SET ROLE su_parameter_typer;
+    CREATE FUNCTION public.takes_mood(m su.mood) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
+test a-column-type-of-a-schema-with-usage-is-used {
+    CREATE ROLE su_column_granted;
+    GRANT CREATE ON SCHEMA public TO su_column_granted;
+    GRANT USAGE ON SCHEMA su TO su_column_granted;
+    SET ROLE su_column_granted;
+    CREATE TABLE public.typed3 (m su.mood);
+    INSERT INTO public.typed3 VALUES ('sad');
+    SELECT m FROM public.typed3;
+}
+expect {
+    sad
+}
+
+# PostgreSQL checks what a statement creates or alters before it resolves the
+# other names of the statement. A role that may not run the statement learns
+# that, not that it lacks USAGE on the schema of one of those names.
+
+@setup usage_objects
+test create-table-without-create-is-refused-before-its-column-type {
+    CREATE ROLE st_typer;
+    SET ROLE st_typer;
+    CREATE TABLE public.st_typed (m su.mood);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test create-table-without-create-is-refused-before-its-array-column-type {
+    CREATE ROLE st_array_typer;
+    SET ROLE st_array_typer;
+    CREATE TABLE public.st_array_typed (m su.mood[]);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test create-table-without-create-is-refused-before-its-foreign-key {
+    CREATE ROLE st_fk_creator;
+    SET ROLE st_fk_creator;
+    CREATE TABLE public.st_fk (m int REFERENCES su.t (x));
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test create-table-without-create-is-refused-before-its-table-foreign-key {
+    CREATE ROLE st_fk_creator2;
+    SET ROLE st_fk_creator2;
+    CREATE TABLE public.st_fk2 (m int, FOREIGN KEY (m) REFERENCES su.t (x));
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test create-table-without-create-is-refused-before-a-foreign-key-to-no-table {
+    CREATE ROLE st_fk_creator3;
+    SET ROLE st_fk_creator3;
+    CREATE TABLE public.st_fk3 (m int REFERENCES su.st_nothere (x));
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test create-table-without-a-schema-name-is-refused-before-its-column-type {
+    CREATE ROLE st_typer2;
+    SET ROLE st_typer2;
+    CREATE TABLE st_typed2 (m su.mood);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test create-table-in-no-schema-is-refused-before-its-column-type {
+    CREATE ROLE st_typer3;
+    SET ROLE st_typer3;
+    CREATE TABLE st_nosuch.typed (m su.mood);
+}
+@sqlstate 3F000
+expect error {
+    schema "st_nosuch" does not exist
+}
+
+@setup usage_objects
+test create-function-without-create-is-refused-before-its-parameter-type {
+    CREATE ROLE st_parameter_typer;
+    SET ROLE st_parameter_typer;
+    CREATE FUNCTION public.st_takes_mood(m su.mood) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test create-function-without-create-is-refused-before-its-result-type {
+    CREATE ROLE st_result_typer;
+    SET ROLE st_result_typer;
+    CREATE FUNCTION public.st_gives_mood() RETURNS su.mood LANGUAGE sql AS 'SELECT NULL::su.mood';
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test create-domain-without-create-is-refused-before-its-base-type {
+    CREATE ROLE st_domain_creator;
+    SET ROLE st_domain_creator;
+    CREATE DOMAIN public.st_domain AS su.mood;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema public
+}
+
+@setup usage_objects
+test alter-table-of-another-owner-is-refused-before-its-column-type {
+    CREATE ROLE st_column_adder;
+    CREATE TABLE public.st_owned (x int);
+    SET ROLE st_column_adder;
+    ALTER TABLE public.st_owned ADD COLUMN m su.mood;
+}
+@sqlstate 42501
+expect error {
+    must be owner of table st_owned
+}
+
+@setup usage_objects
+test alter-table-of-another-owner-is-refused-before-its-foreign-key {
+    CREATE ROLE st_fk_adder;
+    CREATE TABLE public.st_owned2 (x int);
+    SET ROLE st_fk_adder;
+    ALTER TABLE public.st_owned2 ADD FOREIGN KEY (x) REFERENCES su.t (x);
+}
+@sqlstate 42501
+expect error {
+    must be owner of table st_owned2
+}
+
+@setup usage_objects
+test alter-table-of-no-table-is-refused-before-its-column-type {
+    CREATE ROLE st_column_adder2;
+    SET ROLE st_column_adder2;
+    ALTER TABLE public.st_nothere ADD COLUMN m su.mood;
+}
+@sqlstate 42P01
+expect error {
+    relation "public.st_nothere" does not exist
+}
+
+@setup usage_objects
+test create-index-of-another-owner-is-refused-before-the-type-of-its-expression {
+    CREATE ROLE st_indexer;
+    CREATE TABLE public.st_owned3 (x text);
+    SET ROLE st_indexer;
+    CREATE INDEX st_owned3_i ON public.st_owned3 ((x::su.mood));
+}
+@sqlstate 42501
+expect error {
+    must be owner of table st_owned3
+}
+
+@setup usage_objects
+test create-policy-of-another-owner-is-refused-before-its-regclass-constant {
+    CREATE ROLE st_policy_creator;
+    CREATE TABLE public.st_owned4 (x oid);
+    SET ROLE st_policy_creator;
+    CREATE POLICY st_p ON public.st_owned4 USING (x = 'su.t'::regclass);
+}
+@sqlstate 42501
+expect error {
+    must be owner of table st_owned4
+}
+
+# A foreign key needs REFERENCES on the table that it references.
+
+test create-table-with-a-foreign-key-needs-references {
+    CREATE ROLE sr_fk_creator;
+    CREATE SCHEMA sr_fk;
+    CREATE TABLE public.sr_fk_parent (a int PRIMARY KEY);
+    GRANT CREATE, USAGE ON SCHEMA sr_fk TO sr_fk_creator;
+    SET ROLE sr_fk_creator;
+    CREATE TABLE sr_fk.child (a int REFERENCES public.sr_fk_parent (a));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table sr_fk_parent
+}
+
+test create-table-with-a-table-foreign-key-needs-references {
+    CREATE ROLE sr_fk_creator2;
+    CREATE SCHEMA sr_fk2;
+    CREATE TABLE public.sr_fk_parent2 (a int PRIMARY KEY);
+    GRANT CREATE, USAGE ON SCHEMA sr_fk2 TO sr_fk_creator2;
+    SET ROLE sr_fk_creator2;
+    CREATE TABLE sr_fk2.child (a int, FOREIGN KEY (a) REFERENCES public.sr_fk_parent2 (a));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table sr_fk_parent2
+}
+
+test create-table-with-a-foreign-key-and-references-succeeds {
+    CREATE ROLE sr_fk_creator3;
+    CREATE SCHEMA sr_fk3;
+    CREATE TABLE public.sr_fk_parent3 (a int PRIMARY KEY);
+    GRANT CREATE, USAGE ON SCHEMA sr_fk3 TO sr_fk_creator3;
+    GRANT REFERENCES ON public.sr_fk_parent3 TO sr_fk_creator3;
+    SET ROLE sr_fk_creator3;
+    CREATE TABLE sr_fk3.child (a int REFERENCES public.sr_fk_parent3 (a));
+    SELECT count(*) FROM sr_fk3.child;
+}
+expect {
+    0
+}
+
+test a-table-that-references-itself-needs-no-references {
+    CREATE ROLE sr_fk_creator4;
+    CREATE SCHEMA sr_fk4;
+    GRANT CREATE, USAGE ON SCHEMA sr_fk4 TO sr_fk_creator4;
+    SET ROLE sr_fk_creator4;
+    CREATE TABLE sr_fk4.tree (id int PRIMARY KEY, parent int REFERENCES sr_fk4.tree (id));
+    SELECT count(*) FROM sr_fk4.tree;
+}
+expect {
+    0
+}
+
 # GRANT and REVOKE on schemas, and the lists that pg_namespace.nspacl shows.
 
 test a-new-schema-has-no-list {
@@ -446,6 +1013,40 @@ test a-type-of-a-schema-after-usage-is-revoked-is-refused {
     REVOKE USAGE ON SCHEMA su FROM su_type_revoked;
     SET ROLE su_type_revoked;
     SELECT 'sad'::su.mood;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
+test drop-type-of-a-schema-without-usage-is-refused {
+    CREATE ROLE su_type_dropper;
+    SET ROLE su_type_dropper;
+    DROP TYPE su.mood;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
+test drop-type-if-exists-of-a-schema-without-usage-is-refused {
+    CREATE ROLE su_type_dropper2;
+    SET ROLE su_type_dropper2;
+    DROP TYPE IF EXISTS su.su_nothere;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
+test drop-domain-of-a-schema-without-usage-is-refused {
+    CREATE ROLE su_domain_dropper;
+    CREATE DOMAIN su.su_count AS int;
+    SET ROLE su_domain_dropper;
+    DROP DOMAIN su.su_count;
 }
 @sqlstate 42501
 expect error {

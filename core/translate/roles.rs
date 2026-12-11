@@ -15,6 +15,7 @@ use crate::namespace::NamespaceRef;
 use crate::sync::Arc;
 use crate::Connection;
 
+use crate::schema::type_key::TypeKey;
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::security::roles::RoleId;
 use crate::translate::emitter::Resolver;
@@ -61,22 +62,23 @@ pub fn check_statement_privileges(
             Action::CreateTemporary,
             Object::Database(MAIN_SCHEMA_NAME.to_string()),
         ),
-        ast::Stmt::CreateTable { tbl_name, .. } => create_in_schema_denial(tbl_name),
-        ast::Stmt::CreateView { view_name, .. }
-        | ast::Stmt::CreateMaterializedView { view_name, .. } => create_in_schema_denial(view_name),
-        ast::Stmt::CreateVirtualTable(create) => create_in_schema_denial(&create.tbl_name),
-        ast::Stmt::CreateSequence { seq_name, .. } => create_in_schema_denial(seq_name),
-        ast::Stmt::CreateFunction { name, .. } => create_in_schema_denial(name),
-        // Only the owner may drop a function. A function belongs to the role
-        // that made it, which only a superuser can do until GRANT on
-        // schemas exists.
-        ast::Stmt::DropFunction { functions, .. } => {
-            let name = functions
-                .first()
-                .map(|function| function.name.name.as_str().to_string())
-                .unwrap_or_default();
-            PermissionDenied::owner(Action::Drop, Object::Function(name))
+        ast::Stmt::CreateTable { tbl_name, .. } => {
+            return check_create_in_schema(resolver, tbl_name)
         }
+        ast::Stmt::CreateView { view_name, .. }
+        | ast::Stmt::CreateMaterializedView { view_name, .. } => {
+            return check_create_in_schema(resolver, view_name)
+        }
+        ast::Stmt::CreateVirtualTable(create) => {
+            return check_create_in_schema(resolver, &create.tbl_name)
+        }
+        ast::Stmt::CreateSequence { seq_name, .. } => {
+            return check_create_in_schema(resolver, seq_name)
+        }
+        ast::Stmt::CreateFunction { name, .. } => return check_create_in_schema(resolver, name),
+        // Only the owner may drop a function. The dialect, which keeps the
+        // functions and their owners, checks it when it finds the function.
+        ast::Stmt::DropFunction { .. } => return Ok(()),
         ast::Stmt::AlterSequenceOwnedBy { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()
@@ -89,11 +91,11 @@ pub fn check_statement_privileges(
                 Object::Sequence(seq_name.name.as_str().to_string()),
             )
         }
-        ast::Stmt::CreateType { .. } | ast::Stmt::CreateDomain { .. } => {
-            PermissionDenied::privilege(
-                Action::Create,
-                Object::Schema(MAIN_SCHEMA_NAME.to_string()),
-            )
+        ast::Stmt::CreateType { type_name, .. } => {
+            return check_create_type_in_schema(resolver, type_name)
+        }
+        ast::Stmt::CreateDomain { domain_name, .. } => {
+            return check_create_type_in_schema(resolver, domain_name)
         }
         // The dialect decides who may grant or revoke on each relation, from
         // the privileges it stores, and who may grant or revoke role
@@ -101,8 +103,7 @@ pub fn check_statement_privileges(
         // not exist is reported as such.
         ast::Stmt::Grant(_) => return Ok(()),
         // PostgreSQL lets the table's owner index it when it also has CREATE
-        // on the index's schema, which only a superuser has until GRANT
-        // exists, as for CREATE TABLE.
+        // on the index's schema, as for CREATE TABLE.
         ast::Stmt::CreateIndex {
             idx_name, tbl_name, ..
         } => {
@@ -111,7 +112,7 @@ pub fn check_statement_privileges(
             let mut qualified = ast::QualifiedName::single(tbl_name.clone());
             qualified.namespace.clone_from(&idx_name.namespace);
             if may_act_as_owner_of_table(resolver, connection, &qualified) {
-                create_in_schema_denial(idx_name)
+                return check_create_in_schema(resolver, idx_name);
             } else {
                 PermissionDenied::owner(Action::Alter, Object::Table(tbl_name.as_str().to_string()))
             }
@@ -135,19 +136,20 @@ pub fn check_statement_privileges(
                 ast::AlterTableBody::OwnerTo { role, .. } if owner => {
                     match settable_role(resolver, connection, role) {
                         // As in PostgreSQL, a new owner also needs CREATE on
-                        // the relation's schema, which only a superuser has
-                        // until GRANT on schemas exists. Giving the relation
-                        // to the role that owns it changes nothing.
+                        // the relation's schema. Giving the relation to the
+                        // role that owns it changes nothing.
                         Some(new_owner)
-                            if resolver
-                                .catalog
-                                .dialect
-                                .role_is_superuser(resolver.schema(), new_owner)
-                                || table_owner(resolver, &alter.name) == Some(new_owner) =>
+                            if table_owner(resolver, &alter.name) == Some(new_owner) =>
                         {
                             return Ok(())
                         }
-                        Some(_) => create_in_schema_denial(&alter.name),
+                        Some(new_owner) => {
+                            return check_role_may_create_in_schema(
+                                resolver,
+                                new_owner,
+                                &alter.name,
+                            )
+                        }
                         None => PermissionDenied::privilege(
                             Action::SetRole,
                             Object::Role(role_spec_name(role)),
@@ -156,8 +158,10 @@ pub fn check_statement_privileges(
                 }
                 ast::AlterTableBody::OwnerTo { .. } => owner_denial(),
                 // Renaming also needs CREATE on the schema, as in
-                // PostgreSQL, which only a superuser has until GRANT exists.
-                ast::AlterTableBody::RenameTo(_) if owner => create_in_schema_denial(&alter.name),
+                // PostgreSQL.
+                ast::AlterTableBody::RenameTo(_) if owner => {
+                    return check_create_in_schema(resolver, &alter.name)
+                }
                 // The owner may run every other ALTER on its relation.
                 _ if owner => return Ok(()),
                 _ => owner_denial(),
@@ -582,21 +586,85 @@ pub(crate) fn check_pragma_function(resolver: &Resolver, pragma_name: &str) -> R
     )))
 }
 
-/// Fails if the statement is compiled for a role that is not a superuser,
-/// which may not create a relation named `name` in its schema.
+/// Fails if the statement is compiled for a role that is not a superuser
+/// and lacks CREATE on the schema that an object named `name` goes in. A
+/// name whose schema does not resolve passes, so that translation reports
+/// the missing schema.
 pub(crate) fn check_create_in_schema(resolver: &Resolver, name: &ast::QualifiedName) -> Result<()> {
     if !resolver.role_is_not_superuser {
         return Ok(());
     }
-    Err(permission_denied(create_in_schema_denial(name)))
+    check_role_may_create_in_schema(resolver, resolver.row_security_role, name)
 }
 
-fn create_in_schema_denial(name: &ast::QualifiedName) -> PermissionDenied {
-    let schema = name
-        .namespace
-        .as_ref()
-        .map_or(MAIN_SCHEMA_NAME, |namespace| namespace.as_str());
-    PermissionDenied::privilege(Action::Create, Object::Schema(schema.to_string()))
+/// Fails unless `role` has CREATE on the schema that an object named `name`
+/// goes in. A superuser has it on every schema.
+fn check_role_may_create_in_schema(
+    resolver: &Resolver,
+    role: RoleId,
+    name: &ast::QualifiedName,
+) -> Result<()> {
+    let Ok(namespace) = resolver.resolve_namespace_for_create(name) else {
+        return Ok(());
+    };
+    check_role_may_create_in(resolver, role, namespace)
+}
+
+/// [`check_create_in_schema`] for a type or a domain, whose name is the key
+/// of the type, with its namespace. A role with CREATE on the schema is
+/// still refused: a type keeps no owner, so only a superuser could alter or
+/// drop it, and PostgreSQL lets its owner do that.
+fn check_create_type_in_schema(resolver: &Resolver, type_name: &str) -> Result<()> {
+    if !resolver.role_is_not_superuser {
+        return Ok(());
+    }
+    let namespace = match TypeKey::parse(type_name).namespace() {
+        Some(id) => NamespaceRef {
+            database_id: MAIN_DB_ID,
+            id,
+        },
+        None => NamespaceRef::root_of(MAIN_DB_ID),
+    };
+    check_role_may_create_in(resolver, resolver.row_security_role, namespace)?;
+    Err(LimboError::NotSupported(
+        "creating a type or a domain as a role that is not a superuser is not supported"
+            .to_string(),
+    ))
+}
+
+/// Fails unless `role` has CREATE on `namespace`, from the privileges that
+/// the dialect stores. A namespace that the dialect keeps no privileges for,
+/// the root namespace or one of another database, needs a superuser.
+fn check_role_may_create_in(
+    resolver: &Resolver,
+    role: RoleId,
+    namespace: NamespaceRef,
+) -> Result<()> {
+    let dialect = &resolver.catalog.dialect;
+    if dialect.role_is_superuser(resolver.schema(), role) {
+        return Ok(());
+    }
+    let has_privileges = namespace.database_id == MAIN_DB_ID && !namespace.id.is_root();
+    if has_privileges
+        && dialect.role_has_namespace_privilege(
+            resolver.schema(),
+            namespace.id,
+            role,
+            ast::Privilege::Create,
+        )
+    {
+        return Ok(());
+    }
+    let schema = match has_privileges {
+        true => resolver
+            .name_of_namespace(namespace)
+            .expect("a namespace of the main database has a name"),
+        false => MAIN_SCHEMA_NAME.to_string(),
+    };
+    Err(permission_denied(PermissionDenied::privilege(
+        Action::Create,
+        Object::Schema(schema),
+    )))
 }
 
 fn database_denial(action: Action) -> PermissionDenied {

@@ -173,7 +173,7 @@ impl<'a> CatalogContext<'a> {
     /// that is stored, such as the body of a view, needs none: it was checked
     /// when it was created, and PostgreSQL keeps the objects it names rather
     /// than their names.
-    fn lookup_usage_role(&self) -> Option<RoleId> {
+    pub(crate) fn lookup_usage_role(&self) -> Option<RoleId> {
         self.usage_role
             .get()
             .filter(|_| self.database_scope.borrow().is_none())
@@ -536,7 +536,7 @@ impl<'a> CatalogContext<'a> {
 
     /// [`CatalogContext::resolve_sql_function`] for a call that needs USAGE
     /// of `usage_role` on the namespace that qualifies `name`.
-    fn resolve_sql_function_as(
+    pub(crate) fn resolve_sql_function_as(
         &self,
         name: &str,
         argument_count: usize,

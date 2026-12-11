@@ -100,11 +100,33 @@ impl NamespaceAcls {
 /// the schema. A name that is not a schema of the main database passes: the
 /// caller reports it.
 pub(crate) fn check_schema_usage(conn: &Connection, name: &str) -> turso_core::Result<()> {
-    if has_schema_usage(conn, name) {
+    check_schema_privilege(conn, name, ast::Privilege::Usage)
+}
+
+/// Fails with `permission denied for schema` when the current role of
+/// `conn` lacks `privilege`, USAGE or CREATE, on schema `name`. A name that
+/// is not a schema of the main database passes: the caller reports it.
+pub(crate) fn check_schema_privilege(
+    conn: &Connection,
+    name: &str,
+    privilege: ast::Privilege,
+) -> turso_core::Result<()> {
+    if has_schema_privilege(conn, name, privilege) {
         return Ok(());
     }
-    Err(LimboError::PermissionDenied(Box::new(
-        PermissionDenied::privilege(Action::Read, Object::Schema(name.to_string())),
+    Err(schema_permission_denied(name, privilege))
+}
+
+/// PostgreSQL's `permission denied for schema` error for a role that lacks
+/// `privilege`, USAGE or CREATE, on schema `name`.
+pub(crate) fn schema_permission_denied(name: &str, privilege: ast::Privilege) -> LimboError {
+    let action = match privilege {
+        ast::Privilege::Create => Action::Create,
+        _ => Action::Read,
+    };
+    LimboError::PermissionDenied(Box::new(PermissionDenied::privilege(
+        action,
+        Object::Schema(name.to_string()),
     )))
 }
 
@@ -113,6 +135,13 @@ pub(crate) fn check_schema_usage(conn: &Connection, name: &str) -> turso_core::R
 /// pg_catalog, has the USAGE that PUBLIC has on it, which no statement can
 /// revoke.
 pub(crate) fn has_schema_usage(conn: &Connection, name: &str) -> bool {
+    has_schema_privilege(conn, name, ast::Privilege::Usage)
+}
+
+/// Whether the current role of `conn` has `privilege` on schema `name`. A
+/// name that is not a schema of the main database has every privilege here:
+/// the caller decides about it.
+fn has_schema_privilege(conn: &Connection, name: &str, privilege: ast::Privilege) -> bool {
     let Some(qualifier) = conn.qualifier(name) else {
         return true;
     };
@@ -121,7 +150,7 @@ pub(crate) fn has_schema_usage(conn: &Connection, name: &str) -> bool {
     }
     let role = conn.current_role();
     conn.with_schema(MAIN_DB_ID, |schema| {
-        role_has_namespace_privilege(schema, qualifier.target.id, role, ast::Privilege::Usage)
+        role_has_namespace_privilege(schema, qualifier.target.id, role, privilege)
     })
 }
 

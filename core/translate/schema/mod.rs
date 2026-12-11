@@ -30,6 +30,7 @@ use crate::schema::{
     RelationKind, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
     SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
+use crate::security::permission::Object;
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::catalog::CatalogContext;
@@ -47,7 +48,7 @@ use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
 use crate::translate::stored_names::StoredNames;
-use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
+use crate::translate::{roles, ProgramBuilder, ProgramBuilderOpts};
 use crate::types::Conversion;
 use crate::util::{
     check_expr_references_column, column_declared_type, dequote, escape_sql_string_literal,
@@ -673,8 +674,9 @@ fn validate(
     table_name: &str,
     namespace: NamespaceRef,
     binder: &Resolver,
-    is_nested: bool,
+    connection: &Arc<Connection>,
 ) -> Result<()> {
+    let is_nested = connection.is_nested_stmt();
     let resolver = &binder.catalog;
     if let ast::CreateTableBody::ColumnsAndConstraints {
         options,
@@ -827,7 +829,7 @@ fn validate(
                     check_index_key_column_type(column, &table, resolver)?;
                 }
             }
-            check_foreign_key_targets(&table, namespace, binder)?;
+            check_foreign_key_targets(&table, namespace, binder, connection)?;
         }
         table.check_keys_are_not_lossy(resolver.schema())?;
         table.check_stored_columns_have_no_composite_types(resolver.schema())?;
@@ -836,11 +838,13 @@ fn validate(
 }
 
 /// Lets the dialect refuse a foreign key of the new table `table` that
-/// references a table or columns that cannot be its parent key.
+/// references a table or columns that cannot be its parent key, and checks
+/// that the role may reference the parent table.
 fn check_foreign_key_targets(
     table: &BTreeTable,
     namespace: NamespaceRef,
     binder: &Resolver,
+    connection: &Arc<Connection>,
 ) -> Result<()> {
     for fk in &table.foreign_keys {
         binder
@@ -850,8 +854,37 @@ fn check_foreign_key_targets(
             .check_foreign_key_target(&|| {
                 foreign_key_target_problem(fk, table, true, namespace, binder)
             })?;
+        check_references_privilege(fk, namespace.database_id, binder, connection)?;
     }
     Ok(())
+}
+
+/// Fails when the role lacks the REFERENCES privilege on the parent table of
+/// `fk`, as in PostgreSQL: the checks of the foreign key read the parent
+/// table. A parent that the schema does not have yet is the new table itself.
+pub(crate) fn check_references_privilege(
+    fk: &ForeignKey,
+    database_id: usize,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let parent = resolver.with_schema(database_id, |s| {
+        s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+    });
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    roles::check_privilege(
+        resolver,
+        connection,
+        NamespaceRef {
+            database_id,
+            id: fk.parent_namespace,
+        },
+        parent.name.as_str(),
+        ast::Privilege::References,
+        || Object::Table(parent.name.as_str().to_string()),
+    )
 }
 
 /// Fails when `columns`, the child columns of a FOREIGN KEY table
@@ -1654,13 +1687,7 @@ pub fn translate_create_table(
 
     // Like SQLite, the body is only checked when the table is really created,
     // so IF NOT EXISTS on an existing table succeeds whatever the body says.
-    validate(
-        &body,
-        &normalized_tbl_name,
-        namespace,
-        resolver,
-        connection.is_nested_stmt(),
-    )?;
+    validate(&body, &normalized_tbl_name, namespace, resolver, connection)?;
     let mut has_autoincrement = false;
     if let ast::CreateTableBody::ColumnsAndConstraints {
         columns,

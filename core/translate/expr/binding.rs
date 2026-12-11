@@ -870,7 +870,7 @@ fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) 
 /// INSERT writes into a row. The text may not be the stored name of a
 /// sequence either: PostgreSQL has no such name, and it would get past the
 /// check of USAGE.
-fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_>) -> Result<()> {
+pub(crate) fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_>) -> Result<()> {
     let Expr::FunctionCall {
         name,
         args,

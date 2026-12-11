@@ -464,6 +464,77 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
     ))
 }
 
+/// What a statement creates or alters. PostgreSQL checks that the current
+/// role may do that before it resolves the other names of the statement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StatementTarget {
+    /// The schema, if the statement names one, that CREATE TABLE or CREATE
+    /// DOMAIN creates in.
+    CreatedIn(Option<String>),
+    /// The schema, if the statement names one, that CREATE FUNCTION creates
+    /// in.
+    FunctionCreatedIn(Option<String>),
+    /// The schema, if the statement names one, and the name of the table of
+    /// ALTER TABLE, CREATE INDEX or CREATE POLICY.
+    Table(Option<String>, String),
+}
+
+/// What the statement creates or alters, when PostgreSQL checks the current
+/// role for it before it resolves the types, tables and functions that the
+/// statement names. None for other statements. None for CREATE TABLE IF NOT
+/// EXISTS, which core checks for
+/// [`translator::create_table_if_not_exists_name`], and for CREATE TEMPORARY
+/// TABLE, which the translation refuses.
+pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::{ObjectType, RangeVar};
+    use pg_query::NodeRef;
+
+    let schema_of = |relation: &RangeVar| {
+        (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone())
+    };
+    let table = |relation: &Option<RangeVar>| {
+        let relation = relation.as_ref()?;
+        Some(StatementTarget::Table(
+            schema_of(relation),
+            relation.relname.clone(),
+        ))
+    };
+    // The schema of a name that is written as `schema.name`.
+    let schema_of_name = |name: &[pg_query::protobuf::Node]| match name {
+        [schema, _] => match &schema.node {
+            Some(Node::String(schema)) => Some(schema.sval.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let nodes = parse_result.protobuf.nodes();
+    match &nodes.first()?.0 {
+        NodeRef::CreateStmt(create) => {
+            let relation = create.relation.as_ref()?;
+            if create.if_not_exists || relation.relpersistence == "t" {
+                return None;
+            }
+            Some(StatementTarget::CreatedIn(schema_of(relation)))
+        }
+        NodeRef::CreateDomainStmt(domain) => Some(StatementTarget::CreatedIn(schema_of_name(
+            &domain.domainname,
+        ))),
+        NodeRef::CreateFunctionStmt(function) => Some(StatementTarget::FunctionCreatedIn(
+            schema_of_name(&function.funcname),
+        )),
+        // The translation refuses ALTER TABLE IF EXISTS.
+        NodeRef::AlterTableStmt(alter)
+            if alter.objtype == ObjectType::ObjectTable as i32 && !alter.missing_ok =>
+        {
+            table(&alter.relation)
+        }
+        NodeRef::IndexStmt(index) => table(&index.relation),
+        NodeRef::CreatePolicyStmt(policy) => table(&policy.table),
+        _ => None,
+    }
+}
+
 /// The schema, if the statement names one, and name of the table being
 /// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
 /// t ADD CONSTRAINT`. Returns None for all other statements.
@@ -1056,6 +1127,57 @@ mod tests {
             name_create_table("CREATE TABLE public.t2(a INT)", "t2").unwrap(),
             "CREATE TABLE t2(a INT)"
         );
+    }
+
+    #[test]
+    fn statement_target_is_what_the_statement_creates_or_alters() {
+        let target = |sql: &str| statement_target(&parse(sql).unwrap());
+        let table = |schema: Option<&str>, name: &str| {
+            Some(StatementTarget::Table(
+                schema.map(str::to_string),
+                name.to_string(),
+            ))
+        };
+        let app = || Some("app".to_string());
+        assert_eq!(
+            target("CREATE TABLE t (x int)"),
+            Some(StatementTarget::CreatedIn(None))
+        );
+        assert_eq!(
+            target("CREATE TABLE app.t (x int)"),
+            Some(StatementTarget::CreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE DOMAIN app.d AS int"),
+            Some(StatementTarget::CreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            Some(StatementTarget::FunctionCreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            Some(StatementTarget::FunctionCreatedIn(None))
+        );
+        assert_eq!(
+            target("ALTER TABLE app.t ADD COLUMN y int"),
+            table(Some("app"), "t")
+        );
+        assert_eq!(target("CREATE INDEX i ON t (x)"), table(None, "t"));
+        assert_eq!(
+            target("CREATE POLICY p ON app.t USING (true)"),
+            table(Some("app"), "t")
+        );
+        // Core checks CREATE TABLE IF NOT EXISTS, and the translation refuses
+        // the other two.
+        assert_eq!(target("CREATE TABLE IF NOT EXISTS t (x int)"), None);
+        assert_eq!(target("CREATE TEMPORARY TABLE t (x int)"), None);
+        assert_eq!(target("ALTER TABLE IF EXISTS t ADD COLUMN y int"), None);
+        // PostgreSQL resolves the names of these before it checks the role.
+        assert_eq!(target("CREATE TABLE t AS SELECT 1 AS x"), None);
+        assert_eq!(target("CREATE SEQUENCE s"), None);
+        assert_eq!(target("ALTER SEQUENCE s OWNED BY t.x"), None);
+        assert_eq!(target("SELECT 1"), None);
     }
 
     #[test]
