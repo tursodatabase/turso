@@ -69,7 +69,7 @@ pub(crate) fn resolve_builtin_function_name(
     arg_count: usize,
 ) -> crate::Result<Option<Func>> {
     let normalized_name = crate::util::fold_ascii_case(name);
-    match normalized_name.as_str() {
+    match normalized_name.as_ref() {
         "avg" => {
             if arg_count != 1 {
                 crate::bail_parse_error!("wrong number of arguments to function {}()", name)

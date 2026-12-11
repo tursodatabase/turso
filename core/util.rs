@@ -126,9 +126,14 @@ pub fn normalize_ident(rules: &dyn crate::schema::ident::IdentRules, identifier:
 
 /// The name of a function, module, collation or pragma without the case of
 /// its ASCII letters. These names are not names of schema objects, so the
-/// rules of the dialect do not apply to them.
-pub fn fold_ascii_case(name: &str) -> String {
-    name.to_ascii_lowercase()
+/// rules of the dialect do not apply to them. A name without an uppercase
+/// ASCII letter is returned as it is, without a copy.
+pub fn fold_ascii_case(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
 }
 
 /// Escape a SQL string literal payload for safe interpolation inside single quotes.
@@ -1562,10 +1567,10 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
         }
     } else if let Expr::Name(name) = expr {
         let ident = fold_ascii_case(name.as_str());
-        if TRUE_VALUES.contains(&ident.as_str()) {
+        if TRUE_VALUES.contains(&ident.as_ref()) {
             return Ok(true);
         }
-        if FALSE_VALUES.contains(&ident.as_str()) {
+        if FALSE_VALUES.contains(&ident.as_ref()) {
             return Ok(false);
         }
     }

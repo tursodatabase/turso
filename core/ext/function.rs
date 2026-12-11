@@ -10,7 +10,7 @@ use turso_ext::ValueDestructor;
 
 impl OpenOptions {
     pub fn extension_function(mut self, mut function: ExternalFunc) -> Self {
-        function.name = crate::util::fold_ascii_case(&function.name);
+        function.name = crate::util::fold_ascii_case(&function.name).into_owned();
         self.native_extensions.functions.push(Arc::new(function));
         self
     }
