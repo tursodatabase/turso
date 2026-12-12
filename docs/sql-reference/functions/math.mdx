@@ -440,6 +440,8 @@ SELECT mod(-10, 3);   -- -1.0
 
 Through the PostgreSQL frontend, `mod` returns an INTEGER when both X and Y are integers, as PostgreSQL does, and raises a division by zero error if Y is 0.
 
+Through the PostgreSQL frontend, when X or Y is a `numeric`, `mod` computes the remainder on its digits and returns a `numeric`. The other argument must then be a `numeric`, an integer, a decimal literal or a quoted literal. A float or a text value with a `numeric` fails as in PostgreSQL, for example with `function mod(double precision, numeric) does not exist`.
+
 ---
 
 ### pi()

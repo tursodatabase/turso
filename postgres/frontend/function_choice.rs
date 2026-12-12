@@ -393,7 +393,7 @@ fn choose_numeric_call(
         },
         NumericRow::CastToText => cast_numbers_to_text(args, name),
         NumericRow::CastToFloat8 => cast_numeric_to_float8(args),
-        NumericRow::OnDigits => match choose_numeric_function(name, &args) {
+        NumericRow::OnDigits => match choose_numeric_function(name, &args)? {
             FunctionChoice::LeftToTheEngine => return Err(refused_numeric(name)),
             chosen => chosen,
         },
@@ -513,37 +513,56 @@ fn cast_numeric_to_float8(args: Vec<OperandType>) -> FunctionChoice {
 
 /// `abs`, `sign`, `ceil`, `floor`, `trunc`, `round` and `mod` of a numeric
 /// give a numeric, computed on its digits.
-fn choose_numeric_function(name: &str, args: &[OperandType]) -> FunctionChoice {
+fn choose_numeric_function(name: &str, args: &[OperandType]) -> Result<FunctionChoice> {
     // FIXME(pg-catalog): This hand-codes the row `mod(numeric, numeric)` of
     // pg_proc, which takes a numeric in either argument because an integer
-    // casts to numeric. The scale of `round` and `trunc` is an int4, so only
-    // their first argument can be the numeric. A lookup of the argument types
-    // in pg_proc replaces this.
+    // casts to numeric. A float or a text has no implicit cast to numeric, so
+    // no row of mod takes it with a numeric. The scale of `round` and `trunc`
+    // is an int4, so only their first argument can be the numeric. A lookup of
+    // the argument types in pg_proc replaces this.
     let takes_numeric = if name == "mod" {
         args.iter().any(is_numeric)
     } else {
         args.first().is_some_and(is_numeric)
     };
     if !takes_numeric {
-        return FunctionChoice::LeftToTheEngine;
+        return Ok(FunctionChoice::LeftToTheEngine);
+    }
+    if name == "mod" && !args.iter().all(casts_to_numeric) {
+        let names: Vec<String> = args.iter().map(operand_type_name).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        return Err(undefined_function(name, &names));
     }
     let Some(function) = numeric_function_name(name) else {
-        return FunctionChoice::LeftToTheEngine;
+        return Ok(FunctionChoice::LeftToTheEngine);
     };
-    FunctionChoice::Chosen(ChosenFunction {
+    Ok(FunctionChoice::Chosen(ChosenFunction {
         function: Some(function),
         cast_args: vec![],
         cast_result: Some(type_named("numeric")),
-    })
+    }))
 }
 
-/// `sum` of a numeric and `avg` of a numeric or an integer give a numeric.
-fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice {
-    let [arg] = args else {
-        return FunctionChoice::LeftToTheEngine;
-    };
-    let is_numeric = matches!(registered_number(arg), Some("numeric"));
-    let is_integer = match arg {
+/// Whether an argument is a numeric, or casts to one implicitly: an integer,
+/// a decimal literal, or a value whose type comes from where it is used.
+fn casts_to_numeric(arg: &OperandType) -> bool {
+    is_numeric(arg)
+        || is_integer(arg)
+        || matches!(
+            arg,
+            OperandType::Engine {
+                ty: EngineType::Decimal | EngineType::Number,
+                array_dimensions: 0,
+            } | OperandType::StringLiteral(_)
+                | OperandType::Untyped
+                | OperandType::Null
+                | OperandType::Unnamed
+        )
+}
+
+/// Whether an argument is a smallint, an int4 or a bigint.
+fn is_integer(arg: &OperandType) -> bool {
+    match arg {
         OperandType::Engine {
             ty: EngineType::Integer,
             array_dimensions: 0,
@@ -556,8 +575,15 @@ fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice 
                 )
         }
         _ => false,
+    }
+}
+
+/// `sum` of a numeric and `avg` of a numeric or an integer give a numeric.
+fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice {
+    let [arg] = args else {
+        return FunctionChoice::LeftToTheEngine;
     };
-    if !(is_numeric || (name == "avg" && is_integer)) {
+    if !(is_numeric(arg) || (name == "avg" && is_integer(arg))) {
         return FunctionChoice::LeftToTheEngine;
     }
     FunctionChoice::Chosen(ChosenFunction {
