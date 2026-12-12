@@ -5946,7 +5946,7 @@ impl WalFileShared {
         db_file: &Arc<dyn DatabaseStorage>,
     ) -> Result<Arc<RwLock<WalFileShared>>> {
         let snapshot = authority.snapshot();
-        let file = match io.open_file(path, flags, false) {
+        let file = match io.open_file(path, wal_file_open_flags(flags), false) {
             Ok(file) => file,
             Err(LimboError::CompletionError(CompletionError::IOError(
                 std::io::ErrorKind::NotFound,
@@ -6096,7 +6096,7 @@ impl WalFileShared {
         path: &str,
         flags: crate::OpenFlags,
     ) -> Result<OpenSharedWal> {
-        let file = match io.open_file(path, flags, false) {
+        let file = match io.open_file(path, wal_file_open_flags(flags), false) {
             Ok(file) => file,
             Err(LimboError::CompletionError(CompletionError::IOError(
                 std::io::ErrorKind::NotFound,
@@ -6332,6 +6332,18 @@ fn prepared_frames_follow(max_frame: u64, batches: &[PreparedFrames]) -> bool {
         }
     }
     true
+}
+
+/// The flags to open the WAL file with, from the flags of the database file.
+/// `Create` is about the database file only: SQLite creates a missing WAL
+/// file of a writable database also without SQLITE_OPEN_CREATE. A read-only
+/// database does not create it.
+fn wal_file_open_flags(db_flags: crate::OpenFlags) -> crate::OpenFlags {
+    if db_flags.contains(crate::OpenFlags::ReadOnly) {
+        db_flags
+    } else {
+        db_flags | crate::OpenFlags::Create
+    }
 }
 
 #[cfg(test)]

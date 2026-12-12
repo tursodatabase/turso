@@ -194,10 +194,13 @@ extern "C" {
     fn sqlite3_value_free(value: *mut libc::c_void);
     fn sqlite3_context_db_handle(context: *mut libc::c_void) -> *mut libc::c_void;
     fn sqlite3_user_data(context: *mut libc::c_void) -> *mut libc::c_void;
+    fn sqlite3_db_readonly(db: *mut sqlite3, db_name: *const libc::c_char) -> i32;
 }
 
 const SQLITE_OK: i32 = 0;
 const SQLITE_ERROR: i32 = 1;
+const SQLITE_PERM: i32 = 3;
+const SQLITE_READONLY: i32 = 8;
 const SQLITE_MISUSE: i32 = 21;
 const SQLITE_RANGE: i32 = 25;
 const SQLITE_CANTOPEN: i32 = 14;
@@ -218,6 +221,7 @@ const SQLITE3_TEXT: i32 = 3;
 const SQLITE_BLOB: i32 = 4;
 const SQLITE_NULL: i32 = 5;
 const SQLITE_UTF8: i32 = 1;
+const SQLITE_OPEN_READONLY: i32 = 0x00000001;
 const SQLITE_OPEN_READWRITE: i32 = 0x00000002;
 const SQLITE_OPEN_CREATE: i32 = 0x00000004;
 const SQLITE_OPEN_URI: i32 = 0x00000040;
@@ -3621,6 +3625,142 @@ mod tests {
                 "file: URI with path should create a real database file"
             );
         }
+    }
+
+    /// Without SQLITE_OPEN_CREATE, or with the URI mode "rw", opening a
+    /// missing file fails and does not create it.
+    #[test]
+    fn test_open_without_create_does_not_create_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.db");
+        let path_str = path.to_str().unwrap();
+        for (filename, flags) in [
+            (path_str.to_string(), SQLITE_OPEN_READWRITE),
+            (
+                format!("file:{path_str}?mode=rw"),
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+            ),
+        ] {
+            let (rc, db) = open_v2(&filename, flags);
+            assert_eq!(rc, SQLITE_CANTOPEN, "{filename}");
+            unsafe { sqlite3_close(db) };
+            assert!(!path.exists(), "{filename} created the file");
+        }
+    }
+
+    /// SQLITE_OPEN_CREATE is about the database file only. Without it, an
+    /// existing database opens for writing even when it has no -wal file yet.
+    #[test]
+    fn test_open_without_create_opens_existing_database_without_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing.db");
+        let path_str = path.to_str().unwrap();
+        let (rc, db) = open_v2(path_str, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+        assert_eq!(rc, SQLITE_OK);
+        assert_eq!(exec(db, c"CREATE TABLE t(x)"), SQLITE_OK);
+        assert_eq!(unsafe { sqlite3_close(db) }, SQLITE_OK);
+        let wal = dir.path().join("existing.db-wal");
+        if wal.exists() {
+            std::fs::remove_file(&wal).unwrap();
+        }
+
+        let (rc, db) = open_v2(path_str, SQLITE_OPEN_READWRITE);
+        assert_eq!(rc, SQLITE_OK);
+        assert_eq!(exec(db, c"INSERT INTO t VALUES (1)"), SQLITE_OK);
+        assert_eq!(unsafe { sqlite3_close(db) }, SQLITE_OK);
+    }
+
+    /// The open flags must ask for exactly one of read-only, read-write, or
+    /// read-write with create. Other flags are a misuse and create no file.
+    #[test]
+    fn test_open_v2_rejects_flags_without_one_access_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("misuse.db");
+        for flags in [
+            0,
+            SQLITE_OPEN_CREATE,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_CREATE,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+        ] {
+            let (rc, db) = open_v2(path.to_str().unwrap(), flags);
+            assert_eq!(rc, SQLITE_MISUSE, "flags {flags:#x}");
+            unsafe { sqlite3_close(db) };
+            assert!(!path.exists(), "flags {flags:#x} created the file");
+        }
+    }
+
+    /// A URI mode can remove permissions from the open flags, but it cannot
+    /// add them. A later mode cannot undo an earlier one.
+    #[test]
+    fn test_uri_mode_cannot_add_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modes.db");
+        let path_str = path.to_str().unwrap();
+        let (rc, db) = open_v2(path_str, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+        assert_eq!(rc, SQLITE_OK);
+        unsafe { sqlite3_close(db) };
+        for (query, flags) in [
+            ("mode=rwc", SQLITE_OPEN_READWRITE),
+            ("mode=rw", SQLITE_OPEN_READONLY),
+            (
+                "mode=ro&mode=rwc",
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+            ),
+        ] {
+            let (rc, db) = open_v2(&format!("file:{path_str}?{query}"), flags | SQLITE_OPEN_URI);
+            assert_eq!(rc, SQLITE_PERM, "{query}");
+            unsafe { sqlite3_close(db) };
+        }
+    }
+
+    /// A connection that is opened read-only cannot write, also when a
+    /// writable connection of the same process has the database open. It
+    /// can read, use the temp database and run BEGIN IMMEDIATE.
+    #[test]
+    fn test_read_only_open_next_to_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        let path_str = path.to_str().unwrap();
+        let (rc, writer) = open_v2(path_str, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+        assert_eq!(rc, SQLITE_OK);
+        assert_eq!(exec(writer, c"CREATE TABLE t(a)"), SQLITE_OK);
+        for (filename, flags) in [
+            (path_str.to_string(), SQLITE_OPEN_READONLY),
+            (
+                format!("file:{path_str}?mode=ro"),
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+            ),
+        ] {
+            let (rc, reader) = open_v2(&filename, flags);
+            assert_eq!(rc, SQLITE_OK, "{filename}");
+            unsafe {
+                assert_eq!(sqlite3_db_readonly(reader, c"main".as_ptr()), 1);
+                assert_eq!(sqlite3_db_readonly(writer, c"main".as_ptr()), 0);
+            }
+            assert_eq!(exec(reader, c"SELECT * FROM t"), SQLITE_OK);
+            assert_eq!(exec(reader, c"INSERT INTO t VALUES (1)"), SQLITE_READONLY);
+            assert_eq!(exec(reader, c"CREATE TABLE u(a)"), SQLITE_READONLY);
+            assert_eq!(exec(reader, c"CREATE TEMP TABLE z(a)"), SQLITE_OK);
+            assert_eq!(exec(reader, c"INSERT INTO z VALUES (1)"), SQLITE_OK);
+            assert_eq!(exec(reader, c"BEGIN IMMEDIATE"), SQLITE_OK);
+            assert_eq!(exec(reader, c"INSERT INTO t VALUES (1)"), SQLITE_READONLY);
+            assert_eq!(exec(reader, c"COMMIT"), SQLITE_OK);
+            unsafe { assert_eq!(sqlite3_close(reader), SQLITE_OK) };
+        }
+        assert_eq!(exec(writer, c"INSERT INTO t VALUES (1)"), SQLITE_OK);
+        unsafe { assert_eq!(sqlite3_close(writer), SQLITE_OK) };
+    }
+
+    fn open_v2(filename: &str, flags: i32) -> (i32, *mut sqlite3) {
+        let filename = std::ffi::CString::new(filename).unwrap();
+        let mut db = ptr::null_mut();
+        let rc = unsafe { sqlite3_open_v2(filename.as_ptr(), &mut db, flags, ptr::null()) };
+        (rc, db)
+    }
+
+    fn exec(db: *mut sqlite3, sql: &std::ffi::CStr) -> i32 {
+        unsafe { sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()) }
     }
 
     #[test]

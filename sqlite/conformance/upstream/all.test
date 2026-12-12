@@ -421,7 +421,7 @@ set test_files {
   numcast              fail
   numindex1            pass
   offset1              pass
-  openv2               fail
+  openv2               pass
   orderby1             fail
   orderby2             pass
   orderby3             pass

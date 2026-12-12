@@ -36,6 +36,8 @@ The BEGIN statement starts a new explicit transaction. While a transaction is op
 
 If no type is specified, the transaction defaults to `DEFERRED`.
 
+On a read-only database, `IMMEDIATE` and `EXCLUSIVE` start a read transaction, as in SQLite. `BEGIN` succeeds, and a write in the transaction returns an error.
+
 ```sql
 -- Start a deferred transaction (default)
 BEGIN;
