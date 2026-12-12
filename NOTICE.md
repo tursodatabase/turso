@@ -164,3 +164,18 @@ The PostgreSQL frontend depends on Ryū, distributed by its authors:
 
 * License: licenses/ryu-boost-license.md (Boost Software License 1.0)
 * Homepage: https://github.com/dtolnay/ryu
+
+The PostgreSQL frontend uses prost 0.13.5 and prost-derive 0.13.5 from the
+tursodatabase/prost fork, which is a fork of tokio-rs/prost with local changes
+on its turso-main branch. The prost authors and the Tokio contributors wrote
+the crates:
+
+* License: licenses/prost-apache-license.md (Apache License v2.0)
+* Homepage: https://github.com/tokio-rs/prost
+
+This project depends on stacker, distributed by Alex Crichton and the
+rust-lang project, to read how much stack a thread has left:
+
+* License: licenses/stacker-apache-license.md (Apache License v2.0)
+* License: licenses/stacker-mit-license.md (MIT License)
+* Homepage: https://github.com/rust-lang/stacker

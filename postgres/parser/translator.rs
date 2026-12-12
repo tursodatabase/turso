@@ -136,6 +136,11 @@ pub struct PostgreSQLTranslator {
     /// Whether the translator refuses a UNIQUE constraint that names a column
     /// twice.
     refuses_repeated_unique_column: bool,
+    /// The number of expressions that enclose the expression being translated.
+    expr_depth: std::cell::Cell<usize>,
+    /// The stack reserve of the translation, which the first check of the
+    /// stack sets. See [`PostgreSQLTranslator::check_stack_depth`].
+    stack_reserve: std::cell::Cell<Option<usize>>,
 }
 
 impl PostgreSQLTranslator {
@@ -341,6 +346,7 @@ impl PostgreSQLTranslator {
         &self,
         parse_result: &ParseResult,
     ) -> Result<TranslateResult, ParseError> {
+        self.stack_reserve.set(None);
         let nodes = parse_result.protobuf.nodes();
         let Some(node) = nodes.first() else {
             return Err(ParseError::sqlstate(
@@ -2437,7 +2443,7 @@ impl PostgreSQLTranslator {
             .into_clause
             .as_ref()
             .expect("caller checked into_clause");
-        let mut inner = select.clone();
+        let mut inner = crate::copy_parse_tree(select)?;
         inner.into_clause = None;
         self.translate_ctas_table(into_clause, &inner, false)
     }
@@ -2798,6 +2804,7 @@ impl PostgreSQLTranslator {
         &self,
         select: &pg_query::protobuf::SelectStmt,
     ) -> Result<ast::Select, ParseError> {
+        self.check_stack_depth()?;
         // Top-level SELECT INTO is intercepted (and its IntoClause stripped)
         // before translation, so an INTO seen here is in a nested position,
         // which PG rejects during parse analysis.
@@ -3763,6 +3770,9 @@ impl PostgreSQLTranslator {
         join_expr: &pg_query::protobuf::JoinExpr,
         joins: &mut Vec<ast::JoinedSelectTable>,
     ) -> Result<ast::SelectTable, ParseError> {
+        // A chain of joins is a tree with one level for each join, and this
+        // function recurses one time for each level.
+        self.check_stack_depth()?;
         if join_expr.alias.is_some() {
             return Err(
                 ParseError::not_supported("an alias on a parenthesized JOIN")
@@ -3952,6 +3962,15 @@ impl PostgreSQLTranslator {
     }
 
     fn translate_expr(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
+        let _depth = ExprDepthGuard::enter(&self.expr_depth)?;
+        self.check_stack_depth()?;
+        self.translate_expr_node(node)
+    }
+
+    fn translate_expr_node(
+        &self,
+        node: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
         match &node.node {
             Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) => {
                 self.translate_column_ref(col_ref)
@@ -5382,7 +5401,7 @@ impl PostgreSQLTranslator {
         // FIXME(pg-catalog): The body is cast to the return type with an explicit cast, so a body of another type is accepted: `RETURNS int AS 'SELECT ''abc''::text'` is created, and a call fails when the text is not a number. PostgreSQL's check_sql_fn_retval accepts the body only when its type is the return type or has an implicit or assignment cast to it (pg_cast.castcontext 'i' or 'a'), and fails with 42P13 "return type mismatch" otherwise; there is no such cast from text to integer. An expression tree that carries PostgreSQL types, with the casts of pg_cast, replaces the explicit cast.
         self.translate_expr(&pg_query::protobuf::Node {
             node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
-                arg: Some(Box::new(value.clone())),
+                arg: Some(Box::new(crate::copy_parse_tree(value)?)),
                 type_name: Some(return_type.clone()),
                 location: -1,
             }))),
@@ -6047,7 +6066,7 @@ impl PostgreSQLTranslator {
             })),
             ..Default::default()
         };
-        let mut select = select.clone();
+        let mut select = crate::copy_parse_tree(select)?;
         select.target_list.push(pg_query::protobuf::Node {
             node: Some(Node::ResTarget(Box::new(target))),
         });
@@ -8089,8 +8108,10 @@ fn recursive_cte_error(cte: &pg_query::protobuf::CommonTableExpr) -> Option<Pars
     let pg_query::NodeEnum::SelectStmt(select) = query else {
         return None;
     };
-    if !refers_to_cte(query, &cte.ctename) {
-        return None;
+    match refers_to_cte(query, &cte.ctename) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return Some(error),
     }
     if select.op() != pg_query::protobuf::SetOperation::SetopUnion {
         return Some(ParseError::sqlstate(SQLSTATE_INVALID_RECURSION, format!(
@@ -8120,8 +8141,9 @@ fn recursive_cte_error(cte: &pg_query::protobuf::CommonTableExpr) -> Option<Pars
 /// Whether `query` names the CTE `cte_name` as an unqualified table, outside
 /// the part of `query` where a WITH inside it gives the name to a CTE of its
 /// own. A WITH RECURSIVE gives the name to all of its CTEs and its main query;
-/// a WITH gives it to the CTEs after that CTE and to its main query.
-fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> bool {
+/// a WITH gives it to the CTEs after that CTE and to its main query. An error
+/// when `query` is too deep to copy.
+fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> Result<bool, ParseError> {
     // A node is found again in a copy by its location in the query text.
     let references = |node: &pg_query::NodeEnum| -> Vec<i32> {
         node.nodes()
@@ -8156,14 +8178,16 @@ fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> bool {
             .flat_map(&references)
             .collect();
         shadowed.extend(
-            references(&pg_query::NodeEnum::SelectStmt(Box::new(select.clone())))
-                .into_iter()
-                .filter(|location| !outer.contains(location)),
+            references(&pg_query::NodeEnum::SelectStmt(Box::new(
+                crate::copy_parse_tree(select)?,
+            )))
+            .into_iter()
+            .filter(|location| !outer.contains(location)),
         );
     }
-    references(query)
+    Ok(references(query)
         .iter()
-        .any(|location| !shadowed.contains(location))
+        .any(|location| !shadowed.contains(location)))
 }
 
 /// The names that a FROM item, a join or a CTE gives to its rows. For a
@@ -9103,15 +9127,18 @@ fn validate_generated_columns<'a>(
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::ConstrType;
 
-    let constraints_of = |col: &'_ pg_query::protobuf::ColumnDef| {
+    // The constraints are borrowed, not cloned: Clone recurses one time for
+    // each level of an expression in a constraint, and it does not check the
+    // stack.
+    fn constraints_of(col: &pg_query::protobuf::ColumnDef) -> Vec<&pg_query::protobuf::Constraint> {
         col.constraints
             .iter()
             .filter_map(|c| match &c.node {
-                Some(Node::Constraint(c)) => Some(c.as_ref().clone()),
+                Some(Node::Constraint(c)) => Some(c.as_ref()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-    };
+            .collect()
+    }
     let is_generated = |c: &pg_query::protobuf::Constraint| {
         ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrGenerated)
     };
@@ -9138,13 +9165,13 @@ fn validate_generated_columns<'a>(
                 table
                     .columns
                     .push((col.colname.as_str(), col.type_name.as_ref()));
-                if constraints_of(col).iter().any(is_generated) {
+                if constraints_of(col).into_iter().any(is_generated) {
                     table.generated_columns.push(col.colname.as_str());
                 }
             }
             Some(Node::Constraint(c)) => {
                 if ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrForeign) {
-                    table_foreign_keys.push(c.as_ref().clone());
+                    table_foreign_keys.push(c.as_ref());
                 }
             }
             _ => table.has_all_columns = false,
@@ -10328,9 +10355,8 @@ fn create_schema_elements(
     let mut elements = elements
         .iter()
         .map(|element| {
-            let mut element = element
+            let mut element = crate::copy_parse_tree(element)?
                 .node
-                .clone()
                 .expect("CREATE SCHEMA elements are statements");
             let (order, relation) = match &mut element {
                 NodeEnum::CreateSeqStmt(stmt) => (0, stmt.sequence.as_mut()),
@@ -10351,8 +10377,7 @@ fn create_schema_elements(
                         )));
                 }
             }
-            let sql = element
-                .deparse(pg_query::DeparseOptions::default())
+            let sql = crate::deparse_statement(element)
                 .map_err(|e| ParseError::sqlstate(SQLSTATE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
             Ok((order, sql))
         })
@@ -12640,6 +12665,55 @@ fn is_default_collation(collname: &[pg_query::protobuf::Node]) -> bool {
         return false;
     };
     unqualified_name(&names, is_pg_catalog).is_some_and(|name| name.eq_ignore_ascii_case("default"))
+}
+
+/// Counts one more level of nested expression until it is dropped.
+struct ExprDepthGuard<'a> {
+    depth: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> ExprDepthGuard<'a> {
+    /// Refuses an expression deeper than [`turso_ast::MAX_EXPR_DEPTH`], as
+    /// the SQLite parser does, because the planner recurses over expressions
+    /// without a check. PostgreSQL accepts deeper expressions and stops only
+    /// at its stack limit, with the same error.
+    fn enter(depth: &'a std::cell::Cell<usize>) -> Result<Self, ParseError> {
+        if depth.get() >= turso_ast::MAX_EXPR_DEPTH {
+            return Err(crate::stack_depth_limit_exceeded());
+        }
+        depth.set(depth.get() + 1);
+        Ok(Self { depth })
+    }
+}
+
+impl Drop for ExprDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.depth.get() - 1);
+    }
+}
+
+impl PostgreSQLTranslator {
+    /// Refuses to translate deeper when the stack is almost used, as
+    /// PostgreSQL does with `check_stack_depth()`. The first check of a
+    /// translation sets the reserve that [turso_ast::stack_reserve] gives,
+    /// the same rule as the check of core.
+    fn check_stack_depth(&self) -> Result<(), ParseError> {
+        // When the stack is not known, stack_reserve gives None, and the check
+        // passes.
+        let Some((left, reserve_from_here)) = stacker::remaining_stack()
+            .and_then(|left| turso_ast::stack_reserve(left).map(|reserve| (left, reserve)))
+        else {
+            return Ok(());
+        };
+        let reserve = self.stack_reserve.get().unwrap_or_else(|| {
+            self.stack_reserve.set(Some(reserve_from_here));
+            reserve_from_here
+        });
+        if left < reserve {
+            return Err(crate::stack_depth_limit_exceeded());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

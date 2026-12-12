@@ -114,6 +114,7 @@ use crate::{
 };
 pub use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use schema::Schema;
+pub use stack::STACK_DEPTH_LIMIT_EXCEEDED;
 use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
