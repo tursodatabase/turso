@@ -11,6 +11,9 @@
 //! To add a function, add its rows of `pg_proc` to `PROCS`, implement the
 //! `prosrc` of each row, and add each to `RESOLVED_SOURCES`.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
 /// A row of `pg_proc`. A type is the `oid` of its `pg_type` row.
 pub(crate) struct Proc {
     pub oid: i64,
@@ -464,24 +467,60 @@ pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &[
     "to_timestamp",
 ];
 
+/// The rows of `PROCS` by each key that the frontend looks them up by.
+struct ProcIndex {
+    by_oid: HashMap<i64, &'static Proc>,
+    by_name: HashMap<&'static str, Vec<&'static Proc>>,
+    by_source: HashMap<&'static str, Vec<&'static Proc>>,
+}
+
+static INDEX: LazyLock<ProcIndex> = LazyLock::new(|| {
+    let mut index = ProcIndex {
+        by_oid: HashMap::new(),
+        by_name: HashMap::new(),
+        by_source: HashMap::new(),
+    };
+    for proc in PROCS {
+        let earlier = index.by_oid.insert(proc.oid, proc);
+        assert!(earlier.is_none(), "two rows have the oid {}", proc.oid);
+        index.by_name.entry(proc.name).or_default().push(proc);
+        index.by_source.entry(proc.source).or_default().push(proc);
+    }
+    index
+});
+
+/// The row of `PROCS` with the `oid`.
+pub(crate) fn proc_with_oid(oid: i64) -> Option<&'static Proc> {
+    INDEX.by_oid.get(&oid).copied()
+}
+
+/// The rows of `PROCS` with the `proname` `name`, in the order of `PROCS`.
+pub(crate) fn procs_named(name: &str) -> &'static [&'static Proc] {
+    INDEX.by_name.get(name).map_or(&[], Vec::as_slice)
+}
+
+/// The rows of `PROCS` with the `prosrc` `source`, in the order of `PROCS`.
+pub(crate) fn procs_with_source(source: &str) -> &'static [&'static Proc] {
+    INDEX.by_source.get(source).map_or(&[], Vec::as_slice)
+}
+
 /// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
 /// any row of `pg_proc`, so that PostgreSQL has no function of that name.
 pub(crate) fn is_internal_name(name: &str) -> bool {
-    static NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
-        std::sync::LazyLock::new(|| {
-            turso_pg_catalog::PG_PROC
-                .iter()
-                .map(|row| row.proname)
-                .collect()
-        });
-    PROCS.iter().any(|proc| proc.source == name) && !NAMES.contains(name)
+    static NAMES: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| {
+        turso_pg_catalog::PG_PROC
+            .iter()
+            .map(|row| row.proname)
+            .collect()
+    });
+    !procs_with_source(name).is_empty() && !NAMES.contains(name)
 }
 
 /// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.
 pub(crate) fn is_resolved(name: &str) -> bool {
-    let mut rows = PROCS.iter().filter(|proc| proc.name == name).peekable();
-    rows.peek().is_some()
-        && rows.all(|proc| {
+    let rows = procs_named(name);
+    !rows.is_empty()
+        && rows.iter().all(|proc| {
             RESOLVED_SOURCES.contains(&proc.source)
                 || crate::proc_functions::proc_function(proc.source).is_some()
         })
@@ -490,9 +529,9 @@ pub(crate) fn is_resolved(name: &str) -> bool {
 /// Whether the function `name` has a row in `PROCS` whose implementation is a
 /// native function of the frontend.
 pub(crate) fn is_native(name: &str) -> bool {
-    PROCS
+    procs_named(&name.to_ascii_lowercase())
         .iter()
-        .any(|proc| proc.name.eq_ignore_ascii_case(name) && NATIVE_SOURCES.contains(&proc.source))
+        .any(|proc| NATIVE_SOURCES.contains(&proc.source))
 }
 
 pub(crate) const PG_CATALOG: turso_pg_catalog::Oid = turso_pg_catalog::PG_CATALOG_NAMESPACE;

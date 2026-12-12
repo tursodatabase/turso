@@ -13,7 +13,7 @@ use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
-use crate::procs::PROCS;
+use crate::procs::procs_named;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
@@ -156,7 +156,7 @@ pub(crate) fn choose_function(
     if let Some(choice) = crate::function_resolution::choose(&name, &args)? {
         return Ok(choice);
     }
-    if PROCS.iter().any(|row| row.name == name) {
+    if !procs_named(&name).is_empty() {
         check_arguments_that_never_cast(&name, &args)?;
     }
     // `numeric(numeric, int4)` gives a numeric.
@@ -425,9 +425,10 @@ fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<(
     if oids.iter().all(Option::is_none) {
         return Ok(());
     }
-    let mut same_arity = PROCS
+    let mut same_arity = procs_named(name)
         .iter()
-        .filter(|row| row.name == name && row.arg_types.len() == args.len())
+        .copied()
+        .filter(|row| row.arg_types.len() == args.len())
         .peekable();
     if same_arity.peek().is_none() {
         return Ok(());
