@@ -72,8 +72,9 @@ that reads it gets an error, `ALTER TABLE` gets the error of the limit, and
 
 The PostgreSQL frontend applies the limit on the depth of an expression too.
 It gives SQLSTATE `54001` and the message `stack depth limit exceeded` for
-that limit and for the stack, as PostgreSQL does for a statement that is too
-deep for its stack. PostgreSQL has no fixed limit: with its default
+that limit and for stack limits during parsing, translation, and planning.
+If the parser reaches the limit while splitting a batch, no statement in
+the batch runs. PostgreSQL has no fixed limit. With its default
 `max_stack_depth`, it accepts about 1900 nested scalar subqueries on arm64
 and about 2000 on x86-64.
 

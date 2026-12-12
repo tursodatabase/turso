@@ -265,12 +265,12 @@ fn parse_error(error: pg_query::Error) -> ParseError {
 /// the vendored prost checks it when it reads the tree.
 pub(crate) fn is_stack_depth_error(error: &pg_query::Error) -> bool {
     match error {
-        // libpg_query refuses to write a tree deeper than 10000 messages
-        // (PG_QUERY_PROTOBUF_MAX_DEPTH). On a thread with a large stack, this
-        // limit stops a deep statement before the stack check does.
-        pg_query::Error::Parse(message) => {
+        // Splitting and parsing both use the grammar. Its stack can hit
+        // the Bison limit before libpg_query starts to serialize the tree.
+        pg_query::Error::Parse(message) | pg_query::Error::Split(message) => {
             message == "stack depth limit exceeded"
                 || message == "parse tree is nested too deeply to serialize to protobuf"
+                || message.starts_with("memory exhausted at or near ")
         }
         // The message of a prost error ends with the description of the error.
         pg_query::Error::Decode(error) => {
@@ -336,7 +336,7 @@ fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
 /// FUNCTION do not end the statement. Text with a syntax error is an error,
 /// because PostgreSQL runs none of the statements in it.
 pub fn split_statements(sql: &str) -> Result<Vec<String>, ParseError> {
-    let parts = pg_query::split_with_parser(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
+    let parts = pg_query::split_with_parser(sql).map_err(parse_error)?;
     Ok(parts
         .into_iter()
         .map(|s| s.trim().to_string())
