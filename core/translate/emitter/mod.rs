@@ -532,15 +532,17 @@ impl<'a> Resolver<'a> {
     /// Counts one more level of nested query until the returned guard is
     /// dropped. The planner and the code generator recurse one time for each
     /// level, so the depth is bounded by [ast::MAX_QUERY_DEPTH], as in
-    /// the parser.
+    /// the parser, and by the stack that is left.
     pub(crate) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
         let depth = self.query_nesting_depth.get();
         if depth > ast::MAX_QUERY_DEPTH {
             return Err(query_nested_too_deeply_error());
         }
+        let stack = crate::stack::check_stack_depth()?;
         self.query_nesting_depth.set(depth + 1);
         Ok(NestedQueryGuard {
             depth: &self.query_nesting_depth,
+            _stack: stack,
         })
     }
 
@@ -909,6 +911,9 @@ impl<'a> Resolver<'a> {
 /// planner leaves the nested query.
 pub(crate) struct NestedQueryGuard<'r> {
     depth: &'r Cell<usize>,
+    /// Keeps the reserve of the stack check while the planner is in the
+    /// nested query.
+    _stack: crate::stack::StackCheckGuard,
 }
 
 impl Drop for NestedQueryGuard<'_> {

@@ -68,7 +68,6 @@ members = [
     "testing/sqltest-pg",
     "testing/synctest"
 ]
-
 default-members = [
     "ast",
     "bindings/java",
@@ -208,6 +207,13 @@ windows-sys = "0.61.2"
 # Multi threading testing
 loom = { version = "0.7" }
 shuttle = { version = "0.8.1" }
+
+# pg_query decodes its parse trees with prost 0.13. The PostgreSQL frontend
+# uses prost and prost-derive 0.13.5 from the tursodatabase/prost fork, whose
+# turso-main branch decodes deeply nested parse trees in less stack.
+[patch.crates-io]
+prost = { git = "https://github.com/tursodatabase/prost", rev = "1709196c6ed25847fbd1d625def005d047fad35f" }
+prost-derive = { git = "https://github.com/tursodatabase/prost", rev = "1709196c6ed25847fbd1d625def005d047fad35f" }
 
 # Proc macros run inside rustc each time that a crate that uses them compiles.
 # For example, #[turso_macros::test] runs on more than 800 functions in each

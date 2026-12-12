@@ -21,6 +21,41 @@ pub fn query_nested_too_deeply_message() -> String {
     format!("Query is nested too deeply (maximum depth {MAX_QUERY_DEPTH})")
 }
 
+/// Maximum nesting depth of expressions, our equivalent of SQLite's
+/// `SQLITE_MAX_EXPR_DEPTH` (default 1000). Kept lower because our recursive
+/// translator/optimizer uses larger stack frames per nesting level, so a
+/// 1000-deep tree still overflows a default 8 MiB thread stack in debug builds.
+/// The planner, the optimizer and the code generator recurse over expressions
+/// without a check, so each frontend refuses an expression that is deeper.
+pub const MAX_EXPR_DEPTH: usize = 100;
+
+/// The largest stack reserve of a statement. On the 2 MiB stack of a server
+/// worker, the planner and the translator stop when less stack than this is
+/// left.
+pub const STACK_RESERVE: usize = 256 * 1024;
+
+/// The stack reserve of a statement that starts when stacker reads `left`
+/// bytes of stack left: [`STACK_RESERVE`], or a quarter of `left` if that is
+/// less. The checks of the stack in core and in the PostgreSQL translator use
+/// this rule.
+///
+/// A fixed reserve refuses every statement on a thread whose whole stack is
+/// smaller than the reserve. A reserve of a half refused statements that used
+/// between a half and three quarters of a small stack, and that ran without
+/// the check. A quarter stopped the same overflows in the measurements, so a
+/// statement can use three quarters of a small stack, such as the 128 KiB
+/// default stack of musl.
+///
+/// Returns None when `left` is 0, and the check then passes. stacker reads
+/// the bounds of the thread's own stack. Code that runs on a different stack,
+/// such as a shuttle task, reads 0 because stacker clips a stack pointer below
+/// these bounds to 0. On the thread's own stack the reading cannot be 0,
+/// because the guard page stops the thread first. Thus a reading of 0 means
+/// that the stack is not known.
+pub fn stack_reserve(left: usize) -> Option<usize> {
+    (left != 0).then(|| STACK_RESERVE.min(left / 4))
+}
+
 /// `?` or `$` Prepared statement arg placeholder(s)
 #[derive(Default)]
 pub struct ParameterInfo {
@@ -3013,4 +3048,19 @@ pub enum FrameExclude {
     Group,
     /// `TIES`
     Ties,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_reserve_is_a_quarter_of_a_small_stack() {
+        assert_eq!(stack_reserve(2 << 20), Some(STACK_RESERVE));
+        assert_eq!(stack_reserve(1 << 20), Some(STACK_RESERVE));
+        assert_eq!(stack_reserve(512 << 10), Some(128 << 10));
+        assert_eq!(stack_reserve(160 << 10), Some(40 << 10));
+        assert_eq!(stack_reserve(3), Some(0));
+        assert_eq!(stack_reserve(0), None);
+    }
 }

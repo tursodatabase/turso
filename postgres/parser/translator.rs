@@ -77,6 +77,15 @@ pub struct SerialSequence {
     pub options: SequenceOptions,
 }
 
+/// Only a top-level SELECT INTO can supply the new table. Only EXISTS
+/// can have a SELECT with an empty target list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectContext {
+    Ordinary,
+    Into,
+    Exists,
+}
+
 /// Whether a schema, by name, has a relation of a name.
 type RelationNameCheck = Box<dyn Fn(&str, &str) -> bool>;
 
@@ -136,6 +145,11 @@ pub struct PostgreSQLTranslator {
     /// Whether the translator refuses a UNIQUE constraint that names a column
     /// twice.
     refuses_repeated_unique_column: bool,
+    /// The number of expressions that enclose the expression being translated.
+    expr_depth: std::cell::Cell<usize>,
+    /// The stack reserve of the translation, which the first check of the
+    /// stack sets. See [`PostgreSQLTranslator::check_stack_depth`].
+    stack_reserve: std::cell::Cell<Option<usize>>,
 }
 
 impl PostgreSQLTranslator {
@@ -341,6 +355,7 @@ impl PostgreSQLTranslator {
         &self,
         parse_result: &ParseResult,
     ) -> Result<TranslateResult, ParseError> {
+        self.stack_reserve.set(None);
         let nodes = parse_result.protobuf.nodes();
         let Some(node) = nodes.first() else {
             return Err(ParseError::sqlstate(
@@ -375,10 +390,10 @@ impl PostgreSQLTranslator {
             NodeRef::SelectStmt(select) => {
                 // Top-level SELECT ... INTO is PG's legacy spelling of
                 // CREATE TABLE AS.
-                if select.into_clause.is_some() {
-                    self.translate_select_into(select)?
+                if let Some(into) = &select.into_clause {
+                    self.translate_ctas_table(into, select, false, SelectContext::Into)?
                 } else {
-                    let select_ast = self.translate_select(select)?;
+                    let select_ast = self.translate_select(select, SelectContext::Ordinary)?;
                     ast::Stmt::Select(select_ast)
                 }
             }
@@ -2344,7 +2359,12 @@ impl PostgreSQLTranslator {
         };
 
         if objtype == ObjectType::ObjectTable {
-            return self.translate_ctas_table(into_clause, select_stmt, ctas.if_not_exists);
+            return self.translate_ctas_table(
+                into_clause,
+                select_stmt,
+                ctas.if_not_exists,
+                SelectContext::Ordinary,
+            );
         }
 
         let relation = into_clause.rel.as_ref().ok_or_else(|| {
@@ -2372,7 +2392,7 @@ impl PostgreSQLTranslator {
             })
             .collect();
 
-        let select = self.translate_select(select_stmt)?;
+        let select = self.translate_select(select_stmt, SelectContext::Ordinary)?;
 
         Ok(ast::Stmt::CreateMaterializedView {
             if_not_exists: ctas.if_not_exists,
@@ -2383,12 +2403,13 @@ impl PostgreSQLTranslator {
     }
 
     /// Translate CREATE TABLE AS / SELECT INTO into Turso's
-    /// `CREATE TABLE ... AS SELECT`. The new table's schema is derived from
+    /// `CREATE TABLE ... AS SELECT`.
     fn translate_ctas_table(
         &self,
         into_clause: &pg_query::protobuf::IntoClause,
         select_stmt: &pg_query::protobuf::SelectStmt,
         if_not_exists: bool,
+        context: SelectContext,
     ) -> Result<ast::Stmt, ParseError> {
         let relation = into_clause
             .rel
@@ -2407,7 +2428,7 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        let mut select = self.translate_select(select_stmt)?;
+        let mut select = self.translate_select(select_stmt, context)?;
 
         // WITH NO DATA: create the table from the SELECT's shape without
         // copying rows. LIMIT 0 keeps schema derivation intact while
@@ -2425,21 +2446,6 @@ impl PostgreSQLTranslator {
             tbl_name,
             body: ast::CreateTableBody::AsSelect(select),
         })
-    }
-
-    /// Translate top-level `SELECT ... INTO table FROM ...`, which PG parses
-    /// as a SelectStmt carrying an IntoClause and treats as CREATE TABLE AS.
-    fn translate_select_into(
-        &self,
-        select: &pg_query::protobuf::SelectStmt,
-    ) -> Result<ast::Stmt, ParseError> {
-        let into_clause = select
-            .into_clause
-            .as_ref()
-            .expect("caller checked into_clause");
-        let mut inner = select.clone();
-        inner.into_clause = None;
-        self.translate_ctas_table(into_clause, &inner, false)
     }
 
     fn translate_insert(
@@ -2575,7 +2581,7 @@ impl PostgreSQLTranslator {
             }
         } else {
             // INSERT ... SELECT
-            let select = self.translate_select(select_stmt)?;
+            let select = self.translate_select(select_stmt, SelectContext::Ordinary)?;
             (ast::InsertBody::Select(select, upsert), columns)
         };
 
@@ -2797,11 +2803,10 @@ impl PostgreSQLTranslator {
     fn translate_select(
         &self,
         select: &pg_query::protobuf::SelectStmt,
+        context: SelectContext,
     ) -> Result<ast::Select, ParseError> {
-        // Top-level SELECT INTO is intercepted (and its IntoClause stripped)
-        // before translation, so an INTO seen here is in a nested position,
-        // which PG rejects during parse analysis.
-        if select.into_clause.is_some() {
+        self.check_stack_depth()?;
+        if context != SelectContext::Into && select.into_clause.is_some() {
             return Err(ParseError::syntax_error(
                 "SELECT ... INTO is not allowed here",
             ));
@@ -2863,14 +2868,22 @@ impl PostgreSQLTranslator {
         };
 
         let target_list = &select.target_list;
-        if target_list.is_empty() {
+        let result_columns = if !target_list.is_empty() {
+            self.translate_target_list(target_list)?
+        } else if context == SelectContext::Exists {
+            // EXISTS needs only the presence of a row. Give the engine a
+            // column without copying the subquery to change its target list.
+            reject_positions_in_empty_select_list(select)?;
+            vec![ast::ResultColumn::Expr(
+                Box::new(ast::Expr::Literal(ast::Literal::Numeric("1".into()))),
+                Some(ast::As::ImplicitColumnName(exact_name("?column?"))),
+            )]
+        } else {
             return Err(ParseError::sqlstate(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 "SELECT requires at least one column or expression".to_string(),
             ));
-        }
-
-        let result_columns = self.translate_target_list(target_list)?;
+        };
 
         let where_clause = if let Some(where_clause) = &select.where_clause {
             Some(self.translate_expr(where_clause)?)
@@ -3036,7 +3049,7 @@ impl PostgreSQLTranslator {
             columns: vec![ast::ResultColumn::Star],
             from: Some(ast::FromClause {
                 select: Box::new(ast::SelectTable::Select {
-                    select: self.translate_select(stmt)?,
+                    select: self.translate_select(stmt, SelectContext::Ordinary)?,
                     alias: None,
                     lateral: false,
                 }),
@@ -3278,7 +3291,7 @@ impl PostgreSQLTranslator {
                 ));
             }
         };
-        let mut select = self.translate_select(select_stmt)?;
+        let mut select = self.translate_select(select_stmt, SelectContext::Ordinary)?;
         if let Some(alias) = &range_sub.alias {
             rename_result_columns(&mut select, &alias.aliasname, alias_column_names(alias)?)?;
         }
@@ -3763,6 +3776,9 @@ impl PostgreSQLTranslator {
         join_expr: &pg_query::protobuf::JoinExpr,
         joins: &mut Vec<ast::JoinedSelectTable>,
     ) -> Result<ast::SelectTable, ParseError> {
+        // A chain of joins is a tree with one level for each join, and this
+        // function recurses one time for each level.
+        self.check_stack_depth()?;
         if join_expr.alias.is_some() {
             return Err(
                 ParseError::not_supported("an alias on a parenthesized JOIN")
@@ -3878,7 +3894,7 @@ impl PostgreSQLTranslator {
         &self,
         target_list: &[pg_query::protobuf::Node],
     ) -> Result<Vec<ast::ResultColumn>, ParseError> {
-        let mut result_columns = Vec::new();
+        let mut result_columns = Vec::with_capacity(target_list.len());
 
         for target in target_list {
             match &target.node {
@@ -3952,6 +3968,15 @@ impl PostgreSQLTranslator {
     }
 
     fn translate_expr(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
+        let _depth = ExprDepthGuard::enter(&self.expr_depth)?;
+        self.check_stack_depth()?;
+        self.translate_expr_node(node)
+    }
+
+    fn translate_expr_node(
+        &self,
+        node: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
         match &node.node {
             Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) => {
                 self.translate_column_ref(col_ref)
@@ -5335,11 +5360,11 @@ impl PostgreSQLTranslator {
         let unsupported = || {
             ParseError::not_supported("a function body that is not one SELECT of one expression")
         };
-        let parse_result = crate::parse(source)?;
-        let [statement] = parse_result.protobuf.stmts.as_slice() else {
+        let mut parse_result = crate::parse(source)?;
+        let [statement] = parse_result.protobuf.stmts.as_mut_slice() else {
             return Err(unsupported());
         };
-        let Some(Node::SelectStmt(select)) = statement.stmt.as_ref().and_then(|s| s.node.as_ref())
+        let Some(Node::SelectStmt(select)) = statement.stmt.as_mut().and_then(|s| s.node.as_mut())
         else {
             return Err(unsupported());
         };
@@ -5360,16 +5385,16 @@ impl PostgreSQLTranslator {
         if has_other_clauses {
             return Err(unsupported());
         }
-        let [target] = select.target_list.as_slice() else {
+        let [target] = select.target_list.as_mut_slice() else {
             return Err(unsupported());
         };
         if is_bare_star(target) {
             return Err(unsupported());
         }
-        let Some(Node::ResTarget(target)) = &target.node else {
+        let Some(Node::ResTarget(target)) = &mut target.node else {
             return Err(unsupported());
         };
-        let value = target.val.as_deref().ok_or_else(unsupported)?;
+        let value = target.val.take().ok_or_else(unsupported)?;
         // A body that already ends in a cast to the return type needs no
         // second one.
         let is_cast_to_return_type = matches!(
@@ -5377,12 +5402,12 @@ impl PostgreSQLTranslator {
             Some(Node::TypeCast(cast)) if cast.type_name.as_ref() == Some(return_type)
         );
         if is_cast_to_return_type {
-            return self.translate_expr(value);
+            return self.translate_expr(&value);
         }
         // FIXME(pg-catalog): The body is cast to the return type with an explicit cast, so a body of another type is accepted: `RETURNS int AS 'SELECT ''abc''::text'` is created, and a call fails when the text is not a number. PostgreSQL's check_sql_fn_retval accepts the body only when its type is the return type or has an implicit or assignment cast to it (pg_cast.castcontext 'i' or 'a'), and fails with 42P13 "return type mismatch" otherwise; there is no such cast from text to integer. An expression tree that carries PostgreSQL types, with the casts of pg_cast, replaces the explicit cast.
         self.translate_expr(&pg_query::protobuf::Node {
             node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
-                arg: Some(Box::new(value.clone())),
+                arg: Some(value),
                 type_name: Some(return_type.clone()),
                 location: -1,
             }))),
@@ -5971,10 +5996,11 @@ impl PostgreSQLTranslator {
                 ));
             }
         };
-        let select = Box::new(match sub_link.sub_link_type() {
-            SubLinkType::ExistsSublink => self.translate_exists_subquery(select_stmt)?,
-            _ => self.translate_select(select_stmt)?,
-        });
+        let context = match sub_link.sub_link_type() {
+            SubLinkType::ExistsSublink => SelectContext::Exists,
+            _ => SelectContext::Ordinary,
+        };
+        let select = Box::new(self.translate_select(select_stmt, context)?);
 
         match sub_link.sub_link_type() {
             SubLinkType::ExistsSublink => Ok(ast::Expr::Exists(select)),
@@ -6019,39 +6045,6 @@ impl PostgreSQLTranslator {
                 "unexpected SubLink type {other:?}"
             ))),
         }
-    }
-
-    /// EXISTS only checks whether its subquery returns a row, and PostgreSQL
-    /// lets that subquery select no columns: `EXISTS (SELECT FROM t)`. A Turso
-    /// SELECT needs a column, so such a subquery selects the constant 1.
-    fn translate_exists_subquery(
-        &self,
-        select: &pg_query::protobuf::SelectStmt,
-    ) -> Result<ast::Select, ParseError> {
-        use pg_query::protobuf::{a_const, node::Node, AConst, Integer, ResTarget};
-
-        if !select.target_list.is_empty()
-            || !select.values_lists.is_empty()
-            || is_set_operation(select)
-        {
-            return self.translate_select(select);
-        }
-        reject_positions_in_empty_select_list(select)?;
-        let one = AConst {
-            val: Some(a_const::Val::Ival(Integer { ival: 1 })),
-            ..Default::default()
-        };
-        let target = ResTarget {
-            val: Some(Box::new(pg_query::protobuf::Node {
-                node: Some(Node::AConst(one)),
-            })),
-            ..Default::default()
-        };
-        let mut select = select.clone();
-        select.target_list.push(pg_query::protobuf::Node {
-            node: Some(Node::ResTarget(Box::new(target))),
-        });
-        self.translate_select(&select)
     }
 
     fn translate_array_subquery(select: ast::Select) -> ast::Expr {
@@ -6200,7 +6193,9 @@ impl PostgreSQLTranslator {
                 .as_ref()
                 .ok_or_else(|| ParseError::internal_error("CTE missing query body"))?;
             let select = match &cte_query.node {
-                Some(Node::SelectStmt(select_stmt)) => self.translate_select(select_stmt)?,
+                Some(Node::SelectStmt(select_stmt)) => {
+                    self.translate_select(select_stmt, SelectContext::Ordinary)?
+                }
                 _ => {
                     return Err(ParseError::sqlstate(
                         SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -8089,8 +8084,10 @@ fn recursive_cte_error(cte: &pg_query::protobuf::CommonTableExpr) -> Option<Pars
     let pg_query::NodeEnum::SelectStmt(select) = query else {
         return None;
     };
-    if !refers_to_cte(query, &cte.ctename) {
-        return None;
+    match refers_to_cte(query, &cte.ctename) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return Some(error),
     }
     if select.op() != pg_query::protobuf::SetOperation::SetopUnion {
         return Some(ParseError::sqlstate(SQLSTATE_INVALID_RECURSION, format!(
@@ -8120,8 +8117,9 @@ fn recursive_cte_error(cte: &pg_query::protobuf::CommonTableExpr) -> Option<Pars
 /// Whether `query` names the CTE `cte_name` as an unqualified table, outside
 /// the part of `query` where a WITH inside it gives the name to a CTE of its
 /// own. A WITH RECURSIVE gives the name to all of its CTEs and its main query;
-/// a WITH gives it to the CTEs after that CTE and to its main query.
-fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> bool {
+/// a WITH gives it to the CTEs after that CTE and to its main query. An error
+/// when `query` is too deep to copy.
+fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> Result<bool, ParseError> {
     // A node is found again in a copy by its location in the query text.
     let references = |node: &pg_query::NodeEnum| -> Vec<i32> {
         node.nodes()
@@ -8156,14 +8154,16 @@ fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> bool {
             .flat_map(&references)
             .collect();
         shadowed.extend(
-            references(&pg_query::NodeEnum::SelectStmt(Box::new(select.clone())))
-                .into_iter()
-                .filter(|location| !outer.contains(location)),
+            references(&pg_query::NodeEnum::SelectStmt(Box::new(
+                crate::copy_parse_tree(select)?,
+            )))
+            .into_iter()
+            .filter(|location| !outer.contains(location)),
         );
     }
-    references(query)
+    Ok(references(query)
         .iter()
-        .any(|location| !shadowed.contains(location))
+        .any(|location| !shadowed.contains(location)))
 }
 
 /// The names that a FROM item, a join or a CTE gives to its rows. For a
@@ -9103,15 +9103,18 @@ fn validate_generated_columns<'a>(
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::ConstrType;
 
-    let constraints_of = |col: &'_ pg_query::protobuf::ColumnDef| {
+    // The constraints are borrowed, not cloned: Clone recurses one time for
+    // each level of an expression in a constraint, and it does not check the
+    // stack.
+    fn constraints_of(col: &pg_query::protobuf::ColumnDef) -> Vec<&pg_query::protobuf::Constraint> {
         col.constraints
             .iter()
             .filter_map(|c| match &c.node {
-                Some(Node::Constraint(c)) => Some(c.as_ref().clone()),
+                Some(Node::Constraint(c)) => Some(c.as_ref()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-    };
+            .collect()
+    }
     let is_generated = |c: &pg_query::protobuf::Constraint| {
         ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrGenerated)
     };
@@ -9138,13 +9141,13 @@ fn validate_generated_columns<'a>(
                 table
                     .columns
                     .push((col.colname.as_str(), col.type_name.as_ref()));
-                if constraints_of(col).iter().any(is_generated) {
+                if constraints_of(col).into_iter().any(is_generated) {
                     table.generated_columns.push(col.colname.as_str());
                 }
             }
             Some(Node::Constraint(c)) => {
                 if ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrForeign) {
-                    table_foreign_keys.push(c.as_ref().clone());
+                    table_foreign_keys.push(c.as_ref());
                 }
             }
             _ => table.has_all_columns = false,
@@ -10293,15 +10296,10 @@ pub struct PgDropSchemaStmt {
 
 /// Try to extract a CREATE SCHEMA statement from pg_query parse output.
 pub fn try_extract_create_schema(
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<PgCreateSchemaStmt>, ParseError> {
-    use pg_query::NodeRef;
-
-    let nodes = parse_result.protobuf.nodes();
-    if nodes.is_empty() {
-        return Ok(None);
-    }
-    let NodeRef::CreateSchemaStmt(cs) = &nodes[0].0 else {
+    let Some(pg_query::NodeEnum::CreateSchemaStmt(cs)) = crate::first_statement_mut(parse_result)
+    else {
         return Ok(None);
     };
     if cs.authrole.is_some() {
@@ -10310,7 +10308,7 @@ pub fn try_extract_create_schema(
     Ok(Some(PgCreateSchemaStmt {
         if_not_exists: cs.if_not_exists,
         name: cs.schemaname.clone(),
-        elements: create_schema_elements(&cs.schema_elts, &cs.schemaname)?,
+        elements: create_schema_elements(std::mem::take(&mut cs.schema_elts), &cs.schemaname)?,
     }))
 }
 
@@ -10320,17 +10318,16 @@ pub fn try_extract_create_schema(
 /// and the statements run grouped by kind, so that a view can come before
 /// the table it reads.
 fn create_schema_elements(
-    elements: &[pg_query::protobuf::Node],
+    elements: Vec<pg_query::protobuf::Node>,
     schema: &str,
 ) -> Result<Vec<String>, ParseError> {
     use pg_query::NodeEnum;
 
     let mut elements = elements
-        .iter()
+        .into_iter()
         .map(|element| {
             let mut element = element
                 .node
-                .clone()
                 .expect("CREATE SCHEMA elements are statements");
             let (order, relation) = match &mut element {
                 NodeEnum::CreateSeqStmt(stmt) => (0, stmt.sequence.as_mut()),
@@ -10351,8 +10348,7 @@ fn create_schema_elements(
                         )));
                 }
             }
-            let sql = element
-                .deparse(pg_query::DeparseOptions::default())
+            let sql = crate::deparse_statement(element)
                 .map_err(|e| ParseError::sqlstate(SQLSTATE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
             Ok((order, sql))
         })
@@ -11246,10 +11242,11 @@ pub enum FrontendStmt {
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
-/// it is translated.
+/// it is translated. PREPARE and CREATE SCHEMA take their nested
+/// statements from the parse tree to deparse them.
 pub fn frontend_stmt(
     sql: &str,
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<FrontendStmt>, ParseError> {
     if let Some(stmt) = try_extract_create_function(sql, parse_result)? {
         return Ok(Some(FrontendStmt::CreateFunction(Box::new(stmt))));
@@ -12642,6 +12639,55 @@ fn is_default_collation(collname: &[pg_query::protobuf::Node]) -> bool {
     unqualified_name(&names, is_pg_catalog).is_some_and(|name| name.eq_ignore_ascii_case("default"))
 }
 
+/// Counts one more level of nested expression until it is dropped.
+struct ExprDepthGuard<'a> {
+    depth: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> ExprDepthGuard<'a> {
+    /// Refuses an expression deeper than [`turso_ast::MAX_EXPR_DEPTH`], as
+    /// the SQLite parser does, because the planner recurses over expressions
+    /// without a check. PostgreSQL accepts deeper expressions and stops only
+    /// at its stack limit, with the same error.
+    fn enter(depth: &'a std::cell::Cell<usize>) -> Result<Self, ParseError> {
+        if depth.get() >= turso_ast::MAX_EXPR_DEPTH {
+            return Err(crate::stack_depth_limit_exceeded());
+        }
+        depth.set(depth.get() + 1);
+        Ok(Self { depth })
+    }
+}
+
+impl Drop for ExprDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.depth.get() - 1);
+    }
+}
+
+impl PostgreSQLTranslator {
+    /// Refuses to translate deeper when the stack is almost used, as
+    /// PostgreSQL does with `check_stack_depth()`. The first check of a
+    /// translation sets the reserve that [turso_ast::stack_reserve] gives,
+    /// the same rule as the check of core.
+    fn check_stack_depth(&self) -> Result<(), ParseError> {
+        // When the stack is not known, stack_reserve gives None, and the check
+        // passes.
+        let Some((left, reserve_from_here)) = stacker::remaining_stack()
+            .and_then(|left| turso_ast::stack_reserve(left).map(|reserve| (left, reserve)))
+        else {
+            return Ok(());
+        };
+        let reserve = self.stack_reserve.get().unwrap_or_else(|| {
+            self.stack_reserve.set(Some(reserve_from_here));
+            reserve_from_here
+        });
+        if left < reserve {
+            return Err(crate::stack_depth_limit_exceeded());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12649,26 +12695,28 @@ mod tests {
     #[test]
     fn frontend_stmt_names_each_kind_the_frontend_runs() {
         let kind = |sql: &str| {
-            let parsed = crate::parse(sql).unwrap();
-            frontend_stmt(sql, &parsed).unwrap().map(|stmt| match stmt {
-                FrontendStmt::Set(_) => "set",
-                FrontendStmt::SetTransaction => "set transaction",
-                FrontendStmt::Show(_) => "show",
-                FrontendStmt::ResetAll => "reset all",
-                FrontendStmt::DiscardAll => "discard all",
-                FrontendStmt::CreateSchema(_) => "create schema",
-                FrontendStmt::DropSchema(_) => "drop schema",
-                FrontendStmt::DropRelations(_) => "drop relations",
-                FrontendStmt::CreateFunction(_) => "create function",
-                FrontendStmt::DropFunction(_) => "drop function",
-                FrontendStmt::RefreshMatview(_) => "refresh matview",
-                FrontendStmt::CommentOn(_) => "comment on",
-                FrontendStmt::Grant(_) => "grant",
-                FrontendStmt::CopyFrom(_) => "copy from",
-                FrontendStmt::CopyTo(_) => "copy to",
-                FrontendStmt::Prepare(_) => "prepare",
-                FrontendStmt::Deallocate(_) => "deallocate",
-            })
+            let mut parsed = crate::parse(sql).unwrap();
+            frontend_stmt(sql, &mut parsed)
+                .unwrap()
+                .map(|stmt| match stmt {
+                    FrontendStmt::Set(_) => "set",
+                    FrontendStmt::SetTransaction => "set transaction",
+                    FrontendStmt::Show(_) => "show",
+                    FrontendStmt::ResetAll => "reset all",
+                    FrontendStmt::DiscardAll => "discard all",
+                    FrontendStmt::CreateSchema(_) => "create schema",
+                    FrontendStmt::DropSchema(_) => "drop schema",
+                    FrontendStmt::DropRelations(_) => "drop relations",
+                    FrontendStmt::CreateFunction(_) => "create function",
+                    FrontendStmt::DropFunction(_) => "drop function",
+                    FrontendStmt::RefreshMatview(_) => "refresh matview",
+                    FrontendStmt::CommentOn(_) => "comment on",
+                    FrontendStmt::Grant(_) => "grant",
+                    FrontendStmt::CopyFrom(_) => "copy from",
+                    FrontendStmt::CopyTo(_) => "copy to",
+                    FrontendStmt::Prepare(_) => "prepare",
+                    FrontendStmt::Deallocate(_) => "deallocate",
+                })
         };
         for (sql, want) in [
             ("SET search_path TO app", "set"),
@@ -15383,8 +15431,8 @@ mod tests {
             ("CREATE SCHEMA AUTHORIZATION bob", "AUTHORIZATION"),
             ("CREATE SCHEMA s AUTHORIZATION bob", "AUTHORIZATION"),
         ] {
-            let parsed = crate::parse(sql).unwrap();
-            let err = try_extract_create_schema(&parsed)
+            let mut parsed = crate::parse(sql).unwrap();
+            let err = try_extract_create_schema(&mut parsed)
                 .expect_err(sql)
                 .to_string();
             assert!(
@@ -15395,8 +15443,8 @@ mod tests {
         let parsed = crate::parse("DROP SCHEMA a, b").unwrap();
         assert!(try_extract_drop_schema(&parsed).is_none());
         assert_not_supported("DROP SCHEMA a, b", "several objects");
-        let parsed = crate::parse("CREATE SCHEMA IF NOT EXISTS s").unwrap();
-        assert!(try_extract_create_schema(&parsed).unwrap().is_some());
+        let mut parsed = crate::parse("CREATE SCHEMA IF NOT EXISTS s").unwrap();
+        assert!(try_extract_create_schema(&mut parsed).unwrap().is_some());
     }
 
     #[test]

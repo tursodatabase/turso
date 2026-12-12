@@ -69,10 +69,9 @@ pub fn wrong_argument_count(name: &str) -> ParseError {
 /// with the input function of the type to read an argument, replace this
 /// limit.
 pub fn try_extract_prepare(
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
-    let Some((NodeRef::PrepareStmt(stmt), ..)) = parse_result.protobuf.nodes().into_iter().next()
-    else {
+    let Some(NodeEnum::PrepareStmt(stmt)) = crate::first_statement_mut(parse_result) else {
         return Ok(None);
     };
     for node in &stmt.argtypes {
@@ -101,14 +100,12 @@ pub fn try_extract_prepare(
     let parameter_count = stmt.argtypes.len();
     let query = stmt
         .query
-        .as_ref()
-        .and_then(|node| node.node.as_ref())
+        .take()
+        .and_then(|query| query.node)
         .ok_or_else(|| ParseError::internal_error("PREPARE has no query"))?;
-    let query = query
-        .deparse(pg_query::DeparseOptions::default())
-        .map_err(|error| {
-            ParseError::not_supported(format!("this statement in PREPARE: {error}"))
-        })?;
+    let query = crate::deparse_statement(query).map_err(|error| {
+        ParseError::not_supported(format!("this statement in PREPARE: {error}"))
+    })?;
     let mut parameters = parameters_of(&query)?;
     if parameters
         .iter()

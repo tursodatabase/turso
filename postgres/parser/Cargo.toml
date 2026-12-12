@@ -17,6 +17,8 @@ path = "lib.rs"
 [dependencies]
 pg_query = { workspace = true }
 phf = { workspace = true }
+prost = "0.13.5"
+stacker = "0.1"
 thiserror = { workspace = true }
 turso_ast = { workspace = true }
 turso_pg_catalog = { workspace = true }

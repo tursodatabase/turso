@@ -42,8 +42,8 @@ use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_COLUMN,
+    SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -121,11 +121,18 @@ impl Dialect for PostgresDialect {
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
-        // Engine-generated helper statements and pragmas are canonical SQLite
-        // text that pg_query rejects, so anything the PostgreSQL parser cannot
-        // handle falls back to SQLite parsing.
-        let Ok(parse_result) = turso_pg_parser::parse(sql) else {
-            return self.parse_internal(sql);
+        // Engine-generated helpers and pragmas can use SQLite syntax.
+        // Retrying a depth error can exhaust the stack in the SQLite parser.
+        let fallback = |error| match error {
+            turso_pg_parser::ParseError::Sqlstate {
+                sqlstate: SQLSTATE_STATEMENT_TOO_COMPLEX,
+                ..
+            } => Err(sql_parse_error(error)),
+            _ => self.parse_internal(sql),
+        };
+        let parse_result = match turso_pg_parser::parse(sql) {
+            Ok(parsed) => parsed,
+            Err(error) => return fallback(error),
         };
         let stmts = &parse_result.protobuf.stmts;
         if stmts.is_empty() {
@@ -143,7 +150,7 @@ impl Dialect for PostgresDialect {
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
         match translator.translate_with_prereqs(&parse_result) {
             Ok(translated) => Ok((Some(translated.cmd), consumed)),
-            Err(_) => self.parse_internal(sql),
+            Err(error) => fallback(error),
         }
     }
 
