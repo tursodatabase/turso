@@ -1,6 +1,7 @@
 //! The type of an expression, by the rules of SQLite.
 
 use crate::resolve::{resolve_call_result, ArgType, CallResult, PgCatalog};
+use crate::type_catalog::TypeCatalog;
 use turso_core::ast;
 use turso_core::dialect::{
     array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
@@ -190,7 +191,7 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
 // typed nodes and the schema registers types by name. Remove it with type_of
 // once the typer types every node.
 fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
-    let row = turso_pg_catalog::PgType::by_oid(ty.0).expect("the typer gives only pg_type oids");
+    let row = TypeCatalog::by_oid(ty.0).expect("the typer gives only pg_type oids");
     registered(typer, row.typname)
 }
 
@@ -322,7 +323,7 @@ fn pg_proc_type(name: &str, args: &[&ast::Expr], typer: &ExprTyper) -> Option<Ex
     match resolve_call_result(&PgCatalog, &name.to_ascii_lowercase(), &types)? {
         CallResult::Argument(index) => Some(argument_without_domain(args[index], typer)),
         CallResult::Type(result) => {
-            let row = turso_pg_catalog::PgType::by_oid(u32::try_from(result).ok()?)?;
+            let row = TypeCatalog::by_oid(u32::try_from(result).ok()?)?;
             typer.registered_type(row.typname)
         }
     }

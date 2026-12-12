@@ -6,6 +6,7 @@ use crate::pg_type::{
     InformationSchemaFacts, BUILT_IN_TYPES,
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
+use crate::type_catalog::TypeCatalog;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Display, Formatter, Write as _};
@@ -1211,12 +1212,12 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
 /// registered name, one of its aliases or its name in pg_type. `name` is in
 /// lower case.
 pub(crate) fn registered_type_oid(name: &str) -> Option<i64> {
-    BUILT_IN_TYPES
-        .iter()
-        .find(|ty| {
-            ty.name == name || ty.support.name() == name || ty.support.aliases().contains(&name)
-        })
-        .map(|ty| ty.oid)
+    let ty = BUILT_IN_TYPES.iter().find(|ty| {
+        ty.name == name || ty.support.name() == name || ty.support.aliases().contains(&name)
+    })?;
+    let row = TypeCatalog::by_name(turso_pg_catalog::PG_CATALOG_NAMESPACE, ty.name)
+        .expect("each registered type has a pg_type row");
+    Some(i64::from(row.oid))
 }
 
 /// The oid of relation `name` of `namespace`, from its stored class row.

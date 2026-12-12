@@ -4,6 +4,7 @@ use turso_core::{ast, walk_expr_mut, Result, WalkControl};
 use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow};
 
 use crate::catalog::TypingMode;
+use crate::type_catalog::TypeCatalog;
 
 /// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
 /// `expr`, strict `typing` refuses `expr`, and fallback `typing` types each
@@ -79,7 +80,7 @@ impl Catalog for RegisteredNames {
     }
 
     fn type_category(&self, oid: u32) -> Option<(char, bool)> {
-        Builtins.type_category(oid)
+        TypeCatalog::by_oid(oid).map(|ty| (ty.typcategory, ty.typispreferred))
     }
 
     fn function(&self, oid: u32) -> Option<FunctionRow> {
@@ -88,5 +89,23 @@ impl Catalog for RegisteredNames {
 
     fn comparison(&self, operator: u32) -> Option<ast::Operator> {
         Builtins.comparison(operator)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registered_aliases_keep_the_catalog_category_and_preference() {
+        for (alias, name) in [("bigint", "int8"), ("boolean", "bool"), ("text", "text")] {
+            let ty = TypeCatalog::by_name(turso_pg_catalog::PG_CATALOG_NAMESPACE, name).unwrap();
+            assert_eq!(RegisteredNames.type_oid(alias), Some(ty.oid));
+            assert_eq!(
+                RegisteredNames.type_category(ty.oid),
+                Some((ty.typcategory, ty.typispreferred))
+            );
+        }
+        assert_eq!(RegisteredNames.type_category(0), None);
     }
 }

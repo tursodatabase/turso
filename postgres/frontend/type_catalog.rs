@@ -11,6 +11,11 @@ impl TypeCatalog {
         PgType::by_oid(oid)
     }
 
+    /// Look up an unqualified name for callers that only see built-in schemas.
+    pub(crate) fn in_builtin_schemas(name: &str) -> Option<&'static PgType> {
+        crate::catalog::builtin_schemas().find_map(|(namespace, _)| Self::by_name(namespace, name))
+    }
+
     /// The catalog stores exact names. The caller chooses the schema and
     /// resolves SQL aliases before the lookup.
     pub(crate) fn by_name(namespace: Oid, name: &str) -> Option<&'static PgType> {
