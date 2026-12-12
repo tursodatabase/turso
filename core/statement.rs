@@ -1673,6 +1673,10 @@ impl Statement {
         let Some(mv_store) = conn.mv_store_for_db(pending.db) else {
             return;
         };
+        // Drop the commit state machine of the inner tx first. Its cleanup
+        // commits the inner tx when the log record is already written, so a
+        // rollback here must not undo a commit that is durable.
+        self.state.sequence_inner_commit = None;
         if mv_store.is_tx_rollbackable(pending.inner_tx_id) {
             mv_store.rollback_tx(pending.inner_tx_id, self.pager.clone(), &conn, pending.db);
         }
@@ -1688,9 +1692,6 @@ impl Statement {
         if pending.saved_outer.is_some() {
             conn.auto_commit.store(false, Ordering::SeqCst);
         }
-        // The commit-state-machine, if any was in flight, is now dead:
-        // the inner tx it was committing is gone.
-        self.state.sequence_inner_commit = None;
     }
 
     pub fn reset_best_effort(&mut self) {
