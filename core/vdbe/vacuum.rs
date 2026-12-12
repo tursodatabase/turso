@@ -240,6 +240,9 @@ pub(crate) struct VacuumDbHeaderMeta {
     text_encoding: TextEncoding,
     user_version: i32,
     application_id: i32,
+    /// Auto-vacuum mode of the source. The target build installs it before it
+    /// creates any table, not at commit like the other fields.
+    pub(crate) auto_vacuum_mode: AutoVacuumMode,
 }
 
 impl VacuumDbHeaderMeta {
@@ -252,6 +255,7 @@ impl VacuumDbHeaderMeta {
             text_encoding: source.text_encoding,
             user_version: source.user_version.get(),
             application_id: source.application_id.get(),
+            auto_vacuum_mode: AutoVacuumMode::from_header(source),
         }
     }
 
@@ -473,8 +477,6 @@ pub(crate) struct VacuumTargetBuildConfig {
     pub source_custom_types: Vec<(String, Arc<TypeDef>)>,
     /// Whether the target database should be placed in MVCC journal mode.
     pub target_mvcc_enabled: bool,
-    /// Auto-vacuum mode to use while rebuilding the target image.
-    pub target_auto_vacuum_mode: AutoVacuumMode,
     /// Whether to copy the source MVCC metadata table into the target image.
     pub copy_mvcc_metadata_table: bool,
 }
@@ -625,7 +627,7 @@ pub(crate) fn vacuum_target_build_step(
                     .target_conn
                     .pager
                     .load()
-                    .persist_auto_vacuum_mode(config.target_auto_vacuum_mode)?;
+                    .persist_auto_vacuum_mode(config.header_meta.auto_vacuum_mode)?;
 
                 // Enable MVCC on targets that should persist as MVCC.
                 if config.target_mvcc_enabled {
@@ -1826,7 +1828,6 @@ fn vacuum_in_place_step(
                     )
                     .into());
                 }
-                reject_unsupported_vacuum_auto_vacuum_mode(source_pager.get_auto_vacuum_mode())?;
                 // 6. Reject non-WAL pagers.
                 let wal = source_pager.wal.as_ref().ok_or_else(|| {
                     LimboError::InternalError("VACUUM requires a WAL-mode database".to_string())
@@ -1934,6 +1935,7 @@ fn vacuum_in_place_step(
                         (h.reserved_space, VacuumDbHeaderMeta::from_source_header(h))
                     })
                 })?;
+                reject_unsupported_vacuum_auto_vacuum_mode(header_meta.auto_vacuum_mode)?;
                 // Create temp database.
                 let new_temp_db =
                     open_vacuum_temp_db(connection, &source_db, page_size, reserved_space)?;
@@ -1948,7 +1950,6 @@ fn vacuum_in_place_step(
                     header_meta,
                     source_custom_types,
                     target_mvcc_enabled: false,
-                    target_auto_vacuum_mode: source_pager.get_auto_vacuum_mode(),
                     copy_mvcc_metadata_table: source_db.mvcc_enabled(),
                 };
 
@@ -2766,6 +2767,7 @@ mod tests {
         source.text_encoding = TextEncoding::Utf8;
         source.user_version = 7.into();
         source.application_id = 12.into();
+        source.vacuum_mode_largest_root_page = 3.into();
 
         let VacuumDbHeaderMeta {
             read_version,
@@ -2775,6 +2777,7 @@ mod tests {
             text_encoding,
             user_version,
             application_id,
+            auto_vacuum_mode,
         } = VacuumDbHeaderMeta::from_source_header(&source);
 
         assert_eq!(read_version, source.read_version);
@@ -2784,6 +2787,7 @@ mod tests {
         assert_eq!(text_encoding, TextEncoding::Utf8);
         assert_eq!(user_version, 7);
         assert_eq!(application_id, 12);
+        assert_eq!(auto_vacuum_mode, AutoVacuumMode::Full);
     }
 
     #[test]
@@ -2920,6 +2924,7 @@ mod tests {
             text_encoding: TextEncoding::Utf8,
             user_version: 17,
             application_id: 29,
+            auto_vacuum_mode: AutoVacuumMode::None,
         };
         commit_write_tx(&temp.conn, |_| {
             match finalize_vacuum_target_header(&temp.conn, &header_meta).unwrap() {
