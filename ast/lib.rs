@@ -562,6 +562,14 @@ pub trait TypingContext {
     /// Whether the engine reads a call of `name` with `arg_count` arguments
     /// as a call of an SQL function that a user defined.
     fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool;
+
+    /// The type that an earlier expression of the statement gave to the
+    /// parameter numbered `index`.
+    fn parameter_type(&self, index: NonZeroU32) -> Option<DialectType>;
+
+    /// Records that the expression typed last gave the parameter numbered
+    /// `index` the type `ty`. A parameter keeps the first type it is given.
+    fn declare_parameter(&self, index: NonZeroU32, ty: DialectType);
 }
 
 /// SQL expression
@@ -807,7 +815,7 @@ pub enum Expr {
     TypedConst { value: Literal, ty: DialectType },
     /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
     /// Operators and casts are calls too. Not SQL syntax. The arguments are
-    /// typed nodes or columns.
+    /// typed nodes, columns or parameters that have a declared type.
     TypedCall {
         function: FunctionId,
         args: Vec<Box<Expr>>,
@@ -877,6 +885,16 @@ impl Parameter {
             index,
             kind: ParameterKind::Anonymous,
         }
+    }
+
+    /// Whether the statement leaves the type of the value to the context of
+    /// the marker: a bare, numbered or named marker. A declared marker has a
+    /// type, and a column of the caller has the type of the column.
+    pub fn has_no_type_yet(&self) -> bool {
+        matches!(
+            self.kind,
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_)
+        )
     }
 
     /// A marker numbered by `index` whose value has type `ty`.

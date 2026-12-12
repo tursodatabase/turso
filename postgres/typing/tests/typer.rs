@@ -1,6 +1,10 @@
 //! The nodes the typer writes, over the PostgreSQL 18 catalog and a mock
 //! engine.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::num::NonZeroU32;
+
 use turso_ast::{
     self as ast, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
 };
@@ -14,7 +18,7 @@ const INT8: u32 = 20;
 /// One table with columns of these types. The engine runs only int4pl(int4,
 /// int4), int24pl(int2, int4), int8(int4), int84lt(int8, int4) and
 /// int4ne(int4, int4).
-struct Engine(&'static [u32]);
+struct Engine(&'static [u32], RefCell<HashMap<NonZeroU32, DialectType>>);
 
 impl TypingContext for Engine {
     fn column_type(&self, _table: TableInternalId, column: usize) -> Option<DialectType> {
@@ -34,6 +38,14 @@ impl TypingContext for Engine {
 
     fn is_sql_function_call(&self, _name: &str, _arg_count: usize) -> bool {
         false
+    }
+
+    fn parameter_type(&self, index: NonZeroU32) -> Option<DialectType> {
+        self.1.borrow().get(&index).copied()
+    }
+
+    fn declare_parameter(&self, index: NonZeroU32, ty: DialectType) {
+        self.1.borrow_mut().entry(index).or_insert(ty);
     }
 }
 
@@ -98,7 +110,7 @@ fn call(function: FunctionId, args: Vec<ast::Expr>, id: u32) -> ast::Expr {
 }
 
 fn typed(expr: ast::Expr, columns: &'static [u32]) -> Result<(ast::Expr, DialectType), Error> {
-    type_expr(&expr, &Builtins, &Engine(columns))
+    type_expr(&expr, &Builtins, &Engine(columns, Default::default()))
 }
 
 #[test]
