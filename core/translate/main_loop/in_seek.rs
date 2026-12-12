@@ -10,16 +10,42 @@ use crate::schema::ident::Ident;
 pub(super) fn emit_in_seek_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
-    resolver: &Resolver<'_>,
+    t_ctx: &mut TranslateCtx,
     index: Option<&Arc<Index>>,
+    prefix: Option<&SeekDef>,
     source: &InSeekSource,
     table_cursor_id: Option<CursorID>,
     index_cursor_id: Option<CursorID>,
     loop_start: BranchOffset,
     loop_end: BranchOffset,
 ) -> Result<InSeekMetadata> {
-    let source_cursor_id =
-        open_in_seek_source_cursor(program, table_references, resolver, index, source)?;
+    let prefix_len = prefix.map_or(0, |key| key.prefix.len());
+    let num_regs = prefix_len + 1;
+    let seek_reg = program.alloc_registers(num_regs);
+    if let Some(prefix) = prefix {
+        // Check the prefix once before building the list. If it is absent,
+        // a join should do one failed lookup, even for a long list.
+        let check_prefix = program.allocate_label();
+        SeekEmitter::new(
+            program,
+            table_references,
+            prefix,
+            t_ctx,
+            index_cursor_id.expect("an IN prefix requires an index cursor"),
+            seek_reg,
+            loop_end,
+            index,
+        )
+        .emit(check_prefix, false)?;
+    }
+    let source_cursor_id = open_in_seek_source_cursor(
+        program,
+        table_references,
+        &t_ctx.resolver,
+        index,
+        prefix_len,
+        source,
+    )?;
     program.emit_insn(Insn::NullRow {
         cursor_id: source_cursor_id,
     });
@@ -31,10 +57,11 @@ pub(super) fn emit_in_seek_start(
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
     let next_value = program.allocate_label();
-    let seek_reg = emit_in_seek_key(
+    emit_in_seek_key(
         program,
         table_references,
-        resolver,
+        &t_ctx.resolver,
+        seek_reg + prefix_len,
         index,
         source,
         source_cursor_id,
@@ -52,17 +79,31 @@ pub(super) fn emit_in_seek_start(
         program.emit_insn(Insn::SeekGE {
             cursor_id: index_cursor_id,
             start_reg: seek_reg,
-            num_regs: 1,
-            target_pc: next_value,
+            num_regs,
+            target_pc: if prefix.is_some() {
+                loop_end
+            } else {
+                next_value
+            },
             is_index: true,
             eq_only: false,
             null_matching_mask: Default::default(),
         });
+        if prefix.is_some() {
+            // The list follows index order. Once a probe passes this prefix,
+            // no later value can match it.
+            program.emit_insn(Insn::IdxGT {
+                cursor_id: index_cursor_id,
+                start_reg: seek_reg,
+                num_regs: prefix_len,
+                target_pc: loop_end,
+            });
+        }
         program.preassign_label_to_next_insn(loop_start);
         program.emit_insn(Insn::IdxGT {
             cursor_id: index_cursor_id,
             start_reg: seek_reg,
-            num_regs: 1,
+            num_regs,
             target_pc: next_value,
         });
         if let Some(table_cursor_id) = table_cursor_id {
@@ -77,21 +118,22 @@ pub(super) fn emit_in_seek_start(
     })
 }
 
-/// Read the current `IN` value into a new register and return it as a seek
-/// key. A NULL value matches nothing, so it jumps to `next_value`. An index
+/// Read the current `IN` value into the last register of the seek key.
+/// A NULL value matches nothing, so it jumps to `next_value`. An index
 /// holds encoded values, so the key is encoded as for any other index seek.
 /// Values of a literal list are encoded when they are inserted into the
 /// ephemeral index, so they are not encoded again here.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_key(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
+    seek_reg: usize,
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
     source_cursor_id: CursorID,
     next_value: BranchOffset,
-) -> Result<usize> {
-    let seek_reg = program.alloc_register();
+) -> Result<()> {
     program.emit_insn(Insn::Column {
         cursor_id: source_cursor_id,
         column: 0,
@@ -114,7 +156,7 @@ pub(super) fn emit_in_seek_key(
             resolver,
         )?;
     }
-    Ok(seek_reg)
+    Ok(())
 }
 
 /// Open or reuse the ephemeral cursor that supplies RHS values for an IN-seek.
@@ -132,6 +174,7 @@ pub(super) fn open_in_seek_source_cursor(
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
+    column_pos: usize,
     source: &InSeekSource,
 ) -> Result<CursorID> {
     match source {
@@ -145,17 +188,22 @@ pub(super) fn open_in_seek_source_cursor(
             } else {
                 None
             };
-            let collation = index
-                .as_ref()
-                .and_then(|idx| idx.columns.first())
-                .map_or(CollationSeq::BINARY, |c| c.collation.clone());
+            let column = index.map(|idx| &idx.columns[column_pos]);
+            let collation = column.map_or(CollationSeq::BINARY, |c| c.collation.clone());
+            // Preserve the order of the prefix scan, including which row
+            // wins a conflict in UPDATE OR IGNORE.
+            let order = if column_pos == 0 {
+                SortOrder::Asc
+            } else {
+                column.unwrap().order
+            };
             let ephemeral_index = Arc::new(Index {
                 name: Ident::internal(String::new()),
                 table_name: String::new(),
                 root_page: 0,
                 columns: crate::alloc::try_vec![IndexColumn {
                     name: String::new(),
-                    order: SortOrder::Asc,
+                    order,
                     nulls_order: None,
                     pos_in_table: 0,
                     collation,
@@ -200,7 +248,7 @@ pub(super) fn open_in_seek_source_cursor(
                         index,
                         val_reg,
                         [Some(value)],
-                        0,
+                        column_pos,
                         Some(&affinity_str),
                         resolver,
                     )?;
