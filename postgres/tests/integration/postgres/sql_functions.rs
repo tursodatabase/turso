@@ -516,3 +516,48 @@ fn a_read_only_database_without_the_functions_table_refuses_create_function() {
         .unwrap_err();
     assert_eq!(error.sqlstate, "25006", "{error}");
 }
+
+/// A CHECK constraint that calls a function of a schema checks new rows
+/// after a reopen, with the type that the function returns.
+#[test]
+fn check_constraint_with_a_function_of_a_schema_after_a_reopen() {
+    for (return_type, body, operator, good_row, bad_row) in [
+        ("int", "'SELECT 7'", "<", "1", "8"),
+        (
+            "uuid",
+            "$$ SELECT '00000000-0000-0000-0000-000000000002'::uuid $$",
+            "<>",
+            "'00000000-0000-0000-0000-000000000001'",
+            "'00000000-0000-0000-0000-000000000002'",
+        ),
+    ] {
+        let db = TempDatabase::builder().build();
+        let conn = db.connect_postgres();
+        conn.execute("CREATE SCHEMA auth").unwrap();
+        conn.execute(format!(
+            "CREATE FUNCTION auth.uid() RETURNS {return_type} LANGUAGE sql AS {body}"
+        ))
+        .unwrap();
+        conn.execute(format!(
+            "CREATE TABLE u (b {return_type} CHECK (b {operator} auth.uid()))"
+        ))
+        .unwrap();
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = db.connect_postgres();
+        conn.execute(format!("INSERT INTO u VALUES ({good_row})"))
+            .unwrap();
+        let error = conn
+            .execute(format!("INSERT INTO u VALUES ({bad_row})"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("violates check constraint"),
+            "{return_type}: {error}"
+        );
+        assert_eq!(
+            query(&conn, "SELECT count(*) FROM u"),
+            [[Value::from_i64(1)]]
+        );
+    }
+}

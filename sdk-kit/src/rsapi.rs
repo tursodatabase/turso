@@ -754,7 +754,7 @@ impl From<LimboError> for TursoError {
             LimboError::Corrupt(e) => TursoError::Corrupt(e),
             e @ LimboError::DatatypeMismatch => TursoError::Mismatch(e.to_string()),
             LimboError::NotADB => TursoError::NotAdb("file is not a database".to_string()),
-            e @ (LimboError::DatabaseFull | LimboError::SequenceExhausted { .. }) => {
+            e @ (LimboError::DatabaseFull | LimboError::SequenceExhausted(_)) => {
                 TursoError::DatabaseFull(e.to_string())
             }
             LimboError::ReadOnly => TursoError::Readonly("database is readonly".to_string()),

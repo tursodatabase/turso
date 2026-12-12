@@ -42,6 +42,9 @@ pub enum DataType {
     BigInt,
     Text,
     Boolean,
+    SmallSerial,
+    Serial,
+    BigSerial,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +60,31 @@ pub enum Value {
     Integer(i64),
     Text(String),
     Boolean(bool),
+    Default,
+}
+
+#[derive(Clone, Debug)]
+pub struct SequenceOptions {
+    pub start: i64,
+    pub increment: i64,
+    pub min: i64,
+    pub max: i64,
+    pub cycle: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sequence {
+    pub name: Identifier,
+    /// The type that `AS` names, or none for the default, bigint.
+    pub data_type: Option<SequenceType>,
+    pub options: Option<SequenceOptions>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceType {
+    SmallInt,
+    Integer,
+    BigInt,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +163,15 @@ pub struct Policy {
 pub enum Statement {
     StandardConformingStrings,
     CreateTable(Table),
+    CreateSequence(Sequence),
+    SequenceNextval {
+        name: Identifier,
+    },
+    SequenceSetval {
+        name: Identifier,
+        value: i64,
+        is_called: bool,
+    },
     Insert {
         table: Identifier,
         row: Row,
@@ -186,11 +223,19 @@ impl Column {
             .any(|c| matches!(c, Constraint::PrimaryKey))
     }
 
+    pub fn is_serial(&self) -> bool {
+        matches!(
+            self.data_type,
+            DataType::SmallSerial | DataType::Serial | DataType::BigSerial
+        )
+    }
+
     pub fn is_nullable(&self) -> bool {
-        !self
-            .constraints
-            .iter()
-            .any(|c| matches!(c, Constraint::PrimaryKey | Constraint::NotNull))
+        !self.is_serial()
+            && !self
+                .constraints
+                .iter()
+                .any(|c| matches!(c, Constraint::PrimaryKey | Constraint::NotNull))
     }
 }
 
@@ -212,6 +257,36 @@ impl Display for Statement {
                 separated(f, &table.columns)?;
                 f.write_str(")")
             }
+            Self::CreateSequence(sequence) => {
+                write!(f, "CREATE SEQUENCE {}", sequence.name)?;
+                if let Some(data_type) = sequence.data_type {
+                    write!(f, " AS {data_type}")?;
+                }
+                if let Some(options) = &sequence.options {
+                    write!(
+                        f,
+                        " START {} INCREMENT {} MINVALUE {} MAXVALUE {} {}CYCLE",
+                        options.start,
+                        options.increment,
+                        options.min,
+                        options.max,
+                        if options.cycle { "" } else { "NO " }
+                    )?;
+                }
+                Ok(())
+            }
+            Self::SequenceNextval { name } => {
+                write!(f, "SELECT nextval({})", regclass_literal(name))
+            }
+            Self::SequenceSetval {
+                name,
+                value,
+                is_called,
+            } => write!(
+                f,
+                "SELECT setval({}, {value}, {is_called})",
+                regclass_literal(name)
+            ),
             Self::Insert { table, row } => {
                 write!(f, "INSERT INTO {table} VALUES (")?;
                 separated(f, &row.0)?;
@@ -297,6 +372,19 @@ impl Display for DataType {
             Self::BigInt => "BIGINT",
             Self::Text => "TEXT",
             Self::Boolean => "BOOLEAN",
+            Self::SmallSerial => "SMALLSERIAL",
+            Self::Serial => "SERIAL",
+            Self::BigSerial => "BIGSERIAL",
+        })
+    }
+}
+
+impl Display for SequenceType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SmallInt => "SMALLINT",
+            Self::Integer => "INTEGER",
+            Self::BigInt => "BIGINT",
         })
     }
 }
@@ -323,6 +411,7 @@ impl Display for Value {
             Self::Null => f.write_str("NULL"),
             Self::Integer(value) => write!(f, "{value}"),
             Self::Boolean(value) => write!(f, "{value}"),
+            Self::Default => f.write_str("DEFAULT"),
             Self::Text(value) => {
                 assert!(!value.contains('\0'), "PostgreSQL text cannot contain NUL");
                 write!(f, "'{}'", value.replace('\'', "''"))
@@ -376,6 +465,10 @@ impl Display for Command {
             Self::Delete => "DELETE",
         })
     }
+}
+
+fn regclass_literal(name: &Identifier) -> String {
+    format!("'{}'", name.to_string().replace('\'', "''"))
 }
 
 fn separated<T: Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {

@@ -25,7 +25,8 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::{
-    CmpInsFlags, CollationSeq, Connection, Insn, ProgramBuilder, Result, Value, MAIN_DB_ID,
+    CmpInsFlags, CollationSeq, Connection, Insn, LimboError, ProgramBuilder, Result, Value,
+    MAIN_DB_ID,
 };
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
@@ -40,7 +41,8 @@ use crate::catalog_table::Catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
-use crate::namespaces::namespace_oid;
+use crate::namespace::acl::check_schema_usage;
+use crate::namespace::namespace_oid;
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
 
@@ -214,6 +216,32 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
     }
 }
 
+/// Fails unless the current role has the privileges of the owner of the
+/// table `name`, of `schema_name` or else of the search path, as PostgreSQL
+/// finds and checks the table of ALTER TABLE, CREATE INDEX and CREATE
+/// POLICY: the schema, then the table, then its owner. Passes for a relation
+/// that is not a table and for a catalog: the statement says what it does
+/// with those.
+pub(crate) fn check_table_owner(
+    conn: &Arc<Connection>,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<()> {
+    let schema = conn.current_schema();
+    match lookup_relation(conn, &schema, schema_name, name)? {
+        Some((_, class)) if class.relkind == RelationKind::Table => {
+            check_owner(conn, &schema, class, "table")
+        }
+        Some(_) => Ok(()),
+        None if is_catalog_relation(schema_name, name)
+            || is_constraint_index(&schema, &lookup_namespaces(conn, schema_name), name) =>
+        {
+            Ok(())
+        }
+        None => Err(undefined_relation(schema_name, name)),
+    }
+}
+
 /// The relation `name` of the main database, in `schema_name` or else in
 /// the first namespace of the search path that has it, with its namespace.
 fn find_relation<'a>(
@@ -222,37 +250,60 @@ fn find_relation<'a>(
     schema_name: Option<&str>,
     name: &str,
 ) -> Result<(NamespaceId, &'a RelationClass)> {
+    lookup_relation(conn, schema, schema_name, name)?.ok_or_else(|| {
+        if is_catalog_relation(schema_name, name) {
+            return not_supported("COMMENT ON a system catalog relation");
+        }
+        if is_constraint_index(schema, &lookup_namespaces(conn, schema_name), name) {
+            return not_supported("COMMENT ON the index of a constraint");
+        }
+        undefined_relation(schema_name, name)
+    })
+}
+
+/// [`find_relation`], with None when pg_class lists no relation of that
+/// name. Fails when `schema_name` names no schema, or a schema that the
+/// current role has no USAGE on.
+fn lookup_relation<'a>(
+    conn: &Arc<Connection>,
+    schema: &'a Schema,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
     if let Some(schema_name) = schema_name {
         if !crate::catalog::namespace_exists(conn, schema_name) {
             return Err(crate::session::undefined_schema(schema_name));
         }
+        check_schema_usage(conn, schema_name)?;
     }
     let classes = class_catalog(schema);
-    let namespaces: Vec<NamespaceId> = relation_lookup_namespaces(conn, schema_name)
+    Ok(lookup_namespaces(conn, schema_name)
+        .into_iter()
+        .find_map(|namespace| Some((namespace, classes?.get_by_name(namespace, name)?))))
+}
+
+/// The namespaces of the main database that a relation of `schema_name`, or
+/// else of the search path, is looked up in, in order.
+fn lookup_namespaces(conn: &Arc<Connection>, schema_name: Option<&str>) -> Vec<NamespaceId> {
+    relation_lookup_namespaces(conn, schema_name)
         .into_iter()
         .filter(|namespace| namespace.database_id() == MAIN_DB_ID)
         .map(|namespace| namespace.target.id)
-        .collect();
-    namespaces
-        .iter()
-        .find_map(|namespace| Some((*namespace, classes?.get_by_name(*namespace, name)?)))
-        .ok_or_else(|| {
-            if is_catalog_relation(schema_name, name) {
-                return not_supported("COMMENT ON a system catalog relation");
-            }
-            if is_constraint_index(schema, &namespaces, name) {
-                return not_supported("COMMENT ON the index of a constraint");
-            }
-            let name = match schema_name {
-                Some(schema_name) => format!("{schema_name}.{name}"),
-                None => name.to_string(),
-            };
-            sqlstate_error(
-                SQLSTATE_UNDEFINED_TABLE,
-                format!("relation \"{name}\" does not exist"),
-                None,
-            )
-        })
+        .collect()
+}
+
+/// PostgreSQL's error for a relation name, written with or without a
+/// schema, that names no relation.
+fn undefined_relation(schema_name: Option<&str>, name: &str) -> LimboError {
+    let name = match schema_name {
+        Some(schema_name) => format!("{schema_name}.{name}"),
+        None => name.to_string(),
+    };
+    sqlstate_error(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{name}\" does not exist"),
+        None,
+    )
 }
 
 fn is_catalog_relation(schema_name: Option<&str>, name: &str) -> bool {

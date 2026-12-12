@@ -4,6 +4,8 @@
 //! including their argument types, return types, and constraints.
 
 use crate::context::Context;
+use crate::known_gap::KnownGap;
+use crate::policy::Policy;
 use crate::schema::DataType;
 
 /// Category of SQL function.
@@ -461,6 +463,315 @@ pub fn aggregate_result_depends_on_input_order(name: &str) -> bool {
     .iter()
     .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
+
+/// A parameter of a PostgreSQL scalar function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgParam {
+    /// A value of the type that the call returns.
+    Result,
+    /// A value of the given type.
+    Of(DataType),
+    /// An `integer` constant in the range `min..=max`. PostgreSQL does not
+    /// cast a bigint to an `integer` parameter on its own, and some of these
+    /// parameters, such as the count of `repeat`, must stay small.
+    IntegerIn { min: i64, max: i64 },
+}
+
+/// A PostgreSQL scalar function with the types of its parameters and result.
+#[derive(Debug, Clone)]
+pub struct PgFunctionDef {
+    pub name: &'static str,
+    pub params: &'static [PgParam],
+    /// Whether the call can repeat the last parameter.
+    pub variadic: bool,
+    /// The types the call can return. A function with a `PgParam::Result`
+    /// parameter returns the type of that argument, which is one of these.
+    pub returns: &'static [DataType],
+    /// The known gap that a call hits, if any. The function is generated
+    /// only when the policy does not avoid that gap.
+    pub gap: Option<KnownGap>,
+}
+
+impl PgFunctionDef {
+    const fn new(
+        name: &'static str,
+        params: &'static [PgParam],
+        returns: &'static [DataType],
+    ) -> Self {
+        Self {
+            name,
+            params,
+            variadic: false,
+            returns,
+            gap: None,
+        }
+    }
+
+    const fn variadic(mut self) -> Self {
+        self.variadic = true;
+        self
+    }
+
+    /// Mark the function as missing in tursopg.
+    const fn missing_in_tursopg(mut self) -> Self {
+        self.gap = Some(KnownGap::TursopgMissingFunctions);
+        self
+    }
+
+    /// Whether `policy` generates calls of the function.
+    pub fn generated_by(&self, policy: &Policy) -> bool {
+        self.gap.is_none_or(|gap| !policy.avoids(gap))
+    }
+}
+
+const PG_INTEGER: DataType = DataType::Integer;
+const PG_NUMERIC: DataType = DataType::Numeric;
+const PG_DOUBLE: DataType = DataType::Real;
+const PG_TEXT: DataType = DataType::Text;
+const PG_BOOLEAN: DataType = DataType::Boolean;
+const PG_RESULT: PgParam = PgParam::Result;
+const PG_TEXT_ARG: PgParam = PgParam::Of(DataType::Text);
+
+/// The PostgreSQL scalar functions that the PostgreSQL dialect generates.
+/// Every one is immutable and fails only for values out of range, such as
+/// `mod(x, 0)`, so a call with arguments of the listed types is valid.
+///
+/// tursopg does not have `starts_with` and `gcd` either; add them here,
+/// marked as missing in tursopg, when the generator should cover them. The
+/// test `tursopg_has_every_generated_function` in the fuzzer checks that
+/// tursopg has every function that is not marked.
+pub static PG_SCALAR_FUNCTIONS: &[PgFunctionDef] = &[
+    PgFunctionDef::new("abs", &[PG_RESULT], &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE]),
+    PgFunctionDef::new("round", &[PG_RESULT], &[PG_NUMERIC, PG_DOUBLE]),
+    PgFunctionDef::new(
+        "round",
+        &[PG_RESULT, PgParam::IntegerIn { min: -2, max: 6 }],
+        &[PG_NUMERIC],
+    ),
+    PgFunctionDef::new("trunc", &[PG_RESULT], &[PG_NUMERIC, PG_DOUBLE]),
+    PgFunctionDef::new(
+        "trunc",
+        &[PG_RESULT, PgParam::IntegerIn { min: -2, max: 6 }],
+        &[PG_NUMERIC],
+    ),
+    PgFunctionDef::new("ceil", &[PG_RESULT], &[PG_NUMERIC, PG_DOUBLE]),
+    PgFunctionDef::new("floor", &[PG_RESULT], &[PG_NUMERIC, PG_DOUBLE]),
+    PgFunctionDef::new("sign", &[PG_RESULT], &[PG_NUMERIC, PG_DOUBLE]),
+    PgFunctionDef::new("mod", &[PG_RESULT, PG_RESULT], &[PG_INTEGER, PG_NUMERIC]),
+    PgFunctionDef::new(
+        "greatest",
+        &[PG_RESULT, PG_RESULT],
+        &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE, PG_TEXT, PG_BOOLEAN],
+    )
+    .variadic(),
+    PgFunctionDef::new(
+        "least",
+        &[PG_RESULT, PG_RESULT],
+        &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE, PG_TEXT, PG_BOOLEAN],
+    )
+    .variadic(),
+    PgFunctionDef::new(
+        "coalesce",
+        &[PG_RESULT, PG_RESULT],
+        &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE, PG_TEXT, PG_BOOLEAN],
+    )
+    .variadic(),
+    PgFunctionDef::new(
+        "nullif",
+        &[PG_RESULT, PG_RESULT],
+        &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE, PG_TEXT, PG_BOOLEAN],
+    ),
+    PgFunctionDef::new("length", &[PG_TEXT_ARG], &[PG_INTEGER]),
+    PgFunctionDef::new("char_length", &[PG_TEXT_ARG], &[PG_INTEGER]),
+    PgFunctionDef::new("octet_length", &[PG_TEXT_ARG], &[PG_INTEGER]),
+    PgFunctionDef::new("strpos", &[PG_TEXT_ARG, PG_TEXT_ARG], &[PG_INTEGER]),
+    PgFunctionDef::new("lower", &[PG_TEXT_ARG], &[PG_TEXT]),
+    PgFunctionDef::new("upper", &[PG_TEXT_ARG], &[PG_TEXT]),
+    PgFunctionDef::new("initcap", &[PG_TEXT_ARG], &[PG_TEXT]).missing_in_tursopg(),
+    PgFunctionDef::new("reverse", &[PG_TEXT_ARG], &[PG_TEXT]),
+    PgFunctionDef::new("md5", &[PG_TEXT_ARG], &[PG_TEXT]).missing_in_tursopg(),
+    PgFunctionDef::new("btrim", &[PG_TEXT_ARG], &[PG_TEXT]),
+    PgFunctionDef::new("btrim", &[PG_TEXT_ARG, PG_TEXT_ARG], &[PG_TEXT]),
+    PgFunctionDef::new("ltrim", &[PG_TEXT_ARG], &[PG_TEXT]),
+    PgFunctionDef::new("rtrim", &[PG_TEXT_ARG], &[PG_TEXT]),
+    PgFunctionDef::new(
+        "substr",
+        &[PG_TEXT_ARG, PgParam::IntegerIn { min: -2, max: 10 }],
+        &[PG_TEXT],
+    ),
+    // A negative length fails, so the length starts at 0.
+    PgFunctionDef::new(
+        "substr",
+        &[
+            PG_TEXT_ARG,
+            PgParam::IntegerIn { min: -2, max: 10 },
+            PgParam::IntegerIn { min: 0, max: 10 },
+        ],
+        &[PG_TEXT],
+    ),
+    PgFunctionDef::new(
+        "replace",
+        &[PG_TEXT_ARG, PG_TEXT_ARG, PG_TEXT_ARG],
+        &[PG_TEXT],
+    ),
+    PgFunctionDef::new("concat", &[PG_TEXT_ARG, PG_TEXT_ARG], &[PG_TEXT]).variadic(),
+    PgFunctionDef::new(
+        "concat_ws",
+        &[PG_TEXT_ARG, PG_TEXT_ARG, PG_TEXT_ARG],
+        &[PG_TEXT],
+    )
+    .variadic(),
+    PgFunctionDef::new(
+        "left",
+        &[PG_TEXT_ARG, PgParam::IntegerIn { min: -5, max: 10 }],
+        &[PG_TEXT],
+    )
+    .missing_in_tursopg(),
+    PgFunctionDef::new(
+        "right",
+        &[PG_TEXT_ARG, PgParam::IntegerIn { min: -5, max: 10 }],
+        &[PG_TEXT],
+    )
+    .missing_in_tursopg(),
+    PgFunctionDef::new(
+        "lpad",
+        &[
+            PG_TEXT_ARG,
+            PgParam::IntegerIn { min: 0, max: 20 },
+            PG_TEXT_ARG,
+        ],
+        &[PG_TEXT],
+    ),
+    PgFunctionDef::new(
+        "rpad",
+        &[
+            PG_TEXT_ARG,
+            PgParam::IntegerIn { min: 0, max: 20 },
+            PG_TEXT_ARG,
+        ],
+        &[PG_TEXT],
+    ),
+    PgFunctionDef::new(
+        "repeat",
+        &[PG_TEXT_ARG, PgParam::IntegerIn { min: 0, max: 4 }],
+        &[PG_TEXT],
+    ),
+];
+
+/// The PostgreSQL scalar functions that can return `data_type`, generated
+/// or not.
+pub fn pg_functions_returning(data_type: DataType) -> impl Iterator<Item = &'static PgFunctionDef> {
+    PG_SCALAR_FUNCTIONS
+        .iter()
+        .filter(move |function| function.returns.contains(&data_type))
+}
+
+/// The result type of a PostgreSQL aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgAggregateResult {
+    /// Always this type, such as the bigint of `count`.
+    Fixed(DataType),
+    /// The type of the argument, as for `min`.
+    Argument,
+    /// double precision for a double precision argument, else numeric, as
+    /// for `avg`.
+    Average,
+}
+
+/// A PostgreSQL aggregate over one column.
+#[derive(Debug, Clone)]
+pub struct PgAggregateDef {
+    pub name: &'static str,
+    /// The type families of the column that the aggregate accepts.
+    pub accepts: &'static [DataType],
+    pub result: PgAggregateResult,
+    /// Whether the result depends on the order of the input rows.
+    pub order_dependent: bool,
+    /// The known gap that a call hits, if any. The aggregate is generated
+    /// only when the policy does not avoid that gap.
+    pub gap: Option<KnownGap>,
+}
+
+impl PgAggregateDef {
+    const fn new(
+        name: &'static str,
+        accepts: &'static [DataType],
+        result: PgAggregateResult,
+    ) -> Self {
+        Self {
+            name,
+            accepts,
+            result,
+            order_dependent: false,
+            gap: None,
+        }
+    }
+
+    const fn order_dependent(mut self) -> Self {
+        self.order_dependent = true;
+        self
+    }
+
+    /// Mark the aggregate as missing in tursopg.
+    const fn missing_in_tursopg(mut self) -> Self {
+        self.gap = Some(KnownGap::TursopgMissingFunctions);
+        self
+    }
+
+    /// Whether `policy` generates calls of the aggregate.
+    pub fn generated_by(&self, policy: &Policy) -> bool {
+        self.gap.is_none_or(|gap| !policy.avoids(gap))
+    }
+
+    /// The type of the result for an argument of type `argument`.
+    pub fn result_type(&self, argument: DataType) -> DataType {
+        match self.result {
+            PgAggregateResult::Fixed(data_type) => data_type,
+            PgAggregateResult::Argument => argument,
+            PgAggregateResult::Average => match argument {
+                DataType::Real => DataType::Real,
+                DataType::Integer
+                | DataType::Numeric
+                | DataType::Text
+                | DataType::Boolean
+                | DataType::Blob
+                | DataType::Null
+                | DataType::Any
+                | DataType::IntegerArray
+                | DataType::RealArray
+                | DataType::TextArray => DataType::Numeric,
+            },
+        }
+    }
+}
+
+const PG_NUMBERS: &[DataType] = &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE];
+
+/// The PostgreSQL aggregates that the PostgreSQL dialect generates over a
+/// column. `string_agg` also takes a separator.
+pub static PG_AGGREGATE_FUNCTIONS: &[PgAggregateDef] = &[
+    PgAggregateDef::new(
+        "count",
+        &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE, PG_TEXT, PG_BOOLEAN],
+        PgAggregateResult::Fixed(PG_INTEGER),
+    ),
+    PgAggregateDef::new("sum", PG_NUMBERS, PgAggregateResult::Average),
+    PgAggregateDef::new("avg", PG_NUMBERS, PgAggregateResult::Average),
+    PgAggregateDef::new(
+        "min",
+        &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE, PG_TEXT],
+        PgAggregateResult::Argument,
+    ),
+    PgAggregateDef::new(
+        "max",
+        &[PG_INTEGER, PG_NUMERIC, PG_DOUBLE, PG_TEXT],
+        PgAggregateResult::Argument,
+    ),
+    PgAggregateDef::new("string_agg", &[PG_TEXT], PgAggregateResult::Argument).order_dependent(),
+    PgAggregateDef::new("bool_and", &[PG_BOOLEAN], PgAggregateResult::Argument)
+        .missing_in_tursopg(),
+    PgAggregateDef::new("bool_or", &[PG_BOOLEAN], PgAggregateResult::Argument).missing_in_tursopg(),
+];
 
 #[cfg(test)]
 mod tests {

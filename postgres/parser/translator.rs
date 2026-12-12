@@ -913,6 +913,7 @@ impl PostgreSQLTranslator {
                 min_value: sequence.options.min_value,
                 max_value: sequence.options.max_value,
                 cycle: sequence.options.cycle,
+                data_type: Some(sequence.options.data_type.ast_type()),
             })
             .collect();
         // PostgreSQL links a serial column's sequence to the column once the
@@ -1112,19 +1113,16 @@ impl PostgreSQLTranslator {
                             tbl_name.name.as_str()
                         )));
                     }
-                    if !matches!(
-                        pg_type.as_str(),
-                        "int2" | "int4" | "int8" | "smallint" | "integer" | "int" | "bigint"
-                    ) {
+                    let Some(identity_type) = SequenceDataType::of_name(&pg_type) else {
                         return Err(ParseError::sqlstate(
                             SQLSTATE_INVALID_PARAMETER_VALUE,
                             "identity column type must be smallint, integer, or bigint",
                         ));
-                    }
+                    };
                     has_identity = true;
                     let (sequence_name, option_nodes) =
                         identity_sequence_name(&constraint.options, tbl_name)?;
-                    let options = SequenceOptions::new(&option_nodes, Some(&pg_type))?;
+                    let options = SequenceOptions::new(&option_nodes, Some(identity_type))?;
                     default_expr = Some(self.serial_default(
                         tbl_name,
                         &name,
@@ -1189,13 +1187,21 @@ impl PostgreSQLTranslator {
 
         // For serial columns, add DEFAULT nextval('namespace.tablename_colname_seq')
         if is_serial && default_expr.is_none() {
-            default_expr = Some(self.serial_default(
-                tbl_name,
-                &name,
-                None,
-                SequenceOptions::default(),
-                serial_sequences,
-            ));
+            default_expr = Some(
+                self.serial_default(
+                    tbl_name,
+                    &name,
+                    None,
+                    SequenceOptions::new(
+                        &[],
+                        Some(
+                            SequenceDataType::of_name(&mapping.type_name)
+                                .expect("a serial column has an integer type"),
+                        ),
+                    )?,
+                    serial_sequences,
+                ),
+            );
         }
 
         // PRIMARY KEY (only on column level if there's no table-level PK)
@@ -5160,17 +5166,20 @@ impl PostgreSQLTranslator {
         is_all: bool,
     ) -> Result<ast::Expr, ParseError> {
         let kw = if is_all { "ALL" } else { "ANY" };
-        let op_name = a_expr
-            .name
-            .first()
-            .and_then(|n| match &n.node {
-                Some(pg_query::protobuf::node::Node::String(s)) => Some(s.sval.as_str()),
-                _ => None,
-            })
-            .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing operator name")))?;
+        let names = extract_key_columns(&a_expr.name)?;
+        if names.is_empty() {
+            return Err(ParseError::internal_error(format!(
+                "{kw}: missing operator name"
+            )));
+        }
+        let Some(op_name) = unqualified_name(&names, is_pg_catalog) else {
+            return Err(ParseError::not_supported(
+                "an operator qualified with a schema other than pg_catalog",
+            ));
+        };
 
         // The PG lexer rewrites != to <>.
-        let not = match (op_name, is_all) {
+        let not = match (op_name.as_str(), is_all) {
             ("=", false) => false,
             ("<>", true) => true,
             _ => {
@@ -5527,6 +5536,21 @@ impl PostgreSQLTranslator {
                 _ => Ok(Box::new(self.translate_expr(arg)?)),
             })
             .collect::<Result<Vec<_>, ParseError>>()?;
+        if crate::takes_sequence_name(&func_name, args.len()) {
+            if let Some(name) = args.first_mut() {
+                if let ast::Expr::Cast {
+                    expr,
+                    type_name: Some(type_name),
+                } = name.as_ref()
+                {
+                    if type_name.name.eq_ignore_ascii_case("regclass")
+                        && matches!(**expr, ast::Expr::Literal(ast::Literal::String(_)))
+                    {
+                        *name = expr.clone();
+                    }
+                }
+            }
+        }
         // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
         if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
             if let Some(document) = args.first_mut() {
@@ -6765,6 +6789,7 @@ impl PostgreSQLTranslator {
             min_value: options.min_value,
             max_value: options.max_value,
             cycle: options.cycle,
+            data_type: Some(options.data_type.ast_type()),
         })
     }
 
@@ -7383,8 +7408,58 @@ fn join_keeps_unmatched_right_rows(join: &ast::JoinedSelectTable) -> bool {
     )
 }
 
+/// The integer type of a sequence, which gives the range of its values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SequenceDataType {
+    Smallint,
+    Integer,
+    #[default]
+    Bigint,
+}
+
+impl SequenceDataType {
+    /// The type that the name of an integer type, in the lowercase spelling
+    /// of PostgreSQL, stands for.
+    fn of_name(name: &str) -> Option<Self> {
+        match name {
+            "int2" | "smallint" => Some(Self::Smallint),
+            "int4" | "integer" | "int" => Some(Self::Integer),
+            "int8" | "bigint" => Some(Self::Bigint),
+            _ => None,
+        }
+    }
+
+    /// The name that PostgreSQL gives the type, which is how `AS` writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Smallint => "smallint",
+            Self::Integer => "integer",
+            Self::Bigint => "bigint",
+        }
+    }
+
+    /// The type as the statement that makes the sequence names it.
+    fn ast_type(self) -> ast::Type {
+        ast::Type {
+            name: self.name().to_string(),
+            size: None,
+            array_dimensions: 0,
+        }
+    }
+
+    /// The smallest and the largest value of the type.
+    pub fn range(self) -> (i64, i64) {
+        match self {
+            Self::Smallint => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            Self::Integer => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Self::Bigint => (i64::MIN, i64::MAX),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SequenceOptions {
+    pub data_type: SequenceDataType,
     pub start: Option<i64>,
     pub increment: Option<i64>,
     pub min_value: Option<i64>,
@@ -7397,7 +7472,7 @@ impl SequenceOptions {
     /// option names.
     pub fn new(
         options: &[pg_query::protobuf::Node],
-        data_type: Option<&str>,
+        data_type: Option<SequenceDataType>,
     ) -> Result<Self, ParseError> {
         let mut start = None;
         let mut increment = None;
@@ -7405,7 +7480,6 @@ impl SequenceOptions {
         let mut max_value = None;
         let mut cycle = false;
 
-        let mut as_type = data_type.map(str::to_string);
         let mut seen = std::collections::HashSet::new();
         let mut as_type_name = None;
         let mut cache = None;
@@ -7484,29 +7558,23 @@ impl SequenceOptions {
             }
         }
 
-        // AS smallint/integer narrows the default bound in the sequence's
-        // direction; bigint is the default range.
-        if let Some(type_name) = as_type_name {
-            as_type = Some(sequence_data_type(type_name)?.to_string());
-        }
-        if let Some(as_type) = as_type {
-            let (type_min, type_max, type_name) = match as_type.to_lowercase().as_str() {
-                "int2" | "smallint" => (i16::MIN as i64, i16::MAX as i64, "smallint"),
-                "int4" | "integer" | "int" => (i32::MIN as i64, i32::MAX as i64, "integer"),
-                "int8" | "bigint" => (i64::MIN, i64::MAX, "bigint"),
-                other => {
-                    return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                        format!("CREATE SEQUENCE AS {other} is not supported"),
-                    ))
-                }
-            };
+        // The type of an identity column, or an `AS` type, narrows the default
+        // bound in the sequence's direction, and bounds the values that the
+        // statement gives. Without a type the range is that of bigint.
+        let declared = match (as_type_name, data_type) {
+            (Some(type_name), _) => Some(sequence_data_type(type_name)?),
+            (None, declared) => declared,
+        };
+        let data_type = declared.unwrap_or_default();
+        if declared.is_some() {
+            let (type_min, type_max) = data_type.range();
             for (option, value) in [("MINVALUE", min_value), ("MAXVALUE", max_value)] {
                 if let Some(value) = value.filter(|v| !(type_min..=type_max).contains(v)) {
                     return Err(ParseError::sqlstate(
                         SQLSTATE_INVALID_PARAMETER_VALUE,
                         format!(
-                            "{option} ({value}) is out of range for sequence data type {type_name}"
+                            "{option} ({value}) is out of range for sequence data type {}",
+                            data_type.name()
                         ),
                     ));
                 }
@@ -7539,6 +7607,7 @@ impl SequenceOptions {
         }
 
         Ok(Self {
+            data_type,
             start,
             increment,
             min_value,
@@ -7551,7 +7620,7 @@ impl SequenceOptions {
 /// The integer type that `AS type` of a sequence names.
 fn sequence_data_type(
     type_name: &pg_query::protobuf::TypeName,
-) -> Result<&'static str, ParseError> {
+) -> Result<SequenceDataType, ParseError> {
     let names = extract_key_columns(&type_name.names)?;
     let name = object_name(&type_name.names, is_default_schema, "type")?;
     if names.len() == 2 && !is_pg_catalog(&names[0]) {
@@ -7560,17 +7629,12 @@ fn sequence_data_type(
     if name.chars().any(char::is_uppercase) {
         return Err(type_does_not_exist(&name));
     }
-    let integer_type = match name.as_str() {
-        "int2" | "smallint" => "smallint",
-        "int4" | "integer" | "int" => "integer",
-        "int8" | "bigint" => "bigint",
-        _ => {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
-                "sequence type must be smallint, integer, or bigint".to_string(),
-            ))
-        }
-    };
+    let integer_type = SequenceDataType::of_name(name.as_str()).ok_or_else(|| {
+        ParseError::sqlstate(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            "sequence type must be smallint, integer, or bigint".to_string(),
+        )
+    })?;
     // PostgreSQL refuses a modifier on an integer type as a syntax error.
     // The grammar gives a sequence type no array bounds.
     if !type_name.typmods.is_empty() || !type_name.array_bounds.is_empty() {
@@ -10453,10 +10517,10 @@ pub fn is_drop_matview(parse_result: &ParseResult) -> bool {
     )
 }
 
-/// A GRANT or REVOKE statement on tables or sequences. The frontend checks
-/// that its relations and roles exist, expands `ALL TABLES IN SCHEMA` and
-/// `ALL SEQUENCES IN SCHEMA`, and hands the engine a statement that changes
-/// the privileges stored with each relation.
+/// A GRANT or REVOKE statement on tables, sequences or schemas. The
+/// frontend checks that its objects and roles exist, expands `ALL TABLES IN
+/// SCHEMA` and `ALL SEQUENCES IN SCHEMA`, and hands the engine a statement
+/// that changes the privileges stored with each relation or schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgGrantStmt {
     /// `REVOKE ... FROM roles` rather than `GRANT ... TO roles`.
@@ -10477,6 +10541,8 @@ pub enum PgGrantTables {
     Named(Vec<ast::QualifiedName>),
     /// `ON ALL TABLES IN SCHEMA s, ...`: the schemas.
     AllInSchemas(Vec<String>),
+    /// `ON SCHEMA s, ...`: the schemas themselves.
+    Schemas(Vec<String>),
 }
 
 /// A role that a GRANT gives privileges to or a REVOKE takes them from.
@@ -10504,10 +10570,10 @@ impl PgGrantee {
     }
 }
 
-/// Extracts a GRANT or REVOKE statement on tables or sequences. Only
-/// privileges on whole relations are stored, so column privileges, other
-/// objects, grant options and `GRANTED BY` are rejected rather than reported
-/// as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
+/// Extracts a GRANT or REVOKE statement on tables, sequences or schemas.
+/// Only privileges on whole relations and on schemas are stored, so column
+/// privileges, other objects, grant options and `GRANTED BY` are rejected
+/// rather than reported as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
 /// privilege depends on another, so both revoke the same.
 pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStmt>, ParseError> {
     use pg_query::protobuf::node::Node;
@@ -10519,13 +10585,14 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
         return Ok(None);
     };
     let statement = if grant.is_grant { "GRANT" } else { "REVOKE" };
+    let on_schemas = grant.objtype == ObjectType::ObjectSchema as i32;
     let on_sequences = if grant.objtype == ObjectType::ObjectSequence as i32 {
         true
-    } else if grant.objtype == ObjectType::ObjectTable as i32 {
+    } else if grant.objtype == ObjectType::ObjectTable as i32 || on_schemas {
         false
     } else {
         return Err(ParseError::not_supported(format!(
-            "{statement} on objects other than tables and sequences"
+            "{statement} on objects other than tables, sequences and schemas"
         )));
     };
     // pg_query gives `ALL [PRIVILEGES]` as no privileges.
@@ -10541,6 +10608,15 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
                         "{statement}: unexpected privilege node"
                     )));
                 };
+                if on_schemas {
+                    if !privilege.cols.is_empty() {
+                        return Err(ParseError::sqlstate(
+                            SQLSTATE_INVALID_GRANT_OPERATION,
+                            "column privileges are only valid for relations",
+                        ));
+                    }
+                    return schema_privilege(&privilege.priv_name);
+                }
                 if !privilege.cols.is_empty() {
                     return Err(ParseError::not_supported(format!(
                         "{statement} of column privileges"
@@ -10563,6 +10639,18 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
         )));
     }
     let tables = match GrantTargetType::try_from(grant.targtype) {
+        Ok(GrantTargetType::AclTargetObject) if on_schemas => PgGrantTables::Schemas(
+            grant
+                .objects
+                .iter()
+                .map(|object| match &object.node {
+                    Some(Node::String(schema)) => Ok(schema.sval.clone()),
+                    _ => Err(ParseError::internal_error(format!(
+                        "{statement}: unexpected schema node"
+                    ))),
+                })
+                .collect::<Result<_, _>>()?,
+        ),
         Ok(GrantTargetType::AclTargetObject) => PgGrantTables::Named(
             grant
                 .objects
@@ -10591,7 +10679,7 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
         ),
         _ => {
             return Err(ParseError::not_supported(format!(
-                "{statement} on objects other than tables and sequences"
+                "{statement} on objects other than tables, sequences and schemas"
             )))
         }
     };
@@ -10653,6 +10741,26 @@ fn relation_privilege(name: &str, on_sequences: bool) -> Result<ast::Privilege, 
             ),
         )
     })
+}
+
+/// The privilege on schemas that `name` names, which pg_query gives in
+/// lower case. A schema has USAGE and CREATE only, and PostgreSQL names
+/// TEMPORARY `TEMP` in the error.
+fn schema_privilege(name: &str) -> Result<ast::Privilege, ParseError> {
+    match name {
+        "usage" => Ok(ast::Privilege::Usage),
+        "create" => Ok(ast::Privilege::Create),
+        _ => Err(ParseError::sqlstate(
+            SQLSTATE_INVALID_GRANT_OPERATION,
+            format!(
+                "invalid privilege type {} for schema",
+                match name {
+                    "temporary" | "temp" => "TEMP".to_string(),
+                    other => other.to_uppercase(),
+                }
+            ),
+        )),
+    }
 }
 
 /// Whether one of `args` calls an aggregate or window function that is not
@@ -17259,6 +17367,32 @@ mod tests {
     }
 
     #[test]
+    fn grant_on_schemas_names_its_privileges_and_schemas() {
+        let grant = |sql: &str| try_extract_grant(&crate::parse(sql).unwrap()).unwrap();
+
+        assert_eq!(
+            grant("GRANT USAGE, CREATE ON SCHEMA auth, \"App\" TO PUBLIC, alice"),
+            Some(PgGrantStmt {
+                revoke: false,
+                privileges: vec![ast::Privilege::Usage, ast::Privilege::Create],
+                on_sequences: false,
+                tables: PgGrantTables::Schemas(vec!["auth".to_string(), "App".to_string()]),
+                roles: vec![PgGrantee::Public, PgGrantee::Role("alice".to_string())],
+            })
+        );
+        assert_eq!(
+            grant("REVOKE ALL PRIVILEGES ON SCHEMA auth FROM alice CASCADE"),
+            Some(PgGrantStmt {
+                revoke: true,
+                privileges: vec![ast::Privilege::All],
+                on_sequences: false,
+                tables: PgGrantTables::Schemas(vec!["auth".to_string()]),
+                roles: vec![PgGrantee::Role("alice".to_string())],
+            })
+        );
+    }
+
+    #[test]
     fn grant_select_names_catalog_tables_as_other_statements_do() {
         let grant = |sql: &str| try_extract_grant(&crate::parse(sql).unwrap()).unwrap();
         let names = |sql: &str| match grant(sql).unwrap().tables {
@@ -17266,7 +17400,9 @@ mod tests {
                 .into_iter()
                 .map(|table| table.to_string())
                 .collect::<Vec<_>>(),
-            PgGrantTables::AllInSchemas(_) => unreachable!("tables are named"),
+            PgGrantTables::AllInSchemas(_) | PgGrantTables::Schemas(_) => {
+                unreachable!("tables are named")
+            }
         };
 
         assert_eq!(
@@ -17297,8 +17433,24 @@ mod tests {
                 "invalid privilege type INSERT for sequence",
             ),
             (
-                "GRANT USAGE ON SCHEMA public TO alice",
-                "GRANT on objects other than tables and sequences is not supported",
+                "GRANT EXECUTE ON FUNCTION f() TO alice",
+                "GRANT on objects other than tables, sequences and schemas is not supported",
+            ),
+            (
+                "GRANT SELECT ON SCHEMA public TO alice",
+                "invalid privilege type SELECT for schema",
+            ),
+            (
+                "GRANT TEMPORARY ON SCHEMA public TO alice",
+                "invalid privilege type TEMP for schema",
+            ),
+            (
+                "GRANT USAGE (a) ON SCHEMA public TO alice",
+                "column privileges are only valid for relations",
+            ),
+            (
+                "GRANT USAGE ON SCHEMA public TO alice WITH GRANT OPTION",
+                "GRANT ... WITH GRANT OPTION is not supported",
             ),
             (
                 "GRANT SELECT ON t TO alice WITH GRANT OPTION",
@@ -17325,8 +17477,12 @@ mod tests {
                 "REVOKE of column privileges is not supported",
             ),
             (
-                "REVOKE USAGE ON SCHEMA public FROM alice",
-                "REVOKE on objects other than tables and sequences is not supported",
+                "REVOKE EXECUTE ON FUNCTION f() FROM alice",
+                "REVOKE on objects other than tables, sequences and schemas is not supported",
+            ),
+            (
+                "REVOKE GRANT OPTION FOR USAGE ON SCHEMA public FROM alice",
+                "REVOKE GRANT OPTION FOR is not supported",
             ),
             (
                 "REVOKE INSERT ON SEQUENCE s FROM alice",
@@ -17542,6 +17698,28 @@ mod tests {
                 "{sql}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn sequence_functions_take_the_name_of_a_regclass_cast() {
+        let translate = |sql: &str| {
+            let parsed = crate::parse(sql).unwrap();
+            PostgreSQLTranslator::new()
+                .translate(&parsed)
+                .unwrap()
+                .to_string()
+        };
+        for call in ["nextval", "currval"] {
+            assert_eq!(
+                translate(&format!("SELECT {call}('s'::regclass)")),
+                translate(&format!("SELECT {call}('s')"))
+            );
+        }
+        assert_eq!(
+            translate("SELECT setval('s'::regclass, 5, false)"),
+            translate("SELECT setval('s', 5, false)")
+        );
+        assert!(translate("SELECT pg_relation_size('t'::regclass)").contains("regclass"));
     }
 
     #[test]

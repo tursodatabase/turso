@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use turso_core::ast;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
-use turso_core::native_ext::ReturnType;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
@@ -37,6 +36,9 @@ use turso_pg_parser::translator::{
 };
 
 use crate::error::{not_supported, sqlstate_error};
+use crate::namespace::acl::{
+    check_schema_usage, role_has_namespace_privilege, schema_permission_denied,
+};
 use crate::schema_state;
 
 /// A function that a user defined in SQL.
@@ -185,12 +187,9 @@ fn find_function<'a>(
     let (schema_name, function_name) = split_function_name(name);
     let namespaces = match schema_name {
         Some(schema_name) => {
-            match schema_namespace(schema_name, scope.qualifiers.get(schema_name)) {
-                Ok(namespace) => vec![namespace],
-                // tursopg has the functions of the auth schema built in.
-                Err(_) if schema_name == crate::auth_functions::SCHEMA => return Ok(None),
-                Err(error) => return Err(error),
-            }
+            let namespace = schema_namespace(schema_name, scope.qualifiers.get(schema_name))?;
+            check_function_schema_usage(scope, namespace, schema_name)?;
+            vec![namespace]
         }
         None => search_namespaces(scope.search_order.iter().copied()),
     };
@@ -221,6 +220,23 @@ fn find_function<'a>(
         )));
     }
     Ok(Some(function))
+}
+
+/// Fails with `permission denied for schema` when the call that `scope`
+/// looks up needs USAGE on `namespace`, the schema named `name` that
+/// qualifies the name of the function, and its role lacks it.
+fn check_function_schema_usage(
+    scope: &FunctionScope<'_>,
+    namespace: NamespaceId,
+    name: &str,
+) -> turso_core::Result<()> {
+    let Some(role) = scope.usage_role else {
+        return Ok(());
+    };
+    if role_has_namespace_privilege(scope.schema, namespace, role, ast::Privilege::Usage) {
+        return Ok(());
+    }
+    Err(schema_permission_denied(name, ast::Privilege::Usage))
 }
 
 /// The namespace of schema `name`, given `qualifier`, which is what looking
@@ -256,7 +272,6 @@ pub(crate) fn create_statement(
     check_catalog_qualified_calls(conn, &stmt.definition.catalog_qualified_calls)?;
     let definition = Definition::new(stmt.definition.clone())?;
     check_name_is_not_built_in(conn, &stmt.name, definition.parameters.len())?;
-    check_returns_the_type_of_the_built_in(conn, &schema_name, &stmt.name, &definition)?;
     definition.check_body_compiles(conn)?;
 
     let argument_count = definition.parameters.len();
@@ -292,6 +307,9 @@ pub(crate) fn create_statement(
                 None,
             ));
         }
+        // As in PostgreSQL's ProcedureCreate, only an owner may replace the
+        // function, and that comes before the checks of the new definition.
+        check_owner(conn, &schema, existing)?;
         if existing_definition.return_type != definition.return_type {
             return Err(crate::error::sqlstate_error_with_hint(
                 SQLSTATE_INVALID_FUNCTION_DEFINITION,
@@ -460,49 +478,6 @@ fn check_name_is_not_built_in(
         ));
     }
     Ok(())
-}
-
-/// Fails when the function has the name of a function that tursopg has
-/// built in for its schema, such as `auth.uid()`, and returns another type
-/// than the built-in function.
-///
-/// In a statement, a function of a user comes before such a built-in
-/// function. But the engine binds the CHECK constraints of a table without
-/// the functions of users: when it opens a database, it reads the tables
-/// before the frontend loads its functions. There a call has the type of the
-/// built-in function, so a constraint would be bound with the wrong type.
-// FIXME(pg-catalog): PostgreSQL has only the function of the user in pg_proc, and its prorettype is the type of each call. A lookup of the function when the engine binds a stored expression replaces the refusal.
-fn check_returns_the_type_of_the_built_in(
-    conn: &Connection,
-    schema_name: &str,
-    name: &str,
-    definition: &Definition,
-) -> turso_core::Result<()> {
-    let qualified = qualified_function_name(schema_name, name);
-    let Some(built_in) = conn
-        .syms
-        .read()
-        .resolve_function(&qualified, definition.parameters.len())
-    else {
-        return Ok(());
-    };
-    let built_in_type = match built_in.func.return_type() {
-        Some(ReturnType::Text) => Some("text"),
-        Some(ReturnType::Boolean) => Some("bool"),
-        Some(ReturnType::Custom(type_name)) => Some(type_name),
-        // These name no single type of PostgreSQL.
-        Some(ReturnType::Integer | ReturnType::Real | ReturnType::Blob | ReturnType::Array)
-        | None => None,
-    };
-    let returns_the_same_type = built_in_type
-        .and_then(crate::catalog::pg_type_oid)
-        .is_some_and(|oid| crate::catalog::pg_type_oid(&definition.return_type) == Some(oid));
-    if returns_the_same_type {
-        return Ok(());
-    }
-    Err(not_supported(format!(
-        "a function with the name of the built-in function {qualified} and another return type"
-    )))
 }
 
 /// Looks up the functions of a DROP FUNCTION statement as PostgreSQL does,
@@ -786,7 +761,10 @@ pub(crate) fn find_named_function(
     };
     let namespaces = match &target.schema {
         Some(name) => match schema_namespace(name, conn.qualifier(name)) {
-            Ok(namespace) => vec![namespace],
+            Ok(namespace) => {
+                check_schema_usage(conn, name)?;
+                vec![namespace]
+            }
             // PostgreSQL does not report a missing schema for DROP FUNCTION
             // IF EXISTS.
             Err(_) if if_exists => return Ok(None),

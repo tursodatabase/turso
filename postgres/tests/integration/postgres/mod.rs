@@ -13,6 +13,7 @@ mod nested_expressions;
 mod parse_edge_cases;
 mod role;
 mod row_security;
+mod schema_privileges;
 mod schema_types;
 mod sequence;
 mod sql_functions;

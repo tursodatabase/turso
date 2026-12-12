@@ -343,6 +343,91 @@ fn delete_by_rowid_with_fk(tmp_db: TempDatabase) -> anyhow::Result<()> {
 }
 
 // ──────────────────────────────────────────────────────────
+// DROP TABLE
+// ──────────────────────────────────────────────────────────
+
+#[turso_macros::test]
+fn drop_table_fk_violation_in_tx_restores_deleted_rows(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    // GIVEN parent row 1 with a CASCADE child, and parent row 2 with a NO ACTION child
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY, v TEXT UNIQUE)")?;
+    conn.execute("CREATE TABLE cascaded (pid REFERENCES parent(id) ON DELETE CASCADE)")?;
+    conn.execute("CREATE TABLE blocking (pid REFERENCES parent(id))")?;
+    conn.execute("INSERT INTO parent VALUES (1, 'a'), (2, 'b')")?;
+    conn.execute("INSERT INTO cascaded VALUES (1)")?;
+    conn.execute("INSERT INTO blocking VALUES (2)")?;
+
+    // WHEN DROP TABLE in a transaction deletes both rows, cascades, then fails on `blocking`
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO parent VALUES (3, 'c')")?;
+    let err = conn
+        .execute("DROP TABLE parent")
+        .expect_err("DROP TABLE must fail on the row that `blocking` references");
+    assert!(
+        format!("{err}").contains("FOREIGN KEY constraint failed"),
+        "unexpected error: {err}"
+    );
+    conn.execute("COMMIT")?;
+
+    // THEN the statement rollback restores the deleted and cascaded rows and keeps the INSERT
+    assert_eq!(
+        query_rows(&conn, "SELECT id, v FROM parent ORDER BY id"),
+        vec!["1|a", "2|b", "3|c"]
+    );
+    assert_eq!(query_rows(&conn, "SELECT pid FROM cascaded"), vec!["1"]);
+    assert_eq!(query_rows(&conn, "SELECT pid FROM blocking"), vec!["2"]);
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
+#[turso_macros::test(mvcc)]
+fn drop_table_fk_violation_keeps_index_entries_of_deleted_rows(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    // GIVEN a parent with an index over many pages, and a NO ACTION child row
+    // that references the last parent row
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY, v TEXT)")?;
+    conn.execute("CREATE INDEX parent_v ON parent(v)")?;
+    conn.execute("CREATE TABLE child (pid REFERENCES parent(id))")?;
+    conn.execute(
+        "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) \
+         INSERT INTO parent SELECT i, printf('%0300d', i) FROM s",
+    )?;
+    conn.execute("INSERT INTO child VALUES (2000)")?;
+
+    // WHEN DROP TABLE in a transaction deletes every row and then fails on
+    // the child row
+    conn.execute("BEGIN")?;
+    let err = conn
+        .execute("DROP TABLE parent")
+        .expect_err("DROP TABLE must fail on the row that `child` references");
+    assert!(
+        format!("{err}").contains("FOREIGN KEY constraint failed"),
+        "unexpected error: {err}"
+    );
+    conn.execute("COMMIT")?;
+
+    // THEN the rows are back in the table, and the index still has an entry
+    // for each of them
+    assert_eq!(
+        query_rows(&conn, "SELECT count(*), sum(id) FROM parent"),
+        vec!["2000|2001000"]
+    );
+    assert_eq!(
+        query_rows(
+            &conn,
+            "SELECT count(*), sum(id) FROM parent INDEXED BY parent_v WHERE v >= ''"
+        ),
+        vec!["2000|2001000"]
+    );
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────
 // SELECT (read-only) — never needs stmt journal
 // ──────────────────────────────────────────────────────────
 

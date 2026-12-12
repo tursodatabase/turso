@@ -467,7 +467,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::InvalidColumnType
         | LimboError::InvalidBlobSize(_)
         | LimboError::DatatypeMismatch => SQLSTATE_DATATYPE_MISMATCH,
-        LimboError::SequenceExhausted { .. } => SQLSTATE_SEQUENCE_LIMIT_EXCEEDED,
+        LimboError::SequenceExhausted(_) => SQLSTATE_SEQUENCE_LIMIT_EXCEEDED,
         LimboError::TxError(msg) => tx_error_sqlstate(msg),
         LimboError::NoActiveTransaction { .. } => SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
         LimboError::TransactionAlreadyActive => SQLSTATE_ACTIVE_SQL_TRANSACTION,

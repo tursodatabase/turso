@@ -7,8 +7,8 @@ use super::catalog::{
     TYPCATEGORY_STRING, UNKNOWNOID,
 };
 use super::coerce::{
-    can_coerce_type, coerce_type, find_coercion_pathway, is_preferred_type, type_category,
-    CoercionPathType,
+    can_coerce_type, coerce_type, find_coercion_pathway, is_element_polymorphic_type,
+    is_preferred_type, type_category, CoercionPathType,
 };
 use super::error::{function_does_not_exist, function_is_not_unique};
 use super::{ArgCoercion, ArgType, Reason, ResolveError, ResolvedCall};
@@ -44,13 +44,7 @@ pub(crate) fn parse_func_or_column(
         return Err(Reason::TooManyArguments);
     }
 
-    let actual_arg_types: Vec<i64> = fargs
-        .iter()
-        .map(|arg| match arg {
-            ArgType::Known(argtype) => *argtype,
-            ArgType::Unknown => UNKNOWNOID,
-        })
-        .collect();
+    let actual_arg_types = actual_types(fargs);
     let nargs = actual_arg_types.len();
 
     let could_be_projection = nargs == 1
@@ -112,24 +106,56 @@ pub(crate) fn parse_func_or_column(
     }))
 }
 
+/// What the result type of a call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallResult {
+    /// The type with this oid.
+    Type(i64),
+    /// The type of the argument at this index: the result of an aggregate
+    /// that is `anyelement`, `anynonarray` or `anyenum`, as in
+    /// `enforce_generic_type_consistency` of parse_coerce.c. It is the first
+    /// argument declared with one of these types that has a known type, and
+    /// `can_coerce_type` has checked that these arguments have one type.
+    Argument(usize),
+}
+
 /// The result type of the row that PostgreSQL picks for `funcname(fargs)`,
 /// for a function, an aggregate or a window function. `None` when no row is
-/// picked, or the result type is polymorphic or `internal`.
-pub(crate) fn result_type(catalog: &dyn Catalog, funcname: &str, fargs: &[ArgType]) -> Option<i64> {
-    let argtypes: Vec<i64> = fargs
-        .iter()
-        .map(|arg| match arg {
-            ArgType::Known(argtype) => *argtype,
-            ArgType::Unknown => UNKNOWNOID,
-        })
-        .collect();
+/// picked, or the result type is polymorphic, except for an aggregate (see
+/// `CallResult::Argument`), or `internal`.
+pub(crate) fn call_result(
+    catalog: &dyn Catalog,
+    funcname: &str,
+    fargs: &[ArgType],
+) -> Option<CallResult> {
+    let argtypes = actual_types(fargs);
     let detail = func_get_detail(catalog, funcname, &argtypes).ok()?;
     match detail.code {
         FuncDetailCode::Normal | FuncDetailCode::Aggregate | FuncDetailCode::WindowFunc => {}
         _ => return None,
     }
     let rettype = detail.rettype;
-    (!is_polymorphic_type(rettype) && rettype != INTERNALOID).then_some(rettype)
+    if detail.code == FuncDetailCode::Aggregate && is_element_polymorphic_type(rettype) {
+        return detail
+            .true_typeids
+            .iter()
+            .zip(&argtypes)
+            .position(|(&declared, &actual)| {
+                is_element_polymorphic_type(declared) && actual != UNKNOWNOID
+            })
+            .map(CallResult::Argument);
+    }
+    (!is_polymorphic_type(rettype) && rettype != INTERNALOID).then_some(CallResult::Type(rettype))
+}
+
+fn actual_types(fargs: &[ArgType]) -> Vec<i64> {
+    fargs
+        .iter()
+        .map(|arg| match arg {
+            ArgType::Known(argtype) => *argtype,
+            ArgType::Unknown => UNKNOWNOID,
+        })
+        .collect()
 }
 
 pub(crate) fn func_get_detail(

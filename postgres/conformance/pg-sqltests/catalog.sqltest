@@ -1404,6 +1404,152 @@ expect {
     public|items|items_price_idx||CREATE UNIQUE INDEX items_price_idx ON items USING btree (price) WHERE price > 0
 }
 
+# pg_get_indexdef and pg_indexes print the expressions and the predicate of
+# an index as pg_get_expr does. A key that is not a function call is in
+# parentheses.
+test pg-get-indexdef-prints-expressions-and-predicate-as-postgresql {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_expr_idx ON t (lower(name), (a + 1)) WHERE a > 0 AND name IS NOT NULL;
+    SELECT pg_get_indexdef(i.indexrelid), pg_get_expr(i.indexprs, i.indrelid), pg_get_expr(i.indpred, i.indrelid), x.indexdef = pg_get_indexdef(i.indexrelid)
+    FROM pg_index i JOIN pg_indexes x ON x.indexname = 't_expr_idx'
+    WHERE i.indexrelid = 't_expr_idx'::regclass;
+}
+expect {
+    CREATE INDEX t_expr_idx ON public.t USING btree (lower(name), ((a + 1))) WHERE ((a > 0) AND (name IS NOT NULL))|lower(name), (a + 1)|((a > 0) AND (name IS NOT NULL))|t
+}
+
+test pg-get-indexdef-pretty-names-a-visible-table-without-its-schema {
+    CREATE SCHEMA other;
+    CREATE TABLE items (id int, name text);
+    CREATE TABLE other.hidden (id int);
+    CREATE UNIQUE INDEX items_idx ON items (name DESC, id);
+    CREATE INDEX hidden_idx ON other.hidden (id);
+    SELECT pg_get_indexdef('items_idx'::regclass, 0, true), pg_get_indexdef('items_idx'::regclass, 0, false);
+    SELECT pg_get_indexdef('other.hidden_idx'::regclass, 0, true);
+}
+expect {
+    CREATE UNIQUE INDEX items_idx ON items USING btree (name DESC, id)|CREATE UNIQUE INDEX items_idx ON public.items USING btree (name DESC, id)
+    CREATE INDEX hidden_idx ON other.hidden USING btree (id)
+}
+
+test pg-get-indexdef-of-a-column-is-the-key-without-its-order {
+    CREATE TABLE t (a int, name text, b int);
+    CREATE INDEX t_idx ON t (lower(name), (a + 1) DESC, b NULLS FIRST) WHERE a > 0;
+    SELECT quote_literal(pg_get_indexdef('t_idx'::regclass, -1, false)),
+           pg_get_indexdef('t_idx'::regclass, 0, false),
+           pg_get_indexdef('t_idx'::regclass, 1, false),
+           pg_get_indexdef('t_idx'::regclass, 2, false),
+           pg_get_indexdef('t_idx'::regclass, 3, false),
+           quote_literal(pg_get_indexdef('t_idx'::regclass, 4, false));
+}
+expect {
+    ''|CREATE INDEX t_idx ON public.t USING btree (lower(name), ((a + 1)) DESC, b NULLS FIRST) WHERE (a > 0)|lower(name)|((a + 1))|b|''
+}
+
+test pg-get-indexdef-reads-string-literals-as-the-types-of-its-arguments {
+    CREATE TABLE t (a int, b text);
+    CREATE INDEX t_idx ON t (a, b);
+    SELECT pg_get_indexdef('t_idx'::regclass, '2', 't'), pg_get_indexdef('t_idx'::regclass, '0', 'f');
+}
+expect {
+    b|CREATE INDEX t_idx ON public.t USING btree (a, b)
+}
+
+test pg-get-indexdef-has-no-form-with-a-bigint-column {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1::bigint, true);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, bigint, boolean\) does not exist
+}
+
+test pg-get-indexdef-has-no-form-with-an-integer-for-pretty {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1, 1);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, integer, integer\) does not exist
+}
+
+# tursopg does not know the type of a scalar subquery when it chooses the
+# function.
+@compat-gap "function:pg_get_indexdef"
+test pg-get-indexdef-of-a-scalar-subquery {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef((SELECT oid FROM pg_class WHERE relname = 't_idx'));
+}
+expect {
+    CREATE INDEX t_idx ON public.t USING btree (a)
+}
+@sqlstate 42P18
+expect @tursopg error {
+    could not determine data type of argument 1 of pg_get_indexdef\(\)
+}
+
+test pg-get-indexdef-of-a-null-argument-is-null {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, NULL, true) IS NULL,
+           pg_get_indexdef('t_idx'::regclass, 0, NULL) IS NULL,
+           pg_get_indexdef(NULL, 0, true) IS NULL,
+           pg_get_indexdef('t'::regclass, 0, true) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test pg-get-indexdef-has-no-form-with-two-arguments {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, true);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, boolean\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: pg_get_indexdef
+}
+
+# tursopg prints the expressions and the predicate of an index with all their
+# parentheses when pretty is true.
+@compat-gap "function:pg_get_indexdef"
+test pg-get-indexdef-pretty-prints-expressions-with-fewer-parentheses {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_idx ON t ((a + 1)) WHERE a > 0 AND name IS NOT NULL;
+    SELECT pg_get_indexdef('t_idx'::regclass, 0, true);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1, true);
+}
+expect {
+    CREATE INDEX t_idx ON t USING btree ((a + 1)) WHERE a > 0 AND name IS NOT NULL
+    (a + 1)
+}
+expect @tursopg {
+    CREATE INDEX t_idx ON t USING btree (((a + 1))) WHERE ((a > 0) AND (name IS NOT NULL))
+    ((a + 1))
+}
+
+test psql-describe-table-index-list {
+    CREATE TABLE t (id integer PRIMARY KEY, name text);
+    CREATE INDEX t_name_idx ON t (name);
+    SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+      pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, false AS conperiod
+    FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
+      LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))
+    WHERE c.oid = 't'::regclass AND c.oid = i.indrelid AND i.indexrelid = c2.oid
+    ORDER BY i.indisprimary DESC, c2.relname;
+}
+expect {
+    t_pkey|t|t|f|t|CREATE UNIQUE INDEX t_pkey ON t USING btree (id)|PRIMARY KEY (id)|p|f|f|f|0|f
+    t_name_idx|f|f|f|t|CREATE INDEX t_name_idx ON t USING btree (name)|||||f|0|f
+}
+
 test pg-indexes-and-pg-get-indexdef-name-the-schema-of-the-table {
     CREATE TABLE items (id int, name text);
     CREATE INDEX items_name_idx ON items (name);
@@ -1527,6 +1673,22 @@ expect {
     child|p|1|1
     parent|p|1|1
     parent|u|1|1
+}
+
+test pg-dump-table-name-lookup {
+    CREATE TABLE t (id integer PRIMARY KEY);
+    CREATE TABLE t2 (id integer);
+    SELECT c.relname
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n
+         ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+    WHERE c.relkind OPERATOR(pg_catalog.=) ANY
+        (array['r', 'S', 'v', 'm', 'f', 'p'])
+      AND c.relname OPERATOR(pg_catalog.~) '^(t)$' COLLATE pg_catalog.default
+      AND pg_catalog.pg_table_is_visible(c.oid);
+}
+expect {
+    t
 }
 
 test pg-get-indexdef {

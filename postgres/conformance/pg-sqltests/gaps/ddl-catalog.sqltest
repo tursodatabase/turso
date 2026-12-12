@@ -38,14 +38,12 @@ setup p_a_b_c_x_y_fkey {
     CREATE TABLE c (x int, y int, CONSTRAINT c_xy_fkey FOREIGN KEY (x, y) REFERENCES p (a, b));
 }
 
-@backend postgres
-setup auth_uid_on_postgres {
+setup auth_uid {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 }
 
-@backend postgres
-setup auth_uid_from_claims_on_postgres {
+setup auth_uid_from_claims {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'))::uuid $$;
 }
@@ -434,15 +432,11 @@ expect {
 
 # E-28: serial column default in pg_attrdef
 @setup t_id_serial
-@compat-gap "function:pg_get_expr"
 test serial-column-default-in-pg-attrdef {
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
 }
 expect {
     nextval('t_id_seq'::regclass)
-}
-expect @tursopg {
-    nextval ('__turso_ns2200_t_id_seq')
 }
 
 # E-29: serial internal tables visible
@@ -757,17 +751,13 @@ expect {
 }
 
 # E-51: pg_get_indexdef
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef {
     CREATE TABLE t (id int, s text);
     CREATE UNIQUE INDEX t_s_idx ON t (s) WHERE id > 0;
-    SELECT pg_get_indexdef((SELECT oid FROM pg_class WHERE relname = 't_s_idx'));
+    SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 't_s_idx';
 }
 expect {
     CREATE UNIQUE INDEX t_s_idx ON public.t USING btree (s) WHERE (id > 0)
-}
-expect @tursopg {
-    CREATE UNIQUE INDEX t_s_idx ON public.t USING btree (s) WHERE id > 0
 }
 
 # E-52: pg_get_constraintdef FK
@@ -937,7 +927,7 @@ expect {
 }
 
 # E-67: DEFAULT auth.uid() column read back
-@setup auth_uid_on_postgres
+@setup auth_uid
 test default-auth-uid-column-read-back {
     CREATE TABLE t (id int, owner uuid DEFAULT auth.uid());
     INSERT INTO t (id, owner) VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
@@ -1040,7 +1030,7 @@ expect {
 }
 
 # E-87: CHECK calling auth.uid()
-@setup auth_uid_from_claims_on_postgres
+@setup auth_uid_from_claims
 test check-calling-auth-uid {
     CREATE TABLE t (owner uuid CHECK (owner = auth.uid()));
 }
@@ -1514,4 +1504,12 @@ test a-built-in-type-is-not-a-type-of-public {
 @sqlstate 42704
 expect error {
     type "public.int4" does not exist
+}
+
+test sequence-declared-type-in-pg-sequences {
+    CREATE SEQUENCE gap_typed_seq AS integer;
+    SELECT data_type, max_value FROM pg_sequences WHERE sequencename = 'gap_typed_seq';
+}
+expect {
+    integer|2147483647
 }

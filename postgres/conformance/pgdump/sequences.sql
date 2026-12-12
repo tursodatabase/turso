@@ -1,0 +1,12 @@
+CREATE SEQUENCE fresh;
+CREATE SEQUENCE stepped START 10 INCREMENT 5;
+SELECT nextval('stepped'), nextval('stepped');
+CREATE SEQUENCE counting_down INCREMENT -2 MINVALUE -100 MAXVALUE 100 START 100;
+SELECT nextval('counting_down');
+CREATE SEQUENCE cycled MINVALUE 1 MAXVALUE 3 CYCLE;
+SELECT nextval('cycled'), nextval('cycled'), nextval('cycled'), nextval('cycled');
+CREATE SEQUENCE reset START 1;
+SELECT setval('reset', 40);
+SELECT setval('reset', 50, false);
+CREATE SEQUENCE "Odd ""Name""";
+SELECT nextval('"Odd ""Name"""');

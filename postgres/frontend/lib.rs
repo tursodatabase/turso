@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 mod acl;
-mod auth_functions;
 mod auth_members;
 mod cast_planning;
 mod casts;
@@ -14,14 +13,17 @@ mod deparse;
 mod descriptions;
 mod enum_labels;
 mod error;
+mod foreign_keys;
 mod function_catalog;
 mod function_choice;
 mod function_resolution;
 mod functions;
 mod identifiers;
-mod namespaces;
+mod indexes;
+mod namespace;
 mod oids;
 mod open;
+mod operator_classes;
 mod operators;
 mod options;
 mod pg_type;
@@ -32,6 +34,7 @@ mod role_keywords;
 mod roles;
 mod schema_init;
 mod schema_state;
+mod sequence_rows;
 mod session;
 mod settings;
 mod sql_functions;

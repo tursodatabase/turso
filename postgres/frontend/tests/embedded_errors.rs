@@ -207,6 +207,46 @@ fn foreign_key_violation_reports_structured_fields() {
 }
 
 #[test]
+fn foreign_key_of_incomparable_array_types_names_the_types_in_the_detail() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t_parent (id INT[] PRIMARY KEY)")
+        .unwrap();
+    let e = exec_err(
+        &conn,
+        "CREATE TABLE t_child (pid BIGINT[] REFERENCES t_parent)",
+    );
+    assert_eq!(e.sqlstate, "42804");
+    assert_eq!(
+        e.message,
+        "foreign key constraint \"t_child_pid_fkey\" cannot be implemented"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "Key columns \"pid\" of the referencing table and \"id\" of the referenced table are of incompatible types: bigint[] and integer[]."
+        )
+    );
+}
+
+#[test]
+fn foreign_key_of_incomparable_types_names_the_first_pair_that_fails_in_the_detail() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t_parent (a INT, b TEXT, PRIMARY KEY (a, b))")
+        .unwrap();
+    let e = exec_err(
+        &conn,
+        "CREATE TABLE t_child (x INT, y TEXT, FOREIGN KEY (y, x) REFERENCES t_parent)",
+    );
+    assert_eq!(e.sqlstate, "42804");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "Key columns \"y\" of the referencing table and \"a\" of the referenced table are of incompatible types: text and integer."
+        )
+    );
+}
+
+#[test]
 fn not_null_violation_reports_column_name() {
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE t_nn (id INT PRIMARY KEY, name TEXT NOT NULL)")

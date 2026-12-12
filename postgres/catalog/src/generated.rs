@@ -21553,7 +21553,7 @@ pub const PG_SEQUENCE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2224,
     create_sql: PgSequence::CREATE_SQL,
     index_sql: PgSequence::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SEQUENCE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.seqrelid), _ => unreachable!("the key has 1 columns") }), None, 0x85f45421),
+    rows: &CatalogRows::new(&PG_SEQUENCE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.seqrelid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.seqrelid)), 0x85f45421),
 };
 
 impl CatalogTable for PgSequence {
@@ -21562,7 +21562,7 @@ impl CatalogTable for PgSequence {
     const CREATE_SQL: &'static str = PgSequence::CREATE_SQL;
     const INDEX_SQL: &'static [&'static str] = PgSequence::INDEX_SQL;
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int8", "int8", "int8", "int8", "int8", "bool"];
-    const OBJECT: Option<RowObject> = None;
+    const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgClass as CatalogTable>::OID), oid_column: 0 });
     const ROWS: &'static dyn BuiltinRows = PG_SEQUENCE_CATALOG.rows;
 }
 

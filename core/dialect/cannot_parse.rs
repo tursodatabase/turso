@@ -15,7 +15,9 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef};
+use crate::schema::{
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef,
+};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::vdbe::Register;
@@ -26,6 +28,16 @@ pub(crate) struct DialectThatCannotParse;
 impl Dialect for DialectThatCannotParse {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
+    }
+
+    fn role_has_namespace_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _role: RoleId,
+        _privilege: ast::Privilege,
+    ) -> bool {
+        true
     }
 
     fn trigger_assign_function(&self) -> Option<&'static str> {
@@ -545,6 +557,16 @@ impl DialectChecks for DialectThatCannotParse {
     fn check_foreign_key_target<'a>(
         &self,
         _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_foreign_key_column_types(
+        &self,
+        _schema: &Schema,
+        _fk: &ForeignKey,
+        _child: &BTreeTable,
+        _parent: &BTreeTable,
     ) -> Result<()> {
         Ok(())
     }

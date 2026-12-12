@@ -8,9 +8,8 @@ use crate::dialect::{
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
-use crate::security::permission::Object;
 use crate::sync::Arc;
-use crate::translate::{roles, row_security};
+use crate::translate::row_security;
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 
@@ -1988,6 +1987,9 @@ fn translate_add_constraint(
     let database_id = namespace.database_id;
     let mut automatic_index = None;
     let mut automatic_index_data = None;
+    // The position in `btree.unique_sets` of the set of a new UNIQUE
+    // constraint.
+    let mut new_set_position = None;
     match &constraint.constraint {
         ast::TableConstraint::Unique { .. } => {
             let set = UniqueSet::from_table_constraint(&constraint)?;
@@ -1999,6 +2001,7 @@ fn translate_add_constraint(
                 &set,
                 table_indexes,
             )?;
+            new_set_position = Some(btree.unique_sets.len());
             btree.unique_sets.push(set);
             automatic_index_data = Some((index, automatic.root_reg));
             automatic_index = Some(automatic);
@@ -2019,24 +2022,17 @@ fn translate_add_constraint(
             dialect.checks().check_foreign_key_target(&|| {
                 schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
             })?;
-            // The check of the rows reads the parent table, so the role needs
-            // the REFERENCES privilege on it, as in PostgreSQL.
-            let parent = resolver.with_schema(database_id, |s| {
-                s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-            });
-            if let Some(parent) = parent {
-                roles::check_privilege(
-                    resolver,
-                    connection,
-                    NamespaceRef {
-                        database_id,
-                        id: fk.parent_namespace,
-                    },
-                    parent.name.as_str(),
-                    ast::Privilege::References,
-                    || Object::Table(parent.name.as_str().to_string()),
-                )?;
-            }
+            schema::check_references_privilege(&fk, database_id, resolver, connection)?;
+            // PostgreSQL checks the privilege before the types.
+            resolver.with_schema(database_id, |s| {
+                let Some(parent) = s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+                else {
+                    return Ok(());
+                };
+                dialect
+                    .checks()
+                    .check_foreign_key_column_types(s, &fk, &btree, &parent)
+            })?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row
@@ -2148,6 +2144,7 @@ fn translate_add_constraint(
             table: &btree,
             constraint_name: constraint.name.as_ref().map(|name| name.as_str()),
             automatic_index: automatic_index.as_ref(),
+            unique_set: new_set_position.map(|position| &btree.unique_sets[position]),
             statement: input,
         }),
     )?;

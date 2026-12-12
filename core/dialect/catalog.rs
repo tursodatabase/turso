@@ -5,7 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{load::LoadStep, BTreeTable, Index, Schema},
+    schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
     translate::{
         emitter::Resolver,
         schema::{
@@ -332,6 +332,10 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
+    /// The index as the engine resolved the statement: which key is a
+    /// column of the table and which is an expression. Its root page is not
+    /// known yet.
+    pub index: &'a Index,
     pub root_reg: usize,
 }
 
@@ -350,6 +354,10 @@ pub struct CreateSequence<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub root_reg: usize,
+    /// The sequence as the engine runs it.
+    pub sequence: &'a crate::schema::Sequence,
+    /// The integer type that the statement names.
+    pub data_type: Option<&'a ast::Type>,
 }
 
 /// A sequence that is dropped, by `DROP SEQUENCE` or with the column that
@@ -506,6 +514,8 @@ pub struct AddConstraint<'a> {
     pub constraint_name: Option<&'a str>,
     /// The automatic index of a new UNIQUE constraint.
     pub automatic_index: Option<&'a AutomaticIndex>,
+    /// The set of a new UNIQUE constraint, one of the sets of `table`.
+    pub unique_set: Option<&'a UniqueSet>,
     pub statement: &'a str,
 }
 
@@ -626,6 +636,14 @@ pub enum AccessStatement<'a> {
         privileges: &'a [Privilege],
         grantees: &'a [Grantee],
     },
+    /// `GRANT privileges ON SCHEMA schemas TO grantees`, or `REVOKE` when
+    /// `revoke` is set. The schemas are namespaces of the main database.
+    GrantSchemas {
+        revoke: bool,
+        schemas: &'a [NamespaceId],
+        privileges: &'a [Privilege],
+        grantees: &'a [Grantee],
+    },
     /// `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`, or `DISABLE` when
     /// `enabled` is false.
     SetRowSecurity {
@@ -682,6 +700,9 @@ impl AccessStatement<'_> {
             } => "ALTER SEQUENCE ... OWNED BY is not supported".to_string(),
             Self::Grant { revoke, .. } => {
                 format!("{} is not supported", grant_or_revoke(*revoke))
+            }
+            Self::GrantSchemas { revoke, .. } => {
+                format!("{} on schemas is not supported", grant_or_revoke(*revoke))
             }
             Self::SetRowSecurity { .. } | Self::CreatePolicy { .. } | Self::DropPolicy { .. } => {
                 "row-level security is not supported".to_string()

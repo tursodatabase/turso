@@ -1020,3 +1020,425 @@ expect {
     |6|6
     |7|7
 }
+
+# IN on a key column that is not the first column of the index, after
+# equalities or other IN columns. SQLite seeks every one of these key columns.
+
+setup in_key_pk4 {
+    CREATE TABLE pk4(a TEXT NOT NULL, b TEXT NOT NULL, c TEXT NOT NULL, d TEXT NOT NULL, PRIMARY KEY (a, b, c, d));
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 23)
+    INSERT INTO pk4 SELECT substr('xy', i / 12 + 1, 1), substr('pqr', i / 4 % 3 + 1, 1), 'c' || (i % 4 + 1), 'd' || i FROM n;
+    CREATE TABLE keys(c TEXT);
+    INSERT INTO keys VALUES ('c2'), ('c4'), ('c2'), (NULL), ('c9');
+}
+
+setup in_key_nulls {
+    CREATE TABLE n3(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
+    CREATE INDEX n3_abc ON n3(a, b, c);
+    INSERT INTO n3 VALUES (1, 1, 1, 1), (2, 1, 2, 2), (3, 1, NULL, 3), (4, NULL, 1, 4), (5, NULL, 2, 5),
+      (6, NULL, NULL, 6), (7, 2, 1, NULL), (8, 2, 2, 8), (9, 1, 3, 9), (10, 1, 1, NULL);
+}
+
+setup in_key_desc {
+    CREATE TABLE ds(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
+    CREATE INDEX ds_abc ON ds(a, b DESC, c);
+    INSERT INTO ds VALUES (1, 1, 1, 10), (2, 1, 2, 20), (3, 1, 3, 30), (4, 1, 2, 21), (5, 2, 2, 40), (6, 1, 4, 50), (7, 1, 1, 11);
+}
+
+setup in_key_unique {
+    CREATE TABLE uq(id INTEGER PRIMARY KEY, a INT, b INT, v TEXT, UNIQUE (a, b));
+    INSERT INTO uq VALUES (1, 1, 1, 'one'), (2, 1, 2, 'two'), (3, 1, 3, 'three'), (4, 2, 1, 'four'), (5, 1, NULL, 'n1'), (6, 1, NULL, 'n2');
+}
+
+setup in_key_collate {
+    CREATE TABLE co(id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE);
+    CREATE INDEX co_ab ON co(a, b);
+    CREATE TABLE cb(id INTEGER PRIMARY KEY, a INT, b TEXT);
+    CREATE INDEX cb_ab_nocase ON cb(a, b COLLATE NOCASE);
+    INSERT INTO co VALUES (1, 1, 'abc'), (2, 1, 'ABC'), (3, 1, 'Def'), (4, 2, 'abc'), (5, 1, 'xyz');
+    INSERT INTO cb SELECT * FROM co;
+}
+
+setup in_key_affinity {
+    CREATE TABLE af(id INTEGER PRIMARY KEY, a INT, b INT, t TEXT);
+    CREATE INDEX af_ab ON af(a, b);
+    CREATE INDEX af_at ON af(a, t);
+    INSERT INTO af VALUES (1, 1, 2, '2'), (2, 1, 3, '3'), (3, 1, 4, '02'), (4, 2, 2, '2'), (5, 1, 5, 'x');
+}
+
+setup in_key_join {
+    CREATE TABLE lo(id INTEGER PRIMARY KEY, k INT);
+    CREATE TABLE li(id INTEGER PRIMARY KEY, a INT, b INT);
+    CREATE INDEX li_ab ON li(a, b);
+    INSERT INTO lo VALUES (1, 1), (2, 2), (3, NULL), (4, 9);
+    INSERT INTO li VALUES (10, 1, 1), (11, 1, 2), (12, 1, 3), (13, 2, 3), (14, NULL, 1), (15, NULL, 2), (16, 2, 1);
+    CREATE TABLE lk(v INT);
+    INSERT INTO lk VALUES (1), (3);
+}
+
+setup in_key_dml {
+    CREATE TABLE m(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
+    CREATE INDEX m_ab ON m(a, b);
+    INSERT INTO m VALUES (1, 1, 1, 0), (2, 1, 2, 0), (3, 1, 3, 0), (4, 2, 1, 0), (5, 1, 11, 0), (6, 1, 2, 0);
+}
+
+# IN on the third key column after two equalities.
+@setup in_key_pk4
+test in-key-after-eq-prefix {
+    SELECT d FROM pk4 WHERE a = 'x' AND b = 'q' AND c IN ('c1', 'c3', 'c9') ORDER BY d;
+}
+expect {
+    d4
+    d6
+}
+
+# NULL and repeated values in the IN list.
+@setup in_key_pk4
+test in-key-after-eq-prefix-null-and-duplicates {
+    SELECT d FROM pk4 WHERE a = 'y' AND b = 'p' AND c IN ('c2', NULL, 'c2', 'c4') ORDER BY d;
+}
+expect {
+    d13
+    d15
+}
+
+# IN on the second key column after one equality.
+@setup in_key_pk4
+test in-key-on-second-column {
+    SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p') ORDER BY d;
+}
+expect {
+    p|c1|d0
+    p|c2|d1
+    r|c3|d10
+    r|c4|d11
+    p|c3|d2
+    p|c4|d3
+    r|c1|d8
+    r|c2|d9
+}
+
+# IN on the first and the third key column.
+@setup in_key_pk4
+test in-key-on-two-columns {
+    SELECT d FROM pk4 WHERE a IN ('y', 'x') AND b = 'r' AND c IN ('c4', 'c1') ORDER BY d;
+}
+expect {
+    d11
+    d20
+    d23
+    d8
+}
+
+# IN on every one of the first three key columns.
+@setup in_key_pk4
+test in-key-on-three-columns {
+    SELECT d FROM pk4 WHERE a IN ('x', 'y', 'z') AND b IN ('q', 'r') AND c IN ('c2', 'c3') ORDER BY d;
+}
+expect {
+    d10
+    d17
+    d18
+    d21
+    d22
+    d5
+    d6
+    d9
+}
+
+# IN subquery with NULL, duplicate and unmatched values.
+@setup in_key_pk4
+test in-key-subquery-after-eq-prefix {
+    SELECT d FROM pk4 WHERE a = 'x' AND b = 'p' AND c IN (SELECT c FROM keys) ORDER BY d;
+}
+expect {
+    d1
+    d3
+}
+
+# IN subquery with no rows.
+@setup in_key_pk4
+test in-key-empty-subquery-after-eq-prefix {
+    SELECT d FROM pk4 WHERE a = 'x' AND b = 'p' AND c IN (SELECT c FROM keys WHERE 0) ORDER BY d;
+}
+expect {
+}
+
+# Range on the key column after an IN column.
+@setup in_key_pk4
+test in-key-range-after-in {
+    SELECT d FROM pk4 WHERE a = 'x' AND b IN ('p', 'r') AND c > 'c2' ORDER BY d;
+    SELECT d FROM pk4 WHERE a = 'y' AND b IN ('q', 'r') AND c BETWEEN 'c2' AND 'c3' ORDER BY d;
+}
+expect {
+    d10
+    d11
+    d2
+    d3
+    d17
+    d18
+    d21
+    d22
+}
+
+# An equality and an IN on the same column.
+@setup in_key_pk4
+test in-key-equality-and-in-on-one-column {
+    SELECT d FROM pk4 WHERE a = 'x' AND b = 'p' AND b IN ('p', 'q') AND c IN ('c1', 'c2') ORDER BY d;
+    SELECT d FROM pk4 WHERE a = 'x' AND b = 'p' AND b IN ('q', 'r') ORDER BY d;
+}
+expect {
+    d0
+    d1
+}
+
+# ORDER BY the IN column, in both directions.
+@setup in_key_pk4
+test in-key-order-by-in-column {
+    SELECT b, c FROM pk4 WHERE a = 'x' AND b IN ('r', 'p') AND c = 'c2' ORDER BY b;
+    SELECT b, c FROM pk4 WHERE a = 'x' AND b IN ('r', 'p') AND c = 'c2' ORDER BY b DESC;
+}
+expect {
+    p|c2
+    r|c2
+    r|c2
+    p|c2
+}
+
+# ORDER BY key columns with LIMIT.
+@setup in_key_pk4
+test in-key-order-by-key-columns-with-limit {
+    SELECT a, b, c FROM pk4 WHERE a IN ('x', 'y') AND b IN ('p', 'r') AND c IN ('c1', 'c4') ORDER BY a, b, c LIMIT 5;
+    SELECT a, b, c FROM pk4 WHERE a IN ('x', 'y') AND b IN ('p', 'r') AND c IN ('c1', 'c4') ORDER BY a DESC, b DESC, c DESC LIMIT 5;
+}
+expect {
+    x|p|c1
+    x|p|c4
+    x|r|c1
+    x|r|c4
+    y|p|c1
+    y|r|c4
+    y|r|c1
+    y|p|c4
+    y|p|c1
+    x|r|c4
+}
+
+# ORDER BY a key column that comes after the IN column.
+@setup in_key_pk4
+test in-key-order-by-column-after-in {
+    SELECT b, c FROM pk4 WHERE a = 'y' AND b IN ('p', 'q') ORDER BY c, b;
+}
+expect {
+    p|c1
+    q|c1
+    p|c2
+    q|c2
+    p|c3
+    q|c3
+    p|c4
+    q|c4
+}
+
+# Count and GROUP BY over an IN key.
+@setup in_key_pk4
+test in-key-aggregate {
+    SELECT count(*) FROM pk4 WHERE a = 'x' AND b IN ('p', 'q') AND c IN ('c1', 'c2', 'c3');
+    SELECT b, count(*) FROM pk4 WHERE a = 'y' AND b IN ('r', 'q') GROUP BY b ORDER BY b;
+}
+expect {
+    6
+    q|4
+    r|4
+}
+
+# IN on nullable index columns; NULL never matches IN.
+@setup in_key_nulls
+test in-key-nullable-columns {
+    SELECT id FROM n3 WHERE a = 1 AND b IN (1, 2, NULL) ORDER BY id;
+    SELECT id FROM n3 WHERE a = 1 AND b = 1 AND c IN (1, NULL) ORDER BY id;
+}
+expect {
+    1
+    2
+    10
+    1
+}
+
+# NULL in the equality before the IN column.
+@setup in_key_nulls
+test in-key-null-prefix {
+    SELECT id FROM n3 WHERE a IS NULL AND b IN (1, 2) ORDER BY id;
+    SELECT id FROM n3 WHERE a = NULL AND b IN (1, 2) ORDER BY id;
+}
+expect {
+    4
+    5
+}
+
+# IN on a DESC index column.
+@setup in_key_desc
+test in-key-desc-index-column {
+    SELECT id FROM ds WHERE a = 1 AND b IN (1, 2, 4) ORDER BY id;
+    SELECT b, c FROM ds WHERE a = 1 AND b IN (1, 2, 4) ORDER BY b, c;
+    SELECT b, c FROM ds WHERE a = 1 AND b IN (1, 2, 4) ORDER BY b DESC, c DESC;
+}
+expect {
+    1
+    2
+    4
+    6
+    7
+    1|10
+    1|11
+    2|20
+    2|21
+    4|50
+    4|50
+    2|21
+    2|20
+    1|11
+    1|10
+}
+
+# IN on the last column of a UNIQUE index returns many rows.
+@setup in_key_unique
+test in-key-last-column-of-unique-index {
+    SELECT v FROM uq WHERE a = 1 AND b IN (3, 1, 2, NULL) ORDER BY v;
+    SELECT v FROM uq WHERE a = 1 AND b IN (SELECT b FROM uq WHERE b < 3) ORDER BY v;
+}
+expect {
+    one
+    three
+    two
+    one
+    two
+}
+
+# IN on a NOCASE column and index.
+@setup in_key_collate
+test in-key-nocase-column {
+    SELECT id FROM co WHERE a = 1 AND b IN ('ABC', 'def') ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+}
+
+# The index collation is not the one the IN compares with.
+@setup in_key_collate
+test in-key-index-collation-differs {
+    SELECT id FROM cb WHERE a = 1 AND b IN ('ABC', 'def') ORDER BY id;
+    SELECT id FROM cb WHERE a = 1 AND b COLLATE NOCASE IN ('ABC', 'def') ORDER BY id;
+}
+expect {
+    2
+    1
+    2
+    3
+}
+
+# Values of the IN list get the affinity of the column.
+@setup in_key_affinity
+test in-key-affinity {
+    SELECT id FROM af WHERE a = 1 AND b IN ('2', '3.0', 'x') ORDER BY id;
+    SELECT id FROM af WHERE a = 1 AND t IN (2, 3) ORDER BY id;
+}
+expect {
+    1
+    2
+    1
+    2
+}
+
+# The equality before the IN column reads the outer table.
+@setup in_key_join
+test in-key-prefix-from-outer-table {
+    SELECT lo.id, li.id FROM lo JOIN li ON li.a = lo.k WHERE li.b IN (1, 3) ORDER BY lo.id, li.id;
+}
+expect {
+    1|10
+    1|12
+    2|13
+    2|16
+}
+
+# LEFT JOIN with the IN in the ON clause; the outer row with k NULL must not match inner rows with a NULL.
+@setup in_key_join
+test in-key-left-join-on-clause {
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (1, 2) ORDER BY lo.id, li.id;
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (SELECT v FROM lk) ORDER BY lo.id, li.id;
+}
+expect {
+    1|10
+    1|11
+    2|16
+    3|
+    4|
+    1|10
+    1|12
+    2|13
+    2|16
+    3|
+    4|
+}
+
+# LEFT JOIN with the IN in the WHERE clause filters the NULL rows.
+@setup in_key_join
+test in-key-left-join-where-clause {
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k WHERE li.b IN (1, 2) ORDER BY lo.id, li.id;
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k WHERE li.b IN (1, 2) OR li.b IS NULL ORDER BY lo.id, li.id;
+}
+expect {
+    1|10
+    1|11
+    2|16
+    1|10
+    1|11
+    2|16
+    3|
+    4|
+}
+
+# UPDATE of rows found with an IN key.
+@setup in_key_dml
+test in-key-update {
+    UPDATE m SET c = c + 1 WHERE a = 1 AND b IN (2, 3);
+    SELECT id, a, b, c FROM m ORDER BY id;
+}
+expect {
+    1|1|1|0
+    2|1|2|1
+    3|1|3|1
+    4|2|1|0
+    5|1|11|0
+    6|1|2|1
+}
+
+# UPDATE that moves a row to a later IN value changes it once.
+@setup in_key_dml
+test in-key-update-of-in-column {
+    UPDATE m SET b = b + 10, c = c + 1 WHERE a = 1 AND b IN (1, 11, 12);
+    SELECT id, a, b, c FROM m ORDER BY id;
+}
+expect {
+    1|1|11|1
+    2|1|2|0
+    3|1|3|0
+    4|2|1|0
+    5|1|21|1
+    6|1|2|0
+}
+
+# DELETE of rows found with an IN key.
+@setup in_key_dml
+test in-key-delete {
+    DELETE FROM m WHERE a = 1 AND b IN (2, 11, 99);
+    SELECT id FROM m ORDER BY id;
+}
+expect {
+    1
+    3
+    4
+}

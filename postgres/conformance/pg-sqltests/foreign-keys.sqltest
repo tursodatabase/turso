@@ -659,6 +659,254 @@ expect {
     7
 }
 
+# GIVEN a date primary key WHEN a timestamp column references it THEN the foreign key is created, because the btree family of date has an equality operator for date and timestamp, although timestamp has no implicit cast to date
+test fk-type-timestamp-to-date-accepted {
+    CREATE TABLE p (d date PRIMARY KEY);
+    CREATE TABLE c (ts timestamp REFERENCES p (d));
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_ts_fkey
+}
+
+# GIVEN an int2vector unique key WHEN an int2vector column references it THEN the foreign key is created
+test fk-type-int2vector-to-int2vector-accepted {
+    CREATE TABLE p (k int2vector UNIQUE);
+    CREATE TABLE c (k int2vector REFERENCES p (k));
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_k_fkey
+}
+
+# GIVEN a text primary key WHEN a varchar column references it THEN the foreign key is created
+test fk-type-varchar-to-text-accepted {
+    CREATE TABLE p (code text PRIMARY KEY);
+    CREATE TABLE c (code varchar(4) REFERENCES p (code));
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_code_fkey
+}
+
+# GIVEN a bigint primary key WHEN a column of a domain over int references it THEN the foreign key is created, because the base type of the domain is compared
+test fk-type-domain-over-int-to-int8-accepted {
+    CREATE DOMAIN fk_small AS int;
+    CREATE TABLE p (id bigint PRIMARY KEY);
+    CREATE TABLE c (pid fk_small REFERENCES p (id));
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_pid_fkey
+}
+
+# Foreign keys whose column types PostgreSQL cannot compare. PostgreSQL
+# refuses them when it adds the key.
+
+# GIVEN an int primary key WHEN a text column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-text-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid text REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN an inet column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-inet-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid inet REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN a numeric column references it THEN CREATE TABLE fails with 42804, because numeric has no implicit cast to int, although int has one to numeric
+test fk-rejects-numeric-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid numeric REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN a real column references it THEN CREATE TABLE fails with 42804, because real has no implicit cast to int, although int has one to real
+test fk-rejects-real-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid real REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN a bool column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-bool-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid bool REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a uuid primary key WHEN a text column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-text-referencing-uuid {
+    CREATE TABLE p (id uuid PRIMARY KEY);
+    CREATE TABLE c (pid text REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a primary key of an enum type WHEN a column of another enum type with the same labels references it THEN CREATE TABLE fails with 42804
+test fk-rejects-different-enum-types {
+    CREATE TYPE fk_enum_a AS ENUM ('red', 'blue');
+    CREATE TYPE fk_enum_b AS ENUM ('red', 'blue');
+    CREATE TABLE p (id fk_enum_a PRIMARY KEY);
+    CREATE TABLE c (pid fk_enum_b REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a primary key (int, text) WHEN a foreign key names its columns in the order (text, int) THEN CREATE TABLE fails with 42804 and the name of the key lists the columns in that order
+test fk-rejects-composite-swapped-column-types {
+    CREATE TABLE p (a int, b text, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, y text, FOREIGN KEY (y, x) REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_y_x_fkey" cannot be implemented}
+
+# GIVEN a new table with a primary key (int, text) WHEN a foreign key of the table references that key with the columns (text, int) THEN CREATE TABLE fails with 42804
+test fk-rejects-self-reference-swapped-column-types {
+    CREATE TABLE t (
+        p1 int,
+        p2 text,
+        p3 int,
+        p4 text,
+        PRIMARY KEY (p1, p2),
+        FOREIGN KEY (p4, p3) REFERENCES t
+    );
+}
+@sqlstate 42804
+expect error {foreign key constraint "t_p4_p3_fkey" cannot be implemented}
+
+# GIVEN an int primary key and a table with a text column WHEN ALTER TABLE adds a foreign key from the text column THEN the statement fails with 42804
+test add-foreign-key-with-key-columns-of-incompatible-types {
+    CREATE TABLE owners (id int PRIMARY KEY);
+    CREATE TABLE pets (owner_email text);
+    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (id);
+}
+@sqlstate 42804
+expect error {foreign key constraint "pets_owner_email_fkey" cannot be implemented}
+
+# GIVEN an enum primary key WHEN a column of a domain over that enum references it THEN CREATE TABLE fails with 42804, because PostgreSQL does not take a domain over an enum as the enum
+test fk-rejects-domain-over-enum-referencing-enum {
+    CREATE TYPE fk_color AS ENUM ('red', 'blue');
+    CREATE DOMAIN fk_color_domain AS fk_color;
+    CREATE TABLE p (id fk_color PRIMARY KEY);
+    CREATE TABLE c (pid fk_color_domain REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a primary key of a domain over an enum WHEN a column of the same domain references it THEN CREATE TABLE fails with 42804, because PostgreSQL does not take a domain over an enum as an enum, on either side
+test fk-rejects-domain-over-enum-referencing-same-domain {
+    CREATE TYPE fk_color AS ENUM ('red', 'blue');
+    CREATE DOMAIN fk_color_domain AS fk_color;
+    CREATE TABLE p (id fk_color_domain PRIMARY KEY);
+    CREATE TABLE c (pid fk_color_domain REFERENCES p (id));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN a varchar primary key WHEN an int column references it THEN CREATE TABLE fails with 42804, because varchar takes the class of text, the preferred type of the string types, over that of bpchar
+test fk-rejects-int-referencing-varchar {
+    CREATE TABLE p (code varchar PRIMARY KEY);
+    CREATE TABLE c (code int REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_code_fkey" cannot be implemented}
+
+# GIVEN tables in a schema that is not public WHEN a text column references an int key THEN the error names the key without the schema
+test fk-rejects-incompatible-types-in-another-schema {
+    CREATE SCHEMA fk_s;
+    CREATE TABLE fk_s.p (id int PRIMARY KEY);
+    CREATE TABLE fk_s.c (pid text REFERENCES fk_s.p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_pid_fkey" cannot be implemented}
+
+# GIVEN an int primary key WHEN a text column references it in a named constraint THEN the error names that constraint
+test fk-rejects-incompatible-types-with-a-constraint-name {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid text CONSTRAINT c_to_p REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_to_p" cannot be implemented}
+
+# GIVEN an int key in the table fk_o.t WHEN a new table t in public references fk_o.t with a text column THEN CREATE TABLE fails with 42804, because the parent is fk_o.t and not the new table of the same name
+test fk-rejects-incompatible-types-to-a-table-of-the-same-name-in-another-schema {
+    CREATE SCHEMA fk_o;
+    CREATE TABLE fk_o.t (id int PRIMARY KEY);
+    CREATE TABLE t (id text PRIMARY KEY, r text REFERENCES fk_o.t);
+}
+@sqlstate 42804
+expect error {foreign key constraint "t_r_fkey" cannot be implemented}
+
+# GIVEN a table with an int primary key and a text column WHEN ALTER TABLE adds a foreign key from the text column to the table itself THEN the statement fails with 42804
+test add-foreign-key-to-its-own-table-with-key-columns-of-incompatible-types {
+    CREATE TABLE staff (id int PRIMARY KEY, boss text);
+    ALTER TABLE staff ADD FOREIGN KEY (boss) REFERENCES staff;
+}
+@sqlstate 42804
+expect error {foreign key constraint "staff_boss_fkey" cannot be implemented}
+
+# GIVEN an int[] primary key WHEN a column of an array of a domain over int references it THEN CREATE TABLE fails with 42804, because PostgreSQL keeps the domain of the elements of an array, so the two array types differ
+test fk-rejects-array-of-domain-referencing-array-of-base {
+    CREATE DOMAIN fk_dint AS int;
+    CREATE TABLE p (id int[] PRIMARY KEY);
+    CREATE TABLE c (x fk_dint[] REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_x_fkey" cannot be implemented}
+
+# GIVEN a primary key of an array of a domain over int WHEN an int[] column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-array-of-base-referencing-array-of-domain {
+    CREATE DOMAIN fk_dint AS int;
+    CREATE TABLE p (id fk_dint[] PRIMARY KEY);
+    CREATE TABLE c (x int[] REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_x_fkey" cannot be implemented}
+
+# GIVEN a primary key of an array of a domain over int WHEN a column of the same array type references it THEN the foreign key is created
+test fk-type-array-of-domain-to-same-array-accepted {
+    CREATE DOMAIN fk_dint AS int;
+    CREATE TABLE p (id fk_dint[] PRIMARY KEY);
+    CREATE TABLE c (x fk_dint[] REFERENCES p);
+    SELECT conname FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_x_fkey
+}
+
+# GIVEN an int primary key WHEN an int[] column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-int-array-referencing-int {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (id int[] REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_id_fkey" cannot be implemented}
+
+# GIVEN an int[] primary key WHEN an int column references it THEN CREATE TABLE fails with 42804
+test fk-rejects-int-referencing-int-array {
+    CREATE TABLE p (id int[] PRIMARY KEY);
+    CREATE TABLE c (id int REFERENCES p);
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_id_fkey" cannot be implemented}
+
+# GIVEN an int2vector unique key WHEN an int column references it THEN CREATE TABLE fails with 42804, because the default btree operator class of int2vector is array_ops, which compares only the same array type
+test fk-rejects-int-referencing-int2vector {
+    CREATE TABLE p (k int2vector UNIQUE);
+    CREATE TABLE c (k int REFERENCES p (k));
+}
+@sqlstate 42804
+expect error {foreign key constraint "c_k_fkey" cannot be implemented}
+
 # Structural DDL and valid-path enforcement invariants from PostgreSQL's
 # foreign_key and generated_stored regression tests.
 

@@ -5,10 +5,12 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
-use crate::catalog::{self, PostgresDialect, TypingMode};
+use crate::catalog::{self, PostgresDialect, TypingMode, BUILTIN_SCHEMA_NAMES};
+use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
+use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_schema_usage};
 use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
@@ -48,6 +50,7 @@ use turso_pg_parser::translator::{
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
+use turso_pg_parser::StatementTarget;
 
 use crate::copy::parse_copy_text_format;
 use turso_core::SessionRole;
@@ -565,6 +568,7 @@ fn translate_statement<'a>(
         StatementResultKind::Command
     };
 
+    check_statement_target(&pg_conn.conn, &parse_result)?;
     if let Some(stmt) = try_prepare_special(pg_conn, sql, &mut parse_result, result_kind)? {
         return Ok(Translation::Prepared(Box::new(
             stmt.with_tx_tracking(
@@ -621,6 +625,7 @@ fn translate_statement<'a>(
             )));
         }
     }
+    refuse_sequences_in_write_from(&pg_conn.conn, &parse_result)?;
     let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
@@ -750,6 +755,40 @@ fn translate_statement<'a>(
         marks_query_start,
         enum_labels: check_enum_labels(&parse_result),
     })))
+}
+
+/// Checks that the current role may create or alter what the statement
+/// names as its target: CREATE on the schema of a new table, domain or
+/// function, and the ownership of the table of ALTER TABLE, CREATE INDEX or
+/// CREATE POLICY. PostgreSQL checks this before it resolves the types,
+/// tables and functions that the statement names, and so does this function,
+/// so that a role that may not run the statement learns that first, not that
+/// it lacks USAGE on the schema of one of those names. Core checks the same
+/// privileges again when it prepares the statement.
+fn check_statement_target(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    let Some(target) = turso_pg_parser::statement_target(parse_result) else {
+        return Ok(());
+    };
+    // As when core prepares the statement, see what other connections
+    // committed: a table that one of them created is not missing.
+    conn.maybe_update_schema();
+    match target {
+        StatementTarget::CreatedIn(schema) => {
+            let schema = match schema {
+                Some(schema) => schema,
+                None => current_schema(conn).ok_or_else(no_schema_to_create_in)?,
+            };
+            check_schema_exists(conn, &schema)?;
+            check_schema_privilege(conn, &schema, ast::Privilege::Create)
+        }
+        StatementTarget::FunctionCreatedIn(schema) => {
+            check_create_function_in(conn, schema.as_deref())
+        }
+        StatementTarget::Table(schema, name) => check_table_owner(conn, schema.as_deref(), &name),
+    }
 }
 
 /// The query that `PREPARE` kept, with the arguments of `execute` bound as
@@ -1803,8 +1842,11 @@ fn name_foreign_key_tables<'a>(
             Some(schema) => {
                 // Refuses main and temp, which name databases of the engine.
                 turso_pg_parser::schema_qualifier(schema).map_err(sql_parse_error)?;
-                conn.qualifier(schema)
-                    .ok_or_else(|| undefined_schema(schema))?
+                let namespace = conn
+                    .qualifier(schema)
+                    .ok_or_else(|| undefined_schema(schema))?;
+                check_schema_usage(conn, schema)?;
+                namespace
             }
             None => foreign_key_table_namespace(conn, name, created.as_ref())?,
         };
@@ -1818,6 +1860,37 @@ fn name_foreign_key_tables<'a>(
     // `parse` cuts a name.
     let parse_result = turso_pg_parser::parse_stored_table(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
+}
+
+/// Fails when the FROM list of an UPDATE, or the USING list of a DELETE, names
+/// a sequence, because PostgreSQL cannot lock the rows of a sequence.
+fn refuse_sequences_in_write_from(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    for (schema, name) in turso_pg_parser::write_from_relations(parse_result) {
+        let is_sequence = relation_lookup_namespaces(conn, schema.as_deref())
+            .into_iter()
+            .find_map(|namespace| {
+                conn.with_schema(namespace.database_id(), |s| {
+                    let namespace = namespace.target.id;
+                    let is_relation = s.get_table(namespace, &name).is_some()
+                        || s.get_view(namespace, &name).is_some()
+                        || s.get_materialized_view(namespace, &name).is_some();
+                    let is_sequence = s.get_sequence(namespace, &name).is_some();
+                    (is_relation || is_sequence).then_some(is_sequence)
+                })
+            })
+            .unwrap_or(false);
+        if is_sequence {
+            return Err(sqlstate_error(
+                SQLSTATE_WRONG_OBJECT_TYPE,
+                format!("cannot lock rows in sequence \"{name}\""),
+                None,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `sql` with each regclass or regtype constant that the statement stores
@@ -1987,14 +2060,18 @@ fn create_table_schema_from_search_path(
     let Some(location) = unqualified_create_table_name_location(parse_result) else {
         return Ok(None);
     };
-    let schema = current_schema(&pg_conn.conn).ok_or_else(|| {
-        sqlstate_error(
-            SQLSTATE_INVALID_SCHEMA_NAME,
-            "no schema has been selected to create in",
-            None,
-        )
-    })?;
+    let schema = current_schema(&pg_conn.conn).ok_or_else(no_schema_to_create_in)?;
     Ok(Some((location, schema)))
+}
+
+/// PostgreSQL's error for a statement that creates an object without naming
+/// a schema, when the search path has no schema to create it in.
+fn no_schema_to_create_in() -> LimboError {
+    sqlstate_error(
+        SQLSTATE_INVALID_SCHEMA_NAME,
+        "no schema has been selected to create in",
+        None,
+    )
 }
 
 /// Whether the schema of table `table` already has a table, index, view or
@@ -2230,7 +2307,10 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
         .search_path()
         .unwrap_or_else(|| vec!["public".to_owned()])
     {
-        if catalog::namespace_exists(conn, &name) && !schemas.contains(&name) {
+        if catalog::namespace_exists(conn, &name)
+            && has_schema_usage(conn, &name)
+            && !schemas.contains(&name)
+        {
             schemas.push(name);
         }
     }
@@ -2377,6 +2457,11 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             if let Err(missing_schema) = check_schema_exists(conn, schema) {
                 return missing_schema;
             }
+            // As in PostgreSQL, a role without USAGE on the schema learns
+            // that, not whether the schema has the type.
+            if let Err(denied) = check_schema_usage(conn, schema) {
+                return denied;
+            }
             if kind == "type" && !type_exists(conn, Some(schema), name) {
                 return sqlstate_error(
                     SQLSTATE_UNDEFINED_OBJECT,
@@ -2396,6 +2481,9 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             if let Some(schema) = schema {
                 if let Err(missing_schema) = check_schema_exists(conn, schema) {
                     return missing_schema;
+                }
+                if let Err(denied) = check_schema_usage(conn, schema) {
+                    return denied;
                 }
             }
             let exists = if is_array {
@@ -2440,8 +2528,8 @@ fn prepare_set_transaction(
 }
 
 /// Checks that the current role may run a statement that the frontend runs
-/// itself, outside the privilege checks of core. Only a superuser may change
-/// schemas or read files, and a superuser owns every object.
+/// itself, outside the privilege checks of core. Only a superuser may create
+/// or drop schemas or read files. A function needs CREATE on its schema.
 fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<()> {
     if conn.current_role_is_superuser() {
         return Ok(());
@@ -2470,13 +2558,9 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }
-        FrontendStmt::CreateFunction(stmt) => PermissionDenied::privilege(
-            Action::Create,
-            Object::Schema(sql_functions::creation_schema_name(
-                conn,
-                stmt.schema.as_deref(),
-            )?),
-        ),
+        FrontendStmt::CreateFunction(stmt) => {
+            return check_create_function_in(conn, stmt.schema.as_deref())
+        }
         // Who may drop a function is decided when the function is found.
         FrontendStmt::DropFunction(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
@@ -2493,6 +2577,13 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
     Err(LimboError::PermissionDenied(Box::new(denial)))
 }
 
+/// Fails unless the current role has CREATE on the schema that CREATE
+/// FUNCTION makes a function of `schema` in.
+fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<()> {
+    let schema = sql_functions::creation_schema_name(conn, schema)?;
+    check_schema_privilege(conn, &schema, ast::Privilege::Create)
+}
+
 /// The engine statement that stores a GRANT or REVOKE. The engine checks
 /// the tables and the dialect the roles, tables first as in PostgreSQL. `ALL
 /// TABLES IN SCHEMA` names the tables, views and materialized views of each
@@ -2500,6 +2591,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
 /// there are none.
 fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<DeferredStatement>> {
     let relations = match &stmt.tables {
+        PgGrantTables::Schemas(schemas) => return grant_on_schemas_commands(stmt, schemas, conn),
         PgGrantTables::Named(tables) => tables.clone(),
         PgGrantTables::AllInSchemas(schemas) => {
             let mut relations = Vec::new();
@@ -2559,6 +2651,37 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
                 privileges: stmt.privileges.clone(),
                 on_sequences: stmt.on_sequences,
                 relations,
+            },
+            grantees: stmt.roles.iter().map(PgGrantee::to_ast).collect(),
+        })),
+        context: CommandContext::Default,
+    }])
+}
+
+/// The engine statement that stores a GRANT or REVOKE on schemas. The
+/// built-in schemas other than `public` have built-in rows that a statement
+/// cannot replace, so a GRANT or REVOKE on one is refused.
+fn grant_on_schemas_commands(
+    stmt: &PgGrantStmt,
+    schemas: &[String],
+    conn: &Arc<Connection>,
+) -> Result<Vec<DeferredStatement>> {
+    let statement = if stmt.revoke { "REVOKE" } else { "GRANT" };
+    for schema in schemas {
+        check_schema_exists(conn, schema)?;
+        if BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
+            return Err(not_supported(format!("{statement} on schema {schema}")));
+        }
+    }
+    Ok(vec![DeferredStatement {
+        command: DeferredCommand::Ast(ast::Stmt::Grant(ast::Grant {
+            revoke: stmt.revoke,
+            objects: ast::GrantObjects::Schemas {
+                privileges: stmt.privileges.clone(),
+                schemas: schemas
+                    .iter()
+                    .map(|schema| ast::Name::exact(schema.clone()))
+                    .collect(),
             },
             grantees: stmt.roles.iter().map(PgGrantee::to_ast).collect(),
         })),
@@ -3458,10 +3581,10 @@ mod tests {
         Database, DatabaseOpts, MemoryIO, OpenFlags, OpenOptions, SessionRole, Value,
     };
 
-    #[test]
-    fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
-        // Materialized views do not work under MVCC, which
-        // `open_database_with_io` turns on.
+    /// A connection to a database in memory without MVCC, which
+    /// `open_database_with_io` turns on, and under which materialized
+    /// views do not work.
+    fn connect_without_mvcc() -> PgConnection {
         let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
         let file = io
             .open_file(":memory:", turso_core::OpenFlags::default(), true)
@@ -3486,7 +3609,37 @@ mod tests {
                 turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
             }
         };
-        let conn = PgConnection::connect(&db).unwrap();
+        PgConnection::connect(&db).unwrap()
+    }
+
+    #[test]
+    fn create_materialized_view_needs_usage_on_the_schemas_that_its_query_names() {
+        let conn = connect_without_mvcc();
+        conn.execute(
+            "CREATE SCHEMA su; \
+             CREATE TABLE su.t (x int); \
+             GRANT SELECT ON su.t TO PUBLIC; \
+             CREATE FUNCTION su.answer() RETURNS int LANGUAGE sql AS 'SELECT 42'; \
+             CREATE ROLE creator; \
+             GRANT CREATE ON SCHEMA public TO creator; \
+             SET ROLE creator;",
+        )
+        .unwrap();
+        for query in ["SELECT x FROM su.t", "SELECT su.answer() AS a"] {
+            let error = conn
+                .execute(format!("CREATE MATERIALIZED VIEW mv AS {query}"))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "permission denied for schema su",
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
+        let conn = connect_without_mvcc();
         conn.execute(
             "CREATE SCHEMA app; \
              CREATE TABLE t (x int); \

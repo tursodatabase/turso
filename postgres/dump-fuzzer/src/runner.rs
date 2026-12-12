@@ -167,36 +167,8 @@ impl Runner {
         generated: &Generated,
     ) -> Result<()> {
         stage("starting tursopg");
-        let log_path = directory.join("server.log");
-        let log = File::create(&log_path)?;
-        let mut server = Process(
-            Command::new(&self.binary)
-                .arg("--server")
-                .arg("127.0.0.1:0")
-                .arg(directory.join("turso.db"))
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .spawn()
-                .context("start tursopg")?,
-        );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let port = loop {
-            if let Some(status) = server.0.try_wait()? {
-                bail!("tursopg exited during startup: {status}; see server.log");
-            }
-            let log = fs::read_to_string(&log_path)?;
-            if let Some((_, rest)) = log.split_once("PostgreSQL server listening on 127.0.0.1:") {
-                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                let port: u16 = digits.parse().context("invalid server port")?;
-                break port;
-            }
-            if Instant::now() >= deadline {
-                bail!("tursopg startup timed out; see server.log");
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
-        let turso = format!("postgresql://turso@127.0.0.1:{port}/main?sslmode=disable");
+        let server = TursopgServer::start(&self.binary, directory)?;
+        let turso = server.dsn();
         for (name, dsn) in [("postgres", reference), ("turso", turso.as_str())] {
             stage(&format!("loading SQL into {name}"));
             let bootstrap = self
@@ -235,16 +207,73 @@ impl Runner {
     }
 
     fn psql(&self, dsn: &str) -> Command {
-        let mut command = Command::new(&self.psql);
-        command.args([
-            "-X",
-            "--no-password",
-            "--set",
-            "ON_ERROR_STOP=1",
-            "--dbname",
-            dsn,
-        ]);
-        command
+        psql_command(&self.psql, dsn)
+    }
+}
+
+/// A psql command that stops at the first error and reads no psqlrc or
+/// password prompt, connected to `dsn`.
+pub fn psql_command(psql: &Path, dsn: &str) -> Command {
+    let mut command = Command::new(psql);
+    command.args([
+        "-X",
+        "--no-password",
+        "--set",
+        "ON_ERROR_STOP=1",
+        "--dbname",
+        dsn,
+    ]);
+    command
+}
+
+/// A running tursopg server on a free port, stopped on drop.
+pub struct TursopgServer {
+    _process: Process,
+    port: u16,
+}
+
+impl TursopgServer {
+    /// Starts `binary` on a database in `directory`, and waits until it listens.
+    pub fn start(binary: &Path, directory: &Path) -> Result<Self> {
+        let log_path = directory.join("server.log");
+        let log = File::create(&log_path)?;
+        let mut process = Process(
+            Command::new(binary)
+                .arg("--server")
+                .arg("127.0.0.1:0")
+                .arg(directory.join("turso.db"))
+                .stdin(Stdio::null())
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .spawn()
+                .context("start tursopg")?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let port = loop {
+            if let Some(status) = process.0.try_wait()? {
+                bail!("tursopg exited during startup: {status}; see server.log");
+            }
+            let log = fs::read_to_string(&log_path)?;
+            if let Some((_, rest)) = log.split_once("PostgreSQL server listening on 127.0.0.1:") {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                break digits.parse().context("invalid server port")?;
+            }
+            if Instant::now() >= deadline {
+                bail!("tursopg startup timed out; see server.log");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        Ok(Self {
+            _process: process,
+            port,
+        })
+    }
+
+    pub fn dsn(&self) -> String {
+        format!(
+            "postgresql://turso@127.0.0.1:{}/main?sslmode=disable",
+            self.port
+        )
     }
 }
 

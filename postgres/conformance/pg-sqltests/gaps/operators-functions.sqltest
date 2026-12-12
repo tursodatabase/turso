@@ -21,7 +21,7 @@ setup v_x_with_rows {
     INSERT INTO v VALUES (1), (NULL), (2);
 }
 
-@backend postgres
+# The name is from the time when this setup ran only on PostgreSQL.
 setup auth_role_from_claims_on_postgres {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'))::text $$;
@@ -1108,7 +1108,6 @@ expect {
 
 # B-126: auth.role() reads the role claim
 @setup auth_role_from_claims_on_postgres
-@compat-gap "syntax:create-function"
 test auth-role-reads-the-role-claim {
     SELECT set_config('request.jwt.claims', '{"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"a@b.co","role":"authenticated"}', false);
     SELECT auth.role();
@@ -1117,8 +1116,6 @@ expect {
     {"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"a@b.co","role":"authenticated"}
     authenticated
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-128: jsonb || concatenates two objects
 # B-122 also uses ||. tursopg concatenates the text of the two values.
@@ -1231,6 +1228,50 @@ test pg-is-in-recovery-is-false-on-a-primary {
 expect {
     f
 }
+expect @tursopg {
+    t
+}
+
+@compat-gap "function:percentile_disc"
+test percentile-disc-of-numeric {
+    CREATE TABLE demo (n numeric);
+    INSERT INTO demo VALUES (1.5), (2.5), (3.5);
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY n) FROM demo;
+}
+expect {
+    2.5
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:percentile_disc"
+test percentile-disc-of-inet {
+    CREATE TABLE demo (ip inet);
+    INSERT INTO demo VALUES ('10.0.0.1'), ('10.0.0.2'), ('10.0.0.3');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ip) FROM demo;
+}
+expect {
+    10.0.0.2
+}
+@sqlstate 42883
+expect @tursopg error {}
+
+@compat-gap "function:mode"
+test mode-of-an-untyped-literal {
+    SELECT mode() WITHIN GROUP (ORDER BY 'a');
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+    a
+}
+
+@compat-gap "function:mode"
+test mode-of-a-null-literal {
+    SELECT mode() WITHIN GROUP (ORDER BY NULL) IS NULL;
+}
+@sqlstate 42804
+expect error {}
 expect @tursopg {
     t
 }

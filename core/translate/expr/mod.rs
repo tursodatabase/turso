@@ -44,7 +44,7 @@ mod binary;
 mod binding;
 pub(crate) use binding::{
     bind_column_default, bind_self_reference, bind_stored_self_reference, bound_to_table,
-    QueryBindContext, SelfReference,
+    check_sequence_namespace_usage, QueryBindContext, SelfReference,
 };
 pub(crate) use binding::{
     column_dialect_type, expr_dialect_type, pure_call_place, refused_clause, typing_context,

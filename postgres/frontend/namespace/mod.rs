@@ -19,6 +19,8 @@
 //! `pg_catalog` is the root namespace of core, which has the id 0, and its
 //! oid is 11. It is the one namespace whose id is not its oid.
 
+pub(crate) mod acl;
+
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
@@ -32,6 +34,8 @@ use crate::catalog::PostgresDialect;
 use crate::catalog_table::{catalog, TOMBSTONE_TABLE_NAME};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
+
+use acl::{emit_forget, replaces_builtin_row};
 
 /// The oid that initdb gives the schema `public`.
 pub(crate) const PUBLIC_NAMESPACE_OID: i64 = turso_pg_catalog::PG_PUBLIC_NAMESPACE as i64;
@@ -151,7 +155,8 @@ pub(crate) fn emit_create_schema(
 /// Emits the deletion of the row of the schema that the statement drops.
 /// A schema that a statement created has a stored row. A built-in schema
 /// has none, so its built-in row gets a tombstone, and so does the row of
-/// its initial privileges.
+/// its initial privileges. A built-in schema that a GRANT gave a stored
+/// row has the tombstone already, and loses the stored row.
 pub(crate) fn emit_drop_schema(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -159,28 +164,40 @@ pub(crate) fn emit_drop_schema(
 ) -> Result<()> {
     let oid = namespace_oid(schema.id);
     let is_builtin = u32::try_from(oid).is_ok_and(|oid| PgNamespace::by_oid(oid).is_some());
-    if is_builtin {
+    if !is_builtin || replaces_builtin_row(ctx.schema, schema.id) {
+        emit_delete_row(program, ctx, oid, schema.name)?;
+    } else {
         catalog::<PgNamespace>().emit_tombstone(program, ctx.schema, &[oid])?;
+    }
+    if is_builtin {
         // PostgreSQL deletes the initial privileges of an object with the
         // object. `public` is the one built-in schema that a statement
         // drops, and `initdb` granted privileges on it.
-        return catalog::<PgInitPrivs>().emit_tombstone(
+        catalog::<PgInitPrivs>().emit_tombstone(
             program,
             ctx.schema,
             &[oid, i64::from(PgNamespace::OID), 0],
-        );
+        )?;
     }
+    emit_forget(program, schema.id);
+    Ok(())
+}
+
+/// Emits the deletion of the stored row of schema `name`, whose oid is
+/// `oid`.
+fn emit_delete_row(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    oid: i64,
+    name: &str,
+) -> Result<()> {
     let writer = open_writer(program, ctx.schema)?;
     let oid_reg = program.alloc_register();
     program.emit_int(oid, oid_reg);
     let row = writer.seek_row(
         program,
         oid_reg,
-        format!(
-            "{} has no row for schema {}",
-            PgNamespace::NAME,
-            schema.name
-        ),
+        format!("{} has no row for schema {name}", PgNamespace::NAME),
     );
     writer.delete(program, &row);
     Ok(())
@@ -189,7 +206,7 @@ pub(crate) fn emit_drop_schema(
 /// Opens the stored table of `pg_namespace` for writing. A database has no
 /// such table when the open functions of the frontend did not create it, as
 /// in a read-only open of a database without it.
-fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
+pub(crate) fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
     CatalogWriter::open(program, schema, catalog::<PgNamespace>())?.ok_or_else(|| {
         sqlstate_error(
             SQLSTATE_READ_ONLY_SQL_TRANSACTION,

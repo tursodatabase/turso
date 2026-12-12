@@ -30,10 +30,12 @@ use crate::schema::{
     RelationKind, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
     SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
+use crate::security::permission::Object;
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
+use crate::translate::delete::emit_delete_of_dropped_table;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::expr_type::{
     dialect_cast_source, first_and_third_arguments, iif_values, query_column_type,
@@ -42,12 +44,11 @@ use crate::translate::expr::expr_type::{
 use crate::translate::expr::{
     bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
 };
-use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table_check};
 use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
 use crate::translate::stored_names::StoredNames;
-use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
+use crate::translate::{roles, ProgramBuilder, ProgramBuilderOpts};
 use crate::types::Conversion;
 use crate::util::{
     check_expr_references_column, column_declared_type, dequote, escape_sql_string_literal,
@@ -673,8 +674,9 @@ fn validate(
     table_name: &str,
     namespace: NamespaceRef,
     binder: &Resolver,
-    is_nested: bool,
+    connection: &Arc<Connection>,
 ) -> Result<()> {
+    let is_nested = connection.is_nested_stmt();
     let resolver = &binder.catalog;
     if let ast::CreateTableBody::ColumnsAndConstraints {
         options,
@@ -827,7 +829,7 @@ fn validate(
                     check_index_key_column_type(column, &table, resolver)?;
                 }
             }
-            check_foreign_key_targets(&table, namespace, binder)?;
+            check_foreign_key_targets(&table, namespace, binder, connection)?;
         }
         table.check_keys_are_not_lossy(resolver.schema())?;
         table.check_stored_columns_have_no_composite_types(resolver.schema())?;
@@ -836,22 +838,62 @@ fn validate(
 }
 
 /// Lets the dialect refuse a foreign key of the new table `table` that
-/// references a table or columns that cannot be its parent key.
+/// references a table or columns that cannot be its parent key, or columns
+/// whose types cannot be compared with the types of its own columns, and
+/// checks that the role may reference the parent table.
 fn check_foreign_key_targets(
     table: &BTreeTable,
     namespace: NamespaceRef,
     binder: &Resolver,
+    connection: &Arc<Connection>,
 ) -> Result<()> {
+    let checks = binder.catalog.dialect.checks();
+    let schema = binder.catalog.schema();
     for fk in &table.foreign_keys {
-        binder
-            .catalog
-            .dialect
-            .checks()
-            .check_foreign_key_target(&|| {
-                foreign_key_target_problem(fk, table, true, namespace, binder)
-            })?;
+        checks.check_foreign_key_target(&|| {
+            foreign_key_target_problem(fk, table, true, namespace, binder)
+        })?;
+        check_references_privilege(fk, namespace.database_id, binder, connection)?;
+        // PostgreSQL checks the privilege before the types. A dialect that
+        // accepts a key to a table that does not exist, as SQLite does, has no
+        // column types to check.
+        if references_new_table(fk, table, namespace) {
+            checks.check_foreign_key_column_types(schema, fk, table, table)?;
+        } else if let Some(parent) =
+            schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+        {
+            checks.check_foreign_key_column_types(schema, fk, table, &parent)?;
+        }
     }
     Ok(())
+}
+
+/// Fails when the role lacks the REFERENCES privilege on the parent table of
+/// `fk`, as in PostgreSQL: the checks of the foreign key read the parent
+/// table. A parent that the schema does not have yet is the new table itself.
+pub(crate) fn check_references_privilege(
+    fk: &ForeignKey,
+    database_id: usize,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let parent = resolver.with_schema(database_id, |s| {
+        s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+    });
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    roles::check_privilege(
+        resolver,
+        connection,
+        NamespaceRef {
+            database_id,
+            id: fk.parent_namespace,
+        },
+        parent.name.as_str(),
+        ast::Privilege::References,
+        || Object::Table(parent.name.as_str().to_string()),
+    )
 }
 
 /// Fails when `columns`, the child columns of a FOREIGN KEY table
@@ -887,9 +929,7 @@ pub(crate) fn foreign_key_target_problem<'a>(
     use ForeignKeyTargetProblem::*;
     let schema = binder.catalog.schema();
     let parent_table = fk.parent_table.as_str();
-    let references_itself = table_is_new
-        && fk.parent_namespace == namespace.id
-        && fk.parent_table.is(table.name.as_str());
+    let references_itself = table_is_new && references_new_table(fk, table, namespace);
     let existing_parent;
     let parent = if references_itself {
         table
@@ -991,6 +1031,12 @@ pub(crate) fn foreign_key_target_problem<'a>(
         });
     }
     None
+}
+
+/// Whether `fk`, a foreign key of the new table `table` in `namespace`,
+/// references `table` itself.
+fn references_new_table(fk: &ForeignKey, table: &BTreeTable, namespace: NamespaceRef) -> bool {
+    fk.parent_namespace == namespace.id && fk.parent_table.is(table.name.as_str())
 }
 
 /// A unique key of a parent table that can be the parent key of a foreign
@@ -1654,13 +1700,7 @@ pub fn translate_create_table(
 
     // Like SQLite, the body is only checked when the table is really created,
     // so IF NOT EXISTS on an existing table succeeds whatever the body says.
-    validate(
-        &body,
-        &normalized_tbl_name,
-        namespace,
-        resolver,
-        connection.is_nested_stmt(),
-    )?;
+    validate(&body, &normalized_tbl_name, namespace, resolver, connection)?;
     let mut has_autoincrement = false;
     if let ast::CreateTableBody::ColumnsAndConstraints {
         columns,
@@ -1820,6 +1860,10 @@ pub fn translate_create_table(
     for column in table.columns() {
         check_default_type(column, resolver)?;
     }
+    // The catalog command of the dialect reads the key columns of each
+    // constraint, so a key column that the table does not have must fail
+    // here, before the dialect sees the table.
+    check_key_columns_exist(&table, &normalized_tbl_name)?;
     let index_regs = collect_autoindexes(&table, program)?;
 
     // SQLite compiles `SELECT * FROM t` at the end of CREATE TABLE, after all other
@@ -2198,6 +2242,18 @@ fn collect_autoindexes(
     }
 }
 
+/// Fails when a PRIMARY KEY or UNIQUE constraint of `table` names a column
+/// that the table does not have. `name` is the name of the table as the
+/// statement wrote it.
+fn check_key_columns_exist(table: &BTreeTable, name: &str) -> Result<()> {
+    for column in table.unique_sets.iter().flat_map(|set| &set.columns) {
+        if table.get_column(&column.name).is_none() {
+            bail_parse_error!("Column {} not found in table {name}", column.name);
+        }
+    }
+    Ok(())
+}
+
 fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImpl>) -> String {
     let args = vtab
         .args
@@ -2458,20 +2514,7 @@ pub fn translate_drop_table(
             dependents,
         ));
     }
-    // Check if foreign keys are enabled and if this table is referenced by foreign keys
-    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) or check for violations (RESTRICT, NO ACTION)
-    if connection.foreign_keys_enabled()
-        && resolver.with_schema(database_id, |s| {
-            s.any_resolved_fks_referencing(namespace.id, name)
-        })
-    {
-        emit_fk_drop_table_check(program, resolver, name, connection, namespace)?;
-    }
-    if connection.foreign_keys_enabled()
-        && resolver.with_schema(database_id, |s| s.has_child_fks(namespace.id, name))
-    {
-        emit_fk_drop_child_table_check(program, resolver, name, namespace)?;
-    }
+    emit_delete_of_dropped_table(program, resolver, connection, &tbl_name, &table, namespace)?;
     // r1 and r2. The catalog may overwrite both while it deletes its rows.
     // r2 then gets the root page that `Destroy` moved, as in SQLite's
     // bytecode.
