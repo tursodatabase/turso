@@ -515,3 +515,130 @@ fn count_rows(conn: &Arc<Connection>, table: &str) -> Result<Value> {
         .run_collect_rows()?;
     Ok(rows.remove(0).remove(0))
 }
+
+/// A statement that went stale because of a schema change on the same
+/// connection is prepared again while an INSERT ... RETURNING has returned
+/// its first row. The INSERT must keep its row, whether it is stepped to the
+/// end or reset.
+#[turso_macros::test(mvcc)]
+fn test_stale_statement_keeps_writes_of_a_suspended_insert(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, x)")?;
+    conn.execute("CREATE TABLE u (y)")?;
+    for (new_table, reset_insert) in [("v1", false), ("v2", true)] {
+        let mut stale = conn.prepare("SELECT y FROM u")?;
+        conn.execute(format!("CREATE TABLE {new_table} (z)"))?;
+        let mut insert = conn.prepare("INSERT INTO t (x) VALUES (1) RETURNING id")?;
+        assert_eq!(step_to_first_row(&mut insert)?.len(), 1);
+
+        assert_eq!(stale.run_collect_rows()?, Vec::<Vec<Value>>::new());
+        if reset_insert {
+            insert.reset()?;
+        } else {
+            insert.run_ignore_rows()?;
+        }
+    }
+
+    assert_eq!(count_rows(&conn, "t")?, Value::from_i64(2));
+    assert_eq!(
+        count_rows(&tmp_db.connect_limbo(), "t")?,
+        Value::from_i64(2)
+    );
+    Ok(())
+}
+
+/// Another connection changes the schema of an attached database while a
+/// SELECT of this connection is part-way through its rows. A statement
+/// prepared after that must read the snapshot of the SELECT, and the SELECT
+/// must return the rest of its rows.
+#[turso_macros::test]
+fn test_statement_prepared_during_a_running_attached_select_uses_its_snapshot(
+    tmp_db: TempDatabase,
+) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    let aux_path = tmp_db.path.with_file_name("running-select-aux.db");
+    let attach = format!("ATTACH '{}' AS aux", aux_path.display());
+    conn.execute(&attach)?;
+    other.execute(&attach)?;
+    conn.execute("CREATE TABLE aux.u (y)")?;
+    conn.execute("INSERT INTO aux.u VALUES (1), (2), (3)")?;
+    let mut select = conn.prepare("SELECT y FROM aux.u")?;
+    assert_eq!(step_to_first_row(&mut select)?, vec![Value::from_i64(1)]);
+
+    other.execute("CREATE TABLE aux.v (z)")?;
+    other.execute("INSERT INTO aux.u VALUES (4)")?;
+
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(3));
+    assert_eq!(
+        select.run_collect_rows()?,
+        vec![vec![Value::from_i64(2)], vec![Value::from_i64(3)]]
+    );
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(4));
+    Ok(())
+}
+
+/// Inside an explicit transaction, a statement prepared after another
+/// connection changed the schema of an attached database reads the snapshot of
+/// the transaction.
+#[turso_macros::test]
+fn test_statement_prepared_in_a_transaction_uses_the_attached_snapshot(
+    tmp_db: TempDatabase,
+) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    let aux_path = tmp_db.path.with_file_name("transaction-snapshot-aux.db");
+    let attach = format!("ATTACH '{}' AS aux", aux_path.display());
+    conn.execute(&attach)?;
+    other.execute(&attach)?;
+    conn.execute("CREATE TABLE aux.u (y)")?;
+    conn.execute("INSERT INTO aux.u VALUES (1), (2), (3)")?;
+    conn.execute("BEGIN")?;
+    conn.execute("SAVEPOINT s")?;
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(3));
+
+    other.execute("CREATE TABLE aux.v (z)")?;
+    other.execute("INSERT INTO aux.u VALUES (4)")?;
+
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(3));
+    // ROLLBACK TO restores the schemas of the savepoint and keeps the snapshot.
+    conn.execute("ROLLBACK TO s")?;
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(3));
+    conn.execute("COMMIT")?;
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(4));
+    assert_eq!(count_rows(&conn, "aux.v")?, Value::from_i64(0));
+    Ok(())
+}
+
+/// A write transaction on an attached database reads the newest snapshot, so
+/// statements prepared in it must see a table that another connection created
+/// after this connection's last read transaction on that database.
+#[turso_macros::test]
+fn test_attached_write_transaction_uses_the_newest_schema(tmp_db: TempDatabase) -> Result<()> {
+    let conn = tmp_db.connect_limbo();
+    let other = tmp_db.connect_limbo();
+    let aux_path = tmp_db.path.with_file_name("write-transaction-aux.db");
+    let attach = format!("ATTACH '{}' AS aux", aux_path.display());
+    conn.execute(&attach)?;
+    other.execute(&attach)?;
+    conn.execute("CREATE TABLE aux.u (y)")?;
+    conn.execute("INSERT INTO aux.u VALUES (1), (2), (3)")?;
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(3));
+
+    other.execute("CREATE TABLE aux.v (z)")?;
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO aux.u VALUES (4)")?;
+    assert_eq!(count_rows(&conn, "aux.v")?, Value::from_i64(0));
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(4));
+    conn.execute("COMMIT")?;
+
+    // The same, while a suspended INSERT ... RETURNING holds the write lock.
+    other.execute("CREATE TABLE aux.w (z)")?;
+    let mut insert = conn.prepare("INSERT INTO aux.u VALUES (5) RETURNING y")?;
+    assert_eq!(step_to_first_row(&mut insert)?, vec![Value::from_i64(5)]);
+    assert_eq!(count_rows(&conn, "aux.w")?, Value::from_i64(0));
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(5));
+    insert.run_ignore_rows()?;
+    assert_eq!(count_rows(&conn, "aux.u")?, Value::from_i64(5));
+    Ok(())
+}
