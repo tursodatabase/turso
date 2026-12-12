@@ -152,6 +152,20 @@ impl CloseLoop {
                 }
                 operation => {
                     resolve_next(program);
+                    // A NULL-extended row re-enters the body after the
+                    // search ended. Its list cursor can be unopened or
+                    // still point at a value that the search skipped.
+                    if t_ctx.meta_left_joins[table_index].is_some()
+                        && t_ctx.meta_in_seeks[table_index].is_some()
+                        && matches!(operation, Operation::Search(Search::Seek { .. }))
+                    {
+                        let dest = program.alloc_register();
+                        program.emit_insn(Insn::IfNullRow {
+                            cursor_id: index_cursor_id.expect("an IN key requires an index"),
+                            target_pc: loop_labels.loop_end,
+                            dest,
+                        });
+                    }
                     let temp_cursor_id = match &mode {
                         OperationMode::UPDATE(UpdateRowSource::PrebuiltEphemeralTable {
                             ephemeral_table_cursor_id,
