@@ -295,10 +295,12 @@ SQLSTATE `0A000`:
   calls the function, because the function does not exist when tursopg
   checks the body. PostgreSQL creates the function in each case, and a call
   of it fails there too.
-- An expression that is nested more than 48 levels deep with the bodies
-  of its functions in place of the calls. Each `(`, operator, cast and
-  call is a level, in the statement and in each body. The statement fails,
-  and so does `CREATE FUNCTION` for a body that makes such a call.
+- An expression that is more than 48 levels deep at a call, with the
+  bodies of the functions in place of the calls. Each `(`, operator, cast
+  and call is a level. The levels above the call and the levels in each
+  body count. The levels of the other parts of the statement do not count.
+  The statement fails, and so does `CREATE FUNCTION` for a body that makes
+  such a call.
 - A call that stands for more than 10000 expressions with the bodies of
   its functions in place of the calls. Each operator, cast, call, name and
   literal is an expression. A body that reads a parameter more than once

@@ -74,6 +74,7 @@ pub struct FunctionScope<'a> {
 /// finds it for a call. The engine does not call such a function: it
 /// compiles the body in place of the call, with the arguments in place of
 /// the parameters, so the optimizer sees what the function computes.
+#[derive(Debug)]
 pub struct SqlFunction {
     /// A name that finds this function with any search path, such as
     /// `public.f`. An expression stored in the schema calls the function
@@ -372,7 +373,7 @@ pub trait Dialect: Send + Sync + 'static {
         scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<SqlFunction>>;
+    ) -> Result<Option<Arc<SqlFunction>>>;
 
     /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.

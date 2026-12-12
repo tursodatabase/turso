@@ -72,7 +72,7 @@ impl Dialect for SqliteDialect {
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+    ) -> turso_core::Result<Option<std::sync::Arc<turso_core::SqlFunction>>> {
         // SQLite has no functions that users define in SQL.
         Ok(None)
     }

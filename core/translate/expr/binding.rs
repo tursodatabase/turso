@@ -612,13 +612,21 @@ fn bind_names(
         tables: referenced_tables,
         planning,
         error: None,
-        inlined_call: false,
+        refused_calls: Vec::new(),
     };
+    inline_calls(
+        top_level_expr,
+        0,
+        scope,
+        resolver,
+        &mut binding.refused_calls,
+    );
     bind_expr(&mut binding, top_level_expr, scope, resolver)?;
-    if binding.inlined_call {
-        crate::translate::catalog::check_inlined_depth(top_level_expr)?;
-    }
     if let Some(error) = binding.error {
+        return Err(error);
+    }
+    // A refused call that the walk did not get to still fails the statement.
+    if let Some((_, error)) = binding.refused_calls.into_iter().next() {
         return Err(error);
     }
     let context = BoundNames {
@@ -744,8 +752,11 @@ struct NameBinding<'t, 'p, 'c> {
     /// The last error, as SQLite's pParse->zErrMsg: each sqlite3ErrorMsg
     /// replaces the message before it.
     error: Option<LimboError>,
-    /// Whether a call of an SQL function in the expression was inlined.
-    inlined_call: bool,
+    /// The calls of SQL functions that [inline_calls] could not inline, each
+    /// with its error. The walk reports the error when it gets to the call,
+    /// so an error before the call in the expression comes first. A call is
+    /// known by its address, which does not change until the walk gets to it.
+    refused_calls: Vec<(*const Expr, LimboError)>,
 }
 
 /// Binds the expression `expr` of `scope` as SQLite's sqlite3WalkExpr walks
@@ -770,11 +781,14 @@ fn bind_expr(
         if stopped {
             return Ok(WalkControl::SkipChildren);
         }
-        if inline_call(node, scope, resolver)? {
-            binding.inlined_call = true;
-            // The walk goes on with the children of the node it is at, so it
-            // binds the whole expression.
-            return Ok(WalkControl::Continue);
+        // The error of a call that inlining refused comes here, before the
+        // arguments of the call are bound.
+        if let Some(index) = binding
+            .refused_calls
+            .iter()
+            .position(|(call, _)| std::ptr::eq(*call, &*node))
+        {
+            return Err(binding.refused_calls.swap_remove(index).1);
         }
         if matches!(
             node,
@@ -811,53 +825,6 @@ fn bind_expr(
     })?;
     count_column_reads(expr, binding.tables.as_deref(), scope)?;
     Ok(stopped)
-}
-
-/// Replaces `expr`, when it is a call of an SQL function, by the body of the
-/// function in parentheses, with the arguments in place of the parameters.
-/// Returns whether it did. An expression of the stored schema keeps the
-/// call: a statement that evaluates it inlines the call with the definition
-/// that the function has then. Fails when the expression cannot have such a
-/// call.
-fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) -> Result<bool> {
-    let Expr::FunctionCall {
-        name,
-        distinctness,
-        args,
-        order_by,
-        within_group,
-        filter_over,
-        schema_expr: _,
-    } = &*expr
-    else {
-        return Ok(false);
-    };
-    // ALTER TABLE binds the new column of a table as an expression of the
-    // stored schema, so this also checks an expression of that kind.
-    if let Some(place) = scope
-        .self_reference
-        .and_then(SelfReference::place_without_sql_functions)
-    {
-        resolver
-            .catalog
-            .refuse_sql_function_call(name.as_str(), args.len(), place)?;
-    }
-    if scope.stored_schema {
-        return Ok(false);
-    }
-    let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-    let Some(inlined) = resolver.catalog.inline_function_call(
-        name.as_str(),
-        args,
-        clauses,
-        0,
-        WrittenCall::ByStatement,
-    )?
-    else {
-        return Ok(false);
-    };
-    *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
-    Ok(true)
 }
 
 /// Fails when `expr`, a call that the statement writes, calls nextval,
@@ -1126,6 +1093,14 @@ fn bind_named_window(
     else {
         return Ok(());
     };
+    // The terms are not in the expression whose calls bind_names inlined.
+    for expr in bound
+        .partition_by
+        .iter_mut()
+        .chain(bound.order_by.iter_mut().map(|(expr, _, _)| expr))
+    {
+        inline_calls(expr, 0, scope, resolver, &mut binding.refused_calls);
+    }
     bind_list(binding, bound.partition_by.iter_mut(), scope, resolver)?;
     bind_list(
         binding,
@@ -1151,6 +1126,83 @@ fn bind_named_window(
         .expect("the named window is still in the list");
     def.bound = Some(bound);
     Ok(())
+}
+
+/// Replaces each call of an SQL function in `expr` by the body of the
+/// function in parentheses, with the arguments in place of the parameters.
+/// `depth` expressions hold `expr` in the expression that it is a part of:
+/// the top has 0. A subquery in `expr` is bound on its own, and its calls
+/// are inlined then. A call that cannot be inlined goes into `refused`
+/// with its error, and stays as it is.
+fn inline_calls(
+    expr: &mut Expr,
+    depth: usize,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    refused: &mut Vec<(*const Expr, LimboError)>,
+) {
+    match inline_call(expr, depth, scope, resolver) {
+        Ok(Some(inlined)) => {
+            // inline_function_call has inlined the calls in the body and in
+            // the arguments.
+            *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
+        }
+        Ok(None) => {
+            let result = for_each_child_mut(expr, &mut |child| {
+                inline_calls(child, depth + 1, scope, resolver, refused);
+                Ok(())
+            });
+            turso_assert!(result.is_ok(), "the visit of a child does not fail");
+        }
+        Err(error) => refused.push((std::ptr::from_ref(expr), error)),
+    }
+}
+
+/// The body of the SQL function that `expr` calls, with the arguments in
+/// place of the parameters, or None when `expr` is not a call of an SQL
+/// function. `depth` expressions hold the call. An expression of the stored
+/// schema keeps the call: a statement that evaluates it inlines the call
+/// with the definition that the function has then. Fails when the
+/// expression cannot have such a call.
+fn inline_call(
+    expr: &Expr,
+    depth: usize,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<Option<Expr>> {
+    let Expr::FunctionCall {
+        name,
+        distinctness,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        schema_expr: _,
+    } = expr
+    else {
+        return Ok(None);
+    };
+    // ALTER TABLE binds the new column of a table as an expression of the
+    // stored schema, so this also checks an expression of that kind.
+    if let Some(place) = scope
+        .self_reference
+        .and_then(SelfReference::place_without_sql_functions)
+    {
+        resolver
+            .catalog
+            .refuse_sql_function_call(name.as_str(), args.len(), place)?;
+    }
+    if scope.stored_schema {
+        return Ok(None);
+    }
+    let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+    resolver.catalog.inline_function_call(
+        name.as_str(),
+        args,
+        clauses,
+        depth,
+        WrittenCall::ByStatement,
+    )
 }
 
 /// Binds the aggregate call `expr`, which `scope` allows. The query that
@@ -2872,8 +2924,10 @@ pub(crate) fn validate_function_tail(
 
 /// The clause that SQLite reports on a call that has FILTER (`has_filter`),
 /// OVER (`has_over`) or ORDER BY (`has_order_by`) when the function is not an
-/// aggregate or a window function. `is_found` is whether SQLite finds the
-/// function. None when the call has none of these clauses.
+/// aggregate or a window function. `is_found` is whether the engine finds a
+/// function with the name and the number of arguments of the call: a function
+/// of the dialect, an extension function or an SQL function. None when the
+/// call has none of these clauses.
 pub(crate) fn refused_clause(
     is_found: bool,
     has_filter: bool,
