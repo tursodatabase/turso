@@ -83,6 +83,12 @@ pub(crate) const PROCS: &[Proc] = procs![
     (928, "network_subeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_subeq"),
     (929, "network_sup", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sup"),
     (930, "network_supeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_supeq"),
+    (938, "generate_series", "f", false, true, true, "i", "s", 1.0, 1000.0, 0, &[1114, 1114, 1186], 1114, "generate_series_timestamp"),
+    (939, "generate_series", "f", false, true, true, "s", "s", 1.0, 1000.0, 0, &[1184, 1184, 1186], 1184, "generate_series_timestamptz"),
+    (1066, "generate_series", "f", false, true, true, "i", "s", 1.0, 1000.0, 0, &[23, 23, 23], 23, "generate_series_step_int4"),
+    (1067, "generate_series", "f", false, true, true, "i", "s", 1.0, 1000.0, 0, &[23, 23], 23, "generate_series_int4"),
+    (1068, "generate_series", "f", false, true, true, "i", "s", 1.0, 1000.0, 0, &[20, 20, 20], 20, "generate_series_step_int8"),
+    (1069, "generate_series", "f", false, true, true, "i", "s", 1.0, 1000.0, 0, &[20, 20], 20, "generate_series_int8"),
     (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25, "format_type"),
     (1158, "to_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 1184, "float8_timestamptz"),
     (1168, "interval_um", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 1186, "interval_um"),
@@ -207,6 +213,8 @@ pub(crate) const PROCS: &[Proc] = procs![
     (3058, "concat", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[2276], 25, "text_concat"),
     (3059, "concat_ws", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_concat_ws"),
     (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23, "array_cardinality"),
+    (3259, "generate_series", "f", false, true, true, "i", "s", 1.0, 1000.0, 0, &[1700, 1700, 1700], 1700, "generate_series_step_numeric"),
+    (3260, "generate_series", "f", false, true, true, "i", "s", 1.0, 1000.0, 0, &[1700, 1700], 1700, "generate_series_numeric"),
     (3461, "make_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1114, "make_timestamp"),
     (3462, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1184, "make_timestamptz"),
     (3463, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701, 25], 1184, "make_timestamptz_at_timezone"),
@@ -229,6 +237,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (6202, "extract", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1114], 1700, "extract_timestamp"),
     (6203, "extract", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 1184], 1700, "extract_timestamptz"),
     (6204, "extract", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1186], 1700, "extract_interval"),
+    (6274, "generate_series", "f", false, true, true, "i", "s", 1.0, 1000.0, 0, &[1184, 1184, 1186, 25], 1184, "generate_series_timestamptz_at_zone"),
     (6367, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[21], 17, "int2_bytea"),
     (6368, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[23], 17, "int4_bytea"),
     (6369, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[20], 17, "int8_bytea"),
@@ -255,6 +264,15 @@ const NATIVE_SOURCES: &[&str] = &[
 /// The `prosrc` of the functions that the frontend implements under that
 /// name, and that the resolver chooses the row of.
 const RESOLVED_SOURCES: &[&str] = &[
+    "generate_series_int4",
+    "generate_series_int8",
+    "generate_series_numeric",
+    "generate_series_step_int4",
+    "generate_series_step_int8",
+    "generate_series_step_numeric",
+    "generate_series_timestamp",
+    "generate_series_timestamptz",
+    "generate_series_timestamptz_at_zone",
     "date_finite",
     "timestamp_finite",
     "interval_finite",
@@ -422,6 +440,11 @@ pub(crate) fn may_register(name: &str) -> bool {
 
 /// The `prosrc` of the resolved rows that the frontend does not implement.
 pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &[
+    "generate_series_numeric",
+    "generate_series_step_numeric",
+    "generate_series_timestamp",
+    "generate_series_timestamptz",
+    "generate_series_timestamptz_at_zone",
     "make_timestamptz_at_timezone",
     "time_part",
     "timetz_part",

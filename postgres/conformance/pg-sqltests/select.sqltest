@@ -192,7 +192,7 @@ test generate-series-alias-used-as-array-subscript {
     SET search_path TO '';
     SELECT a.elements[s]
     FROM (VALUES (ARRAY[10, 20, 30])) AS a(elements),
-         pg_catalog.generate_series(1, array_upper(a.elements, 1)) AS s
+         pg_catalog.generate_series(1, array_upper(a.elements, 1)::int4) AS s
     ORDER BY s;
 }
 expect {
@@ -200,6 +200,21 @@ expect {
     20
     30
 }
+
+@compat-gap "function:generate_series"
+test generate-series-argument-from-a-function-of-a-values-column {
+    SELECT a.elements[s]
+    FROM (VALUES (ARRAY[10, 20, 30])) AS a(elements),
+         generate_series(1, array_upper(a.elements, 1)) AS s
+    ORDER BY s;
+}
+expect {
+    10
+    20
+    30
+}
+@sqlstate 42P18
+expect @tursopg error {}
 
 test generate-series-column-named-after-function {
     SELECT generate_series FROM generate_series(1, 3);
