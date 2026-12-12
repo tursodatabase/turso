@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Measure the same SQL in isolated release builds of multiple git revisions."""
+"""Measure the same SQL in isolated builds of multiple git revisions."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import os
 from pathlib import Path
@@ -20,10 +21,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("refs", nargs="+", help="git revision or revision=prebuilt_binary")
     parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--profile", choices=("debug", "release"), default="release")
+    parser.add_argument("--jobs", type=int, default=1, help="concurrent process pairs")
     parser.add_argument("--output", type=Path, required=True, help="new output directory")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("need at least one sample")
+    if args.jobs < 1:
+        parser.error("need at least one job")
     out = args.output.resolve()
     out.mkdir(parents=True)
     binaries = {}
@@ -31,21 +36,25 @@ def main():
         name, _, binary = ref.partition("=")
         sha = subprocess.check_output(["git", "rev-parse", "--verify", name + "^{commit}"],
                                       text=True).strip()
-        binaries[sha] = Path(binary).resolve() if binary else build(sha, out)
+        binaries[sha] = Path(binary).resolve() if binary else build(sha, out, args.profile)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     columns = ["revision", "phase", "shape", "depth", "state", *METRICS]
-    with (out / "samples.csv").open("w") as raw, (out / "medians.csv").open("w") as summary:
+    # The unoptimized CASE workload on main takes over 15 seconds per process.
+    timeout = 120 if args.profile == "debug" else 15
+    with (ThreadPoolExecutor(args.jobs) as pool, (out / "samples.csv").open("w") as raw,
+          (out / "medians.csv").open("w") as summary):
         samples = csv.writer(raw)
         medians = csv.writer(summary)
         samples.writerow([*columns, "sample"])
         medians.writerow(columns)
         for phase, shape, depth, sql in cases():
             groups = {sha: [] for sha in binaries}
-            for i in range(args.samples):
-                for sha, binary in binaries.items():
-                    state, values = measure(binary, phase, sql)
-                    samples.writerow([sha, phase, shape, depth, state, *values, i])
-                    groups[sha].append((state, values))
+            jobs = [(i, sha, pool.submit(measure, binary, phase, sql, timeout))
+                    for i in range(args.samples) for sha, binary in binaries.items()]
+            for i, sha, job in jobs:
+                state, values = job.result()
+                samples.writerow([sha, phase, shape, depth, state, *values, i])
+                groups[sha].append((state, values))
             for sha, rows in groups.items():
                 states = {state for state, _ in rows}
                 if len(states) != 1:
@@ -57,7 +66,7 @@ def main():
             summary.flush()
 
 
-def build(sha, out):
+def build(sha, out, profile):
     # Use a private target directory. Two archives can share package versions
     # and timestamps even when their source differs.
     with tempfile.TemporaryDirectory() as tmp:
@@ -76,10 +85,11 @@ def build(sha, out):
         prefix, rest = lock.read_text().split('name = "turso_pg"\n', 1)
         lock.write_text(prefix + 'name = "turso_pg"\n' +
                         rest.replace(' "hex",\n', ' "hex",\n "libc",\n', 1))
-        subprocess.run(["cargo", "build", "--locked", "--release", "-p", "turso_pg",
+        cargo_profile = "dev" if profile == "debug" else "release"
+        subprocess.run(["cargo", "build", "--locked", "--profile", cargo_profile, "-p", "turso_pg",
                         "--bin", "nesting-resources"], cwd=tree, check=True,
                        env={**os.environ, "CARGO_TARGET_DIR": str(tree / "target")})
-        return Path(shutil.copy(tree / "target/release/nesting-resources", out / sha))
+        return Path(shutil.copy(tree / "target" / profile / "nesting-resources", out / sha))
 
 
 def cases():
@@ -101,12 +111,12 @@ def cases():
         yield "prepare", "case", depth, "SELECT " + "CASE WHEN true THEN " * depth + "1" + " ELSE 0 END" * depth
 
 
-def measure(binary, phase, sql):
+def measure(binary, phase, sql, timeout=15):
     # A crash, a SQL error and a successful query are distinct observations.
     results = {}
     for mode in ("heap", "stack"):
         try:
-            proc = subprocess.run([binary, mode, phase, sql], capture_output=True, text=True, timeout=15)
+            proc = subprocess.run([binary, mode, phase, sql], capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return "timeout", [""] * len(METRICS)
         if proc.returncode < 0:
