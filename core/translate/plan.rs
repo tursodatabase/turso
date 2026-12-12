@@ -1234,7 +1234,7 @@ pub struct SelectPlan {
 
 impl SelectPlan {
     /// Casts column `column` of the result to `type_name`.
-    fn cast_result_column(&mut self, column: usize, type_name: &ast::Type) {
+    pub(crate) fn cast_result_column(&mut self, column: usize, type_name: &ast::Type) {
         let cast = |expr: &mut Expr| {
             let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
             *expr = Expr::Cast {
@@ -1258,6 +1258,25 @@ impl SelectPlan {
             .is_empty()
             .then(|| &self.result_columns[column].expr);
         values.chain(result_column)
+    }
+
+    /// Replaces the expressions that [Self::column_exprs] gives for `column`
+    /// with `exprs`, which has one expression for each of them, in order.
+    pub(crate) fn set_column_exprs(&mut self, column: usize, exprs: Vec<ast::Expr>) {
+        if self.values.is_empty() {
+            let [expr] = <[ast::Expr; 1]>::try_from(exprs)
+                .unwrap_or_else(|_| panic!("a result column has one expression"));
+            self.result_columns[column].expr = expr;
+            return;
+        }
+        assert_eq!(
+            exprs.len(),
+            self.values.len(),
+            "one expression for each row"
+        );
+        for (row, expr) in self.values.iter_mut().zip(exprs) {
+            *row[column] = expr;
+        }
     }
 
     pub fn joined_tables(&self) -> &[JoinedTable] {
