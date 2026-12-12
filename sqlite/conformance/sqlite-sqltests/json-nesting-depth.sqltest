@@ -1,0 +1,114 @@
+@database :memory:
+
+# Issue #12791: SQLite's JSON nesting limit is 1000 containers (arrays/objects).
+# Previously Turso's JSON parser incremented depth twice per container, so
+# nesting deeper than 500 was rejected.
+
+test json-valid-array-501-deep {
+    SELECT json_valid(printf('%.501c0%.501c', '[', ']'));
+}
+expect {
+    1
+}
+
+test json-valid-array-1000-and-1001-deep {
+    SELECT
+        json_valid(printf('%.1000c0%.1000c', '[', ']')),
+        json_valid(printf('%.1000c%.1000c', '[', ']')),
+        json_valid(printf('%.1001c0%.1001c', '[', ']')),
+        json_valid(printf('%.1001c%.1001c', '[', ']'));
+}
+expect {
+    1|1|0|0
+}
+
+test json-error-position-array-1000-and-1001-deep {
+    SELECT
+        json_error_position(printf('%.1000c0%.1000c', '[', ']')),
+        json_error_position(printf('%.1001c0%.1001c', '[', ']')),
+        json_error_position(printf('%.1001c%.1001c', '[', ']'));
+}
+expect {
+    0|1001|1001
+}
+
+test json-roundtrip-array-1000-deep {
+    SELECT length(json(printf('%.1000c0%.1000c', '[', ']')));
+}
+expect {
+    2001
+}
+
+test json-array-1001-deep-errors {
+    SELECT json(printf('%.1001c0%.1001c', '[', ']'));
+}
+expect error {
+    malformed JSON
+}
+
+test json-valid-object-501-1000-and-1001-deep {
+    SELECT
+        json_valid(replace(printf('%.501c', 'x'), 'x', char(123) || '"a":') || '0' || printf('%.501c', char(125))),
+        json_valid(replace(printf('%.1000c', 'x'), 'x', char(123) || '"a":') || '0' || printf('%.1000c', char(125))),
+        json_valid(replace(printf('%.999c', 'x'), 'x', char(123) || '"a":') || '{}' || printf('%.999c', char(125))),
+        json_valid(replace(printf('%.1001c', 'x'), 'x', char(123) || '"a":') || '0' || printf('%.1001c', char(125))),
+        json_valid(replace(printf('%.1000c', 'x'), 'x', char(123) || '"a":') || '{}' || printf('%.1000c', char(125)));
+}
+expect {
+    1|1|1|0|0
+}
+
+test json-error-position-object-1000-and-1001-deep {
+    SELECT
+        json_error_position(replace(printf('%.1000c', 'x'), 'x', char(123) || '"a":') || '0' || printf('%.1000c', char(125))),
+        json_error_position(replace(printf('%.1001c', 'x'), 'x', char(123) || '"a":') || '0' || printf('%.1001c', char(125)));
+}
+expect {
+    0|5001
+}
+
+test json-valid-mixed-array-object-1000-and-1001-deep {
+    SELECT
+        json_valid(replace(printf('%.500c', 'x'), 'x', '[' || char(123) || '"a":') || '0' || replace(printf('%.500c', 'x'), 'x', char(125) || ']')),
+        json_valid(replace(printf('%.500c', 'x'), 'x', '[' || char(123) || '"a":') || '[0]' || replace(printf('%.500c', 'x'), 'x', char(125) || ']'));
+}
+expect {
+    1|0
+}
+
+test json5-valid-array-1000-and-1001-deep {
+    SELECT
+        json_valid(printf('%.1000c0%.1000c', '[', ']'), 2),
+        json_valid(printf('%.1001c0%.1001c', '[', ']'), 2);
+}
+expect {
+    1|0
+}
+
+test json-valid-1000-unclosed-braces-does-not-overflow {
+    SELECT
+        json_valid(printf('%.1000c', char(123))),
+        json_valid(printf('%.1001c', char(123))),
+        json_error_position(printf('%.1001c', char(123)));
+}
+expect {
+    0|0|1001
+}
+
+test jsonb-valid-999-nested-arrays-does-not-overflow {
+    SELECT
+        json_valid(jsonb(printf('%.999c0%.999c', '[', ']')), 4),
+        json_valid(jsonb(printf('%.999c0%.999c', '[', ']')), 8);
+}
+expect {
+    1|1
+}
+
+test json-array-wraps-1000-deep-value {
+    SELECT
+        length(json_array(json(printf('%.1000c0%.1000c', '[', ']')))),
+        length(json_group_array(json(printf('%.1000c0%.1000c', '[', ']'))));
+}
+expect {
+    2003|2003
+}
