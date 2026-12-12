@@ -5,8 +5,8 @@ use super::{CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow};
 use crate::functions::format_type;
 use std::collections::HashMap;
 use std::sync::LazyLock;
-use turso_core::dialect::CastContext;
 use turso_pg_catalog::{PgProc, PgType, PG_CAST, PG_PROC, PG_TYPE};
+use turso_pg_typing::Coercion as CastContext;
 
 /// `pg_type`, `pg_cast` and `pg_proc` as `turso_pg_catalog` has them.
 pub(crate) struct PgCatalog;

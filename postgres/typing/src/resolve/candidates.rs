@@ -4,13 +4,13 @@ use super::catalog::{Catalog, INVALID_OID};
 use super::Reason;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FuncCandidate {
+pub struct FuncCandidate {
     /// 0 when several rows take these argument types.
     pub oid: i64,
     pub args: Vec<i64>,
 }
 
-pub(crate) fn funcname_get_candidates(
+pub fn funcname_get_candidates(
     catalog: &dyn Catalog,
     funcname: &str,
     nargs: usize,

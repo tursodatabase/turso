@@ -12,12 +12,12 @@ use super::coerce::{
 };
 use super::error::{function_does_not_exist, function_is_not_unique};
 use super::{ArgCoercion, ArgType, Reason, ResolveError, ResolvedCall};
-use turso_core::dialect::CastContext as CoercionContext;
+use crate::Coercion as CoercionContext;
 
 const FUNC_MAX_ARGS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FuncDetailCode {
+pub enum FuncDetailCode {
     NotFound,
     Multiple,
     Normal,
@@ -28,14 +28,14 @@ pub(crate) enum FuncDetailCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FuncDetail {
+pub struct FuncDetail {
     pub code: FuncDetailCode,
     pub funcid: i64,
     pub rettype: i64,
     pub true_typeids: Vec<i64>,
 }
 
-pub(crate) fn parse_func_or_column(
+pub fn parse_func_or_column(
     catalog: &dyn Catalog,
     funcname: &str,
     fargs: &[ArgType],
@@ -108,7 +108,7 @@ pub(crate) fn parse_func_or_column(
 
 /// What the result type of a call is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CallResult {
+pub enum CallResult {
     /// The type with this oid.
     Type(i64),
     /// The type of the argument at this index: the result of an aggregate
@@ -123,11 +123,7 @@ pub(crate) enum CallResult {
 /// for a function, an aggregate or a window function. `None` when no row is
 /// picked, or the result type is polymorphic, except for an aggregate (see
 /// `CallResult::Argument`), or `internal`.
-pub(crate) fn call_result(
-    catalog: &dyn Catalog,
-    funcname: &str,
-    fargs: &[ArgType],
-) -> Option<CallResult> {
+pub fn call_result(catalog: &dyn Catalog, funcname: &str, fargs: &[ArgType]) -> Option<CallResult> {
     let argtypes = actual_types(fargs);
     let detail = func_get_detail(catalog, funcname, &argtypes).ok()?;
     match detail.code {
@@ -158,7 +154,7 @@ fn actual_types(fargs: &[ArgType]) -> Vec<i64> {
         .collect()
 }
 
-pub(crate) fn func_get_detail(
+pub fn func_get_detail(
     catalog: &dyn Catalog,
     funcname: &str,
     argtypes: &[i64],
@@ -258,7 +254,7 @@ pub(crate) fn func_get_detail(
     })
 }
 
-pub(crate) fn func_match_argtypes(
+pub fn func_match_argtypes(
     catalog: &dyn Catalog,
     input_typeids: &[i64],
     raw_candidates: Vec<FuncCandidate>,
@@ -279,7 +275,7 @@ pub(crate) fn func_match_argtypes(
     Ok(candidates)
 }
 
-pub(crate) fn func_select_candidate(
+pub fn func_select_candidate(
     catalog: &dyn Catalog,
     input_typeids: &[i64],
     mut candidates: Vec<FuncCandidate>,
@@ -470,7 +466,7 @@ fn keep_candidates_with_most_matches(
     Ok(kept)
 }
 
-pub(crate) fn make_fn_arguments(
+pub fn make_fn_arguments(
     catalog: &dyn Catalog,
     actual_arg_types: &[i64],
     declared_arg_types: &[i64],
@@ -505,11 +501,7 @@ fn func_name_as_type(catalog: &dyn Catalog, funcname: &str) -> Result<Option<i64
     Ok(Some(typid))
 }
 
-pub(crate) fn func_signature_string(
-    catalog: &dyn Catalog,
-    funcname: &str,
-    argtypes: &[i64],
-) -> String {
+pub fn func_signature_string(catalog: &dyn Catalog, funcname: &str, argtypes: &[i64]) -> String {
     let mut argbuf = format!("{funcname}(");
 
     for (i, &argtype) in argtypes.iter().enumerate() {

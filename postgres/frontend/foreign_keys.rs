@@ -8,11 +8,12 @@ use crate::catalog::element_type_oid;
 use crate::error::{default_fk_constraint_name, sqlstate_error};
 use crate::operator_classes::default_btree_class;
 use crate::resolve::{can_coerce_type, PgCatalog, ANYARRAYOID, ANYENUMOID};
-use turso_core::dialect::{column_type_refs, CastContext, TypeRef};
+use turso_core::dialect::{column_type_refs, TypeRef};
 use turso_core::schema::{BTreeTable, ForeignKey, Schema};
 use turso_core::Result;
 use turso_pg_catalog::PG_AMOP;
 use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
+use turso_pg_typing::Coercion;
 
 /// Fails as PostgreSQL does when a column of the foreign key `fk` of the
 /// table `child` has a type that PostgreSQL cannot compare with the type of
@@ -199,7 +200,7 @@ fn casts_implicitly(referenced: &KeyType, referencing: &KeyType, target: i64) ->
         &PgCatalog,
         &[referenced.base, referencing.base],
         &[target, target],
-        CastContext::Implicit,
+        Coercion::Implicit,
     )
     .unwrap_or(false)
 }

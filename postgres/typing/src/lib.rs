@@ -5,6 +5,7 @@
 
 mod builtins;
 mod catalog;
+pub mod resolve;
 mod typer;
 
 pub use builtins::Builtins;

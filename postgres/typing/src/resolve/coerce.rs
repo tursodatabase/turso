@@ -9,17 +9,17 @@ use super::catalog::{
     TYPCATEGORY_INVALID, TYPCATEGORY_STRING, UNKNOWNOID,
 };
 use super::{ArgCoercion, Reason};
-use turso_core::dialect::CastContext as CoercionContext;
+use crate::Coercion as CoercionContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CoercionPathType {
+pub enum CoercionPathType {
     None,
     Func(i64),
     RelabelType,
     CoerceViaIo,
 }
 
-pub(crate) fn coerce_type(
+pub fn coerce_type(
     catalog: &dyn Catalog,
     input_type_id: i64,
     target_type_id: i64,
@@ -93,7 +93,7 @@ pub(crate) fn coerce_type(
     );
 }
 
-pub(crate) fn can_coerce_type(
+pub fn can_coerce_type(
     catalog: &dyn Catalog,
     input_typeids: &[i64],
     target_typeids: &[i64],
@@ -164,7 +164,7 @@ pub(crate) fn can_coerce_type(
     Ok(true)
 }
 
-pub(crate) fn is_element_polymorphic_type(type_id: i64) -> bool {
+pub fn is_element_polymorphic_type(type_id: i64) -> bool {
     [ANYELEMENTOID, ANYNONARRAYOID, ANYENUMOID].contains(&type_id)
 }
 
@@ -211,13 +211,13 @@ fn check_generic_type_consistency(
     Ok(true)
 }
 
-pub(crate) fn type_category(catalog: &dyn Catalog, type_id: i64) -> Result<char, Reason> {
+pub fn type_category(catalog: &dyn Catalog, type_id: i64) -> Result<char, Reason> {
     let (typcategory, _) = get_type_category_preferred(catalog, type_id)?;
     assert_ne!(typcategory, TYPCATEGORY_INVALID);
     Ok(typcategory)
 }
 
-pub(crate) fn is_preferred_type(
+pub fn is_preferred_type(
     catalog: &dyn Catalog,
     category: char,
     type_id: i64,
@@ -230,7 +230,7 @@ pub(crate) fn is_preferred_type(
     }
 }
 
-pub(crate) fn find_coercion_pathway(
+pub fn find_coercion_pathway(
     catalog: &dyn Catalog,
     target_type_id: i64,
     source_type_id: i64,
