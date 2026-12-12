@@ -999,8 +999,7 @@ fn test_short_version_chain_has_no_unused_capacity() {
         .insert(tx, generate_simple_string_row(table_id, 1, "version_0"))
         .unwrap();
     let chain_len_and_capacity = || {
-        let entry = db.mvcc_store.rows.get(&row_id).unwrap();
-        let versions = entry.value().read();
+        let versions = db.mvcc_store.rows.read(&row_id).unwrap();
         (versions.len(), versions.capacity())
     };
     assert_eq!(chain_len_and_capacity(), (1, 1));
@@ -1026,7 +1025,7 @@ fn test_gc_with_slot_removal_drops_empty_skipmap_entries() {
     let row_id = RowID::new((-2).into(), RowKey::Int(1));
     let entry = db.mvcc_store.rows.get(&row_id).unwrap();
     db.mvcc_store
-        .insert_version_raw(&mut entry.value().write(), make_rv(None, None))
+        .insert_version_raw(&mut entry.value().write().unwrap(), make_rv(None, None))
         .unwrap();
 
     // The slot-removing GC variant collects the garbage AND drops the slot.
@@ -1474,7 +1473,7 @@ fn test_gc_incremental_lazy_leaves_empty_slots() {
     let row_id = RowID::new(table_id, RowKey::Int(1));
     let entry = mvcc_store.rows.get(&row_id).unwrap();
     mvcc_store
-        .insert_version_raw(&mut entry.value().write(), make_rv(None, None))
+        .insert_version_raw(&mut entry.value().write().unwrap(), make_rv(None, None))
         .unwrap();
 
     // Drive incremental GC to completion.

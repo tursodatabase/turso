@@ -160,6 +160,78 @@ mod shuttle_adapter {
         }
     }
 
+    impl<T: 'static> RwLock<T> {
+        pub fn read_arc(self: &Arc<Self>) -> ArcRwLockReadGuard<T> {
+            let lock = Arc::clone(self);
+            // Safety: the new guard keeps the Arc, so the lock outlives the inner guard.
+            let guard = unsafe {
+                std::mem::transmute::<
+                    shuttle::sync::RwLockReadGuard<'_, T>,
+                    shuttle::sync::RwLockReadGuard<'static, T>,
+                >(lock.0.read().unwrap())
+            };
+            ArcRwLockReadGuard { guard, lock }
+        }
+
+        pub fn write_arc(self: &Arc<Self>) -> ArcRwLockWriteGuard<T> {
+            let lock = Arc::clone(self);
+            // Safety: the new guard keeps the Arc, so the lock outlives the inner guard.
+            let guard = unsafe {
+                std::mem::transmute::<
+                    shuttle::sync::RwLockWriteGuard<'_, T>,
+                    shuttle::sync::RwLockWriteGuard<'static, T>,
+                >(lock.0.write().unwrap())
+            };
+            ArcRwLockWriteGuard { guard, lock }
+        }
+    }
+
+    /// An owned read guard that holds an Arc to the RwLock.
+    pub struct ArcRwLockReadGuard<T: 'static> {
+        // Rust drops the fields in order, so the guard unlocks before the Arc goes away.
+        guard: shuttle::sync::RwLockReadGuard<'static, T>,
+        lock: Arc<RwLock<T>>,
+    }
+
+    impl<T> ArcRwLockReadGuard<T> {
+        pub fn rwlock(guard: &Self) -> &Arc<RwLock<T>> {
+            &guard.lock
+        }
+    }
+
+    impl<T> Deref for ArcRwLockReadGuard<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.guard
+        }
+    }
+
+    /// An owned write guard that holds an Arc to the RwLock.
+    pub struct ArcRwLockWriteGuard<T: 'static> {
+        // Rust drops the fields in order, so the guard unlocks before the Arc goes away.
+        guard: shuttle::sync::RwLockWriteGuard<'static, T>,
+        lock: Arc<RwLock<T>>,
+    }
+
+    impl<T> ArcRwLockWriteGuard<T> {
+        pub fn rwlock(guard: &Self) -> &Arc<RwLock<T>> {
+            &guard.lock
+        }
+    }
+
+    impl<T> Deref for ArcRwLockWriteGuard<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.guard
+        }
+    }
+
+    impl<T> DerefMut for ArcRwLockWriteGuard<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.guard
+        }
+    }
+
     impl<T: Default> Default for RwLock<T> {
         fn default() -> Self {
             Self::new(T::default())
@@ -222,4 +294,7 @@ mod std_adapter {
 
     /// Type alias for ArcMutexGuard that hides the RawMutex type parameter
     pub type ArcMutexGuard<T> = parking_lot::ArcMutexGuard<parking_lot::RawMutex, T>;
+
+    pub type ArcRwLockReadGuard<T> = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, T>;
+    pub type ArcRwLockWriteGuard<T> = parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, T>;
 }
