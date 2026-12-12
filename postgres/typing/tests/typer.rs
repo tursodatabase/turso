@@ -335,3 +335,46 @@ fn an_argument_that_the_typer_cannot_type_leaves_the_call_unjudged() {
         Err(Error::Unsupported(Unsupported::Node("Numeric")))
     );
 }
+
+fn parameter(index: u32) -> ast::Expr {
+    ast::Expr::Parameter(ast::Parameter {
+        index: NonZeroU32::new(index).unwrap(),
+        kind: ast::ParameterKind::Numbered,
+    })
+}
+
+fn declared(index: u32, name: &str) -> ast::Expr {
+    ast::Expr::Parameter(ast::Parameter::declared(
+        NonZeroU32::new(index).unwrap(),
+        ast::Type {
+            name: name.to_string(),
+            size: None,
+            array_dimensions: 0,
+        },
+    ))
+}
+
+#[test]
+fn a_parameter_keeps_the_type_of_its_first_use() {
+    let engine = Engine(&[INT4], Default::default());
+    let first = type_expr(&cast(parameter(1), "int4"), &Builtins, &engine).unwrap();
+    assert_eq!(first, (declared(1, "int4"), ty(INT4)));
+    let again = type_expr(&cast(parameter(1), "int8"), &Builtins, &engine).unwrap();
+    assert_eq!(again.1, ty(INT8));
+}
+
+#[test]
+fn a_later_use_of_a_typed_parameter_has_the_first_type() {
+    let engine = Engine(&[INT4], Default::default());
+    type_expr(&cast(parameter(1), "int4"), &Builtins, &engine).unwrap();
+    let (expr, ty_of) = type_expr(&plus(column(0), parameter(1)), &Builtins, &engine).unwrap();
+    assert_eq!(ty_of, ty(INT4));
+    assert_eq!(
+        expr,
+        call(
+            proc("int4pl", &[INT4, INT4]),
+            vec![column(0), declared(1, "int4")],
+            INT4
+        )
+    );
+}

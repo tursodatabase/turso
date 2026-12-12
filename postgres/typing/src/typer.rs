@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::num::NonZeroU32;
+
 use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
 
 use crate::catalog::Catalog;
@@ -57,8 +60,16 @@ pub fn type_expr(
     catalog: &dyn Catalog,
     context: &dyn TypingContext,
 ) -> Result<(ast::Expr, DialectType), Error> {
-    let typer = Typer { catalog, context };
-    typer.typed(expr)
+    let typer = Typer {
+        catalog,
+        context,
+        declared: RefCell::default(),
+    };
+    let typed = typer.typed(expr)?;
+    for (index, ty) in typer.declared.take() {
+        context.declare_parameter(index, ty);
+    }
+    Ok(typed)
 }
 
 /// The contexts in which PostgreSQL converts a value to another type
@@ -107,9 +118,15 @@ pub fn common_type(inputs: &[DialectType], catalog: &dyn Catalog) -> Option<Dial
     Some(type_of_oid(common.0))
 }
 
+/// A typed expression and its type.
+type Typed = (ast::Expr, DialectType);
+
 struct Typer<'a> {
     catalog: &'a dyn Catalog,
     context: &'a dyn TypingContext,
+    /// The types that this expression gave to parameters that no expression
+    /// before it typed.
+    declared: RefCell<Vec<(NonZeroU32, DialectType)>>,
 }
 
 impl Typer<'_> {
@@ -132,10 +149,23 @@ impl Typer<'_> {
             }
             // PostgreSQL has no node for parentheses.
             ast::Expr::Parenthesized(items) if items.len() == 1 => self.typed(&items[0]),
+            ast::Expr::Parameter(parameter) => {
+                if let Some(ty) = self.first_type(parameter) {
+                    return self.declare(expr, ty);
+                }
+                // FIXME(pg-catalog): PostgreSQL types a parameter wherever
+                // it is coerced: an INSERT or UPDATE value, IN, COALESCE and
+                // a function argument. The typer types only the operand of a
+                // binary operator and the operand of a cast, and the engine
+                // guesses the type of any other parameter from its text.
+                let ty = parameter
+                    .custom_type()
+                    .ok_or(Unsupported::Node("Parameter"))?;
+                Ok((expr.clone(), self.named_type(ty)?))
+            }
             ast::Expr::Binary(left, op, right) => {
                 let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
-                let left = self.typed(left)?;
-                let right = self.typed(right)?;
+                let (left, right) = self.operands(left, right)?;
                 self.operator(name, Some(left), right)
             }
             ast::Expr::Unary(op, operand) => {
@@ -148,6 +178,9 @@ impl Typer<'_> {
                 type_name: Some(type_name),
             } => {
                 let target = self.named_type(type_name)?;
+                if self.is_unknown(operand) {
+                    return self.declare(operand, target);
+                }
                 let operand = self.typed(operand)?;
                 self.cast(operand, target)
             }
@@ -171,6 +204,58 @@ impl Typer<'_> {
             ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
             _ => Err(Unsupported::Node(expr.into()).into()),
         }
+    }
+
+    /// The two operands of a binary operator. An operand that is a parameter
+    /// of unknown type is assumed to have the type of the other operand, as
+    /// binary_oper_exact in parse_oper.c does. The operator lookup that
+    /// follows decides whether PostgreSQL accepts the assumption.
+    fn operands(&self, left: &ast::Expr, right: &ast::Expr) -> Result<(Typed, Typed), Error> {
+        match (self.is_unknown(left), self.is_unknown(right)) {
+            (false, false) => Ok((self.typed(left)?, self.typed(right)?)),
+            (true, false) => {
+                let right = self.typed(right)?;
+                Ok((self.declare(left, right.1)?, right))
+            }
+            (false, true) => {
+                let left = self.typed(left)?;
+                Ok((left.clone(), self.declare(right, left.1)?))
+            }
+            (true, true) => Err(Unsupported::Node("Parameter").into()),
+        }
+    }
+
+    /// The parameter `expr`, of unknown type, as a parameter of type `ty`
+    /// (coerce_type in parse_coerce.c gives the type to a Param of unknown
+    /// type, and the text of its value is read with the input function of the
+    /// type).
+    fn declare(
+        &self,
+        expr: &ast::Expr,
+        ty: DialectType,
+    ) -> Result<(ast::Expr, DialectType), Error> {
+        let ast::Expr::Parameter(parameter) = expr else {
+            unreachable!("is_unknown is true for a parameter only")
+        };
+        if ty.modifier != TypeMod::NONE {
+            return Err(Unsupported::TypeName.into());
+        }
+        let name = self
+            .catalog
+            .type_name(ty.id.0)
+            .ok_or(Unsupported::TypeName)?;
+        let declared = ast::Type {
+            name,
+            size: None,
+            array_dimensions: 0,
+        };
+        if self.first_type(parameter).is_none() {
+            self.declared.borrow_mut().push((parameter.index, ty));
+        }
+        Ok((
+            ast::Expr::Parameter(ast::Parameter::declared(parameter.index, declared)),
+            ty,
+        ))
     }
 
     /// The operator `name` whose operand types match exactly (binary_oper_exact
@@ -274,6 +359,28 @@ impl Typer<'_> {
             }
             arg => Ok(ArgType::Known(i64::from(self.typed(arg)?.1.id.0))),
         }
+    }
+
+    /// Whether `expr` is a parameter that has no type yet: no type is declared
+    /// for it, and no earlier use of the same parameter gave it one.
+    fn is_unknown(&self, expr: &ast::Expr) -> bool {
+        matches!(expr, ast::Expr::Parameter(parameter)
+            if parameter.has_no_type_yet() && self.first_type(parameter).is_none())
+    }
+
+    /// The type that the first use of `parameter` gave it, in this expression
+    /// or an earlier one of the statement. PostgreSQL gives a parameter one
+    /// type, and a later use converts a value of that type.
+    fn first_type(&self, parameter: &ast::Parameter) -> Option<DialectType> {
+        if !parameter.has_no_type_yet() {
+            return None;
+        }
+        self.declared
+            .borrow()
+            .iter()
+            .find(|(index, _)| *index == parameter.index)
+            .map(|(_, ty)| *ty)
+            .or_else(|| self.context.parameter_type(parameter.index))
     }
 
     /// The type that a written type name stands for, as the catalog finds it.
