@@ -128,6 +128,14 @@ pub(crate) fn read_literal_operands(
         } else {
             None
         };
+        if let ast::Expr::Case {
+            base: Some(base),
+            when_then_pairs,
+            ..
+        } = &*expr
+        {
+            check_row_case_columns(base, when_then_pairs, &context.type_env(), dialect)?;
+        }
         let (mut operands, uses) = operator_uses(expr);
         let mut types = vec![None; operands.len()];
         {
@@ -156,6 +164,39 @@ pub(crate) fn read_literal_operands(
         }
         Ok(())
     })?;
+    Ok(())
+}
+
+/// Asks the dialect whether each column of the row-valued base of a simple
+/// CASE can be compared with the same column of each WHEN, as in
+/// `CASE (a, b) WHEN (1, 2)`. A scalar base has no columns to check.
+fn check_row_case_columns(
+    base: &ast::Expr,
+    when_then_pairs: &[(Box<ast::Expr>, Box<ast::Expr>)],
+    env: &TypeEnv,
+    dialect: &dyn Dialect,
+) -> Result<()> {
+    let ast::Expr::Parenthesized(base_values) = base else {
+        return Ok(());
+    };
+    if base_values.len() < 2 {
+        return Ok(());
+    }
+    for (when, _) in when_then_pairs {
+        let ast::Expr::Parenthesized(when_values) = when.as_ref() else {
+            continue;
+        };
+        if when_values.len() != base_values.len() {
+            continue;
+        }
+        for (column, (base_value, when_value)) in base_values.iter().zip(when_values).enumerate() {
+            dialect.checks().check_row_case_column(
+                column + 1,
+                &operand_type(base_value, env, OperandType::Null),
+                &operand_type(when_value, env, OperandType::Null),
+            )?;
+        }
+    }
     Ok(())
 }
 

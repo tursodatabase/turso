@@ -533,6 +533,15 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_row_case_column(
+        &self,
+        _column: usize,
+        _base: &OperandType,
+        _when: &OperandType,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn check_column_default(
         &self,
         _column_name: &str,

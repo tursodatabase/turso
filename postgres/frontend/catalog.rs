@@ -940,6 +940,15 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    fn check_row_case_column(
+        &self,
+        column: usize,
+        base: &turso_core::dialect::OperandType,
+        when: &turso_core::dialect::OperandType,
+    ) -> Result<()> {
+        crate::operators::check_row_case_column(column, base, when)
+    }
+
     fn check_column_default(
         &self,
         column_name: &str,

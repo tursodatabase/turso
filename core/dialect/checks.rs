@@ -1,6 +1,6 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{CastSource, TypeRef};
+use super::{CastSource, OperandType, TypeRef};
 use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::{ast, Result};
 
@@ -60,6 +60,21 @@ pub trait DialectChecks {
     /// [super::Dialect::choose_operator] before this, so this is reached only
     /// for an expression that is compiled without that step.
     fn check_string_literal_comparison(&self, type_name: &str) -> Result<()>;
+
+    /// Fails when the value in column `column` (counted from 1) of the
+    /// row-valued base of a simple CASE cannot be compared with the value in
+    /// that column of a WHEN, as in `CASE (1, 'a'::text) WHEN (1, 2)`. `base`
+    /// and `when` are the types of the two values.
+    ///
+    /// PostgreSQL compares the base with each WHEN as two records, which needs
+    /// the same type in each column. SQLite compares each pair of values with
+    /// `=`, and accepts values of any type.
+    fn check_row_case_column(
+        &self,
+        column: usize,
+        base: &OperandType,
+        when: &OperandType,
+    ) -> Result<()>;
 
     /// Fails when the DEFAULT of the column `column_name` cannot be written to
     /// a column of the type `column_type`. `source` gives the type of the
