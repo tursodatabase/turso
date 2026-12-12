@@ -17,7 +17,7 @@ pub(crate) struct TableSql {
 
 impl TableSql {
     /// The SQL of `catalog`, whose columns are `fields`. `rowid_column` is
-    /// the column that is the `INTEGER PRIMARY KEY`, if there is one.
+    /// the column that is the `PRIMARY KEY`, if there is one.
     pub(crate) fn of_catalog(
         catalog: &Catalog,
         fields: &[Field],
@@ -32,7 +32,7 @@ impl TableSql {
                 )
             })?;
             columns.push(if Some(field.name) == rowid_column {
-                // A NULL in an INTEGER PRIMARY KEY gives a new rowid, so
+                // A NULL in the column that is the rowid gives a new rowid, so
                 // NOT NULL does not apply.
                 format!("{} {column_type} PRIMARY KEY", field.name)
             } else if field.nullable {
@@ -86,12 +86,7 @@ impl TableSql {
 /// An array has the column type of its element and `[]`.
 fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
-        // FIXME(registered-types): The frontend registers `oid`, but a
-        // column of that type has only the operators that PostgreSQL has
-        // for an oid, and statements of the frontend and its tests still
-        // use an oid as an integer (`objoid - 100000`). An INTEGER column
-        // takes them. This is `oid` once those statements are changed.
-        "oid" => "INTEGER",
+        "oid" => "oid",
         "bool" => "bool",
         // Without the quotes, `char` is the type `character(1)`.
         "char" => "\"char\"",
@@ -107,8 +102,7 @@ fn column_type(bki_type: &str) -> Option<&'static str> {
         // types. Each one gets its name here when the frontend has it.
         "regproc" | "xid" => "INTEGER",
         "pg_node_tree" => "TEXT",
-        // An oid is an INTEGER, as above.
-        "_oid" => "INTEGER[]",
+        "_oid" => "oid[]",
         "_int2" => "int2[]",
         "_float4" => "float4[]",
         "_char" => "\"char\"[]",
@@ -152,12 +146,12 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
     }
 
     #[test]
-    fn the_oid_is_the_integer_primary_key_and_its_index_is_left_out() {
+    fn the_oid_is_the_primary_key_and_its_index_is_left_out() {
         let sql = table_sql(PG_CAST, Some("oid")).unwrap();
         assert_eq!(
             sql.create_sql,
-            "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
-             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, castcontext \"char\" NOT NULL, \
+            "CREATE TABLE pg_cast(oid oid PRIMARY KEY, castsource oid NOT NULL, \
+             casttarget oid NOT NULL, castfunc oid NOT NULL, castcontext \"char\" NOT NULL, \
              castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
@@ -172,9 +166,9 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
     #[test]
     fn without_a_rowid_column_each_index_is_kept() {
         let sql = table_sql(PG_CAST, None).unwrap();
-        assert!(sql.create_sql.starts_with(
-            "CREATE TABLE pg_cast(oid INTEGER NOT NULL, castsource INTEGER NOT NULL,"
-        ));
+        assert!(sql
+            .create_sql
+            .starts_with("CREATE TABLE pg_cast(oid oid NOT NULL, castsource oid NOT NULL,"));
         assert_eq!(
             sql.index_sql[0],
             "CREATE UNIQUE INDEX pg_cast_oid_index ON pg_cast(oid)"
@@ -191,7 +185,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
         let sql = table_sql(bki, None).unwrap();
         assert_eq!(
             sql.create_sql,
-            "CREATE TABLE pg_proc(oid INTEGER NOT NULL, proname name NOT NULL, \
+            "CREATE TABLE pg_proc(oid oid NOT NULL, proname name NOT NULL, \
              procost float4 NOT NULL, prosecdef bool NOT NULL, proargtypes oidvector NOT NULL, \
              proargnames text[], proargdefaults TEXT, probin text) STRICT"
         );
@@ -214,7 +208,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
     #[test]
     fn each_known_type_has_a_column_type() {
         let types = [
-            ("oid", "INTEGER"),
+            ("oid", "oid"),
             ("regproc", "INTEGER"),
             ("xid", "INTEGER"),
             ("int2", "int2"),
@@ -228,7 +222,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
             ("pg_node_tree", "TEXT"),
             ("oidvector", "oidvector"),
             ("int2vector", "int2vector"),
-            ("_oid", "INTEGER[]"),
+            ("_oid", "oid[]"),
             ("_int2", "int2[]"),
             ("_float4", "float4[]"),
             ("_char", "\"char\"[]"),

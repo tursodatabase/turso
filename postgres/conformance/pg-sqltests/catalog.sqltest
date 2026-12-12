@@ -1475,9 +1475,6 @@ expect error {
     function pg_get_indexdef\(regclass, integer, integer\) does not exist
 }
 
-# tursopg does not know the type of a scalar subquery when it chooses the
-# function.
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef-of-a-scalar-subquery {
     CREATE TABLE t (a int);
     CREATE INDEX t_idx ON t (a);
@@ -1486,9 +1483,36 @@ test pg-get-indexdef-of-a-scalar-subquery {
 expect {
     CREATE INDEX t_idx ON public.t USING btree (a)
 }
-@sqlstate 42P18
-expect @tursopg error {
-    could not determine data type of argument 1 of pg_get_indexdef\(\)
+
+test catalog-oid-column-in-a-subquery-of-regclass-values {
+    CREATE TABLE p (id integer PRIMARY KEY);
+    CREATE TABLE t (id integer PRIMARY KEY, p_id integer REFERENCES p(id));
+    SELECT conname FROM pg_catalog.pg_constraint
+    WHERE confrelid IN (SELECT 'p'::pg_catalog.regclass) AND contype = 'f';
+    SELECT relname FROM pg_class WHERE oid IN (SELECT 't'::regclass::oid);
+}
+expect {
+    t_p_id_fkey
+    t
+}
+
+test catalog-oid-column-has-no-arithmetic {
+    SELECT oid + 1 FROM pg_class LIMIT 1;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: oid \+ integer
+}
+
+test catalog-oid-columns-join-and-compare-with-integers {
+    CREATE TABLE t (id integer PRIMARY KEY);
+    SELECT n.nspname, a.attname, c.oid::int8 - c.oid::int8
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid
+    WHERE c.relname = 't' AND a.attnum > 0 AND c.relnamespace = 2200 AND c.oid > 16000;
+}
+expect {
+    public|id|0
 }
 
 test pg-get-indexdef-of-a-null-argument-is-null {

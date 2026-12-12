@@ -100,6 +100,9 @@ as the text `pg_get_expr` prints), `pg_policies`, plus `pg_input_error_info`. Pr
 always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
 `pg_foreign_table`, `pg_partitioned_table`, `pg_collation`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).
+A column that is an `oid` or an `oid[]` in PostgreSQL has that type in each
+catalog, so `oid + 1` fails with 42883 as in PostgreSQL. A `regproc` or `xid`
+column is an integer, because tursopg does not have these types.
 `pg_namespace` lists `pg_toast`, but `CREATE TYPE pg_toast.e AS ENUM ('a')` fails with
 `schema "pg_toast" does not exist`, where PostgreSQL creates the type.
 `pg_class` is a virtual table with all 34 PostgreSQL 18 columns and a hidden

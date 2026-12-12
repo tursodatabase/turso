@@ -25,7 +25,7 @@ pub(crate) struct CatalogWriter {
     table_name: String,
     table_cursor: usize,
     column_count: usize,
-    /// The position of the `INTEGER PRIMARY KEY` column, which is the `oid`
+    /// The position of the `PRIMARY KEY` column, which is the `oid`
     /// of a catalog that has one. The record of a row holds NULL there, and
     /// the value is the rowid.
     rowid_alias: Option<usize>,
@@ -44,7 +44,7 @@ struct IndexCursor {
 }
 
 /// The registers of one row of a catalog: one for each column, in a row
-/// from `columns`, and `rowid`. The register of the `INTEGER PRIMARY KEY`
+/// from `columns`, and `rowid`. The register of the `PRIMARY KEY`
 /// column holds NULL. Its value is in `rowid`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RowRegs {
