@@ -4297,11 +4297,11 @@ impl PostgreSQLTranslator {
         let unsupported = || {
             ParseError::not_supported("a function body that is not one plain SELECT of one column")
         };
-        let parse_result = crate::parse(source)?;
-        let [statement] = parse_result.protobuf.stmts.as_slice() else {
+        let mut parse_result = crate::parse(source)?;
+        let [statement] = parse_result.protobuf.stmts.as_mut_slice() else {
             return Err(unsupported());
         };
-        let Some(Node::SelectStmt(select)) = statement.stmt.as_ref().and_then(|s| s.node.as_ref())
+        let Some(Node::SelectStmt(select)) = statement.stmt.as_mut().and_then(|s| s.node.as_mut())
         else {
             return Err(unsupported());
         };
@@ -4315,7 +4315,7 @@ impl PostgreSQLTranslator {
         if has_other_clauses {
             return Err(unsupported());
         }
-        let [target] = select.target_list.as_slice() else {
+        let [target] = select.target_list.as_mut_slice() else {
             return Err(unsupported());
         };
         let Some(Node::ResTarget(target)) = &target.node else {
