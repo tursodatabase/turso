@@ -176,6 +176,30 @@ test('implicit connect', async () => {
     expect(await (await db.prepare("SELECT 1 as x")).all()).toEqual([{ x: 1 }]);
 })
 
+test('a statement prepared before connect() waits for the exec lock', async () => {
+    const db = new Database(':memory:');
+    const lazy = await db.prepare("SELECT 1 AS x");
+    // Connect now, so that the lazy statement prepares without delay when it is used.
+    await db.connect();
+    const native = (db as any).db;
+    const execLock = (db as any).execLock;
+    const originalPrepare = native.prepare;
+    let lockHeld = false;
+    let overlaps = 0;
+    native.prepare = function (...args: any[]) {
+        if (lockHeld) overlaps += 1;
+        return originalPrepare.apply(this, args);
+    };
+    await execLock.acquire();
+    lockHeld = true;
+    const query = lazy.get();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    lockHeld = false;
+    execLock.release();
+    expect(await query).toEqual({ x: 1 });
+    expect(overlaps).toBe(0);
+})
+
 test('errors carry the SQLite message and result code name', async () => {
     const notADatabase = `test-${randomUUID()}.db`;
     writeFileSync(notADatabase, Buffer.alloc(8192, 7));
