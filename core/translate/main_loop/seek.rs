@@ -4,21 +4,18 @@ use crate::schema::Column;
 use crate::translate::expr::bound_to_table;
 use crate::translate::expr::expr_type::{column_type, type_of, ExprType, TypeEnv};
 use crate::translate::expr_context::TableMetadata;
-use crate::translate::plan::BitSet;
+use crate::translate::plan::{self, BitSet};
 use crate::vdbe::insn::NullMatchingMask;
 use compact_str::CompactString;
 
-fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> CompactString {
+fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey, count: usize) -> CompactString {
     // Apply the constraint's resolved comparison affinity to the seek key,
     // not the indexed column's affinity.
     seek_def
         .iter(seek_key)
+        .take(count)
         .zip(seek_def.iter_affinity(seek_key))
-        .enumerate()
-        .map(|(pos, (key_component, aff))| match key_component {
-            // The IN values got the affinity when they were read into the
-            // temporary index.
-            _ if seek_def.is_in_key_component(pos) => affinity::SQLITE_AFF_BLOB,
+        .map(|(key_component, aff)| match key_component {
             SeekKeyComponent::Expr(expr) if aff.expr_needs_no_affinity_change(expr) => {
                 affinity::SQLITE_AFF_BLOB
             }
@@ -201,9 +198,6 @@ pub(super) struct SeekEmitter<'a, 'plan> {
     loop_end: BranchOffset,
     seek_index: Option<&'a Arc<Index>>,
     is_index: bool,
-    /// The cursor of the IN values, when the key has an IN column. Then
-    /// `loop_end` is the label that reads the next IN value.
-    in_values_cursor_id: Option<CursorID>,
     /// How a seek that misses skips the IN values that cannot match.
     in_values_skip: Option<InValuesSkip>,
 }
@@ -216,15 +210,15 @@ pub(super) struct SeekEmitter<'a, 'plan> {
 /// from the first value at or after the value in that row. When that row has
 /// other values in the key columns before the IN column, no value that is
 /// left can match.
-pub(super) struct InValuesSkip {
+struct InValuesSkip {
     /// The cursor of the IN values.
-    pub(super) cursor_id: CursorID,
+    cursor_id: CursorID,
     /// The position of the IN column in the key.
-    pub(super) key_pos: usize,
+    key_pos: usize,
     /// The label that seeks with the current value.
-    pub(super) next_value: BranchOffset,
+    next_value: BranchOffset,
     /// The label to go to when no value is left.
-    pub(super) values_end: BranchOffset,
+    values_end: BranchOffset,
 }
 
 impl<'a, 'plan> SeekEmitter<'a, 'plan> {
@@ -249,25 +243,12 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             loop_end,
             seek_index,
             is_index: seek_index.is_some(),
-            in_values_cursor_id: None,
             in_values_skip: None,
         }
     }
 
-    pub(super) fn with_in_values_skip(mut self, skip: InValuesSkip) -> Self {
-        self.in_values_skip = Some(skip);
-        self
-    }
-
-    /// Read the IN column of the key from `cursor_id`, which is positioned on
-    /// the current IN value.
-    pub(super) fn with_in_values(mut self, cursor_id: CursorID) -> Self {
-        self.in_values_cursor_id = Some(cursor_id);
-        self
-    }
-
     /// Emit the start bound and position the cursor at the first candidate row.
-    fn emit_start_bound(&mut self, use_bloom_filter: bool) -> Result<()> {
+    fn emit_start_bound(&mut self, use_bloom_filter: bool) -> Result<Option<InSeekMetadata>> {
         if self.seek_def.prefix.is_empty()
             && matches!(self.seek_def.start.last_component, SeekKeyComponent::None)
         {
@@ -311,33 +292,21 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     }
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
 
-        for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
+        // Keep the prefix fixed while the loop reads the IN values. A prefix
+        // expression such as last_insert_rowid() can change between probes.
+        let num_regs = self.seek_def.size(&self.seek_def.start);
+        let in_key = self.seek_def.in_key_component();
+        let fixed_count = in_key.map_or(num_regs, |(pos, _)| pos);
+        for (i, key) in self
+            .seek_def
+            .iter(&self.seek_def.start)
+            .take(fixed_count)
+            .enumerate()
+        {
             let reg = self.start_reg + i;
-            if let Some(source) = self
-                .seek_def
-                .prefix
-                .get(i)
-                .and_then(|component| component.in_values.as_ref())
-            {
-                let cursor_id = self
-                    .in_values_cursor_id
-                    .expect("a seek key with an IN column needs the cursor of the IN values");
-                emit_in_seek_key(
-                    self.program,
-                    self.tables,
-                    &self.t_ctx.resolver,
-                    self.seek_index,
-                    source,
-                    cursor_id,
-                    self.loop_end,
-                    reg,
-                    i,
-                )?;
-                continue;
-            }
             match key {
                 SeekKeyComponent::Expr(expr) => {
                     translate_expr_no_constant_opt(
@@ -352,11 +321,18 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     // soon as one shows up. `IS` matches NULL instead: keep the
                     // NULL in the seek register and let the index comparison
                     // find the rows whose key component is NULL.
-                    if !expr.is_nonnull(
-                        &TableMetadata::new(Some(self.tables)),
-                        &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
-                    ) && !self.seek_def.is_null_matching_key_component(i)
-                    {
+                    // A skipping IN seek uses SeekGE without the equality
+                    // NULL check. Even non-NULL operands can produce NULL,
+                    // for example when multiplying zero by infinity.
+                    let nonnull = if in_key.is_some() {
+                        plan::is_non_null_literal(expr)
+                    } else {
+                        expr.is_nonnull(
+                            &TableMetadata::new(Some(self.tables)),
+                            &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
+                        )
+                    };
+                    if !nonnull && !self.seek_def.is_null_matching_key_component(i) {
                         self.program.emit_insn(Insn::IsNull {
                             reg,
                             target_pc: self.loop_end,
@@ -369,50 +345,110 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 }
             }
         }
-        let num_regs = self.seek_def.size(&self.seek_def.start);
         // Which key components match NULL rather than comparing with `=`; the
         // seek and the bloom-filter probe keep their "NULL key cannot match"
         // shortcut for the rest.
         let mut null_matching_bits = BitSet::default();
         for i in 0..num_regs {
-            if self.seek_def.is_null_matching_key_component(i) {
+            // ENCODE can turn even a string literal into NULL. In that
+            // case an IS prefix must still find NULL keys.
+            let matches_null = if in_key.is_some() {
+                matches!(self.seek_def.prefix[i].eq, Some((ast::Operator::Is, ..)))
+            } else {
+                self.seek_def.is_null_matching_key_component(i)
+            };
+            if matches_null {
                 null_matching_bits.set(i)?;
             }
         }
         let null_matching_mask = NullMatchingMask::from(null_matching_bits);
 
+        let mut in_values = None;
         if let Some(idx) = self.seek_index {
-            for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
-                // The IN values were encoded when they were read into the
-                // temporary index.
-                if self.seek_def.is_in_key_component(i) {
-                    continue;
-                }
-                let key = match key {
+            let keys = self
+                .seek_def
+                .iter(&self.seek_def.start)
+                .take(fixed_count)
+                .map(|key| match key {
                     SeekKeyComponent::Expr(expr) => Some(expr),
                     SeekKeyComponent::Null => None,
                     SeekKeyComponent::None => {
                         unreachable!("None component is not possible in iterator")
                     }
-                };
-                encode_seek_keys_for_custom_types(
-                    self.program,
-                    self.tables,
-                    idx,
-                    self.start_reg + i,
-                    [key],
-                    i,
-                    None,
-                    &self.t_ctx.resolver,
-                )?;
-            }
-            let affinities = index_seek_affinities(self.seek_def, &self.seek_def.start);
+                });
+            let before_encode = self.program.offset();
+            encode_seek_keys_for_custom_types(
+                self.program,
+                self.tables,
+                idx,
+                self.start_reg,
+                keys,
+                0,
+                None,
+                &self.t_ctx.resolver,
+            )?;
+            let encoded = self.program.offset() != before_encode;
+            let affinities =
+                index_seek_affinities(self.seek_def, &self.seek_def.start, fixed_count);
             if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
                 self.program.emit_insn(Insn::Affinity {
                     start_reg: self.start_reg,
-                    count: std::num::NonZeroUsize::new(num_regs).unwrap(),
+                    count: std::num::NonZeroUsize::new(fixed_count).unwrap(),
                     affinities,
                 });
+            }
+            if let Some((pos, source)) = in_key {
+                turso_assert!(
+                    pos + 1 == num_regs && pos + 1 == self.seek_def.size(&self.seek_def.end),
+                    "the IN column must end both seek bounds"
+                );
+                if encoded {
+                    for (i, component) in self.seek_def.prefix[..pos].iter().enumerate() {
+                        if matches!(component.eq, Some((ast::Operator::Equals, ..))) {
+                            self.program.emit_insn(Insn::IsNull {
+                                reg: self.start_reg + i,
+                                target_pc: self.loop_end,
+                            });
+                        }
+                    }
+                }
+                let meta = emit_in_values_loop_start(
+                    self.program,
+                    self.tables,
+                    &self.t_ctx.resolver,
+                    Some(idx),
+                    source,
+                    pos,
+                    self.loop_end,
+                )?;
+                // Only literal values have the same encoding and sort order
+                // as an ascending index column.
+                if matches!(source, InSeekSource::LiteralList { .. })
+                    && idx.columns[pos].order == SortOrder::Asc
+                    && self.seek_def.iter_dir == IterationDirection::Forwards
+                {
+                    self.in_values_skip = Some(InValuesSkip {
+                        cursor_id: meta.ephemeral_cursor_id,
+                        key_pos: pos,
+                        next_value: meta.outer_loop_start,
+                        values_end: self.loop_end,
+                    });
+                }
+                // A NULL prefix ends the search. A NULL list value or a
+                // failed equality probe only advances the value cursor.
+                self.loop_end = meta.next_val_label;
+                emit_in_seek_key(
+                    self.program,
+                    self.tables,
+                    &self.t_ctx.resolver,
+                    Some(idx),
+                    source,
+                    meta.ephemeral_cursor_id,
+                    self.loop_end,
+                    self.start_reg + pos,
+                    pos,
+                )?;
+                in_values = Some(meta);
             }
             if use_bloom_filter {
                 turso_assert!(
@@ -478,7 +514,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }),
         };
 
-        Ok(())
+        Ok(in_values)
     }
 
     /// Emit the end bound check and anchor the loop-start label.
@@ -541,7 +577,8 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                         None,
                         &self.t_ctx.resolver,
                     )?;
-                    let affinities = index_seek_affinities(self.seek_def, &self.seek_def.end);
+                    let affinities =
+                        index_seek_affinities(self.seek_def, &self.seek_def.end, num_regs);
                     if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
                         self.program.emit_insn(Insn::Affinity {
                             start_reg: self.start_reg,
@@ -743,8 +780,13 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         skip_label
     }
 
-    pub(super) fn emit(mut self, loop_start: BranchOffset, use_bloom_filter: bool) -> Result<()> {
-        self.emit_start_bound(use_bloom_filter)?;
-        self.emit_termination(loop_start)
+    pub(super) fn emit(
+        mut self,
+        loop_start: BranchOffset,
+        use_bloom_filter: bool,
+    ) -> Result<Option<InSeekMetadata>> {
+        let in_values = self.emit_start_bound(use_bloom_filter)?;
+        self.emit_termination(loop_start)?;
+        Ok(in_values)
     }
 }

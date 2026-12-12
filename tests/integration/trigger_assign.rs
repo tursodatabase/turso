@@ -133,7 +133,34 @@ fn test_statement(command: &ast::TriggerCmd) -> Option<Box<ast::Stmt>> {
     Some(Box::new(statement))
 }
 
-/// Text that a column stores in upper case: its ENCODE changes the value.
+// A dialect can convert a non-NULL lookup value to NULL.
+#[test]
+fn in_seek_with_encoded_null_prefix() {
+    let db = crate::common::TempDatabase::builder()
+        .with_dialect(Arc::new(AssignDialect { custom_types: true }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a shout, b INTEGER) STRICT;
+         CREATE INDEX ab ON t(a, b);
+         CREATE INDEX ab_desc ON t(a, b DESC);
+         INSERT INTO t VALUES (NULL, 1), (NULL, 2), ('ok', 1);",
+    )
+    .unwrap();
+    for op in ["=", "IS"] {
+        let condition = format!("a {op} 'missing' AND b IN (1, 2)");
+        let expected = rows(
+            &conn,
+            &format!("SELECT count(*) FROM t NOT INDEXED WHERE {condition}"),
+        );
+        for index in ["ab", "ab_desc"] {
+            let sql = format!("SELECT count(*) FROM t INDEXED BY {index} WHERE {condition}");
+            assert_eq!(rows(&conn, &sql), expected, "{sql}");
+        }
+    }
+}
+
+/// Text stored in upper case. The marker 'missing' encodes as NULL.
 /// CREATE TYPE cannot give a type its own ENCODE, so the dialect adds this
 /// type.
 #[derive(Debug)]
@@ -157,6 +184,9 @@ impl Type for Shout {
 
     fn encode(&self) -> Option<Conversion> {
         Some(Conversion::Function(|value, _params| {
+            if value.to_string() == "missing" {
+                return Ok(Value::Null);
+            }
             Ok(Value::build_text(value.to_string().to_uppercase()))
         }))
     }

@@ -1,0 +1,150 @@
+@database :temp:
+
+setup prefix {
+    CREATE TABLE t(a INTEGER, b INTEGER);
+    CREATE INDEX ab ON t(a, b);
+    INSERT INTO t VALUES (NULL, 1), (NULL, 2), (1, 1), (1, 2);
+}
+
+@setup prefix
+test null-prefix-skips-in-list {
+    SELECT count(*) FROM t WHERE a = NULL AND b IN (1, abs(-9223372036854775808));
+}
+expect {
+    0
+}
+
+@setup prefix
+test null-outer-prefix-skips-in-list {
+    CREATE TABLE l(x INTEGER);
+    INSERT INTO l VALUES (NULL);
+    SELECT count(*) FROM l CROSS JOIN t ON t.a = l.x AND t.b IN (1, abs(-9223372036854775808));
+}
+expect {
+    0
+}
+
+# Arithmetic can produce NULL even when both operands are non-NULL.
+@setup prefix
+test computed-null-prefix {
+    SELECT count(*) FROM t WHERE a = (0 * 1e999) AND b IN (1, 2);
+    SELECT count(*) FROM t WHERE a IS (0 * 1e999) AND b IN (1, 2);
+}
+expect {
+    0
+    2
+}
+
+test insert-select-keeps-prefix {
+    CREATE TABLE t(a INTEGER, b INTEGER);
+    CREATE INDEX ab ON t(a, b);
+    INSERT INTO t VALUES (4, 1), (4, 2), (1, 1), (1, 2);
+    CREATE TABLE d(a, b);
+    INSERT INTO d SELECT a, b FROM t WHERE a = last_insert_rowid() AND b IN (1, 2) ORDER BY a, b;
+    SELECT a, b FROM d ORDER BY rowid;
+}
+expect {
+    4|1
+    4|2
+}
+
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+@setup prefix
+test volatile-prefix-once-per-search {
+    INSERT INTO t VALUES (0, 1), (0, 2);
+    SELECT a, b FROM t
+    WHERE a = 1 - (test_nondet_counter() % 2) AND b IN (1, 2)
+    ORDER BY a, b;
+}
+expect {
+    1|1
+    1|2
+}
+
+test correlated-in-list-join {
+    CREATE TABLE l(x INTEGER);
+    INSERT INTO l VALUES (1);
+    CREATE TABLE r(a INTEGER, b INTEGER);
+    CREATE INDEX r_ab ON r(a, b);
+    INSERT INTO r VALUES (1, 1);
+    CREATE TABLE q(f INTEGER);
+    INSERT INTO q VALUES (1);
+    SELECT count(*) FROM l CROSS JOIN r ON r.a = l.x JOIN q ON q.f = r.b
+    WHERE r.a = 1 AND r.b IN ((SELECT l.x), 2);
+}
+expect {
+    1
+}
+
+setup competing {
+    CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER, d INTEGER UNIQUE);
+    CREATE INDEX t_ab ON t(a, b DESC);
+    CREATE INDEX t_ac ON t(a, c);
+}
+
+@setup competing
+test update-preserves-unique-check-order {
+    INSERT INTO t VALUES (1, 1, 1, 2), (1, 2, 1, 1);
+    UPDATE t SET d = d + 1 WHERE a = 1 AND b IN (1, 2) AND c = 1;
+    SELECT b, d FROM t ORDER BY b;
+}
+expect {
+    1|3
+    2|2
+}
+
+@setup competing
+test update-ignore-competing-indexes {
+    INSERT INTO t VALUES (1, 1, 1, 1), (1, 2, 1, 2);
+    UPDATE OR IGNORE t SET d = 42 WHERE a = 1 AND b IN (1, 2) AND c = 1;
+    SELECT b FROM t WHERE d = 42;
+}
+expect {
+    1
+}
+
+test update-ignore-descending-index {
+    CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER UNIQUE);
+    CREATE INDEX ab ON t(a, b DESC);
+    INSERT INTO t VALUES (1, 1, 1), (1, 2, 2), (1, 3, 3);
+    UPDATE OR IGNORE t SET c = 4 WHERE a = 1 AND b IN (1, 2);
+    SELECT b FROM t WHERE c = 4;
+}
+expect {
+    2
+}
+
+@setup prefix
+test left-join-null-prefix {
+    CREATE TABLE l(x INTEGER);
+    INSERT INTO l VALUES (NULL);
+    SELECT count(*), count(t.b) FROM l LEFT JOIN t ON t.a = l.x AND t.b IN (1, 2);
+}
+expect {
+    1|0
+}
+
+@setup prefix
+test left-join-null-prefix-skips-in-list {
+    CREATE TABLE l(x INTEGER);
+    INSERT INTO l VALUES (NULL);
+    SELECT count(*), count(t.b) FROM l LEFT JOIN t ON t.a = l.x AND t.b IN (1, abs(-9223372036854775808));
+}
+expect {
+    1|0
+}
+
+@setup prefix
+test left-join-empty-prefix-and-missing-list-values {
+    CREATE TABLE l(x INTEGER);
+    INSERT INTO l VALUES (NULL), (0), (1), (2);
+    INSERT INTO t VALUES (0, 0);
+    SELECT l.x, t.b FROM l LEFT JOIN t ON t.a = l.x AND t.b IN (1, 2, 3) ORDER BY l.x, t.b;
+}
+expect {
+    |
+    0|
+    1|1
+    1|2
+    2|
+}
