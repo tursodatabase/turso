@@ -59,7 +59,9 @@ use tempfile::TempDir;
 use tracing::{instrument, Level};
 use turso_macros::{turso_assert_ne, AtomicEnum};
 
+mod mv_tx;
 mod reparse;
+use mv_tx::{AtomicMvTx, AttachedMvTxs};
 pub use reparse::{ReparseSchemaInner, ReparseSchemaState};
 
 #[cfg(feature = "simulator")]
@@ -568,10 +570,10 @@ pub struct Connection {
     /// Next value returned by the test-only `test_nondet_counter()` function.
     #[cfg(feature = "test_helper")]
     pub(crate) test_nondet_counter: AtomicI64,
-    mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
+    mv_tx: AtomicMvTx,
     /// Per-attached-database MVCC transactions.
     /// Main DB uses `mv_tx` above for zero-cost hot path access.
-    attached_mv_txs: RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
+    attached_mv_txs: AttachedMvTxs,
     #[cfg(any(test, injected_yields))]
     yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
     #[cfg(any(test, injected_yields))]
@@ -837,8 +839,8 @@ impl Connection {
             sequence_inner_retries: AtomicU64::new(0),
             #[cfg(feature = "test_helper")]
             test_nondet_counter: AtomicI64::new(0),
-            mv_tx: RwLock::new(None),
-            attached_mv_txs: RwLock::new(HashMap::default()),
+            mv_tx: AtomicMvTx::none(),
+            attached_mv_txs: AttachedMvTxs::new(),
             #[cfg(any(test, injected_yields))]
             yield_injector: RwLock::new(None),
             #[cfg(any(test, injected_yields))]
@@ -4956,18 +4958,20 @@ impl Connection {
         matches!(self.get_tx_state(), TransactionState::Write { .. })
     }
 
+    #[inline(always)]
     pub(crate) fn get_mv_tx_id(&self) -> Option<u64> {
-        self.mv_tx.read().map(|(tx_id, _)| tx_id)
+        self.mv_tx.get().map(|(tx_id, _)| tx_id)
     }
 
+    #[inline(always)]
     pub fn get_mv_tx(&self) -> Option<(u64, TransactionMode)> {
-        *self.mv_tx.read()
+        self.mv_tx.get()
     }
 
     #[inline(always)]
     pub(crate) fn set_mv_tx(&self, tx_id_and_mode: Option<(u64, TransactionMode)>) {
         tracing::debug!("set_mv_tx: {:?}", tx_id_and_mode);
-        *self.mv_tx.write() = tx_id_and_mode;
+        self.mv_tx.set(tx_id_and_mode);
     }
 
     /// After an MVCC commit of the main database: forget the MVCC transaction,
@@ -4981,23 +4985,22 @@ impl Connection {
 
     /// Get MVCC transaction ID for a specific database.
     /// Uses fast path for main DB, O(1) HashMap lookup for attached DBs.
+    #[inline(always)]
     pub(crate) fn get_mv_tx_id_for_db(&self, db: usize) -> Option<u64> {
         if db == crate::MAIN_DB_ID {
             self.get_mv_tx_id()
         } else {
-            self.attached_mv_txs
-                .read()
-                .get(&db)
-                .map(|(tx_id, _)| *tx_id)
+            self.attached_mv_txs.get(db).map(|(tx_id, _)| tx_id)
         }
     }
 
     /// Get MVCC transaction ID and mode for a specific database.
+    #[inline(always)]
     pub fn get_mv_tx_for_db(&self, db: usize) -> Option<(u64, TransactionMode)> {
         if db == crate::MAIN_DB_ID {
             self.get_mv_tx()
         } else {
-            self.attached_mv_txs.read().get(&db).copied()
+            self.attached_mv_txs.get(db)
         }
     }
 
@@ -5006,15 +5009,14 @@ impl Connection {
         if db == crate::MAIN_DB_ID {
             self.set_mv_tx(val);
         } else {
-            let mut txs = self.attached_mv_txs.write();
-            match val {
+            self.attached_mv_txs.update(|txs| match val {
                 Some(v) => {
                     txs.insert(db, v);
                 }
                 None => {
                     txs.remove(&db);
                 }
-            }
+            });
         }
     }
 
@@ -5027,7 +5029,9 @@ impl Connection {
     /// callers in `close()`, `rollback_current_txn()`, and `op_auto_commit`
     /// should all delegate here.
     pub(crate) fn rollback_attached_mvcc_txs(&self, clear_schemas: bool) {
-        let txs: HashMap<usize, _> = self.attached_mv_txs.read().clone();
+        let Some(txs) = self.attached_mv_txs.read().map(|txs| txs.clone()) else {
+            return;
+        };
         let mut cleared_any_schema = false;
         for (&db_id, &(tx_id, _mode)) in &txs {
             if let Some(attached_mv_store) = self.mv_store_for_db(db_id) {
@@ -5046,7 +5050,7 @@ impl Connection {
                 attached_pager.end_read_tx();
             }
         }
-        self.attached_mv_txs.write().clear();
+        self.attached_mv_txs.update(|txs| txs.clear());
         if cleared_any_schema {
             self.bump_prepare_context_generation();
         }
@@ -5343,9 +5347,7 @@ impl Connection {
         if main_has_implicit_state {
             self.rollback_current_txn_state(pager, clear_attached_schemas);
         } else {
-            if self.next_attached_mv_tx().is_some() {
-                self.rollback_attached_mvcc_txs(clear_attached_schemas);
-            }
+            self.rollback_attached_mvcc_txs(clear_attached_schemas);
             self.rollback_attached_wal_txns();
             self.rollback_temp_schema();
             self.index_methods_on_transaction_rolled_back();
@@ -5396,7 +5398,9 @@ impl Connection {
 
     /// Iterate over all attached MVCC transactions, calling `f(db_id, tx_id)` for each.
     pub(crate) fn for_each_attached_mv_tx(&self, mut f: impl FnMut(usize, u64)) {
-        let txs = self.attached_mv_txs.read();
+        let Some(txs) = self.attached_mv_txs.read() else {
+            return;
+        };
         for (&db_id, &(tx_id, _)) in txs.iter() {
             f(db_id, tx_id);
         }
@@ -5406,7 +5410,7 @@ impl Connection {
     /// Returns an arbitrary entry from `attached_mv_txs`, or `None` if empty.
     pub(crate) fn next_attached_mv_tx(&self) -> Option<(usize, u64, TransactionMode)> {
         self.attached_mv_txs
-            .read()
+            .read()?
             .iter()
             .next()
             .map(|(&db_id, &(tx_id, mode))| (db_id, tx_id, mode))
