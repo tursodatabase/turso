@@ -2848,6 +2848,8 @@ impl PostgreSQLTranslator {
         }
 
         // Regular SELECT — translate FROM, columns, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT
+        let with_function_in_from = self.call_set_returning_function_in_from(select)?;
+        let select = with_function_in_from.as_ref().unwrap_or(select);
         let from_clause = if !select.from_clause.is_empty() {
             Some(self.translate_from_items(&select.from_clause)?)
         } else {
@@ -3067,6 +3069,9 @@ impl PostgreSQLTranslator {
             ));
         }
 
+        let with_function_in_from = self.call_set_returning_function_in_from(select)?;
+        let select = with_function_in_from.as_ref().unwrap_or(select);
+
         let from_clause = if !select.from_clause.is_empty() {
             Some(self.translate_from_items(&select.from_clause)?)
         } else {
@@ -3103,6 +3108,108 @@ impl PostgreSQLTranslator {
             group_by,
             window_clause,
         })
+    }
+
+    /// `select` with the set-returning function of its select list called in
+    /// FROM: `SELECT f(a) FROM t` is `SELECT s.s AS f FROM t, LATERAL f(a) AS
+    /// s(s)`, where `s` is `SELECT_LIST_FUNCTION`. None when the select list
+    /// calls no set-returning function.
+    ///
+    ///
+    /// FIXME(pg-project-set): PostgreSQL computes the rows of a set-returning
+    /// function of a select list in a step of its own (ProjectSet), after
+    /// GROUP BY, the aggregates, the window functions and DISTINCT ON, and
+    /// reads two functions in step. The call in FROM computes the rows before
+    /// all of them, so the statement is moved only when nothing runs between
+    /// WHERE and that step, and is refused otherwise. Such a step in the
+    /// plan of the engine replaces this.
+    fn call_set_returning_function_in_from(
+        &self,
+        select: &pg_query::protobuf::SelectStmt,
+    ) -> Result<Option<pg_query::protobuf::SelectStmt>, ParseError> {
+        use pg_query::protobuf::node::Node;
+        let mut calls = Vec::new();
+        for (position, target) in select.target_list.iter().enumerate() {
+            let Some(Node::ResTarget(target)) = &target.node else {
+                continue;
+            };
+            let Some(Node::FuncCall(call)) = target.val.as_ref().and_then(|val| val.node.as_ref())
+            else {
+                continue;
+            };
+            let name = function_name(&call.funcname)?;
+            if let Some(function) = self.set_returning_function(&name, call.args.len())? {
+                calls.push((position, target, call, function));
+            }
+        }
+        let Some((position, target, call, function)) = calls.pop() else {
+            return Ok(None);
+        };
+        let name = function.proname;
+        let unsupported = |what: &str| {
+            ParseError::not_supported(format!(
+                "the set-returning function {name} in a select list {what}"
+            ))
+            .with_hint("Call the function in FROM.")
+        };
+        if !calls.is_empty() {
+            return Err(unsupported("with another set-returning function"));
+        }
+        if function_column_names(function).len() != 1 {
+            return Err(unsupported("when it returns more than one column"));
+        }
+        let is_distinct_on = select.distinct_clause.iter().any(|key| key.node.is_some());
+        let has_an_earlier_step = !select.group_clause.is_empty()
+            || select.having_clause.is_some()
+            || !select.window_clause.is_empty()
+            || is_distinct_on
+            || has_aggregate_outside_subqueries(&select.target_list)
+            || has_aggregate_outside_subqueries(&select.sort_clause);
+        if has_an_earlier_step {
+            return Err(unsupported(
+                "with GROUP BY, HAVING, DISTINCT ON, an aggregate or a window function",
+            ));
+        }
+        if select.target_list.iter().any(is_bare_star) {
+            return Err(unsupported("with *"));
+        }
+        let string = |value: &str| pg_query::protobuf::Node {
+            node: Some(Node::String(pg_query::protobuf::String {
+                sval: value.to_string(),
+            })),
+        };
+        let mut select = select.clone();
+        select.from_clause.push(pg_query::protobuf::Node {
+            node: Some(Node::RangeFunction(pg_query::protobuf::RangeFunction {
+                lateral: true,
+                functions: vec![pg_query::protobuf::Node {
+                    node: Some(Node::List(pg_query::protobuf::List {
+                        items: vec![pg_query::protobuf::Node {
+                            node: Some(Node::FuncCall(call.clone())),
+                        }],
+                    })),
+                }],
+                alias: Some(pg_query::protobuf::Alias {
+                    aliasname: SELECT_LIST_FUNCTION.to_string(),
+                    colnames: vec![string(SELECT_LIST_FUNCTION)],
+                }),
+                ..Default::default()
+            })),
+        });
+        let mut column = target.as_ref().clone();
+        if column.name.is_empty() {
+            column.name = name.to_string();
+        }
+        column.val = Some(Box::new(pg_query::protobuf::Node {
+            node: Some(Node::ColumnRef(pg_query::protobuf::ColumnRef {
+                fields: vec![string(SELECT_LIST_FUNCTION), string(SELECT_LIST_FUNCTION)],
+                location: -1,
+            })),
+        }));
+        select.target_list[position] = pg_query::protobuf::Node {
+            node: Some(Node::ResTarget(Box::new(column))),
+        };
+        Ok(Some(select))
     }
 
     /// A plain DISTINCT is a list of one empty node; DISTINCT ON is the list of its expressions.
@@ -5533,6 +5640,15 @@ impl PostgreSQLTranslator {
         {
             return Err(star_argument_error(&func_call.funcname));
         }
+        if self
+            .set_returning_function(&func_name, func_call.args.len())?
+            .is_some()
+        {
+            return Err(ParseError::not_supported(format!(
+                "the set-returning function {func_name} in this place"
+            ))
+            .with_hint("Call the function in FROM."));
+        }
         if is_operator_function_of_time(&func_name) {
             return Err(ParseError::not_supported(format!("{func_name}()")));
         }
@@ -6999,6 +7115,13 @@ impl PostgreSQLTranslator {
         })
     }
 }
+
+/// The name of the table and of the column of the call in FROM that replaces
+/// a set-returning function of a select list. The parser cuts an identifier
+/// of a statement to 63 bytes, so no statement can write this name.
+const SELECT_LIST_FUNCTION: &str =
+    "the set-returning function of the select list, which no statement names";
+const _: () = assert!(SELECT_LIST_FUNCTION.len() > 63);
 
 /// What a call of a function in FROM looks like, before its arguments are translated.
 #[derive(Clone, Copy)]
