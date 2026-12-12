@@ -3197,7 +3197,7 @@ fn translate_unary_expr(
         unreachable!("translate_unary_expr expects Expr::Unary");
     };
     match (op, expr.as_ref()) {
-        (UnaryOperator::Positive, expr) => {
+        (UnaryOperator::Positive | UnaryOperator::StripAffinity, expr) => {
             translate_expr(program, referenced_tables, expr, target_register, resolver)
         }
         (UnaryOperator::Negative, ast::Expr::Literal(ast::Literal::Numeric(numeric_value))) => {

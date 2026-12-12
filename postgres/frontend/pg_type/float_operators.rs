@@ -2,8 +2,11 @@
 //! as `float4pl` for `real + real` and `float48mul` for
 //! `real * double precision`.
 
-use super::operator_function::{evaluate, operator_arity, register_functions, Step};
+use super::operator_function::{
+    evaluate, operator_arity, register_functions, register_functions_by_oid, Step,
+};
 use crate::error::{division_by_zero, sqlstate_error};
+use crate::operators::float_type;
 use std::sync::Arc;
 use turso_core::{LimboError, Numeric, OpenOptions, Result, Value};
 use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
@@ -49,6 +52,7 @@ enum Kind {
     Multiply,
     Divide,
     Negate,
+    Plus,
 }
 
 const TYPES: [FloatType; 2] = [FloatType::Float4, FloatType::Float8];
@@ -85,12 +89,14 @@ impl FloatOperator {
                     });
                 }
             }
-            operators.push(FloatOperator {
-                kind: Kind::Negate,
-                left: None,
-                right: left,
-                result: left,
-            });
+            for kind in [Kind::Negate, Kind::Plus] {
+                operators.push(FloatOperator {
+                    kind,
+                    left: None,
+                    right: left,
+                    result: left,
+                });
+            }
         }
         operators
     }
@@ -106,6 +112,35 @@ impl FloatOperator {
         format!("float{types}{}", self.kind.suffix())
     }
 
+    /// The implemented operators that have a pg_operator row, with the oid of
+    /// the row's function (oprcode).
+    fn by_function_oid() -> impl Iterator<Item = (u32, FloatOperator)> {
+        turso_pg_catalog::PG_OPERATOR.iter().filter_map(|row| {
+            let left = match row.oprleft {
+                0 => None,
+                oid => Some(float_type(i64::from(oid))?),
+            };
+            let right = float_type(i64::from(row.oprright))?;
+            let operator = FloatOperator::find(row.oprname, left, right)?;
+            Some((row.oprcode, operator))
+        })
+    }
+
+    fn step(self) -> Step<Option<f64>> {
+        Arc::new(move |args| {
+            evaluate(
+                &self.function_name(),
+                args,
+                "a float",
+                |value| match value {
+                    Value::Numeric(Numeric::Float(float)) => Some(f64::from(*float)),
+                    _ => None,
+                },
+                |left, right| self.run(left, right),
+            )
+        })
+    }
+
     pub(crate) fn result(&self) -> FloatType {
         self.result
     }
@@ -115,7 +150,11 @@ impl FloatOperator {
     /// precision.
     fn run(&self, left: Option<f64>, right: f64) -> Result<f64> {
         let Some(left) = left else {
-            return Ok(-right);
+            return Ok(match self.kind {
+                Kind::Negate => -right,
+                Kind::Plus => right,
+                _ => unreachable!("a binary operator has a left operand"),
+            });
         };
         if self.result == FloatType::Float4 {
             let (left, right) = (left as f32, right as f32);
@@ -124,7 +163,9 @@ impl FloatOperator {
                 Kind::Subtract => float4_mi(left, right)?,
                 Kind::Multiply => float4_mul(left, right)?,
                 Kind::Divide => float4_div(left, right)?,
-                Kind::Negate => unreachable!("a prefix operator has no left operand"),
+                Kind::Negate | Kind::Plus => {
+                    unreachable!("a prefix operator has no left operand")
+                }
             }));
         }
         match self.kind {
@@ -132,7 +173,9 @@ impl FloatOperator {
             Kind::Subtract => float8_mi(left, right),
             Kind::Multiply => float8_mul(left, right),
             Kind::Divide => float8_div(left, right),
-            Kind::Negate => unreachable!("a prefix operator has no left operand"),
+            Kind::Negate | Kind::Plus => {
+                unreachable!("a prefix operator has no left operand")
+            }
         }
     }
 }
@@ -140,7 +183,7 @@ impl FloatOperator {
 impl Kind {
     fn symbol(self) -> &'static str {
         match self {
-            Kind::Add => "+",
+            Kind::Add | Kind::Plus => "+",
             Kind::Subtract | Kind::Negate => "-",
             Kind::Multiply => "*",
             Kind::Divide => "/",
@@ -154,6 +197,7 @@ impl Kind {
             Kind::Multiply => "mul",
             Kind::Divide => "div",
             Kind::Negate => "um",
+            Kind::Plus => "up",
         }
     }
 }
@@ -226,23 +270,25 @@ fn float_underflow_error() -> LimboError {
 
 /// FIXME(pg-catalog): The functions are registered in the engine by name only. They are not rows of pg_proc with PostgreSQL's oids, argument types and return types, so `oprcode` of their pg_operator rows is 0 and a direct call such as `float8pl(1, 2)` returns an untyped REAL. pg_proc rows under PostgreSQL's oids replace this.
 pub(crate) fn register_float_operator_functions(options: OpenOptions) -> OpenOptions {
-    register_functions(
+    let options = register_functions(
         options,
         FloatOperator::all().into_iter().map(|operator| {
-            let name = operator.function_name();
-            let step: Step<Option<f64>> = Arc::new(move |args| {
-                evaluate(
-                    &operator.function_name(),
-                    args,
-                    "a float",
-                    |value| match value {
-                        Value::Numeric(Numeric::Float(float)) => Some(f64::from(*float)),
-                        _ => None,
-                    },
-                    |left, right| operator.run(left, right),
-                )
-            });
-            (name, operator_arity(operator.left.is_some()), step)
+            (
+                operator.function_name(),
+                operator_arity(operator.left.is_some()),
+                operator.step(),
+            )
+        }),
+    );
+    register_functions_by_oid(
+        options,
+        FloatOperator::by_function_oid().map(|(oid, operator)| {
+            (
+                oid,
+                operator.function_name(),
+                operator_arity(operator.left.is_some()),
+                operator.step(),
+            )
         }),
     )
 }
@@ -272,6 +318,7 @@ mod tests {
         assert_eq!(name("/", Some(Float8), Float4), "float84div");
         assert_eq!(name("-", None, Float4), "float4um");
         assert_eq!(name("-", None, Float8), "float8um");
+        assert_eq!(name("+", None, Float4), "float4up");
         assert!(FloatOperator::find("%", Some(Float8), Float8).is_none());
     }
 

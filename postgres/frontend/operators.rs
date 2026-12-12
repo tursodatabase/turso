@@ -1192,7 +1192,7 @@ where
     })
 }
 
-fn float_type(oid: i64) -> Option<FloatType> {
+pub(crate) fn float_type(oid: i64) -> Option<FloatType> {
     match oid {
         FLOAT4 => Some(FloatType::Float4),
         FLOAT8 => Some(FloatType::Float8),

@@ -6325,10 +6325,6 @@ expect @tursopg error {
 
 # Bodies that fail when they are computed
 
-# PostgreSQL computes the cast of a constant when it checks the body at
-# CREATE FUNCTION. tursopg computes it only when a statement calls the
-# function.
-@compat-gap "syntax:create-function"
 test function-whose-body-casts-text-that-is-not-a-number-errors {
     CREATE FUNCTION n3() RETURNS int LANGUAGE sql AS $$ SELECT 'abc'::int $$;
     SELECT proname FROM pg_proc WHERE proname = 'n3';
@@ -6337,10 +6333,10 @@ test function-whose-body-casts-text-that-is-not-a-number-errors {
 expect error {
     invalid input syntax for type integer: "abc"
 }
-expect @tursopg {
-    n3
-}
 
+# PostgreSQL computes the cast of a constant when it checks the body at
+# CREATE FUNCTION. tursopg computes the cast of a name to regclass, which
+# needs the database, only when a statement calls the function.
 @compat-gap "syntax:create-function"
 test function-whose-body-casts-the-name-of-a-missing-table-to-regclass-errors {
     CREATE FUNCTION n2() RETURNS oid LANGUAGE sql AS $$ SELECT 'nosuch'::regclass::oid $$;

@@ -1,6 +1,7 @@
 use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Rejection};
+use crate::operator::{self, UNKNOWN};
 
 /// Why the typer didn't type an expression: it lacks a PostgreSQL rule. It
 /// never means PostgreSQL rejects the expression.
@@ -13,14 +14,17 @@ pub enum Unsupported {
     ColumnType,
     /// A type name with no pg_type row, or with a modifier or array dimensions.
     TypeName,
-    /// No operator `name` matches the operand types `left` and `right` (pg_type
-    /// oids) exactly. PostgreSQL then picks among candidates
-    /// (oper_select_candidate); the typer doesn't yet.
-    NoExactOperator {
-        name: &'static str,
-        left: Option<u32>,
-        right: u32,
-    },
+    /// The typer cannot choose among the operators `name` for the operand
+    /// types: PostgreSQL picks among candidates (oper_select_candidate), and
+    /// the typer lacks the coercion rules that the types or a candidate need.
+    NoCandidate { name: &'static str },
+    /// The candidates for operator `name` are ambiguous. PostgreSQL then
+    /// raises an error that names the types, which the typer leaves to the
+    /// engine's rules.
+    Ambiguous { name: &'static str },
+    /// A string literal that the typer cannot read as the type that PostgreSQL
+    /// gives it.
+    Constant,
     /// A cast pg_cast doesn't list, or whose function takes more than one
     /// argument.
     Cast,
@@ -28,15 +32,32 @@ pub enum Unsupported {
     NotImplemented,
 }
 
+/// Why the typer did not type an expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The typer lacks a rule for the expression.
+    Unsupported(Unsupported),
+    /// PostgreSQL raises an error for the expression while it analyzes it.
+    Rejected(Rejection),
+}
+
+impl From<Unsupported> for Error {
+    fn from(unsupported: Unsupported) -> Self {
+        Error::Unsupported(unsupported)
+    }
+}
+
 /// Types the bound expression `expr` by the PostgreSQL 18 rules (transformExpr
 /// in parse_expr.c). Returns the typed expression and its type. Constants
 /// become TypedConst; operators and casts become TypedCall of the function
-/// PostgreSQL runs. If any node is unsupported, so is the whole expression.
+/// PostgreSQL runs. A string literal has the type unknown, which the operator
+/// that holds it converts to the type of its operand. If any node is
+/// unsupported, so is the whole expression.
 pub fn type_expr(
     expr: &ast::Expr,
     catalog: &dyn Catalog,
     context: &dyn TypingContext,
-) -> Result<(ast::Expr, DialectType), Unsupported> {
+) -> Result<(ast::Expr, DialectType), Error> {
     let typer = Typer { catalog, context };
     typer.typed(expr)
 }
@@ -93,7 +114,7 @@ struct Typer<'a> {
 }
 
 impl Typer<'_> {
-    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Unsupported> {
+    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Error> {
         match expr {
             // A node that the typer wrote keeps its type.
             ast::Expr::TypedConst { ty, .. } => Ok((expr.clone(), *ty)),
@@ -131,31 +152,34 @@ impl Typer<'_> {
                 let operand = self.typed(operand)?;
                 self.cast(operand, target)
             }
-            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into())),
-            _ => Err(Unsupported::Node(expr.into())),
+            ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null) => {
+                Ok((expr.clone(), type_of_oid(UNKNOWN)))
+            }
+            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
+            _ => Err(Unsupported::Node(expr.into()).into()),
         }
     }
 
-    /// The operator `name` whose operand types match exactly (binary_oper_exact
-    /// and left_oper in parse_oper.c), as a call of its function (make_op).
+    /// The operator `name` that PostgreSQL chooses for the operand types (oper
+    /// and left_oper in parse_oper.c), as a call of its function with the
+    /// operands converted to the types of its row (make_op).
     fn operator(
         &self,
         name: &'static str,
         left: Option<(ast::Expr, DialectType)>,
         right: (ast::Expr, DialectType),
-    ) -> Result<(ast::Expr, DialectType), Unsupported> {
+    ) -> Result<(ast::Expr, DialectType), Error> {
         let left_type = left.as_ref().map(|(_, ty)| ty.id.0);
-        let row = self.catalog.operator(name, left_type, right.1.id.0).ok_or(
-            Unsupported::NoExactOperator {
-                name,
-                left: left_type,
-                right: right.1.id.0,
-            },
-        )?;
-        let args = left.into_iter().chain([right]).map(|(expr, _)| expr);
+        let row = operator::choose(name, left_type, right.1.id.0, self.catalog)?;
+        let args = left
+            .into_iter()
+            .chain([right])
+            .zip(row.left.into_iter().chain([row.right]))
+            .map(|((expr, ty), wanted)| self.operand(expr, ty, wanted))
+            .collect::<Result<Vec<_>, _>>()?;
         let call = call(
             row.function,
-            args.collect(),
+            args,
             row.result,
             self.catalog.comparison(row.oid),
             self.context,
@@ -163,12 +187,25 @@ impl Typer<'_> {
         Ok((call, type_of_oid(row.result)))
     }
 
+    /// An operand `expr` of type `ty`, converted to the type `wanted` that a
+    /// function takes (coerce_type).
+    fn operand(&self, expr: ast::Expr, ty: DialectType, wanted: u32) -> Result<ast::Expr, Error> {
+        coerce(
+            expr,
+            ty,
+            type_of_oid(wanted),
+            Coercion::Implicit,
+            self.catalog,
+            self.context,
+        )
+    }
+
     /// A CAST of `operand` to `target`.
     fn cast(
         &self,
         operand: (ast::Expr, DialectType),
         target: DialectType,
-    ) -> Result<(ast::Expr, DialectType), Unsupported> {
+    ) -> Result<(ast::Expr, DialectType), Error> {
         let expr = coerce(
             operand.0,
             operand.1,
@@ -203,7 +240,7 @@ fn type_named(name: &str, catalog: &dyn Catalog) -> Option<DialectType> {
 // FIXME(pg-catalog): for the base types that the typer gives, a pg_cast row
 // decides. Domains, arrays and polymorphic types need the other rules of
 // find_coercion_pathway.
-fn can_coerce_implicitly(from: TypeId, to: TypeId, catalog: &dyn Catalog) -> bool {
+pub(crate) fn can_coerce_implicitly(from: TypeId, to: TypeId, catalog: &dyn Catalog) -> bool {
     catalog
         .cast(from.0, to.0)
         .is_some_and(|row| row.context == 'i')
@@ -225,15 +262,18 @@ pub fn coerce(
     context: Coercion,
     catalog: &dyn Catalog,
     engine: &dyn TypingContext,
-) -> Result<ast::Expr, Unsupported> {
+) -> Result<ast::Expr, Error> {
     if from == to {
         return Ok(expr);
     }
     if to.modifier != TypeMod::NONE {
-        return Err(Unsupported::Cast);
+        return Err(Unsupported::Cast.into());
     }
     if from.id == to.id {
         return Ok(expr);
+    }
+    if from.id.0 == UNKNOWN {
+        return constant(expr, to, catalog);
     }
     let allowed: &[char] = match context {
         Coercion::Implicit => &['i'],
@@ -250,7 +290,31 @@ pub fn coerce(
                 .is_some_and(|f| f.arg_count == 1 && f.result == to.id.0)
         })
         .ok_or(Unsupported::Cast)?;
-    call(row.function, vec![expr], to.id.0, None, engine)
+    Ok(call(row.function, vec![expr], to.id.0, None, engine)?)
+}
+
+/// A constant of unknown type, a string literal or NULL, as a constant of the
+/// type `to` (the constant case of coerce_type): the input function of the
+/// type reads the text of a string literal, and NULL is the null of the type.
+fn constant(expr: ast::Expr, to: DialectType, catalog: &dyn Catalog) -> Result<ast::Expr, Error> {
+    if catalog
+        .type_category(to.id.0)
+        .is_none_or(|(category, _)| category == 'P')
+    {
+        return Err(Unsupported::Constant.into());
+    }
+    let value = match &expr {
+        ast::Expr::Literal(ast::Literal::Null) => ast::Literal::Null,
+        ast::Expr::Literal(ast::Literal::String(quoted)) => {
+            let text = unquote(quoted).ok_or(Unsupported::Constant)?;
+            catalog
+                .constant(to.id.0, &text)
+                .map_err(Error::Rejected)?
+                .ok_or(Unsupported::Constant)?
+        }
+        _ => return Err(Unsupported::Constant.into()),
+    };
+    Ok(ast::Expr::TypedConst { value, ty: to })
 }
 
 /// A call of pg_proc row `function`, when the engine runs it. `comparison`
@@ -272,6 +336,12 @@ fn call(
         result: TypeId(result),
         comparison,
     })
+}
+
+/// The text of an engine string literal, which keeps its quotes.
+pub fn unquote(quoted: &str) -> Option<String> {
+    let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(inner.replace("''", "'"))
 }
 
 /// The type of an integer constant (make_const in parse_node.c): int4 if it
@@ -313,7 +383,7 @@ fn prefix_operator_name(op: &ast::UnaryOperator) -> Option<&'static str> {
         ast::UnaryOperator::Negative => Some("-"),
         ast::UnaryOperator::Positive => Some("+"),
         ast::UnaryOperator::BitwiseNot => Some("~"),
-        ast::UnaryOperator::Not => None,
+        ast::UnaryOperator::Not | ast::UnaryOperator::StripAffinity => None,
     }
 }
 

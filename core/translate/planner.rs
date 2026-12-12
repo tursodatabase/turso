@@ -1219,7 +1219,10 @@ fn tables_from(table_references: &TableReferences, first: TableInternalId) -> Ve
 fn vtab_predicate_table_id(expr: &Expr) -> Option<TableInternalId> {
     match expr {
         Expr::Binary(lhs, ast::Operator::Equals, rhs)
-            if matches!(rhs.as_ref(), Expr::Unary(ast::UnaryOperator::Positive, _)) =>
+            if matches!(
+                rhs.as_ref(),
+                Expr::Unary(ast::UnaryOperator::StripAffinity, _)
+            ) =>
         {
             match lhs.as_ref() {
                 Expr::Column {

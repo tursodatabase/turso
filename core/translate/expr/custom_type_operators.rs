@@ -408,7 +408,7 @@ enum UseKind {
 }
 
 /// The operands of `expr` and the operators it applies to them: the
-/// arithmetic, bit and comparison operators, `||`, `LIKE` as `~~`, `@>`, the prefix `-` and `~`, the two
+/// arithmetic, bit and comparison operators, `||`, `LIKE` as `~~`, `@>`, the prefix `-`, `+` and `~`, the two
 /// comparisons of a BETWEEN, the `=` of each value of an IN list and of each
 /// WHEN of a CASE with a base, the `=` of NULLIF, a comparison of two row
 /// values as one comparison of each pair, and `IS [NOT] DISTINCT FROM` next
@@ -459,6 +459,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         }
         ast::Expr::Unary(op, operand) => {
             let uses = prefix_symbol(op)
+                .or_else(|| (*op == ast::UnaryOperator::Positive).then_some("+"))
                 .map(|name| {
                     vec![OperatorUse {
                         name,
@@ -846,7 +847,9 @@ fn prefix_symbol(op: &ast::UnaryOperator) -> Option<&'static str> {
     match op {
         ast::UnaryOperator::Negative => Some("-"),
         ast::UnaryOperator::BitwiseNot => Some("~"),
-        ast::UnaryOperator::Positive | ast::UnaryOperator::Not => None,
+        ast::UnaryOperator::Positive
+        | ast::UnaryOperator::StripAffinity
+        | ast::UnaryOperator::Not => None,
     }
 }
 

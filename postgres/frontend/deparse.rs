@@ -22,6 +22,7 @@ use crate::catalog::{pg_type_oid, regclass_text};
 use crate::functions::quote_literal;
 use crate::pg_type::{parse_regclass, regtype_text, RegClassInput};
 use turso_pg_parser::RegKind;
+use turso_pg_typing::unquote;
 
 /// PostgreSQL's text of `condition`, a condition on the columns of `table`,
 /// or None when it has a form this module does not print.
@@ -963,12 +964,6 @@ fn signed_number_text(negative: bool, value: &str) -> Option<Printed> {
     } else {
         Printed::constant(format!("'{number}'::numeric"), PgType::Numeric)
     })
-}
-
-/// The text of an engine string literal, which keeps its quotes.
-pub(crate) fn unquote(quoted: &str) -> Option<String> {
-    let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
-    Some(inner.replace("''", "'"))
 }
 
 #[cfg(test)]

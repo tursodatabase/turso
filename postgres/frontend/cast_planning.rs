@@ -357,7 +357,7 @@ fn type_without_boolean_cast(source: &CastSource) -> Option<String> {
 /// function of boolean. So text that is not a boolean fails as that input
 /// function fails.
 fn check_condition_constant(construct: &str, quoted: &str) -> Result<()> {
-    let text = crate::deparse::unquote(quoted).expect("a string literal is quoted");
+    let text = turso_pg_typing::unquote(quoted).expect("a string literal is quoted");
     let read = crate::pg_type::type_input(Bool.oid()).expect("boolean has an INPUT");
     read(None, &text)?;
     // FIXME(pg-catalog): PostgreSQL gives the type boolean to a string constant that is a condition, or an argument of NOT, AND or OR, so `CHECK ('t')` is true. The engine reads the constant as text, and for the engine the text 't' is false. An expression tree that carries PostgreSQL types gives the constant its type and removes this error.

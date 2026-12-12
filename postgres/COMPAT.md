@@ -395,6 +395,12 @@ of those types still runs on the stored numbers, where an interval step counts a
 operators of times (`time_pl_interval`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
 a timestamptz plus an interval is computed in UTC; the binary format is refused.
 
+Unary `+` is an operator that PostgreSQL has for int2, int4, int8, float4, float8 and numeric only. On any other
+type it fails with 42883, as `-` does. An operator whose operands are all string literals or NULL is chosen as
+PostgreSQL chooses it for unknown inputs: `+'5.0'` is the `+` of float8, `+'abc'` fails with 22P02, and `-'5.0'`,
+`~'5'` and `'1' + '2'` fail with 42725. Gap: the engine types the result of an operator or a function on
+text as text, which stands for any string type, so `+('a'::text || 'b'::text)` and `+lower('A')` run.
+
 `now()`, `transaction_timestamp()` and `CURRENT_TIMESTAMP` are the time the
 transaction started, `LOCALTIMESTAMP` is that time as a timestamp in UTC, and
 `CURRENT_DATE` is its date;
