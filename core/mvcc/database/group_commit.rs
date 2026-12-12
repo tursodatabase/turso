@@ -6,6 +6,7 @@ use crate::sync::atomic::AtomicUsize;
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::Arc;
 use crate::sync::Mutex;
+use crate::turso_assert;
 use crate::SyncMode;
 use rustc_hash::FxHashSet as HashSet;
 use std::collections::{BTreeMap, VecDeque};
@@ -198,7 +199,11 @@ impl CommitCoordinator {
     pub(crate) fn mark_durable(&self, ticket: u64) {
         let woken = {
             let mut group = self.group.lock();
-            let ticket = dense_prefix_cap(ticket, group.written_through, &group.retry);
+            turso_assert!(
+                group.retry.iter().all(|&hole| hole > group.written_through),
+                "written_through must stay below every retry hole"
+            );
+            let ticket = ticket.min(group.written_through);
             group.durable_through = group.durable_through.max(ticket);
             let durable_through = group.durable_through;
             // request_retry runs before a later commit is marked durable.
@@ -333,12 +338,4 @@ fn wake(parked: impl IntoIterator<Item = Completion>) {
     for completion in parked {
         completion.complete(0);
     }
-}
-
-fn dense_prefix_cap(ticket: u64, written_through: u64, retry: &HashSet<u64>) -> u64 {
-    let mut cap = ticket.min(written_through);
-    if let Some(hole) = retry.iter().copied().filter(|&t| t <= cap).min() {
-        cap = hole.saturating_sub(1);
-    }
-    cap
 }
