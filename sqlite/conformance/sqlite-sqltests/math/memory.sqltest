@@ -583,6 +583,20 @@ test acosh-null {
 expect {
 }
 
+test acosh-large-finite-args {
+    SELECT acosh(1e308), acosh(1.7976931348623157e308)
+}
+expect {
+    709.889355822726|710.475860073944
+}
+
+test acosh-negative-args {
+    SELECT acosh(-2500000), acosh(-15740.6539422315), acosh(-67108863)
+}
+expect {
+    ||
+}
+
 test asin-int {
     SELECT asin(1)
 }
@@ -662,6 +676,13 @@ test asinh-null {
     SELECT asinh(null)
 }
 expect {
+}
+
+test asinh-large-finite-args {
+    SELECT asinh(1e308), asinh(-1e308), asinh(1.7976931348623157e308), asinh(-1.7976931348623157e308)
+}
+expect {
+    709.889355822726|-709.889355822726|710.475860073944|-710.475860073944
 }
 
 test atan-int {
