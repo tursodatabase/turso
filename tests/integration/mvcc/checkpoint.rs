@@ -7041,3 +7041,136 @@ fn run_while_auto_checkpoint_paused(sql: &str) -> (MvccTestDbNoConn, Arc<Connect
     assert_eq!(rows.len(), 1, "row lost: {rows:?}");
     (db, other)
 }
+
+/// VACUUM gives each table the table id of its new root page. A passive checkpoint created
+/// before VACUUM must not keep the old table id of `__turso_internal_mvcc_meta`: VACUUM gives
+/// the old root page of that table to `e`, and the checkpoint wrote `persistent_tx_ts_max`
+/// into `e`.
+#[test]
+fn passive_checkpoint_created_before_vacuum_writes_metadata_into_meta_table() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("vacuum.db");
+    let path = path.to_str().unwrap();
+    let meta_query = "SELECT v FROM __turso_internal_mvcc_meta WHERE k = 'persistent_tx_ts_max'";
+    let before;
+    {
+        let db = open_db_with_meta_table_after_user_tables(path);
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        before = get_rows(&conn, meta_query)[0][0].as_int().unwrap();
+        let (_other, mut pragma, io) =
+            pause_journal_mode_wal(&db, CheckpointYieldPoint::BeforePrepareCheckpoint);
+
+        conn.execute("VACUUM").unwrap();
+        conn.execute("INSERT INTO b VALUES (1)").unwrap();
+        step_until_done(&mut pragma, &io, "PRAGMA journal_mode = 'wal'");
+    }
+
+    let db = open_db_with_meta_table_after_user_tables(path);
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert_eq!(
+        get_rows(&conn, "SELECT rowid, * FROM e"),
+        Vec::<Vec<Value>>::new()
+    );
+    let after = get_rows(&conn, meta_query)[0][0].as_int().unwrap();
+    assert!(
+        after > before,
+        "the checkpoint did not advance persistent_tx_ts_max: {before} -> {after}"
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT x FROM b"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    assert_integrity_ok(&conn);
+}
+
+/// VACUUM must not run while a passive checkpoint collects rows. The checkpoint does not hold
+/// the blocking checkpoint lock yet, and it uses the table ids from before VACUUM.
+#[test]
+fn vacuum_returns_busy_while_passive_checkpoint_collects_rows() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("vacuum.db");
+    let db = open_db_with_meta_table_after_user_tables(path.to_str().unwrap());
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let (_other, mut pragma, io) =
+        pause_journal_mode_wal(&db, CheckpointYieldPoint::BeforeCollectTableRows);
+
+    let result = conn.execute("VACUUM");
+    assert!(
+        matches!(result, Err(LimboError::Busy)),
+        "VACUUM during a passive checkpoint must return Busy, got {result:?}"
+    );
+    step_until_done(&mut pragma, &io, "PRAGMA journal_mode = 'wal'");
+    conn.execute("VACUUM").unwrap();
+    conn.execute("INSERT INTO b VALUES (1)").unwrap();
+    assert_eq!(
+        get_rows(&conn, "SELECT rowid, * FROM e"),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT x FROM b"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    assert_integrity_ok(&conn);
+}
+
+/// Opens the database at `path` with the passive checkpoint and VACUUM on. On the first
+/// open, creates tables in which VACUUM moves `__turso_internal_mvcc_meta` from root page 4 to
+/// root page 3 and gives root page 4 to the empty table `e`, and checkpoints them.
+fn open_db_with_meta_table_after_user_tables(path: &str) -> Arc<Database> {
+    let db = Database::open_file_with_flags(
+        Arc::new(PlatformIO::new().unwrap()),
+        path,
+        OpenFlags::default(),
+        DatabaseOpts::new()
+            .with_experimental_mvcc_passive_checkpoint(true)
+            .with_vacuum(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    if get_rows(&conn, "SELECT name FROM sqlite_schema WHERE name = 'b'").is_empty() {
+        // Tables from before the switch to MVCC put the meta table after them.
+        conn.execute("CREATE TABLE a(x)").unwrap();
+        conn.execute("CREATE TABLE b(x)").unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        conn.execute("CREATE TABLE e(k TEXT, v INTEGER)").unwrap();
+        conn.execute("DROP TABLE a").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    }
+    db
+}
+
+/// Starts `PRAGMA journal_mode = 'wal'`, which runs a checkpoint, on a new connection and
+/// stops it at `point`. Returns the connection, the statement and the I/O to finish it with.
+fn pause_journal_mode_wal(
+    db: &Arc<Database>,
+    point: CheckpointYieldPoint,
+) -> (Arc<Connection>, turso_core::Statement, Arc<dyn IO>) {
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let injector = FixedYieldInjector::new([point.point()]);
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut pragma = conn.prepare("PRAGMA journal_mode = 'wal'").unwrap();
+    let io = conn.get_pager().io.clone();
+    while !injector.is_empty() {
+        match pragma.step().unwrap() {
+            StepResult::IO => io.step().unwrap(),
+            StepResult::Yield => {}
+            r => panic!("PRAGMA did not stop at {point:?}: {r:?}"),
+        }
+    }
+    conn.set_yield_injector(None);
+    (conn, pragma, io)
+}
