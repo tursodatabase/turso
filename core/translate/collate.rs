@@ -457,6 +457,17 @@ pub fn comparison_collation_across_queries(
     if let Some(ordering) = common_type_ordering([(lhs, lhs_context), (rhs, rhs_context)])? {
         return Ok(CollationSeq::Type(ordering));
     }
+    text_comparison_collation(lhs, lhs_context, rhs, rhs_context)
+}
+
+/// The text collation that `lhs` and `rhs` compare with, by rules 1 to 3 of
+/// [comparison_collation].
+fn text_comparison_collation(
+    lhs: &Expr,
+    lhs_context: &ExprContext<'_, '_>,
+    rhs: &Expr,
+    rhs_context: &ExprContext<'_, '_>,
+) -> Result<CollationSeq> {
     let catalog = lhs_context.catalog();
     let collation = if has_collate_operator(lhs) {
         expr_collation_if_any(lhs, lhs_context, catalog)?
@@ -506,7 +517,7 @@ pub fn in_subquery_collation(
     if let Some(ordering) = common_ordering(&types, resolver.schema(), has_collate)? {
         return Ok(CollationSeq::Type(ordering));
     }
-    comparison_collation_across_queries(lhs, &lhs_context, rhs, &rhs_context)
+    text_comparison_collation(lhs, &lhs_context, rhs, &rhs_context)
 }
 
 /// The collation that `x IN (y1, ..., yN)` compares with. When x or any item

@@ -92,3 +92,24 @@ test catalog-column-in-a-subquery-of-regclass {
 expect {
     c_pid_fkey|c
 }
+
+test value-in-values-of-a-registered-type {
+    SELECT 1 WHERE 1259 IN (VALUES ('pg_class'::regclass));
+    SELECT 2 WHERE 'pg_class'::regclass IN (VALUES ('pg_type'::regclass), ('pg_class'::regclass));
+    SELECT 3 WHERE true IN (VALUES (true));
+    SELECT 4 WHERE '2024-01-05'::date IN (VALUES ('2024-01-05'::date));
+}
+expect {
+    1
+    2
+    3
+    4
+}
+
+test boolean-in-values-of-integers {
+    SELECT 1 WHERE true IN (VALUES (1));
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: boolean = integer
+}
