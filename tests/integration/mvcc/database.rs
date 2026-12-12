@@ -14295,3 +14295,48 @@ fn statements_of_a_connection_wait_for_the_auto_checkpoint_of_its_commit() {
         }
     }
 }
+
+/// The first AUTOINCREMENT insert of an MVCC `BEGIN` transaction scans the backing
+/// table of the sequence and deletes the rows that `BEGIN CONCURRENT` allocations
+/// left. Later inserts in the transaction delete only the prior row. When the first
+/// insert fails and its statement rolls back, the next insert must scan the table
+/// again, so that only the new watermark row stays after COMMIT.
+#[test]
+fn test_autoincrement_compacts_again_after_failed_first_insert() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, v NOT NULL)")
+        .unwrap();
+    for v in 1..=3 {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        conn.execute(format!("INSERT INTO a(v) VALUES ({v})"))
+            .unwrap();
+        conn.execute("COMMIT").unwrap();
+    }
+
+    conn.execute("BEGIN").unwrap();
+    assert!(
+        conn.execute("INSERT INTO a(v) VALUES (NULL)").is_err(),
+        "the insert of NULL must fail the NOT NULL constraint"
+    );
+    conn.execute("INSERT INTO a(v) VALUES (5)").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let int = Value::from_i64;
+    assert_eq!(
+        get_rows(
+            &conn,
+            "SELECT value FROM __turso_internal_seq___turso_internal_autoincrement_a"
+        ),
+        vec![vec![int(4)]]
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT id, v FROM a ORDER BY id"),
+        vec![
+            vec![int(1), int(1)],
+            vec![int(2), int(2)],
+            vec![int(3), int(3)],
+            vec![int(4), int(5)],
+        ]
+    );
+}

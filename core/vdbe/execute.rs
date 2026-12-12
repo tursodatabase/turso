@@ -14743,6 +14743,16 @@ pub fn op_sequence_track_allocation(
                     &mangled_seq_name,
                     value,
                 )?;
+                // In an exclusive transaction the nextval ran in the transaction
+                // itself and left only the row of this allocation in the backing
+                // table.
+                if mv_store.is_exclusive_tx(&tx_id) {
+                    mv_store.mark_sequence_compacted(
+                        connection.ident_rules(),
+                        tx_id,
+                        &mangled_seq_name,
+                    )?;
+                }
             }
         }
     }
@@ -14938,7 +14948,7 @@ pub fn op_sequence_begin_inner_tx(
     let outer_tx = conn.get_mv_tx_for_db(*db);
     if let Some((outer_id, _)) = outer_tx {
         if mv_store.is_exclusive_tx(&outer_id) {
-            let path_kind = if mv_store.has_sequence_allocation(
+            let path_kind = if mv_store.is_sequence_compacted(
                 conn.ident_rules(),
                 outer_id,
                 &mangle_name(*namespace, seq_name),

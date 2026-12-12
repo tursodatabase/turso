@@ -1381,6 +1381,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
+        compacted_sequences: Mutex::new(HashSet::default()),
         portable_logical_changes: false,
     }
 }
@@ -2546,6 +2547,7 @@ fn transaction_display() {
         shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
+        compacted_sequences: Mutex::new(HashSet::default()),
         portable_logical_changes: false,
     };
 

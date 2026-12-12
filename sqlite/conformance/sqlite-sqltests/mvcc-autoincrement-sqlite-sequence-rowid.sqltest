@@ -31,3 +31,40 @@ expect {
     10
     11
 }
+
+# The first AUTOINCREMENT insert of a transaction scans the backing table of
+# the sequence and deletes the rows that BEGIN CONCURRENT allocations left.
+# Later inserts delete only the prior row. When ROLLBACK TO undoes the first
+# insert, the next insert must scan the table again, so that only the new
+# watermark row stays.
+test mvcc-autoincrement-compacts-again-after-rollback-to {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE a(id INTEGER PRIMARY KEY AUTOINCREMENT, v);
+    BEGIN CONCURRENT;
+    INSERT INTO a(v) VALUES (1);
+    COMMIT;
+    BEGIN CONCURRENT;
+    INSERT INTO a(v) VALUES (2);
+    COMMIT;
+    BEGIN CONCURRENT;
+    INSERT INTO a(v) VALUES (3);
+    COMMIT;
+    BEGIN;
+    SAVEPOINT sp;
+    INSERT INTO a(v) VALUES (4);
+    ROLLBACK TO sp;
+    INSERT INTO a(v) VALUES (5);
+    INSERT INTO a(v) VALUES (6);
+    COMMIT;
+    SELECT value FROM __turso_internal_seq___turso_internal_autoincrement_a;
+    SELECT id, v FROM a ORDER BY id;
+}
+expect {
+    mvcc
+    5
+    1|1
+    2|2
+    3|3
+    4|5
+    5|6
+}

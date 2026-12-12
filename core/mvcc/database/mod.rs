@@ -1315,6 +1315,11 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// Table and index ids this transaction allocated with `CreateBtree`. No other
     /// transaction can see these objects, so rollback drops their row maps whole.
     created_table_ids: Mutex<Vec<MVTableId>>,
+    /// The sequences whose backing table this exclusive transaction compacted to
+    /// the row of its newest allocation, by normalized name. A later nextval in
+    /// the transaction then deletes only the prior row, without a scan. A
+    /// savepoint rollback can undo a compaction, so it clears the set.
+    compacted_sequences: Mutex<HashSet<String>>,
     /// The portable logical-change setting of the connection when this transaction
     /// began.
     portable_logical_changes: bool,
@@ -1371,6 +1376,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             holds_blocking_checkpoint_read: AtomicBool::new(false),
             shared: Arc::new(TxSharedState::new()),
             created_table_ids: Mutex::new(Vec::new()),
+            compacted_sequences: Mutex::new(HashSet::default()),
         }
     }
 
@@ -7167,19 +7173,38 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
-    /// Whether transaction `tx_id` registered an allocation of sequence
-    /// `sequence_name` with [`Self::register_sequence_allocation`].
-    pub fn has_sequence_allocation(
+    /// Records that the exclusive transaction `tx_id` compacted the backing
+    /// table of sequence `sequence_name` to the row of its newest allocation.
+    pub fn mark_sequence_compacted(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        tx_id: TxID,
+        sequence_name: &str,
+    ) -> Result<()> {
+        let Some(tx) = self.txs.get(&tx_id) else {
+            return Err(LimboError::NoSuchTransactionID(tx_id.to_string()));
+        };
+        let sequence_name = crate::util::normalize_ident(rules, sequence_name);
+        tx.value().compacted_sequences.lock().insert(sequence_name);
+        Ok(())
+    }
+
+    /// Whether the transaction `tx_id` compacted the backing table of sequence
+    /// `sequence_name`, and no savepoint rollback undid it since then. See
+    /// [`Self::mark_sequence_compacted`].
+    pub fn is_sequence_compacted(
         &self,
         rules: &dyn crate::schema::ident::IdentRules,
         tx_id: TxID,
         sequence_name: &str,
     ) -> bool {
         let sequence_name = crate::util::normalize_ident(rules, sequence_name);
-        self.sequence_allocations
-            .lock()
-            .get(&sequence_name)
-            .is_some_and(|tx_allocations| tx_allocations.contains_key(&tx_id))
+        self.txs.get(&tx_id).is_some_and(|tx| {
+            tx.value()
+                .compacted_sequences
+                .lock()
+                .contains(&sequence_name)
+        })
     }
 
     pub fn set_sequence_watermark(
@@ -7836,6 +7861,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn rollback_savepoint_changes(&self, tx_id: TxID, savepoint: Savepoint) {
+        // The rollback can undo the compaction of a sequence table, so a later
+        // nextval in the transaction must scan the table again.
+        if let Some(tx) = self.txs.get(&tx_id) {
+            tx.value().compacted_sequences.lock().clear();
+        }
         let Savepoint {
             header,
             header_dirty,
