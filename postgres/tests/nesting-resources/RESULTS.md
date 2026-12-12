@@ -98,3 +98,95 @@ because the [optimizer](../../../core/translate/optimizer/unnest.rs#L192)
 uses it for repeated correlated aggregates. A follow-up could skip copying
 when a clause contains only one scalar subquery. It would need tests for
 duplicate correlated queries as well as the single-subquery case.
+
+## Debug comparison on the same revisions
+
+```sh
+python3 postgres/tests/nesting-resources/run.py 66a4f01b61 98eea5c3f2 938f3e576a \
+  --profile debug --samples 7 --jobs 4 --output target/nesting-debug
+```
+
+The debug run used the same toolchain, host, cases and 2 MiB stack as the
+release run. Four independent jobs ran at a time, so elapsed times can
+include CPU contention. Each table reports medians of seven samples.
+A process that aborted gave no heap or stack measurement.
+
+| Debug build | Successes including control | 42601 | 54001 | Stack overflow |
+|---|---:|---:|---:|---:|
+| Main | 55 | 37 | 0 | 7 |
+| #13493 | 75 | 3 | 14 | 7 |
+| #13674 | 75 | 0 | 24 | 0 |
+
+The embedded connection aborted on main and #13493 with 99, 100, 256, 512,
+1,000 and 10,000 scalar subqueries and with 100 levels around `1::bigint`.
+Each of these seven cases aborted on all seven attempts on each build.
+All 98 aborts reported a stack overflow. #13674 returned 54001 in each
+case. Of 2,079 samples, 1,981 returned measurements. All had zero net
+change in live Rust heap after the operation.
+
+### Debug stack and peak Rust heap in bytes
+
+| Operation | Depth | Main stack | #13674 stack | Main heap | #13674 heap |
+|---|---:|---:|---:|---:|---:|
+| Execute SELECT 1 | 0 | 159,320 | 99,352 | 6,889 | 6,889 |
+| Parse scalar SELECT | 15 | 1,784,088 | 228,248 | 67,984 | 67,984 |
+| Prepare scalar SELECT | 15 | 1,822,936 | 428,216 | 122,089 | 122,089 |
+| Execute scalar SELECT | 15 | 1,825,640 | 430,920 | 122,328 | 122,328 |
+| Prepare PREPARE | 15 | 1,869,352 | 474,872 | 188,057 | 122,969 |
+| Prepare SELECT INTO | 15 | 1,822,936 | 454,840 | 124,031 | 124,031 |
+| Prepare EXISTS | 16 | 1,329,736 | 531,832 | 412,076 | 165,089 |
+| Prepare CASE | 18 | 1,496,104 | 257,112 | 98,890 | 98,746 |
+
+Across 54 non-control cases that succeeded on main and #13674, stack use
+fell in all 54. Peak Rust heap fell in 20 and stayed the same in 34.
+Peak process RSS fell in 52 and rose in two by at most 131,072 bytes.
+At 15 scalar levels the parser used 87.2% less stack and execution used
+76.4% less. The arm64 frame for Node::merge fell from 34,352 to 224 bytes.
+
+The largest stack savings were already present in #13493. Among 74
+non-control cases that succeeded on both PRs, #13674 used less stack
+in four, the same in 12 and up to 1,072 bytes more in 58. Peak Rust heap
+fell in 27, stayed the same in 22 and rose by at most 272 bytes in 25.
+Preparing 32 nested EXISTS used 364,880 bytes of peak heap on #13674 and
+2,349,628 on #13493. Both debug builds refused 64 nested EXISTS with
+54001. The peak fell from 8,815,228 bytes to 776,115 on this error path.
+
+### Debug and release limits on #13674
+
+Executing 64 nested scalar SELECTs used 1,601,432 bytes of stack in debug
+and 413,888 in release. Peak Rust heap was 1,004,517 bytes in both. All
+74 non-control queries that succeeded on both profiles had identical
+peak Rust heap. Main gave 42601 for 64 levels through PgConnection.
+
+The separate depth sweep tested every scalar depth from 63 to 100.
+PgConnection prepared and executed 75 levels and returned 54001 at 76
+in debug. At 75 levels execution touched 1,864,200 bytes of stack.
+The parser alone accepted all these depths. Release executed 99 levels
+and refused 100.
+
+The calling context matters near the limit. In debug the embedded
+connection executed 76 scalar levels on the ordinary worker and 75 on
+the marked stack. For EXISTS with an empty target list, PgConnection
+ran 63 levels on the ordinary worker and 62 on the marked stack. Both
+workers refused 64 in debug. The release preparation test accepted 64.
+The exact depth can vary by host and caller.
+
+### Debug binder experiment
+
+Disabling the duplicate scalar subquery lookup in the diagnostic build
+reduced the peak heap for preparation at 32, 64 and 75 levels. Each row
+shows the median of five runs per build on the 2 MiB worker.
+
+| Depth | #13674 peak heap | Diagnostic peak heap | Reduction |
+|---:|---:|---:|---:|
+| 32 | 288,157 | 246,345 | 14.5% |
+| 64 | 1,003,837 | 488,073 | 51.4% |
+| 75 | 1,350,128 | 525,385 | 61.1% |
+
+At 99 levels both builds returned 54001 before binding and peaked at
+427,643 bytes. This case cannot measure the effect of the lookup.
+A separate dhat run on the process main thread used a 50-frame trace
+limit to include the clone calls in debug. At 64 levels, allocation
+stacks containing OneSelect::clone accounted for 866,624 of the 1,003,837
+bytes live at the peak. The release profile used shorter traces, so the
+attributed shares depend on the profile settings.
