@@ -328,13 +328,15 @@ fn declared_return_type(
 /// take the other array's element type. Numbers widen as in arithmetic, except
 /// that a decimal written in the statement mixed with an integer stays a
 /// decimal. String literals count as text. Any other mix is `Any`.
-fn common_type<'e>(exprs: impl Iterator<Item = &'e ast::Expr>, typer: &ExprTyper) -> ExprType {
-    let exprs: Vec<&ast::Expr> = exprs.collect();
+fn common_type<'e>(
+    exprs: impl Iterator<Item = &'e ast::Expr> + Clone,
+    typer: &ExprTyper,
+) -> ExprType {
     // The type of each expression is computed one time. A CASE in a branch of
     // a CASE computes the types of its own branches, so a second computation
     // would double the work at each level of nesting.
-    let types: Vec<ExprType> = exprs.iter().map(|expr| typer.type_of(expr)).collect();
-    if let Some(ty) = typer.chosen_common_type(&exprs, &types) {
+    let types: Vec<ExprType> = exprs.clone().map(|expr| typer.type_of(expr)).collect();
+    if let Some(ty) = typer.chosen_common_type(exprs, &types) {
         return ty;
     }
     common_of_types(types.into_iter())
