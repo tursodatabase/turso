@@ -13,10 +13,11 @@ use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
-use crate::procs::PROCS;
+use crate::resolve::{resolve_function, ArgType, Catalog, PgCatalog, Resolution, ResolveError};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
+use turso_pg_catalog::PG_CAST;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
 };
@@ -152,9 +153,7 @@ pub(crate) fn choose_function(
     if let Some(choice) = crate::function_resolution::choose(&name, &args)? {
         return Ok(choice);
     }
-    if PROCS.iter().any(|row| row.name == name) {
-        check_arguments_that_never_cast(&name, &args)?;
-    }
+    refuse_call_no_row_takes(&name, &args)?;
     // `numeric(numeric, int4)` gives a numeric.
     if name == "numeric" && args.len() == 2 {
         return Ok(cast_result("numeric"));
@@ -412,54 +411,55 @@ fn choose_numeric_call(
     })
 }
 
-const ANY: i64 = 2276;
-const ANYELEMENT: i64 = 2283;
-const ANYNONARRAY: i64 = 2776;
-
-/// FIXME(pg-catalog): `PROCS` has the rows of some functions only, so a call of another function is left to the engine, and a call of one of these is checked here for the arguments whose type has no implicit cast. A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this.
-/// Fails with 42883 when a function that `PROCS` has takes no argument of the
-/// registered type that an operand has. A type of category U, such as uuid,
-/// has no implicit cast to another type, so only a row of its own type, or of
-/// a polymorphic type, takes it.
-fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<()> {
-    let oids: Vec<Option<i64>> = args.iter().map(oid_without_casts).collect();
-    if oids.iter().all(Option::is_none) {
-        return Ok(());
-    }
-    let mut same_arity = PROCS
-        .iter()
-        .filter(|row| row.name == name && row.arg_types.len() == args.len())
-        .peekable();
-    if same_arity.peek().is_none() {
-        return Ok(());
-    }
-    let takes_arguments = |row: &crate::procs::Proc| {
-        row.arg_types
+/// FIXME(pg-proc-only): A function that `PROCS` lacks, and that the engine runs, is checked here and not resolved. Fails as the resolver does when PostgreSQL has a function of this name and no row of it takes the arguments. A row in `PROCS` for every function, and the resolver for every call, replace it.
+///
+/// Only a call with an argument of a type that has no implicit cast needs the
+/// check: the engine runs the function on the stored form of such a value,
+/// where PostgreSQL would refuse the call, as it does `abs('-1'::money)`. For
+/// any other type the engine's own rules agree with the casts of `pg_cast`, and
+/// the type of the argument is not always the one PostgreSQL has, so the
+/// resolver reads such an argument as an unknown literal, which every
+/// parameter takes.
+fn refuse_call_no_row_takes(name: &str, args: &[OperandType]) -> Result<()> {
+    let types: Vec<Option<i64>> = args.iter().map(type_without_implicit_casts).collect();
+    let has_row = || {
+        PgCatalog
+            .pg_proc(name)
             .iter()
-            .zip(&oids)
-            .all(|(&expected, oid)| match oid {
-                Some(oid) => expected == *oid || matches!(expected, ANY | ANYELEMENT | ANYNONARRAY),
-                None => true,
-            })
+            .any(|row| row.arg_types.len() == args.len())
     };
-    if same_arity.any(takes_arguments) {
+    if types.iter().all(Option::is_none) || !has_row() {
         return Ok(());
     }
-    let names: Vec<String> = args.iter().map(operand_type_name).collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    Err(undefined_function(name, &names))
+    let types: Vec<ArgType> = types
+        .into_iter()
+        .map(|oid| oid.map_or(ArgType::Unknown, ArgType::Known))
+        .collect();
+    match resolve_function(&PgCatalog, name, &types) {
+        Resolution::Error(error @ ResolveError::NoMatch { .. }) => {
+            Err(crate::function_resolution::resolve_error(&error))
+        }
+        _ => Ok(()),
+    }
 }
 
-/// The `oid` of the registered type of `arg` when the type has no implicit
-/// casts.
-fn oid_without_casts(arg: &OperandType) -> Option<i64> {
+/// The `oid` of the registered type of `arg` when it is of category U or
+/// `pg_cast` gives it no implicit cast to another type.
+fn type_without_implicit_casts(arg: &OperandType) -> Option<i64> {
     let OperandType::Registered(ty) = arg else {
         return None;
     };
     if ty.array_dimensions > 0 {
         return None;
     }
-    pg_type_oid(&ty.name).filter(|&oid| pg_type_category(oid) == Some("U"))
+    pg_type_oid(&ty.name).filter(|&oid| {
+        pg_type_category(oid) == Some("U")
+            || !PG_CAST.iter().any(|cast| {
+                i64::from(cast.castsource) == oid
+                    && cast.casttarget != cast.castsource
+                    && cast.castcontext == 'i'
+            })
+    })
 }
 
 /// The registered float type of an operand, as `float4` or `float8`.
