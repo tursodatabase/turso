@@ -1,7 +1,7 @@
 //! PostgreSQL's regtype type: the oid of a type.
 
 use super::oid::oid_input;
-use super::{built_in_type, lookup_type_name, type_format_name, NamedTypeKind};
+use super::{array_type_oid, lookup_type_name, type_format_name, NamedTypeKind};
 use crate::catalog::{custom_type_name, user_type_oid};
 use crate::error::not_supported;
 use std::sync::Arc;
@@ -34,15 +34,12 @@ pub(crate) fn regtype_oid_of_text(conn: &Arc<Connection>, text: &str) -> Result<
     if named.array_dimensions == 0 {
         return Ok(element_oid);
     }
-    built_in_type(element_oid)
-        .map(|ty| ty.array_oid)
-        .filter(|array_oid| *array_oid != 0)
-        .ok_or_else(|| {
-            not_supported(format!(
-                "a regtype of the array of the type \"{}\"",
-                named.written_name
-            ))
-        })
+    array_type_oid(element_oid).ok_or_else(|| {
+        not_supported(format!(
+            "a regtype of the array of the type \"{}\"",
+            named.written_name
+        ))
+    })
 }
 
 /// The text of the regtype value `oid`: the name of the type as `format_type`

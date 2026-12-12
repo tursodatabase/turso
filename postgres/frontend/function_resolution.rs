@@ -107,10 +107,7 @@ fn argument_type(name: &str, index: usize, argument: &OperandType) -> Result<Opt
     if array_dimensions == 0 {
         return Ok(Some(ArgType::Known(oid)));
     }
-    Ok(crate::pg_type::built_in_type(oid)
-        .map(|ty| ty.array_oid)
-        .filter(|oid| *oid != 0)
-        .map(ArgType::Known))
+    Ok(crate::pg_type::array_type_oid(oid).map(ArgType::Known))
 }
 
 /// The type to cast an argument to, `None` for a type that has no name here.

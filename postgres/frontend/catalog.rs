@@ -2387,10 +2387,7 @@ fn attribute_type_oid(
     if is_enum {
         return enum_array_type_oid(element);
     }
-    built_in_type(element)
-        .map(|ty| ty.array_oid)
-        .filter(|array_oid| *array_oid != 0)
-        .unwrap_or(element)
+    crate::pg_type::array_type_oid(element).unwrap_or(element)
 }
 
 /// The oid of the type that `ty` names without its `[]`: the element type of
@@ -3190,7 +3187,7 @@ struct PgTypeInfo {
     oid: i64,
     name: String,
     typtype: &'static str,
-    typcategory: &'static str,
+    typcategory: char,
     typispreferred: bool,
     typlen: i64,
     typarray: i64,
@@ -3207,10 +3204,10 @@ impl PgTypeInfo {
             oid: ty.oid,
             name: ty.name.to_string(),
             typtype: ty.typtype(),
-            typcategory: ty.category,
+            typcategory: ty.catalog_row().typcategory,
             typispreferred: ty.is_preferred,
             typlen: ty.len,
-            typarray: ty.array_oid,
+            typarray: ty.array_oid().unwrap_or(0),
             typelem: ty.element_oid(),
             typbyval: ty.by_value,
             typalign: ty.align,
@@ -3221,12 +3218,12 @@ impl PgTypeInfo {
 
     /// The row of the array of `element`, as PostgreSQL makes it: a
     /// varlena type that is aligned as a double when its element is.
-    fn of_array(element: &BuiltInType) -> Self {
+    fn of_array(element: &BuiltInType, oid: i64) -> Self {
         Self {
-            oid: element.array_oid,
+            oid,
             name: format!("_{}", element.name),
             typtype: "b",
-            typcategory: "A",
+            typcategory: 'A',
             typispreferred: false,
             typlen: -1,
             typarray: 0,
@@ -3243,7 +3240,7 @@ const PG_TYPE_SQL: &str = "CREATE TABLE pg_type (oid INTEGER, typname name, typn
 
 /// The `typname` of the built-in type with this oid.
 pub(crate) fn pg_type_name(oid: i64) -> Option<&'static str> {
-    built_in_type(oid).map(|info| info.name)
+    built_in_type(oid).map(|info| info.catalog_row().typname)
 }
 
 /// The name of the type made by CREATE TYPE or CREATE DOMAIN that has the oid
@@ -3299,10 +3296,12 @@ pub(crate) fn written_type_name(name: &str) -> String {
 
 /// The `typcategory` of the built-in type with this oid: `A` for the array of
 /// a built-in type.
-pub(crate) fn pg_type_category(oid: i64) -> Option<&'static str> {
-    built_in_type(oid)
-        .map(|info| info.category)
-        .or_else(|| built_in_array_element(oid).map(|_| "A"))
+pub(crate) fn pg_type_category(oid: i64) -> Option<char> {
+    let row = TypeCatalog::by_oid(u32::try_from(oid).ok()?)?;
+    if built_in_type(oid).is_none() {
+        built_in_array_element(oid)?;
+    }
+    Some(row.typcategory)
 }
 
 #[derive(Debug)]
@@ -3319,8 +3318,8 @@ impl SnapshotRows for PgTypeTable {
 
         for ty in &BUILT_IN_TYPES {
             rows.push(make_type_row(&PgTypeInfo::of(ty)));
-            if ty.array_oid != 0 {
-                rows.push(make_type_row(&PgTypeInfo::of_array(ty)));
+            if let Some(oid) = ty.array_oid() {
+                rows.push(make_type_row(&PgTypeInfo::of_array(ty, oid)));
             }
         }
 
@@ -3344,12 +3343,13 @@ impl SnapshotRows for PgTypeTable {
                     Some(base) if !base.is_builtin => user_type_oid(base.stored_name()),
                     _ => sqlite_type_to_pg_oid(td.base()),
                 };
-                let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
+                let base_category =
+                    built_in_type(base_oid).map_or('U', |ty| ty.catalog_row().typcategory);
                 ("d", base_category, base_oid)
             } else if td.enum_values().is_some() {
-                ("e", "E", 0)
+                ("e", 'E', 0)
             } else {
-                ("b", "U", 0)
+                ("b", 'U', 0)
             };
             let oid = user_type_oid(td.stored_name());
             let storage = type_storage(&schema, td.stored_name());
@@ -3362,7 +3362,7 @@ impl SnapshotRows for PgTypeTable {
                 Value::from_i64(4),                                                  // typlen
                 Value::from_i64(1),                                                  // typbyval
                 Value::build_text(typtype),                                          // typtype
-                Value::build_text(typcategory),                                      // typcategory
+                Value::build_text(typcategory.to_string()),                          // typcategory
                 Value::from_i64(0),     // typispreferred
                 Value::from_i64(1),     // typisdefined
                 Value::build_text(","), // typdelim
@@ -3488,7 +3488,7 @@ fn make_type_row(t: &PgTypeInfo) -> Vec<Value> {
         Value::from_i64(t.typlen),                                    // typlen
         Value::from_i64(i64::from(t.typbyval)),                       // typbyval
         Value::build_text(t.typtype),                                 // typtype
-        Value::build_text(t.typcategory),                             // typcategory
+        Value::build_text(t.typcategory.to_string()),                 // typcategory
         Value::from_i64(i64::from(t.typispreferred)),                 // typispreferred
         Value::from_i64(1),                                           // typisdefined
         Value::build_text(t.typdelim),                                // typdelim
