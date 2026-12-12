@@ -1,0 +1,30 @@
+# A call that no row of pg_proc takes fails with 42883, also for a type whose
+# only implicit cast is the one to itself.
+
+@database :memory:
+
+test round-of-an-interval-is-refused {
+    SELECT round('1 day'::interval);
+}
+@sqlstate 42883
+expect error {}
+
+test abs-of-an-interval-is-refused {
+    SELECT abs('1 day'::interval);
+}
+@sqlstate 42883
+expect error {}
+
+test upper-of-a-timestamptz-is-refused {
+    SELECT upper('2020-01-01'::timestamptz);
+}
+@sqlstate 42883
+expect error {}
+
+
+test a-function-that-takes-an-interval-still-runs {
+    SELECT justify_days('40 days'::interval)::text;
+}
+expect {
+    1 mon 10 days
+}

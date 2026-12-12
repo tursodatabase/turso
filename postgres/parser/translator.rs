@@ -136,11 +136,20 @@ pub struct PostgreSQLTranslator {
     /// Whether the translator refuses a UNIQUE constraint that names a column
     /// twice.
     refuses_repeated_unique_column: bool,
+    /// The declared type of each parameter, by position.
+    parameter_types: Vec<ast::Type>,
 }
 
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A translator that gives the parameter `$n` the declared type
+    /// `types[n - 1]`, when there is one.
+    pub fn with_parameter_types(mut self, types: Vec<ast::Type>) -> Self {
+        self.parameter_types = types;
+        self
     }
 
     /// A translator that names a serial column's sequence around the
@@ -4258,7 +4267,11 @@ impl PostgreSQLTranslator {
             )
         })?;
 
-        Ok(ast::Expr::Parameter(ast::Parameter::indexed(index)))
+        let declared = self.parameter_types.get(param_ref.number as usize - 1);
+        Ok(ast::Expr::Parameter(match declared {
+            Some(ty) => ast::Parameter::declared(index, ty.clone()),
+            None => ast::Parameter::indexed(index),
+        }))
     }
 
     /// Translates an IS [NOT] TRUE, FALSE or UNKNOWN test.
@@ -5571,21 +5584,6 @@ impl PostgreSQLTranslator {
                 return Ok(description);
             }
         }
-
-        // Rewrite PG-specific function-name spellings to their core-native
-        // equivalents so the core resolver doesn't need to carry aliases
-        // that only matter when a query came through the PG parser. This
-        // keeps core's resolve_function focused on functions Turso itself
-        // implements; PG-name routing lives here in the translator.
-        //
-        // `position(needle IN haystack)` is parsed by libpg_query into a
-        // regular function call with operands already in `(haystack, needle)`
-        // order — the same shape SQLite's `instr` and PostgreSQL's `strpos`
-        // take — so the rewrite is purely a name change.
-        let func_name = match func_name.as_str() {
-            "position" => "strpos".to_string(),
-            _ => func_name,
-        };
 
         // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
         // PG type-cast functions: float8(x) → CAST(x AS REAL), int4(x) → CAST(x AS int4), etc.
@@ -6933,18 +6931,18 @@ struct RewrittenFunction {
     columns: fn(usize) -> Vec<(ast::Expr, String)>,
 }
 
-fn is_cast_to_interval_or_time(expr: &ast::Expr) -> bool {
+fn is_interval_or_time(expr: &ast::Expr) -> bool {
+    let is_such_type = |ty: &ast::Type| {
+        ty.array_dimensions == 0
+            && matches!(ty.name.to_ascii_lowercase().as_str(), "interval" | "time")
+    };
     match expr {
         ast::Expr::Cast {
             type_name: Some(ty),
             ..
-        } => {
-            ty.array_dimensions == 0
-                && matches!(ty.name.to_ascii_lowercase().as_str(), "interval" | "time")
-        }
-        ast::Expr::Parenthesized(inner) => {
-            inner.iter().any(|expr| is_cast_to_interval_or_time(expr))
-        }
+        } => is_such_type(ty),
+        ast::Expr::Parameter(parameter) => parameter.custom_type().is_some_and(is_such_type),
+        ast::Expr::Parenthesized(inner) => inner.iter().any(|expr| is_interval_or_time(expr)),
         _ => false,
     }
 }
@@ -7085,10 +7083,10 @@ fn translate_rewritten_function(
     (function.check_call)(call)?;
     // FIXME(pg-catalog): The engine's generate_series reads an interval as a step
     // of 1 and never ends. A call is refused only when an argument is written as
-    // an interval or a time: the types of a column or a function result are not
-    // known here. Resolving the call by the pg_proc rows of generate_series replaces this.
-    if function.name == "generate_series" && args.iter().any(|arg| is_cast_to_interval_or_time(arg))
-    {
+    // an interval or a time, or is a parameter declared as one: the types of a
+    // column or a function result are not known here. Resolving the call by the
+    // pg_proc rows of generate_series replaces this.
+    if function.name == "generate_series" && args.iter().any(|arg| is_interval_or_time(arg)) {
         return Err(ParseError::not_supported(
             "generate_series with an interval or time argument",
         ));
@@ -8335,6 +8333,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "TIMESTAMP" => "timestamp".into(),
         "TIMESTAMPTZ" => "timestamptz".into(),
         "BYTEA" => "bytea".into(),
+        "MONEY" => "money".into(),
         "INET" => "inet".into(),
         "JSON" => "json".into(),
         "JSONB" => "jsonb".into(),
@@ -8376,7 +8375,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         // tursopg has no type of its own for these, and a column stored as
         // another type would have the wrong type.
         "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" | "XML" | "TSVECTOR"
-        | "TSQUERY" | "MONEY" | "BIT" | "VARBIT" => return None,
+        | "TSQUERY" | "BIT" | "VARBIT" => return None,
         "OID" => "oid".into(),
         "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),
@@ -12650,6 +12649,37 @@ fn is_default_collation(collname: &[pg_query::protobuf::Node]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parameter_has_the_type_that_is_declared_for_it() {
+        let int4 = ast::Type {
+            name: "int4".to_string(),
+            size: None,
+            array_dimensions: 0,
+        };
+        let parsed = crate::parse("SELECT $1, $2, $3").unwrap();
+        let translated = PostgreSQLTranslator::new()
+            .with_parameter_types(vec![int4.clone()])
+            .translate(&parsed)
+            .unwrap();
+        let ast::Stmt::Select(select) = translated else {
+            panic!("a SELECT translates to a SELECT");
+        };
+        let ast::OneSelect::Select { columns, .. } = select.body.select else {
+            panic!("a plain SELECT");
+        };
+        let kinds = columns
+            .iter()
+            .map(|column| match column {
+                ast::ResultColumn::Expr(expr, _) => match expr.as_ref() {
+                    ast::Expr::Parameter(parameter) => parameter.custom_type().cloned(),
+                    other => panic!("not a parameter: {other:?}"),
+                },
+                other => panic!("not an expression: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, vec![Some(int4), None, None]);
+    }
 
     #[test]
     fn frontend_stmt_names_each_kind_the_frontend_runs() {

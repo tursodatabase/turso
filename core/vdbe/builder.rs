@@ -862,6 +862,10 @@ impl ProgramBuilder {
             ast::ParameterKind::Anonymous => {
                 self.parameters.push_index(index);
             }
+            ast::ParameterKind::Declared(ty) => {
+                self.parameters.push_index(index);
+                self.parameters.declare(index, (**ty).clone());
+            }
             ast::ParameterKind::CallerColumn { .. } => {
                 unreachable!(
                     "a statement does not bind a column of its caller: the Param opcode reads it"

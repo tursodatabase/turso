@@ -85,6 +85,16 @@ pub(crate) fn resolve_call_result(
     function::call_result(catalog, name, arguments)
 }
 
+/// The oid of the aggregate that PostgreSQL picks for `name(arguments)`, when it
+/// picks one.
+pub(crate) fn resolve_aggregate(
+    catalog: &dyn Catalog,
+    name: &str,
+    arguments: &[ArgType],
+) -> Option<i64> {
+    function::aggregate_oid(catalog, name, arguments)
+}
+
 /// Chooses the function that PostgreSQL runs for `name(arguments)`.
 pub(crate) fn resolve_function(
     catalog: &dyn Catalog,

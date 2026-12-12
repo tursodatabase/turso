@@ -356,17 +356,11 @@ expect {
 
 # Known differences of ?, ?|, ?&, #> and #>>
 
-# tursopg reads a json or text value on the left of ?, ?| and ?& as jsonb,
-# where PostgreSQL has these operators only for jsonb.
-@compat-gap "operator:json ? text"
 test json-has-key {
     SELECT '{"a":1}'::json ? 'a';
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 @compat-gap "operator:text ? text"
 test text-has-key {
@@ -378,25 +372,17 @@ expect @tursopg {
     t
 }
 
-@compat-gap "operator:json ?| _text"
 test json-has-any-key {
     SELECT '{"a":1}'::json ?| array['a'];
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
-@compat-gap "operator:json ?& _text"
 test json-has-all-keys {
     SELECT '{"a":1}'::json ?& array['a'];
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 # tursopg casts the right operand of ? to text. Thus a number works there,
 # where PostgreSQL has ? only for text.

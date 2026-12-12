@@ -617,7 +617,10 @@ pub(crate) fn without_wrappers(mut expr: &ast::Expr) -> &ast::Expr {
         expr = match expr {
             ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => &exprs[0],
             ast::Expr::Collate(inner, _)
-            | ast::Expr::Unary(ast::UnaryOperator::Positive, inner) => inner,
+            | ast::Expr::Unary(
+                ast::UnaryOperator::Positive | ast::UnaryOperator::StripAffinity,
+                inner,
+            ) => inner,
             _ => return expr,
         };
     }

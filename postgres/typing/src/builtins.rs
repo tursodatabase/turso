@@ -20,6 +20,10 @@ impl Catalog for Builtins {
             .map(|row| row.oid)
     }
 
+    fn type_name(&self, oid: u32) -> Option<String> {
+        PgType::by_oid(oid).map(|row| row.typname.to_string())
+    }
+
     fn operator(&self, name: &str, left: Option<u32>, right: u32) -> Option<OperatorRow> {
         PG_OPERATOR
             .iter()
@@ -56,12 +60,13 @@ impl Catalog for Builtins {
         })
     }
 
-    // FIXME(pg-opclass): only the btree family integer_ops gives a comparison,
-    // because the engine orders integers as that family does. The engine has
-    // no operator classes, so another family needs its order checked against
-    // the engine's: the order of text_ops depends on the collation, and
-    // float_ops orders NaN above every number. An index that records its
-    // operator classes (pg_index.indclass) replaces this.
+    // FIXME(pg-opclass): only the btree families integer_ops and money_ops
+    // give a comparison, because the engine orders integers as the first does
+    // and money, which it stores as the number of cents, as the second does.
+    // The engine has no operator classes, so another family needs its order
+    // checked against the engine's: the order of text_ops depends on the
+    // collation, and float_ops orders NaN above every number. An index that
+    // records its operator classes (pg_index.indclass) replaces this.
     fn comparison(&self, operator: u32) -> Option<ast::Operator> {
         // The btree strategy numbers (BTLessStrategyNumber and the others
         // in stratnum.h).
@@ -82,22 +87,27 @@ impl Catalog for Builtins {
 }
 
 /// The btree strategy (pg_amop.amopstrategy) of pg_operator row `operator` in
-/// the family integer_ops, or None when the family doesn't have it.
+/// a family that the engine orders as it does, or None when no such family
+/// has it.
 fn integer_ops_strategy(operator: u32) -> Option<i16> {
-    let family = integer_ops();
-    PG_AMOP
-        .iter()
-        .find(|row| row.amopopr == operator && row.amopfamily == family && row.amoppurpose == 's')
-        .map(|row| row.amopstrategy)
+    ["integer_ops", "money_ops"].into_iter().find_map(|name| {
+        let family = btree_family(name);
+        PG_AMOP
+            .iter()
+            .find(|row| {
+                row.amopopr == operator && row.amopfamily == family && row.amoppurpose == 's'
+            })
+            .map(|row| row.amopstrategy)
+    })
 }
 
-/// The oid of the btree operator family integer_ops.
-fn integer_ops() -> u32 {
+/// The oid of the btree operator family `name`.
+fn btree_family(name: &str) -> u32 {
     PG_OPFAMILY
         .iter()
-        .find(|row| row.opfname == "integer_ops" && row.opfmethod == btree())
+        .find(|row| row.opfname == name && row.opfmethod == btree())
         .map(|row| row.oid)
-        .expect("pg_opfamily has integer_ops")
+        .unwrap_or_else(|| panic!("pg_opfamily has {name}"))
 }
 
 /// The oid of access method btree.

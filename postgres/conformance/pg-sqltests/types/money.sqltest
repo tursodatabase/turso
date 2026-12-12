@@ -1,0 +1,1058 @@
+@database :memory:
+
+test input-plain-number {
+    SELECT '1'::money;
+}
+expect {
+    $1.00
+}
+
+test input-dollar {
+    SELECT '$1'::money;
+}
+expect {
+    $1.00
+}
+
+test input-grouped {
+    SELECT '$1,234.56'::money;
+}
+expect {
+    $1,234.56
+}
+
+test input-grouped-without-symbol {
+    SELECT '1,234,567.89'::money;
+}
+expect {
+    $1,234,567.89
+}
+
+test input-negative-sign {
+    SELECT '-12.34'::money;
+}
+expect {
+    -$12.34
+}
+
+test input-negative-sign-before-symbol {
+    SELECT '-$12.34'::money;
+}
+expect {
+    -$12.34
+}
+
+test input-negative-sign-after-symbol {
+    SELECT '$-12.34'::money;
+}
+expect {
+    -$12.34
+}
+
+test input-parentheses {
+    SELECT '($12.34)'::money;
+}
+expect {
+    -$12.34
+}
+
+test input-trailing-minus {
+    SELECT '12.34-'::money;
+}
+expect {
+    -$12.34
+}
+
+test input-trailing-minus-after-symbol {
+    SELECT '$12.34-'::money;
+}
+expect {
+    -$12.34
+}
+
+test input-positive-sign {
+    SELECT '+$5'::money;
+}
+expect {
+    $5.00
+}
+
+test input-spaces {
+    SELECT '  $ 5.5  '::money;
+}
+expect {
+    $5.50
+}
+
+test input-leading-point {
+    SELECT '.5'::money;
+}
+expect {
+    $0.50
+}
+
+test input-trailing-point {
+    SELECT '5.'::money;
+}
+expect {
+    $5.00
+}
+
+test input-one-fraction-digit {
+    SELECT '1.5'::money;
+}
+expect {
+    $1.50
+}
+
+test input-rounds-up {
+    SELECT '1.005'::money;
+}
+expect {
+    $1.01
+}
+
+test input-rounds-down {
+    SELECT '1.004'::money;
+}
+expect {
+    $1.00
+}
+
+test input-rounds-nine {
+    SELECT '0.999'::money;
+}
+expect {
+    $1.00
+}
+
+test input-round-carries {
+    SELECT '1.995'::money;
+}
+expect {
+    $2.00
+}
+
+test input-extra-digits-after-rounding {
+    SELECT '1.0049999'::money;
+}
+expect {
+    $1.00
+}
+
+test input-separator-anywhere {
+    SELECT '1,2,3'::money;
+}
+expect {
+    $123.00
+}
+
+test input-separator-after-point {
+    SELECT '1.2,3'::money;
+}
+expect {
+    $1.23
+}
+
+test input-zero {
+    SELECT '0'::money;
+}
+expect {
+    $0.00
+}
+
+test input-negative-zero {
+    SELECT '-0.00'::money;
+}
+expect {
+    $0.00
+}
+
+test input-largest {
+    SELECT '92233720368547758.07'::money;
+}
+expect {
+    $92,233,720,368,547,758.07
+}
+
+test input-smallest {
+    SELECT '-92233720368547758.08'::money;
+}
+expect {
+    -$92,233,720,368,547,758.08
+}
+
+test input-largest-rounds-in {
+    SELECT '92233720368547758.074'::money;
+}
+expect {
+    $92,233,720,368,547,758.07
+}
+
+test input-currency-twice {
+    SELECT '$$1'::money;
+}
+expect {
+    $1.00
+}
+
+test input-sign-then-currency-then-space {
+    SELECT '- $ 1'::money;
+}
+expect {
+    -$1.00
+}
+
+test input-parenthesis-without-close {
+    SELECT '(1'::money;
+}
+expect {
+    -$1.00
+}
+
+test input-close-without-open {
+    SELECT '1)'::money;
+}
+expect {
+    $1.00
+}
+
+test input-double-sign {
+    SELECT '--1'::money;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "--1"
+}
+
+test input-plus-after {
+    SELECT '1+'::money;
+}
+expect {
+    $1.00
+}
+
+test input-currency-after {
+    SELECT '1$'::money;
+}
+expect {
+    $1.00
+}
+
+test input-minus-and-parens {
+    SELECT '-(1)'::money;
+}
+@sqlstate 22P02
+expect error {}
+
+test input-error-letters {
+    SELECT 'abc'::money;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "abc"
+}
+
+test input-error-empty {
+    SELECT ''::money;
+}
+expect {
+    $0.00
+}
+
+test input-error-only-symbol {
+    SELECT '$'::money;
+}
+expect {
+    $0.00
+}
+
+test input-error-only-sign {
+    SELECT '-'::money;
+}
+expect {
+    $0.00
+}
+
+test input-error-trailing-letters {
+    SELECT '1 dollar'::money;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "1 dollar"
+}
+
+test input-error-two-points {
+    SELECT '1.2.3'::money;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "1.2.3"
+}
+
+test input-error-exponent {
+    SELECT '1e3'::money;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "1e3"
+}
+
+test input-error-overflow-by-one {
+    SELECT '92233720368547758.08'::money;
+}
+@sqlstate 22003
+expect error {
+    value "92233720368547758.08" is out of range for type money
+}
+
+test input-error-overflow-large {
+    SELECT '99999999999999999999'::money;
+}
+@sqlstate 22003
+expect error {
+    value "99999999999999999999" is out of range for type money
+}
+
+test input-error-underflow {
+    SELECT '-92233720368547758.09'::money;
+}
+@sqlstate 22003
+expect error {
+    value "-92233720368547758.09" is out of range for type money
+}
+
+test input-error-overflow-after-scaling {
+    SELECT '922337203685477581'::money;
+}
+@sqlstate 22003
+expect error {
+    value "922337203685477581" is out of range for type money
+}
+
+test input-error-plus-minus {
+    SELECT '+-1'::money;
+}
+@sqlstate 22P02
+expect error {}
+
+test output-of-small-amounts {
+    SELECT '0.01'::money, '0.10'::money, '0.99'::money, '1'::money;
+}
+expect {
+    $0.01|$0.10|$0.99|$1.00
+}
+
+test output-groups {
+    SELECT '1000'::money, '12345.6'::money, '1234567.8'::money, '123456789012.34'::money;
+}
+expect {
+    $1,000.00|$12,345.60|$1,234,567.80|$123,456,789,012.34
+}
+
+test output-negative {
+    SELECT '-0.05'::money, '-1234.5'::money, '-1000000'::money;
+}
+expect {
+    -$0.05|-$1,234.50|-$1,000,000.00
+}
+
+test output-extremes {
+    SELECT '92233720368547758.07'::money, '-92233720368547758.08'::money;
+}
+expect {
+    $92,233,720,368,547,758.07|-$92,233,720,368,547,758.08
+}
+
+test cast-to-text {
+    SELECT '1234.5'::money::text, ('-0.5'::money)::varchar;
+}
+expect {
+    $1,234.50|-$0.50
+}
+
+test literal-prefix-form {
+    SELECT money '12.5';
+}
+expect {
+    $12.50
+}
+
+test column-roundtrip {
+    CREATE TABLE m (id int, v money);
+    INSERT INTO m VALUES (1, '$1,234.56'), (2, '-0.01'), (3, NULL), (4, '0');
+    SELECT id, v FROM m ORDER BY id;
+}
+expect {
+    1|$1,234.56
+    2|-$0.01
+    3|
+    4|$0.00
+}
+
+test order-by {
+    CREATE TABLE m (v money);
+    INSERT INTO m VALUES ('5'), ('-3'), ('0.5'), ('100'), (NULL), ('-0.5');
+    SELECT coalesce(v::text, 'null') FROM m ORDER BY v;
+}
+expect {
+    -$3.00
+    -$0.50
+    $0.50
+    $5.00
+    $100.00
+    null
+}
+
+test order-by-desc-nulls {
+    CREATE TABLE m (v money);
+    INSERT INTO m VALUES ('5'), ('-3'), (NULL), ('100');
+    SELECT coalesce(v::text, 'null') FROM m ORDER BY v DESC NULLS LAST;
+}
+expect {
+    $100.00
+    $5.00
+    -$3.00
+    null
+}
+
+test distinct-and-group-by {
+    CREATE TABLE m (v money);
+    INSERT INTO m VALUES ('1.00'), ('1'), ('$1'), ('2'), ('2.50');
+    SELECT v, count(*) FROM m GROUP BY v ORDER BY v;
+}
+expect {
+    $1.00|3
+    $2.00|1
+    $2.50|1
+}
+
+test unique-index {
+    CREATE TABLE m (v money UNIQUE);
+    INSERT INTO m VALUES ('1');
+    INSERT INTO m VALUES ('1.00');
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "m_v_key"
+}
+
+test index-lookup {
+    CREATE TABLE m (id int, v money);
+    CREATE INDEX m_v ON m (v);
+    INSERT INTO m VALUES (1, '1'), (2, '2'), (3, '3');
+    SELECT id FROM m WHERE v >= '2' ORDER BY id;
+}
+expect {
+    2
+    3
+}
+
+test default-value {
+    CREATE TABLE m (id int, v money DEFAULT '9.99');
+    INSERT INTO m (id) VALUES (1);
+    SELECT v FROM m;
+}
+expect {
+    $9.99
+}
+
+test insert-text-parameter-form {
+    CREATE TABLE m (v money);
+    INSERT INTO m VALUES ('abc');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "abc"
+}
+
+test update-with-text {
+    CREATE TABLE m (v money);
+    INSERT INTO m VALUES ('1');
+    UPDATE m SET v = '$7.77';
+    SELECT v FROM m;
+}
+expect {
+    $7.77
+}
+
+test check-constraint {
+    CREATE TABLE m (v money CHECK (v > '0'));
+    INSERT INTO m VALUES ('-1');
+}
+@sqlstate 23514
+expect error {
+    new row for relation "m" violates check constraint "m_v_check"
+}
+
+test to-json {
+    SELECT to_json('1234.5'::money), to_json('-3'::money)::text;
+}
+expect {
+    "$1,234.50"|"-$3.00"
+}
+
+test concat {
+    SELECT concat('x', '1234.5'::money), '1'::money::text || 'y';
+}
+expect {
+    x$1,234.50|$1.00y
+}
+
+test format {
+    SELECT format('%s|%s', '1234.5'::money, '-1'::money);
+}
+expect {
+    $1,234.50|-$1.00
+}
+
+test format-type {
+    SELECT format_type('money'::regtype, NULL), 'money'::regtype::oid;
+}
+expect {
+    money|790
+}
+
+test pg-type-row {
+    SELECT typname, typlen, typbyval, typcategory, typalign FROM pg_type WHERE typname = 'money';
+}
+expect {
+    money|8|t|N|d
+}
+
+test information-schema {
+    CREATE TABLE m (v money);
+    SELECT data_type FROM information_schema.columns WHERE table_name = 'm';
+}
+expect {
+    money
+}
+
+test case-expression-keeps-the-type {
+    SELECT CASE WHEN true THEN '1'::money ELSE '2'::money END;
+}
+expect {
+    $1.00
+}
+
+test coalesce-keeps-the-type {
+    SELECT coalesce(NULL::money, '3');
+}
+expect {
+    $3.00
+}
+
+test in-list {
+    SELECT '2'::money IN ('1', '2', '3'), '4'::money IN ('1', '2', '3');
+}
+expect {
+    t|f
+}
+
+test between {
+    SELECT '2.50'::money BETWEEN '2' AND '3', '5'::money BETWEEN '2' AND '3';
+}
+expect {
+    t|f
+}
+
+test array-of-money-is-refused {
+    SELECT ARRAY['1'::money];
+}
+expect {
+    {$1.00}
+}
+
+test typmod-is-refused {
+    SELECT '1'::money(5);
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "money"
+}
+
+test int4-to-money {
+    SELECT 5::int4::money, (-5)::int4::money, 0::int4::money;
+}
+expect {
+    $5.00|-$5.00|$0.00
+}
+
+test int8-to-money {
+    SELECT 5::int8::money, (-5)::int8::money, 92233720368547758::int8::money;
+}
+expect {
+    $5.00|-$5.00|$92,233,720,368,547,758.00
+}
+
+test int8-to-money-overflow {
+    SELECT 92233720368547759::int8::money;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test int4-to-money-extreme {
+    SELECT 2147483647::int4::money, (-2147483648)::int4::money;
+}
+expect {
+    $2,147,483,647.00|-$2,147,483,648.00
+}
+
+test int2-to-money-is-refused {
+    SELECT 1::int2::money;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type smallint to money
+}
+
+test int2-to-int4-to-money {
+    SELECT 1::int2::int4::money;
+}
+expect {
+    $1.00
+}
+
+test float8-to-money-is-refused {
+    SELECT 1.5::float8::money;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type double precision to money
+}
+
+test float4-to-money-is-refused {
+    SELECT 1.5::float4::money;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type real to money
+}
+
+test numeric-to-money {
+    SELECT 1.5::numeric::money, 12::numeric::money, 0::numeric::money, (-3.25)::numeric::money;
+}
+expect {
+    $1.50|$12.00|$0.00|-$3.25
+}
+
+test numeric-to-money-rounds {
+    SELECT 0.004::numeric::money, 0.005::numeric::money, (-0.005)::numeric::money, 1.235::numeric::money, 1.2349::numeric::money;
+}
+expect {
+    $0.00|$0.01|-$0.01|$1.24|$1.23
+}
+
+test numeric-to-money-extremes {
+    SELECT 92233720368547758.07::numeric::money, (-92233720368547758.08)::numeric::money;
+}
+expect {
+    $92,233,720,368,547,758.07|-$92,233,720,368,547,758.08
+}
+
+test numeric-to-money-overflow {
+    SELECT 92233720368547758.075::numeric::money;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test numeric-to-money-large {
+    SELECT 1e30::numeric::money;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test numeric-to-money-nan {
+    SELECT 'NaN'::numeric::money;
+}
+@sqlstate 0A000
+expect error {
+    cannot convert NaN to bigint
+}
+
+test numeric-to-money-infinity {
+    SELECT 'Infinity'::numeric::money;
+}
+@sqlstate 0A000
+expect error {
+    cannot convert infinity to bigint
+}
+
+test numeric-to-money-negative-infinity {
+    SELECT '-Infinity'::numeric::money;
+}
+@sqlstate 0A000
+expect error {
+    cannot convert infinity to bigint
+}
+
+test numeric-to-money-with-modifier {
+    SELECT 1.2345::numeric(10, 4)::money;
+}
+expect {
+    $1.23
+}
+
+test numeric-column-to-money {
+    CREATE TABLE t (n numeric(10, 2));
+    INSERT INTO t VALUES (1.50), (2.25);
+    SELECT n::money FROM t ORDER BY n;
+}
+expect {
+    $1.50
+    $2.25
+}
+
+test money-to-numeric {
+    SELECT '12.34'::money::numeric, '-0.05'::money::numeric, '0'::money::numeric;
+}
+expect {
+    12.34|-0.05|0.00
+}
+
+test money-to-numeric-extremes {
+    SELECT '92233720368547758.07'::money::numeric, '-92233720368547758.08'::money::numeric;
+}
+expect {
+    92233720368547758.07|-92233720368547758.08
+}
+
+test money-to-numeric-arithmetic {
+    SELECT '10.50'::money::numeric * 3, '0.1'::money::numeric + 0.25;
+}
+expect {
+    31.50|0.35
+}
+
+test money-to-numeric-with-modifier {
+    SELECT '10.456'::money::numeric(10, 1);
+}
+expect {
+    10.5
+}
+
+test money-to-int4-is-refused {
+    SELECT '1'::money::int4;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type money to integer
+}
+
+test money-to-int8-is-refused {
+    SELECT '1'::money::int8;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type money to bigint
+}
+
+test money-to-int2-is-refused {
+    SELECT '1'::money::int2;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type money to smallint
+}
+
+test money-to-float8-is-refused {
+    SELECT '1'::money::float8;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type money to double precision
+}
+
+test money-to-float4-is-refused {
+    SELECT '1'::money::float4;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type money to real
+}
+
+test money-to-boolean-is-refused {
+    SELECT '1'::money::boolean;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type money to boolean
+}
+
+test money-to-date-is-refused {
+    SELECT '1'::money::date;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type money to date
+}
+
+test money-to-bytea-is-refused {
+    SELECT '1'::money::bytea;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type money to bytea
+}
+
+test money-to-text {
+    SELECT '1234.5'::money::text, '-0.5'::money::varchar, '3'::money::bpchar;
+}
+expect {
+    $1,234.50|-$0.50|$3.00
+}
+
+test money-to-varchar-truncates {
+    SELECT '1234.5'::money::varchar(3), '1'::money::char(3);
+}
+expect {
+    $1,|$1.
+}
+
+test money-to-name {
+    SELECT '1234.5'::money::name;
+}
+expect {
+    $1,234.50
+}
+
+test text-to-money {
+    SELECT '5'::text::money, '$1,000'::varchar::money, ' -2.5 '::bpchar::money;
+}
+expect {
+    $5.00|$1,000.00|-$2.50
+}
+
+test text-to-money-error {
+    SELECT 'abc'::text::money;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "abc"
+}
+
+test text-column-to-money {
+    CREATE TABLE t (s text);
+    INSERT INTO t VALUES ('$1.50'), ('2');
+    SELECT s::money FROM t ORDER BY s;
+}
+expect {
+    $1.50
+    $2.00
+}
+
+test text-column-to-money-error {
+    CREATE TABLE t (s text);
+    INSERT INTO t VALUES ('1'), ('nope');
+    SELECT s::money FROM t;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "nope"
+}
+
+test money-to-money {
+    SELECT '5'::money::money;
+}
+expect {
+    $5.00
+}
+
+test null-to-money {
+    SELECT NULL::int4::money, NULL::numeric::money, NULL::text::money;
+}
+expect {
+    ||
+}
+
+test integer-literal-to-money {
+    SELECT 2::money, 2.5::money, (-1)::money;
+}
+expect {
+    $2.00|$2.50|-$1.00
+}
+
+test integer-literal-to-money-overflow {
+    SELECT 9223372036854775807::money;
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test integer-expression-to-money {
+    SELECT (1 + 2)::money, (7 / 2)::money;
+}
+expect {
+    $3.00|$3.00
+}
+
+test cast-function-syntax {
+    SELECT CAST(7 AS money), CAST('7' AS money), CAST(7.5 AS money);
+}
+expect {
+    $7.00|$7.00|$7.50
+}
+
+test assignment-from-integer {
+    CREATE TABLE t (v money);
+    INSERT INTO t VALUES (1), (2::int8), (3.5), ('4');
+    SELECT v FROM t ORDER BY v;
+}
+expect {
+    $1.00
+    $2.00
+    $3.50
+    $4.00
+}
+
+test assignment-from-int2 {
+    CREATE TABLE t (v money, i int2);
+    INSERT INTO t (i) VALUES (1);
+    INSERT INTO t (v) SELECT i FROM t;
+}
+@sqlstate 42804
+expect error {}
+
+test assignment-from-int2-via-int4 {
+    CREATE TABLE t (v money, i int2);
+    INSERT INTO t (i) VALUES (1);
+    INSERT INTO t (v) SELECT i::int4 FROM t;
+    SELECT v FROM t WHERE v IS NOT NULL;
+}
+expect {
+    $1.00
+}
+
+test assignment-from-float {
+    CREATE TABLE t (v money);
+    INSERT INTO t VALUES (1.5::float8);
+}
+@sqlstate 42804
+expect error {}
+
+test assignment-from-integer-overflow {
+    CREATE TABLE t (v money);
+    INSERT INTO t VALUES (9223372036854775807);
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test update-from-integer {
+    CREATE TABLE t (v money);
+    INSERT INTO t VALUES ('1');
+    UPDATE t SET v = 7;
+    SELECT v FROM t;
+}
+expect {
+    $7.00
+}
+
+test column-default-from-integer {
+    CREATE TABLE t (id int, v money DEFAULT 5);
+    INSERT INTO t (id) VALUES (1);
+    SELECT v FROM t;
+}
+expect {
+    $5.00
+}
+
+test column-default-from-numeric {
+    CREATE TABLE t (id int, v money DEFAULT 5.5);
+    INSERT INTO t (id) VALUES (1);
+    SELECT v FROM t;
+}
+expect {
+    $5.50
+}
+
+test column-default-from-float-is-refused {
+    CREATE TABLE t (id int, v money DEFAULT 5.5::float8);
+}
+@sqlstate 42804
+expect error {}
+
+test select-into-money-column {
+    CREATE TABLE a (n numeric(10, 2));
+    INSERT INTO a VALUES (1.25);
+    CREATE TABLE b (v money);
+    INSERT INTO b SELECT n FROM a;
+    SELECT v FROM b;
+}
+expect {
+    $1.25
+}
+
+test money-column-to-numeric-column {
+    CREATE TABLE a (v money);
+    INSERT INTO a VALUES ('1.25');
+    CREATE TABLE b (n numeric(10, 2));
+    INSERT INTO b SELECT v FROM a;
+    SELECT n FROM b;
+}
+expect {
+    1.25
+}
+
+test money-column-to-integer-column-is-refused {
+    CREATE TABLE a (v money);
+    INSERT INTO a VALUES ('1.25');
+    CREATE TABLE b (i int);
+    INSERT INTO b SELECT v FROM a;
+}
+@sqlstate 42804
+expect error {}
+
+test money-column-to-text-column {
+    CREATE TABLE a (v money);
+    INSERT INTO a VALUES ('1234.25');
+    CREATE TABLE b (s text);
+    INSERT INTO b SELECT v FROM a;
+    SELECT s FROM b;
+}
+expect {
+    $1,234.25
+}
+
+test pg-cast-rows {
+    SELECT castsource::regtype, casttarget::regtype, castcontext, castmethod
+    FROM pg_cast WHERE castsource = 'money'::regtype OR casttarget = 'money'::regtype ORDER BY 1, 2;
+}
+expect {
+    bigint|money|a|f
+    integer|money|a|f
+    money|numeric|a|f
+    numeric|money|a|f
+}
+
+test column-type-money-in-regtype {
+    SELECT 'money'::regtype, 'money'::regtype::oid::int;
+}
+expect {
+    money|790
+}
+
+test array-column {
+    CREATE TABLE a (v money[]);
+    INSERT INTO a VALUES (ARRAY['1'::money, '2.50']), ('{$3,$4.5}');
+    SELECT v, v[2] FROM a ORDER BY v;
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "v" is ambiguous
+}
+
+test array-input {
+    SELECT '{$1,"$2,000.50",-3}'::money[];
+}
+expect {
+    {$1.00,"$2,000.50",-$3.00}
+}

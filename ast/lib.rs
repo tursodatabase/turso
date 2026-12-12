@@ -803,7 +803,7 @@ pub enum Expr {
     TypedConst { value: Literal, ty: DialectType },
     /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
     /// Operators and casts are calls too. Not SQL syntax. The arguments are
-    /// typed nodes or columns.
+    /// typed nodes, columns or parameters that have a declared type.
     TypedCall {
         function: FunctionId,
         args: Vec<Box<Expr>>,
@@ -843,6 +843,9 @@ pub enum ParameterKind {
     /// A named marker, such as `:x`, `@x` or `$x`. The name is all of the
     /// marker, with its `:`, `@` or `$` character.
     Named(Box<str>),
+    /// A marker numbered by its index, with a declared type. A parser does not
+    /// make this kind.
+    Declared(Box<Type>),
     /// A column of the row of the caller of a subprogram: a trigger's NEW or
     /// OLD column, or a key of the parent row in a foreign key action. A
     /// parser does not make this kind.
@@ -869,6 +872,24 @@ impl Parameter {
         Self {
             index,
             kind: ParameterKind::Anonymous,
+        }
+    }
+
+    /// Whether the statement leaves the type of the value to the context of
+    /// the marker: a bare, numbered or named marker. A declared marker has a
+    /// type, and a column of the caller has the type of the column.
+    pub fn has_no_type_yet(&self) -> bool {
+        matches!(
+            self.kind,
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_)
+        )
+    }
+
+    /// A marker numbered by `index` whose value has type `ty`.
+    pub fn declared(index: NonZeroU32, ty: Type) -> Self {
+        Self {
+            index,
+            kind: ParameterKind::Declared(Box::new(ty)),
         }
     }
 
@@ -906,11 +927,10 @@ impl Parameter {
         }
     }
 
-    /// True for positional parameters — a bare `?` or an explicit `?N` —
-    /// and false for the other kinds.
+    /// True for a bare `?`, an explicit `?N` and a declared marker.
     pub fn is_positional(&self) -> bool {
         match self.kind {
-            ParameterKind::Anonymous | ParameterKind::Numbered => true,
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Declared(_) => true,
             ParameterKind::Named(_) | ParameterKind::CallerColumn { .. } => false,
         }
     }
@@ -919,6 +939,7 @@ impl Parameter {
     pub fn custom_type(&self) -> Option<&Type> {
         match &self.kind {
             ParameterKind::CallerColumn { custom_type, .. } => custom_type.as_deref(),
+            ParameterKind::Declared(ty) => Some(ty),
             ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
         }
     }
@@ -927,7 +948,10 @@ impl Parameter {
     pub fn collation(&self) -> Option<&str> {
         match &self.kind {
             ParameterKind::CallerColumn { collation, .. } => collation.as_deref(),
-            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
+            ParameterKind::Anonymous
+            | ParameterKind::Numbered
+            | ParameterKind::Named(_)
+            | ParameterKind::Declared(_) => None,
         }
     }
 }
@@ -1264,6 +1288,9 @@ pub enum UnaryOperator {
     Not,
     /// positive-sign
     Positive,
+    /// The unary plus that the engine writes, so that the affinity of a column
+    /// does not change what a value is compared with. A statement cannot write it.
+    StripAffinity,
 }
 
 /// `SELECT` statement

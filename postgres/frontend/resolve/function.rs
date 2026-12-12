@@ -119,6 +119,24 @@ pub(crate) enum CallResult {
     Argument(usize),
 }
 
+/// The oid of the aggregate that PostgreSQL picks for `funcname(fargs)`, when
+/// it picks one.
+pub(crate) fn aggregate_oid(
+    catalog: &dyn Catalog,
+    funcname: &str,
+    fargs: &[ArgType],
+) -> Option<i64> {
+    let argtypes: Vec<i64> = fargs
+        .iter()
+        .map(|arg| match arg {
+            ArgType::Known(argtype) => *argtype,
+            ArgType::Unknown => UNKNOWNOID,
+        })
+        .collect();
+    let detail = func_get_detail(catalog, funcname, &argtypes).ok()?;
+    (detail.code == FuncDetailCode::Aggregate).then_some(detail.funcid)
+}
+
 /// The result type of the row that PostgreSQL picks for `funcname(fargs)`,
 /// for a function, an aggregate or a window function. `None` when no row is
 /// picked, or the result type is polymorphic, except for an aggregate (see

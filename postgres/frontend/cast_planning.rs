@@ -7,7 +7,8 @@ mod arrays;
 pub(crate) use arrays::convert_array;
 
 use crate::casts::{
-    convert, modifier_coercion_function, resolve, CastType, CastType::*, Resolution,
+    cast_proc_function, convert, modifier_coercion_function, resolve, CastType, CastType::*,
+    Resolution,
 };
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
@@ -90,18 +91,7 @@ fn coerce_to_modifier(
     if function.arg_types.len() == 3 {
         args.push(number(i64::from(context == CastContext::Explicit)));
     }
-    ast::Expr::FunctionCall {
-        name: ast::Name::exact(function.name.to_string()),
-        distinctness: None,
-        args: args.into_iter().map(Box::new).collect(),
-        order_by: vec![],
-        within_group: vec![],
-        filter_over: ast::FunctionTail {
-            filter_clause: None,
-            over_clause: None,
-        },
-        schema_expr: Default::default(),
-    }
+    function_call(function.name, args)
 }
 
 /// The function that coerces to the type `ty`, and the type modifier that
@@ -495,20 +485,26 @@ fn is_jsonb(source: CastSource) -> bool {
     }
 }
 
+/// The conversion of `operand` from `source` to `target`: a call of the
+/// function that `pg_cast` names for the cast when the frontend implements it,
+/// and `pg_cast(operand, source, target)` otherwise.
 fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> ast::Expr {
-    conversion_call_by_name(operand, source.name(), target.name())
+    match cast_proc_function(source, target) {
+        Some((prosrc, _)) => function_call(prosrc, vec![operand.clone()]),
+        None => conversion_call_by_name(operand, source.name(), target.name()),
+    }
 }
 
 fn conversion_call_by_name(operand: &ast::Expr, source: &str, target: &str) -> ast::Expr {
     let name = |name: &str| ast::Expr::Literal(ast::Literal::String(format!("'{name}'")));
-    let args = [operand.clone(), name(source), name(target)]
-        .into_iter()
-        .map(Box::new)
-        .collect();
+    function_call("pg_cast", vec![operand.clone(), name(source), name(target)])
+}
+
+fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     ast::Expr::FunctionCall {
-        name: ast::Name::exact("pg_cast".to_string()),
+        name: ast::Name::exact(name.to_string()),
         distinctness: None,
-        args,
+        args: args.into_iter().map(Box::new).collect(),
         order_by: vec![],
         within_group: vec![],
         filter_over: ast::FunctionTail {
@@ -671,6 +667,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
         "interval" => Interval,
+        "money" => Money,
         "json" => Json,
         "jsonb" => Jsonb,
         "float4" => Float4,
@@ -709,7 +706,7 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
         // FIXME(pg-catalog): An integer written in the statement and the result of a function have no registered type, and core types them INTEGER. They are read as int4, also when PostgreSQL types them bigint, so `count(*)::boolean` is accepted where PostgreSQL has no cast from bigint. The target type still checks its range. Result types from pg_proc, and a literal typed by its size, give the expression its real type.
         ("integer", Value) => Int4,
         ("bytea", _) => Bytea,
-        // FIXME(pg-catalog): A money column is REAL in the schema, and core names the result of a function that PostgreSQL types float8 or numeric REAL. Both are read as float8. Result types from pg_proc, and a registered money type, give them their real type.
+        // FIXME(pg-catalog): Core names the result of a function that PostgreSQL types float8 or numeric REAL, and a column of that type is read as float8. Result types from pg_proc give them their real type.
         ("real", Column | Value) => Float8,
         // A decimal literal, which core types NUMERIC.
         ("numeric", Value) => Numeric,
@@ -734,7 +731,7 @@ const ENGINE_RULE_TYPES: &[&str] = &[
     "regcollation",
 ];
 
-/// FIXME(pg-catalog): These are SQLite type names that the translator writes for PostgreSQL types `named_cast_type` cannot tell apart: an INTEGER column is a reg type or an array of oids, a CAST to INTEGER is a cast to one of those or to a serial type, a CAST to REAL is a cast to money, and BLOB is bytea. The engine casts them as it did before. Registered bytea and reg types, whose names reach the cast, replace this.
+/// FIXME(pg-catalog): These are SQLite type names that the translator writes for PostgreSQL types `named_cast_type` cannot tell apart: an INTEGER column is a reg type or an array of oids, a CAST to INTEGER is a cast to one of those or to a serial type, and BLOB is bytea. The engine casts them as it did before. Registered bytea and reg types, whose names reach the cast, replace this.
 /// Whether the lowercase `name`, written at `place`, is a SQLite type name
 /// that stands for a PostgreSQL type whose casts the engine decides.
 fn is_lowered_type_name(name: &str, place: NamePlace) -> bool {

@@ -60,6 +60,7 @@ macro_rules! procs {
 /// provariadic, proargtypes and prorettype.
 #[rustfmt::skip]
 pub(crate) const PROCS: &[Proc] = procs![
+    (377, "cash_cmp", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 23, "cash_cmp"),
     (384, "array_to_string", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[2277, 25, 25], 25, "array_to_text_null"),
     (395, "array_to_string", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[2277, 25], 25, "array_to_text"),
     (598, "abbrev", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "inet_abbrev"),
@@ -75,14 +76,38 @@ pub(crate) const PROCS: &[Proc] = procs![
     (699, "host", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "network_host"),
     (711, "family", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 23, "network_family"),
     (730, "text", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "network_show"),
+    (846, "cash_mul_flt4", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 700], 790, "cash_mul_flt4"),
+    (847, "cash_div_flt4", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 700], 790, "cash_div_flt4"),
+    (848, "flt4_mul_cash", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[700, 790], 790, "flt4_mul_cash"),
+    (849, "position", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 25], 23, "textpos"),
+    (862, "int4_mul_cash", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23, 790], 790, "int4_mul_cash"),
+    (863, "int2_mul_cash", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[21, 790], 790, "int2_mul_cash"),
+    (864, "cash_mul_int4", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 23], 790, "cash_mul_int4"),
+    (865, "cash_div_int4", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 23], 790, "cash_div_int4"),
+    (866, "cash_mul_int2", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 21], 790, "cash_mul_int2"),
+    (867, "cash_div_int2", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 21], 790, "cash_div_int2"),
     (870, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "lower"),
     (871, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "upper"),
     (877, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 23, 23], 25, "text_substr"),
     (883, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 23], 25, "text_substr_no_len"),
+    (888, "cash_eq", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 16, "cash_eq"),
+    (889, "cash_ne", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 16, "cash_ne"),
+    (890, "cash_lt", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 16, "cash_lt"),
+    (891, "cash_le", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 16, "cash_le"),
+    (892, "cash_gt", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 16, "cash_gt"),
+    (893, "cash_ge", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 16, "cash_ge"),
+    (894, "cash_pl", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 790, "cash_pl"),
+    (895, "cash_mi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 790, "cash_mi"),
+    (896, "cash_mul_flt8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 701], 790, "cash_mul_flt8"),
+    (897, "cash_div_flt8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 701], 790, "cash_div_flt8"),
+    (898, "cashlarger", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 790, "cashlarger"),
+    (899, "cashsmaller", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 790, "cashsmaller"),
+    (919, "flt8_mul_cash", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701, 790], 790, "flt8_mul_cash"),
     (927, "network_sub", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sub"),
     (928, "network_subeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_subeq"),
     (929, "network_sup", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sup"),
     (930, "network_supeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_supeq"),
+    (935, "cash_words", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790], 25, "cash_words"),
     (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25, "format_type"),
     (1158, "to_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 1184, "float8_timestamptz"),
     (1168, "interval_um", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 1186, "interval_um"),
@@ -122,6 +147,9 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "numeric_abs"),
     (1713, "length", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[17, 19], 23, "length_in_encoding"),
     (1715, "cidr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "inet_to_cidr"),
+    (1740, "numeric", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[23], 1700, "int4_numeric"),
+    (1742, "numeric", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[700], 1700, "float4_numeric"),
+    (1743, "numeric", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[701], 1700, "float8_numeric"),
     (1768, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1186, 25], 25, "interval_to_char"),
     (1770, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1184, 25], 25, "timestamptz_to_char"),
     (1772, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1700, 25], 25, "numeric_to_char"),
@@ -130,6 +158,8 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1775, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[700, 25], 25, "float4_to_char"),
     (1776, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[701, 25], 25, "float8_to_char"),
     (1778, "to_timestamp", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 25], 1184, "to_timestamp"),
+    (1781, "numeric", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "int8_numeric"),
+    (1782, "numeric", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[21], 1700, "int2_numeric"),
     (2005, "bytealike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "bytealike"),
     (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "byteanlike"),
     (2010, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "byteaoctetlen"),
@@ -155,6 +185,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2109, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 20, "aggregate_dummy"),
     (2110, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
     (2111, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
+    (2112, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[790], 790, "aggregate_dummy"),
     (2114, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
     (2115, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "aggregate_dummy"),
     (2116, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 23, "aggregate_dummy"),
@@ -163,6 +194,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2119, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
     (2120, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
     (2122, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1082], 1082, "aggregate_dummy"),
+    (2125, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[790], 790, "aggregate_dummy"),
     (2126, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1114], 1114, "aggregate_dummy"),
     (2127, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1184], 1184, "aggregate_dummy"),
     (2129, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "aggregate_dummy"),
@@ -174,6 +206,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2135, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
     (2136, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
     (2138, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1082], 1082, "aggregate_dummy"),
+    (2141, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[790], 790, "aggregate_dummy"),
     (2142, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1114], 1114, "aggregate_dummy"),
     (2143, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1184], 1184, "aggregate_dummy"),
     (2145, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "aggregate_dummy"),
@@ -188,9 +221,11 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2268, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[19, 25, 25], 16, "has_schema_privilege_name_name"),
     (2269, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[19, 26, 25], 16, "has_schema_privilege_name_id"),
     (2270, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 25, 25], 16, "has_schema_privilege_id_name"),
+    (2014, "position", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 23, "byteapos"),
     (2271, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 26, 25], 16, "has_schema_privilege_id_id"),
     (2272, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 25], 16, "has_schema_privilege_name"),
     (2273, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 25], 16, "has_schema_privilege_id"),
+    (2493, "cash_send", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790], 17, "cash_send"),
     (2507, "pg_get_indexdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 23, 16], 25, "pg_get_indexdef_ext"),
     (2508, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 16], 25, "pg_get_constraintdef_ext"),
     (2546, "interval_pl_date", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1082], 1114, "interval_pl_date"),
@@ -207,6 +242,10 @@ pub(crate) const PROCS: &[Proc] = procs![
     (3058, "concat", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[2276], 25, "text_concat"),
     (3059, "concat_ws", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_concat_ws"),
     (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23, "array_cardinality"),
+    (3344, "cash_mul_int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 20], 790, "cash_mul_int8"),
+    (3345, "cash_div_int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 20], 790, "cash_div_int8"),
+    (3399, "int8_mul_cash", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[20, 790], 790, "int8_mul_cash"),
+    (3449, "numeric", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3802], 1700, "jsonb_numeric"),
     (3461, "make_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1114, "make_timestamp"),
     (3462, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1184, "make_timestamptz"),
     (3463, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701, 25], 1184, "make_timestamptz_at_timezone"),
@@ -217,6 +256,11 @@ pub(crate) const PROCS: &[Proc] = procs![
     (3551, "network_overlap", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_overlap"),
     (3711, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3614], 23, "tsvector_length"),
     (3810, "pg_is_in_recovery", "f", false, true, false, "v", "s", 1.0, 0.0, 0, &[], 16, "pg_is_in_recovery"),
+    (3811, "money", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23], 790, "int4_cash"),
+    (3812, "money", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[20], 790, "int8_cash"),
+    (3822, "cash_div_cash", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[790, 790], 701, "cash_div_cash"),
+    (3823, "numeric", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[790], 1700, "cash_numeric"),
+    (3824, "money", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1700], 790, "numeric_cash"),
     (3848, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3831], 2283, "range_lower"),
     (3849, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3831], 2283, "range_upper"),
     (4063, "inet_merge", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 650, "inet_merge"),
@@ -308,8 +352,17 @@ const RESOLVED_SOURCES: &[&str] = &[
     "has_schema_privilege_id",
     "pg_get_indexdef",
     "pg_get_indexdef_ext",
+    "int4_numeric",
+    "float4_numeric",
+    "float8_numeric",
+    "int8_numeric",
+    "int2_numeric",
+    "jsonb_numeric",
+    "numeric",
 ];
 
+/// FIXME(pg-proc-only): Do not use this list. A function must not run by its
+/// name: it runs the function of the `prosrc` of a row of `pg_proc`.
 /// The functions that are found by their name and not by a row of `pg_proc`.
 /// Registering a function that is not in this list, and is not resolved, fails.
 /// Do not add a function: resolve it. Remove a function when it is resolved.
@@ -378,7 +431,6 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "network_sup",
     "network_supeq",
     "now",
-    "numeric",
     "pg_backend_pid",
     "pg_cast",
     "pg_encoding_to_char",
@@ -446,7 +498,11 @@ pub(crate) fn is_internal_name(name: &str) -> bool {
 /// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.
 pub(crate) fn is_resolved(name: &str) -> bool {
     let mut rows = PROCS.iter().filter(|proc| proc.name == name).peekable();
-    rows.peek().is_some() && rows.all(|proc| RESOLVED_SOURCES.contains(&proc.source))
+    rows.peek().is_some()
+        && rows.all(|proc| {
+            RESOLVED_SOURCES.contains(&proc.source)
+                || crate::proc_functions::proc_function(proc.source).is_some()
+        })
 }
 
 /// Whether the function `name` has a row in `PROCS` whose implementation is a

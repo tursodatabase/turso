@@ -451,7 +451,7 @@ pub(crate) fn operand_type_name(operand: &OperandType) -> String {
                 &turso_core::schema::type_key::display_name_of_key(&ty.name),
             )
         }
-        // FIXME(pg-catalog): The engine stores a float4, a float8, a money and a numeric without a type modifier as REAL, so a REAL value can be any of them. Core names this type real in its errors, which is the PostgreSQL name of float4, so this does too. A registered type for each of them gives the PostgreSQL name.
+        // FIXME(pg-catalog): The engine stores a float4, a float8 and a numeric without a type modifier as REAL, so a REAL value can be any of them. Core names this type real in its errors, which is the PostgreSQL name of float4, so this does too. A registered type for each of them gives the PostgreSQL name.
         OperandType::Engine {
             ty: EngineType::Real,
             array_dimensions,
@@ -1121,11 +1121,23 @@ fn operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
 
 /// The function of the row `row` when a function of the frontend runs it: the
 /// function that `oprcode` of the row names in PostgreSQL, if the frontend has
-/// one with that name, and the type `oprresult` of the row.
+/// one with that name, and the type `oprresult` of the row. The engine runs a
+/// comparison on the stored values, in the order of their type, so that an index
+/// serves it.
 fn row_function(row: &Operator) -> Option<OperatorFunction> {
     let operator = turso_pg_catalog::PgOperator::by_oid(u32::try_from(row.oid).ok()?)?;
-    let name = turso_pg_catalog::PgProc::by_oid(operator.oprcode)?.proname;
-    if !DateOperator::is_function(name) && !IntervalOperator::is_operator_function(name) {
+    let proc = turso_pg_catalog::PgProc::by_oid(operator.oprcode)?;
+    let is_builtin = !COMPARISONS.contains(&row.name)
+        && crate::proc_functions::proc_function(proc.prosrc).is_some();
+    let name = if is_builtin {
+        proc.prosrc
+    } else {
+        proc.proname
+    };
+    if !is_builtin
+        && !DateOperator::is_function(name)
+        && !IntervalOperator::is_operator_function(name)
+    {
         return None;
     }
     Some(OperatorFunction {
@@ -1525,7 +1537,7 @@ fn casts_implicitly(from: i64, to: i64) -> bool {
     IMPLICIT_CASTS.contains(&(from, to))
 }
 
-/// FIXME(pg-catalog): This hand-codes the rows of pg_cast with castcontext 'i' between the types of `CHECKED_TYPES`. A lookup in pg_cast replaces it, and `fits`, which takes the implicit casts to be every cast within a typcategory, uses the same lookup.
+/// FIXME(pg-catalog): This hand-codes the rows of pg_cast with castcontext 'i' between the types of `CHECKED_TYPES`. A lookup in pg_cast replaces it, and `implicitly_casts` uses the same lookup.
 const IMPLICIT_CASTS: [(i64, i64); 19] = [
     (TIME, INTERVAL),
     (DATE, TIMESTAMP),
@@ -1795,7 +1807,7 @@ fn check_operator(op: &str, types: &[Option<i64>], guesses: Guesses) -> Result<(
 /// operand finds no operator. Only the comparisons of json and jsonb are
 /// decided here, and `jsonb - x` in `jsonb_operator_choice`. text[] is listed
 /// for the row of `jsonb - text[]`.
-const CHECKED_TYPES: [i64; 33] = [
+const CHECKED_TYPES: [i64; 34] = [
     BOOL,
     BYTEA,
     CHAR,
@@ -1821,6 +1833,7 @@ const CHECKED_TYPES: [i64; 33] = [
     TIMESTAMP,
     TIMESTAMPTZ,
     INTERVAL,
+    MONEY,
     UUID,
     CIDR,
     INET,
@@ -1831,7 +1844,7 @@ const CHECKED_TYPES: [i64; 33] = [
     TEXT_ARRAY,
 ];
 
-/// FIXME(pg-catalog): This hand-codes the implicit casts of pg_cast, which is not filled yet: a type is taken to cast implicitly to every type of its typcategory. A lookup in a pg_cast table replaces this.
+/// FIXME(pg-catalog): This reads the implicit casts through `implicitly_casts`, which asks the rows of `casts.rs` and the hand-coded `IMPLICIT_CASTS`, not pg_cast itself. A lookup in a pg_cast table replaces both.
 /// FIXME(pg-catalog): The engine gives the type text to a uuid, json or jsonb value that a function returns. So an operand that the engine typed text is taken to be of any string, network or user-defined type, and only its comparisons are decided: those types have other operators in pg_operator that are not rows here. A registered text is exact. A type for each value, from pg_type, replaces this.
 /// Whether an operand of type `operand` may be given to an operator that
 /// takes `expected`. `None` is an operand that fits any type.
@@ -1858,7 +1871,7 @@ fn fits(operand: Option<i64>, expected: i64, text_is_a_guess: bool) -> bool {
         Some(CHAR) => implicitly_casts(CHAR, expected_oid),
         Some(operand) if expected_oid == CHAR => operand == CHAR,
         Some(operand) if expected == Some("U") => operand == expected_oid,
-        Some(operand) => pg_type_category(operand) == expected,
+        Some(operand) => implicitly_casts(operand, expected_oid),
     }
 }
 
@@ -2009,30 +2022,31 @@ fn implicitly_casts(from: i64, to: i64) -> bool {
 const COMPARISONS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
 
 const NONE: i64 = 0;
-const BOOL: i64 = 16;
-const BYTEA: i64 = 17;
+pub(crate) const BOOL: i64 = 16;
+pub(crate) const BYTEA: i64 = 17;
 const CHAR: i64 = 18;
 const INT8: i64 = 20;
 const INT2: i64 = 21;
-const INT4: i64 = 23;
+pub(crate) const INT4: i64 = 23;
 const NAME: i64 = 19;
-const TEXT: i64 = 25;
+pub(crate) const TEXT: i64 = 25;
 const OID: i64 = 26;
 const JSON: i64 = 114;
 const REGCLASS: i64 = 2205;
 const REGTYPE: i64 = 2206;
 const FLOAT4: i64 = 700;
-const FLOAT8: i64 = 701;
+pub(crate) const FLOAT8: i64 = 701;
 const CIDR: i64 = 650;
 const MACADDR8: i64 = 774;
 const MACADDR: i64 = 829;
+pub(crate) const MONEY: i64 = 790;
 const INET: i64 = 869;
 const DATE: i64 = 1082;
 const TIME: i64 = 1083;
 const TIMESTAMP: i64 = 1114;
 const TIMESTAMPTZ: i64 = 1184;
 const INTERVAL: i64 = 1186;
-const NUMERIC: i64 = 1700;
+pub(crate) const NUMERIC: i64 = 1700;
 const UUID: i64 = 2950;
 const JSONB: i64 = 3802;
 const BPCHAR: i64 = 1042;
@@ -2271,6 +2285,26 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1133, ">", FLOAT8, FLOAT4, BOOL, 1122, 1134, false, false),
     (1134, "<=", FLOAT8, FLOAT4, BOOL, 1125, 1133, false, false),
     (1135, ">=", FLOAT8, FLOAT4, BOOL, 1124, 1132, false, false),
+    (843, "*", MONEY, FLOAT4, MONEY, 845, 0, false, false),
+    (844, "/", MONEY, FLOAT4, MONEY, 0, 0, false, false),
+    (845, "*", FLOAT4, MONEY, MONEY, 843, 0, false, false),
+    (900, "=", MONEY, MONEY, BOOL, 900, 901, true, false),
+    (901, "<>", MONEY, MONEY, BOOL, 901, 900, false, false),
+    (902, "<", MONEY, MONEY, BOOL, 903, 905, false, false),
+    (903, ">", MONEY, MONEY, BOOL, 902, 904, false, false),
+    (904, "<=", MONEY, MONEY, BOOL, 905, 903, false, false),
+    (905, ">=", MONEY, MONEY, BOOL, 904, 902, false, false),
+    (906, "+", MONEY, MONEY, MONEY, 906, 0, false, false),
+    (907, "-", MONEY, MONEY, MONEY, 0, 0, false, false),
+    (908, "*", MONEY, FLOAT8, MONEY, 916, 0, false, false),
+    (909, "/", MONEY, FLOAT8, MONEY, 0, 0, false, false),
+    (912, "*", MONEY, INT4, MONEY, 917, 0, false, false),
+    (913, "/", MONEY, INT4, MONEY, 0, 0, false, false),
+    (914, "*", MONEY, INT2, MONEY, 918, 0, false, false),
+    (915, "/", MONEY, INT2, MONEY, 0, 0, false, false),
+    (916, "*", FLOAT8, MONEY, MONEY, 908, 0, false, false),
+    (917, "*", INT4, MONEY, MONEY, 912, 0, false, false),
+    (918, "*", INT2, MONEY, MONEY, 914, 0, false, false),
     (931, "<<", INET, INET, BOOL, 933, 0, false, false),
     (932, "<<=", INET, INET, BOOL, 934, 0, false, false),
     (933, ">>", INET, INET, BOOL, 931, 0, false, false),
@@ -2462,6 +2496,9 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (2638, "+", INT8, INET, INET, 2637, 0, false, false),
     (2639, "-", INET, INT8, INET, 0, 0, false, false),
     (2640, "-", INET, INET, INT8, 0, 0, false, false),
+    (3346, "*", MONEY, INT8, MONEY, 3349, 0, false, false),
+    (3347, "/", MONEY, INT8, MONEY, 0, 0, false, false),
+    (3349, "*", INT8, MONEY, MONEY, 3346, 0, false, false),
     (3362, "=", MACADDR8, MACADDR8, BOOL, 3362, 3363, true, true),
     (3363, "<>", MACADDR8, MACADDR8, BOOL, 3363, 3362, false, false),
     (3364, "<", MACADDR8, MACADDR8, BOOL, 3366, 3367, false, false),
@@ -2470,6 +2507,7 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (3367, ">=", MACADDR8, MACADDR8, BOOL, 3365, 3364, false, false),
     (3552, "&&", INET, INET, BOOL, 3552, 0, false, false),
     (3398, "-", JSONB, TEXT_ARRAY, JSONB, 0, 0, false, false),
+    (3825, "/", MONEY, MONEY, FLOAT8, 0, 0, false, false),
 ];
 
 #[cfg(test)]

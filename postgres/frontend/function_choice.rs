@@ -13,10 +13,12 @@ use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
-use crate::procs::PROCS;
+use crate::resolve::{can_coerce_type, PgCatalog};
 use turso_core::ast;
+use turso_core::dialect::CastContext as CoercionContext;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
+use turso_pg_catalog::{PgProc, PG_CAST, PG_PROC};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
 };
@@ -142,6 +144,9 @@ pub(crate) fn choose_function(
     if name == INTERVAL_SUM || name == INTERVAL_AVG {
         return Ok(cast_result("interval"));
     }
+    if let Some(choice) = crate::function_resolution::choose_renamed_aggregate(&name)? {
+        return Ok(choice);
+    }
     let args = args();
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
@@ -152,13 +157,10 @@ pub(crate) fn choose_function(
     if let Some(choice) = crate::function_resolution::choose(&name, &args)? {
         return Ok(choice);
     }
-    if PROCS.iter().any(|row| row.name == name) {
-        check_arguments_that_never_cast(&name, &args)?;
+    if let Some(choice) = crate::function_resolution::choose_aggregate(&name, &args, windowed)? {
+        return Ok(choice);
     }
-    // `numeric(numeric, int4)` gives a numeric.
-    if name == "numeric" && args.len() == 2 {
-        return Ok(cast_result("numeric"));
-    }
+    check_arguments_that_never_cast(&name, &args)?;
     if args.iter().any(|arg| casts_to_text(arg).is_some()) {
         if let Some(choice) = cast_to_text(&name, &args) {
             return Ok(choice);
@@ -255,6 +257,13 @@ pub(crate) fn choose_function(
         "min" | "max" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" => aggregate_of_floats(args, None),
         "coalesce" | "ifnull" | "greatest" | "least" => common_type_choice(&name, args)?,
+        // FIXME(pg-proc-only): Do not use this. The engine runs the call as a
+        // SQLite function on the stored form of the arguments, whatever their
+        // types are. PostgreSQL refuses most of these calls, and runs the others
+        // with other results (`round(2.5::float8)`, `greatest(NULL, 2)`). Every
+        // call must be resolved through pg_proc and run the function of the
+        // `prosrc` of its row. Do not add a rule, a name or a function that
+        // leaves a call here. This arm is to be removed.
         _ => FunctionChoice::LeftToTheEngine,
     })
 }
@@ -405,33 +414,30 @@ fn choose_numeric_call(
     })
 }
 
-const ANY: i64 = 2276;
-const ANYELEMENT: i64 = 2283;
-const ANYNONARRAY: i64 = 2776;
-
-/// FIXME(pg-catalog): `PROCS` has the rows of some functions only, so a call of another function is left to the engine, and a call of one of these is checked here for the arguments whose type has no implicit cast. A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces this.
-/// Fails with 42883 when a function that `PROCS` has takes no argument of the
-/// registered type that an operand has. A type of category U, such as uuid,
-/// has no implicit cast to another type, so only a row of its own type, or of
-/// a polymorphic type, takes it.
+/// FIXME(pg-catalog): This checks the arguments of a registered type, and no other argument. A lookup of every argument type in pg_proc, with the implicit casts of pg_cast, replaces it.
+/// Fails with 42883 when no function of `pg_proc` with this name and this
+/// number of arguments takes the registered type that an operand has, as
+/// `can_coerce_type` of parse_coerce.c decides: the parameter has the type of
+/// the operand, `pg_cast` has an implicit cast to its type, or it is a
+/// polymorphic type that the operand satisfies.
 fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<()> {
-    let oids: Vec<Option<i64>> = args.iter().map(oid_without_casts).collect();
+    let oids: Vec<Option<i64>> = args.iter().map(registered_oid).collect();
     if oids.iter().all(Option::is_none) {
         return Ok(());
     }
-    let mut same_arity = PROCS
+    let mut same_arity = PG_PROC
         .iter()
-        .filter(|row| row.name == name && row.arg_types.len() == args.len())
+        .filter(|row| row.proname == name && row.proargtypes.len() == args.len())
         .peekable();
     if same_arity.peek().is_none() {
         return Ok(());
     }
-    let takes_arguments = |row: &crate::procs::Proc| {
-        row.arg_types
+    let takes_arguments = |row: &PgProc| {
+        row.proargtypes
             .iter()
             .zip(&oids)
             .all(|(&expected, oid)| match oid {
-                Some(oid) => expected == *oid || matches!(expected, ANY | ANYELEMENT | ANYNONARRAY),
+                Some(oid) => takes_type(i64::from(expected), *oid),
                 None => true,
             })
     };
@@ -443,16 +449,38 @@ fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<(
     Err(undefined_function(name, &names))
 }
 
-/// The `oid` of the registered type of `arg` when the type has no implicit
-/// casts.
-fn oid_without_casts(arg: &OperandType) -> Option<i64> {
+/// Whether a parameter of the type `expected` takes an argument of the type
+/// `actual` without an explicit cast. A rule that `can_coerce_type` does not
+/// decide, such as `anyarray`, takes it.
+fn takes_type(expected: i64, actual: i64) -> bool {
+    can_coerce_type(
+        &PgCatalog,
+        &[actual],
+        &[expected],
+        CoercionContext::Implicit,
+    )
+    .unwrap_or(true)
+}
+
+/// The `oid` of the registered type of `arg` when the check applies to it: a
+/// type of category U, or a type with no implicit cast in `pg_cast`.
+fn registered_oid(arg: &OperandType) -> Option<i64> {
     let OperandType::Registered(ty) = arg else {
         return None;
     };
     if ty.array_dimensions > 0 {
         return None;
     }
-    pg_type_oid(&ty.name).filter(|&oid| pg_type_category(oid) == Some("U"))
+    pg_type_oid(&ty.name)
+        .filter(|&oid| pg_type_category(oid) == Some("U") || !has_implicit_cast(oid))
+}
+
+fn has_implicit_cast(oid: i64) -> bool {
+    PG_CAST.iter().any(|cast| {
+        i64::from(cast.castsource) == oid
+            && cast.casttarget != cast.castsource
+            && cast.castcontext == 'i'
+    })
 }
 
 /// The registered float type of an operand, as `float4` or `float8`.

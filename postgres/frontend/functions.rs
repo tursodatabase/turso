@@ -79,6 +79,9 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_number_format_functions(options);
     let options = crate::pg_type::register_interval_operator_functions(options);
     let options = crate::pg_type::register_interval_aggregates(options);
+    let options = crate::proc_functions::register_proc_functions(options);
+    let options = crate::proc_functions::register_proc_aggregates(options);
+    let options = crate::cast_functions::register_cast_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     let options = crate::text_functions::register_text_functions(options);
     let options = crate::pg_type::register_network_functions(options);
@@ -357,9 +360,13 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             crate::pg_type::varchar_length_coercion,
             args,
         )?,
-        "numeric"(FunctionArity::Exact(2), true) => match (args[0].get_value(), args[1].get_value().as_int()) {
-            (Value::Null, _) | (_, None) => Value::Null,
-            (value, Some(typmod)) => crate::pg_type::numeric_modifier_coercion(value, typmod)?,
+        "numeric"(FunctionArity::OneOf(&[1, 2]), true) => match args {
+            [value, typmod] => match (value.get_value(), typmod.get_value().as_int()) {
+                (Value::Null, _) | (_, None) => Value::Null,
+                (value, Some(typmod)) => crate::pg_type::numeric_modifier_coercion(value, typmod)?,
+            },
+            [value] => value.get_value().clone(),
+            _ => unreachable!("numeric takes one or two arguments"),
         },
         "bpchar"(FunctionArity::Exact(3), true) => crate::pg_type::length_coercion_function(
             crate::pg_type::bpchar_length_coercion,
@@ -495,6 +502,19 @@ pub(crate) fn resolved_function(
     deterministic: bool,
 ) -> ExternalFunc {
     native_scalar_function(name, arity, deterministic, not_resolved, false)
+}
+
+/// The function that a call of the name of a type runs when no row of
+/// `pg_proc` takes its argument: the resolver casts the argument to the type
+/// (`FuncDetailCode::Coercion`), and the function gives it back.
+pub(crate) fn type_call_function(name: &'static str, deterministic: bool) -> ExternalFunc {
+    native_scalar_function(
+        name,
+        FunctionArity::Exact(1),
+        deterministic,
+        |_, args| Ok(args[0].get_value().clone()),
+        false,
+    )
 }
 
 fn not_resolved(_: &ScalarFuncContext<'_>, _: &[Register]) -> Result<Value> {
@@ -2238,6 +2258,8 @@ enum JsonElement {
     Timestamptz,
     /// A JSON string with the interval as `1 day 02:00:00`.
     Interval,
+    /// A JSON string with the amount as `$1,234.56`.
+    Money,
     /// The value's text, as a JSON string.
     Text,
     /// The argument's type doesn't say: numbers are written as numbers, text as
@@ -2265,6 +2287,7 @@ impl JsonElement {
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::Timestamptz,
             "interval" => Self::Interval,
+            "money" => Self::Money,
             "anyarray" | "any" | "unknown" | "null" => Self::Unknown,
             _ => Self::Text,
         }
@@ -2379,6 +2402,9 @@ fn write_json_element(
                 LimboError::InternalError(format!("{micros} is not a timestamptz"))
             })?;
             write_json_string(&text, json)
+        }
+        (JsonElement::Money, Value::Numeric(Numeric::Integer(cents))) => {
+            write_json_string(&crate::pg_type::cash_out(*cents), json)
         }
         (JsonElement::Interval, Value::Blob(stored)) => {
             let interval = crate::pg_type::Interval::from_bytes(stored)

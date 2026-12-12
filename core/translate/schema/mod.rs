@@ -229,7 +229,7 @@ fn resolve_check_expr_type(
             }
         }
         ast::Expr::Unary(op, inner) => match op {
-            UnaryOperator::Negative | UnaryOperator::Positive => {
+            UnaryOperator::Negative | UnaryOperator::Positive | UnaryOperator::StripAffinity => {
                 let inner_ty = resolve_check_expr_type(inner, columns, resolver)?;
                 if !inner_ty.may_be_numeric() && inner_ty != CheckExprType::Null {
                     bail_parse_error!(

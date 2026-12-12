@@ -2,6 +2,7 @@
 
 mod acl;
 mod auth_members;
+mod cast_functions;
 mod cast_planning;
 mod casts;
 mod catalog;
@@ -28,6 +29,7 @@ mod operators;
 mod options;
 mod pg_type;
 mod policies;
+mod proc_functions;
 mod procs;
 mod resolve;
 mod role_keywords;
@@ -44,6 +46,7 @@ mod text_functions;
 mod typing;
 mod typing_hook;
 mod unnest;
+mod varlena;
 
 pub use catalog::{PostgresDialect, TypingMode};
 pub use copy::CopyTextEncoder;

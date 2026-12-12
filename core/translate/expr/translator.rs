@@ -3197,7 +3197,7 @@ fn translate_unary_expr(
         unreachable!("translate_unary_expr expects Expr::Unary");
     };
     match (op, expr.as_ref()) {
-        (UnaryOperator::Positive, expr) => {
+        (UnaryOperator::Positive | UnaryOperator::StripAffinity, expr) => {
             translate_expr(program, referenced_tables, expr, target_register, resolver)
         }
         (UnaryOperator::Negative, ast::Expr::Literal(ast::Literal::Numeric(numeric_value))) => {
@@ -3306,6 +3306,7 @@ fn translate_parameter_expr(
         }
         ast::ParameterKind::Anonymous
         | ast::ParameterKind::Numbered
+        | ast::ParameterKind::Declared(_)
         | ast::ParameterKind::Named(_) => {
             let index = program.register_parameter(parameter);
             program.emit_insn(Insn::Variable {
@@ -3463,15 +3464,17 @@ fn translate_typed_call(
     // The typer types all nodes of an expression or none. An untyped argument
     // means a rewrite broke that. A register holds a value that a statement
     // assigns to a column. Its type is the dialect type of the expression that
-    // computed the value (dialect_assignment_cast).
+    // computed the value (dialect_assignment_cast). A parameter has the type
+    // that the dialect declared for it.
     turso_assert!(
-        args.iter().all(|arg| matches!(
-            arg.as_ref(),
+        args.iter().all(|arg| match arg.as_ref() {
             ast::Expr::TypedConst { .. }
-                | ast::Expr::TypedCall { .. }
-                | ast::Expr::Column { .. }
-                | ast::Expr::Register { .. }
-        )),
+            | ast::Expr::TypedCall { .. }
+            | ast::Expr::Column { .. }
+            | ast::Expr::Register { .. } => true,
+            ast::Expr::Parameter(parameter) => parameter.custom_type().is_some(),
+            _ => false,
+        }),
         "a typed call has an untyped argument"
     );
     let func = resolver.resolve_function_id(function, args.len())?;

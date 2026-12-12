@@ -1005,11 +1005,34 @@ fn bind_portal_parameters(
     )?;
     let connection = stmt.connection().clone();
     for (i, (bytes, binary)) in portal.parameters.iter().zip(binary).enumerate() {
+        // Portal parameter i corresponds to PostgreSQL $N where N = i + 1.
+        // Look up the internal index that the bytecode compiler assigned to $N.
+        let pg_param_name = format!("${}", i + 1);
+        let idx = stmt
+            .parameter_index(&pg_param_name)
+            .unwrap_or_else(|| NonZero::new(i + 1).expect("parameter index must be non-zero"));
         let declared = portal.statement.parameter_types.get(i);
         let value = match bytes {
             None => Value::Null,
             Some(bytes) => {
                 let pg_type = declared.and_then(|t| t.as_ref()).unwrap_or(&Type::UNKNOWN);
+                // A parameter that the client sent without a type has the type
+                // that the statement gives it, as PostgreSQL's parse analysis
+                // does, and its text is read with the INPUT of that type when
+                // it is bound.
+                let is_typed_by_the_statement = *pg_type == Type::UNKNOWN
+                    && !binary
+                    && stmt.parameters().declared_type(idx).is_some();
+                if is_typed_by_the_statement {
+                    let text = std::str::from_utf8(bytes).map_err(|e| {
+                        PgWireError::UserError(Box::new(error_info(&format!(
+                            "invalid UTF-8 in parameter: {e}"
+                        ))))
+                    })?;
+                    stmt.bind_at(idx, Value::from_text(text.to_owned()))
+                        .map_err(pg_error)?;
+                    continue;
+                }
                 if binary {
                     binary_parameter_value(bytes, pg_type, i + 1, &connection)?
                 } else {
@@ -1017,16 +1040,10 @@ fn bind_portal_parameters(
                 }
             }
         };
-        // Portal parameter i corresponds to PostgreSQL $N where N = i + 1.
-        // Look up the internal index that the bytecode compiler assigned to $N.
-        let pg_param_name = format!("${}", i + 1);
-        let idx = stmt
-            .parameter_index(&pg_param_name)
-            .unwrap_or_else(|| NonZero::new(i + 1).expect("parameter index must be non-zero"));
         // Ignore bind errors: parameter index mismatches or value coercion
         // failures surface as wire-protocol errors during the subsequent
         // execute, with a more useful message than a generic Bind failure.
-        let _ = stmt.bind_at(idx, value);
+        let _ = stmt.bind_stored_value_at(idx, value);
     }
     Ok(())
 }
@@ -1243,6 +1260,7 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "TIMESTAMP" => Type::TIMESTAMP,
         "TIMESTAMPTZ" => Type::TIMESTAMPTZ,
         "INTERVAL" => Type::INTERVAL,
+        "MONEY" => Type::MONEY,
         "INET" => Type::INET,
         "CIDR" => Type::CIDR,
         "MACADDR" => Type::MACADDR,
@@ -1924,6 +1942,92 @@ mod tests {
                 Value::from_text("2020-01-01 00:00:00"),
                 Value::from_text("x")
             ]]
+        );
+    }
+
+    /// A money column and a cast to money are announced as money, not as the
+    /// integer that stores them.
+    #[test]
+    fn money_columns_and_casts_are_announced_as_money() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE m (v money)").unwrap();
+        for sql in [
+            "SELECT v FROM m",
+            "SELECT '2'::money",
+            "SELECT v + v FROM m",
+        ] {
+            let stmt = conn.prepare(sql).unwrap();
+            assert_eq!(resolve_pg_type_for_column(&stmt, 0), Type::MONEY, "{sql}");
+        }
+    }
+
+    /// An untyped parameter next to a money operand, or cast to money, has the
+    /// type money, so its text is read as money: '7' and '7.00' both mean $7.00.
+    #[test]
+    fn untyped_parameter_of_a_money_operator_or_cast_is_read_as_money() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE m (v money)").unwrap();
+        conn.execute("INSERT INTO m VALUES ('7'), ('9')").unwrap();
+        let bind = |sql: &str, text: &str| {
+            let mut portal = Portal::<String>::default();
+            portal.statement = Arc::new(StoredStatement::new(
+                String::new(),
+                String::new(),
+                vec![None],
+            ));
+            portal.parameters = vec![Some(text.as_bytes().to_vec().into())];
+            let mut stmt = conn.prepare(sql).unwrap();
+            bind_portal_parameters(&mut stmt, &portal).unwrap();
+            stmt.run_collect_rows().unwrap()
+        };
+        for text in ["7", "7.00"] {
+            for (sql, count) in [
+                ("SELECT count(*) FROM m WHERE v = $1", 1),
+                ("SELECT count(*) FROM m WHERE $1 = v", 1),
+                ("SELECT count(*) FROM m WHERE v < $1", 0),
+                ("SELECT count(*) FROM m WHERE v > $1", 1),
+                ("SELECT count(*) FROM m WHERE v = $1::money", 1),
+            ] {
+                assert_eq!(bind(sql, text), [[Value::from_i64(count)]], "{sql} {text}");
+            }
+        }
+        assert_eq!(
+            bind("SELECT ($1::money)::text", "5"),
+            [[Value::from_text("$5.00")]]
+        );
+        assert_eq!(
+            bind("SELECT (v + $1)::text FROM m ORDER BY v LIMIT 1", "1.50"),
+            [[Value::from_text("$8.50")]]
+        );
+        bind("UPDATE m SET v = '1' WHERE v = $1", "7.00");
+        assert_eq!(
+            bind("SELECT v::text FROM m ORDER BY v", "x"),
+            [[Value::from_text("$1.00")], [Value::from_text("$9.00")]]
+        );
+    }
+
+    /// A parameter that no operator or cast gives a type keeps the guess from
+    /// its text, as in a boolean context, a list, or a subscript.
+    #[test]
+    fn untyped_parameter_without_a_type_from_its_context_is_guessed() {
+        let conn = memory_connection();
+        let bind = |sql: &str, text: &str| {
+            let mut portal = Portal::<String>::default();
+            portal.statement = Arc::new(StoredStatement::new(
+                String::new(),
+                String::new(),
+                vec![None],
+            ));
+            portal.parameters = vec![Some(text.as_bytes().to_vec().into())];
+            let mut stmt = conn.prepare(sql).unwrap();
+            bind_portal_parameters(&mut stmt, &portal).unwrap();
+            stmt.run_collect_rows().unwrap()
+        };
+        assert_eq!(bind("SELECT $1 AND true", "true"), [[Value::from_i64(1)]]);
+        assert_eq!(bind("SELECT $1 IN (1, 2)", "2"), [[Value::from_i64(1)]]);
+        assert_eq!(
+            bind("SELECT (ARRAY[1, 2, 3])[$1]", "2"),
+            [[Value::from_i64(2)]]
         );
     }
 
@@ -2751,6 +2855,7 @@ mod tests {
         assert_eq!(sqlite_type_to_pg_type("DATE"), Type::DATE);
         assert_eq!(sqlite_type_to_pg_type("JSON"), Type::JSON);
         assert_eq!(sqlite_type_to_pg_type("JSONB"), Type::JSONB);
+        assert_eq!(sqlite_type_to_pg_type("MONEY"), Type::MONEY);
         assert_eq!(sqlite_type_to_pg_type("UUID"), Type::UUID);
         // Unknown types map to TEXT
         assert_eq!(sqlite_type_to_pg_type("UNKNOWN"), Type::TEXT);

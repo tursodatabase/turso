@@ -87,6 +87,9 @@ pub fn common_type(inputs: &[DialectType], catalog: &dyn Catalog) -> Option<Dial
     Some(type_of_oid(common.0))
 }
 
+/// A typed expression and its type.
+type Typed = (ast::Expr, DialectType);
+
 struct Typer<'a> {
     catalog: &'a dyn Catalog,
     context: &'a dyn TypingContext,
@@ -112,10 +115,15 @@ impl Typer<'_> {
             }
             // PostgreSQL has no node for parentheses.
             ast::Expr::Parenthesized(items) if items.len() == 1 => self.typed(&items[0]),
+            ast::Expr::Parameter(parameter) => {
+                let ty = parameter
+                    .custom_type()
+                    .ok_or(Unsupported::Node("Parameter"))?;
+                Ok((expr.clone(), self.named_type(ty)?))
+            }
             ast::Expr::Binary(left, op, right) => {
                 let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
-                let left = self.typed(left)?;
-                let right = self.typed(right)?;
+                let (left, right) = self.operands(left, right)?;
                 self.operator(name, Some(left), right)
             }
             ast::Expr::Unary(op, operand) => {
@@ -128,12 +136,64 @@ impl Typer<'_> {
                 type_name: Some(type_name),
             } => {
                 let target = self.named_type(type_name)?;
+                if is_unknown(operand) {
+                    return self.declare(operand, target);
+                }
                 let operand = self.typed(operand)?;
                 self.cast(operand, target)
             }
             ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into())),
             _ => Err(Unsupported::Node(expr.into())),
         }
+    }
+
+    /// The two operands of a binary operator. An operand that is a parameter
+    /// of unknown type is assumed to have the type of the other operand, as
+    /// binary_oper_exact in parse_oper.c does. The operator lookup that
+    /// follows decides whether PostgreSQL accepts the assumption.
+    fn operands(&self, left: &ast::Expr, right: &ast::Expr) -> Result<(Typed, Typed), Unsupported> {
+        match (is_unknown(left), is_unknown(right)) {
+            (false, false) => Ok((self.typed(left)?, self.typed(right)?)),
+            (true, false) => {
+                let right = self.typed(right)?;
+                Ok((self.declare(left, right.1)?, right))
+            }
+            (false, true) => {
+                let left = self.typed(left)?;
+                Ok((left.clone(), self.declare(right, left.1)?))
+            }
+            (true, true) => Err(Unsupported::Node("Parameter")),
+        }
+    }
+
+    /// The parameter `expr`, of unknown type, as a parameter of type `ty`
+    /// (coerce_type in parse_coerce.c gives the type to a Param of unknown
+    /// type, and the text of its value is read with the input function of the
+    /// type).
+    fn declare(
+        &self,
+        expr: &ast::Expr,
+        ty: DialectType,
+    ) -> Result<(ast::Expr, DialectType), Unsupported> {
+        let ast::Expr::Parameter(parameter) = expr else {
+            unreachable!("is_unknown is true for a parameter only")
+        };
+        if ty.modifier != TypeMod::NONE {
+            return Err(Unsupported::TypeName);
+        }
+        let name = self
+            .catalog
+            .type_name(ty.id.0)
+            .ok_or(Unsupported::TypeName)?;
+        let declared = ast::Type {
+            name,
+            size: None,
+            array_dimensions: 0,
+        };
+        Ok((
+            ast::Expr::Parameter(ast::Parameter::declared(parameter.index, declared)),
+            ty,
+        ))
     }
 
     /// The operator `name` whose operand types match exactly (binary_oper_exact
@@ -191,6 +251,11 @@ impl Typer<'_> {
     fn builtin(&self, name: &str) -> Result<DialectType, Unsupported> {
         type_named(name, self.catalog).ok_or(Unsupported::TypeName)
     }
+}
+
+/// Whether `expr` is a parameter that has no type yet.
+fn is_unknown(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Parameter(parameter) if parameter.has_no_type_yet())
 }
 
 /// The type named `name` (without a modifier), as `catalog` finds it.
@@ -313,7 +378,7 @@ fn prefix_operator_name(op: &ast::UnaryOperator) -> Option<&'static str> {
         ast::UnaryOperator::Negative => Some("-"),
         ast::UnaryOperator::Positive => Some("+"),
         ast::UnaryOperator::BitwiseNot => Some("~"),
-        ast::UnaryOperator::Not => None,
+        ast::UnaryOperator::Not | ast::UnaryOperator::StripAffinity => None,
     }
 }
 

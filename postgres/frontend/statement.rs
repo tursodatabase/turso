@@ -478,8 +478,39 @@ impl Statement {
         self.inner.get_connection()
     }
 
+    /// Binds `value` to the parameter `index`. A parameter that the typer gave
+    /// a type takes a value of that type, as PostgreSQL reads the text of a
+    /// parameter at Bind with the input function of its type, so a value that
+    /// is not of the type is converted as a cast to the type converts it.
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        let value = self.value_of_declared_type(index, value)?;
         self.inner.bind_at(index, value).map_err(Into::into)
+    }
+
+    /// Binds `value`, which already is the stored form of the type of the
+    /// parameter, as the server reads the text of a parameter that the client
+    /// declared a type for.
+    pub fn bind_stored_value_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        self.inner.bind_at(index, value).map_err(Into::into)
+    }
+
+    fn value_of_declared_type(&self, index: NonZero<usize>, value: Value) -> Result<Value> {
+        use crate::casts::{convert, CastType};
+        let Some(target) = self
+            .inner
+            .parameters()
+            .declared_type(index)
+            .and_then(|ty| CastType::from_name(&ty.name.to_ascii_lowercase()))
+        else {
+            return Ok(value);
+        };
+        let source = match &value {
+            Value::Text(_) => CastType::Text,
+            Value::Numeric(turso_core::Numeric::Integer(_)) => CastType::Int8,
+            Value::Numeric(turso_core::Numeric::Float(_)) => CastType::Float8,
+            _ => return Ok(value),
+        };
+        Ok(convert(self.connection(), &value, source, target)?)
     }
 
     pub fn run_ignore_rows(&mut self) -> Result<()> {

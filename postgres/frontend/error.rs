@@ -81,6 +81,11 @@ pub fn not_supported(what: impl std::fmt::Display) -> LimboError {
     )
 }
 
+/// The error of a division by zero, which PostgreSQL raises with SQLSTATE 22012.
+pub(crate) fn division_by_zero() -> LimboError {
+    sqlstate_error(SQLSTATE_DIVISION_BY_ZERO, "division by zero", None)
+}
+
 /// Like `sqlstate_error`, with the HINT `hint`: how to get the same result in
 /// a way that tursopg supports.
 pub fn sqlstate_error_with_hint(

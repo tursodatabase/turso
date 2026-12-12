@@ -39,6 +39,8 @@ pub struct Parameters {
     /// Index -> name for indices whose slot is a `Named` parameter. Lets us
     /// distinguish `Named` from `Indexed` slots (and recover the name) in O(1).
     index_to_name: HashMap<NonZero<usize>, String>,
+    /// Index -> the type that the translator declared for the parameter.
+    declared: HashMap<NonZero<usize>, crate::ast::Type>,
 }
 
 impl Default for Parameters {
@@ -55,6 +57,7 @@ impl Parameters {
             present: HashMap::default(),
             name_to_index: HashMap::default(),
             index_to_name: HashMap::default(),
+            declared: HashMap::default(),
         }
     }
 
@@ -100,6 +103,17 @@ impl Parameters {
             .copied()
             .unwrap_or(false)
             .then_some(index)
+    }
+
+    /// Records the type that the translator declared for the parameter at
+    /// `index`.
+    pub fn declare(&mut self, index: NonZero<usize>, ty: crate::ast::Type) {
+        self.declared.insert(index, ty);
+    }
+
+    /// The type that the translator declared for the parameter at `index`.
+    pub fn declared_type(&self, index: NonZero<usize>) -> Option<&crate::ast::Type> {
+        self.declared.get(&index)
     }
 
     pub fn next_index(&self) -> NonZero<usize> {

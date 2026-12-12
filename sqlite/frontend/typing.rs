@@ -26,7 +26,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Boolean),
             ast::UnaryOperator::BitwiseNot => ExprType::Builtin(BuiltinType::Integer),
             ast::UnaryOperator::Negative => negated_type(typer.type_of(inner)),
-            ast::UnaryOperator::Positive => {
+            ast::UnaryOperator::Positive | ast::UnaryOperator::StripAffinity => {
                 unreachable!("without_wrappers looks through unary +")
             }
         },

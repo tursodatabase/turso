@@ -1,0 +1,219 @@
+@database :memory:
+
+test money-of-int4 {
+    SELECT "money"(5), pg_catalog.money(-5);
+}
+expect {
+    $5.00|-$5.00
+}
+
+test money-of-int8 {
+    SELECT pg_catalog.money(5::int8), pg_catalog.money(92233720368547758::int8);
+}
+expect {
+    $5.00|$92,233,720,368,547,758.00
+}
+
+test money-of-int8-overflow {
+    SELECT pg_catalog.money(92233720368547759::int8);
+}
+@sqlstate 22003
+expect error {
+    bigint out of range
+}
+
+test money-of-int2-uses-the-implicit-cast-to-int4 {
+    SELECT pg_catalog.money(5::int2);
+}
+@sqlstate 42725
+expect error {}
+
+test money-of-numeric {
+    SELECT pg_catalog.money(1.5), pg_catalog.money(0.005), pg_catalog.money(-0.005::numeric);
+}
+expect {
+    $1.50|$0.01|-$0.01
+}
+
+test money-of-numeric-nan {
+    SELECT pg_catalog.money('NaN'::numeric);
+}
+@sqlstate 0A000
+expect error {
+    cannot convert NaN to bigint
+}
+
+test money-of-float8-is-refused {
+    SELECT pg_catalog.money(1.5::float8);
+}
+@sqlstate 42883
+expect error {}
+
+test money-of-float4-is-refused {
+    SELECT pg_catalog.money(1.5::float4);
+}
+@sqlstate 42883
+expect error {}
+
+test money-of-text-is-refused {
+    SELECT pg_catalog.money('5'::text);
+}
+expect {
+    $5.00
+}
+
+test money-of-a-string-literal {
+    SELECT pg_catalog.money('5');
+}
+expect {
+    $5.00
+}
+
+test money-of-null {
+    SELECT pg_catalog.money(NULL::int4), pg_catalog.money(NULL::numeric);
+}
+expect {
+    |
+}
+
+test money-of-a-column {
+    CREATE TABLE t (i int, n numeric(10, 2));
+    INSERT INTO t VALUES (3, 1.25);
+    SELECT pg_catalog.money(i), pg_catalog.money(n) FROM t;
+}
+expect {
+    $3.00|$1.25
+}
+
+test money-with-two-arguments-is-refused {
+    SELECT pg_catalog.money(1, 2);
+}
+@sqlstate 42883
+expect error {}
+
+test money-of-money-is-refused {
+    SELECT pg_catalog.money('1'::money);
+}
+expect {
+    $1.00
+}
+
+test numeric-of-money {
+    SELECT pg_catalog.numeric('12.34'::money), pg_catalog.numeric('-0.05'::money);
+}
+expect {
+    12.34|-0.05
+}
+
+test numeric-of-money-arithmetic {
+    SELECT pg_catalog.numeric('1.5'::money) * 3;
+}
+expect {
+    4.50
+}
+
+test numeric-of-int2 {
+    SELECT pg_catalog.numeric(5::int2), pg_catalog.numeric(-5::int2);
+}
+expect {
+    5|-5
+}
+
+test numeric-of-int4 {
+    SELECT pg_catalog.numeric(5), pg_catalog.numeric(2147483647);
+}
+expect {
+    5|2147483647
+}
+
+test numeric-of-int8 {
+    SELECT pg_catalog.numeric(5::int8), pg_catalog.numeric(9223372036854775807::int8);
+}
+expect {
+    5|9223372036854775807
+}
+
+test numeric-of-float4 {
+    SELECT pg_catalog.numeric(1.5::float4), pg_catalog.numeric(0.1::float4);
+}
+expect {
+    1.5|0.1
+}
+
+test numeric-of-float8 {
+    SELECT pg_catalog.numeric(1.5::float8), pg_catalog.numeric(0.1::float8);
+}
+expect {
+    1.5|0.1
+}
+
+test numeric-of-float8-nan {
+    SELECT pg_catalog.numeric('NaN'::float8);
+}
+expect {
+    NaN
+}
+
+test numeric-of-jsonb {
+    SELECT pg_catalog.numeric('12.5'::jsonb);
+}
+expect {
+    12.5
+}
+
+test numeric-of-jsonb-string-is-refused {
+    SELECT pg_catalog.numeric('"a"'::jsonb);
+}
+@sqlstate 22023
+expect error {
+    cannot cast jsonb string to type numeric
+}
+
+test numeric-of-text-is-refused {
+    SELECT pg_catalog.numeric('1'::text);
+}
+expect {
+    1
+}
+
+test numeric-of-a-string-literal-is-ambiguous {
+    SELECT pg_catalog.numeric('1');
+}
+expect {
+    1
+}
+
+test numeric-of-null {
+    SELECT pg_catalog.numeric(NULL::int4), pg_catalog.numeric(NULL::money);
+}
+expect {
+    |
+}
+
+test numeric-of-a-column {
+    CREATE TABLE t (i int, f float8);
+    INSERT INTO t VALUES (3, 1.5);
+    SELECT pg_catalog.numeric(i), pg_catalog.numeric(f) FROM t;
+}
+expect {
+    3|1.5
+}
+
+test to-char-of-money-is-refused {
+    SELECT to_char('1.5'::money, '999.99');
+}
+@sqlstate 42883
+expect error {}
+
+test to-char-of-money-and-text-is-refused {
+    SELECT to_char('1.5'::money, 'x'::text);
+}
+@sqlstate 42883
+expect error {}
+
+test to-char-of-money-as-numeric {
+    SELECT trim(to_char('1.5'::money::numeric, '999.99')), to_char('-1234.5'::money::numeric, 'FM9,999.00');
+}
+expect {
+    1.50|-1,234.50
+}
