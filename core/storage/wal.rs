@@ -485,6 +485,9 @@ struct WalCommitState {
 enum CoordinationCheckpointGuardKind {
     Read0,
     Writer,
+    /// Checkpoint and writer locks without read mark 0, for a FULL checkpoint with nothing to
+    /// backfill: readers on the database file are not in its way.
+    WriterOnly,
 }
 
 /// Coordination operations that back the WAL's authoritative state.
@@ -567,6 +570,10 @@ trait WalCoordination: Debug + Send + Sync {
         mode: CheckpointMode,
     ) -> Result<CoordinationCheckpointGuardKind>;
 
+    /// Take the checkpoint and writer locks without read mark 0, like SQLite does for a FULL
+    /// checkpoint with no frames to backfill.
+    fn acquire_writer_only_checkpoint_guard(&self) -> Result<CoordinationCheckpointGuardKind>;
+
     /// Acquire the remaining checkpoint-related locks for VACUUM when the
     /// caller already owns the raw process-local checkpoint lock.
     ///
@@ -585,6 +592,10 @@ trait WalCoordination: Debug + Send + Sync {
 
     /// Lowest read-mark frame any reader is currently pinned at, or `None` if none. Read-only.
     fn min_pinned_read_frame(&self) -> Option<u64>;
+
+    /// Take the exclusive read marks 1..4 that a restart needs, or fail with `Busy` while a
+    /// reader holds one (in any process). Changes nothing else; `end_restart` releases them.
+    fn lock_restart_readers(&self) -> Result<()>;
 
     /// Begin a restart while the caller holds the required external checkpoint/write guards.
     fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot>;
@@ -1166,6 +1177,18 @@ impl WalCoordination for InProcessWalCoordination {
         }
     }
 
+    fn acquire_writer_only_checkpoint_guard(&self) -> Result<CoordinationCheckpointGuardKind> {
+        if !self.try_checkpoint_lock() {
+            return Err(LimboError::Busy);
+        }
+        if !self.try_write_lock() {
+            self.unlock_checkpoint_lock();
+            tracing::trace!("CheckpointGuard: write lock failed (writer only), Busy");
+            return Err(LimboError::Busy);
+        }
+        Ok(CoordinationCheckpointGuardKind::WriterOnly)
+    }
+
     fn acquire_vacuum_checkpoint_guard_from_held_lock(
         &self,
     ) -> Result<CoordinationCheckpointGuardKind> {
@@ -1192,6 +1215,10 @@ impl WalCoordination for InProcessWalCoordination {
             }
             CoordinationCheckpointGuardKind::Read0 => {
                 self.unlock_read_mark(0);
+                self.unlock_checkpoint_lock();
+            }
+            CoordinationCheckpointGuardKind::WriterOnly => {
+                self.unlock_write_lock();
                 self.unlock_checkpoint_lock();
             }
         }
@@ -1227,7 +1254,7 @@ impl WalCoordination for InProcessWalCoordination {
         self.min_pinned_read_frame_inner()
     }
 
-    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+    fn lock_restart_readers(&self) -> Result<()> {
         for idx in 1..5 {
             if !self.try_read_mark_exclusive(idx) {
                 for j in 1..idx {
@@ -1235,6 +1262,13 @@ impl WalCoordination for InProcessWalCoordination {
                 }
                 return Err(LimboError::Busy);
             }
+        }
+        Ok(())
+    }
+
+    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+        self.lock_restart_readers()?;
+        for idx in 1..5 {
             self.set_read_mark_value_exclusive(idx, READMARK_NOT_USED);
         }
         let mut shared = self.shared.write();
@@ -2265,6 +2299,28 @@ impl WalCoordination for ShmWalCoordination {
         }
     }
 
+    fn acquire_writer_only_checkpoint_guard(&self) -> Result<CoordinationCheckpointGuardKind> {
+        if !self.authority.try_acquire_checkpoint(self.owner) {
+            return Err(LimboError::Busy);
+        }
+        if !self.authority.try_acquire_writer(self.owner) {
+            self.authority.release_checkpoint(self.owner);
+            return Err(LimboError::Busy);
+        }
+        if !self.fallback.try_checkpoint_lock() {
+            self.authority.release_writer(self.owner);
+            self.authority.release_checkpoint(self.owner);
+            return Err(LimboError::Busy);
+        }
+        if !self.fallback.try_write_lock() {
+            self.fallback.unlock_checkpoint_lock();
+            self.authority.release_writer(self.owner);
+            self.authority.release_checkpoint(self.owner);
+            return Err(LimboError::Busy);
+        }
+        Ok(CoordinationCheckpointGuardKind::WriterOnly)
+    }
+
     fn acquire_vacuum_checkpoint_guard_from_held_lock(
         &self,
     ) -> Result<CoordinationCheckpointGuardKind> {
@@ -2305,6 +2361,12 @@ impl WalCoordination for ShmWalCoordination {
             CoordinationCheckpointGuardKind::Read0 => {
                 self.fallback.unlock_read_mark(0);
                 self.fallback.unlock_checkpoint_lock();
+                self.authority.release_checkpoint(self.owner);
+            }
+            CoordinationCheckpointGuardKind::WriterOnly => {
+                self.fallback.unlock_write_lock();
+                self.fallback.unlock_checkpoint_lock();
+                self.authority.release_writer(self.owner);
                 self.authority.release_checkpoint(self.owner);
             }
         }
@@ -2375,26 +2437,22 @@ impl WalCoordination for ShmWalCoordination {
         id = "restart_ignores_db_file_readers",
         parent = "wal_protocol_correctness"
     )]
-    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
-        for idx in 1..5 {
-            if !self.fallback.try_read_mark_exclusive(idx) {
-                for held_idx in 1..idx {
-                    self.fallback.unlock_read_mark(held_idx);
-                }
-                return Err(LimboError::Busy);
-            }
-        }
+    fn lock_restart_readers(&self) -> Result<()> {
+        self.fallback.lock_restart_readers()?;
         // In multi-process mode, readers register with the authority (tshm shared
         // memory), not with fallback OFD byte-range locks. We must also check for
         // active cross-process readers before proceeding with the WAL restart,
         // otherwise we reset the shared WAL state while another process still has
         // an active read transaction that reads from the WAL, leading to data loss.
         if self.authority.min_active_reader_frame().is_some() {
-            for idx in 1..5 {
-                self.fallback.unlock_read_mark(idx);
-            }
+            self.fallback.end_restart();
             return Err(LimboError::Busy);
         }
+        Ok(())
+    }
+
+    fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
+        self.lock_restart_readers()?;
         Ok(self.restart_snapshot_from_authority(self.authority.snapshot(), io))
     }
 
@@ -3211,6 +3269,10 @@ enum CheckpointLocks {
     Read0 {
         coordination: Arc<dyn WalCoordination>,
     },
+    /// Writer lock without read mark 0, see [CoordinationCheckpointGuardKind::WriterOnly].
+    WriterOnly {
+        coordination: Arc<dyn WalCoordination>,
+    },
 }
 
 /// CheckpointLockSource says whether the checkpoint state machine should acquire checkpoint_lock
@@ -3227,16 +3289,29 @@ pub(crate) enum CheckpointLockSource {
 /// The exclusive CHECKPOINTER lock.
 /// The exclusive WRITER lock (FULL, RESTART and TRUNCATE only).
 /// Exclusive lock on read-mark slots 1-N. These are immediately released after being taken.
-/// Exclusive lock on read-mark 0.
+/// Exclusive lock on read-mark 0 (not for a FULL checkpoint with nothing to backfill).
 /// Exclusive lock on read-mark slots 1-N again. These are immediately released after being taken (RESTART and TRUNCATE only).
 /// All of the above use blocking locks.
 impl CheckpointLocks {
     fn new(coordination: Arc<dyn WalCoordination>, mode: CheckpointMode) -> Result<Self> {
         let guard = coordination.acquire_checkpoint_guard(mode)?;
-        Ok(match guard {
+        Ok(Self::from_kind(coordination, guard))
+    }
+
+    fn new_writer_only(coordination: Arc<dyn WalCoordination>) -> Result<Self> {
+        let guard = coordination.acquire_writer_only_checkpoint_guard()?;
+        Ok(Self::from_kind(coordination, guard))
+    }
+
+    fn from_kind(
+        coordination: Arc<dyn WalCoordination>,
+        guard: CoordinationCheckpointGuardKind,
+    ) -> Self {
+        match guard {
             CoordinationCheckpointGuardKind::Read0 => Self::Read0 { coordination },
             CoordinationCheckpointGuardKind::Writer => Self::Writer { coordination },
-        })
+            CoordinationCheckpointGuardKind::WriterOnly => Self::WriterOnly { coordination },
+        }
     }
 
     /// Build checkpoint ownership from a checkpoint_lock that VACUUM already
@@ -3246,10 +3321,7 @@ impl CheckpointLocks {
     /// returning.
     fn from_held_vacuum_checkpoint_lock(coordination: Arc<dyn WalCoordination>) -> Result<Self> {
         let guard = coordination.acquire_vacuum_checkpoint_guard_from_held_lock()?;
-        Ok(match guard {
-            CoordinationCheckpointGuardKind::Read0 => Self::Read0 { coordination },
-            CoordinationCheckpointGuardKind::Writer => Self::Writer { coordination },
-        })
+        Ok(Self::from_kind(coordination, guard))
     }
 }
 
@@ -3261,6 +3333,9 @@ impl Drop for CheckpointLocks {
             }
             CheckpointLocks::Read0 { coordination } => {
                 coordination.release_checkpoint_guard(CoordinationCheckpointGuardKind::Read0);
+            }
+            CheckpointLocks::WriterOnly { coordination } => {
+                coordination.release_checkpoint_guard(CoordinationCheckpointGuardKind::WriterOnly);
             }
         }
     }
@@ -5105,15 +5180,31 @@ impl WalFile {
                             { "max_frame": max_frame, "nbackfills": nbackfills }
                         );
                     }
-                    if !needs_backfill && !mode.should_restart_log() {
+                    if !needs_backfill
+                        && !mode.should_restart_log()
+                        && !mode.require_all_backfilled()
+                    {
                         // there are no frames to copy over and we don't need to reset
-                        // the log so we can return early success.
+                        // the log, and the mode does not need the writer lock (FULL
+                        // takes it even with nothing to backfill, like SQLite), so we
+                        // can return early success.
                         return Ok(IOResult::Done(CheckpointResult::new(
                             max_frame, nbackfills, 0,
                         )));
                     }
-                    // acquire the appropriate exclusive locks depending on the checkpoint mode
-                    self.acquire_proper_checkpoint_guard(mode, lock_source)?;
+                    // acquire the appropriate exclusive locks depending on the checkpoint mode.
+                    // Like SQLite, FULL with nothing to backfill needs the writer lock only:
+                    // read mark 0 is for readers of the database file, which a checkpoint
+                    // that copies no frame cannot disturb.
+                    let writer_only = !needs_backfill && matches!(mode, CheckpointMode::Full);
+                    self.acquire_proper_checkpoint_guard(mode, lock_source, writer_only)?;
+                    if writer_only {
+                        // A commit may have landed between the snapshot and the lock.
+                        let snapshot = self.load_coordination_snapshot();
+                        if snapshot.max_frame > snapshot.nbackfills {
+                            self.acquire_proper_checkpoint_guard(mode, lock_source, false)?;
+                        }
+                    }
                     let mut max_frame = self.determine_max_safe_checkpoint_frame();
                     let nbackfills = self.load_coordination_snapshot().nbackfills;
 
@@ -5139,6 +5230,11 @@ impl WalFile {
                     // The cap never moves the backfill position back.
                     if let Some(cap) = self.checkpoint_frame_cap() {
                         max_frame = max_frame.min(cap).max(nbackfills);
+                    }
+                    if pager.is_read_only() && max_frame > nbackfills {
+                        // Backfilling writes the DB file. SQLite takes the same locks and
+                        // then fails the checkpoint on that write, in every mode.
+                        return Err(LimboError::ReadOnly.into());
                     }
 
                     {
@@ -5333,7 +5429,22 @@ impl WalFile {
                     if mode.require_all_backfilled() && !checkpoint_result.everything_backfilled() {
                         return Err(LimboError::Busy.into());
                     }
-                    if mode.should_restart_log() {
+                    if pager.is_read_only() {
+                        // A read-only connection cannot restart the log: begin_restart
+                        // resets the shared WAL index, but the WAL file keeps its frames
+                        // and nobody can write a new header. RESTART leaves the index
+                        // alone. TRUNCATE must empty the file, so it fails while the WAL
+                        // holds frames.
+                        if mode.should_restart_log() {
+                            // Readers make it busy like they do a read-write restart,
+                            // but nothing is reset here.
+                            self.coordination.lock_restart_readers()?;
+                            self.coordination.end_restart();
+                        }
+                        if matches!(mode, CheckpointMode::Truncate { .. }) && wal_max_frame > 0 {
+                            return Err(LimboError::ReadOnly.into());
+                        }
+                    } else if mode.should_restart_log() {
                         turso_assert!(
                             matches!(
                                 *self.checkpoint_guard.read(),
@@ -5355,7 +5466,9 @@ impl WalFile {
                     // This ensures data durability: if a crash occurs after WAL truncation
                     // but before DB sync, the data would be lost. By truncating the WAL
                     // only after the DB is safely synced, we guarantee recoverability.
-                    if mode.should_restart_log() {
+                    // A read-only connection never ran `begin_restart`, so it has no
+                    // read marks to release.
+                    if mode.should_restart_log() && !pager.is_read_only() {
                         Self::unlock_after_restart(&self.coordination, None);
                     }
                     let mut checkpoint_result = {
@@ -5507,6 +5620,14 @@ impl WalFile {
     ) -> IOResultOr<()> {
         let file = self.coordination.prepare_truncate()?;
 
+        // An already-empty log has nothing to truncate or sync, so skip both.
+        if !result.wal_truncate_sent && wal_file_is_empty(file.as_ref()) {
+            result.wal_truncate_sent = true;
+            result.wal_sync_sent = true;
+            result.wal_max_frame = 0;
+            result.wal_total_backfilled = 0;
+            return Ok(IOResult::Done(()));
+        }
         if !result.wal_truncate_sent {
             let c = Completion::new_trunc({
                 move |res| {
@@ -5564,6 +5685,7 @@ impl WalFile {
         &self,
         mode: CheckpointMode,
         lock_source: CheckpointLockSource,
+        writer_only: bool,
     ) -> Result<()> {
         let needs_new_guard = {
             let guard = self.checkpoint_guard.read();
@@ -5584,6 +5706,9 @@ impl WalFile {
                 let _ = self.checkpoint_guard.write().take();
             }
             let guard = match lock_source {
+                CheckpointLockSource::Acquire if writer_only => {
+                    CheckpointLocks::new_writer_only(self.coordination.clone())?
+                }
                 CheckpointLockSource::Acquire => {
                     CheckpointLocks::new(self.coordination.clone(), mode)?
                 }
@@ -5669,6 +5794,10 @@ impl WalFile {
         }
         changed
     }
+}
+
+fn wal_file_is_empty(file: &dyn File) -> bool {
+    matches!(file.size(), Ok(0))
 }
 
 #[cfg(host_shared_wal)]
