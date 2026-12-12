@@ -11,8 +11,10 @@ use crate::types::RecordBuf;
 pub(crate) struct CursorRegistry {
     /// Live BTreeCursors on this pager, bucketed by btree root page.
     /// Counterpart of SQLite's BtShared.pCursor list; bucketing per root
-    /// supplies the BTCF_Multiple fast path (btree.c:9348).
-    cursors: Mutex<rustc_hash::FxHashMap<i64, Vec<RegisteredCursor>>>,
+    /// supplies the BTCF_Multiple fast path (btree.c:9348). A root usually
+    /// has one cursor at a time, so a bucket keeps one cursor inline and needs
+    /// no allocation for it.
+    cursors: Mutex<rustc_hash::FxHashMap<i64, smallvec::SmallVec<[RegisteredCursor; 1]>>>,
     /// Record buffers retired by closed cursors, kept for the next cursor so
     /// each statement execution does not allocate and free a page-sized
     /// buffer per cursor.

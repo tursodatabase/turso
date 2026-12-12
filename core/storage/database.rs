@@ -228,7 +228,7 @@ impl DatabaseStorage for DatabaseFile {
                             }
                         }
                     });
-                let wrapped_completion = Completion::new_read(read_buffer, decode_complete);
+                let wrapped_completion = Completion::new_read_boxed(read_buffer, decode_complete);
                 self.file.pread(pos, wrapped_completion)
             }
             PageTransform::Checksum(ctx) => {
@@ -269,7 +269,7 @@ impl DatabaseStorage for DatabaseFile {
                         }
                     });
 
-                let wrapped_completion = Completion::new_read(read_buffer, verify_complete);
+                let wrapped_completion = Completion::new_read_boxed(read_buffer, verify_complete);
                 self.file.pread(pos, wrapped_completion)
             }
             PageTransform::None => self.file.pread(pos, c),

@@ -117,7 +117,7 @@ fn score_result_uses_the_fields_selected_by_the_query() {
 #[test]
 fn indexed_text_is_not_duplicated_in_tantivy_document_store() {
     let attachment = test_attachment();
-    for (_, field) in attachment.indexed_fields {
+    for &(_, field) in &attachment.shared.fields.indexed {
         assert!(
             !attachment.schema.get_field_entry(field).is_stored(),
             "FTS projections come from the base table, so storing indexed text duplicates data"
@@ -293,7 +293,7 @@ fn build_and_load_segment(
     for (rowid, text) in docs {
         let mut doc = TantivyDocument::default();
         doc.add_i64(attachment.rowid_field, *rowid);
-        doc.add_text(attachment.indexed_fields[0].1, *text);
+        doc.add_text(attachment.shared.fields.indexed[0].1, *text);
         cursor_docs.push(BufferedDoc { rowid: *rowid, doc });
     }
     let mut cursor = FtsCursor::new(attachment);
@@ -590,9 +590,12 @@ fn segment_files_do_not_depend_on_the_writer_memory_budget() {
         for rowid in 0..1000i64 {
             let mut document = TantivyDocument::default();
             document.add_i64(attachment.rowid_field, rowid);
-            document.add_text(attachment.indexed_fields[0].1, format!("title {rowid}"));
             document.add_text(
-                attachment.indexed_fields[1].1,
+                attachment.shared.fields.indexed[0].1,
+                format!("title {rowid}"),
+            );
+            document.add_text(
+                attachment.shared.fields.indexed[1].1,
                 format!("body word{rowid} shared text{}", rowid % 7),
             );
             document.add_u64(attachment.identity_hi_field, 1);
@@ -699,6 +702,29 @@ fn merge_keeps_document_identities_and_retires_only_dropped_tombstones() {
     for input in [&first, &second] {
         assert!(!targets.contains(&PathTarget::Exact(segment_registry_path(&input.id()))));
         assert!(targets.contains(&PathTarget::Prefix(segment_chunk_prefix(&input.id()))));
+    }
+}
+
+#[test]
+fn strip_segment_chunk_prefix_matches_the_prefix_of_the_segment() {
+    let id = SegmentId::from_uuid_string("0123456789abcdef0123456789abcdef").unwrap();
+    let other = SegmentId::from_uuid_string("fedcba9876543210fedcba9876543210").unwrap();
+    let path = segment_chunk_path(&id, 7);
+    assert_eq!(
+        path.strip_prefix(segment_chunk_prefix(&id).as_str()),
+        Some("0007")
+    );
+    assert_eq!(strip_segment_chunk_prefix(&path, &id), Some("0007"));
+    assert_eq!(strip_segment_chunk_prefix(&path, &other), None);
+    // Other forms of the same id parse to the id, but they are not the prefix.
+    for path in [
+        "fts2/chunk/0123456789ABCDEF0123456789ABCDEF/0007",
+        "fts2/chunk/01234567-89ab-cdef-0123-456789abcdef/0007",
+        "fts2/chunk/0123456789abcdef0123456789abcdef",
+        "fts2/seg/0123456789abcdef0123456789abcdef",
+    ] {
+        assert_eq!(path.strip_prefix(segment_chunk_prefix(&id).as_str()), None);
+        assert_eq!(strip_segment_chunk_prefix(path, &id), None, "{path}");
     }
 }
 

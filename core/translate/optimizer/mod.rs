@@ -343,7 +343,6 @@ fn try_match_index_method_pattern(
     soft_bind_errors: bool,
     resolver: &Resolver,
 ) -> Option<IndexMethodPatternMatch> {
-    let mut pattern = pattern.clone();
     if pattern.with.is_some() || !pattern.body.compounds.is_empty() {
         return None;
     }
@@ -352,10 +351,10 @@ fn try_match_index_method_pattern(
         columns,
         from: Some(ast::FromClause { select, joins }),
         distinctness: None,
-        where_clause: ref mut pattern_where_clause,
+        where_clause,
         group_by: None,
         window_clause,
-    } = &mut pattern.body.select
+    } = &pattern.body.select
     else {
         if soft_bind_errors {
             return None;
@@ -374,7 +373,43 @@ fn try_match_index_method_pattern(
         panic!("unexpected from clause");
     };
 
-    if name.name.as_str() != table.table.legacy_name() {
+    if name.name.as_str() != table.table.legacy_name_ref() {
+        return None;
+    }
+
+    let pattern_has_order_by = !pattern.order_by.is_empty();
+    let pattern_has_limit = pattern.limit.is_some();
+    let pattern_offset = pattern.limit.as_ref().and_then(|x| x.offset.as_ref());
+
+    // The checks of ORDER BY, LIMIT, OFFSET and of the number of WHERE terms
+    // below do not need the bound pattern, and most patterns of an index fail
+    // them. So they come before the copy and the binding of the pattern.
+
+    // If pattern has ORDER BY or LIMIT, ORDER BY must match exactly
+    if (pattern_has_order_by || pattern_has_limit) && order_by.len() != pattern.order_by.len() {
+        return None;
+    }
+
+    // A pattern with LIMIT or OFFSET needs a query with it, and a pattern
+    // with LIMIT but no OFFSET does not serve a query with OFFSET.
+    if (pattern_has_limit && limit.is_none())
+        || (pattern_offset.is_some() && offset.is_none())
+        || (pattern_has_limit && pattern_offset.is_none() && offset.is_some())
+    {
+        return None;
+    }
+
+    // A pattern with a WHERE clause must cover a WHERE term of the query.
+    if where_clause.is_some() && query_where_terms.is_empty() {
+        return None;
+    }
+
+    // A pattern with ORDER BY or LIMIT must cover all the WHERE terms of the
+    // query, because post-filtering would disrupt the order or apply limits
+    // incorrectly. Its WHERE clause covers at most one term.
+    if (pattern_has_order_by || pattern_has_limit)
+        && query_where_terms.len() > usize::from(where_clause.is_some())
+    {
         return None;
     }
 
@@ -383,7 +418,11 @@ fn try_match_index_method_pattern(
     // A bind error means "the pattern does not match": the index method
     // wrote the pattern for its own index, so a name that does not bind
     // against this table cannot be part of the query, and the query
-    // then uses a plan with no index method.
+    // then uses a plan with no index method. Binding changes the
+    // expressions, so it binds copies of the parts that it reads.
+    let mut columns = columns.clone();
+    let mut pattern_order_by = pattern.order_by.clone();
+    let mut pattern_where_clause = where_clause.clone();
     let mut tables = TableReferences::new(vec![table.clone()], vec![]);
     let mut result_columns = Vec::new();
     for column in columns.iter_mut() {
@@ -404,7 +443,7 @@ fn try_match_index_method_pattern(
             }
         }
     }
-    for column in pattern.order_by.iter_mut() {
+    for column in pattern_order_by.iter_mut() {
         // The same rules as bind_sort_term.
         let is_name = sort_term_is_name(&column.expr, resolver);
         let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &result_columns);
@@ -415,7 +454,7 @@ fn try_match_index_method_pattern(
         };
         bind_and_rewrite_expr(&mut column.expr, Some(&mut tables), &scope, resolver).ok()?;
     }
-    if let Some(pattern_where) = pattern_where_clause {
+    if let Some(pattern_where) = &mut pattern_where_clause {
         let names = clause_visibility(resolver, ClauseKind::Where, false, &result_columns);
         let scope = BindScope {
             aliases: names.aliases,
@@ -424,21 +463,13 @@ fn try_match_index_method_pattern(
         bind_and_rewrite_expr(pattern_where, Some(&mut tables), &scope, resolver).ok()?;
     }
 
-    let pattern_has_order_by = !pattern.order_by.is_empty();
-    let pattern_has_limit = pattern.limit.is_some();
-
-    // If pattern has ORDER BY or LIMIT, ORDER BY must match exactly
-    if (pattern_has_order_by || pattern_has_limit) && order_by.len() != pattern.order_by.len() {
-        return None;
-    }
-
     let mut where_query_covered: Option<usize> = None;
     let mut parameters = HashMap::default();
 
     // Match ORDER BY if pattern has it
     if pattern_has_order_by {
         for (pattern_column, (query_column, query_order, query_nulls)) in
-            pattern.order_by.iter().zip(order_by.iter())
+            pattern_order_by.iter().zip(order_by.iter())
         {
             if *query_order != pattern_column.order.unwrap_or(SortOrder::Asc) {
                 return None;
@@ -463,31 +494,21 @@ fn try_match_index_method_pattern(
     }
 
     // Match LIMIT if pattern has it
-    match (pattern.limit.as_ref().map(|x| &x.expr), limit) {
-        (Some(_), None) => return None,
-        (Some(pattern_limit), Some(query_limit)) => {
-            let captured = try_capture_parameters(pattern_limit, query_limit)?;
-            parameters.extend(captured);
-        }
-        (None, Some(_)) | (None, None) => {}
+    if let (Some(pattern_limit), Some(query_limit)) =
+        (pattern.limit.as_ref().map(|x| &x.expr), limit)
+    {
+        let captured = try_capture_parameters(pattern_limit, query_limit)?;
+        parameters.extend(captured);
     }
 
     // Match OFFSET if pattern has it
-    match (
-        pattern.limit.as_ref().and_then(|x| x.offset.as_ref()),
-        offset,
-    ) {
-        (Some(_), None) => return None,
-        (Some(pattern_off), Some(query_off)) => {
-            let captured = try_capture_parameters(pattern_off, query_off)?;
-            parameters.extend(captured);
-        }
-        (None, Some(_)) if pattern_has_limit => return None,
-        (None, Some(_)) | (None, None) => {}
+    if let (Some(pattern_off), Some(query_off)) = (pattern_offset, offset) {
+        let captured = try_capture_parameters(pattern_off, query_off)?;
+        parameters.extend(captured);
     }
 
     // Match WHERE clause
-    if let Some(pattern_where) = pattern_where_clause {
+    if let Some(pattern_where) = &pattern_where_clause {
         for (i, query_where) in query_where_terms.iter().enumerate() {
             let num_col_args = count_fts_column_args(pattern_where);
             let captured = if num_col_args > 0 {
@@ -520,22 +541,13 @@ fn try_match_index_method_pattern(
         return None;
     }
 
-    let where_covered_completely = query_where_terms.is_empty()
-        || (where_query_covered.is_some() && query_where_terms.len() == 1);
-
-    // When WHERE is not completely covered, skip patterns with ORDER BY/LIMIT
-    // because post-filtering would disrupt the order or apply limits incorrectly
-    if !where_covered_completely && (pattern_has_order_by || pattern_has_limit) {
-        return None;
-    }
-
     Some(IndexMethodPatternMatch {
         pattern_idx,
         parameters,
         where_covered: where_query_covered,
         pattern_has_order_by,
         pattern_has_limit,
-        pattern_columns: columns.clone(),
+        pattern_columns: columns,
     })
 }
 
@@ -1069,6 +1081,7 @@ struct TableAccessPlan {
     join: JoinN,
     /// Each table position contains an optional unmatched-right plan.
     /// `None` means no extra read, or a default scan when the join needs one.
+    /// The list is empty when no table has a plan.
     unmatched_right_rows_plans: Vec<Option<UnmatchedRightRowsPlan>>,
     subquery_calls: SmallVec<[CorrelatedSubqueryEstimate; 2]>,
     order_target: Option<OrderTarget>,
@@ -3101,6 +3114,9 @@ fn find_table_access_plan(
 /// SQLite plans this read as a new query over one table. The read uses only
 /// WHERE terms whose source tables are available. It does not use ON terms
 /// because those terms decide which right rows match.
+///
+/// Returns the plan of each joined table, or an empty list when no table has
+/// a plan.
 fn plan_unmatched_right_rows(
     planning_context: &JoinPlanningContext,
     base_table_rows: &[RowCountEstimate],
@@ -3116,8 +3132,10 @@ fn plan_unmatched_right_rows(
         params,
         ..
     } = *planning_context;
-    let table_numbers = best_plan.table_numbers().collect::<Vec<_>>();
-    let mut plans = vec![None; table_references.joined_tables().len()];
+    // Most statements have no RIGHT or FULL JOIN. Their lists stay empty, so
+    // the plan of each SELECT, UPDATE and DELETE does not allocate them.
+    let mut table_numbers = Vec::new();
+    let mut plans = Vec::new();
 
     for (table_index, table) in table_references.joined_tables().iter().enumerate() {
         // B-tree and virtual sources use the normal access planner again.
@@ -3129,6 +3147,10 @@ fn plan_unmatched_right_rows(
                 .is_some_and(JoinInfo::keeps_right_rows)
         {
             continue;
+        }
+        if plans.is_empty() {
+            table_numbers = best_plan.table_numbers().collect::<Vec<_>>();
+            plans = vec![None; table_references.joined_tables().len()];
         }
 
         let loop_index = table_numbers
@@ -3828,84 +3850,90 @@ fn apply_table_access_plan(
         }
     }
 
-    for (table, plan) in table_references
-        .joined_tables_mut()
-        .iter_mut()
-        .zip(unmatched_right_rows_plans)
-    {
-        table.unmatched_right_rows_plan = plan.map(Box::new);
+    // The list is empty when no table has a plan.
+    let mut unmatched_right_rows_plans = unmatched_right_rows_plans.into_iter();
+    for table in table_references.joined_tables_mut() {
+        table.unmatched_right_rows_plan = unmatched_right_rows_plans.next().flatten().map(Box::new);
     }
 
-    let mut probe_pos_by_table: Vec<Option<usize>> =
-        vec![None; table_references.joined_tables().len()];
-    let mut hash_build_by_probe: Vec<Option<usize>> =
-        vec![None; table_references.joined_tables().len()];
-    for (pos, member) in best_join_order.iter().enumerate() {
-        let table = &table_references.joined_tables()[member.original_idx];
-        if let Operation::HashJoin(hash_join_op) = &table.op {
-            probe_pos_by_table[member.original_idx] = Some(pos);
-            hash_build_by_probe[member.original_idx] = Some(hash_join_op.build_table_idx);
-        }
-    }
-    let selected_build_searches: Vec<bool> = table_references
+    // Only a plan with a hash join needs the positions of its probe and build
+    // tables. Most plans have none, and do not allocate the lists.
+    let has_hash_join = table_references
         .joined_tables()
         .iter()
-        .map(|table| matches!(table.op, Operation::Search(_)))
-        .collect();
+        .any(|table| matches!(table.op, Operation::HashJoin(_)));
+    if has_hash_join {
+        let mut probe_pos_by_table: Vec<Option<usize>> =
+            vec![None; table_references.joined_tables().len()];
+        let mut hash_build_by_probe: Vec<Option<usize>> =
+            vec![None; table_references.joined_tables().len()];
+        for (pos, member) in best_join_order.iter().enumerate() {
+            let table = &table_references.joined_tables()[member.original_idx];
+            if let Operation::HashJoin(hash_join_op) = &table.op {
+                probe_pos_by_table[member.original_idx] = Some(pos);
+                hash_build_by_probe[member.original_idx] = Some(hash_join_op.build_table_idx);
+            }
+        }
+        let selected_build_searches: Vec<bool> = table_references
+            .joined_tables()
+            .iter()
+            .map(|table| matches!(table.op, Operation::Search(_)))
+            .collect();
 
-    // If hash-join build constraints are still evaluated later (not consumed),
-    // avoid materializing the build input to reduce redundant scans.
-    for table in table_references.joined_tables_mut().iter_mut() {
-        let Operation::HashJoin(hash_join_op) = &mut table.op else {
-            continue;
-        };
-        if !hash_join_op.materialize_build_input {
-            continue;
-        }
-        let Some(probe_pos) = best_join_order
-            .iter()
-            .position(|member| member.original_idx == hash_join_op.probe_table_idx)
-        else {
-            continue;
-        };
-        let build_table_was_prior_probe = probe_pos_by_table
-            .get(hash_join_op.build_table_idx)
-            .copied()
-            .flatten()
-            .is_some_and(|pos| pos < probe_pos);
-        if build_table_was_prior_probe {
-            continue;
-        }
-        let mut prior_mask: TableMask = best_join_order[..probe_pos]
-            .iter()
-            .map(|member| member.original_idx)
-            .try_collect()?;
-        // A hash build table is read through its probe table. Include it when
-        // checking which earlier tables can filter this build input.
-        for member in &best_join_order[..probe_pos] {
-            if let Some(build_table_idx) = hash_build_by_probe[member.original_idx] {
-                prior_mask.set(build_table_idx)?;
-            }
-        }
-        let join_key_indices: BitSet = hash_join_op
-            .join_keys
-            .iter()
-            .map(|key| key.where_clause_idx)
-            .try_collect()?;
-        let build_constraints = &constraints_per_table[hash_join_op.build_table_idx];
-        let mut has_prior_constraints = false;
-        for constraint in build_constraints.constraints.iter() {
-            if !constraint.lhs_mask.intersects(&prior_mask) {
+        // If hash-join build constraints are still evaluated later (not consumed),
+        // avoid materializing the build input to reduce redundant scans.
+        for table in table_references.joined_tables_mut().iter_mut() {
+            let Operation::HashJoin(hash_join_op) = &mut table.op else {
+                continue;
+            };
+            if !hash_join_op.materialize_build_input {
                 continue;
             }
-            if join_key_indices.get(constraint.where_clause_pos.0) {
+            let Some(probe_pos) = best_join_order
+                .iter()
+                .position(|member| member.original_idx == hash_join_op.probe_table_idx)
+            else {
+                continue;
+            };
+            let build_table_was_prior_probe = probe_pos_by_table
+                .get(hash_join_op.build_table_idx)
+                .copied()
+                .flatten()
+                .is_some_and(|pos| pos < probe_pos);
+            if build_table_was_prior_probe {
                 continue;
             }
-            has_prior_constraints = true;
-            break;
-        }
-        if !has_prior_constraints && !selected_build_searches[hash_join_op.build_table_idx] {
-            hash_join_op.materialize_build_input = false;
+            let mut prior_mask: TableMask = best_join_order[..probe_pos]
+                .iter()
+                .map(|member| member.original_idx)
+                .try_collect()?;
+            // A hash build table is read through its probe table. Include it when
+            // checking which earlier tables can filter this build input.
+            for member in &best_join_order[..probe_pos] {
+                if let Some(build_table_idx) = hash_build_by_probe[member.original_idx] {
+                    prior_mask.set(build_table_idx)?;
+                }
+            }
+            let join_key_indices: BitSet = hash_join_op
+                .join_keys
+                .iter()
+                .map(|key| key.where_clause_idx)
+                .try_collect()?;
+            let build_constraints = &constraints_per_table[hash_join_op.build_table_idx];
+            let mut has_prior_constraints = false;
+            for constraint in build_constraints.constraints.iter() {
+                if !constraint.lhs_mask.intersects(&prior_mask) {
+                    continue;
+                }
+                if join_key_indices.get(constraint.where_clause_pos.0) {
+                    continue;
+                }
+                has_prior_constraints = true;
+                break;
+            }
+            if !has_prior_constraints && !selected_build_searches[hash_join_op.build_table_idx] {
+                hash_join_op.materialize_build_input = false;
+            }
         }
     }
 

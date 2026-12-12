@@ -1451,7 +1451,7 @@ impl BTreeCursor {
     /// cursor on the same pager when the pool has one. The allocation is
     /// taken before the cursor is built, so that the cursor is written into
     /// it and is not built on the stack and copied.
-    fn new_boxed_with_index_info(
+    pub(crate) fn new_boxed_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
         num_columns: usize,
@@ -1699,7 +1699,16 @@ impl BTreeCursor {
                 // so the reservation has a limit.
                 let capacity = (payload_size.min(OVERFLOW_READ_MAX_RESERVE as u64) as usize)
                     .max(payload.len());
-                let mut payload_buf = crate::alloc::vec![];
+                // The payload becomes the record of the cursor at the end of
+                // the read, so the read fills the buffer of that record, and
+                // needs no allocation when the buffer is large enough. The
+                // old content of the record is not needed: an empty record is
+                // read from its cell again.
+                let record = self
+                    .get_immutable_record_or_create()?
+                    .expect("record was allocated above");
+                let mut payload_buf = take_vec(record.as_blob_mut());
+                payload_buf.clear();
                 crate::with_btree_allocation_site!(
                     OverflowRead,
                     payload_buf.try_reserve_exact(capacity)

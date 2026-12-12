@@ -323,14 +323,16 @@ impl BackingStore {
     pub fn open_cursor(&self) -> Result<Box<dyn CursorTrait>> {
         let connection = self.connection()?;
         let pager = connection.get_pager_from_database_index(&self.database_id)?;
-        let mut cursor = BTreeCursor::new(
+        // The pool of the pager can have the allocation of a closed cursor, so
+        // that each statement that reads the store does not allocate one.
+        let cursor = BTreeCursor::new_boxed_with_index_info(
             pager,
             btree_root_page(&connection, self.database_id, self.root_page),
             self.index_info.num_cols,
+            Some(Arc::clone(&self.index_info)),
         );
-        cursor.index_info = Some(Arc::clone(&self.index_info));
         let Some(binding) = &self.mvcc else {
-            return Ok(Box::new(cursor));
+            return Ok(cursor);
         };
         Ok(Box::new(MvCursor::new(
             Arc::clone(&binding.mv_store),
@@ -338,7 +340,7 @@ impl BackingStore {
             binding.tx_id,
             self.root_page,
             MvccCursorType::Index(Arc::clone(&self.index_info)),
-            Box::new(cursor),
+            cursor,
         )?))
     }
 
@@ -361,13 +363,16 @@ impl BackingStore {
 /// it returns `Done`. It gives its I/O to the caller instead of running the
 /// I/O inside the opcode.
 pub struct BackingStoreOp {
-    ddl: Option<NestedDdl>,
+    /// The DDL is boxed, because it holds a statement inline and most ops
+    /// have no DDL. Each write to an FTS index makes an op, and the op of a
+    /// store that exists has nothing to run.
+    ddl: Option<Box<NestedDdl>>,
 }
 
 impl BackingStoreOp {
     fn new(connection: &Arc<Connection>, statements: Vec<String>) -> Self {
         Self {
-            ddl: (!statements.is_empty()).then(|| NestedDdl::new(connection, statements)),
+            ddl: (!statements.is_empty()).then(|| Box::new(NestedDdl::new(connection, statements))),
         }
     }
 

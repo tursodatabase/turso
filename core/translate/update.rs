@@ -311,7 +311,7 @@ fn prepare_update_plan(
     let or_conflict = body.or_conflict.take();
     let indexed = body.indexed.take();
 
-    let table_name = table.legacy_name();
+    let table_name = table.legacy_name_ref();
 
     let target_table = JoinedTable {
         table: table.as_ref().clone(),
@@ -713,7 +713,7 @@ fn apply_update_policies(
     let row_checks = row_security::new_row_checks(
         resolver,
         target_table.namespace,
-        &target_table.table.legacy_name(),
+        &target_table.table.legacy_name_ref(),
         Command::Update,
         reads_target_columns,
     );

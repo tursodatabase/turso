@@ -598,7 +598,7 @@ pub fn begin_read_page(
         finish_read_page(page_idx, buffer, page);
         None
     });
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new_read_boxed(buf, complete);
     start_in_group(group, c, |c| db_file.read_page(page_idx, io_ctx, c))
 }
 
@@ -648,7 +648,7 @@ pub fn begin_write_btree_page(
             );
         })
     };
-    let c = Completion::new_write(write_complete);
+    let c = Completion::new_write_boxed(write_complete);
     let io_ctx = pager.io_ctx.read();
     start_in_group(group, c, |c| {
         page_source.write_page(page_id, buffer, &io_ctx, c)
@@ -1710,7 +1710,10 @@ struct StreamingState {
     /// checksum of the last valid commit frame
     last_valid_checksum: (u32, u32),
     last_valid_frame: u64,
-    pending_frames: FxHashMap<u64, Vec<u64>>,
+    /// The frames of each page after the last commit frame. The next commit
+    /// frame moves them to the frame cache. Most pages have one frame, which
+    /// the list keeps inline, as the frame cache does.
+    pending_frames: FxHashMap<u64, smallvec::SmallVec<[u64; 2]>>,
     page_size: usize,
     use_native_endian: bool,
     header_valid: bool,
@@ -1751,7 +1754,7 @@ impl StreamingWalReader {
             let _reader = reader.clone();
             _reader.handle_header_read(res)
         });
-        let c = Completion::new_read(header_buf, completion);
+        let c = Completion::new_read_boxed(header_buf, completion);
         self.file.pread(0, c)
     }
 
@@ -1785,7 +1788,7 @@ impl StreamingWalReader {
             let reader = me.clone();
             reader.handle_chunk_read(offset, res)
         });
-        let c = Completion::new_read(buf, completion);
+        let c = Completion::new_read_boxed(buf, completion);
         let guard = self.file.pread(offset, c)?;
         Ok((read_size, guard))
     }
@@ -1989,7 +1992,7 @@ impl StreamingWalReader {
         let mut frame_cache = wfs.runtime.frame_cache.lock();
         for (page, mut frames) in state.pending_frames.drain() {
             // Only include frames up to last valid commit
-            frames.retain(|&f| f <= state.last_valid_frame);
+            frames.retain(|f| *f <= state.last_valid_frame);
             if !frames.is_empty() {
                 frame_cache.entry(page).or_default().extend(frames);
             }
@@ -2020,7 +2023,7 @@ impl StreamingWalReader {
         if max_frame > 0 {
             let mut frame_cache = wfs.runtime.frame_cache.lock();
             for frames in frame_cache.values_mut() {
-                frames.retain(|&f| f <= max_frame);
+                frames.retain(|f| *f <= max_frame);
             }
             frame_cache.retain(|_, frames| !frames.is_empty());
             let header = wfs.metadata.wal_header.lock();
@@ -2060,7 +2063,7 @@ pub fn begin_read_wal_frame_raw<F: File + ?Sized>(
 ) -> Result<Completion> {
     tracing::trace!("begin_read_wal_frame_raw(offset={})", offset);
     let buf = Arc::new(buffer_pool.get_wal_frame());
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new_read_boxed(buf, complete);
     let c = io.pread(offset, c)?;
     Ok(c)
 }
@@ -2150,7 +2153,7 @@ pub fn begin_read_wal_frame<F: File + ?Sized>(
         }
         PageTransform::None => complete,
     };
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new_read_boxed(buf, complete);
     start_in_group(group, c, |c| io.pread(offset, c))
 }
 
@@ -2769,7 +2772,10 @@ mod tests {
         assert_ne!(guard.metadata.last_checksum, after_frame3_checksum);
 
         let frame_cache = guard.runtime.frame_cache.lock();
-        assert_eq!(frame_cache.get(&1), Some(&vec![1u64]));
+        assert_eq!(
+            frame_cache.get(&1).map(|frames| frames.as_slice()),
+            Some(&[1u64][..])
+        );
         assert!(frame_cache.get(&2).is_none());
     }
 

@@ -2685,7 +2685,8 @@ impl Database {
                         })
                 },
             );
-            let completion = file.pread(offset, Completion::new_read(buffer.clone(), complete))?;
+            let completion =
+                file.pread(offset, Completion::new_read_boxed(buffer.clone(), complete))?;
             self.io.wait_for_completion(completion)?;
         }
         Ok(())
@@ -4084,7 +4085,9 @@ impl DatabaseCatalog {
     pub(crate) fn new() -> Self {
         Self {
             index_to_data: HashMap::default(),
-            allocated: vec![3], // 0 | 1, as those are reserved for main and temp
+            // Most connections attach no database, so the first attach makes
+            // the bitmap.
+            allocated: Vec::new(),
         }
     }
 
@@ -4127,6 +4130,9 @@ impl DatabaseCatalog {
     }
 
     fn allocate_index(&mut self) -> usize {
+        if self.allocated.is_empty() {
+            self.allocated.push(3); // 0 | 1, as those are reserved for main and temp
+        }
         for word_idx in 0..self.allocated.len() {
             let word = self.allocated[word_idx];
 
