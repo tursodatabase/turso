@@ -409,6 +409,16 @@ PRAGMA busy_timeout;
 PRAGMA busy_timeout = 5000;   -- 5 seconds
 ```
 
+### query_timeout
+
+Sets the maximum time in milliseconds a statement may run on this connection. A statement that runs longer is interrupted. `0` (the default) disables the timeout, and negative values are treated as `0`. Setting it returns the new value.
+
+```sql
+PRAGMA query_timeout;
+PRAGMA query_timeout = 500;   -- interrupt statements after 500 ms
+PRAGMA query_timeout = 0;     -- no timeout
+```
+
 ### query_only
 
 When enabled, prevents changes to the database, including sequence updates from `nextval()` and `setval()` inside a `SELECT`.
