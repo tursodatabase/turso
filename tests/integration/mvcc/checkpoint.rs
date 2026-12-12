@@ -5242,6 +5242,119 @@ fn issue_8467_seek_after_checkpoint_publish_does_not_read_negative_root() {
     assert_eq!(rows[0][0].as_int().unwrap(), 1);
 }
 
+/// A passive checkpoint stages page 1 before its pager commit and publishes it to the MVCC
+/// header later. Header values that a transaction commits in between must not go back to the
+/// staged ones (#11499).
+#[test]
+fn passive_checkpoint_publish_keeps_header_values_committed_after_staging() {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn1 = db.connect();
+    conn1
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn1.execute("PRAGMA user_version = 10").unwrap();
+    conn1
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+
+    // The auto-checkpoint of this INSERT stops after its pager commit, before its publish.
+    let conn2 = db.connect();
+    conn2
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let park = FixedYieldInjector::new([CheckpointYieldPoint::BeforePublishWindow.point()]);
+    conn2.set_yield_injector(Some(park.clone()));
+    let mut ckpt = conn2.prepare("INSERT INTO t VALUES (1)").unwrap();
+    let io = conn2.get_pager().io.clone();
+    let mut parked = false;
+    for _ in 0..200_000 {
+        if park.is_empty() {
+            parked = true;
+            break;
+        }
+        match ckpt.step().unwrap() {
+            StepResult::IO | StepResult::Yield => io.step().unwrap(),
+            other => panic!("unexpected checkpoint step: {other:?}"),
+        }
+    }
+    assert!(parked, "auto-checkpoint should stop before its publish");
+
+    conn1.execute("CREATE TABLE u(x)").unwrap();
+    // A smaller value: keeping the larger of the two values would not be correct.
+    conn1.execute("PRAGMA user_version = 3").unwrap();
+    conn1.execute("PRAGMA application_id = 5").unwrap();
+    let cookie_before_publish = db
+        .get_mvcc_store()
+        .with_header(|h| h.schema_cookie.get(), None)
+        .unwrap();
+    step_until_done(&mut ckpt, &io, "checkpoint");
+
+    let header = db
+        .get_mvcc_store()
+        .with_header(
+            |h| {
+                (
+                    h.schema_cookie.get(),
+                    h.user_version.get(),
+                    h.application_id.get(),
+                )
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(header, (cookie_before_publish, 3, 5));
+
+    let conn3 = db.connect();
+    assert_eq!(
+        get_rows(&conn3, "SELECT * FROM u"),
+        Vec::<Vec<Value>>::new()
+    );
+    conn1.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    conn3.execute("INSERT INTO u VALUES (42)").unwrap();
+    assert_eq!(
+        get_rows(&db.connect(), "SELECT count(*) FROM u"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    assert_eq!(
+        get_rows(&db.connect(), "PRAGMA user_version"),
+        vec![vec![Value::from_i64(3)]]
+    );
+}
+
+/// When a statement still fails with SchemaUpdated after its last reprepare, the implicit
+/// transaction it started must end. Otherwise the next autocommit write on the connection runs
+/// inside it, returns Ok and is never committed (#11499).
+#[test]
+fn schema_updated_after_last_reprepare_ends_autocommit_transaction() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE u(x)").unwrap();
+    let mvstore = db.get_mvcc_store();
+    let cookie = mvstore
+        .with_header(|h| h.schema_cookie.get(), None)
+        .unwrap();
+
+    // A header cookie that does not match the schema makes every attempt fail.
+    mvstore
+        .with_global_header_mut_for_testing(|h| h.schema_cookie = (cookie - 1).into())
+        .unwrap();
+    let reader = db.connect();
+    assert!(matches!(
+        reader.execute("SELECT * FROM u"),
+        Err(LimboError::SchemaUpdated)
+    ));
+    assert!(reader.get_mv_tx().is_none());
+    mvstore
+        .with_global_header_mut_for_testing(|h| h.schema_cookie = cookie.into())
+        .unwrap();
+
+    reader.execute("INSERT INTO u VALUES (42)").unwrap();
+    assert_eq!(
+        get_rows(&db.connect(), "SELECT count(*) FROM u"),
+        vec![vec![Value::from_i64(1)]]
+    );
+}
+
 #[test]
 fn dropping_passive_checkpoint_after_pager_commit_does_not_release_write_lock_twice() {
     let db = MvccTestDbNoConn::new_with_random_db_passive();
