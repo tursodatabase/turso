@@ -541,7 +541,7 @@ fn seqcompact_tombstone_payload_uses_store_allocator() {
     versions.write().try_reserve(1).unwrap();
 
     alloc.fail_allocations(true);
-    store.seqcompact_commit_delete(row_id, 10);
+    store.seqcompact_commit_delete(row_id, 10, 10);
 }
 
 #[test]
