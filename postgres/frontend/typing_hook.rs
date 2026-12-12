@@ -39,7 +39,7 @@ pub(crate) fn type_expr(
         // A constant or a column alone keeps its node, because the
         // hand-written rules of the expression that holds it read that node.
         match turso_pg_typing::type_expr(node, &RegisteredNames, context) {
-            Ok((typed @ ast::Expr::TypedCall { .. }, _)) => {
+            Ok((typed @ (ast::Expr::TypedCall { .. } | ast::Expr::Parameter(_)), _)) => {
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
             }
@@ -68,6 +68,10 @@ impl Catalog for RegisteredNames {
     fn type_oid(&self, name: &str) -> Option<u32> {
         let oid = crate::catalog::registered_type_oid(&name.to_lowercase())?;
         Some(u32::try_from(oid).expect("a built-in type oid fits in 32 bits"))
+    }
+
+    fn type_name(&self, oid: u32) -> Option<String> {
+        Builtins.type_name(oid)
     }
 
     fn operator(&self, name: &str, left: Option<u32>, right: u32) -> Option<OperatorRow> {

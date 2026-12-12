@@ -178,7 +178,26 @@ pub(crate) fn register_function(
     row: &Proc,
     implementation: Implementation,
 ) -> OpenOptions {
-    let registered = match row.result {
+    options.extension_function(external_function(row, implementation))
+}
+
+/// The function of `row` registered under its `pg_proc` oid, for the typed
+/// calls of the typer.
+fn register_function_by_oid(
+    options: OpenOptions,
+    row: &Proc,
+    implementation: Implementation,
+) -> OpenOptions {
+    options.extension_function_by_id(
+        turso_core::ast::FunctionId(
+            u32::try_from(row.oid).expect("the oid of a pg_proc row fits in 32 bits"),
+        ),
+        external_function(row, implementation),
+    )
+}
+
+fn external_function(row: &Proc, implementation: Implementation) -> ExternalFunc {
+    match row.result {
         BOOL => proc_call::<bool>(row, implementation),
         INT4 => proc_call::<i64>(row, implementation),
         FLOAT8 => proc_call::<f64>(row, implementation),
@@ -190,8 +209,7 @@ pub(crate) fn register_function(
             "{} returns the type with the oid {other}, which no native function returns yet",
             row.source
         ),
-    };
-    options.extension_function(registered)
+    }
 }
 
 /// Registers each function of `pg_proc` whose `prosrc` is implemented here,
@@ -200,6 +218,8 @@ pub(crate) fn register_proc_functions(mut options: OpenOptions) -> OpenOptions {
     for row in PROCS.iter().filter(|row| row.kind == "f") {
         if let Some(function) = proc_function(row.source) {
             options = register_function(options, row, Implementation::ProcFunction(function));
+            options =
+                register_function_by_oid(options, row, Implementation::ProcFunction(function));
         }
     }
     options

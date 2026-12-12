@@ -5,6 +5,9 @@ pub trait Catalog {
     /// The oid of the type that the written type name `name` stands for.
     fn type_oid(&self, name: &str) -> Option<u32>;
 
+    /// The name that the type with pg_type row `oid` is written with.
+    fn type_name(&self, oid: u32) -> Option<String>;
+
     /// The pg_operator row of operator `name` with these operand types. `left`
     /// is None for a prefix operator.
     fn operator(&self, name: &str, left: Option<u32>, right: u32) -> Option<OperatorRow>;
