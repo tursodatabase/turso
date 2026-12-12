@@ -5876,15 +5876,6 @@ impl ColumnLayout {
         Self::from_offsets(&btree.columns, btree.logical_to_physical_map.try_clone()?)
     }
 
-    /// The layout of `columns` stored in the order of a rowid table.
-    pub fn from_columns(
-        rules: &dyn IdentRules,
-        columns: &[Column],
-    ) -> Result<Self, TryReserveError> {
-        let offsets = BTreeTable::try_build_logical_to_physical_map(rules, columns, &[], true)?;
-        Self::from_offsets(columns, offsets)
-    }
-
     /// The layout of `columns` when column `i` is at record offset `offsets[i]`.
     fn from_offsets(columns: &[Column], offsets: Vec<usize>) -> Result<Self, TryReserveError> {
         if Self::is_identity(columns, &offsets) {
@@ -7233,6 +7224,20 @@ impl BTreeTable {
             .iter()
             .position(|&offset| offset == physical)?;
         self.columns.get(logical)
+    }
+
+    /// Returns the stored columns in the order of the record: the columns
+    /// that are not virtual generated columns, with the PRIMARY KEY columns
+    /// first in a WITHOUT ROWID table.
+    pub fn columns_in_record_order(&self) -> Result<Vec<&Column>, TryReserveError> {
+        let mut columns: Vec<_> = self
+            .columns
+            .iter()
+            .zip(&self.logical_to_physical_map)
+            .filter(|(column, _)| !column.is_virtual_generated())
+            .try_collect()?;
+        columns.sort_unstable_by_key(|&(_, &physical)| physical);
+        columns.into_iter().map(|(column, _)| column).try_collect()
     }
 
     pub fn build_logical_to_physical_map(
