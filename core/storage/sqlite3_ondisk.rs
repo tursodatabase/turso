@@ -45,9 +45,7 @@
 
 use crate::types::IOResultOr;
 use crate::{
-    io_yield_one, turso_assert, turso_assert_eq, turso_assert_greater_than,
-    types::{IOCompletions, IOResult},
-    util::IOExt as _,
+    turso_assert, turso_assert_eq, turso_assert_greater_than, types::IOResult, util::IOExt as _,
 };
 use branches::{mark_unlikely, unlikely};
 use bytemuck::{Pod, Zeroable};
@@ -57,9 +55,13 @@ use tracing::{instrument, Level};
 use super::pager::PageRef;
 pub use super::pager::{PageContent, PageInner};
 use super::wal::{OverflowFallbackCoverage, TursoRwLock, WalSharedMetadata, WalSharedRuntime};
+use super::wal_scan_decoder::{WalScan, WalScanDecoder};
 use crate::error::LimboError;
 use crate::fast_lock::SpinLock;
-use crate::io::{start_in_group, Buffer, Completion, CompletionGroup, FileSyncType, ReadComplete};
+use crate::io::{
+    drive_decoder, start_in_group, Buffer, Completion, CompletionGroup, FileSyncType, InFlightRead,
+    ReadComplete,
+};
 use crate::numeric::Numeric;
 use crate::storage::btree::{payload_overflow_threshold_max, payload_overflow_threshold_min};
 use crate::storage::buffer_pool::BufferPool;
@@ -74,7 +76,6 @@ use crate::sync::Arc;
 use crate::sync::RwLock;
 use crate::types::{SerialType, SerialTypeKind, TextRef, TextSubtype, ValueRef};
 use crate::{bail_corrupt_error, CompletionError, File, IOContext, Result, WalFileShared};
-use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::pin::Pin;
 
@@ -411,7 +412,7 @@ pub const WAL_MAGIC_BE: u32 = 0x377f0683;
 /// The Write-Ahead Log (WAL) header.
 /// The first 32 bytes of a WAL file comprise the WAL header.
 /// The WAL header is divided into the following fields stored in big-endian order.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)] // This helps with encoding because rust does not respect the order in structs, so in
            // this case we want to keep the order
 pub struct WalHeader {
@@ -1504,45 +1505,81 @@ pub fn write_varint_to_vec(value: u64, payload: &mut Vec<u8>) {
     payload.extend_from_slice(&varint[0..n]);
 }
 
-/// Stream through frames in chunks, building frame_cache incrementally
-/// Track last valid commit frame for consistency
 /// Non-blocking driver for WAL recovery on open.
 ///
-/// Created by [`BuildSharedWal::begin`] (which performs only synchronous
-/// setup and may complete immediately for an empty/headerless WAL), then
-/// driven via [`BuildSharedWal::poll`] until it returns `Done`. All recovery
-/// state lives in the `StreamingWalReader` (atomics + `RwLock<StreamingState>`)
-/// and is updated by the read completions' callbacks, so the only state this
-/// driver tracks is which phase/completion it's waiting on.
+/// [`WalScanDecoder`] has the rules of the scan. This driver reads the bytes
+/// that the decoder asks for, and puts the result of the scan into a new
+/// `WalFileShared`. Call [`BuildSharedWal::poll`] until it returns `Done`.
 pub struct BuildSharedWal {
-    reader: Option<Arc<StreamingWalReader>>,
-    wal_file_shared: Arc<RwLock<WalFileShared>>,
-    file_size: u64,
-    phase: BuildSharedWalPhase,
-}
-
-#[derive(Clone)]
-enum BuildSharedWalPhase {
-    /// Issue the WAL header read.
-    NeedHeaderRead,
-    /// Waiting on the header read completion.
-    AwaitHeader(Completion),
-    /// Decide whether to read the next chunk or finalize.
-    ChunkLoop,
-    /// Waiting on a chunk read that began at `offset`.
-    AwaitChunk { completion: Completion, offset: u64 },
-    /// Recovery complete.
-    Done,
+    file: Arc<dyn File>,
+    /// In a box, so that the enums that hold a driver stay small.
+    decoder: Box<WalScanDecoder>,
+    in_flight_read: Option<InFlightRead>,
+    /// The result. It is `Some` when the scan is complete.
+    wal_file_shared: Option<Arc<RwLock<WalFileShared>>>,
 }
 
 impl BuildSharedWal {
-    /// Synchronous setup: read the file size, build the (initially unloaded)
-    /// `WalFileShared`, and decide the starting phase. For a WAL smaller than
-    /// the header it marks the shared state loaded and starts in `Done`.
-    pub fn begin(file: &Arc<dyn File>) -> Result<Self> {
-        let size = file.size()?;
+    /// The largest read of the scan, when one frame is not larger.
+    const MAX_READ_SIZE: usize = 16 * 1024 * 1024;
 
-        let header = Arc::new(SpinLock::new(WalHeader::default()));
+    /// Reads the file size. Does no other IO.
+    pub fn begin(file: &Arc<dyn File>) -> Result<Self> {
+        Ok(Self {
+            file: file.clone(),
+            decoder: Box::new(WalScanDecoder::new(file.size()?, Self::MAX_READ_SIZE)),
+            in_flight_read: None,
+            wal_file_shared: None,
+        })
+    }
+
+    /// Drive the recovery state machine. Yields the in-flight read completion
+    /// when it must wait; returns `Done(wal_file_shared)` once the full WAL
+    /// has been scanned.
+    pub fn poll(&mut self) -> IOResultOr<Arc<RwLock<WalFileShared>>> {
+        if let Some(wal_file_shared) = &self.wal_file_shared {
+            return Ok(IOResult::Done(wal_file_shared.clone()));
+        }
+        let scan = drive_decoder(
+            self.file.as_ref(),
+            &mut self.in_flight_read,
+            self.decoder.as_mut(),
+            Self::feed_complete_read,
+            WalScanDecoder::scan,
+        )?;
+        let scan = match scan {
+            IOResult::Done(scan) => scan,
+            IOResult::IO(io) => return Ok(IOResult::IO(io)),
+        };
+        let wal_file_shared = Arc::new(RwLock::new(Self::shared_from_scan(&self.file, scan)));
+        self.wal_file_shared = Some(wal_file_shared.clone());
+        Ok(IOResult::Done(wal_file_shared))
+    }
+
+    /// The requested bytes are all inside the file, so a read that returns
+    /// fewer bytes is an error. A later open with complete reads recovers
+    /// each frame.
+    fn feed_complete_read(decoder: &mut WalScanDecoder, bytes: &[u8]) -> Result<()> {
+        let request = decoder
+            .read_request()
+            .expect("a read answers a request of the decoder");
+        if bytes.len() != request.len {
+            return Err(CompletionError::ShortReadWalFrame {
+                offset: request.offset,
+                expected: request.len,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        decoder.feed(bytes)
+    }
+
+    fn shared_from_scan(file: &Arc<dyn File>, scan: WalScan) -> WalFileShared {
+        tracing::debug!(
+            max_frame = scan.max_frame,
+            header_valid = scan.header.is_some(),
+            "WAL_SCAN complete"
+        );
         let read_locks = std::array::from_fn(|_| TursoRwLock::new());
         for (i, l) in read_locks.iter().enumerate() {
             l.write();
@@ -1550,134 +1587,48 @@ impl BuildSharedWal {
             l.unlock();
         }
 
-        let wal_file_shared = Arc::new(RwLock::new(WalFileShared {
+        let mut overflow_fallback_coverage = OverflowFallbackCoverage::default();
+        if let Some(header) = scan.header.filter(|_| scan.max_frame > 0) {
+            overflow_fallback_coverage.record(
+                header.checkpoint_seq,
+                header.salt_1,
+                header.salt_2,
+                scan.max_frame,
+            );
+        }
+
+        WalFileShared {
             metadata: WalSharedMetadata {
                 enabled: AtomicBool::new(true),
-                wal_header: header.clone(),
+                wal_header: Arc::new(SpinLock::new(scan.header.unwrap_or_default())),
                 min_frame: AtomicU64::new(0),
-                max_frame: AtomicU64::new(0),
+                max_frame: AtomicU64::new(scan.max_frame),
                 nbackfills: AtomicU64::new(0),
                 transaction_count: AtomicU64::new(0),
-                last_checksum: (0, 0),
-                loaded: AtomicBool::new(false),
+                // The checksum of the last valid commit frame, which is not
+                // always the last frame of the file.
+                last_checksum: scan.last_checksum,
+                loaded: AtomicBool::new(true),
                 loaded_from_disk_scan: AtomicBool::new(true),
-                initialized: AtomicBool::new(false),
+                initialized: AtomicBool::new(scan.header.is_some()),
             },
             runtime: WalSharedRuntime {
-                frame_cache: Arc::new(SpinLock::new(FxHashMap::default())),
-                frame_cache_high_water: AtomicU64::new(0),
+                frame_cache: Arc::new(SpinLock::new(scan.frame_cache)),
+                // Recovery fills `frame_cache` directly, not through
+                // `cache_frame`. Without this value the first rewind or slot
+                // reuse after recovery could go undetected.
+                frame_cache_high_water: AtomicU64::new(scan.max_frame),
                 file: Some(file.clone()),
                 read_locks,
                 vacuum_lock: TursoRwLock::new(),
                 write_lock: TursoRwLock::new(),
                 checkpoint_lock: TursoRwLock::new(),
                 epoch: AtomicU32::new(0),
-                overflow_fallback_coverage: Arc::new(SpinLock::new(
-                    OverflowFallbackCoverage::default(),
-                )),
+                overflow_fallback_coverage: Arc::new(SpinLock::new(overflow_fallback_coverage)),
                 checkpoint_frame_cap: SpinLock::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
-        }));
-
-        if size < WAL_HEADER_SIZE as u64 {
-            wal_file_shared
-                .write()
-                .metadata
-                .loaded
-                .store(true, Ordering::SeqCst);
-            return Ok(Self {
-                reader: None,
-                wal_file_shared,
-                file_size: size,
-                phase: BuildSharedWalPhase::Done,
-            });
-        }
-
-        let reader = Arc::new(StreamingWalReader::new(
-            file.clone(),
-            wal_file_shared.clone(),
-            header,
-            size,
-        ));
-
-        Ok(Self {
-            reader: Some(reader),
-            wal_file_shared,
-            file_size: size,
-            phase: BuildSharedWalPhase::NeedHeaderRead,
-        })
-    }
-
-    /// Drive the recovery state machine. Yields the in-flight read completion
-    /// when it must wait; returns `Done(wal_file_shared)` once the full WAL
-    /// has been scanned (or recovery short-circuited).
-    pub fn poll(&mut self) -> IOResultOr<Arc<RwLock<WalFileShared>>> {
-        loop {
-            match self.phase.clone() {
-                BuildSharedWalPhase::NeedHeaderRead => {
-                    let reader = self
-                        .reader
-                        .clone()
-                        .expect("reader must exist outside the Done phase");
-                    let c = reader.read_header()?;
-                    self.phase = BuildSharedWalPhase::AwaitHeader(c);
-                }
-                BuildSharedWalPhase::AwaitHeader(c) => {
-                    if let Some(err) = c.get_error() {
-                        return Err(err.into());
-                    }
-                    if !c.succeeded() {
-                        io_yield_one!(c);
-                    }
-                    self.phase = BuildSharedWalPhase::ChunkLoop;
-                }
-                BuildSharedWalPhase::ChunkLoop => {
-                    let reader = self
-                        .reader
-                        .clone()
-                        .expect("reader must exist outside the Done phase");
-                    if reader.done.load(Ordering::Acquire) {
-                        self.phase = BuildSharedWalPhase::Done;
-                        continue;
-                    }
-                    let offset = reader.off_atomic.load(Ordering::Acquire);
-                    if offset >= self.file_size {
-                        reader.finalize_loading();
-                        self.phase = BuildSharedWalPhase::Done;
-                        continue;
-                    }
-                    let (_read_size, c) = reader.submit_one_chunk(offset)?;
-                    self.phase = BuildSharedWalPhase::AwaitChunk {
-                        completion: c,
-                        offset,
-                    };
-                }
-                BuildSharedWalPhase::AwaitChunk { completion, offset } => {
-                    if let Some(err) = completion.get_error() {
-                        return Err(err.into());
-                    }
-                    if !completion.succeeded() {
-                        io_yield_one!(completion);
-                    }
-                    let reader = self
-                        .reader
-                        .clone()
-                        .expect("reader must exist outside the Done phase");
-                    let new_off = reader.off_atomic.load(Ordering::Acquire);
-                    if new_off <= offset {
-                        // No forward progress — treat as end of valid log.
-                        reader.finalize_loading();
-                        self.phase = BuildSharedWalPhase::Done;
-                    } else {
-                        self.phase = BuildSharedWalPhase::ChunkLoop;
-                    }
-                }
-                BuildSharedWalPhase::Done => {
-                    return Ok(IOResult::Done(self.wal_file_shared.clone()));
-                }
-            }
         }
     }
 }
@@ -1690,366 +1641,6 @@ pub fn build_shared_wal(
 ) -> Result<Arc<RwLock<WalFileShared>>> {
     let mut driver = BuildSharedWal::begin(file)?;
     io.block(|| driver.poll())
-}
-
-pub(super) struct StreamingWalReader {
-    file: Arc<dyn File>,
-    wal_shared: Arc<RwLock<WalFileShared>>,
-    header: Arc<SpinLock<WalHeader>>,
-    file_size: u64,
-    state: RwLock<StreamingState>,
-    off_atomic: AtomicU64,
-    page_atomic: AtomicU64,
-    pub(super) done: AtomicBool,
-}
-
-/// Mutable state for streaming reader
-struct StreamingState {
-    frame_idx: u64,
-    cumulative_checksum: (u32, u32),
-    /// checksum of the last valid commit frame
-    last_valid_checksum: (u32, u32),
-    last_valid_frame: u64,
-    pending_frames: FxHashMap<u64, Vec<u64>>,
-    page_size: usize,
-    use_native_endian: bool,
-    header_valid: bool,
-}
-
-impl StreamingWalReader {
-    fn new(
-        file: Arc<dyn File>,
-        wal_shared: Arc<RwLock<WalFileShared>>,
-        header: Arc<SpinLock<WalHeader>>,
-        file_size: u64,
-    ) -> Self {
-        Self {
-            file,
-            wal_shared,
-            header,
-            file_size,
-            off_atomic: AtomicU64::new(0),
-            page_atomic: AtomicU64::new(0),
-            done: AtomicBool::new(false),
-            state: RwLock::new(StreamingState {
-                frame_idx: 1,
-                cumulative_checksum: (0, 0),
-                last_valid_checksum: (0, 0),
-                last_valid_frame: 0,
-                pending_frames: FxHashMap::default(),
-                page_size: 0,
-                use_native_endian: false,
-                header_valid: false,
-            }),
-        }
-    }
-
-    fn read_header(self: Arc<Self>) -> crate::Result<Completion> {
-        let header_buf = Arc::new(Buffer::new_temporary(WAL_HEADER_SIZE));
-        let reader = self.clone();
-        let completion: Box<ReadComplete> = Box::new(move |res| {
-            let _reader = reader.clone();
-            _reader.handle_header_read(res)
-        });
-        let c = Completion::new_read(header_buf, completion);
-        self.file.pread(0, c)
-    }
-
-    fn submit_one_chunk(self: Arc<Self>, offset: u64) -> crate::Result<(usize, Completion)> {
-        let page_size = self.page_atomic.load(Ordering::Acquire) as usize;
-        if page_size == 0 {
-            return Err(crate::LimboError::InternalError(
-                "page size not initialized".into(),
-            ));
-        }
-        let frame_size = WAL_FRAME_HEADER_SIZE + page_size;
-        if frame_size == 0 {
-            return Err(crate::LimboError::InternalError(
-                "invalid frame size".into(),
-            ));
-        }
-        const BASE: usize = 16 * 1024 * 1024;
-        let aligned = (BASE / frame_size) * frame_size;
-        let read_size = aligned
-            .max(frame_size)
-            .min((self.file_size - offset) as usize);
-        if read_size == 0 {
-            // end-of-file; let caller finalize
-            return Ok((0, Completion::new_yield()));
-        }
-
-        let buf = Arc::new(Buffer::new_temporary(read_size));
-        let me = self.clone();
-        let completion: Box<ReadComplete> = Box::new(move |res| {
-            tracing::debug!("WAL chunk read complete");
-            let reader = me.clone();
-            reader.handle_chunk_read(offset, res)
-        });
-        let c = Completion::new_read(buf, completion);
-        let guard = self.file.pread(offset, c)?;
-        Ok((read_size, guard))
-    }
-
-    fn handle_header_read(
-        self: Arc<Self>,
-        res: Result<(Arc<Buffer>, i32), CompletionError>,
-    ) -> Option<CompletionError> {
-        let Ok((buf, bytes_read)) = res else {
-            self.finalize_loading();
-            return None;
-        };
-        // The file is at least as long as the header, so a read that returns
-        // fewer bytes does not mean that the WAL has no header. If recovery
-        // treated it that way, the committed frames would not be visible and
-        // the next write would overwrite them.
-        if bytes_read != WAL_HEADER_SIZE as i32 {
-            return Some(CompletionError::ShortReadWalFrame {
-                offset: 0,
-                expected: WAL_HEADER_SIZE,
-                actual: bytes_read as usize,
-            });
-        }
-
-        let (page_sz, c1, c2, use_native, ok) = {
-            let mut h = self.header.lock();
-            let s = buf.as_slice();
-            h.magic = u32::from_be_bytes(s[0..4].try_into().unwrap());
-            h.file_format = u32::from_be_bytes(s[4..8].try_into().unwrap());
-            h.page_size = u32::from_be_bytes(s[8..12].try_into().unwrap());
-            h.checkpoint_seq = u32::from_be_bytes(s[12..16].try_into().unwrap());
-            h.salt_1 = u32::from_be_bytes(s[16..20].try_into().unwrap());
-            h.salt_2 = u32::from_be_bytes(s[20..24].try_into().unwrap());
-            h.checksum_1 = u32::from_be_bytes(s[24..28].try_into().unwrap());
-            h.checksum_2 = u32::from_be_bytes(s[28..32].try_into().unwrap());
-            tracing::debug!("WAL header: {:?}", *h);
-
-            let use_native = cfg!(target_endian = "big") == ((h.magic & 1) != 0);
-            let calc = checksum_wal(&s[0..24], &h, (0, 0), use_native);
-            (
-                h.page_size,
-                h.checksum_1,
-                h.checksum_2,
-                use_native,
-                calc == (h.checksum_1, h.checksum_2),
-            )
-        };
-        #[cfg(debug_assertions)]
-        {
-            let header = self.header.lock();
-            tracing::debug!(
-                "WAL_SCAN header page_size={} checkpoint_seq={} salts=({}, {}) checksum=({}, {}) use_native={} valid={}",
-                page_sz,
-                header.checkpoint_seq,
-                header.salt_1,
-                header.salt_2,
-                c1,
-                c2,
-                use_native,
-                ok
-            );
-        }
-        if PageSize::new(page_sz).is_none() || !ok {
-            *self.header.lock() = WalHeader::default();
-            self.finalize_loading();
-            return None;
-        }
-        {
-            let mut st = self.state.write();
-            st.page_size = page_sz as usize;
-            st.use_native_endian = use_native;
-            st.cumulative_checksum = (c1, c2);
-            st.last_valid_checksum = (c1, c2);
-            st.header_valid = true;
-        }
-        self.off_atomic
-            .store(WAL_HEADER_SIZE as u64, Ordering::Release);
-        self.page_atomic.store(page_sz as u64, Ordering::Release);
-        None
-    }
-
-    fn handle_chunk_read(
-        self: Arc<Self>,
-        offset: u64,
-        res: Result<(Arc<Buffer>, i32), CompletionError>,
-    ) -> Option<CompletionError> {
-        let Ok((buf, bytes_read)) = res else {
-            self.finalize_loading();
-            return None;
-        };
-        // The requested bytes are all inside the file, so a read that returns
-        // fewer bytes does not show where the valid frames end.
-        if bytes_read as usize != buf.len() {
-            return Some(CompletionError::ShortReadWalFrame {
-                offset,
-                expected: buf.len(),
-                actual: bytes_read as usize,
-            });
-        }
-        let buf_slice = buf.as_slice();
-        // Snapshot salts/endianness once to avoid per-frame header locks
-        let (header_copy, use_native) = {
-            let st = self.state.read();
-            let h = self.header.lock();
-            (*h, st.use_native_endian)
-        };
-
-        let consumed = self.process_frames(buf_slice, &header_copy, use_native);
-        self.off_atomic.fetch_add(consumed as u64, Ordering::AcqRel);
-        // If we didn’t consume the full chunk, we hit a stop condition
-        if consumed < buf_slice.len() || self.off_atomic.load(Ordering::Acquire) >= self.file_size {
-            self.finalize_loading();
-        }
-        None
-    }
-
-    // Processes frames from a buffer, returns bytes processed
-    fn process_frames(&self, buf: &[u8], header: &WalHeader, use_native: bool) -> usize {
-        let mut st = self.state.write();
-        let page_size = st.page_size;
-        let frame_size = WAL_FRAME_HEADER_SIZE + page_size;
-        let mut pos = 0;
-
-        while pos + frame_size <= buf.len() {
-            let fh = &buf[pos..pos + WAL_FRAME_HEADER_SIZE];
-            let page = &buf[pos + WAL_FRAME_HEADER_SIZE..pos + frame_size];
-
-            let page_no = u32::from_be_bytes(fh[0..4].try_into().unwrap());
-            let db_size = u32::from_be_bytes(fh[4..8].try_into().unwrap());
-            let s1 = u32::from_be_bytes(fh[8..12].try_into().unwrap());
-            let s2 = u32::from_be_bytes(fh[12..16].try_into().unwrap());
-            let c1 = u32::from_be_bytes(fh[16..20].try_into().unwrap());
-            let c2 = u32::from_be_bytes(fh[20..24].try_into().unwrap());
-
-            tracing::debug!("process_frames: page_no={page_no}, db_size={db_size}, s1={s1}, s2={s2}, c1={c1}, c2={c2}");
-
-            if page_no == 0 {
-                tracing::debug!(
-                    "process_frames: unexpected page_no, stop reading WAL at initialization phase"
-                );
-                break;
-            }
-            if s1 != header.salt_1 || s2 != header.salt_2 {
-                tracing::debug!(
-                    "WAL_SCAN stop: frame={} salt mismatch frame=({}, {}) header=({}, {})",
-                    st.frame_idx,
-                    s1,
-                    s2,
-                    header.salt_1,
-                    header.salt_2
-                );
-                tracing::debug!(
-                    "process_frames: salt mismatch, stop reading WAL at initialization phase"
-                );
-                break;
-            }
-
-            let seed = checksum_wal(&fh[0..8], header, st.cumulative_checksum, use_native);
-            let calc = checksum_wal(page, header, seed, use_native);
-            if calc != (c1, c2) {
-                tracing::debug!(
-                    " WAL_SCAN stop: process_frames, checksum mismatch, stop reading WAL at initialization phase: frame={} checksum mismatch calc=({},{}) file=({},{})",
-                    st.frame_idx,
-                    calc.0,
-                    calc.1,
-                    c1,
-                    c2
-                );
-                break;
-            }
-
-            st.cumulative_checksum = calc;
-            let frame_idx = st.frame_idx;
-            st.pending_frames
-                .entry(page_no as u64)
-                .or_default()
-                .push(frame_idx);
-
-            if db_size > 0 {
-                st.last_valid_frame = st.frame_idx;
-                st.last_valid_checksum = calc;
-                tracing::debug!(
-                    "WAL_SCAN commit frame={} page_no={} db_size={}",
-                    st.frame_idx,
-                    page_no,
-                    db_size
-                );
-                self.flush_pending_frames(&mut st);
-            }
-            st.frame_idx += 1;
-            pos += frame_size;
-        }
-        pos
-    }
-
-    fn flush_pending_frames(&self, state: &mut StreamingState) {
-        if state.pending_frames.is_empty() {
-            return;
-        }
-        let wfs = self.wal_shared.read();
-        let mut frame_cache = wfs.runtime.frame_cache.lock();
-        for (page, mut frames) in state.pending_frames.drain() {
-            // Only include frames up to last valid commit
-            frames.retain(|&f| f <= state.last_valid_frame);
-            if !frames.is_empty() {
-                frame_cache.entry(page).or_default().extend(frames);
-            }
-        }
-        wfs.metadata
-            .max_frame
-            .store(state.last_valid_frame, Ordering::Release);
-        // Recovery populates `frame_cache` directly (not via `cache_frame`), so
-        // seed the high-water with the recovered frames; otherwise the first
-        // post-recovery rewind/slot-reuse could go undetected.
-        wfs.runtime
-            .frame_cache_high_water
-            .fetch_max(state.last_valid_frame, Ordering::AcqRel);
-    }
-
-    /// Finalizes the loading process
-    fn finalize_loading(&self) {
-        let mut wfs = self.wal_shared.write();
-        let st = self.state.read();
-        tracing::debug!(
-            "WAL_SCAN finalize last_valid_frame={} pending_pages={} header_valid={}",
-            st.last_valid_frame,
-            st.pending_frames.len(),
-            st.header_valid
-        );
-
-        let max_frame = st.last_valid_frame;
-        if max_frame > 0 {
-            let mut frame_cache = wfs.runtime.frame_cache.lock();
-            for frames in frame_cache.values_mut() {
-                frames.retain(|&f| f <= max_frame);
-            }
-            frame_cache.retain(|_, frames| !frames.is_empty());
-            let header = wfs.metadata.wal_header.lock();
-            wfs.runtime.overflow_fallback_coverage.lock().record(
-                header.checkpoint_seq,
-                header.salt_1,
-                header.salt_2,
-                max_frame,
-            );
-        } else {
-            wfs.runtime.overflow_fallback_coverage.lock().clear();
-        }
-
-        wfs.metadata.max_frame.store(max_frame, Ordering::SeqCst);
-        // use checksum of last valid commit frame, not necessarily the last frame
-        wfs.metadata.last_checksum = st.last_valid_checksum;
-        if st.header_valid {
-            wfs.metadata.initialized.store(true, Ordering::SeqCst);
-        }
-        wfs.metadata.nbackfills.store(0, Ordering::SeqCst);
-        wfs.metadata.loaded.store(true, Ordering::SeqCst);
-
-        self.done.store(true, Ordering::Release);
-        tracing::debug!(
-            "WAL loading complete: {} frames processed, last commit at frame {}",
-            st.frame_idx - 1,
-            max_frame
-        );
-    }
 }
 
 pub fn begin_read_wal_frame_raw<F: File + ?Sized>(
@@ -2655,6 +2246,47 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(group.len(), 1);
         assert!(group.completions().iter().all(|c| c.finished()));
+    }
+
+    /// Recovery through a file gives the shared state of the scan. The cut
+    /// files include a file with no complete header and a file that ends in
+    /// a frame.
+    #[quickcheck_macros::quickcheck]
+    fn prop_recovery_gives_the_shared_state_of_the_scan(
+        wal: crate::storage::wal_scan_decoder::tests::TestWal,
+        cut: Option<usize>,
+    ) -> bool {
+        let len = cut.map_or(wal.bytes.len(), |cut| cut % (wal.bytes.len() + 1));
+        let bytes = &wal.bytes[..len];
+        let scan = crate::storage::wal_scan_decoder::tests::scan_whole(bytes);
+
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let file = io
+            .open_file("recovery-wal", crate::OpenFlags::Create, false)
+            .unwrap();
+        if !bytes.is_empty() {
+            let buffer = Arc::new(Buffer::new(bytes.to_vec()));
+            let c = file
+                .pwrite(0, buffer, Completion::new_write(|_| {}))
+                .unwrap();
+            io.wait_for_completion(c).unwrap();
+        }
+
+        let shared = build_shared_wal(&file, &io).unwrap();
+        let shared = shared.read();
+        let metadata = &shared.metadata;
+        let high_water = shared
+            .runtime
+            .frame_cache_high_water
+            .load(Ordering::Acquire);
+        metadata.loaded.load(Ordering::Acquire)
+            && metadata.initialized.load(Ordering::Acquire) == scan.header.is_some()
+            && *metadata.wal_header.lock() == scan.header.unwrap_or_default()
+            && metadata.max_frame.load(Ordering::Acquire) == scan.max_frame
+            && metadata.nbackfills.load(Ordering::Acquire) == 0
+            && metadata.last_checksum == scan.last_checksum
+            && high_water == scan.max_frame
+            && *shared.runtime.frame_cache.lock() == scan.frame_cache
     }
 
     #[test]
