@@ -37,6 +37,7 @@ use crate::util::{escape_sql_string_literal, normalize_ident};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
     to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
+    SequenceBeginInnerTxData,
 };
 use crate::Connection;
 use crate::Result;
@@ -267,12 +268,14 @@ pub fn emit_disk_read_nextval(
     program.preassign_label_to_next_insn(retry_top_label);
 
     program.emit_insn(Insn::SequenceBeginInnerTx {
-        db: database_id,
-        namespace: namespace.id,
-        seq_name: seq_name.to_string(),
-        path_kind_reg,
-        saved_outer_reg,
-        read_only: false,
+        data: Box::new(SequenceBeginInnerTxData {
+            db: database_id,
+            namespace: namespace.id,
+            seq_name: seq_name.to_string(),
+            path_kind_reg,
+            saved_outer_reg,
+            read_only: false,
+        }),
     });
 
     program.emit_insn(Insn::OpenWrite {
@@ -504,12 +507,14 @@ pub fn emit_sequence_state_read(
     let saved_outer_reg = program.alloc_register();
     let status_reg = program.alloc_register();
     program.emit_insn(Insn::SequenceBeginInnerTx {
-        db: database_id,
-        namespace: namespace.id,
-        seq_name: seq_name.to_string(),
-        path_kind_reg,
-        saved_outer_reg,
-        read_only: true,
+        data: Box::new(SequenceBeginInnerTxData {
+            db: database_id,
+            namespace: namespace.id,
+            seq_name: seq_name.to_string(),
+            path_kind_reg,
+            saved_outer_reg,
+            read_only: true,
+        }),
     });
     program.emit_insn(Insn::OpenRead {
         cursor_id,
@@ -580,12 +585,14 @@ pub fn emit_disk_advance_past(
     program.preassign_label_to_next_insn(retry_top_label);
 
     program.emit_insn(Insn::SequenceBeginInnerTx {
-        db: database_id,
-        namespace: namespace.id,
-        seq_name: seq_name.to_string(),
-        path_kind_reg,
-        saved_outer_reg,
-        read_only: false,
+        data: Box::new(SequenceBeginInnerTxData {
+            db: database_id,
+            namespace: namespace.id,
+            seq_name: seq_name.to_string(),
+            path_kind_reg,
+            saved_outer_reg,
+            read_only: false,
+        }),
     });
 
     program.emit_insn(Insn::OpenWrite {

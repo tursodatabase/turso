@@ -14908,17 +14908,15 @@ pub fn op_sequence_begin_inner_tx(
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(
-        SequenceBeginInnerTx {
-            db,
-            namespace,
-            seq_name,
-            path_kind_reg,
-            saved_outer_reg,
-            read_only,
-        },
-        insn
-    );
+    load_insn!(SequenceBeginInnerTx { data }, insn);
+    let crate::vdbe::insn::SequenceBeginInnerTxData {
+        db,
+        namespace,
+        seq_name,
+        path_kind_reg,
+        saved_outer_reg,
+        read_only,
+    } = data.as_ref();
 
     let conn = connection.clone();
     if !read_only && conn.is_tx_read_only() {

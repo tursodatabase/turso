@@ -2097,21 +2097,16 @@ pub fn insn_to_row(
                      against outer mv_tx r[{saved_outer_reg}]"
                 ),
             ),
-            Insn::SequenceBeginInnerTx {
-                db,
-                seq_name,
-                path_kind_reg,
-                saved_outer_reg,
-                ..
-            } => (
+            Insn::SequenceBeginInnerTx { data } => (
                 "SequenceBeginInnerTx",
-                *db as i64,
-                *path_kind_reg as i64,
-                *saved_outer_reg as i64,
-                Value::build_text(seq_name.clone()),
+                data.db as i64,
+                data.path_kind_reg as i64,
+                data.saved_outer_reg as i64,
+                Value::build_text(data.seq_name.clone()),
                 0,
                 format!(
-                    "r[{path_kind_reg}] = path; r[{saved_outer_reg}] = saved outer mv_tx"
+                    "r[{}] = path; r[{}] = saved outer mv_tx",
+                    data.path_kind_reg, data.saved_outer_reg
                 ),
             ),
             Insn::SequenceCommitInnerTx {

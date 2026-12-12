@@ -295,6 +295,19 @@ pub struct RenameTableData {
     pub to: String,
 }
 
+/// Data for SequenceBeginInnerTx instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct SequenceBeginInnerTxData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub seq_name: String,
+    pub path_kind_reg: usize,
+    pub saved_outer_reg: usize,
+    /// The inner tx only reads: it also begins on a read-only
+    /// connection, and the matching commit rolls it back.
+    pub read_only: bool,
+}
+
 /// Data for SequenceComputeNext instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct SequenceComputeNextData {
@@ -1975,14 +1988,7 @@ pub enum Insn {
     ///   `db`. Format is private to the begin/commit pair; consumers
     ///   must not interpret it. `Null` when Skipped.
     SequenceBeginInnerTx {
-        db: usize,
-        namespace: NamespaceId,
-        seq_name: String,
-        path_kind_reg: usize,
-        saved_outer_reg: usize,
-        /// The inner tx only reads: it also begins on a read-only
-        /// connection, and the matching commit rolls it back.
-        read_only: bool,
+        data: Box<SequenceBeginInnerTxData>,
     },
     /// Commit the autonomous inner transaction started by a matching
     /// `SequenceBeginInnerTx`. Multi-step: drives the inner's
