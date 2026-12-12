@@ -890,6 +890,19 @@ pub trait Dialect: Send + Sync + 'static {
     /// the function that runs it.
     fn chooses_function_named(&self, name: &str) -> bool;
 
+    /// Chooses how the call of the table function `name` in FROM runs, from
+    /// the types of its arguments. `args` gives the types, and is only called
+    /// by a dialect that needs them. The choice casts the arguments it names
+    /// and leaves `function` empty: the table function that runs is the one
+    /// that was written. `cast_result` gives the type of the first visible
+    /// column of the table function for this call. An error refuses the call. A function that the
+    /// dialect does not choose runs as the engine runs it.
+    fn choose_table_function(
+        &self,
+        name: &str,
+        args: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<FunctionChoice>;
+
     /// Chooses the `=` of `x IN (a, b, ...)` for the values that read no
     /// column, when the dialect picks one type for `x` and all of them at
     /// once. `operands` gives the types of `x` and then of each value, and is

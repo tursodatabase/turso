@@ -5,6 +5,7 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
+use crate::casts::{self, CastType};
 use crate::catalog::{self, PostgresDialect, TypingMode, BUILTIN_SCHEMA_NAMES};
 use crate::descriptions::check_table_owner;
 use crate::error::{
@@ -14,31 +15,34 @@ use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_sche
 use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
-    find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState, SetRole,
-    SettingScope,
+    find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState,
+    PreparedStatement, SetRole, SettingScope,
 };
 use crate::sql_functions;
 use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
+use turso_core::dialect::CastContext;
 use turso_core::dialect::Dialect;
 use turso_core::function::Func;
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
+use turso_core::Numeric;
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
-use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
+use turso_pg_parser::prepared::{ExecuteArgument, PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
-    SQLSTATE_DUPLICATE_SCHEMA, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-    SQLSTATE_RESERVED_NAME, SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DATATYPE_MISMATCH,
+    SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_SCHEMA,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+    SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_SCHEMA_NAME,
+    SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE, SQLSTATE_RESERVED_NAME,
+    SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
     check_enum_labels, create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt,
@@ -51,6 +55,7 @@ use turso_pg_parser::translator::{
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
 use turso_pg_parser::StatementTarget;
+use turso_pg_parser::WrittenTypeName;
 
 use crate::copy::parse_copy_text_format;
 use turso_core::SessionRole;
@@ -413,7 +418,7 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
         ));
     }
     let was_aborted = pg_conn.tx.is_aborted();
-    let result = prepare_statement_inner(pg_conn, sql);
+    let result = prepare_statement_inner(pg_conn, sql, &[]);
     // In PostgreSQL any error inside a transaction block aborts the block,
     // including errors raised before execution: syntax errors, unknown
     // objects, unsupported statements. A snapshot-taking statement that
@@ -435,6 +440,7 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
 fn prepare_statement_inner(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
+    parameter_types: &[ast::Type],
 ) -> Result<crate::Statement> {
     let TranslatedStatement {
         translated,
@@ -442,7 +448,7 @@ fn prepare_statement_inner(
         result_kind,
         marks_query_start,
         enum_labels,
-    } = match translate_statement(pg_conn, sql)? {
+    } = match translate_statement(pg_conn, sql, parameter_types)? {
         Translation::Prepared(stmt) => return Ok(*stmt),
         Translation::Translated(translated) => *translated,
     };
@@ -540,6 +546,7 @@ struct TranslatedStatement<'a> {
 fn translate_statement<'a>(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &'a str,
+    parameter_types: &[ast::Type],
 ) -> Result<Translation<'a>> {
     reject_sqlite_catalog_access(sql)?;
 
@@ -684,13 +691,14 @@ fn translate_statement<'a>(
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
-        .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
+        .with_type_modifier_check(crate::pg_type::check_written_modifiers)
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |schema, table, name| {
             constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
         })
-        .with_repeated_unique_column_check();
+        .with_repeated_unique_column_check()
+        .with_parameter_types(parameter_types.to_vec());
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
@@ -797,10 +805,13 @@ fn execute_prepared(
     pg_conn: &Arc<PgConnectionInner>,
     execute: &PgExecuteStmt,
 ) -> Result<crate::Statement> {
-    let prepared = session_state(&pg_conn.conn)?
+    let PreparedStatement {
+        stmt: prepared,
+        parameters,
+    } = session_state(&pg_conn.conn)?
         .prepared(&execute.name)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
-    if execute.args.len() != prepared.parameter_count {
+    if execute.args.len() != parameters.len() {
         return Err(translation_error(
             &pg_conn.conn,
             turso_pg_parser::prepared::wrong_argument_count(&prepared.name),
@@ -809,15 +820,18 @@ fn execute_prepared(
     let values = execute
         .args
         .iter()
-        .map(|arg| match arg {
-            Some(text) => crate::pg_type::oid_input(text),
-            None => Ok(Value::Null),
-        })
+        .zip(&parameters)
+        .enumerate()
+        .map(|(i, (arg, parameter))| execute_argument_value(&pg_conn.conn, i + 1, arg, parameter))
         .collect::<Result<Vec<_>>>()?;
+    let declared_types = parameters
+        .iter()
+        .map(|parameter| parameter.declared.clone())
+        .collect::<Vec<_>>();
     let tag = CommandTag::of(
         &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
     );
-    let mut stmt = prepare_statement_inner(pg_conn, &prepared.query)?;
+    let mut stmt = prepare_statement_inner(pg_conn, &prepared.query, &declared_types)?;
     for (i, value) in values.into_iter().enumerate() {
         let index = stmt
             .parameter_index(&format!("${}", i + 1))
@@ -830,11 +844,140 @@ fn execute_prepared(
     Ok(stmt.with_executed_tag(tag))
 }
 
+/// A parameter of a prepared statement, with the type that its query declares.
+#[derive(Clone)]
+pub(crate) struct ParameterType {
+    cast: CastType,
+    declared: ast::Type,
+}
+
+/// The declared type of the parameter written as `written`.
+///
+/// FIXME(pg-catalog): A parameter of an enum, a domain, an array or another
+/// type that CREATE TYPE made is refused, because the typer gives a parameter
+/// only a registered scalar type and an argument has no INPUT of such a type.
+/// A typed expression tree and the INPUT of every type replace this limit.
+fn parameter_type(
+    conn: &Arc<turso_core::Connection>,
+    written: &WrittenTypeName,
+) -> Result<ParameterType> {
+    let named = crate::pg_type::lookup_written_type_name(conn, written.clone())?;
+    let declared = match &named.kind {
+        crate::pg_type::NamedTypeKind::BuiltIn { typname, .. } if named.array_dimensions == 0 => {
+            CastType::from_name(typname)
+                .filter(|_| {
+                    conn.with_schema(turso_core::MAIN_DB_ID, |schema| {
+                        schema.get_type_def_unchecked(typname).is_some()
+                    })
+                })
+                .map(|cast| ParameterType {
+                    cast,
+                    declared: ast::Type {
+                        name: (*typname).to_string(),
+                        size: None,
+                        array_dimensions: 0,
+                    },
+                })
+        }
+        _ => None,
+    };
+    declared.ok_or_else(|| {
+        crate::error::sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "PREPARE with a parameter of type {}{} is not supported",
+                named.written_name,
+                "[]".repeat(named.array_dimensions as usize)
+            ),
+            None,
+        )
+    })
+}
+
+/// The value to bind for the argument `number` of EXECUTE.
+///
+/// FIXME(pg-catalog): The type of a number constant (int4, int8 or numeric
+/// from its text) is hand-coded. A typed expression tree that evaluates the
+/// arguments as PostgreSQL does replaces it.
+fn execute_argument_value(
+    conn: &Arc<turso_core::Connection>,
+    number: usize,
+    argument: &ExecuteArgument,
+    parameter: &ParameterType,
+) -> Result<Value> {
+    let target = parameter.cast;
+    let (source, value) = match argument {
+        ExecuteArgument::Null => return Ok(Value::Null),
+        ExecuteArgument::String(text) => {
+            return casts::convert(
+                conn,
+                &Value::build_text(text.clone()),
+                CastType::Text,
+                target,
+            )
+        }
+        ExecuteArgument::Number(text) => number_constant(conn, text)?,
+        ExecuteArgument::Boolean(value) => (CastType::Bool, Value::from_i64(i64::from(*value))),
+    };
+    if casts::resolve(source, target, CastContext::Assignment).is_err() {
+        return Err(crate::error::sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!(
+                "parameter ${number} of type {} cannot be coerced to the expected type {}",
+                source.formatted_name(),
+                target.formatted_name()
+            ),
+            None,
+        ));
+    }
+    casts::convert(conn, &value, source, target)
+}
+
+/// The type and the value of a number constant, which may be signed. It is an
+/// int4 or an int8 when int8 INPUT reads it, and a numeric otherwise.
+fn number_constant(conn: &Arc<turso_core::Connection>, text: &str) -> Result<(CastType, Value)> {
+    let as_text = Value::build_text(text.to_string());
+    if let Ok(integer @ Value::Numeric(Numeric::Integer(number))) =
+        casts::convert(conn, &as_text, CastType::Text, CastType::Int8)
+    {
+        let source = CastType::from_name(crate::typing::integer_constant_type(number))
+            .expect("int4 and int8 are cast types");
+        return Ok((source, integer));
+    }
+    Ok((
+        CastType::Numeric,
+        turso_core::stored_numeric_from_text(text)?,
+    ))
+}
+
+/// Refuses the modifiers written after the types of a function, as
+/// PostgreSQL does before it ignores them.
+fn check_function_modifiers(
+    definition: &turso_pg_parser::translator::SqlFunctionDefinition,
+) -> std::result::Result<(), ParseError> {
+    for parameter in &definition.parameters {
+        crate::pg_type::check_written_modifiers(&parameter.type_name, &parameter.type_modifiers)?;
+    }
+    crate::pg_type::check_written_modifiers(
+        &definition.return_type,
+        &definition.return_type_modifiers,
+    )
+}
+
 /// Prepares the query of a `PREPARE`, so that an error in it comes when
 /// PREPARE runs, as in PostgreSQL. A write in a read-only transaction fails
 /// when EXECUTE runs it.
 fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
-    match prepare_statement_inner(pg_conn, &stmt.query) {
+    let parameters = stmt
+        .parameter_types
+        .iter()
+        .map(|written| parameter_type(&pg_conn.conn, written))
+        .collect::<Result<Vec<_>>>()?;
+    let declared_types = parameters
+        .iter()
+        .map(|parameter| parameter.declared.clone())
+        .collect::<Vec<_>>();
+    match prepare_statement_inner(pg_conn, &stmt.query, &declared_types) {
         Ok(_) | Err(LimboError::ReadOnly) => Ok(()),
         Err(error) => Err(error),
     }
@@ -1475,8 +1618,13 @@ impl DeferredOperation {
                         return Ok(None);
                     }
                     FrontendStmt::Prepare(stmt) => {
+                        let parameters = stmt
+                            .parameter_types
+                            .iter()
+                            .map(|written| parameter_type(conn, written))
+                            .collect::<Result<Vec<_>>>()?;
                         session_state(conn)?
-                            .prepare(stmt.clone())
+                            .prepare(stmt.clone(), parameters)
                             .map_err(|e| translation_error(conn, e))?;
                         return Ok(None);
                     }
@@ -1690,7 +1838,7 @@ impl CommandSequence {
                 crate::Statement::new(conn.prepare_ast_stmt(stmt.clone()).map_err(schema_error)?)
             }
             DeferredCommand::Postgres(_) => {
-                prepare_statement_inner(pg_conn, sql)?.without_tx_tracking()
+                prepare_statement_inner(pg_conn, sql, &[])?.without_tx_tracking()
             }
             DeferredCommand::Sqlite(_) => crate::Statement::new(conn.prepare_sqlite(sql)?),
             DeferredCommand::Engine(_) => {
@@ -2414,6 +2562,10 @@ fn try_prepare_special(
     };
     if let FrontendStmt::Prepare(prepare) = &stmt {
         check_prepare(pg_conn, prepare)?;
+    }
+    if let FrontendStmt::CreateFunction(create) = &stmt {
+        check_function_modifiers(&create.definition)
+            .map_err(|e| translation_error(&pg_conn.conn, e))?;
     }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),

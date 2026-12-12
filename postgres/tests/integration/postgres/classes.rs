@@ -966,7 +966,7 @@ fn stored_policy_oids(conn: &Arc<Connection>, relname: &str) -> Vec<(String, i64
         "SELECT json_extract(c.relpolicies, '$[' || p.i || '].polname'), \
                 json_extract(c.relpolicies, '$[' || p.i || '].oid') \
          FROM __turso_internal_classes c, \
-              generate_series(0, json_array_length(c.relpolicies) - 1) AS p(i) \
+              generate_series(0, CAST(json_array_length(c.relpolicies) - 1 AS int4)) AS p(i) \
          WHERE c.relname = '{relname}' ORDER BY p.i"
     ))
     .unwrap()

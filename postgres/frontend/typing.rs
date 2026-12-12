@@ -153,6 +153,16 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     }
 }
 
+/// The type that PostgreSQL gives an integer constant: int4 when it fits, and
+/// int8 otherwise.
+pub(crate) fn integer_constant_type(value: i64) -> &'static str {
+    if i32::try_from(value).is_ok() {
+        "int4"
+    } else {
+        "int8"
+    }
+}
+
 fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
     match literal {
         ast::Literal::Null => ExprType::Null,
@@ -160,14 +170,9 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
         ast::Literal::Blob(_) => registered(typer, "bytea"),
         ast::Literal::True | ast::Literal::False => registered(typer, "bool"),
         ast::Literal::Numeric(_) => match literal_default_value(literal) {
-            Ok(Value::Numeric(Numeric::Integer(value))) => registered(
-                typer,
-                if i32::try_from(value).is_ok() {
-                    "int4"
-                } else {
-                    "int8"
-                },
-            ),
+            Ok(Value::Numeric(Numeric::Integer(value))) => {
+                registered(typer, integer_constant_type(value))
+            }
             _ => registered(typer, "numeric"),
         },
         ast::Literal::CurrentDate => registered(typer, "date"),

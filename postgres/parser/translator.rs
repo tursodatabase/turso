@@ -86,7 +86,7 @@ type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// Says whether the type with this name takes no modifier: its `typmodin` in
 /// `pg_type` is 0.
-type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
+type TypeModifierCheck = Box<dyn Fn(&str, &[i64]) -> Result<(), ParseError>>;
 type InternalFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// A function that returns what the schema of a table uses a name for. Its
@@ -123,7 +123,7 @@ pub struct PostgreSQLTranslator {
     /// stored in the schema is translated again.
     is_scalar_function: Option<ScalarFunctionCheck>,
     /// None when nothing is known about the types, as in tests.
-    type_takes_no_modifier: Option<TypeTakesNoModifierCheck>,
+    type_modifier_check: Option<TypeModifierCheck>,
     /// None when nothing is known about the functions, as in tests.
     is_internal_function: Option<InternalFunctionCheck>,
     /// Table name in scope while a generation expression is being translated.
@@ -136,11 +136,20 @@ pub struct PostgreSQLTranslator {
     /// Whether the translator refuses a UNIQUE constraint that names a column
     /// twice.
     refuses_repeated_unique_column: bool,
+    /// The declared type of each parameter, by position.
+    parameter_types: Vec<ast::Type>,
 }
 
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A translator that gives the parameter `$n` the declared type
+    /// `types[n - 1]`, when there is one.
+    pub fn with_parameter_types(mut self, types: Vec<ast::Type>) -> Self {
+        self.parameter_types = types;
+        self
     }
 
     /// A translator that names a serial column's sequence around the
@@ -185,32 +194,19 @@ impl PostgreSQLTranslator {
     /// modifier. For any other type, a modifier is refused as not supported.
     pub fn with_type_modifier_check(
         mut self,
-        takes_no_modifier: impl Fn(&str) -> bool + 'static,
+        check: impl Fn(&str, &[i64]) -> Result<(), ParseError> + 'static,
     ) -> Self {
-        self.type_takes_no_modifier = Some(Box::new(takes_no_modifier));
+        self.type_modifier_check = Some(Box::new(check));
         self
     }
 
-    /// The error for a modifier written after the type `pg_type`, which is
-    /// `otherwise` when the type may take a modifier.
-    fn type_modifier_error(&self, pg_type: &str, otherwise: ParseError) -> ParseError {
-        let takes_none = self
-            .type_takes_no_modifier
-            .as_ref()
-            .is_some_and(|takes_no_modifier| takes_no_modifier(pg_type));
-        if takes_none {
-            let element = pg_type.trim_end_matches("[]");
-            let written = if element.len() == pg_type.len() {
-                element.to_string()
-            } else {
-                format!("{element}[]")
-            };
-            return ParseError::sqlstate(
-                crate::sqlstate::SQLSTATE_SYNTAX_ERROR,
-                format!("type modifier is not allowed for type \"{written}\""),
-            );
+    /// Fails when the type `pg_type` does not allow the modifiers written
+    /// after it.
+    fn check_type_modifiers(&self, pg_type: &str, typmods: &[i64]) -> Result<(), ParseError> {
+        match &self.type_modifier_check {
+            Some(check) if !typmods.is_empty() => check(pg_type, typmods),
+            _ => Ok(()),
         }
-        otherwise
     }
 
     fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
@@ -221,10 +217,9 @@ impl PostgreSQLTranslator {
             )
         })?;
         if !typmods.is_empty() && mapping.type_params.is_empty() {
-            return Err(self.type_modifier_error(
-                pg_type,
-                ParseError::not_supported(format!("a type modifier on {pg_type}")),
-            ));
+            return Err(ParseError::not_supported(format!(
+                "a type modifier on {pg_type}"
+            )));
         }
         check_array_dimensions(mapping.array_dimensions)?;
         Ok(mapping)
@@ -4175,10 +4170,7 @@ impl PostgreSQLTranslator {
                 Some(hint) => error.with_hint(hint),
                 None => error,
             };
-            return Err(match written {
-                Some(name) => self.type_modifier_error(&name, error),
-                None => error,
-            });
+            return Err(error);
         }
         let written = written?;
         if written.sql_name().eq_ignore_ascii_case("int8") {
@@ -4258,7 +4250,11 @@ impl PostgreSQLTranslator {
             )
         })?;
 
-        Ok(ast::Expr::Parameter(ast::Parameter::indexed(index)))
+        let declared = self.parameter_types.get(param_ref.number as usize - 1);
+        Ok(ast::Expr::Parameter(match declared {
+            Some(ty) => ast::Parameter::declared(index, ty.clone()),
+            None => ast::Parameter::indexed(index),
+        }))
     }
 
     /// Translates an IS [NOT] TRUE, FALSE or UNKNOWN test.
@@ -6825,7 +6821,7 @@ impl PostgreSQLTranslator {
             } else {
                 error
             };
-            return Err(self.type_modifier_error(&pg_type, error));
+            return Err(error);
         }
         if !type_name_node.array_bounds.is_empty() {
             return Err(ParseError::not_supported(
@@ -6931,22 +6927,6 @@ struct RewrittenFunction {
     /// The column of the engine's table function that holds each column of the result,
     /// and the name PostgreSQL gives that column, for a call with this many arguments.
     columns: fn(usize) -> Vec<(ast::Expr, String)>,
-}
-
-fn is_cast_to_interval_or_time(expr: &ast::Expr) -> bool {
-    match expr {
-        ast::Expr::Cast {
-            type_name: Some(ty),
-            ..
-        } => {
-            ty.array_dimensions == 0
-                && matches!(ty.name.to_ascii_lowercase().as_str(), "interval" | "time")
-        }
-        ast::Expr::Parenthesized(inner) => {
-            inner.iter().any(|expr| is_cast_to_interval_or_time(expr))
-        }
-        _ => false,
-    }
 }
 
 /// The most arrays one call of unnest() in FROM can take.
@@ -7083,16 +7063,6 @@ fn translate_rewritten_function(
     call: CallShape,
 ) -> Result<ast::SelectTable, ParseError> {
     (function.check_call)(call)?;
-    // FIXME(pg-catalog): The engine's generate_series reads an interval as a step
-    // of 1 and never ends. A call is refused only when an argument is written as
-    // an interval or a time: the types of a column or a function result are not
-    // known here. Resolving the call by the pg_proc rows of generate_series replaces this.
-    if function.name == "generate_series" && args.iter().any(|arg| is_cast_to_interval_or_time(arg))
-    {
-        return Err(ParseError::not_supported(
-            "generate_series with an interval or time argument",
-        ));
-    }
     if call.has_column_definition_list {
         return Err(ParseError::syntax_error(
             "a column definition list is only allowed for functions returning \"record\"",
@@ -11341,6 +11311,8 @@ pub struct SqlFunctionDefinition {
     pub parameters: Vec<SqlFunctionParameter>,
     /// The return type as PostgreSQL names it, such as `uuid` or `int4`.
     pub return_type: String,
+    /// The modifiers written after the return type.
+    pub return_type_modifiers: Vec<i64>,
     pub volatility: FunctionVolatility,
     /// The body as written, PostgreSQL's `pg_proc.prosrc`.
     pub source: String,
@@ -11385,6 +11357,9 @@ pub struct SqlFunctionParameter {
     pub name: Option<String>,
     /// The type as PostgreSQL names it, such as `text` or `int4`.
     pub type_name: String,
+    /// The modifiers written after the type. PostgreSQL checks them and then
+    /// ignores them.
+    pub type_modifiers: Vec<i64>,
     /// What the body reads for the parameter: the argument, which is the
     /// variable with the parameter's number in this expression, cast to the
     /// parameter's type.
@@ -11507,6 +11482,7 @@ fn sql_function_definition(
     // PostgreSQL ignores a type modifier of the return type, as it does for
     // a parameter: a function that returns varchar(2) can return a longer
     // text, and one that returns numeric(5,1) does not round its result.
+    let return_type_modifiers = type_name_integer_typmods(return_type)?;
     let return_type = &pg_query::protobuf::TypeName {
         typmods: Vec::new(),
         ..return_type.clone()
@@ -11558,6 +11534,7 @@ fn sql_function_definition(
     Ok(SqlFunctionDefinition {
         parameters,
         return_type: return_type_name,
+        return_type_modifiers,
         volatility,
         source,
         body,
@@ -11577,7 +11554,11 @@ fn sql_function_parameter(
         .arg_type
         .as_ref()
         .ok_or_else(|| ParseError::internal_error("function parameter has no type"))?;
-    let type_name_text = written_type_name(type_name)?;
+    let type_modifiers = type_name_integer_typmods(type_name)?;
+    let type_name_text = written_type_name(&pg_query::protobuf::TypeName {
+        typmods: Vec::new(),
+        ..type_name.clone()
+    })?;
     let argument = pg_query::protobuf::Node {
         node: Some(Node::ParamRef(pg_query::protobuf::ParamRef {
             number,
@@ -11600,6 +11581,7 @@ fn sql_function_parameter(
     Ok(SqlFunctionParameter {
         name: (!parameter.name.is_empty()).then(|| parameter.name.clone()),
         type_name: type_name_text,
+        type_modifiers,
         value,
     })
 }
@@ -12650,6 +12632,37 @@ fn is_default_collation(collname: &[pg_query::protobuf::Node]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parameter_has_the_type_that_is_declared_for_it() {
+        let int4 = ast::Type {
+            name: "int4".to_string(),
+            size: None,
+            array_dimensions: 0,
+        };
+        let parsed = crate::parse("SELECT $1, $2, $3").unwrap();
+        let translated = PostgreSQLTranslator::new()
+            .with_parameter_types(vec![int4.clone()])
+            .translate(&parsed)
+            .unwrap();
+        let ast::Stmt::Select(select) = translated else {
+            panic!("a SELECT translates to a SELECT");
+        };
+        let ast::OneSelect::Select { columns, .. } = select.body.select else {
+            panic!("a plain SELECT");
+        };
+        let kinds = columns
+            .iter()
+            .map(|column| match column {
+                ast::ResultColumn::Expr(expr, _) => match expr.as_ref() {
+                    ast::Expr::Parameter(parameter) => parameter.custom_type().cloned(),
+                    other => panic!("not a parameter: {other:?}"),
+                },
+                other => panic!("not an expression: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, vec![Some(int4), None, None]);
+    }
 
     #[test]
     fn frontend_stmt_names_each_kind_the_frontend_runs() {

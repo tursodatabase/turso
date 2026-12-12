@@ -1,0 +1,154 @@
+@database :memory:
+
+# generate_series in FROM: the row of pg_proc is chosen from the types of the
+# arguments. The engine counts integers only, so a row for another type fails
+# with 0A000.
+
+test int4-rows {
+    SELECT * FROM generate_series(1, 3);
+}
+expect {
+    1
+    2
+    3
+}
+
+test int4-rows-with-a-negative-step {
+    SELECT * FROM generate_series(3, 1, -1);
+}
+expect {
+    3
+    2
+    1
+}
+
+test a-bigint-argument-chooses-the-bigint-row {
+    SELECT * FROM generate_series(1::int8, 3);
+}
+expect {
+    1
+    2
+    3
+}
+
+test a-literal-above-int4-chooses-the-bigint-row {
+    SELECT count(*) FROM generate_series(2147483647, 2147483649);
+}
+expect {
+    3
+}
+
+test smallint-arguments-are-ambiguous {
+    SELECT * FROM generate_series(1::int2, 2::int2);
+}
+@sqlstate 42725
+expect error {
+    is not unique
+}
+
+test an-integer-column-is-an-argument {
+    CREATE TABLE t(n int, b int8);
+    INSERT INTO t VALUES (2, 3);
+    SELECT n, g FROM t, generate_series(1, n) g;
+}
+expect {
+    2|1
+    2|2
+}
+
+test a-bigint-column-is-an-argument {
+    CREATE TABLE t(n int, b int8);
+    INSERT INTO t VALUES (2, 3);
+    SELECT count(*) FROM t, generate_series(n, b);
+}
+expect {
+    2
+}
+
+test untyped-arguments-are-ambiguous {
+    SELECT * FROM generate_series('1', '3');
+}
+@sqlstate 42725
+expect error {
+    is not unique
+}
+
+test a-date-argument-has-no-function {
+    SELECT * FROM generate_series('2020-01-01'::date, '2020-01-03'::date);
+}
+@sqlstate 42883
+expect error {
+    does not exist
+}
+
+test a-text-column-has-no-function {
+    CREATE TABLE t(s text);
+    SELECT * FROM t, generate_series(1, s);
+}
+@sqlstate 42883
+expect error {
+    does not exist
+}
+
+@compat-gap "function:generate_series"
+test numeric-arguments-choose-the-numeric-row {
+    SELECT * FROM generate_series(1, 2.5);
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test a-numeric-step-chooses-the-numeric-row {
+    SELECT count(*) FROM generate_series(1, 3, 0.5);
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test timestamp-arguments-choose-the-timestamp-row {
+    SELECT count(*) FROM generate_series('2020-01-01'::timestamp, '2020-01-03'::timestamp, '1 day');
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test timestamptz-arguments-choose-the-timestamptz-row {
+    SELECT count(*) FROM generate_series('2020-01-01 00:00:00+00'::timestamptz, '2020-01-03 00:00:00+00'::timestamptz, '1 day');
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test a-timestamp-column-chooses-the-timestamp-row {
+    CREATE TABLE t(ts timestamp);
+    INSERT INTO t VALUES ('2020-01-01');
+    SELECT count(*) FROM t, generate_series(ts, ts + interval '2 days', '1 day');
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test an-interval-step-chooses-a-row-for-an-interval {
+    SELECT count(*) FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-02', interval '1 hour');
+}
+expect {
+    25
+}
+@sqlstate 0A000
+expect @tursopg error {}

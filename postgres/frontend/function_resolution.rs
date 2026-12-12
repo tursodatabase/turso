@@ -4,7 +4,7 @@ use crate::catalog::{pg_type_name, pg_type_oid};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::{engine_type_oid, operand_type_name};
-use crate::procs::{is_resolved, PROCS, UNIMPLEMENTED_SOURCES};
+use crate::procs::{is_resolved, Proc, PROCS, UNIMPLEMENTED_SOURCES};
 use crate::resolve::{resolve_function, ArgCoercion, ArgType, PgCatalog, Resolution, ResolveError};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, FunctionChoice, OperandType};
@@ -14,14 +14,53 @@ use turso_pg_parser::sqlstate::SQLSTATE_INDETERMINATE_DATATYPE;
 /// Chooses the `pg_proc` row of the call, as PostgreSQL does, when the
 /// frontend runs the function under the `prosrc` of its rows. The call then
 /// runs that function, with each argument cast as the coercion of the row
-/// says. `None` for any other function. A call of one of these functions that
-/// the resolver cannot choose fails: with 42883 when an argument has no type
-/// that `pg_type` has a row for here, and with 0A000 for a call that the
-/// resolver does not handle yet.
+/// says. `None` for any other function, and for a function that returns a
+/// set, which a table function in FROM runs ([choose_table_function]). A call
+/// of one of these functions that the resolver cannot choose fails: with 42883
+/// when an argument has no type that `pg_type` has a row for here, and with
+/// 0A000 for a call that the resolver does not handle yet.
 pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<FunctionChoice>> {
-    if !is_resolved(name) {
+    if !is_resolved(name) || returns_set(name) {
         return Ok(None);
     }
+    let (row, call) = choose_row(name, arguments)?;
+    Ok(Some(FunctionChoice::Chosen(ChosenFunction {
+        function: Some(row.source.to_string()),
+        cast_args: cast_args(name, &call)?,
+        cast_result: None,
+    })))
+}
+
+/// Chooses the `pg_proc` row of the call of a table function in FROM, as
+/// [choose] does. The table function that runs is the one written, and the
+/// choice casts its arguments to the types of the row. `LeftToTheEngine` for
+/// a function that is not resolved here.
+pub(crate) fn choose_table_function(
+    name: &str,
+    arguments: &[OperandType],
+) -> Result<FunctionChoice> {
+    if !is_resolved(name) || !returns_set(name) {
+        return Ok(FunctionChoice::LeftToTheEngine);
+    }
+    let (_, call) = choose_row(name, arguments)?;
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args: cast_args(name, &call)?,
+        cast_result: cast_type(call.result_type),
+    }))
+}
+
+/// Whether the rows of `pg_proc` named `name` return a set.
+fn returns_set(name: &str) -> bool {
+    PROCS.iter().any(|row| row.name == name && row.returns_set)
+}
+
+/// The row that PostgreSQL chooses for the call, and how the call reads its
+/// arguments. Fails when the frontend does not run the row.
+fn choose_row(
+    name: &str,
+    arguments: &[OperandType],
+) -> Result<(&'static Proc, crate::resolve::ResolvedCall)> {
     let no_function = || {
         let names: Vec<String> = arguments.iter().map(operand_type_name).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -52,6 +91,11 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
             "{name}() with arguments of these types"
         )));
     }
+    Ok((row, call))
+}
+
+/// The type to cast each argument to, `None` for an argument that is left.
+fn cast_args(name: &str, call: &crate::resolve::ResolvedCall) -> Result<Vec<Option<ast::Type>>> {
     let mut cast_args = Vec::with_capacity(call.coercions.len());
     for (coercion, &parameter) in call.coercions.iter().zip(&call.parameter_types) {
         cast_args.push(match coercion {
@@ -61,11 +105,7 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
             })?),
         });
     }
-    Ok(Some(FunctionChoice::Chosen(ChosenFunction {
-        function: Some(row.source.to_string()),
-        cast_args,
-        cast_result: None,
-    })))
+    Ok(cast_args)
 }
 
 /// The type the resolver is given for an argument, or `None` for a type that

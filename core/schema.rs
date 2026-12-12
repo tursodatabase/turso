@@ -6115,6 +6115,22 @@ impl Table {
         }
     }
 
+    /// The table with the type `ty` for its first visible column, as a
+    /// virtual table that is called with arguments has it for that call. Any
+    /// other table is as it was.
+    pub(crate) fn with_visible_column_type(&self, ty: &ast::Type) -> Self {
+        let Self::Virtual(table) = self else {
+            return self.clone();
+        };
+        let mut table = (**table).clone();
+        if let Some(column) = table.columns.iter_mut().find(|column| !column.hidden()) {
+            column.ty_str.clone_from(&ty.name);
+            column.written_ty_str = None;
+        }
+        table.strict = true;
+        Self::Virtual(Arc::new(table))
+    }
+
     pub fn is_strict(&self) -> bool {
         match self {
             Self::BTree(table) => table.is_strict,

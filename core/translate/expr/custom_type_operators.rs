@@ -254,6 +254,46 @@ fn choose_function_call(
     Ok(chosen.cast_result)
 }
 
+/// Asks the dialect to choose the call of the table function `name` from the
+/// types of its bound arguments `args`, and casts the arguments that the choice
+/// names. Gives the type that the choice says the visible column of the table
+/// function has.
+pub(crate) fn choose_table_function_arguments(
+    name: &str,
+    args: &mut [&mut ast::Expr],
+    tables: &TableReferences,
+    resolver: &Resolver<'_>,
+) -> Result<Option<ast::Type>> {
+    if resolver.schema().type_registry().is_empty() {
+        return Ok(None);
+    }
+    let context = ExprContext::new(Some(tables), resolver);
+    let env = context.type_env();
+    let choice = resolver.catalog.dialect.choose_table_function(name, &|| {
+        args.iter()
+            .map(|arg| operand_type(arg, &env, OperandType::Null))
+            .collect()
+    })?;
+    let FunctionChoice::Chosen(chosen) = choice else {
+        return Ok(None);
+    };
+    assert!(
+        chosen.function.is_none(),
+        "the table function that runs is the one that was written"
+    );
+    for (arg, ty) in args.iter_mut().zip(chosen.cast_args) {
+        let Some(ty) = ty else {
+            continue;
+        };
+        let value = std::mem::replace(*arg, ast::Expr::Literal(ast::Literal::Null));
+        **arg = ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(ty),
+        };
+    }
+    Ok(chosen.cast_result)
+}
+
 /// Asks the dialect to choose the `=` of `lhs IN (SELECT rhs ...)`, where
 /// `rhs` is a column of the subquery and `rhs_type` its type. A string literal
 /// selected by the subquery is text, as in PostgreSQL, so it is not read as the
