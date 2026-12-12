@@ -1,14 +1,12 @@
-use crate::alloc::StatementAllocationSite;
+use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
-use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
-use crate::translate::plan::{ColumnMask, QueryDestination};
-use crate::translate::select::translate_select;
+use crate::translate::plan::ColumnMask;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
@@ -21,17 +19,18 @@ use crate::translate::{
     },
     new_program_builder,
     planner::ROWID_STRS,
-    translate_inner, ProgramBuilder, ProgramBuilderOpts,
+    ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::turso_assert;
-use crate::util::{
-    normalize_ident, rewrite_from_clause_expressions, rewrite_select_expressions, single_value_of,
-};
+use crate::util::{normalize_ident, rewrite_select_expressions, single_value_of};
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, Dialect, QueryMode, Result};
 use std::cell::RefCell;
 use std::num::NonZero;
+
+mod trigger_body;
+use trigger_body::TriggerBody;
 
 /// Context for trigger execution
 #[derive(Debug)]
@@ -261,127 +260,75 @@ fn rewrite_upsert_exprs_for_subprogram(
     Ok(())
 }
 
-/// Convert TriggerCmd to Stmt, rewriting NEW/OLD to parameters (for subprogram compilation)
+/// Converts a command of a trigger body to the statement that the body runs.
+/// The statement takes the conflict resolution of the statement that fires
+/// the trigger, if that statement has one, and an unqualified table of a
+/// trigger in an attached database is in that database. NEW and OLD stay as
+/// they are: [TriggerBody::run] rewrites them.
 ///
 /// It returns the statement in a [Box] and it is not inlined, so that the frames
 /// on the recursive path of nested programs keep only the [Box] (see
 /// [crate::translate::translate_inner]).
 #[turso_macros::trace_stack(detail = trigger_command_kind(cmd))]
 #[inline(never)]
-fn trigger_cmd_to_stmt_for_subprogram(
+fn trigger_cmd_to_stmt(
     cmd: &ast::TriggerCmd,
     subprogram_ctx: &TriggerSubprogramContext,
-) -> Result<Box<ast::Stmt>> {
+) -> Box<ast::Stmt> {
     use ast::{InsertBody, QualifiedName};
 
+    let tbl_name = |name: &ast::Name| QualifiedName {
+        namespace: subprogram_ctx.db_name.clone(),
+        name: name.clone(),
+        alias: None,
+    };
     match cmd {
         ast::TriggerCmd::Insert {
             or_conflict,
-            tbl_name,
+            tbl_name: name,
             col_names,
             select,
             upsert,
             returning,
-        } => {
-            // Rewrite NEW/OLD references in the SELECT
-            let mut select_clone = select.clone();
-            rewrite_expressions_in_select_for_subprogram(&mut select_clone, subprogram_ctx)?;
-
-            // Rewrite NEW/OLD references in the UPSERT clause (if present)
-            let mut upsert_clone = upsert.clone();
-            rewrite_upsert_exprs_for_subprogram(&mut upsert_clone, subprogram_ctx)?;
-
-            let body = InsertBody::Select(select_clone, upsert_clone);
+        } => Box::new(ast::Stmt::Insert {
+            overriding_system_value: false,
+            with: None,
             // If override_conflict is set (e.g., in UPSERT DO UPDATE context),
             // use it instead of the command's or_conflict to ensure errors propagate.
-            let effective_or_conflict = subprogram_ctx.override_conflict.or(*or_conflict);
-            Ok(Box::new(ast::Stmt::Insert {
-                overriding_system_value: false,
-                with: None,
-                or_conflict: effective_or_conflict,
-                tbl_name: QualifiedName {
-                    namespace: subprogram_ctx.db_name.clone(),
-                    name: tbl_name.clone(),
-                    alias: None,
-                },
-                columns: col_names.clone(),
-                body,
-                returning: returning.clone(),
-            }))
-        }
+            or_conflict: subprogram_ctx.override_conflict.or(*or_conflict),
+            tbl_name: tbl_name(name),
+            columns: col_names.clone(),
+            body: InsertBody::Select(select.clone(), upsert.clone()),
+            returning: returning.clone(),
+        }),
         ast::TriggerCmd::Update {
             or_conflict,
-            tbl_name,
+            tbl_name: name,
             sets,
             from,
             where_clause,
-        } => {
-            // Rewrite NEW/OLD references anywhere an UPDATE trigger body can
-            // legally read them: SET, FROM-derived sources, and WHERE.
-            let mut sets_clone = sets.clone();
-            for set in &mut sets_clone {
-                rewrite_trigger_expr_for_subprogram(&mut set.expr, subprogram_ctx)?;
-            }
-
-            let mut from_clone = from.clone();
-            if let Some(ref mut from_clause) = from_clone {
-                rewrite_from_clause_expressions(from_clause, &mut |e: &mut ast::Expr| {
-                    rewrite_trigger_expr_single_for_subprogram(e, subprogram_ctx)
-                })?;
-            }
-
-            let mut where_clause_clone = where_clause.clone();
-            if let Some(ref mut where_expr) = where_clause_clone {
-                rewrite_trigger_expr_for_subprogram(where_expr, subprogram_ctx)?;
-            }
-
-            // If override_conflict is set (e.g., in UPSERT DO UPDATE context),
-            // use it instead of the command's or_conflict to ensure errors propagate.
-            let effective_or_conflict = subprogram_ctx.override_conflict.or(*or_conflict);
-            Ok(Box::new(ast::Stmt::Update(ast::Update {
-                with: None,
-                or_conflict: effective_or_conflict,
-                tbl_name: QualifiedName {
-                    namespace: subprogram_ctx.db_name.clone(),
-                    name: tbl_name.clone(),
-                    alias: None,
-                },
-                indexed: None,
-                sets: sets_clone,
-                from: from_clone,
-                where_clause: where_clause_clone,
-                returning: vec![],
-            })))
-        }
+        } => Box::new(ast::Stmt::Update(ast::Update {
+            with: None,
+            or_conflict: subprogram_ctx.override_conflict.or(*or_conflict),
+            tbl_name: tbl_name(name),
+            indexed: None,
+            sets: sets.clone(),
+            from: from.clone(),
+            where_clause: where_clause.clone(),
+            returning: vec![],
+        })),
         ast::TriggerCmd::Delete {
-            tbl_name,
+            tbl_name: name,
             where_clause,
-        } => {
-            // Rewrite NEW/OLD references in WHERE clause
-            let mut where_clause_clone = where_clause.clone();
-            if let Some(ref mut where_expr) = where_clause_clone {
-                rewrite_trigger_expr_for_subprogram(where_expr, subprogram_ctx)?;
-            }
-
-            Ok(Box::new(ast::Stmt::Delete {
-                tbl_name: QualifiedName {
-                    namespace: subprogram_ctx.db_name.clone(),
-                    name: tbl_name.clone(),
-                    alias: None,
-                },
-                where_clause: where_clause_clone,
-                returning: vec![],
-                indexed: None,
-                with: None,
-                truncate: false,
-            }))
-        }
-        ast::TriggerCmd::Select(select) => {
-            // Rewrite NEW/OLD references in the SELECT
-            let mut select_clone = select.clone();
-            rewrite_expressions_in_select_for_subprogram(&mut select_clone, subprogram_ctx)?;
-            Ok(Box::new(ast::Stmt::Select(select_clone)))
-        }
+        } => Box::new(ast::Stmt::Delete {
+            tbl_name: tbl_name(name),
+            where_clause: where_clause.clone(),
+            returning: vec![],
+            indexed: None,
+            with: None,
+            truncate: false,
+        }),
+        ast::TriggerCmd::Select(select) => Box::new(ast::Stmt::Select(select.clone())),
     }
 }
 
@@ -454,6 +401,11 @@ fn rewrite_trigger_expr_single_for_subprogram(
 
 /// Execute trigger commands by compiling them as a subprogram and emitting Program instruction
 /// Returns true if there are triggers that will fire.
+///
+/// The compilation of nested triggers recurses one time for each level
+/// through this function, so its frame keeps only what the recursion needs.
+/// [begin_trigger_subprogram] and [end_trigger_subprogram] do the work before
+/// and after the body, in frames of their own.
 #[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
 fn execute_trigger_commands(
     program: &mut ProgramBuilder,
@@ -464,16 +416,6 @@ fn execute_trigger_commands(
     namespace: NamespaceRef,
     ignore_jump_target: BranchOffset,
 ) -> Result<bool> {
-    struct TriggerCompilationGuard {
-        connection: Arc<crate::Connection>,
-    }
-
-    impl Drop for TriggerCompilationGuard {
-        fn drop(&mut self) {
-            self.connection.compiling_triggers.pop();
-        }
-    }
-
     if connection.compiling_triggers.contains(trigger) {
         // Do not recursively compile the same trigger
         tracing::debug!("Trigger is already compiling: {}", trigger.name);
@@ -482,8 +424,86 @@ fn execute_trigger_commands(
     let Some(depth) = program.nested_subprogram_depth() else {
         return Ok(true);
     };
+    let mut subprogram = begin_trigger_subprogram(
+        program, resolver, trigger, ctx, connection, namespace, depth,
+    )?;
+    // `resolver` is reborrowed as `&mut Resolver` on every trigger command
+    // below (`translate_inner` needs it), so the scope closure takes
+    // `resolver` as a parameter rather than capturing the outer binding -
+    // see `Resolver::with_database_scope_mut`.
+    let TriggerSubprogram {
+        ctx: subprogram_ctx,
+        builder,
+        namespace: trigger_namespace,
+        ..
+    } = &mut *subprogram;
+    let body_may_abort =
+        resolver.with_trigger_scope(*trigger_namespace, trigger.name.clone(), |resolver| {
+            let dialect = resolver.catalog.dialect.clone();
+            let mut body = TriggerBody::new(builder, resolver, subprogram_ctx, connection);
+            for command in trigger.commands.iter() {
+                if let Some((column, value)) = trigger_assignment(command, dialect.as_ref()) {
+                    let column = body.column(&column)?;
+                    body.write_new(column, value)?;
+                    continue;
+                }
+                body.run(trigger_cmd_to_stmt(command, subprogram_ctx))?;
+            }
+            Ok(body.finish())
+        })?;
+    end_trigger_subprogram(
+        subprogram,
+        program,
+        resolver,
+        connection,
+        body_may_abort,
+        ignore_jump_target,
+    )?;
+    Ok(true)
+}
+
+/// A trigger subprogram while core compiles it. [begin_trigger_subprogram]
+/// returns it in a [Box], so that the frame of [execute_trigger_commands]
+/// keeps only a pointer to it.
+struct TriggerSubprogram<'a> {
+    /// Takes the trigger out of the triggers that the connection compiles,
+    /// when the subprogram is done.
+    _compiling: TriggerCompilationGuard,
+    ctx: TriggerSubprogramContext<'a>,
+    builder: DynBox<ProgramBuilder>,
+    /// The namespace in which the body finds its tables.
+    namespace: NamespaceRef,
+}
+
+/// Takes a trigger out of the triggers that a connection compiles, when the
+/// compilation of the trigger ends.
+struct TriggerCompilationGuard {
+    connection: Arc<crate::Connection>,
+}
+
+impl Drop for TriggerCompilationGuard {
+    fn drop(&mut self) {
+        self.connection.compiling_triggers.pop();
+    }
+}
+
+/// Starts the subprogram of `trigger`: the parameters for NEW and OLD, and a
+/// builder that the prologue of the subprogram is in.
+///
+/// This function is not inlined, so that its values are not in the stack
+/// frame of [execute_trigger_commands].
+#[inline(never)]
+fn begin_trigger_subprogram<'a>(
+    program: &ProgramBuilder,
+    resolver: &Resolver,
+    trigger: &Arc<Trigger>,
+    ctx: &'a TriggerContext,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    depth: usize,
+) -> Result<Box<TriggerSubprogram<'a>>> {
     connection.compiling_triggers.push(trigger.clone());
-    let _trigger_compilation_guard = TriggerCompilationGuard {
+    let compiling = TriggerCompilationGuard {
         connection: connection.clone(),
     };
 
@@ -513,7 +533,7 @@ fn execute_trigger_commands(
     // The compilation of nested triggers recurses one time for each level, so
     // new_program_builder makes the large builder in its own stack frame, and
     // not in the frame of this function.
-    let mut subprogram_builder = new_program_builder(
+    let mut builder = new_program_builder(
         connection,
         StatementAllocationSite::TriggerProgramBuilder,
         || {
@@ -531,86 +551,56 @@ fn execute_trigger_commands(
     // If we have an override_conflict (e.g. from UPSERT DO UPDATE context),
     // propagate it to the subprogram so that nested trigger firing will also use it.
     if let Some(override_conflict) = ctx.override_conflict {
-        subprogram_builder.set_trigger_conflict_override(override_conflict);
+        builder.set_trigger_conflict_override(override_conflict);
     }
     // Restrict table resolution to the trigger's database during subprogram compilation.
     // Temp triggers live in TEMP_DB_ID, regardless of which database the target table is in.
-    let trigger_namespace = if trigger.temporary {
+    let namespace = if trigger.temporary {
         NamespaceRef::root_of(crate::TEMP_DB_ID)
     } else {
         namespace
     };
-    // `resolver` is reborrowed as `&mut Resolver` on every trigger command
-    // below (`translate_inner` needs it), so the scope closure takes
-    // `resolver` as a parameter rather than capturing the outer binding -
-    // see `Resolver::with_database_scope_mut`.
-    subprogram_builder.prologue();
-    // Whether any command of the trigger body may raise an ABORT. SQLite
-    // codes a trigger body with the firing statement as its top-level parse,
-    // so the sqlite3MayAbort() calls made for the body set the firing
-    // statement's mayAbort flag (trigger.c codeRowTrigger). A trigger whose
-    // body cannot abort does not make the firing statement use a statement
-    // journal.
-    let mut body_may_abort = false;
-    resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
-        for command in trigger.commands.iter() {
-            if let Some((column, value)) =
-                trigger_assignment(command, resolver.catalog.dialect.as_ref())
-            {
-                // As for a SELECT, the builder records the function calls and
-                // RAISE(ABORT) expressions of the value that may abort.
-                subprogram_builder.set_may_abort(false);
-                emit_trigger_assignment(
-                    &column,
-                    value,
-                    &subprogram_ctx,
-                    resolver,
-                    &mut subprogram_builder,
-                    connection,
-                )?;
-                body_may_abort |= subprogram_builder.may_abort();
-                continue;
-            }
-            let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
-            // The translation of an INSERT, UPDATE or DELETE sets the flag from
-            // its own analysis, or keeps this conservative value. A SELECT
-            // does not set it: it may abort only through the function calls
-            // and RAISE(ABORT) expressions that the builder records itself.
-            subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
-            translate_inner(
-                stmt,
-                resolver,
-                &mut subprogram_builder,
-                connection,
-                "trigger subprogram",
-                &BindScope::default(),
-            )?;
-            body_may_abort |= subprogram_builder.may_abort();
-            if matches!(
-                command,
-                ast::TriggerCmd::Insert { .. }
-                    | ast::TriggerCmd::Update { .. }
-                    | ast::TriggerCmd::Delete { .. }
-            ) {
-                subprogram_builder.emit_insn(Insn::ResetCount);
-            }
-        }
-        Ok(())
-    })?;
-    subprogram_builder.epilogue(resolver.schema());
+    builder.prologue();
+    Ok(Box::new(TriggerSubprogram {
+        _compiling: compiling,
+        ctx: subprogram_ctx,
+        builder,
+        namespace,
+    }))
+}
+
+/// Ends the subprogram of a trigger, builds it, and emits the Program
+/// instruction that runs it.
+///
+/// This function is not inlined, so that its values are not in the stack
+/// frame of [execute_trigger_commands].
+#[inline(never)]
+fn end_trigger_subprogram(
+    subprogram: Box<TriggerSubprogram>,
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    body_may_abort: bool,
+    ignore_jump_target: BranchOffset,
+) -> Result<()> {
+    let TriggerSubprogram {
+        _compiling,
+        ctx,
+        mut builder,
+        namespace: _,
+    } = *subprogram;
+    builder.epilogue(resolver.schema());
     if body_may_abort {
         program.mark_may_abort();
     }
-    let built_subprogram =
-        build_program(subprogram_builder, connection, true, "trigger subprogram")?;
+    let built_subprogram = build_program(builder, connection, true, "trigger subprogram")?;
     emit_trigger_program_call(
         program,
         resolver,
-        &subprogram_ctx,
+        &ctx,
         built_subprogram,
         ignore_jump_target,
-    )?;
-    Ok(true)
+    )
 }
 
 /// The columns of `table` that the commands of `triggers` assign to NEW.
@@ -669,75 +659,6 @@ pub(crate) fn trigger_assignment<'a>(
         return None;
     };
     Some((ast::Name::exact(sanitize_string(column)), value))
-}
-
-/// Emits `NEW.column := value` of a trigger body, for
-/// [execute_trigger_commands]. It computes `value` into a register of the
-/// program, as a SELECT computes a scalar subquery, so the value can have
-/// subqueries, and converts it to the type of the column. Then it copies the
-/// value into the register of the caller that holds the column. A later read
-/// of the column in the program reads that register, so it sees the new value.
-fn emit_trigger_assignment(
-    column: &ast::Name,
-    value: &ast::Expr,
-    ctx: &TriggerSubprogramContext,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let (index, _) = assigned_column(&ctx.table, column)?;
-    let parameter = {
-        let mut param_alloc = ctx.param_alloc.borrow_mut();
-        if !param_alloc.has_row(TriggerRow::New) {
-            return Err(TriggerRow::New.not_available_error());
-        }
-        param_alloc.param(TriggerRow::New, Some(index))
-    };
-    let mut select = ast::Select {
-        with: None,
-        body: ast::SelectBody {
-            select: ast::OneSelect::Select {
-                distinctness: None,
-                columns: vec![ast::ResultColumn::Expr(Box::new(value.clone()), None)],
-                from: None,
-                where_clause: None,
-                group_by: None,
-                window_clause: vec![],
-            },
-            compounds: vec![],
-        },
-        order_by: vec![],
-        limit: None,
-    };
-    rewrite_expressions_in_select_for_subprogram(&mut select, ctx)?;
-    // The statement converts the row that NEW reads to the column types
-    // before the triggers run. PostgreSQL converts an assigned value at the
-    // assignment, so NEW keeps values of the column types.
-    let value_reg = emit_converted_value(program, resolver, &ctx.table, index, |program, reg| {
-        translate_select(
-            select,
-            resolver,
-            program,
-            QueryDestination::RowValueSubqueryResult {
-                result_reg_start: reg,
-                num_regs: 1,
-                row_count_reg: None,
-            },
-            connection,
-            &BindScope::default(),
-        )
-        .map(|_| ())
-    })?;
-    // A read of NEW is a parameter, and the compiler takes a parameter as a
-    // constant. A later read sees the new value only because this program
-    // does not give the register of a constant to an equal constant, and
-    // does not move its constants to an init section (see
-    // ProgramBuilder::emit_constant_insns).
-    program.emit_insn(Insn::SetParam {
-        index: parameter,
-        src: value_reg,
-    });
-    Ok(())
 }
 
 /// The index and the definition of the column of `table` that an
