@@ -1,6 +1,7 @@
 use super::gencol::{compute_generated_columns, emit_row_from_cursor, sets_custom_type_column};
 use super::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, NewRow,
+    StatementValues,
 };
 use super::TranslateCtx;
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -843,14 +844,6 @@ fn emit_update_column_values<'a>(
                         reg: rowid_set_clause_reg,
                         target_pc: None,
                     });
-                    if table_column.is_rowid_alias() {
-                        crate::translate::expr::emit_coerce_rowid(
-                            program,
-                            table_column,
-                            rowid_set_clause_reg,
-                            &t_ctx.resolver,
-                        )?;
-                    }
 
                     program.emit_null(target_reg, None);
                 } else {
@@ -1464,8 +1457,11 @@ fn emit_update_insns<'a>(
                     program,
                     &t_ctx.resolver,
                     &btree_table,
-                    start,
-                    &layout,
+                    NewRow {
+                        start_reg: start,
+                        layout: &layout,
+                        rowid_reg: rowid_set_clause_reg,
+                    },
                     StatementValues::Only(&set_user_value_columns),
                     set_value_sources,
                 )?;
@@ -1651,8 +1647,11 @@ fn emit_update_insns<'a>(
             program,
             &t_ctx.resolver,
             btree,
-            start,
-            &layout,
+            NewRow {
+                start_reg: start,
+                layout: &layout,
+                rowid_reg: rowid_set_clause_reg,
+            },
             StatementValues::Only(&user_value_columns),
             sources,
         )?;

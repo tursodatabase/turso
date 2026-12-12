@@ -1,0 +1,249 @@
+@database :memory:
+
+# The value of an INTEGER PRIMARY KEY must be an integer, or a value that
+# converts to one with no loss. INSERT, UPDATE and ON CONFLICT DO UPDATE
+# refuse any other value with "datatype mismatch", on a STRICT table too.
+
+test strict-integer-primary-key-insert-converts-a-value-with-no-loss {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES ('5', 'a');
+    SELECT id, typeof(id) FROM t;
+    DELETE FROM t;
+    INSERT INTO t VALUES (6.0, 'a');
+    SELECT id, typeof(id) FROM t;
+    DELETE FROM t;
+}
+expect {
+    5|integer
+    6|integer
+}
+
+test strict-integer-primary-key-insert-refuses-a-real-with-a-fraction {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (7.5, 'a');
+}
+expect error {
+    datatype mismatch
+}
+
+test strict-integer-primary-key-insert-refuses-a-text-that-is-not-a-number {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES ('q', 'a');
+}
+expect error {
+    datatype mismatch
+}
+
+test strict-integer-primary-key-insert-refuses-a-blob {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (x'00', 'a');
+}
+expect error {
+    datatype mismatch
+}
+
+test strict-integer-primary-key-update-converts-a-value-with-no-loss {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = '5';
+    SELECT id, typeof(id) FROM t;
+    UPDATE t SET id = 1;
+    UPDATE t SET id = 6.0;
+    SELECT id, typeof(id) FROM t;
+    UPDATE t SET id = 1;
+}
+expect {
+    5|integer
+    6|integer
+}
+
+test strict-integer-primary-key-update-refuses-a-real-with-a-fraction {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = 7.5;
+}
+expect error {
+    datatype mismatch
+}
+
+test strict-integer-primary-key-update-refuses-a-text-that-is-not-a-number {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = 'q';
+}
+expect error {
+    datatype mismatch
+}
+
+test strict-integer-primary-key-update-refuses-a-blob {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = x'00';
+}
+expect error {
+    datatype mismatch
+}
+
+test strict-integer-primary-key-upsert-converts-a-value-with-no-loss {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (1, 'a');
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = '5';
+    SELECT id, typeof(id) FROM t;
+    UPDATE t SET id = 1;
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = 6.0;
+    SELECT id, typeof(id) FROM t;
+    UPDATE t SET id = 1;
+}
+expect {
+    5|integer
+    6|integer
+}
+
+test strict-integer-primary-key-upsert-refuses-a-real-with-a-fraction {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (1, 'a');
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = 7.5;
+}
+expect error {
+    datatype mismatch
+}
+
+test strict-integer-primary-key-upsert-refuses-a-text-that-is-not-a-number {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (1, 'a');
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = 'q';
+}
+expect error {
+    datatype mismatch
+}
+
+test strict-integer-primary-key-upsert-refuses-a-blob {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT) STRICT;
+    INSERT INTO t VALUES (1, 'a');
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = x'00';
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-insert-converts-a-value-with-no-loss {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES ('5', 'a');
+    SELECT id, typeof(id) FROM t;
+    DELETE FROM t;
+    INSERT INTO t VALUES (6.0, 'a');
+    SELECT id, typeof(id) FROM t;
+    DELETE FROM t;
+}
+expect {
+    5|integer
+    6|integer
+}
+
+test integer-primary-key-insert-refuses-a-real-with-a-fraction {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (7.5, 'a');
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-insert-refuses-a-text-that-is-not-a-number {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES ('q', 'a');
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-insert-refuses-a-blob {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (x'00', 'a');
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-update-converts-a-value-with-no-loss {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = '5';
+    SELECT id, typeof(id) FROM t;
+    UPDATE t SET id = 1;
+    UPDATE t SET id = 6.0;
+    SELECT id, typeof(id) FROM t;
+    UPDATE t SET id = 1;
+}
+expect {
+    5|integer
+    6|integer
+}
+
+test integer-primary-key-update-refuses-a-real-with-a-fraction {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = 7.5;
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-update-refuses-a-text-that-is-not-a-number {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = 'q';
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-update-refuses-a-blob {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a');
+    UPDATE t SET id = x'00';
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-upsert-converts-a-value-with-no-loss {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a');
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = '5';
+    SELECT id, typeof(id) FROM t;
+    UPDATE t SET id = 1;
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = 6.0;
+    SELECT id, typeof(id) FROM t;
+    UPDATE t SET id = 1;
+}
+expect {
+    5|integer
+    6|integer
+}
+
+test integer-primary-key-upsert-refuses-a-real-with-a-fraction {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a');
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = 7.5;
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-upsert-refuses-a-text-that-is-not-a-number {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a');
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = 'q';
+}
+expect error {
+    datatype mismatch
+}
+
+test integer-primary-key-upsert-refuses-a-blob {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+    INSERT INTO t VALUES (1, 'a');
+    INSERT INTO t VALUES (1, 'b') ON CONFLICT(id) DO UPDATE SET id = x'00';
+}
+expect error {
+    datatype mismatch
+}

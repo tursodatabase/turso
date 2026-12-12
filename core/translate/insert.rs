@@ -11,7 +11,8 @@ use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
 use crate::translate::emitter::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, NewRow,
+    StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::sequence::sequence_called_by;
@@ -650,8 +651,11 @@ pub fn translate_insert(
             program,
             resolver,
             ctx.table,
-            insertion.first_col_register(),
-            &ctx.table.column_layout()?,
+            NewRow {
+                start_reg: insertion.first_col_register(),
+                layout: &ctx.table.column_layout()?,
+                rowid_reg: Some(insertion.key_register()),
+            },
             StatementValues::of_insert(program),
             &value_sources,
         )?;
@@ -810,8 +814,11 @@ pub fn translate_insert(
             program,
             resolver,
             ctx.table,
-            insertion.first_col_register(),
-            &ctx.table.column_layout()?,
+            NewRow {
+                start_reg: insertion.first_col_register(),
+                layout: &ctx.table.column_layout()?,
+                rowid_reg: Some(insertion.key_register()),
+            },
             StatementValues::of_insert(program),
             &value_sources,
         )?;
@@ -4851,7 +4858,14 @@ fn insert_value_sources(
     insertion
         .col_mappings
         .iter()
-        .map(|mapping| match mapping.value_index {
+        .map(|mapping| {
+            let value_index = match &insertion.key {
+                InsertionKey::RowidAlias(key) if mapping.column.is_rowid_alias() => key.value_index,
+                _ => mapping.value_index,
+            };
+            (mapping, value_index)
+        })
+        .map(|(mapping, value_index)| match value_index {
             Some(index) => Ok(value_sources
                 .get(index)
                 .cloned()
@@ -4901,8 +4915,5 @@ fn emit_custom_type_encode(
         table_name,
         &layout,
     )?;
-    if let InsertionKey::RowidAlias(key) = &insertion.key {
-        crate::translate::expr::emit_coerce_rowid(program, key.column, key.register, resolver)?;
-    }
     Ok(())
 }

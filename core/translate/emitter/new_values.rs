@@ -24,6 +24,17 @@ pub(crate) enum StatementValues<'a> {
     Stored,
 }
 
+/// The registers of a row that a statement writes.
+pub(crate) struct NewRow<'a> {
+    /// The first register of the columns.
+    pub start_reg: usize,
+    pub layout: &'a ColumnLayout,
+    /// The register of the rowid, when the statement gives the rowid. The
+    /// value of a rowid alias column is there, and the register of the
+    /// column holds NULL.
+    pub rowid_reg: Option<usize>,
+}
+
 impl StatementValues<'_> {
     /// The values of a row that an INSERT writes.
     pub(crate) fn of_insert(program: &ProgramBuilder) -> Self {
@@ -39,7 +50,9 @@ impl StatementValues<'_> {
 /// Converts the values that a statement gave for a row of `table`, in the
 /// registers that start at `start_reg`, to the input types of their columns:
 /// affinity, or for a STRICT table the dialect's cast on assignment and then
-/// the type check, which needs the converted values. `sources` has the source
+/// the type check, which needs the converted values. The value of a rowid
+/// alias column is converted in the register of the rowid, and then gets the
+/// COERCE of its type. `sources` has the source
 /// of the value of each column of the table, and a column past its end has a
 /// value with no known source type.
 // INSERT, UPDATE, UPSERT and ALTER convert new values only here and in
@@ -55,11 +68,15 @@ pub(crate) fn emit_input_conversion(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Arc<BTreeTable>,
-    start_reg: usize,
-    layout: &ColumnLayout,
+    row: NewRow,
     values: StatementValues,
     sources: &[CastSource],
 ) -> Result<()> {
+    let NewRow {
+        start_reg,
+        layout,
+        rowid_reg,
+    } = row;
     if table.is_strict {
         let only_columns = match values {
             StatementValues::Stored => return Ok(()),
@@ -73,8 +90,18 @@ pub(crate) fn emit_input_conversion(
             };
             if statement_gave_value {
                 let source = || sources.get(i).cloned().unwrap_or(CastSource::Unnamed);
-                let reg = layout.to_register(start_reg, i);
-                emit_assignment_cast(program, resolver, column, reg, &source)?;
+                match rowid_reg {
+                    Some(rowid_reg) if column.is_rowid_alias() => {
+                        emit_assignment_cast(program, resolver, column, rowid_reg, &source)?;
+                        crate::translate::expr::emit_coerce_rowid(
+                            program, column, rowid_reg, resolver,
+                        )?;
+                    }
+                    _ => {
+                        let reg = layout.to_register(start_reg, i);
+                        emit_assignment_cast(program, resolver, column, reg, &source)?;
+                    }
+                }
             }
         }
         program.emit_insn(Insn::TypeCheck {
@@ -152,8 +179,11 @@ pub(crate) fn emit_converted_value(
         program,
         resolver,
         table,
-        row_start,
-        &layout,
+        NewRow {
+            start_reg: row_start,
+            layout: &layout,
+            rowid_reg: None,
+        },
         StatementValues::Only(&column),
         &[],
     )?;

@@ -1,24 +1,18 @@
 //! PostgreSQL's regtype type: the oid of a type.
 
-use super::oid::oid_input;
+use super::regclass::dash_or_oid;
 use super::{built_in_type, lookup_type_name, type_format_name, NamedTypeKind};
 use crate::catalog::{custom_type_name, user_type_oid};
 use crate::error::not_supported;
 use std::sync::Arc;
-use turso_core::{Connection, Numeric, Result, Value};
+use turso_core::{Connection, Result};
 
 /// The oid that the text of a regtype names: `-` is 0, digits are an oid,
 /// and anything else is a type name, as a statement writes one, which must
 /// exist. A type modifier is read and dropped.
 pub(crate) fn regtype_oid_of_text(conn: &Arc<Connection>, text: &str) -> Result<i64> {
-    if text == "-" {
-        return Ok(0);
-    }
-    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
-        return match oid_input(text)? {
-            Value::Numeric(Numeric::Integer(oid)) => Ok(oid),
-            other => unreachable!("oid input gives an integer, not {other:?}"),
-        };
+    if let Some(oid) = dash_or_oid(text)? {
+        return Ok(oid);
     }
     let named = lookup_type_name(conn, text)?;
     let element_oid = match named.kind {

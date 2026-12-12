@@ -90,7 +90,7 @@ pub struct BuiltinCatalog {
 /// `len() - 1`, and the rows are in index order.
 ///
 /// The rowid of a row is the value of the column that the table's
-/// `create_sql` declares `INTEGER PRIMARY KEY`. When no column is declared
+/// `create_sql` declares `PRIMARY KEY`. When no column is declared
 /// so, the rowid of the row at `index` is `index + 1`. Rowids are unique.
 pub trait BuiltinRows: Send + Sync {
     /// The number of rows.
@@ -102,11 +102,11 @@ pub trait BuiltinRows: Send + Sync {
     }
 
     /// Writes the values of the row at `index`, in column order, to `out`.
-    /// When the table has an `INTEGER PRIMARY KEY` column, the value of that
+    /// When the table has a `PRIMARY KEY` column, the value of that
     /// column is an integer.
     fn row(&self, index: usize, out: &mut dyn RowSink);
 
-    /// The position of the `INTEGER PRIMARY KEY` column in a row, or None
+    /// The position of the `PRIMARY KEY` column in a row, or None
     /// when the table has no such column.
     fn rowid_column(&self) -> Option<usize>;
 

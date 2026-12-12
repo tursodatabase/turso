@@ -3118,8 +3118,11 @@ fn emit_strict_column_conversion(
         program,
         resolver,
         &rewritten_table,
-        start_reg,
-        layout,
+        crate::translate::emitter::new_values::NewRow {
+            start_reg,
+            layout,
+            rowid_reg: None,
+        },
         crate::translate::emitter::new_values::StatementValues::Only(&column_mask),
         &sources,
     )?;

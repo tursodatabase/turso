@@ -348,8 +348,8 @@ mod tests {
     fn a_catalog_has_the_sql_of_a_sqlite_table() {
         assert_eq!(
             PgCast::CREATE_SQL,
-            "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
-             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, \
+            "CREATE TABLE pg_cast(oid oid PRIMARY KEY, castsource oid NOT NULL, \
+             casttarget oid NOT NULL, castfunc oid NOT NULL, \
              castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
@@ -364,9 +364,7 @@ mod tests {
                 "CREATE INDEX pg_depend_reference_index ON pg_depend(refclassid, refobjid, refobjsubid)",
             ]
         );
-        assert!(
-            PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid INTEGER NOT NULL,")
-        );
+        assert!(PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid oid NOT NULL,"));
         // pg_proc keeps the unique index on its name and argument types.
         assert_eq!(
             PgProc::INDEX_SQL,
@@ -453,7 +451,7 @@ mod tests {
         let mut oid_catalogs = 0;
         for table in &BUILTIN_CATALOGS {
             let columns = column_names(table.create_sql);
-            let oid_is_rowid = table.create_sql.contains("(oid INTEGER PRIMARY KEY,");
+            let oid_is_rowid = table.create_sql.contains("(oid oid PRIMARY KEY,");
             if oid_is_rowid {
                 oid_catalogs += 1;
                 assert_eq!(columns[0], "oid");

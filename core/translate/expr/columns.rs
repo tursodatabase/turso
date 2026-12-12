@@ -228,8 +228,11 @@ pub(crate) fn emit_encoded_default(
                 program,
                 resolver,
                 table,
-                start_reg,
-                &table.column_layout()?,
+                crate::translate::emitter::new_values::NewRow {
+                    start_reg,
+                    layout: &table.column_layout()?,
+                    rowid_reg: None,
+                },
                 crate::translate::emitter::new_values::StatementValues::Only(&only_this_column),
                 &sources,
             )?;

@@ -88,7 +88,7 @@ pub(crate) struct Table<'a> {
     /// Whether the first column is an oid that identifies a row: a unique
     /// index is on it alone. The table is then in the order of that oid.
     has_key: bool,
-    /// Whether the first column is `oid` and the `INTEGER PRIMARY KEY`.
+    /// Whether the first column is `oid` and the `PRIMARY KEY`.
     pub(crate) oid_is_rowid: bool,
     /// The positions in `fields` of the columns that identify a row: the
     /// first column when `has_key`, and else the columns of the first

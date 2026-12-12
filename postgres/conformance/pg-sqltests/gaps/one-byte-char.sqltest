@@ -62,23 +62,17 @@ expect {
 expect @tursopg {
 }
 
-@compat-gap "type:char"
 test char-in-a-subquery {
     create table t (c "char"); insert into t values ('r'), ('p'); select c from t where c in (select 'r') 
 }
 expect {
     r
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "type:char"
 test char-in-a-subquery-of-text {
     create table t (c "char"); insert into t values ('r'), ('p'); select c from t where c in (select 'r'::text)
 }
 expect {
     r
 }
-@sqlstate 0A000
-expect @tursopg error {}
 

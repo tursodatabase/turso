@@ -103,7 +103,7 @@ pub(crate) fn emit_catalog(code: &mut String, table: &Table) -> Result<(), Strin
         format!(
             " The `CREATE INDEX` statements of `{name}` in SQLite syntax: one for \
              each index of `postgres.bki`, except the unique index on `oid`, \
-             which the `INTEGER PRIMARY KEY` replaces."
+             which the `PRIMARY KEY` replaces."
         )
     } else {
         format!(
@@ -507,7 +507,7 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         let mut code = String::new();
         emit_catalog(&mut code, &catalogs[0]).unwrap();
         assert!(code.contains(
-            "pub const CREATE_SQL: &'static str = \"CREATE TABLE pg_namespace(oid INTEGER PRIMARY KEY, \
+            "pub const CREATE_SQL: &'static str = \"CREATE TABLE pg_namespace(oid oid PRIMARY KEY, \
              nspname name NOT NULL, nspacl TEXT) STRICT\";"
         ));
         assert!(code.contains("pub const INDEX_SQL: &'static [&'static str] = &[];"));

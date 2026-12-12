@@ -67,7 +67,8 @@
 //! list forces it with `FORCE NOT NULL`, or the column and each column
 //! before it have a type of fixed width, as `genbki.pl` decides. When a
 //! unique index is on the column `oid` alone, `oid` is the
-//! `INTEGER PRIMARY KEY`, and `INDEX_SQL` leaves out that index.
+//! `PRIMARY KEY`, and `INDEX_SQL` leaves out that index. The column is then
+//! the rowid of the table.
 //!
 //! A column has the name of its type in PostgreSQL when the PostgreSQL
 //! frontend registers the type and can give its values in the form of the
@@ -75,20 +76,18 @@
 //!
 //! | bki type                                          | column type |
 //! |---------------------------------------------------|-------------|
-//! | `bool`, `name`, `text`, `int2`, `int4`, `int8`, `float4`, `int2vector`, `oidvector` | the bki type |
+//! | `oid`, `bool`, `name`, `text`, `int2`, `int4`, `int8`, `float4`, `int2vector`, `oidvector` | the bki type |
 //! | `char`                                            | `"char"`    |
-//! | `oid`, `regproc`, `xid`                           | `INTEGER`   |
-//! | `_oid`, `_int2`, `_float4`, `_char`, `_text`      | the column type of the element and `[]`, such as `INTEGER[]` and `"char"[]` |
+//! | `regproc`, `xid`                                  | `INTEGER`   |
+//! | `_oid`, `_int2`, `_float4`, `_char`, `_text`      | the column type of the element and `[]`, such as `oid[]` and `"char"[]` |
 //! | `pg_node_tree`, `_aclitem`                        | `TEXT`      |
 //! | `timestamptz`, `pg_lsn`, `anyarray`, `_pg_statistic`, `pg_ndistinct`, `pg_dependencies`, `pg_mcv_list` | `TEXT` |
 //! | `bytea`                                           | `BLOB`      |
 //!
 //! The table is STRICT, so a column has the type that it names, and holds
-//! the values that the type stores. An `oid` is `INTEGER` for now (see
-//! `column_type` of `sql.rs`), and so an array of oids is `INTEGER[]`. An
-//! array of `aclitem` is `TEXT`, because the frontend does not register
-//! `aclitem`. A `regproc` holds the oid of a function, as PostgreSQL stores
-//! it.
+//! the values that the type stores. An array of `aclitem` is `TEXT`,
+//! because the frontend does not register `aclitem`. A `regproc` holds the
+//! oid of a function, as PostgreSQL stores it.
 
 //!
 //! # The built-in rows of a catalog
@@ -112,7 +111,7 @@
 //!
 //! NULL is NULL. A `float4` in an array has the text of `float4out`, such
 //! as `1e+10`. The rowid of a row is its oid when `oid` is the
-//! `INTEGER PRIMARY KEY`, and otherwise its position in the table plus 1.
+//! `PRIMARY KEY`, and otherwise its position in the table plus 1.
 //! The version of the built-in rows is computed when the file is generated: the
 //! module `version` describes it.
 

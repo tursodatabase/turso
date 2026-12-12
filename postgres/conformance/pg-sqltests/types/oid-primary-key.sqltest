@@ -1,0 +1,60 @@
+# A primary key of type oid. A value written to it is converted as a value of
+# any other oid column is.
+
+@database :memory:
+
+setup keyed {
+    CREATE TABLE t (id oid PRIMARY KEY, v text);
+}
+
+@setup keyed
+test oid-primary-key-wraps-a-negative-integer-and-text {
+    INSERT INTO t VALUES (-1, 'integer');
+    INSERT INTO t VALUES ('-2', 'text');
+    INSERT INTO t SELECT -3, 'select';
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    4294967293|select
+    4294967294|text
+    4294967295|integer
+}
+
+@setup keyed
+test oid-primary-key-update-wraps-a-negative-integer {
+    INSERT INTO t VALUES (5, 'five');
+    UPDATE t SET id = -1 WHERE id = 5;
+    SELECT * FROM t;
+}
+expect {
+    4294967295|five
+}
+
+@setup keyed
+test oid-primary-key-on-conflict-update-wraps-a-negative-integer {
+    INSERT INTO t VALUES (7, 'seven');
+    INSERT INTO t VALUES (7, 'again') ON CONFLICT (id) DO UPDATE SET id = -4;
+    SELECT * FROM t;
+}
+expect {
+    4294967292|seven
+}
+
+@setup keyed
+test oid-primary-key-refuses-a-bigint-out-of-range {
+    INSERT INTO t VALUES (4294967296, 'big');
+}
+@sqlstate 22003
+expect error {
+    OID out of range
+}
+
+@setup keyed
+test oid-primary-key-finds-a-duplicate-after-the-conversion {
+    INSERT INTO t VALUES (4294967295, 'first');
+    INSERT INTO t VALUES (-1, 'second');
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_pkey"
+}

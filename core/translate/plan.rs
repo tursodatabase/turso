@@ -614,6 +614,35 @@ impl Plan {
         }
     }
 
+    /// Casts column `column` of the result of a SELECT plan to `type_name`:
+    /// in each SELECT of a compound SELECT, and in each row of a VALUES list.
+    pub fn cast_select_result_column(
+        &mut self,
+        column: usize,
+        type_name: &ast::Type,
+    ) -> Result<()> {
+        match self {
+            Plan::Select(select) => select.cast_result_column(column, type_name),
+            Plan::CompoundSelect {
+                left, right_most, ..
+            } => {
+                for (select, _) in left {
+                    select.cast_result_column(column, type_name);
+                }
+                right_most.cast_result_column(column, type_name);
+            }
+            Plan::RecursiveCte(_) => {
+                crate::bail_parse_error!(
+                    "a cast of the result of a recursive query in IN is not supported"
+                );
+            }
+            Plan::Delete(_) | Plan::Update(_) => {
+                panic!("cast_select_result_column called on a non-SELECT plan")
+            }
+        }
+        Ok(())
+    }
+
     /// Returns a mutable reference to the query destination for Select/CompoundSelect plans.
     /// Returns None for Delete/Update plans.
     pub fn select_query_destination_mut(&mut self) -> Option<&mut QueryDestination> {
@@ -1203,6 +1232,21 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// Casts column `column` of the result to `type_name`.
+    fn cast_result_column(&mut self, column: usize, type_name: &ast::Type) {
+        let cast = |expr: &mut Expr| {
+            let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
+            *expr = Expr::Cast {
+                expr: Box::new(value),
+                type_name: Some(type_name.clone()),
+            };
+        };
+        cast(&mut self.result_columns[column].expr);
+        for row in &mut self.values {
+            cast(&mut row[column]);
+        }
+    }
+
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.

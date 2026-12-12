@@ -10,7 +10,8 @@ use super::emitter::gencol::{
     compute_generated_columns, emit_row_from_cursor, sets_custom_type_column,
 };
 use super::emitter::new_values::{
-    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, NewRow,
+    StatementValues,
 };
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
@@ -687,19 +688,10 @@ pub fn emit_upsert(
                     );
                 }
                 if col.is_rowid_alias() {
-                    // Must be integer; remember the NEW rowid value
-                    let r = program.alloc_register();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: layout.to_register(new_start, *col_idx),
-                        dst_reg: r,
-                        extra_amount: 0,
-                    });
                     program.emit_insn(Insn::MustBeInt {
-                        reg: r,
+                        reg: set_value_reg,
                         target_pc: None,
                     });
-                    crate::translate::expr::emit_coerce_rowid(program, col, r, resolver)?;
-                    new_rowid_reg = Some(r);
                 }
             }
             Ok(())
@@ -720,11 +712,28 @@ pub fn emit_upsert(
             program,
             resolver,
             &bt,
-            new_start,
-            &layout,
+            NewRow {
+                start_reg: new_start,
+                layout: &layout,
+                rowid_reg: None,
+            },
             StatementValues::of_insert(program),
             &sources,
         )?;
+    }
+    // The row holds the value of a rowid alias column in the register of the
+    // column, so the new rowid is read from the converted row.
+    let sets_rowid_alias = set_pairs.iter().find(|(col_idx, _)| {
+        *col_idx != ROWID_SENTINEL && table.columns()[*col_idx].is_rowid_alias()
+    });
+    if let Some((col_idx, _)) = sets_rowid_alias {
+        let r = program.alloc_register();
+        program.emit_insn(Insn::Copy {
+            src_reg: layout.to_register(new_start, *col_idx),
+            dst_reg: r,
+            extra_amount: 0,
+        });
+        new_rowid_reg = Some(r);
     }
     let updated_positions: ColumnMask = set_pairs
         .iter()

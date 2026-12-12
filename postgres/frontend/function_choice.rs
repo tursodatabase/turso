@@ -15,7 +15,9 @@ use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
 use crate::procs::PROCS;
 use turso_core::ast;
-use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
+use turso_core::dialect::{
+    ChosenFunction, EngineType, FunctionChoice, OperandType, OperatorChoice,
+};
 use turso_core::{Register, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
@@ -189,6 +191,9 @@ pub(crate) fn choose_function(
             refuse_untyped_next_to_enum(what, &args[..args.len().min(2)], false)?;
             match untyped_array_of_the_value(&name, &args) {
                 Some(choice) => choice,
+                None if name == "array_contains" => {
+                    array_membership_casts(&args)?.unwrap_or(FunctionChoice::LeftToTheEngine)
+                }
                 None => FunctionChoice::LeftToTheEngine,
             }
         }
@@ -283,6 +288,43 @@ fn untyped_array_of_the_value(name: &str, args: &[OperandType]) -> Option<Functi
         cast_args: vec![Some(array), None],
         cast_result: None,
     }))
+}
+
+/// The casts of `value = ANY(array)` and `value <> ALL(array)`, which the
+/// translator writes as a call of `array_contains(array, value)`: PostgreSQL
+/// chooses the `=` of the value and an element of the array, and casts the
+/// operand that the operator casts. None when the operator casts neither.
+fn array_membership_casts(args: &[OperandType]) -> Result<Option<FunctionChoice>> {
+    let [OperandType::Registered(array), value] = args else {
+        return Ok(None);
+    };
+    if array.array_dimensions != 1 {
+        return Ok(None);
+    }
+    let element = OperandType::Registered(ast::Type {
+        name: array.name.clone(),
+        size: array.size.clone(),
+        array_dimensions: 0,
+    });
+    let OperatorChoice::Chosen(chosen) =
+        crate::operators::choose_operator("=", &[value.clone(), element])?
+    else {
+        return Ok(None);
+    };
+    let is_cast = |operand: usize| chosen.cast_operands.get(operand).is_some_and(|cast| *cast);
+    if !is_cast(0) && !is_cast(1) {
+        return Ok(None);
+    }
+    let value_cast = is_cast(0).then(|| chosen.operands[0].clone());
+    let array_cast = is_cast(1).then(|| ast::Type {
+        array_dimensions: 1,
+        ..chosen.operands[1].clone()
+    });
+    Ok(Some(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args: vec![array_cast, value_cast],
+        cast_result: None,
+    })))
 }
 
 /// Whether the engine has a function `name` that takes `arg_count` arguments,

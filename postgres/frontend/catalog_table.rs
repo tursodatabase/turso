@@ -279,7 +279,7 @@ impl Catalog {
 
     /// Whether the key is the `oid` column, which is the rowid.
     fn key_is_rowid(&self) -> bool {
-        self.table.get_rowid_alias_column().is_some()
+        self.rows.rowid_column().is_some()
     }
 
     /// The positions of the key columns.
@@ -525,7 +525,7 @@ impl BuiltinReader {
 /// names some types of PostgreSQL that the frontend registers, and writes
 /// a SQLite type (INTEGER, TEXT) for the others. Once it names each type,
 /// the PostgreSQL dialect parses this SQL.
-fn parse_catalog_sql(sql: &str) -> ast::Stmt {
+pub(crate) fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(&SqliteDialect, sql) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
         other => panic!("the generated statement {sql:?} does not parse: {other:?}"),
@@ -583,7 +583,7 @@ impl VirtualTableModule for CatalogVTab {
         let columns = create_sql
             .strip_suffix(") STRICT")
             .expect("the stored table of a catalog is STRICT");
-        Ok(format!("{columns}, tableoid INTEGER HIDDEN) STRICT"))
+        Ok(format!("{columns}, tableoid oid HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -1029,8 +1029,8 @@ mod tests {
         assert_eq!(
             description.create_sql,
             [
-                "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
-                 classoid INTEGER NOT NULL, objsubid int4 NOT NULL, \
+                "CREATE TABLE pg_description (objoid oid NOT NULL, \
+                 classoid oid NOT NULL, objsubid int4 NOT NULL, \
                  description text NOT NULL) STRICT",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
@@ -1045,8 +1045,9 @@ mod tests {
         // but its stored table would have this SQL.
         let collation = Catalog::of::<PgCollation>();
         assert!(collation.key_is_rowid());
-        assert!(collation.create_sql[0]
-            .starts_with("CREATE TABLE pg_collation (oid INTEGER PRIMARY KEY,"));
+        assert!(
+            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid oid PRIMARY KEY,")
+        );
         assert_eq!(
             collation.select_sql[1],
             format!(
@@ -1062,22 +1063,22 @@ mod tests {
         let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
         assert_eq!(
             overlay_sql(catalog::<PgEnum>()),
-            "CREATE TABLE pg_enum (oid INTEGER PRIMARY KEY, enumtypid INTEGER NOT NULL, \
+            "CREATE TABLE pg_enum (oid oid PRIMARY KEY, enumtypid oid NOT NULL, \
              enumsortorder float4 NOT NULL, enumlabel name NOT NULL, \
-             tableoid INTEGER HIDDEN) STRICT"
+             tableoid oid HIDDEN) STRICT"
         );
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
-            "CREATE TABLE pg_init_privs (objoid INTEGER NOT NULL, classoid INTEGER NOT NULL, \
+            "CREATE TABLE pg_init_privs (objoid oid NOT NULL, classoid oid NOT NULL, \
              objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs TEXT NOT NULL, \
-             tableoid INTEGER HIDDEN) STRICT"
+             tableoid oid HIDDEN) STRICT"
         );
         let types: Vec<String> = overlay_columns("pg_namespace")
             .unwrap()
             .iter()
             .map(|column| column.ty_str.clone())
             .collect();
-        assert_eq!(types, ["INTEGER", "name", "INTEGER", "TEXT"]);
+        assert_eq!(types, ["oid", "name", "oid", "TEXT"]);
         assert!(overlay_columns("pg_type").is_none());
     }
 

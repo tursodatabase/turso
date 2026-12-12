@@ -24,7 +24,7 @@ pub(crate) type ObjectOf<R> = fn(&R) -> (Oid, Oid);
 /// The built-in rows of a catalog, over its table.
 pub(crate) struct CatalogRows<R: 'static> {
     rows: &'static [R],
-    /// The oid of a row, when `oid` is the `INTEGER PRIMARY KEY` and the
+    /// The oid of a row, when `oid` is the `PRIMARY KEY` and the
     /// rows are in the order of their oids.
     oid: Option<fn(&R) -> Oid>,
     /// The positions of the key columns. The rows are in key order.

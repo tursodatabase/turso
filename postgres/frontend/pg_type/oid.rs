@@ -39,6 +39,10 @@ impl Type for Oid {
     fn order(&self) -> Order {
         Order::Stored
     }
+
+    fn can_be_rowid_alias(&self) -> bool {
+        true
+    }
 }
 
 /// The oid that `text` is, with the rules of PostgreSQL's oid input. A
