@@ -116,6 +116,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1598, "random", "f", false, true, false, "v", "r", 1.0, 0.0, 0, &[], 701, "drandom"),
     (1618, "interval_mul", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 701], 1186, "interval_mul"),
     (1624, "mul_d_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701, 1186], 1186, "mul_d_interval"),
+    (1643, "pg_get_indexdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26], 25, "pg_get_indexdef"),
     (1681, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1560], 23, "bitlength"),
     (1703, "numeric", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700, 23], 1700, "numeric"),
     (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "numeric_abs"),
@@ -190,6 +191,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2271, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 26, 25], 16, "has_schema_privilege_id_id"),
     (2272, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 25], 16, "has_schema_privilege_name"),
     (2273, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 25], 16, "has_schema_privilege_id"),
+    (2507, "pg_get_indexdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 23, 16], 25, "pg_get_indexdef_ext"),
     (2508, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 16], 25, "pg_get_constraintdef_ext"),
     (2546, "interval_pl_date", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1082], 1114, "interval_pl_date"),
     (2548, "interval_pl_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1114], 1114, "interval_pl_timestamp"),
@@ -304,6 +306,8 @@ const RESOLVED_SOURCES: &[&str] = &[
     "has_schema_privilege_id_id",
     "has_schema_privilege_name",
     "has_schema_privilege_id",
+    "pg_get_indexdef",
+    "pg_get_indexdef_ext",
 ];
 
 /// The functions that are found by their name and not by a row of `pg_proc`.
@@ -383,7 +387,6 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "pg_get_expr",
     "pg_get_function_arguments",
     "pg_get_function_result",
-    "pg_get_indexdef",
     "pg_get_statisticsobjdef_columns",
     "pg_get_triggerdef",
     "pg_get_userbyid",

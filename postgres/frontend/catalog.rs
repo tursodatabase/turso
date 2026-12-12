@@ -3172,7 +3172,11 @@ impl SnapshotRows for PgIndexesTable {
                 Value::build_text(index.table.name.as_str().to_string()),
                 Value::build_text(index.name.clone()),
                 Value::Null,
-                Value::build_text(index_definition(conn, &schema, &index)),
+                Value::build_text(index_definition(
+                    conn,
+                    &index,
+                    Some(schema_name_of(&schema, index.namespace)),
+                )),
             ]);
         }
 
@@ -6129,16 +6133,60 @@ impl SchemaFunctionCallWriter<'_> {
     }
 }
 
-/// Look up an index by OID and return its definition (CREATE INDEX ...).
-/// Uses the same OID assignment as [PgClassTable].
-pub(crate) fn pg_get_indexdef(conn: &Connection, target_oid: i64) -> Option<String> {
-    let schema = conn.current_schema();
-    let index = catalog_index_by_oid(&schema, target_oid)?;
-    Some(index_definition(conn, &schema, &index))
+/// What pg_get_indexdef prints of an index.
+pub(crate) enum IndexDefinitionPart {
+    /// The CREATE INDEX statement. With `pretty`, the name of a table that
+    /// the search path finds has no schema.
+    Statement { pretty: bool },
+    /// The key at this position, counted from 1, without its order. A
+    /// position that has no key gives an empty text.
+    Key(i64),
 }
 
-fn index_definition(conn: &Connection, schema: &Schema, index: &CatalogIndex) -> String {
-    let keys = index
+/// Look up an index by OID and return its definition (CREATE INDEX ...).
+/// Uses the same OID assignment as [PgClassTable].
+pub(crate) fn pg_get_indexdef(
+    conn: &Connection,
+    target_oid: i64,
+    part: IndexDefinitionPart,
+) -> Option<String> {
+    let schema = conn.current_schema();
+    let index = catalog_index_by_oid(&schema, target_oid)?;
+    Some(match part {
+        IndexDefinitionPart::Statement { pretty } => {
+            let table_is_visible =
+                crate::functions::table_is_visible(conn, index.table_oid) == Some(true);
+            let table_schema =
+                (!(pretty && table_is_visible)).then(|| schema_name_of(&schema, index.namespace));
+            index_definition(conn, &index, table_schema)
+        }
+        IndexDefinitionPart::Key(position) => position
+            .checked_sub(1)
+            .and_then(|key| usize::try_from(key).ok())
+            .and_then(|key| index_keys(conn, &index).into_iter().nth(key))
+            .map(|(key, _, _)| key)
+            .unwrap_or_default(),
+    })
+}
+
+fn index_definition(conn: &Connection, index: &CatalogIndex, table_schema: Option<&str>) -> String {
+    IndexDefinition {
+        name: &index.name,
+        table_schema,
+        table_name: index.table.name.as_str(),
+        unique: index.unique,
+        keys: index_keys(conn, index),
+        where_clause: index
+            .where_clause
+            .as_deref()
+            .map(|predicate| index.expression_text(conn, predicate)),
+    }
+    .to_string()
+}
+
+/// The text of each key of `index`, with its order.
+fn index_keys(conn: &Connection, index: &CatalogIndex) -> Vec<(String, SortOrder, NullsOrder)> {
+    index
         .columns
         .iter()
         .map(|column| {
@@ -6156,19 +6204,7 @@ fn index_definition(conn: &Connection, schema: &Schema, index: &CatalogIndex) ->
             };
             (key, column.order, column.nulls_order)
         })
-        .collect();
-    IndexDefinition {
-        name: &index.name,
-        schema_name: schema_name_of(schema, index.namespace),
-        table_name: index.table.name.as_str(),
-        unique: index.unique,
-        keys,
-        where_clause: index
-            .where_clause
-            .as_deref()
-            .map(|predicate| index.expression_text(conn, predicate)),
-    }
-    .to_string()
+        .collect()
 }
 
 /// Whether `expression` is a call of a function, in parentheses or not.
@@ -6182,7 +6218,8 @@ fn is_function_call(expression: &ast::Expr) -> bool {
 
 struct IndexDefinition<'a> {
     name: &'a str,
-    schema_name: &'a str,
+    /// None when the name of the table is written without its schema.
+    table_schema: Option<&'a str>,
     table_name: &'a str,
     unique: bool,
     /// The text of each key, with its order.
@@ -6196,13 +6233,11 @@ impl Display for IndexDefinition<'_> {
         if self.unique {
             f.write_str("UNIQUE ")?;
         }
-        write!(
-            f,
-            "INDEX {} ON {}.{} USING btree (",
-            quote_identifier(self.name),
-            quote_identifier(self.schema_name),
-            quote_identifier(self.table_name),
-        )?;
+        write!(f, "INDEX {} ON ", quote_identifier(self.name))?;
+        if let Some(table_schema) = self.table_schema {
+            write!(f, "{}.", quote_identifier(table_schema))?;
+        }
+        write!(f, "{} USING btree (", quote_identifier(self.table_name))?;
         for (position, (key, order, nulls_order)) in self.keys.iter().enumerate() {
             if position != 0 {
                 f.write_str(", ")?;

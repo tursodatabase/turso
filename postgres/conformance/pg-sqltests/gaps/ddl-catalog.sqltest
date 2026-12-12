@@ -754,7 +754,7 @@ expect {
 test pg-get-indexdef {
     CREATE TABLE t (id int, s text);
     CREATE UNIQUE INDEX t_s_idx ON t (s) WHERE id > 0;
-    SELECT pg_get_indexdef((SELECT oid FROM pg_class WHERE relname = 't_s_idx'));
+    SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 't_s_idx';
 }
 expect {
     CREATE UNIQUE INDEX t_s_idx ON public.t USING btree (s) WHERE (id > 0)
