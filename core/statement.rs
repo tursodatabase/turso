@@ -1897,6 +1897,11 @@ impl Statement {
         }
         self.state.stop_counting_as_reader(&self.connection);
         self.cleanup_orphaned_seq_inner_tx();
+        // The statement can be reset while it waits for the read of the header
+        // page. The pager keeps that page for the next statement, but the page
+        // cache can unload the page before then. An MVCC rollback does not reset
+        // the pager states, so reset the header read here.
+        self.pager.reset_header_ref_state();
         self.state.reset(max_registers, max_cursors);
         self.busy = false;
         self.busy_handler_state = None;
