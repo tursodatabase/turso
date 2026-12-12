@@ -18,7 +18,7 @@ use crate::{
         order_by::EmitOrderBy,
         plan::NameSource,
         plan::{
-            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
+            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt, InSeekSource,
             IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
             Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate, SubqueryEvalPhase,
             SubqueryOrigin, SubqueryState, TableReferences,
@@ -1060,6 +1060,18 @@ fn build_materialized_build_input_plan(
                                 reset_op = true;
                                 break;
                             }
+                        }
+                    }
+                }
+                // The seek component represents the left operand. A
+                // list value can also depend on another table.
+                if let Some((_, InSeekSource::LiteralList { values, .. })) =
+                    seek_def.in_key_component()
+                {
+                    for value in values {
+                        if expr_depends_outside_prefix(value)? {
+                            reset_op = true;
+                            break;
                         }
                     }
                 }

@@ -1817,3 +1817,30 @@ expect {
     |12
     |13
 }
+
+@setup in_key_join
+@skip-if sqlite "Turso query plans"
+test in-key-correlated-list-plan {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo CROSS JOIN li
+    ON li.a = lo.k AND li.b IN (lo.k, lo.k + 1);
+}
+expect {
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?)
+}
+
+@setup in_key_join
+test in-key-rebuild-list-per-outer-row {
+    INSERT INTO lo VALUES (5, 1);
+    SELECT lo.id, li.id FROM lo LEFT JOIN li
+    ON li.a = lo.k AND li.b IN (lo.id, lo.k + 1, NULL, lo.id)
+    ORDER BY lo.id, li.id;
+}
+expect {
+    1|10
+    1|11
+    2|13
+    3|
+    4|
+    5|11
+}

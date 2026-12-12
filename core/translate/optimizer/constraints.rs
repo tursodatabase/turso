@@ -13,8 +13,8 @@ use crate::{
         collate::CollationSeq,
         expr::{
             as_binary_components, bound_to_table, comparison_of, do_comparison_affinity,
-            expr_is_volatile, get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut,
-            Comparison, KeyUse, Rhs, WalkControl,
+            expr_is_volatile, expr_references_any_subquery, get_expr_affinity, truth_test_rhs,
+            unwrap_parens, walk_expr_mut, Comparison, KeyUse, Rhs, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
@@ -251,17 +251,18 @@ impl Constraint {
 
     /// Whether this is `x IN (value, ...)` on a column of the table, which an
     /// index search can use as one key column: it seeks once for each value.
-    /// The values must not read a table of the query, because the search reads
-    /// them into a temporary index before its loop starts.
+    /// An outer column is ready when its table is on the left. A scalar
+    /// subquery in the list can run later, when the filter is evaluated.
     fn is_in_list_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
         matches!(self.operator, ConstraintOperator::In { not: false, .. })
             && !self.is_rowid
             && self.table_col_pos.is_some()
-            && self.lhs_mask.is_empty()
             && !self.constraining_expr_is_volatile
             && matches!(
-                where_clause[self.where_clause_pos.0].expr,
-                ast::Expr::InList { .. }
+                &where_clause[self.where_clause_pos.0].expr,
+                ast::Expr::InList { rhs, .. }
+                    if self.lhs_mask.is_empty()
+                        || !rhs.iter().any(|value| expr_references_any_subquery(value))
             )
     }
 

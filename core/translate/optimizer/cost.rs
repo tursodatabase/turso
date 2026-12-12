@@ -698,10 +698,15 @@ pub(super) fn estimate_seek_cost(
         };
         let extra_seeks = in_seeks_per_search(usable_constraint_refs) - 1.0;
         let comparisons = tree_depth * index_info.rows_per_leaf_page.max(2.0).log2();
-        // Once builds the list even if it contains duplicates. Subsequent
-        // probes visit only distinct non-NULL keys.
+        // Constant values share one list. A list that reads an outer
+        // table is rebuilt for each row of that table.
+        let builds = if constraints[eq.constraint_pos].lhs_mask.is_empty() {
+            1.0
+        } else {
+            input_cardinality
+        };
         base_cost = base_cost
-            + estimate_ephemeral_index_build_cost(estimated_values, params)
+            + Cost(builds * estimate_ephemeral_index_build_cost(estimated_values, params).0)
             + Cost(input_cardinality * extra_seeks * comparisons * params.cpu_cost_per_seek);
     }
 
