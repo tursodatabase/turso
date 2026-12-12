@@ -1838,11 +1838,11 @@ const CHECKED_TYPES: [i64; 35] = [
 /// Whether an operand of type `operand` may be given to an operator that
 /// takes `expected`. `None` is an operand that fits any type.
 fn fits(operand: Option<i64>, expected: i64, text_is_a_guess: bool) -> bool {
-    if operand.is_some_and(|operand| operand == OID || is_oid_alias(operand)) || expected == OID {
-        return fits_oid(operand, expected);
-    }
     if is_polymorphic(expected) {
         return polymorphic_takes(expected, operand);
+    }
+    if operand.is_some_and(|operand| operand == OID || is_oid_alias(operand)) || expected == OID {
+        return fits_oid(operand, expected);
     }
     let expected_oid = expected;
     let expected = pg_type_category(expected);

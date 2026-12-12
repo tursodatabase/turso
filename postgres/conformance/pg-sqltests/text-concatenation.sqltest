@@ -36,3 +36,27 @@ test concatenation-of-bytea-reads-the-literal-as-bytea {
 expect {
     \x0178
 }
+
+test oid-is-joined-to-text-through-its-text-form {
+    SELECT 23::oid || 'x', 'x' || 23::oid, 23::oid || 'x'::text;
+    SELECT oid || 'x' FROM pg_type WHERE oid = 23;
+}
+expect {
+    23x|x23|23x
+    23x
+}
+
+test reg-types-are-joined-to-text-through-their-names {
+    SELECT 'pg_class'::regclass || 'x', 'x' || 'int4'::regtype, 'pg_catalog'::regnamespace || 'x';
+}
+expect {
+    pg_classx|xinteger|pg_catalogx
+}
+
+test oid-is-not-joined-to-an-oid {
+    SELECT 1::oid || 2::oid;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: oid \|\| oid
+}
