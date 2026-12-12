@@ -7003,6 +7003,29 @@ mod tests {
     }
 
     #[test]
+    fn a_primary_key_of_type_oid_is_the_rowid() {
+        let db = crate::session::open_database_with_io(
+            Arc::new(turso_core::MemoryIO::new()),
+            "oid-primary-key.db",
+            crate::OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+        )
+        .unwrap();
+        let conn = connect_with_public(&db);
+        conn.execute("CREATE TABLE t (id oid PRIMARY KEY)").unwrap();
+        let schema = conn.current_schema();
+        let classes = crate::classes::class_catalog(&schema).unwrap();
+        let class = classes
+            .classes()
+            .find(|class| class.relname == "t")
+            .unwrap();
+        let table = schema
+            .get_btree_table(class.relnamespace, class.engine_name.as_ref().unwrap())
+            .unwrap();
+        assert!(table.get_rowid_alias_column().is_some());
+    }
+
+    #[test]
     fn catalog_view_columns_survive_schema_refresh() {
         let expected = ["oid", "amname", "amhandler", "amtype"]
             .map(Value::build_text)
