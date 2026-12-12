@@ -23,10 +23,11 @@
 use asserting::prelude::*;
 use std::sync::Arc;
 
-use turso_core::{ConnectOpts, Database, DatabaseOpts, OpenFlags, PlatformIO, IO};
+use turso_core::{ConnectOpts, Database, DatabaseOpts, LimboError, OpenFlags, PlatformIO, IO};
 use turso_sqlite::SqliteDialect;
 
 use crate::common::limbo_exec_rows;
+use crate::queued_io::{QueuedIo, QueuedIoOpKind};
 use crate::unreliable_io::UnreliableIo;
 use turso_core::SessionRole;
 
@@ -246,4 +247,96 @@ fn test_orphan_wal_of_an_empty_database_is_discarded_like_sqlite() {
     // SQLite also opens the database empty and deletes the orphan WAL.
     assert_that!(count).is_zero();
     assert_that!(sqlite_wal_path.exists()).is_false();
+}
+
+#[test]
+fn test_commits_after_a_failed_page1_write_survive_power_loss() {
+    check_commits_after_a_failed_page1_io_survive_power_loss(QueuedIoOpKind::Pwrite, false);
+}
+
+#[test]
+fn test_commits_after_a_failed_page1_sync_survive_power_loss() {
+    check_commits_after_a_failed_page1_io_survive_power_loss(QueuedIoOpKind::Sync, false);
+}
+
+#[test]
+fn test_commits_after_a_failed_page1_write_call_survive_power_loss() {
+    check_commits_after_a_failed_page1_io_survive_power_loss(QueuedIoOpKind::Pwrite, true);
+}
+
+#[test]
+fn test_commits_after_a_failed_page1_sync_call_survive_power_loss() {
+    check_commits_after_a_failed_page1_io_survive_power_loss(QueuedIoOpKind::Sync, true);
+}
+
+/// The first write of a new WAL database writes page 1 to the database file
+/// and fsyncs it. When that write or fsync fails, the statement fails. The
+/// next write on the same connection must write and fsync page 1 again
+/// before it commits to the WAL. Otherwise the database file stays empty, and
+/// after a power loss the open deletes the WAL with every committed
+/// transaction in it. After a failed fsync, a second fsync alone is not
+/// enough: the OS can drop the unsynced data and report the second fsync as
+/// a success.
+///
+/// With `fail_in_call`, the `File` call returns the error, as `pwrite` and
+/// `fsync` do on unix. Otherwise the completion reports it, as on io_uring.
+fn check_commits_after_a_failed_page1_io_survive_power_loss(
+    kind: QueuedIoOpKind,
+    fail_in_call: bool,
+) {
+    // The process keeps one `Database` per path, so each test has its own path.
+    let db_path = &format!("page1_{kind:?}_{fail_in_call}_error.db");
+    let unreliable = Arc::new(UnreliableIo::new());
+    let queued = Arc::new(QueuedIo::new_with_io(unreliable.clone()));
+    let db = Database::open_file(queued.clone(), db_path, Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    if fail_in_call {
+        queued.fail_next_submit(kind);
+    } else {
+        queued.fail_next_request(kind);
+    }
+    let err = conn.execute("CREATE TABLE t(x)").unwrap_err();
+    assert!(
+        matches!(err, LimboError::CompletionError(_)),
+        "unexpected error: {err}"
+    );
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    // Each attempt writes page 1 and then fsyncs it. The attempt after the
+    // failure starts again from the write.
+    let db_file_requests: Vec<_> = queued
+        .records()
+        .into_iter()
+        .filter(|record| record.event.path == *db_path)
+        .map(|record| {
+            (
+                record.event.kind,
+                record.event.offset,
+                record.injected_error,
+            )
+        })
+        .collect();
+    let first_attempt = match kind {
+        QueuedIoOpKind::Pwrite => vec![(QueuedIoOpKind::Pwrite, 0, true)],
+        QueuedIoOpKind::Sync => vec![
+            (QueuedIoOpKind::Pwrite, 0, false),
+            (QueuedIoOpKind::Sync, 0, true),
+        ],
+        _ => unreachable!(),
+    };
+    let second_attempt = vec![
+        (QueuedIoOpKind::Pwrite, 0, false),
+        (QueuedIoOpKind::Sync, 0, false),
+    ];
+    assert_eq!(db_file_requests, [first_attempt, second_attempt].concat());
+
+    let (_dir, recovered) = unreliable.crash_now_and_recover(db_path).unwrap();
+    assert_eq!(
+        limbo_exec_rows(&recovered, "SELECT x FROM t"),
+        vec![vec![rusqlite::types::Value::Integer(1)]],
+    );
 }
