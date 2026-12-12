@@ -2,7 +2,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicU32, Ordering},
-        Mutex,
+        Mutex, PoisonError,
     },
 };
 
@@ -113,7 +113,11 @@ impl ConcurrentGuard {
             drop(token);
             return;
         }
-        self.deferred_drops.lock().unwrap().push(statement);
+        // Called from `TursoStatement::drop`, which must not panic on a poisoned lock.
+        self.deferred_drops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(statement);
         // If the guard is free now, its token drops the statement. If another call
         // holds the guard, that call sees the statement when it releases the guard.
         let _ = self.try_use();
@@ -122,7 +126,14 @@ impl ConcurrentGuard {
 
 impl<'a> Drop for ConcurrentGuardToken<'a> {
     fn drop(&mut self) {
-        let deferred = std::mem::take(&mut *self.guard.deferred_drops.lock().unwrap());
+        // This runs while a panicking call unwinds, so it must not panic on a poisoned lock.
+        let deferred = std::mem::take(
+            &mut *self
+                .guard
+                .deferred_drops
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         drop(deferred);
         let before = self.guard.in_use.swap(0, Ordering::SeqCst);
         assert!(
@@ -131,7 +142,13 @@ impl<'a> Drop for ConcurrentGuardToken<'a> {
         );
         // A statement added after the take above is dropped by the next holder of the
         // guard. Take the guard here, in case no other call takes it.
-        if !self.guard.deferred_drops.lock().unwrap().is_empty() {
+        if !self
+            .guard
+            .deferred_drops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
             let _ = self.guard.try_use();
         }
     }
