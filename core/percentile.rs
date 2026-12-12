@@ -1,4 +1,5 @@
-use turso_ext::{AggFunc, AggregateDerive, ExtensionApi, Value};
+use crate::numeric::{str_to_f64, StrToF64};
+use turso_ext::{AggFunc, AggregateDerive, ExtensionApi, Value, ValueType};
 
 pub fn register_extension(ext_api: &mut ExtensionApi) {
     unsafe {
@@ -10,27 +11,96 @@ pub fn register_extension(ext_api: &mut ExtensionApi) {
     }
 }
 
+/// The value of an aggregated argument: `None` for NULL, an error for TEXT, BLOB,
+/// or an infinite float (as in SQLite's ext/misc/percentile.c), the number otherwise.
+fn numeric_input(value: Option<&Value>, name: &str) -> Result<Option<f64>, String> {
+    match value.map(Value::value_type) {
+        Some(ValueType::Text | ValueType::Blob) => Err(format!("input to {name}() is not numeric")),
+        _ => match value.and_then(Value::to_float) {
+            Some(f) if !f.is_finite() => Err(format!("Inf input to {name}()")),
+            other => Ok(other),
+        },
+    }
+}
+
+/// Values, fraction and the first error. Like SQLite's ext/misc/percentile.c, which stops at the
+/// first error, `finalize` reports it before anything else.
+type PercentileState = (Vec<f64>, Option<f64>, Option<String>);
+
+/// Step of percentile, percentile_cont and percentile_disc, in the order of SQLite's percentStep:
+/// the fraction must be a number in [0, `max_fraction`] and the same on every row, then a NULL
+/// value is skipped and any other non-numeric value is an error.
+fn fraction_step(state: &mut PercentileState, args: &[Value], name: &str, max_fraction: f64) {
+    let (values, fraction, error) = state;
+    if error.is_some() {
+        return;
+    }
+    let p = match args.get(1) {
+        Some(p) => match p.value_type() {
+            ValueType::Integer | ValueType::Float => p.to_float(),
+            ValueType::Text => p
+                .to_text()
+                .and_then(str_to_f64)
+                .and_then(|parsed| match parsed {
+                    StrToF64::Fractional(d) | StrToF64::Decimal(d) => Some(f64::from(d)),
+                    StrToF64::FractionalPrefix(_) | StrToF64::DecimalPrefix(_) => None,
+                }),
+            _ => None,
+        },
+        None => None,
+    };
+    let Some(p) = p.filter(|p| (0.0..=max_fraction).contains(p)) else {
+        *error = Some(format!(
+            "the fraction argument to {name}() is not between 0.0 and {max_fraction:.1}"
+        ));
+        return;
+    };
+    match *fraction {
+        None => *fraction = Some(p),
+        Some(first) if (first / max_fraction - p / max_fraction).abs() > 0.001 => {
+            *error = Some(format!(
+                "the fraction argument to {name}() is not the same for all input rows"
+            ));
+            return;
+        }
+        Some(_) => {}
+    }
+    match numeric_input(args.first(), name) {
+        Ok(Some(y)) => values.push(y),
+        Ok(None) => {}
+        Err(err) => *error = Some(err),
+    }
+}
+
 #[derive(AggregateDerive)]
 struct Median;
 
 impl AggFunc for Median {
-    type State = Vec<f64>;
-    type Error = &'static str;
+    type State = (Vec<f64>, Option<Self::Error>);
+    type Error = String;
     const NAME: &'static str = "median";
     const ARGS: i32 = 1;
 
     fn step(state: &mut Self::State, args: &[Value]) {
-        if let Some(val) = args.first().and_then(Value::to_float) {
-            state.push(val);
+        let (values, input_err) = state;
+        match numeric_input(args.first(), Self::NAME) {
+            Ok(Some(val)) => values.push(val),
+            Ok(None) => {}
+            Err(err) => {
+                input_err.get_or_insert(err);
+            }
         }
     }
 
     fn finalize(state: Self::State) -> Result<Value, Self::Error> {
-        if state.is_empty() {
+        let (mut sorted, input_err) = state;
+        if let Some(err) = input_err {
+            return Err(err);
+        }
+        if sorted.is_empty() {
             return Ok(Value::null());
         }
 
-        let mut sorted = state;
         sorted.sort_by(|a, b| a.total_cmp(b));
 
         let len = sorted.len();
@@ -48,41 +118,22 @@ impl AggFunc for Median {
 struct Percentile;
 
 impl AggFunc for Percentile {
-    type State = (Vec<f64>, Option<f64>, Option<Self::Error>);
-    type Error = &'static str;
+    type State = PercentileState;
+    type Error = String;
     const NAME: &'static str = "percentile";
     const ARGS: i32 = 2;
 
     fn step(state: &mut Self::State, args: &[Value]) {
-        let (values, p_value, err_value) = state;
-        if let (Some(y), Some(p)) = (
-            args.first().and_then(Value::to_float),
-            args.get(1).and_then(Value::to_float),
-        ) {
-            if !(0.0..=100.0).contains(&p) {
-                err_value.get_or_insert("Invalid percentile value");
-                return;
-            }
-
-            if let Some(existing_p) = *p_value {
-                if (existing_p - p).abs() >= 0.001 {
-                    err_value.get_or_insert("Inconsistent percentile values across rows");
-                    return;
-                }
-            } else {
-                *p_value = Some(p);
-            }
-            values.push(y);
-        }
+        fraction_step(state, args, Self::NAME, 100.0);
     }
 
     fn finalize(state: Self::State) -> Result<Value, Self::Error> {
-        let (mut values, p_value, err_value) = state;
+        let (mut values, p_value, error) = state;
+        if let Some(err) = error {
+            return Err(err);
+        }
         if values.is_empty() {
             return Ok(Value::null());
-        }
-        if let Some(err) = err_value {
-            return Err(err);
         }
         if values.len() == 1 {
             return Ok(Value::from_float(values[0]));
@@ -110,41 +161,22 @@ impl AggFunc for Percentile {
 struct PercentileCont;
 
 impl AggFunc for PercentileCont {
-    type State = (Vec<f64>, Option<f64>, Option<Self::Error>);
-    type Error = &'static str;
+    type State = PercentileState;
+    type Error = String;
     const NAME: &'static str = "percentile_cont";
     const ARGS: i32 = 2;
 
     fn step(state: &mut Self::State, args: &[Value]) {
-        let (values, p_value, err_state) = state;
-        if let (Some(y), Some(p)) = (
-            args.first().and_then(Value::to_float),
-            args.get(1).and_then(Value::to_float),
-        ) {
-            if !(0.0..=1.0).contains(&p) {
-                err_state.get_or_insert("Percentile value must be between 0.0 and 1.0 inclusive");
-                return;
-            }
-
-            if let Some(existing_p) = *p_value {
-                if (existing_p - p).abs() >= 0.001 {
-                    err_state.get_or_insert("Inconsistent percentile values across rows");
-                    return;
-                }
-            } else {
-                *p_value = Some(p);
-            }
-            values.push(y);
-        }
+        fraction_step(state, args, Self::NAME, 1.0);
     }
 
     fn finalize(state: Self::State) -> Result<Value, Self::Error> {
-        let (mut values, p_value, err_state) = state;
+        let (mut values, p_value, error) = state;
+        if let Some(err) = error {
+            return Err(err);
+        }
         if values.is_empty() {
             return Ok(Value::null());
-        }
-        if let Some(err) = err_state {
-            return Err(err);
         }
         if values.len() == 1 {
             return Ok(Value::from_float(values[0]));
@@ -172,26 +204,24 @@ impl AggFunc for PercentileCont {
 struct PercentileDisc;
 
 impl AggFunc for PercentileDisc {
-    type State = (Vec<f64>, Option<f64>, Option<Self::Error>);
-    type Error = &'static str;
+    type State = PercentileState;
+    type Error = String;
     const NAME: &'static str = "percentile_disc";
     const ARGS: i32 = 2;
 
     fn step(state: &mut Self::State, args: &[Value]) {
         // Fraction in [0, 1], like percentile_cont and unlike percentile -- as
-        // in SQLite's ext/misc/percentile.c and PostgreSQL. Using
-        // Percentile::step admitted p up to 100 while finalize indexes by
-        // fraction, so percentile_disc(x, 100) ran off the end.
-        PercentileCont::step(state, args);
+        // in SQLite's ext/misc/percentile.c and PostgreSQL.
+        fraction_step(state, args, Self::NAME, 1.0);
     }
 
     fn finalize(state: Self::State) -> Result<Value, Self::Error> {
-        let (mut values, p_value, err_value) = state;
+        let (mut values, p_value, error) = state;
+        if let Some(err) = error {
+            return Err(err);
+        }
         if values.is_empty() {
             return Ok(Value::null());
-        }
-        if let Some(err) = err_value {
-            return Err(err);
         }
 
         let p = p_value.ok_or("percentile value must be provided")?;
@@ -252,9 +282,8 @@ impl AggFunc for StandardDeviation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use turso_ext::ValueType;
 
-    type PctState = (Vec<f64>, Option<f64>, Option<&'static str>);
+    type PctState = PercentileState;
 
     /// Drive an aggregate over explicit `(value, percentile)` rows.
     fn run_rows<A: AggFunc<State = PctState>>(rows: &[(f64, f64)]) -> Result<Value, A::Error> {
@@ -277,19 +306,15 @@ mod tests {
         // Used to inherit percentile()'s [0, 100] validation while indexing by
         // fraction, reading past the end of the sorted values.
         for p in [100.0, 2.0, 1.5, -0.5] {
-            // All rows rejected, so NULL rather than an out-of-bounds read.
-            assert_eq!(
-                run::<PercentileDisc>(&[1.0, 2.0], p).unwrap().value_type(),
-                ValueType::Null,
-                "percentile_disc should not index with p = {p}"
-            );
-            // A leading valid row keeps values non-empty, so finalize reports
-            // the rejection instead of collapsing to NULL.
-            assert_eq!(
-                run_rows::<PercentileDisc>(&[(1.0, 0.5), (2.0, p)]).err(),
-                Some("Percentile value must be between 0.0 and 1.0 inclusive"),
-                "percentile_disc should reject p = {p}"
-            );
+            // Rejected whether or not an earlier row was accepted, never an
+            // out-of-bounds read.
+            for rows in [&[(1.0, p), (2.0, p)][..], &[(1.0, 0.5), (2.0, p)][..]] {
+                assert_eq!(
+                    run_rows::<PercentileDisc>(rows).err().as_deref(),
+                    Some("the fraction argument to percentile_disc() is not between 0.0 and 1.0"),
+                    "percentile_disc should reject p = {p}"
+                );
+            }
         }
     }
 
@@ -326,8 +351,91 @@ mod tests {
             Some(32.0)
         );
         assert_eq!(
-            run_rows::<Percentile>(&[(10.0, 50.0), (20.0, 101.0)]).err(),
-            Some("Invalid percentile value")
+            run_rows::<Percentile>(&[(10.0, 50.0), (20.0, 101.0)])
+                .err()
+                .as_deref(),
+            Some("the fraction argument to percentile() is not between 0.0 and 100.0")
         );
+    }
+
+    #[test]
+    fn percentile_rejects_infinite_input() {
+        assert_eq!(
+            run::<Percentile>(&[f64::INFINITY], 50.0).err().as_deref(),
+            Some("Inf input to percentile()")
+        );
+        assert_eq!(
+            run::<PercentileCont>(&[f64::NEG_INFINITY], 0.5)
+                .err()
+                .as_deref(),
+            Some("Inf input to percentile_cont()")
+        );
+        assert_eq!(
+            run::<PercentileDisc>(&[f64::INFINITY], 0.5)
+                .err()
+                .as_deref(),
+            Some("Inf input to percentile_disc()")
+        );
+
+        let mut median_state = <Median as AggFunc>::State::default();
+        Median::step(&mut median_state, &[Value::from_float(f64::INFINITY)]);
+        assert_eq!(
+            Median::finalize(median_state).err().as_deref(),
+            Some("Inf input to median()")
+        );
+    }
+
+    #[test]
+    fn percentile_text_fraction_whitespace_and_prefix() {
+        for (text, expected) in [("0.5 ", 1.0), (" 0.5", 1.0)] {
+            let mut state = PctState::default();
+            PercentileDisc::step(
+                &mut state,
+                &[Value::from_float(1.0), Value::from_text(text.to_string())],
+            );
+            assert_eq!(
+                PercentileDisc::finalize(state).unwrap().to_float(),
+                Some(expected)
+            );
+        }
+
+        let mut state = PctState::default();
+        Percentile::step(
+            &mut state,
+            &[Value::from_float(1.0), Value::from_text(" 50".to_string())],
+        );
+        assert_eq!(Percentile::finalize(state).unwrap().to_float(), Some(1.0));
+
+        let mut bad_state = PctState::default();
+        PercentileDisc::step(
+            &mut bad_state,
+            &[
+                Value::from_float(1.0),
+                Value::from_text("0.5abc".to_string()),
+            ],
+        );
+        assert_eq!(
+            PercentileDisc::finalize(bad_state).err().as_deref(),
+            Some("the fraction argument to percentile_disc() is not between 0.0 and 1.0")
+        );
+    }
+
+    #[test]
+    fn percentile_same_fraction_tolerance() {
+        for pair in [
+            &[(1.0, 12.345), (2.0, 12.445)][..],
+            &[(1.0, 99.95), (2.0, 99.85000000000001)][..],
+        ] {
+            assert_eq!(
+                run_rows::<Percentile>(pair).err().as_deref(),
+                Some("the fraction argument to percentile() is not the same for all input rows")
+            );
+        }
+
+        let res = run_rows::<Percentile>(&[(1.0, 50.01), (2.0, 50.02), (3.0, 50.03)])
+            .unwrap()
+            .to_float()
+            .unwrap();
+        assert!((res - 2.0002).abs() < 1e-12);
     }
 }
