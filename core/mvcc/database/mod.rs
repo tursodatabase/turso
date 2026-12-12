@@ -31,7 +31,6 @@ use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
-use crate::types::compare_immutable;
 use crate::types::try_cmp_in_column;
 use crate::types::validate_utf8;
 use crate::types::IOCompletions;
@@ -203,6 +202,9 @@ pub struct SortableIndexKey {
     pub key: ImmutableRecordRef<'static>,
     /// Index metadata containing sort orders and collations
     pub metadata: Arc<IndexInfo>,
+    /// [`Self::first_integer_and_order`] of the key. The skip list compares each key many
+    /// times, so the key keeps it.
+    first_integer_and_order: Option<(i64, SortOrder)>,
 }
 
 impl SortableIndexKey {
@@ -213,26 +215,27 @@ impl SortableIndexKey {
         metadata: Arc<IndexInfo>,
         alloc: A,
     ) -> Result<Self> {
+        let payload = payload.as_ref();
         let key = Self {
             key: ImmutableRecordRef::from_shared_record(crate::alloc::try_arc_slice_from_slice_in(
-                payload.as_ref(),
-                alloc,
+                payload, alloc,
             )?),
+            first_integer_and_order: Self::first_integer_and_order(payload, &metadata),
             metadata,
         };
-        key.check_stored()?;
+        Self::check_stored(&key.key, &key.metadata)?;
         Ok(key)
     }
 
-    fn check_stored(&self) -> Result<()> {
-        let key_info = &self.metadata.key_info;
+    fn check_stored(key: &ImmutableRecordRef<'_>, metadata: &IndexInfo) -> Result<()> {
+        let key_info = &metadata.key_info;
         if !key_info
             .iter()
             .any(|info| matches!(info.collation, CollationSeq::Type(_)))
         {
             return Ok(());
         }
-        for (info, value) in key_info.iter().zip(self.key.iter()?) {
+        for (info, value) in key_info.iter().zip(key.iter()?) {
             info.collation.check_stored(value?)?;
         }
         Ok(())
@@ -245,7 +248,7 @@ impl SortableIndexKey {
         if let Some(ordering) = self.compare_first_integers(other) {
             return Ok(ordering);
         }
-        self.compare_columns(other)
+        Self::compare_columns(&self.key, &self.metadata, self.metadata.num_cols, other)
     }
 
     /// The order of the two keys when their first columns are integers that
@@ -253,19 +256,19 @@ impl SortableIndexKey {
     /// [Self::compare_columns] for such keys. Else None.
     #[inline(always)]
     fn compare_first_integers(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Self::compare_first_integer_with(self.first_integer_and_order()?, other)
+        Self::compare_first_integer_with(self.first_integer_and_order?, other)
     }
 
-    /// The first integer of the key and the sort order of its first column, when
+    /// The first integer of the key `payload` and the sort order of its first column, when
     /// [Self::compare_first_integers] can use them: the key has columns and its first
     /// column has a text collation. Else None.
     #[inline(always)]
-    fn first_integer_and_order(&self) -> Option<(i64, SortOrder)> {
+    fn first_integer_and_order(payload: &[u8], metadata: &IndexInfo) -> Option<(i64, SortOrder)> {
         // The value comes before the metadata: for a key whose first value is not an
         // integer, as in an index on a TEXT column, this returns after a few instructions.
-        let value = Self::first_integer(self.key.get_payload())?;
-        let key_info = self.metadata.key_info.first()?;
-        if self.metadata.num_cols == 0 || !matches!(key_info.collation, CollationSeq::Text(_)) {
+        let value = Self::first_integer(payload)?;
+        let key_info = metadata.key_info.first()?;
+        if metadata.num_cols == 0 || !matches!(key_info.collation, CollationSeq::Text(_)) {
             return None;
         }
         Some((value, key_info.sort_order))
@@ -278,10 +281,7 @@ impl SortableIndexKey {
         (lhs, sort_order): (i64, SortOrder),
         other: &Self,
     ) -> Option<std::cmp::Ordering> {
-        let rhs = Self::first_integer(other.key.get_payload())?;
-        if other.metadata.num_cols == 0 {
-            return None;
-        }
+        let (rhs, _) = other.first_integer_and_order?;
         match lhs.cmp(&rhs) {
             std::cmp::Ordering::Equal => None,
             ordering => Some(match sort_order {
@@ -294,9 +294,7 @@ impl SortableIndexKey {
     /// The first value of a record if it is an integer, and the header size
     /// and the first serial type take one byte each, as in most index keys.
     /// Else None, also for a record that is not valid: the general
-    /// comparison then gives the order or the error. This function makes no
-    /// error value, because an error value adds code to each inlined copy
-    /// of [Self::compare].
+    /// comparison then gives the order or the error.
     #[inline(always)]
     fn first_integer(payload: &[u8]) -> Option<i64> {
         let &[header_size, serial_type, ..] = payload else {
@@ -311,13 +309,20 @@ impl SortableIndexKey {
         try_read_integer(data, serial_type).map(|(value, _)| value)
     }
 
+    /// The order of the first `num_cols` columns of `key` relative to `other`. `metadata` is
+    /// the metadata of `key`.
     #[inline(never)]
-    fn compare_columns(&self, other: &Self) -> Result<std::cmp::Ordering> {
+    fn compare_columns(
+        key: &ImmutableRecordRef<'_>,
+        metadata: &IndexInfo,
+        num_cols: usize,
+        other: &Self,
+    ) -> Result<std::cmp::Ordering> {
         // We sometimes need to compare a shorter key to a longer one,
         // for example when seeking with an index key that is a prefix of the full key.
-        let num_cols = self.metadata.num_cols.min(other.metadata.num_cols);
+        let num_cols = num_cols.min(other.metadata.num_cols);
 
-        let mut lhs = self.key.iter()?;
+        let mut lhs = key.iter()?;
         let mut rhs = other.key.iter()?;
 
         for i in 0..num_cols {
@@ -326,7 +331,7 @@ impl SortableIndexKey {
             // ValueRef. The skip list compares keys many times for each
             // insert and seek. Other values, and a corrupt record, take the
             // general path below.
-            if let Some(key_info) = self.metadata.key_info.get(i) {
+            if let Some(key_info) = metadata.key_info.get(i) {
                 if matches!(key_info.collation, CollationSeq::Text(_)) {
                     if let (Some((lhs_int, lhs_size)), Some((rhs_int, rhs_size))) =
                         (lhs.peek_integer(), rhs.peek_integer())
@@ -366,7 +371,7 @@ impl SortableIndexKey {
             let lhs_value = lhs.next().expect("we already checked length")?;
             let rhs_value = rhs.next().expect("we already checked length")?;
 
-            let cmp = try_cmp_in_column(&lhs_value, &rhs_value, &self.metadata.key_info[i])?;
+            let cmp = try_cmp_in_column(&lhs_value, &rhs_value, &metadata.key_info[i])?;
 
             if cmp != std::cmp::Ordering::Equal {
                 return Ok(cmp);
@@ -389,37 +394,6 @@ impl SortableIndexKey {
             }
         }
         Ok(false)
-    }
-
-    /// Check if the first `num_cols` columns of this key match another key.
-    /// Used for UNIQUE index conflict detection where we need to compare only
-    /// the indexed columns, not the rowid suffix.
-    pub fn matches_prefix(&self, other: &Self, num_cols: usize) -> Result<bool> {
-        let mut lhs = self.key.iter()?;
-        let mut rhs = other.key.iter()?;
-
-        for i in 0..num_cols {
-            let lhs_value = match lhs.next() {
-                Some(v) => v?,
-                None => return Ok(false),
-            };
-            let rhs_value = match rhs.next() {
-                Some(v) => v?,
-                None => return Ok(false),
-            };
-
-            let cmp = compare_immutable(
-                std::iter::once(&lhs_value),
-                std::iter::once(&rhs_value),
-                &self.metadata.key_info[i..i + 1],
-            );
-
-            if cmp != std::cmp::Ordering::Equal {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
     }
 }
 
@@ -454,9 +428,8 @@ impl Ord for SortableIndexKey {
 /// [`IndexRowsMap`] compares each key on its path with the key that it looks for, and a range
 /// compares keys with its bounds.
 ///
-/// [`SortableIndexKey::compare`] reads the first value and the metadata of the key that
-/// comes first for each comparison. The probe reads them once, so that each comparison reads
-/// only the first value and the number of columns of the other key.
+/// [`SortableIndexKey::compare`] reads the metadata of the key that comes first, and its first
+/// value if that is a text, for each comparison. The probe reads them once.
 ///
 /// `K` is `&SortableIndexKey` for a lookup, and an owned key for the bounds of a range.
 pub(crate) struct IndexKeyProbe<K> {
@@ -466,7 +439,8 @@ pub(crate) struct IndexKeyProbe<K> {
 
 impl<K: Borrow<SortableIndexKey>> IndexKeyProbe<K> {
     pub(crate) fn new(key: K) -> Self {
-        let first = ProbeFirstValue::of(key.borrow());
+        let sortable_key = key.borrow();
+        let first = ProbeFirstValue::of(&sortable_key.key, &sortable_key.metadata);
         Self { key, first }
     }
 
@@ -476,34 +450,17 @@ impl<K: Borrow<SortableIndexKey>> IndexKeyProbe<K> {
     #[inline(always)]
     #[turso_macros::spec(ensures: |out| *out == self.key.borrow().cmp(other))]
     pub(crate) fn cmp(&self, other: &SortableIndexKey) -> std::cmp::Ordering {
-        if let ProbeFirstValue::Integer(lhs, sort_order) = self.first {
-            if let Some(ordering) =
-                SortableIndexKey::compare_first_integer_with((lhs, sort_order), other)
-            {
-                return ordering;
-            }
+        if let Some(ordering) = self.first.compare_integers(other) {
+            return ordering;
         }
-        self.cmp_without_integers(other)
-    }
-
-    /// [`Self::cmp`] when the first values are not two integers that differ.
-    #[inline(never)]
-    fn cmp_without_integers(&self, other: &SortableIndexKey) -> std::cmp::Ordering {
         let key = self.key.borrow();
-        if let ProbeFirstValue::Text(lhs, sort_order) = &self.first {
-            let lhs = &key.key.get_payload()[lhs.clone()];
-            let num_cols = key.metadata.num_cols.min(other.metadata.num_cols);
-            if let Some(ordering) = compare_first_text_with(lhs, *sort_order, num_cols, other) {
-                return ordering;
-            }
-        }
-        key.compare_columns(other)
-            .expect("Failed to compare IndexKeys")
+        self.first
+            .compare_others(&key.key, &key.metadata, key.metadata.num_cols, other)
     }
 }
 
-/// The first value of the key of an [`IndexKeyProbe`], when the probe can compare it with the
-/// first value of another key without [`SortableIndexKey::compare_columns`].
+/// The first value of the key of a probe, when the probe can compare it with the first value
+/// of another key without [`SortableIndexKey::compare_columns`].
 enum ProbeFirstValue {
     /// [`SortableIndexKey::first_integer_and_order`] of the key.
     Integer(i64, SortOrder),
@@ -516,21 +473,56 @@ enum ProbeFirstValue {
 }
 
 impl ProbeFirstValue {
-    fn of(key: &SortableIndexKey) -> Self {
-        if let Some((value, sort_order)) = key.first_integer_and_order() {
+    fn of(key: &ImmutableRecordRef<'_>, metadata: &IndexInfo) -> Self {
+        if let Some((value, sort_order)) =
+            SortableIndexKey::first_integer_and_order(key.get_payload(), metadata)
+        {
             return Self::Integer(value, sort_order);
         }
-        match key.metadata.key_info.first() {
+        match metadata.key_info.first() {
             Some(key_info)
-                if key.metadata.num_cols != 0 && key_info.collation == CollationSeq::BINARY =>
+                if metadata.num_cols != 0 && key_info.collation == CollationSeq::BINARY =>
             {
-                match first_text_range(key.key.get_payload()) {
+                match first_text_range(key.get_payload()) {
                     Some(range) => Self::Text(range, key_info.sort_order),
                     None => Self::Other,
                 }
             }
             _ => Self::Other,
         }
+    }
+
+    /// The order of the key of the probe relative to `other`, when the first values are two
+    /// integers that differ. Else None.
+    #[inline(always)]
+    fn compare_integers(&self, other: &SortableIndexKey) -> Option<std::cmp::Ordering> {
+        match *self {
+            Self::Integer(value, sort_order) => {
+                SortableIndexKey::compare_first_integer_with((value, sort_order), other)
+            }
+            _ => None,
+        }
+    }
+
+    /// The order of the first `num_cols` columns of `key`, the key of the probe, relative to
+    /// `other`, when [`Self::compare_integers`] gives None.
+    #[inline(never)]
+    fn compare_others(
+        &self,
+        key: &ImmutableRecordRef<'_>,
+        metadata: &IndexInfo,
+        num_cols: usize,
+        other: &SortableIndexKey,
+    ) -> std::cmp::Ordering {
+        if let Self::Text(lhs, sort_order) = self {
+            let lhs = &key.get_payload()[lhs.clone()];
+            let num_cols = num_cols.min(other.metadata.num_cols);
+            if let Some(ordering) = compare_first_text_with(lhs, *sort_order, num_cols, other) {
+                return ordering;
+            }
+        }
+        SortableIndexKey::compare_columns(key, metadata, num_cols, other)
+            .expect("Failed to compare IndexKeys")
     }
 }
 
@@ -597,6 +589,61 @@ impl<K: Borrow<SortableIndexKey>> Comparable<IndexKeyProbe<K>> for Arc<SortableI
     #[inline]
     #[turso_macros::spec(ensures: |out| *out == (**self).cmp(probe.key.borrow()))]
     fn compare(&self, probe: &IndexKeyProbe<K>) -> std::cmp::Ordering {
+        probe.cmp(self).reverse()
+    }
+}
+
+/// The first columns of an index key, to find the keys of an [`IndexRowsMap`] that start with
+/// them. It borrows the record, so a lookup builds no [`SortableIndexKey`].
+pub(crate) struct IndexPrefixProbe<'a> {
+    record: &'a ImmutableRecordRef<'a>,
+    metadata: &'a IndexInfo,
+    num_cols: usize,
+    first: ProbeFirstValue,
+}
+
+impl<'a> IndexPrefixProbe<'a> {
+    /// The first `num_cols` columns of `record`, a key of the index of `metadata`. Fails for a
+    /// key that [`SortableIndexKey::new_from_payload_in`] refuses.
+    #[turso_macros::spec(requires: (1..=metadata.num_cols).contains(&num_cols))]
+    pub(crate) fn new(
+        record: &'a ImmutableRecordRef<'a>,
+        metadata: &'a IndexInfo,
+        num_cols: usize,
+    ) -> Result<Self> {
+        SortableIndexKey::check_stored(record, metadata)?;
+        Ok(Self {
+            record,
+            metadata,
+            num_cols,
+            first: ProbeFirstValue::of(record, metadata),
+        })
+    }
+
+    /// The order of the prefix relative to the same columns of `other`.
+    ///
+    /// Only the comparison of two integers is inlined, so that the skip list loops stay small.
+    #[inline(always)]
+    pub(crate) fn cmp(&self, other: &SortableIndexKey) -> std::cmp::Ordering {
+        if let Some(ordering) = self.first.compare_integers(other) {
+            return ordering;
+        }
+        self.first
+            .compare_others(self.record, self.metadata, self.num_cols, other)
+    }
+}
+
+impl Equivalent<IndexPrefixProbe<'_>> for Arc<SortableIndexKey> {
+    #[inline]
+    fn equivalent(&self, probe: &IndexPrefixProbe<'_>) -> bool {
+        probe.cmp(self).is_eq()
+    }
+}
+
+impl Comparable<IndexPrefixProbe<'_>> for Arc<SortableIndexKey> {
+    /// `Ord` makes this the reverse of the order of the probe relative to the map key.
+    #[inline]
+    fn compare(&self, probe: &IndexPrefixProbe<'_>) -> std::cmp::Ordering {
         probe.cmp(self).reverse()
     }
 }
@@ -2477,18 +2524,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             return Ok(());
         }
 
-        // Create a prefix key over the indexed columns for range lookup.
-        // Due to SortableIndexKey's Ord using min(num_cols), this key compares Equal
-        // to all entries with the same indexed columns (regardless of rowid).
-        let prefix_key = {
-            let mut index_info = record.metadata.as_ref().clone();
-            index_info.num_cols = num_indexed_cols;
-            SortableIndexKey {
-                key: record.key.clone(),
-                metadata: Arc::new(index_info),
-            }
-        };
-
         let table_id = rowid.table_id;
         let index_rows = mvcc_store
             .index_rows
@@ -2496,15 +2531,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             .unwrap_or_else(|| panic!("expected index {table_id:?}"));
         let index_rows = index_rows.value();
 
-        // Use range to efficiently find all entries that match the prefix.
-        // Since entries are ordered by Ord, all entries with the same indexed columns
-        // are contiguous. We start from the prefix_key and stop when prefix no longer matches.
-        for entry in index_rows.range::<SortableIndexKey, _>(&prefix_key..) {
-            let other_key = entry.key();
-            // Check if prefix still matches - if not, we've passed all matching entries
-            if !record.matches_prefix(other_key, num_indexed_cols)? {
-                break;
-            }
+        // The keys are ordered, so all keys with the same indexed columns are contiguous.
+        let prefix = IndexPrefixProbe::new(&record.key, &record.metadata, num_indexed_cols)?;
+        let prefix = Bound::Included(&prefix);
+        for entry in index_rows.range::<IndexPrefixProbe<'_>, _>((prefix, prefix)) {
             let row_versions = entry.value();
             let row_versions = row_versions.read();
             self.check_version_conflicts(end_ts, tx, mvcc_store, &row_versions)?;
