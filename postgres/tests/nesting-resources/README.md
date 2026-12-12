@@ -7,16 +7,25 @@ macOS. Each revision needs the same PostgreSQL frontend APIs.
 ```sh
 python3 postgres/tests/nesting-resources/run.py upstream/main HEAD \
   --samples 7 --output target/nesting-comparison
+python3 postgres/tests/nesting-resources/run.py upstream/main HEAD \
+  --profile debug --samples 7 --jobs 4 --output target/nesting-debug
 ```
 
-The runner builds a release binary in a temporary Git archive for each
+The runner builds a release binary by default. Use `--profile debug` for
+Cargo's dev profile. The timeout per process is 15 seconds in release and
+120 seconds in debug. Each job runs the heap and stack probes in sequence.
+Use the default of one job when comparing elapsed times. Jobs run in
+separate processes and can compete for CPU time.
+
+The runner builds a binary in a temporary Git archive for each
 revision. It uses a separate Cargo target directory for each build. It adds
 the probe and a direct dependency on the locked version of libc only to the
 temporary copy of the frontend. Uncommitted changes are excluded. The output
 directory must be new. It gets a binary named for each commit, a row for
 each run in `samples.csv`, and the median of each metric in `medians.csv`.
 
-To reuse binaries, give a revision as `revision=/path/to/its/binary`. Run
+To reuse binaries, give a revision as `revision=/path/to/its/binary`.
+Choose the matching profile to set the timeout. Run
 one case with the binary directly. The heap and stack modes use separate
 processes because marking stack pages makes those pages resident.
 
@@ -30,6 +39,8 @@ binary=target/nesting-comparison/$(git rev-parse HEAD)
 
 The runner interleaves revisions and uses a new process for each sample and
 mode. It reports SQLSTATE, a signal, or a timeout separately from success.
+If the heap worker aborts, the runner skips the stack probe for that
+sample and leaves the measurements empty.
 Compare cases with the same outcome. An early rejection can cost much less
 than a successful execution.
 
