@@ -797,7 +797,7 @@ fn test_sequence_passes_integrity_check(db: TempDatabase) {
         .build();
     let conn2 = db2.connect_limbo();
     let rows = conn2
-        .prepare("PRAGMA integrity_check")
+        .prepare_sqlite("PRAGMA integrity_check")
         .unwrap()
         .run_collect_rows()
         .unwrap();

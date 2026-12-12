@@ -1219,6 +1219,7 @@ impl Connection {
         cmd: Cmd,
         input: &str,
         origin: StatementOrigin,
+        text: SqlText,
     ) -> Result<(Program, Arc<Pager>, QueryMode)> {
         self.maybe_update_schema();
 
@@ -1241,11 +1242,12 @@ impl Connection {
             Err(err) if self.should_retry_cross_process_schema_lookup(&err)? => {
                 // Cold path: re-parse the SQL from scratch after schema refresh rather
                 // than cloning the original AST, which can overflow the stack
-                // on deeply nested expression trees.
+                // on deeply nested expression trees. `text` is the parser that
+                // read `input` the first time.
                 drop(syms);
                 let cmd = {
                     crate::stack::trace_stack!("schema_retry_parse");
-                    let (cmd, _) = self.parse_sql(input)?;
+                    let (cmd, _) = self.parse_sql_as(input, text)?;
                     let Some(cmd) = cmd else {
                         return Err(err);
                     };
@@ -1352,7 +1354,7 @@ impl Connection {
             let input = str::from_utf8(&sql.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) = self.compile_cmd(cmd, input, origin)?;
+            let (program, pager, mode) = self.compile_cmd(cmd, input, origin, text)?;
 
             Statement::new_with_origin(
                 program,
@@ -1396,15 +1398,18 @@ impl Connection {
         cmd: ast::Cmd,
         input: &str,
     ) -> Result<Statement> {
-        self.prepare_cmd_with_input_and_origin(cmd, input, StatementOrigin::Root)
+        self.prepare_cmd_with_input_and_origin(cmd, input, StatementOrigin::Root, SqlText::Dialect)
     }
 
+    /// Prepares `cmd`. `input` is its SQL text, and `text` is the parser that
+    /// reads `input`.
     #[turso_macros::trace_stack]
     fn prepare_cmd_with_input_and_origin(
         self: &Arc<Connection>,
         cmd: ast::Cmd,
         input: &str,
         origin: StatementOrigin,
+        text: SqlText,
     ) -> Result<Statement> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
@@ -1414,7 +1419,7 @@ impl Connection {
             self.start_nested();
         }
         let result = (|| {
-            let (program, pager, mode) = self.compile_cmd(cmd, input, origin)?;
+            let (program, pager, mode) = self.compile_cmd(cmd, input, origin, text)?;
             Statement::new_with_origin(
                 program,
                 self.clone(),
@@ -1634,6 +1639,7 @@ impl Connection {
             cmd.clone(),
             &sql,
             StatementOrigin::EngineMetadataRead,
+            SqlText::Engine,
         )?;
         statement.reprepare_from(cmd);
         Ok(statement)
@@ -1699,7 +1705,8 @@ impl Connection {
             let input = str::from_utf8(&remaining.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
+            let (program, pager, mode) =
+                self.compile_cmd(cmd, input, StatementOrigin::Root, SqlText::Dialect)?;
             Statement::new(program, self.clone(), pager, mode, 0)?.run_ignore_rows()?;
             remaining = &remaining[byte_offset_end..];
         }
@@ -1721,7 +1728,8 @@ impl Connection {
         let Some(cmd) = cmd else {
             return Ok(None);
         };
-        let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
+        let (program, pager, mode) =
+            self.compile_cmd(cmd, input, StatementOrigin::Root, SqlText::Dialect)?;
         Ok(Some(Statement::new(program, self.clone(), pager, mode, 0)?))
     }
 
@@ -1730,16 +1738,28 @@ impl Connection {
     #[instrument(skip_all, level = Level::DEBUG)]
     #[turso_macros::trace_stack]
     pub fn execute(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<()> {
+        self.execute_with_text(sql.as_ref(), SqlText::Dialect)
+    }
+
+    /// Executes `sql`, which is in SQLite syntax whatever the dialect of the
+    /// database is. The engine uses it for statements of its own.
+    pub(crate) fn execute_sqlite(self: &Arc<Connection>, sql: &str) -> Result<()> {
+        self.execute_with_text(sql, SqlText::Engine)
+    }
+
+    /// Executes the statements in `sql`, which `text` reads.
+    #[turso_macros::trace_stack]
+    fn execute_with_text(self: &Arc<Connection>, sql: &str, text: SqlText) -> Result<()> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
-        let sql = sql.as_ref();
         let mut remaining = sql;
-        while let (Some(cmd), byte_offset_end) = self.parse_sql(remaining)? {
+        while let (Some(cmd), byte_offset_end) = self.parse_sql_as(remaining, text)? {
             let input = str::from_utf8(&remaining.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
+            let (program, pager, mode) =
+                self.compile_cmd(cmd, input, StatementOrigin::Root, text)?;
             {
                 crate::stack::trace_stack!("run");
                 Statement::new(program, self.clone(), pager.clone(), mode, 0)?.run_ignore_rows()?;
@@ -1764,7 +1784,8 @@ impl Connection {
         let input = str::from_utf8(&sql.as_ref().as_bytes()[..byte_offset_end])
             .unwrap()
             .trim();
-        let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
+        let (program, pager, mode) =
+            self.compile_cmd(cmd, input, StatementOrigin::Root, SqlText::Dialect)?;
         let stmt = Statement::new(program, self.clone(), pager, mode, 0)?;
         Ok(Some((stmt, byte_offset_end)))
     }
@@ -3575,9 +3596,15 @@ impl Connection {
     /// preparing the statement again, after another connection changes the
     /// schema, translates the AST itself.
     pub fn prepare_ast_stmt(self: &Arc<Self>, statement: crate::ast::Stmt) -> Result<Statement> {
+        // The text that the engine writes for an AST is SQLite text.
         let sql = statement.to_string();
         let cmd = crate::ast::Cmd::Stmt(statement);
-        let mut stmt = self.prepare_translated_cmd(cmd.clone(), &sql)?;
+        let mut stmt = self.prepare_cmd_with_input_and_origin(
+            cmd.clone(),
+            &sql,
+            StatementOrigin::Root,
+            SqlText::Engine,
+        )?;
         stmt.reprepare_from(cmd);
         Ok(stmt)
     }

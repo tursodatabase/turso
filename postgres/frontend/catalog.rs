@@ -18,8 +18,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, SqlText, Visibility,
+        Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -121,12 +121,7 @@ impl Dialect for PostgresDialect {
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
-        // Engine-generated helper statements and pragmas are canonical SQLite
-        // text that pg_query rejects, so anything the PostgreSQL parser cannot
-        // handle falls back to SQLite parsing.
-        let Ok(parse_result) = turso_pg_parser::parse(sql) else {
-            return self.parse_internal(sql);
-        };
+        let parse_result = turso_pg_parser::parse(sql).map_err(sql_parse_error)?;
         let stmts = &parse_result.protobuf.stmts;
         if stmts.is_empty() {
             return Ok((None, sql.len()));
@@ -141,10 +136,10 @@ impl Dialect for PostgresDialect {
         };
         let translator =
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
-        match translator.translate_with_prereqs(&parse_result) {
-            Ok(translated) => Ok((Some(translated.cmd), consumed)),
-            Err(_) => self.parse_internal(sql),
-        }
+        let translated = translator
+            .translate_with_prereqs(&parse_result)
+            .map_err(sql_parse_error)?;
+        Ok((Some(translated.cmd), consumed))
     }
 
     fn parse_internal(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
@@ -259,7 +254,7 @@ impl Dialect for PostgresDialect {
         }
     }
 
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, SqlText)> {
         let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
             return turso_core::dialect::table_sql_for_replay(self, sql);
         };
@@ -278,19 +273,19 @@ impl Dialect for PostgresDialect {
         // Unqualified statements replay as the original PostgreSQL DDL. A
         // schema-qualified statement targets an attached database the replay
         // destination does not have, so re-render the translated AST without
-        // the qualifier; the canonical text round-trips through the SQLite
-        // fallback in `Dialect::parse`.
+        // the qualifier. The text of the AST is SQLite text.
         if tbl_name.namespace.take().is_none() {
-            return Ok(raw_sql.to_string());
+            return Ok((raw_sql.to_string(), SqlText::Dialect));
         }
 
-        Ok(turso_core::ast::Stmt::CreateTable {
+        let sql = turso_core::ast::Stmt::CreateTable {
             tbl_name,
             temporary,
             if_not_exists,
             body,
         }
-        .to_string())
+        .to_string();
+        Ok((sql, SqlText::Engine))
     }
 
     fn format_table_sql(
@@ -6950,7 +6945,7 @@ mod tests {
                 vec![vec![Value::build_text("\"$user\", public")]]
             );
             let mut methods = conn
-                .prepare("SELECT amname FROM pg_am() ORDER BY amname")
+                .prepare_sqlite("SELECT amname FROM pg_am() ORDER BY amname")
                 .unwrap();
             assert_eq!(
                 methods.run_collect_rows().unwrap(),
@@ -6992,7 +6987,8 @@ mod tests {
                 vec![vec![Value::build_text("22P02")]]
             );
             conn.execute("CREATE TABLE catalog_counts (n INT)").unwrap();
-            conn.execute("CREATE TRIGGER catalog_check AFTER INSERT ON second_connection BEGIN INSERT INTO catalog_counts SELECT COUNT(*) FROM main.pg_am LEFT JOIN main.pg_policy ON 1; END").unwrap();
+            // The engine has triggers in the syntax of SQLite only.
+            conn.prepare_sqlite("CREATE TRIGGER catalog_check AFTER INSERT ON second_connection BEGIN INSERT INTO catalog_counts SELECT COUNT(*) FROM main.pg_am LEFT JOIN main.pg_policy ON 1; END").unwrap().run_ignore_rows().unwrap();
             conn.execute("INSERT INTO second_connection VALUES (7)")
                 .unwrap();
             let mut counts = conn.prepare("SELECT n FROM catalog_counts").unwrap();
@@ -7079,7 +7075,10 @@ mod tests {
                 let stmt = conn.prepare("SELECT * FROM pg_am").unwrap();
                 assert_eq!(stmt.num_columns(), 4);
                 for (name, select, _) in views {
-                    conn.execute(format!("CREATE VIEW {name} AS {select}"))
+                    // Some of the queries are in the syntax of SQLite only.
+                    conn.prepare_sqlite(format!("CREATE VIEW {name} AS {select}"))
+                        .unwrap()
+                        .run_ignore_rows()
                         .unwrap();
                 }
                 conn.execute("CREATE VIEW catalog_join AS WITH methods AS (SELECT * FROM pg_am) SELECT methods.amname FROM methods JOIN pg_am USING (oid)").unwrap();
@@ -7096,7 +7095,10 @@ mod tests {
             .unwrap();
             let conn = connect_with_public(&db);
             check_columns(&conn);
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            conn.prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap()
+                .run_ignore_rows()
+                .unwrap();
             conn.force_reparse_schema().unwrap();
             check_columns(&conn);
             for name in ["catalog_hidden", "catalog_group_hidden"] {
@@ -7142,9 +7144,15 @@ mod tests {
                 format!("ATTACH '{}' AS aux", path.display()),
                 "ATTACH ':memory:' AS aux".to_string(),
             ] {
-                let error = conn
-                    .execute(&sql)
-                    .expect_err("PostgreSQL must reject ATTACH");
+                assert_eq!(
+                    crate::error::sqlstate(&conn.execute(&sql).unwrap_err()),
+                    "42601"
+                );
+                let error = match conn.prepare_sqlite(&sql) {
+                    Ok(mut stmt) => stmt.run_ignore_rows(),
+                    Err(error) => Err(error),
+                }
+                .expect_err("PostgreSQL must reject ATTACH");
                 assert_eq!(
                     crate::error::sqlstate(&error),
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -7178,11 +7186,14 @@ mod tests {
         for temp_store in ["MEMORY", "FILE"] {
             let temp_conn = connect_with_public(&db);
             temp_conn
-                .execute(format!("PRAGMA temp_store = {temp_store}"))
+                .prepare_sqlite(format!("PRAGMA temp_store = {temp_store}"))
+                .unwrap()
+                .run_ignore_rows()
                 .unwrap();
             assert_eq!(
+                // `temp` names the temporary database in SQLite text only.
                 temp_conn
-                    .prepare("SELECT COUNT(*) FROM temp.pg_am")
+                    .prepare_sqlite("SELECT COUNT(*) FROM temp.pg_am")
                     .unwrap()
                     .run_collect_rows()
                     .unwrap(),

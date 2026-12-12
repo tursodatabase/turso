@@ -4,9 +4,12 @@ use turso_core::{ConnectOpts, Database, MemoryIO, OpenOptions, SessionRole};
 /// tursopg runs each statement on a thread with a 2 MiB stack.
 const WORKER_STACK: usize = 2 << 20;
 
-/// The deepest `1+(1+(...))` that the expression depth limit of 100 allows:
-/// each level adds two levels of expression.
-const DEEPEST_ARITHMETIC: usize = 49;
+/// The deepest `1+(1+(...))` that the PostgreSQL parser of tursopg reads.
+/// The expression depth limit of 100 allows 49 levels, because each level
+/// adds two levels of expression. But pg_query gives its parse tree as a
+/// protobuf message, and the protobuf decoder refuses a message that is more
+/// than 100 messages deep, which 47 levels are. PostgreSQL reads 49 levels.
+const DEEPEST_ARITHMETIC: usize = 46;
 
 /// The translator of the PostgreSQL parse tree recurses one time for each
 /// level of a nested expression. In a debug build, 44 levels of nested
