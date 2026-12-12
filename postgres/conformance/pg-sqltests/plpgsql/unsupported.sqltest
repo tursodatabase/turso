@@ -1,0 +1,493 @@
+# PL/pgSQL and trigger features that the current plan does not add. tursopg
+# refuses each one with 0A000, and these tests keep the PostgreSQL answer
+# for the time when tursopg supports it.
+#
+# Each gap test has a `@compat-gap` label: its default `expect` block is the
+# answer of PostgreSQL 18, and its `expect @tursopg` block is the current
+# answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
+# fails with "gap fixed". Then delete only `@compat-gap` and the
+# `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+# Loops
+
+@compat-gap "syntax:plpgsql-loop"
+test for-integer-loop {
+    CREATE TABLE t (n int, total int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.total := 0;
+        FOR i IN 1..NEW.n LOOP
+            NEW.total := NEW.total + i;
+        END LOOP;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (n) VALUES (4) RETURNING total;
+}
+expect {
+    10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-loop"
+test while-loop {
+    CREATE TABLE t (n int, steps int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.steps := 0;
+        WHILE NEW.n > 1 LOOP
+            NEW.n := NEW.n / 2;
+            NEW.steps := NEW.steps + 1;
+        END LOOP;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (n) VALUES (40) RETURNING n, steps;
+}
+expect {
+    1|5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-loop"
+test for-query-loop {
+    CREATE TABLE price (item text, v int);
+    INSERT INTO price VALUES ('a', 1), ('b', 2), ('c', 3);
+    CREATE TABLE t (a int, items text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        r record;
+    BEGIN
+        NEW.items := '';
+        FOR r IN SELECT item FROM price WHERE v <= NEW.a ORDER BY item LOOP
+            NEW.items := NEW.items || r.item;
+        END LOOP;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (2) RETURNING items;
+}
+expect {
+    ab
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Other PL/pgSQL statements
+
+@compat-gap "syntax:plpgsql-exception"
+test exception-block {
+    CREATE TABLE t (a text, n int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        BEGIN
+            NEW.n := NEW.a::int;
+        EXCEPTION WHEN invalid_text_representation THEN
+            NEW.n := -1;
+        END;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES ('12'), ('x') RETURNING a, n;
+}
+expect {
+    12|12
+    x|-1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-execute"
+test execute-dynamic-sql {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        EXECUTE format('INSERT INTO %I VALUES ($1)', 'log') USING NEW.a;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (7);
+    SELECT a FROM log;
+}
+expect {
+    7
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-cursor"
+test cursor {
+    CREATE TABLE price (v int);
+    INSERT INTO price VALUES (1), (2), (3);
+    CREATE TABLE t (a int, total int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        c CURSOR FOR SELECT v FROM price;
+        x int;
+    BEGIN
+        NEW.total := 0;
+        OPEN c;
+        LOOP
+            FETCH c INTO x;
+            EXIT WHEN NOT FOUND;
+            NEW.total := NEW.total + x;
+        END LOOP;
+        CLOSE c;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1) RETURNING total;
+}
+expect {
+    6
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-get-diagnostics"
+test get-diagnostics {
+    CREATE TABLE src (v int);
+    INSERT INTO src VALUES (1), (2);
+    CREATE TABLE t (a int, n int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        c int;
+    BEGIN
+        UPDATE src SET v = v + 1;
+        GET DIAGNOSTICS c = ROW_COUNT;
+        NEW.n := c;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t (a) VALUES (1) RETURNING n;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-assert"
+test assert {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        ASSERT NEW.a > 0, 'a must be positive';
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (-1);
+}
+@sqlstate P0004
+expect error {
+    a must be positive
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# tursopg refuses the levels below EXCEPTION until its server can send
+# notices. The runner does not compare notices.
+@compat-gap "syntax:plpgsql-raise"
+test raise-notice {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        RAISE NOTICE 'inserting %', NEW.a;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (5);
+    SELECT a FROM t;
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-raise"
+test raise-warning {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        RAISE WARNING 'inserting %', NEW.a;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (5);
+    SELECT a FROM t;
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Kinds of triggers
+
+@compat-gap "syntax:trigger-for-each-statement"
+test for-each-statement {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (n bigint);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO log SELECT count(*) FROM t;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER tr AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT n FROM log;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Without FOR EACH, a trigger fires once for each statement.
+@compat-gap "syntax:trigger-for-each-statement"
+test trigger-without-for-each-is-for-each-statement {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (n bigint);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO log SELECT count(*) FROM t;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER tr AFTER INSERT ON t EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT n FROM log;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-transition-table"
+test transition-table {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (total bigint);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO log SELECT sum(a) FROM new_rows;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER tr AFTER INSERT ON t REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT total FROM log;
+}
+expect {
+    6
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-truncate"
+test truncate-trigger {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (msg text);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO log VALUES (TG_OP);
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER tr AFTER TRUNCATE ON t EXECUTE FUNCTION f();
+    TRUNCATE t;
+    SELECT msg FROM log;
+}
+expect {
+    TRUNCATE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-events"
+test trigger-for-two-events {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.b := 0;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1, 5);
+    UPDATE t SET b = 7;
+    SELECT b FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# A trigger name is unique for each table in PostgreSQL. tursopg keeps the
+# rule of SQLite: a trigger name is unique in the database.
+@compat-gap "syntax:trigger-name"
+test trigger-name-on-two-tables {
+    CREATE TABLE users (a int, updated int);
+    CREATE TABLE posts (a int, updated int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.updated := 0;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER set_updated BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER set_updated BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO users VALUES (1, 5);
+    INSERT INTO posts VALUES (1, 5);
+    SELECT (SELECT updated FROM users), (SELECT updated FROM posts);
+}
+expect {
+    0|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-instead-of"
+test instead-of-trigger {
+    CREATE TABLE t (a int);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO t VALUES (NEW.a * 2);
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER tr INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO v VALUES (5);
+    SELECT a FROM t;
+}
+expect {
+    10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE VIEW is not supported
+}
+
+# An AFTER trigger that inserts into its own table fires again for the new row.
+@compat-gap "syntax:trigger-recursion"
+test recursive-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a < 3 THEN
+            INSERT INTO t VALUES (NEW.a + 1);
+        END IF;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (1);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:create-constraint-trigger"
+test constraint-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a < 0 THEN
+            RAISE EXCEPTION 'a is negative';
+        END IF;
+        RETURN NULL;
+    END $$;
+    CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    INSERT INTO t VALUES (-1);
+}
+@sqlstate P0001
+expect error {
+    a is negative
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Statements that change a trigger
+
+@compat-gap "syntax:alter-trigger"
+test alter-trigger-rename {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    ALTER TRIGGER tr ON t RENAME TO tr2;
+    DROP TRIGGER tr2 ON t;
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test disable-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    ALTER TABLE t DISABLE TRIGGER tr;
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}

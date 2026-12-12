@@ -1,0 +1,729 @@
+# Row triggers that execute a PL/pgSQL function: CREATE and DROP TRIGGER,
+# what the value that the function returns does to the row, UPDATE OF, WHEN,
+# AFTER triggers, and what other DDL does to a trigger.
+#
+# tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
+# default `expect` block is the answer of PostgreSQL 18, and its
+# `expect @tursopg` block is the current answer of tursopg. When tursopg gives
+# the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
+# only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+# BEFORE ROW triggers and the row that the function returns.
+
+@compat-gap "syntax:plpgsql-return"
+test before-insert-trigger-returns-new {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (1), (2);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-return"
+test before-insert-trigger-returns-null {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1), (2) RETURNING a;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-return"
+test before-update-trigger-returns-new {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    UPDATE t SET a = 2;
+    SELECT a FROM t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-return"
+test before-update-trigger-returns-null {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 2 RETURNING a;
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# The update writes the row that the function returns: here, the old row.
+@compat-gap "syntax:plpgsql-return"
+test before-update-trigger-returns-old {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    UPDATE t SET a = 2 RETURNING a;
+    SELECT a FROM t;
+}
+expect {
+    1
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-return"
+test before-delete-trigger-returns-old {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION keep_old();
+    DELETE FROM t WHERE a = 1;
+    SELECT a FROM t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-return"
+test before-delete-trigger-returns-null {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    DELETE FROM t RETURNING a;
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# PostgreSQL finds the missing RETURN when the function runs, not when
+# CREATE FUNCTION compiles it.
+@compat-gap "syntax:plpgsql-return"
+test trigger-function-without-return {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION no_return() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
+    CREATE TRIGGER t_no_return BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION no_return();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 2F005
+expect error {
+    control reached end of trigger procedure without RETURN
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# A statement that changes no row does not run the function.
+@compat-gap "syntax:plpgsql-return"
+test trigger-function-without-return-and-no-rows {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION no_return() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN END $$;
+    CREATE TRIGGER t_no_return BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION no_return();
+    INSERT INTO t SELECT 1 WHERE false;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# CREATE TRIGGER
+
+@compat-gap "syntax:create-trigger"
+test execute-procedure {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE PROCEDURE skip_row();
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:create-trigger"
+test one-function-for-two-tables {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    CREATE TRIGGER u_skip BEFORE INSERT ON u FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1);
+    INSERT INTO u VALUES (1);
+    SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM u);
+}
+expect {
+    0|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:create-trigger"
+test trigger-function-and-table-in-other-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE app.t (a int);
+    CREATE FUNCTION app.skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON app.t FOR EACH ROW EXECUTE FUNCTION app.skip_row();
+    INSERT INTO app.t VALUES (1);
+    SELECT count(*) FROM app.t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:create-trigger"
+test trigger-function-of-wrong-type {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION one() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE TRIGGER t_one BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION one();
+}
+@sqlstate 42P17
+expect error {
+    function one must return type trigger
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE TRIGGER is not supported
+}
+
+@compat-gap "syntax:create-trigger"
+test trigger-on-missing-table {
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER nosuch_keep BEFORE INSERT ON nosuch FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:create-trigger"
+test trigger-that-exists {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42710
+expect error {
+    trigger "t_keep" for relation "t" already exists
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:create-trigger"
+test before-row-trigger-on-view {
+    CREATE TABLE t (a int);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER v_keep BEFORE INSERT ON v FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42809
+expect error {
+    "v" is a view
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CREATE VIEW is not supported
+}
+
+@compat-gap "syntax:create-trigger"
+test create-or-replace-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_check BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    CREATE OR REPLACE TRIGGER t_check BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# DROP TRIGGER
+
+@compat-gap "syntax:drop-trigger"
+test drop-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    DROP TRIGGER t_skip ON t;
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:drop-trigger"
+test drop-trigger-of-other-table {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    DROP TRIGGER t_keep ON u;
+}
+@sqlstate 42704
+expect error {
+    trigger "t_keep" for table "u" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:drop-trigger"
+test drop-trigger-if-exists {
+    CREATE TABLE t (a int);
+    DROP TRIGGER IF EXISTS nosuch ON t;
+    SELECT 'dropped';
+}
+expect {
+    dropped
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP TRIGGER is not supported
+}
+
+# UPDATE OF
+
+@compat-gap "syntax:trigger-update-of"
+test update-of-fires-for-listed-column {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = 2;
+    UPDATE t SET b = 2;
+    UPDATE t SET a = 3, b = 3;
+    SELECT a, b FROM t;
+}
+expect {
+    2|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-update-of"
+test update-of-missing-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF nosuch ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# WHEN
+
+@compat-gap "syntax:trigger-when"
+test when-condition-selects-rows {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a > 1) EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1), (2), (NULL);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-when"
+test when-condition-reads-old-and-new {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1), (2, 2);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE ON t FOR EACH ROW WHEN (OLD.b IS DISTINCT FROM NEW.b) EXECUTE FUNCTION skip_row();
+    UPDATE t SET a = a * 10, b = 5 WHERE a = 1;
+    UPDATE t SET a = a * 10 WHERE a = 2;
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|1
+    20|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-when"
+test when-condition-of-insert-trigger-reads-old {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (OLD.a > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42P17
+expect error {
+    INSERT trigger's WHEN condition cannot reference OLD values
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-when"
+test when-condition-of-delete-trigger-reads-new {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$;
+    CREATE TRIGGER t_keep_old BEFORE DELETE ON t FOR EACH ROW WHEN (NEW.a > 0) EXECUTE FUNCTION keep_old();
+}
+@sqlstate 42P17
+expect error {
+    DELETE trigger's WHEN condition cannot reference NEW values
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-when"
+test when-condition-reads-missing-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.nosuch > 0) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42703
+expect error {
+    column new\.nosuch does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-when"
+test when-condition-is-not-boolean {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN (NEW.a) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 42804
+expect error {
+    argument of WHEN must be type boolean, not type integer
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# PostgreSQL refuses a subquery in the WHEN condition. tursopg refuses CREATE
+# FUNCTION before it, with the same SQLSTATE. The gap lints compare only the
+# SQLSTATE of an error, so this test has no `@compat-gap`.
+test when-condition-with-subquery {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW WHEN ((SELECT 1) = 1) EXECUTE FUNCTION keep_row();
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in trigger WHEN condition
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# AFTER ROW triggers. PostgreSQL runs them when the statement has changed all
+# of its rows.
+
+@compat-gap "syntax:trigger-after-row"
+test after-trigger-return-value-is-ignored {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_after AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (1), (2);
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-after-row"
+test after-trigger-sees-all-rows-of-the-statement {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION check_count() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF (SELECT count(*) FROM t) <> 3 THEN
+            RAISE EXCEPTION 'saw % rows', (SELECT count(*) FROM t);
+        END IF;
+        RETURN NULL;
+    END
+    $$;
+    CREATE TRIGGER t_check AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION check_count();
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT count(*) FROM t;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# An error in an AFTER trigger undoes the whole statement.
+@compat-gap "syntax:trigger-after-row"
+test error-in-after-trigger-undoes-the-statement {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused %', OLD.a; END $$;
+    CREATE TRIGGER t_refuse AFTER DELETE ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    DELETE FROM t;
+}
+@sqlstate P0001
+expect error {
+    refused 1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:trigger-after-row"
+test after-update-trigger-reads-old-and-new {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION refuse_decrease() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a < OLD.a THEN
+            RAISE EXCEPTION 'a went from % to %', OLD.a, NEW.a;
+        END IF;
+        RETURN NULL;
+    END
+    $$;
+    CREATE TRIGGER t_check AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION refuse_decrease();
+    UPDATE t SET a = 5;
+    UPDATE t SET a = 4;
+}
+@sqlstate P0001
+expect error {
+    a went from 5 to 4
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Other DDL and triggers
+
+@compat-gap "syntax:drop-function"
+test drop-function-of-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    DROP FUNCTION keep_row();
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function keep_row\(\) because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:drop-function"
+test drop-function-of-trigger-cascade {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    DROP FUNCTION skip_row() CASCADE;
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:create-function"
+test replaced-trigger-function-takes-effect {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION check_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_check BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION check_row();
+    INSERT INTO t VALUES (1);
+    CREATE OR REPLACE FUNCTION check_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    INSERT INTO t VALUES (2);
+    SELECT a FROM t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:drop-table"
+test drop-table-drops-its-triggers {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    DROP TABLE t;
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    INSERT INTO t VALUES (2);
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test renamed-table-keeps-its-triggers {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME TO u;
+    INSERT INTO u VALUES (1);
+    SELECT count(*) FROM u;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test renamed-column-stays-in-update-of {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 1);
+    CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER t_skip BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
+    ALTER TABLE t RENAME COLUMN b TO c;
+    UPDATE t SET c = 2;
+    UPDATE t SET a = 2;
+    SELECT a, c FROM t;
+}
+expect {
+    2|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test drop-column-of-update-of {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE OF b ON t FOR EACH ROW EXECUTE FUNCTION keep_row();
+    ALTER TABLE t DROP COLUMN b;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column b of table t because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test drop-column-of-when-condition {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER t_keep BEFORE UPDATE ON t FOR EACH ROW WHEN (NEW.b > 0) EXECUTE FUNCTION keep_row();
+    ALTER TABLE t DROP COLUMN b;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column b of table t because other objects depend on it
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
