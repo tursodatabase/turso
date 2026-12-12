@@ -167,9 +167,11 @@ impl<'a> CursorWorkRef<'a> {
         );
     }
 
-    /// Counted by the iterator of [`crate::mvcc::cursor::counted_mvcc_iterator`].
-    #[cfg(debug_assertions)]
+    /// Counted by the iterator of [`crate::mvcc::cursor::counted_mvcc_iterator`] and by each
+    /// point lookup of a cursor that does not use that iterator.
+    #[inline(always)]
     pub(crate) fn mvcc_entry_examined(self) {
+        #[cfg(debug_assertions)]
         Self::bump(&self.counters.mvcc_entries_examined);
     }
 

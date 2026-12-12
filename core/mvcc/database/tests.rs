@@ -261,6 +261,38 @@ fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
     assert_eq!(mapped.value().read().len(), 1);
 }
 
+/// A cursor keeps the version chain of its row. GC can unlink that chain before the cursor
+/// writes the row, and another writer can then make a new chain for the row.
+#[test]
+fn cursor_write_does_not_use_an_unlinked_chain() {
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    let table_id = MVTableId::from(-2);
+    let id = RowID::new(table_id, RowKey::Int(1));
+    let begin_tx = || store.begin_tx(db.conn.pager.load().clone()).unwrap();
+
+    let aborted = begin_tx();
+    store
+        .insert(aborted, generate_simple_string_row(table_id, 1, "aborted"))
+        .unwrap();
+    let unlinked = store.rows.get(&id).unwrap().value().clone();
+    store.rollback_tx_inner(aborted, None, crate::MAIN_DB_ID);
+    assert!(store.rows.get(&id).unwrap().remove());
+
+    let writer = begin_tx();
+    let row = generate_simple_string_row(table_id, 1, "writer");
+    let allocator = store.get_rowid_allocator(&table_id);
+    store
+        .upsert_table_row(writer, row.clone(), false, Some(&unlinked), &allocator)
+        .unwrap();
+    assert!(unlinked.read().is_empty());
+    assert_eq!(store.read(writer, &id).unwrap(), Some(row));
+
+    let deleted = store.delete_from_table_or_index(writer, id.clone(), None, None, Some(&unlinked));
+    assert!(deleted.unwrap());
+    assert_eq!(store.read(writer, &id).unwrap(), None);
+}
+
 #[cfg(nightly)]
 #[test]
 fn row_payload_allocation_uses_passed_allocator() {
@@ -582,6 +614,35 @@ fn mv_store_insert_allocation_failure_leaves_tx_state_untouched() {
     let savepoints = tx.savepoint_stack.read();
     let savepoint = savepoints.last().unwrap();
     assert!(savepoint.created_table_versions.is_empty());
+}
+
+#[cfg(nightly)]
+#[test]
+fn mv_store_upsert_allocation_failure_keeps_the_row() {
+    let alloc = FailOnDemandAlloc::default();
+    let store = MvStore::new_in(
+        MvccClock::new(),
+        test_mvcc_storage("mv-store-oom-upsert.db-log"),
+        alloc.clone(),
+        false,
+    )
+    .unwrap();
+    let tx_id = 7;
+    let tx = new_tx_in::<FailOnDemandAlloc>(tx_id, 1, TransactionState::Active);
+    store.txs.try_insert(tx_id, tx).unwrap();
+
+    let table_id = MVTableId::from(-2);
+    let row_id = RowID::new(table_id, RowKey::Int(42));
+    let row = Row::new_table_row(row_id.clone(), &[1]).unwrap();
+    let allocator = store.get_rowid_allocator(&table_id);
+    store.insert(tx_id, row.clone()).unwrap();
+
+    alloc.fail_allocations(true);
+    let new_row = Row::new_table_row(row_id.clone(), &[2]).unwrap();
+    let result = store.upsert_table_row(tx_id, new_row, false, None, &allocator);
+    assert!(matches!(result, Err(LimboError::OutOfMemory)));
+
+    assert_eq!(store.read(tx_id, &row_id).unwrap(), Some(row));
 }
 
 impl MvccTestDb {
@@ -2228,11 +2289,9 @@ fn test_commit_dependency_missing_tx_assumes_committed() {
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
 }
 
-/// `MvccCursor::insert` reads the row and then calls `update_to_table_or_index`
-/// without holding the row's version chain lock in between. If the version it
-/// read belongs to a committing writer that aborts in between, the update finds
-/// no visible version. It must fail with CommitDependencyAborted instead of
-/// returning false, which made the cursor panic.
+/// A transaction can read the version of a committing writer that then aborts, which removes
+/// the version. An update of that row must fail with CommitDependencyAborted instead of
+/// returning false, which means that the row does not exist.
 #[test]
 fn test_update_fails_when_speculatively_read_writer_aborts() {
     // The writer either inserts row 1, or updates row 1 while it exists only in
@@ -2297,6 +2356,13 @@ fn test_update_fails_when_speculatively_read_writer_aborts() {
             matches!(result, Err(LimboError::CommitDependencyAborted)),
             "btree_resident={btree_resident}: expected CommitDependencyAborted, got {result:?}"
         );
+
+        // A cursor write sees no version to update, so it inserts the row. The commit fails.
+        let row = generate_simple_string_row(table_id, 1, "updater");
+        let allocator = db.mvcc_store.get_rowid_allocator(&table_id);
+        db.mvcc_store
+            .upsert_table_row(updater, row, false, None, &allocator)
+            .unwrap();
         let commit_result = commit_tx(db.mvcc_store.clone(), &updater_conn, updater);
         assert!(
             matches!(commit_result, Err(LimboError::CommitDependencyAborted)),
