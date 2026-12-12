@@ -895,7 +895,7 @@ impl LogRecord {
         let mut record = Self::new(tx_timestamp, DynAllocator::default())
             .expect("failed to allocate logical log record in test");
         for (row_id, rv) in row_versions {
-            record.push_row_version_for_test(row_id, rv);
+            record.push_row_version_for_test(row_id, rv, None);
         }
         if let Some(hdr) = header {
             record.set_header_for_test(&hdr);
@@ -903,11 +903,17 @@ impl LogRecord {
         record
     }
 
-    /// Test-only: append one row-version op to the payload buffer.
+    /// Test-only: append one row-version op to the payload buffer, with the
+    /// portable extension of the op when one is given.
     #[cfg(any(test, feature = "test_helper"))]
-    pub(crate) fn push_row_version_for_test(&mut self, row_id: &RowID, row_version: &RowVersion) {
+    pub(crate) fn push_row_version_for_test(
+        &mut self,
+        row_id: &RowID,
+        row_version: &RowVersion,
+        portable_extension: Option<&[u8]>,
+    ) {
         crate::mvcc::persistent_storage::logical_log::LogSerializer::new(&mut self.buf)
-            .serialize_op_entry(row_id, row_version, None)
+            .serialize_op_entry(row_id, row_version, portable_extension)
             .expect("failed to serialize row version in test");
         self.op_count += 1;
     }
