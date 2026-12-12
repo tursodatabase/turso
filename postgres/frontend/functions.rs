@@ -1099,7 +1099,7 @@ fn exec_json_strip_nulls(value: &Value) -> Result<Option<Json>> {
 /// unescaped and the text of its value as the input writes it, in the order of
 /// the input and with repeated keys kept. The engine's json_each() is SQLite's,
 /// which turns a number member into a SQL value and writes it again.
-pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Result<()> {
+pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<Vec<Value>>) -> Result<()> {
     let json = match value {
         Value::Null => return Ok(()),
         Value::Text(text) => text.as_str(),
@@ -1129,7 +1129,10 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Resul
     }
     walk_json_members(json, |key, value| {
         let key = key.expect("every member of an object has a key");
-        rows.push([Value::build_text(key), Value::build_text(value.to_string())]);
+        rows.push(vec![
+            Value::build_text(key),
+            Value::build_text(value.to_string()),
+        ]);
     })
 }
 
