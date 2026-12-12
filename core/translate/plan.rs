@@ -142,7 +142,8 @@ pub struct ResultSetColumn {
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
-    /// for conditions or an array. `expr` is only a placeholder in a VALUES list.
+    /// for conditions, a registered type or an array. `expr` is only a
+    /// placeholder in a VALUES list.
     pub(crate) values_type: Option<ExprType>,
 }
 
