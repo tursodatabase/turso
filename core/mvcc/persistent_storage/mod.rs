@@ -64,13 +64,6 @@ pub trait DurableStorage: Send + Sync + Debug {
 
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion>;
 
-    /// Return the native writer when it owns this storage's physical log, its
-    /// append boundary, and its sync completions. Other backends cannot export
-    /// native frames.
-    fn native_storage(&self) -> Option<&Storage> {
-        None
-    }
-
     /// Called after a logical-log write completed successfully, before the
     /// transaction is made visible by advancing the logical-log offset.
     ///
@@ -244,10 +237,6 @@ impl DurableStorage for Storage {
 
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion> {
         self.with_log(|log| log.sync(sync_type))
-    }
-
-    fn native_storage(&self) -> Option<&Storage> {
-        Some(self)
     }
 
     fn update_header(&self) -> Result<Completion> {

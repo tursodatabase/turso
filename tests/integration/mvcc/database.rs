@@ -11418,12 +11418,6 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
     }
     #[turso_macros::delegate(to = *self.inner)]
     impl DurableStorage for DeferredOnLogWriteCompleteStorage {
-        // This wrapper does not own the physical log, so it must not forward
-        // the inner storage's native writer to the caller.
-        fn native_storage(&self) -> Option<&turso_core::mvcc::persistent_storage::Storage> {
-            None
-        }
-
         fn on_log_write_complete(&self) -> Result<Completion> {
             if self.arm.swap(false, Ordering::AcqRel) {
                 let c = Completion::new_wait();

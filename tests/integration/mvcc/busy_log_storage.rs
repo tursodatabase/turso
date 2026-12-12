@@ -46,12 +46,6 @@ impl BusyOnLogTxStorage {
 
 #[turso_macros::delegate(to = *self.inner)]
 impl DurableStorage for BusyOnLogTxStorage {
-    // This wrapper does not own the physical log, so it must not forward the
-    // inner storage's native writer to the caller.
-    fn native_storage(&self) -> Option<&turso_core::mvcc::persistent_storage::Storage> {
-        None
-    }
-
     fn log_tx(
         &self,
         record: LogRecord,

@@ -70,12 +70,6 @@ impl RecordingDurableStorage {
 
 #[turso_macros::delegate(to = *self.inner)]
 impl turso_core::mvcc::persistent_storage::DurableStorage for RecordingDurableStorage {
-    // This wrapper does not own the physical log, so it must not forward the
-    // inner storage's native writer to the caller.
-    fn native_storage(&self) -> Option<&turso_core::mvcc::persistent_storage::Storage> {
-        None
-    }
-
     fn log_tx(
         &self,
         m: turso_core::mvcc::database::LogRecord,
@@ -159,6 +153,9 @@ fn test_mvcc_custom_durable_storage_injected(tmp_db: TempDatabase) -> anyhow::Re
     assert_that!(recording.saw_log_tx()).is_true();
 
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    // `RecordingDurableStorage` delegates every method to the native storage it
+    // wraps. Replication must still refuse it, because the wrapper does not
+    // bound the native log.
     assert!(matches!(
         conn.with_mvcc_replication_snapshot(|_| Ok(())),
         Err(turso_core::LimboError::InvalidArgument(message))

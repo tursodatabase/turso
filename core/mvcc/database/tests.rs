@@ -4067,12 +4067,6 @@ fn on_checkpoint_end_runs_before_blocking_checkpoint_unlock() {
 
     #[turso_macros::delegate(to = *self.inner)]
     impl DurableStorage for ObserveCheckpointEndStorage {
-        // This wrapper does not own the physical log, so it must not forward
-        // the inner storage's native writer to the caller.
-        fn native_storage(&self) -> Option<&crate::mvcc::persistent_storage::Storage> {
-            None
-        }
-
         fn on_checkpoint_end(&self, r: Result<&CheckpointResult>) -> Result<()> {
             self.end_called.store(true, Ordering::Release);
             let held = match self.lock.lock().as_ref() {
