@@ -183,3 +183,20 @@ expect {
     2
     1
 }
+
+# The list reads the table itself, so it stays a filter. Its equality
+# prefix still depends on the scalar subquery.
+test correlated-prefix-filter-join {
+    CREATE TABLE l(k INTEGER);
+    CREATE TABLE r(a INTEGER, b INTEGER);
+    CREATE INDEX rb ON r(a, b);
+    CREATE TABLE q(f INTEGER);
+    INSERT INTO l VALUES (1);
+    INSERT INTO r VALUES (1, 1);
+    INSERT INTO q VALUES (1);
+    SELECT count(*) FROM l CROSS JOIN r ON r.a = (SELECT l.k)
+    JOIN q ON q.f = r.b WHERE r.b IN (r.b, 1);
+}
+expect {
+    1
+}

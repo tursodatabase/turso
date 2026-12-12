@@ -26,7 +26,7 @@ use crate::{
         expr::{expr_references_any_subquery, expr_references_subquery_id},
         optimizer::{
             access_method::{
-                estimate_hash_join_cost, tables_in_hashable_equal_test,
+                estimate_hash_join_cost, has_in_seek_constraint, tables_in_hashable_equal_test,
                 try_hash_join_access_method, AccessMethodParams,
             },
             cost::{
@@ -1240,19 +1240,26 @@ fn can_materialize_in_seeks(search: &JoinSearch, lhs: &JoinN, methods: &[AccessM
         else {
             return true;
         };
-        if !constraint_refs.last().is_some_and(|key| key.is_in_key()) {
+        // A list that reads this table has to stay a filter. Its
+        // equality prefix can still depend on a correlated subquery.
+        let constraints = &search.constraints[table];
+        if !constraint_refs.last().is_some_and(|key| key.is_in_key())
+            && (context.subqueries.is_empty() || !has_in_seek_constraint(constraints))
+        {
             return true;
         }
-        constraint_refs.iter().all(|key| {
-            let eq = key.eq.as_ref().expect("an IN key follows equalities");
-            let constraint = &search.constraints[table].constraints[eq.constraint_pos];
-            !constraint.constraining_expr_is_volatile
-                && (constraint.lhs_mask.is_empty()
-                    || context.subqueries.is_empty()
-                    || !expr_references_any_subquery(
-                        &context.where_clause[constraint.where_clause_pos.0].expr,
-                    ))
-        })
+        constraint_refs
+            .iter()
+            .filter_map(|key| key.eq.as_ref())
+            .all(|eq| {
+                let constraint = &constraints.constraints[eq.constraint_pos];
+                !constraint.constraining_expr_is_volatile
+                    && (constraint.lhs_mask.is_empty()
+                        || context.subqueries.is_empty()
+                        || !expr_references_any_subquery(
+                            &context.where_clause[constraint.where_clause_pos.0].expr,
+                        ))
+            })
     })
 }
 
