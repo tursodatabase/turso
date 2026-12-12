@@ -450,12 +450,16 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             .as_ref()
             .map(|branch| branch.cost)
             .unwrap_or(Cost(f64::INFINITY));
+        // A branch only collects rowids and has no ORDER BY order to keep. It does
+        // not take an equality prefix because the branch seeks only the IN column.
         if let Some(chosen_in_seek) = self.choose_best_in_seek_candidate(
             table_constraints,
+            rhs_idx,
             branch_terms,
             1.0,
             in_seek_threshold,
             BranchReadMode::RowIdOnly,
+            false,
         )? {
             let Some(source) = in_seek_source_from_expr(
                 &branch_terms[chosen_in_seek.constraint_idx].expr,
