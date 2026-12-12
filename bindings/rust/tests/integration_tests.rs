@@ -921,6 +921,234 @@ async fn test_transaction_prepared_statement() {
 }
 
 #[tokio::test]
+async fn test_dropped_transaction_on_clones_and_prepared_statements() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    let mut commit = other.prepare("COMMIT").await?;
+    let mut insert = other
+        .prepare("INSERT INTO t VALUES (2) RETURNING x")
+        .await?;
+    let observer = db.connect()?;
+    let mut count = observer.prepare("SELECT count(*) FROM t").await?;
+
+    let tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(tx);
+    assert!(commit.execute(()).await.is_err());
+    assert_eq!(count.query_row(()).await?.get::<i64>(0)?, 0);
+
+    let tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    let mut pending = commit.query(()).await?;
+    drop(tx);
+    assert!(pending.next().await.is_err());
+    assert_eq!(count.query_row(()).await?.get::<i64>(0)?, 0);
+
+    let tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(tx);
+    assert_eq!(insert.query_row(()).await?.get::<i64>(0)?, 2);
+    assert_eq!(count.query_row(()).await?.get::<i64>(0)?, 1);
+
+    let mut tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (3)", ()).await?;
+    tx.set_drop_behavior(turso::transaction::DropBehavior::Commit);
+    drop(tx);
+    other.execute("SELECT 1", ()).await?;
+    assert_eq!(count.query_row(()).await?.get::<i64>(0)?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_transaction_with_held_rows() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    conn.execute("INSERT INTO t VALUES (100), (101)", ())
+        .await?;
+    let mut held = conn.query("SELECT x FROM t", ()).await?;
+    assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 100);
+
+    let tx = conn.unchecked_transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(tx);
+    assert_eq!(other.execute("INSERT INTO t VALUES (7)", ()).await?, 1);
+    let count = other
+        .prepare("SELECT count(*) FROM t")
+        .await?
+        .query_row(())
+        .await?;
+    assert_eq!(count.get::<i64>(0)?, 3);
+    assert!(other
+        .execute_batch("INSERT INTO t VALUES (8)")
+        .await
+        .is_err());
+    assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 101);
+    drop(held);
+    other.execute_batch("INSERT INTO t VALUES (8)").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_transaction_retries_cleanup_after_active_write() -> turso::Result<()> {
+    use turso::transaction::DropBehavior::{Commit, Rollback};
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    for (behavior, drain_rows) in [(Rollback, true), (Rollback, false), (Commit, true)] {
+        conn.execute("DELETE FROM t", ()).await?;
+        let mut tx = conn.unchecked_transaction().await?;
+        tx.set_drop_behavior(behavior);
+        let mut rows = tx
+            .query("INSERT INTO t VALUES (1), (2) RETURNING x", ())
+            .await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+        drop(tx);
+        let err = conn
+            .execute("INSERT INTO t VALUES (3)", ())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("statements in progress"), "{err}");
+        if drain_rows {
+            while rows.next().await?.is_some() {}
+        }
+        drop(rows);
+        assert_eq!(conn.execute("INSERT INTO t VALUES (3)", ()).await?, 1);
+        let count = conn
+            .prepare("SELECT count(*) FROM t")
+            .await?
+            .query_row(())
+            .await?;
+        let expected_count = if behavior == Commit { 3 } else { 1 };
+        assert_eq!(count.get::<i64>(0)?, expected_count);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_commit_rolls_back_after_deferred_constraint() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         CREATE TABLE parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await?;
+    let mut tx = conn.unchecked_transaction().await?;
+    tx.execute("INSERT INTO child VALUES (1)", ()).await?;
+    tx.set_drop_behavior(turso::transaction::DropBehavior::Commit);
+    drop(tx);
+
+    let error = other
+        .execute("INSERT INTO parent VALUES (1)", ())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Constraint(msg) if msg.contains("FOREIGN KEY")),
+        "{error}"
+    );
+    assert!(conn.is_autocommit()?);
+    assert_eq!(other.execute("INSERT INTO parent VALUES (1)", ()).await?, 1);
+    let count = conn
+        .prepare("SELECT count(*) FROM child")
+        .await?
+        .query_row(())
+        .await?;
+    assert_eq!(count.get::<i64>(0)?, 0);
+    Ok(())
+}
+
+#[cfg(feature = "io_memory_yield")]
+#[tokio::test]
+async fn test_clone_retries_while_dropped_commit_waits_for_io() -> turso::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let db = Builder::new_local("cleanup.db")
+        .with_io("memory_yield")
+        .build()
+        .await?;
+    let conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    let mut tx = conn.unchecked_transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    let mut held = other.query("SELECT x FROM t", ()).await?;
+    tx.set_drop_behavior(turso::transaction::DropBehavior::Commit);
+    drop(tx);
+
+    // SELECT 1 needs no I/O. This poll suspends in the deferred COMMIT.
+    let mut cleanup = std::pin::pin!(conn.execute("SELECT 1", ()));
+    assert!(cleanup
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    for error in [
+        other
+            .execute("INSERT INTO t VALUES (2)", ())
+            .await
+            .unwrap_err(),
+        held.next().await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, Error::Misuse(msg) if msg == "connection is busy with another operation"),
+            "{error}"
+        );
+    }
+    cleanup.await?;
+    assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 1);
+    assert_eq!(other.execute("INSERT INTO t VALUES (2)", ()).await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
+    let mut other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+
+    let old = conn.transaction().await?;
+    old.execute("ROLLBACK", ()).await?;
+    let active = other.transaction().await?;
+    active.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(old);
+    conn.execute("SELECT 1", ()).await?;
+    active.commit().await?;
+
+    for commit in [true, false] {
+        let old = conn.transaction().await?;
+        old.execute("ROLLBACK", ()).await?;
+        other.execute("BEGIN", ()).await?;
+        other.execute("INSERT INTO t VALUES (2)", ()).await?;
+        let result = if commit {
+            old.commit().await
+        } else {
+            old.rollback().await
+        };
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, Error::Misuse(msg) if msg == "transaction is no longer active"),
+            "{error}"
+        );
+        other.execute("COMMIT", ()).await?;
+    }
+    let row = db
+        .connect()?
+        .prepare("SELECT sum(x) FROM t")
+        .await?
+        .query_row(())
+        .await?;
+    assert_eq!(row.get::<i64>(0)?, 5);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_row_get_value_out_of_bounds() {
     let db = Builder::new_local(":memory:").build().await.unwrap();
     let conn = db.connect().unwrap();

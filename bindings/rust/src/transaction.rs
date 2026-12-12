@@ -1,4 +1,4 @@
-use std::{ops::Deref, sync::atomic::Ordering};
+use std::ops::Deref;
 
 use crate::{Connection, Result, Statement};
 
@@ -40,7 +40,8 @@ pub enum DropBehavior {
     /// Roll back the changes. This is the default.
     Rollback,
 
-    /// Commit the changes.
+    /// Commit the changes. If a constraint or stale snapshot prevents the
+    /// commit, roll back and report the commit error on the next access.
     Commit,
 
     /// Do not commit or roll back changes - this will leave the transaction or
@@ -101,6 +102,7 @@ impl From<u8> for DropBehavior {
 pub struct Transaction<'conn> {
     conn: &'conn Connection,
     drop_behavior: DropBehavior,
+    generation: u64,
     in_progress: bool,
 }
 
@@ -128,9 +130,10 @@ impl Transaction<'_> {
         conn: &Connection,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        conn.execute(behavior.begin_sql(), ())
+        conn.transaction_control(behavior.begin_sql(), None)
             .await
-            .map(move |_| Transaction {
+            .map(move |generation| Transaction {
+                generation,
                 conn,
                 drop_behavior: DropBehavior::Rollback,
                 in_progress: true,
@@ -168,7 +171,9 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _commit(&mut self) -> Result<()> {
-        self.conn.execute("COMMIT", ()).await?;
+        self.conn
+            .transaction_control("COMMIT", Some(self.generation))
+            .await?;
         self.in_progress = false;
         Ok(())
     }
@@ -181,7 +186,9 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _rollback(&mut self) -> Result<()> {
-        self.conn.execute("ROLLBACK", ()).await?;
+        self.conn
+            .transaction_control("ROLLBACK", Some(self.generation))
+            .await?;
         self.in_progress = false;
         Ok(())
     }
@@ -199,6 +206,7 @@ impl Transaction<'_> {
     #[inline]
     async fn _finish(&mut self) -> Result<()> {
         if self.conn.is_autocommit()? {
+            self.in_progress = false;
             return Ok(());
         }
         match self.drop_behavior() {
@@ -230,12 +238,7 @@ impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.in_progress {
             self.conn
-                .dangling_tx
-                .store(self.drop_behavior(), Ordering::SeqCst);
-        } else {
-            self.conn
-                .dangling_tx
-                .store(DropBehavior::Ignore, Ordering::SeqCst);
+                .defer_transaction(self.generation, self.drop_behavior());
         }
     }
 }
@@ -286,7 +289,6 @@ impl Connection {
         &mut self,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        self.maybe_handle_dangling_tx().await?;
         Transaction::new(self, behavior).await
     }
 
