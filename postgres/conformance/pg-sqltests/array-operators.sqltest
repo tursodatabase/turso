@@ -23,3 +23,16 @@ test array-array-literal {
 expect {
     t|t|f
 }
+
+test integer-equals-any-of-an-oid-array {
+    CREATE TABLE o (id oid, ids oid[]);
+    INSERT INTO o VALUES (23, '{23,25}'), (4294967295, '{1}');
+    SELECT id FROM o WHERE 25 = ANY (ids);
+    SELECT id FROM o WHERE 25::bigint = ANY (ids);
+    SELECT id FROM o WHERE 1 <> ALL (ids);
+}
+expect {
+    23
+    23
+    23
+}
