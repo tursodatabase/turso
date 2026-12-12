@@ -850,3 +850,422 @@ expect {
     infinity
     -infinity
 }
+test at-time-zone-136 {
+    SELECT timezone('EASST', '2026-07-01 10:00+00'::timestamptz)::text;
+}
+expect {
+    2026-07-01 04:00:00
+}
+
+test at-time-zone-137 {
+    SELECT ('3000-07-01 10:00'::timestamp at time zone 'MSK')::text;
+}
+expect {
+    3000-07-01 07:00:00+00
+}
+
+test at-time-zone-138 {
+    SELECT ('infinity'::timestamp at time zone 'YEKT')::text;
+}
+expect {
+    infinity
+}
+
+test at-time-zone-139 {
+    SELECT ('2020-07-01 10:00'::timestamp at time zone 'LKT')::text;
+}
+expect {
+    2020-07-01 04:30:00+00
+}
+
+test at-time-zone-140 {
+    SELECT ('2030-07-01 10:00'::timestamp at time zone 'IRKT')::text;
+}
+expect {
+    2030-07-01 02:00:00+00
+}
+
+test at-time-zone-141 {
+    SELECT ('2014-10-26 02:30+00'::timestamptz at time zone 'FKST')::text;
+}
+expect {
+    2014-10-25 23:30:00
+}
+
+test at-time-zone-142 {
+    SELECT ('1996-03-31 02:30+00'::timestamptz at time zone 'GYT')::text;
+}
+expect {
+    1996-03-30 22:30:00
+}
+
+test at-time-zone-143 {
+    SELECT ('2026-03-29 02:30+00'::timestamptz at time zone 'GYT')::text;
+}
+expect {
+    2026-03-28 22:30:00
+}
+
+test at-time-zone-144 {
+    SELECT ('2030-07-01 10:00'::timestamp at time zone 'YAKST')::text;
+}
+expect {
+    2030-07-01 01:00:00+00
+}
+
+test at-time-zone-145 {
+    SELECT ('2026-01-15 10:00'::timestamptz at time zone 'Clt')::text;
+}
+expect {
+    2026-01-15 07:00:00
+}
+
+test at-time-zone-146 {
+    SELECT ('2014-10-26 01:30'::timestamp at time zone 'DAVT')::text;
+}
+expect {
+    2014-10-25 18:30:00+00
+}
+
+test at-time-zone-147 {
+    SELECT timezone('NOVST', '2026-07-01 10:00'::timestamp)::text;
+}
+expect {
+    2026-07-01 03:00:00+00
+}
+
+test at-time-zone-148 {
+    SELECT ('3000-07-01 10:00+00'::timestamptz at time zone 'IOT')::text;
+}
+expect {
+    3000-07-01 16:00:00
+}
+
+test at-time-zone-149 {
+    SELECT ('infinity'::timestamp at time zone 'GET')::text;
+}
+expect {
+    infinity
+}
+
+test at-time-zone-150 {
+    SELECT ('1996-03-31 02:30'::timestamp at time zone 'ULAT')::text;
+}
+expect {
+    1996-03-30 17:30:00+00
+}
+
+test at-time-zone-151 {
+    SELECT ('2037-12-31 23:59'::timestamp at time zone 'NOVT')::text;
+}
+expect {
+    2037-12-31 16:59:00+00
+}
+
+test at-time-zone-152 {
+    SELECT ('1990-07-01 10:00'::timestamp at time zone 'IRKST')::text;
+}
+expect {
+    1990-07-01 01:00:00+00
+}
+
+test at-time-zone-153 {
+    SELECT ('2100-01-01 10:00+00'::timestamptz at time zone 'GYT')::text;
+}
+expect {
+    2100-01-01 06:00:00
+}
+
+test at-time-zone-154 {
+    SELECT ('2014-10-26 01:30'::timestamp at time zone 'GYT')::text;
+}
+expect {
+    2014-10-26 05:30:00+00
+}
+
+test at-time-zone-155 {
+    SELECT ('2026-10-25 02:30+00'::timestamptz at time zone 'NOVT')::text;
+}
+expect {
+    2026-10-25 09:30:00
+}
+
+test at-time-zone-156 {
+    SELECT ('2014-10-26 02:30'::timestamp at time zone 'GET')::text;
+}
+expect {
+    2014-10-25 22:30:00+00
+}
+
+test at-time-zone-157 {
+    SELECT ('1990-07-01 10:00+00'::timestamptz at time zone 'VOLT')::text;
+}
+expect {
+    1990-07-01 14:00:00
+}
+
+test at-time-zone-158 {
+    SELECT ('2100-01-01 10:00+00'::timestamptz at time zone 'FKT')::text;
+}
+expect {
+    2100-01-01 07:00:00
+}
+
+test at-time-zone-159 {
+    SELECT ('-infinity'::timestamptz at time zone 'MAWT')::text;
+}
+expect {
+    -infinity
+}
+
+test at-time-zone-160 {
+    SELECT ('1900-06-01 12:00'::timestamp at time zone 'NOVST')::text;
+}
+expect {
+    1900-06-01 06:28:20+00
+}
+
+test at-time-zone-161 {
+    SELECT ('2026-07-01 10:00'::timestamp at time zone 'anat')::text;
+}
+expect {
+    2026-06-30 22:00:00+00
+}
+
+test at-time-zone-162 {
+    SELECT ('2011-03-27 02:30+00'::timestamptz at time zone 'VLAST')::text;
+}
+expect {
+    2011-03-27 13:30:00
+}
+
+test at-time-zone-163 {
+    SELECT ('294276-12-31 23:59:59'::timestamp at time zone 'MAGST')::text;
+}
+expect {
+    294276-12-31 12:59:59+00
+}
+
+test at-time-zone-164 {
+    SELECT ('2037-12-31 23:59'::timestamp at time zone 'KRAT')::text;
+}
+expect {
+    2037-12-31 16:59:00+00
+}
+
+test at-time-zone-165 {
+    SELECT ('3000-07-01 10:00'::timestamp at time zone 'AMST')::text;
+}
+expect {
+    3000-07-01 06:00:00+00
+}
+
+test at-time-zone-166 {
+    SELECT ('2014-10-26 01:30'::timestamp at time zone 'MAWT')::text;
+}
+expect {
+    2014-10-25 20:30:00+00
+}
+
+test at-time-zone-167 {
+    SELECT timezone('YAKST', '2026-07-01 10:00+00'::timestamptz)::text;
+}
+expect {
+    2026-07-01 19:00:00
+}
+
+test at-time-zone-168 {
+    SELECT ('1900-06-01 12:00+00'::timestamptz at time zone 'IOT')::text;
+}
+expect {
+    1900-06-01 16:49:40
+}
+
+test at-time-zone-169 {
+    SELECT ('4713-01-01 00:00:00 BC'::timestamp at time zone 'IRKT')::text;
+}
+expect {
+    4714-12-31 17:02:55+00 BC
+}
+
+test at-time-zone-170 {
+    SELECT ('2014-10-26 01:30'::timestamp at time zone 'KRAST')::text;
+}
+expect {
+    2014-10-25 18:30:00+00
+}
+
+test at-time-zone-171 {
+    SELECT ('2020-07-01 10:00+00'::timestamptz at time zone 'CLT')::text;
+}
+expect {
+    2020-07-01 06:00:00
+}
+
+test at-time-zone-172 {
+    SELECT ('2050-07-01 10:00+00'::timestamptz at time zone 'SGT')::text;
+}
+expect {
+    2050-07-01 18:00:00
+}
+
+test at-time-zone-173 {
+    SELECT ('2026-07-01'::date at time zone 'PETT')::text;
+}
+expect {
+    2026-07-01 12:00:00
+}
+
+test at-time-zone-174 {
+    SELECT ('2026-10-25 02:30+00'::timestamptz at time zone 'NOVST')::text;
+}
+expect {
+    2026-10-25 09:30:00
+}
+
+test at-time-zone-175 {
+    SELECT ('2026-01-15 10:00+00'::timestamptz at time zone 'KGT')::text;
+}
+expect {
+    2026-01-15 16:00:00
+}
+
+test at-time-zone-176 {
+    SELECT timezone('IRKT', '2026-07-01 10:00+00'::timestamptz)::text;
+}
+expect {
+    2026-07-01 18:00:00
+}
+
+test at-time-zone-177 {
+    SELECT ('2026-07-01'::date at time zone 'CKT')::text;
+}
+expect {
+    2026-06-30 14:00:00
+}
+
+test at-time-zone-178 {
+    SELECT ('1800-01-01 12:00'::timestamp at time zone 'YAKST')::text;
+}
+expect {
+    1800-01-01 03:21:02+00
+}
+
+test at-time-zone-179 {
+    SELECT ('2100-01-01 10:00+00'::timestamptz at time zone 'PYT')::text;
+}
+expect {
+    2100-01-01 07:00:00
+}
+
+test at-time-zone-180 {
+    SELECT ('294276-12-31 23:59:59'::timestamp at time zone 'LINT')::text;
+}
+expect {
+    294276-12-31 09:59:59+00
+}
+
+test at-time-zone-181 {
+    SELECT ('2011-03-27 02:30+00'::timestamptz at time zone 'EAST')::text;
+}
+expect {
+    2011-03-26 21:30:00
+}
+
+test at-time-zone-182 {
+    SELECT ('2026-01-15 10:00'::timestamptz at time zone 'Irkst')::text;
+}
+expect {
+    2026-01-15 18:00:00
+}
+
+test at-time-zone-183 {
+    SELECT ('-infinity'::timestamptz at time zone 'PYT')::text;
+}
+expect {
+    -infinity
+}
+
+test at-time-zone-184 {
+    SELECT ('2026-03-08 02:30'::timestamp at time zone 'IRKST')::text;
+}
+expect {
+    2026-03-07 18:30:00+00
+}
+
+test at-time-zone-185 {
+    SELECT ('4713-01-01 00:00:00 BC'::timestamp at time zone 'AMST')::text;
+}
+expect {
+    4714-12-31 21:02:00+00 BC
+}
+
+test at-time-zone-186 {
+    SELECT ('2026-11-01 01:30+00'::timestamptz at time zone 'LHDT')::text;
+}
+expect {
+    2026-11-01 12:30:00
+}
+
+test at-time-zone-187 {
+    SELECT ('294276-12-31 23:59:59'::timestamp at time zone 'LKT')::text;
+}
+expect {
+    294276-12-31 18:29:59+00
+}
+
+test at-time-zone-188 {
+    SELECT ('2026-01-15 10:00+00'::timestamptz at time zone 'AZST')::text;
+}
+expect {
+    2026-01-15 14:00:00
+}
+
+test at-time-zone-189 {
+    SELECT ('infinity'::timestamp at time zone 'AMST')::text;
+}
+expect {
+    infinity
+}
+
+test at-time-zone-190 {
+    SELECT ('2026-07-01 10:00' at time zone 'PETT')::text;
+}
+expect {
+    2026-07-01 22:00:00
+}
+
+test at-time-zone-191 {
+    SELECT ('1996-03-31 02:30+00'::timestamptz at time zone 'AZT')::text;
+}
+expect {
+    1996-03-31 07:30:00
+}
+
+test at-time-zone-192 {
+    SELECT ('2037-12-31 23:59'::timestamp at time zone 'KOST')::text;
+}
+expect {
+    2037-12-31 12:59:00+00
+}
+
+test at-time-zone-193 {
+    SELECT ('2011-03-27 02:30'::timestamp at time zone 'EAST')::text;
+}
+expect {
+    2011-03-27 07:30:00+00
+}
+
+test at-time-zone-194 {
+    SELECT ('2026-11-01 01:30+00'::timestamptz at time zone 'ARST')::text;
+}
+expect {
+    2026-10-31 22:30:00
+}
+
+test at-time-zone-195 {
+    SELECT ('2026-03-29 02:30'::timestamp at time zone 'YEKT')::text;
+}
+expect {
+    2026-03-28 21:30:00+00
+}

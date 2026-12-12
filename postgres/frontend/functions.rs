@@ -365,19 +365,13 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
 
 /// The result of a function of a zone and a stored timestamp, or `None` when
 /// either is NULL.
-fn exec_zone(
-    args: &[Register],
-    convert: fn(i64, &crate::pg_type::ZoneArgument) -> Result<i64>,
-) -> Result<Option<i64>> {
+fn exec_zone(args: &[Register], convert: fn(i64, &str) -> Result<i64>) -> Result<Option<i64>> {
     let (Value::Text(zone), Value::Numeric(Numeric::Integer(stored))) =
         (args[0].get_value(), args[1].get_value())
     else {
         return Ok(None);
     };
-    if crate::pg_type::is_infinite_timestamp(*stored) {
-        return Ok(Some(*stored));
-    }
-    convert(*stored, &crate::pg_type::zone_argument(zone.as_str())?).map(Some)
+    convert(*stored, zone.as_str()).map(Some)
 }
 
 /// The timestamptz of `instant`, a reading of the system clock, with

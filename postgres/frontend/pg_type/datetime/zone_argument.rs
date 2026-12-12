@@ -1,20 +1,22 @@
 //! The time zone that a function takes as an argument, as `AT TIME ZONE` does: `DecodeTimezoneName` and `timestamp_zone` of PostgreSQL.
 
 use super::arithmetic::{is_infinite_timestamp, truncate_fields, OffsetAfterTruncation};
-use super::calendar::{is_valid_timestamp, local_to_tm, tm_to_local, USECS_PER_SEC};
-use super::zones::{abbreviation, Abbreviation};
+use super::calendar::{
+    is_valid_timestamp, local_to_tm, tm_to_local, UNIX_TO_POSTGRES_SECONDS, USECS_PER_SEC,
+};
+use super::zones::{abbreviation, Abbreviation, AbbreviationZone};
 use crate::error::sqlstate_error;
 use turso_core::Result;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
+use turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE;
 use turso_pg_tz::FoundZone;
-
-const UNIX_TO_POSTGRES_SECONDS: i64 = 946_684_800;
 
 /// A zone as a function argument names it.
 pub(crate) enum ZoneArgument {
     /// An abbreviation of a fixed offset, in seconds east of UTC.
     Fixed(i32),
+    /// An abbreviation that PostgreSQL resolves with the rules of a zone.
+    Abbreviation(AbbreviationZone),
     Zone(FoundZone),
 }
 
@@ -22,12 +24,10 @@ pub(crate) enum ZoneArgument {
 pub(crate) fn zone_argument(name: &str) -> Result<ZoneArgument> {
     match abbreviation(&name.to_ascii_lowercase()) {
         Some(Abbreviation::Fixed { offset, .. }) => return Ok(ZoneArgument::Fixed(offset)),
-        Some(Abbreviation::Zone(_)) => {
-            return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!("time zone abbreviation \"{name}\" is not supported"),
-                None,
-            ))
+        Some(Abbreviation::Zone(zone_name)) => {
+            return Ok(ZoneArgument::Abbreviation(AbbreviationZone::new(
+                zone_name, name,
+            )))
         }
         None => {}
     }
@@ -42,11 +42,24 @@ pub(crate) fn zone_argument(name: &str) -> Result<ZoneArgument> {
         })
 }
 
+/// The zone that `date_trunc` cuts in: an abbreviation of the rules of a zone stands for the whole zone, as `DecodeTimezoneNameToTz` reads it.
+pub(crate) fn truncation_zone_argument(name: &str) -> Result<ZoneArgument> {
+    if let Some(Abbreviation::Zone(zone_name)) = abbreviation(&name.to_ascii_lowercase()) {
+        if let Some(found) = turso_pg_tz::lookup(zone_name) {
+            return Ok(ZoneArgument::Zone(found));
+        }
+    }
+    zone_argument(name)
+}
+
 impl ZoneArgument {
     /// The offset east of UTC that the zone has at the UTC instant `instant`.
     fn offset_at(&self, instant: i64) -> i32 {
         match self {
             ZoneArgument::Fixed(offset) => *offset,
+            ZoneArgument::Abbreviation(zone) => {
+                zone.offset_at_instant(instant.div_euclid(USECS_PER_SEC) + UNIX_TO_POSTGRES_SECONDS)
+            }
             ZoneArgument::Zone(found) => {
                 let unix_seconds = instant.div_euclid(USECS_PER_SEC) + UNIX_TO_POSTGRES_SECONDS;
                 found.zone().offset_at(unix_seconds).utc_offset
@@ -58,6 +71,9 @@ impl ZoneArgument {
     fn offset_for_local(&self, local: i64) -> i32 {
         match self {
             ZoneArgument::Fixed(offset) => *offset,
+            ZoneArgument::Abbreviation(zone) => {
+                zone.offset_at_local(local.div_euclid(USECS_PER_SEC) + UNIX_TO_POSTGRES_SECONDS)
+            }
             ZoneArgument::Zone(found) => {
                 let local_seconds = local.div_euclid(USECS_PER_SEC) + UNIX_TO_POSTGRES_SECONDS;
                 found.zone().resolve_local(local_seconds).offset.utc_offset
@@ -72,19 +88,21 @@ fn checked_timestamp(stored: Option<i64>) -> Result<i64> {
         .ok_or_else(super::timestamp_out_of_range)
 }
 
-/// The timestamp that the timestamptz `instant` is in the zone: `timestamptz_zone`.
-pub(crate) fn timestamptz_at_zone(instant: i64, zone: &ZoneArgument) -> Result<i64> {
+/// The timestamp that the timestamptz `instant` is in the zone `name`: `timestamptz_zone`. An infinity is returned before the zone is looked up.
+pub(crate) fn timestamptz_at_zone(instant: i64, name: &str) -> Result<i64> {
     if is_infinite_timestamp(instant) {
         return Ok(instant);
     }
+    let zone = zone_argument(name)?;
     checked_timestamp(instant.checked_add(i64::from(zone.offset_at(instant)) * USECS_PER_SEC))
 }
 
-/// The timestamptz that the timestamp `local` is in the zone: `timestamp_zone`.
-pub(crate) fn timestamp_at_zone(local: i64, zone: &ZoneArgument) -> Result<i64> {
+/// The timestamptz that the timestamp `local` is in the zone `name`: `timestamp_zone`. An infinity is returned before the zone is looked up.
+pub(crate) fn timestamp_at_zone(local: i64, name: &str) -> Result<i64> {
     if is_infinite_timestamp(local) {
         return Ok(local);
     }
+    let zone = zone_argument(name)?;
     checked_timestamp(local.checked_sub(i64::from(zone.offset_for_local(local)) * USECS_PER_SEC))
 }
 
@@ -138,23 +156,23 @@ mod tests {
 
     #[test]
     fn a_timestamp_is_the_timestamptz_that_it_is_in_the_zone() {
-        let helsinki = zone_argument("Europe/Helsinki").unwrap();
+        let helsinki = "Europe/Helsinki";
         let local = micros(10 * 3600);
-        let instant = timestamp_at_zone(local, &helsinki).unwrap();
+        let instant = timestamp_at_zone(local, helsinki).unwrap();
         assert_eq!(instant, micros(8 * 3600));
-        assert_eq!(timestamptz_at_zone(instant, &helsinki).unwrap(), local);
+        assert_eq!(timestamptz_at_zone(instant, helsinki).unwrap(), local);
     }
 
     #[test]
     fn a_truncation_in_a_zone_cuts_the_local_time() {
         let tokyo = zone_argument("Asia/Tokyo").unwrap();
         let instant = micros(26 * 365 * 86400 + 600 * 86400 + 3600);
-        let local = timestamptz_at_zone(instant, &tokyo).unwrap();
+        let local = timestamptz_at_zone(instant, "Asia/Tokyo").unwrap();
         let day = truncate_timestamptz_in_zone(DatetimeUnit::Day, instant, &tokyo)
             .unwrap()
             .unwrap();
         assert_eq!(
-            timestamptz_at_zone(day, &tokyo).unwrap(),
+            timestamptz_at_zone(day, "Asia/Tokyo").unwrap(),
             local - local.rem_euclid(86_400 * USECS_PER_SEC)
         );
         assert!(
@@ -166,11 +184,10 @@ mod tests {
 
     #[test]
     fn an_infinity_stays_one_and_an_out_of_range_result_fails() {
-        let tokyo = zone_argument("Asia/Tokyo").unwrap();
         assert_eq!(
-            timestamp_at_zone(TIMESTAMP_NOEND, &tokyo).unwrap(),
+            timestamp_at_zone(TIMESTAMP_NOEND, "Nowhere").unwrap(),
             TIMESTAMP_NOEND
         );
-        assert!(timestamptz_at_zone(TIMESTAMP_NOEND - 1, &tokyo).is_err());
+        assert!(timestamptz_at_zone(TIMESTAMP_NOEND - 1, "Asia/Tokyo").is_err());
     }
 }

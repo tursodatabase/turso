@@ -12,7 +12,7 @@ use super::interval::{interval_truncate, Interval, StoredInterval};
 use super::part::{part_of, Part, Source};
 use super::to_char::{interval_to_char, timestamp_to_char};
 use super::unit::{not_supported, truncation_unit};
-use super::zone_argument::{truncate_timestamptz_in_zone, zone_argument};
+use super::zone_argument::{truncate_timestamptz_in_zone, truncation_zone_argument};
 use crate::error::sqlstate_error;
 use crate::functions::{
     pg_scalar_function, resolved_function, to_char_arguments, StoredNumeric, Timestamp, Timestamptz,
@@ -327,7 +327,7 @@ fn truncate_in_zone(args: &[Register]) -> Result<Option<i64>> {
     ) else {
         return Ok(None);
     };
-    let zone = zone_argument(zone.as_str())?;
+    let zone = truncation_zone_argument(zone.as_str())?;
     let type_name = Source::Timestamptz.type_name();
     let (unit, name) = truncation_unit(field.as_str(), type_name)?;
     truncate_timestamptz_in_zone(unit, *instant, &zone)?

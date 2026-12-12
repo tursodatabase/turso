@@ -22,9 +22,8 @@ use super::{FormatName, RegisteredType};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::time_zone::session_zone;
 pub(crate) use arithmetic::{
-    date_out_of_range, date_to_timestamp, is_infinite_timestamp, time_out_of_range,
-    timestamp_from_unix, timestamp_out_of_range, timestamp_to_date, timestamp_to_time,
-    truncate_timestamp,
+    date_out_of_range, date_to_timestamp, time_out_of_range, timestamp_from_unix,
+    timestamp_out_of_range, timestamp_to_date, timestamp_to_time, truncate_timestamp,
 };
 use calendar::{
     days_to_tm, timestamp_to_tm, tm_to_days, tm_to_timestamp, Tm, DATE_NOBEGIN, DATE_NOEND,
@@ -45,9 +44,7 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
 };
-pub(crate) use zone_argument::{
-    timestamp_at_zone, timestamptz_at_zone, zone_argument, ZoneArgument,
-};
+pub(crate) use zone_argument::{timestamp_at_zone, timestamptz_at_zone};
 
 const DATE_BUFFER_LEN: usize = 128 + 1;
 const TIMESTAMP_BUFFER_LEN: usize = 128 + 25;
