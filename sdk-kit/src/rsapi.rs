@@ -1829,6 +1829,21 @@ impl TursoStatement {
         stmt.clear_bindings();
         Ok(())
     }
+    /// Reprepares the statement if the schema or connection settings changed
+    /// since it was compiled, without executing any bytecode.
+    pub fn reprepare_if_needed(&mut self) -> Result<(), TursoError> {
+        let guard = self.concurrent_guard.clone();
+        let _guard = guard.try_use()?;
+        let mut handle = self.handle.lock().unwrap();
+        let stmt = handle
+            .as_mut()
+            .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
+        if sync_operation_active(self.sync_busy.as_ref(), stmt.get_connection()) {
+            return Err(sync_busy_error());
+        }
+        stmt.reprepare_if_needed()?;
+        Ok(())
+    }
 
     /// helper method to get C raw container to the TursoStatement instance
     /// this method is used in the capi wrappers

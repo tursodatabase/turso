@@ -3443,6 +3443,45 @@ impl Connection {
         schema
     }
 
+    /// Returns true if the attached database `database_id` still has schema
+    /// version `expected_version` from this connection's view, or if this
+    /// connection holds an open snapshot on that database that pins its schema.
+    pub(crate) fn attached_schema_version_matches(
+        &self,
+        database_id: usize,
+        expected_version: u32,
+    ) -> bool {
+        if let Some(schema) = self.database_schemas.read().get(&database_id) {
+            return schema.schema_version == expected_version;
+        }
+        let mv_tx_id = self.get_mv_tx_id_for_db(database_id);
+        let (db, pager) = {
+            let attached_dbs = self.attached_databases.read();
+            let Some(entry) = attached_dbs.index_to_data.get(&database_id) else {
+                return false;
+            };
+            (entry.db.clone(), entry.pager.clone())
+        };
+        let shared_version = db.schema.lock().schema_version;
+        // Read in-memory MVCC or cached cookies instead of calling pager.get_schema_cookie(),
+        // because reprepare_if_needed is synchronous and performs no I/O.
+        let snapshot_cookie = if let Some(tx_id) = mv_tx_id {
+            Some(
+                db.get_mv_store()
+                    .as_ref()
+                    .and_then(|mv| mv.with_header(|h| h.schema_cookie.get(), Some(&tx_id)).ok()),
+            )
+        } else if pager.holds_read_lock() {
+            Some(pager.get_schema_cookie_cached())
+        } else {
+            None
+        };
+        if let Some(cookie) = snapshot_cookie {
+            return !matches!(cookie, Some(sc) if sc != expected_version && shared_version == sc);
+        }
+        shared_version == expected_version
+    }
+
     /// Publish a connection-local non-main schema after commit.
     ///
     /// TEMP is not staged in `database_schemas` — writes go directly to

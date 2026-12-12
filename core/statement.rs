@@ -1233,6 +1233,65 @@ impl Statement {
         self.sql_text = sql_text;
     }
 
+    /// Reprepares the statement when the connection schema or settings have
+    /// changed since it was compiled, without advancing VDBE execution.
+    ///
+    /// Same-process schema updates (on the main database and on attached
+    /// databases) are detected eagerly. Cross-process DDL in `multiprocess_wal`
+    /// mode refreshes lazily on `SchemaUpdated`, matching `prepare_step`.
+    pub fn reprepare_if_needed(&mut self) -> Result<()> {
+        if !matches!(self.state.execution_state, ProgramExecutionState::Init)
+            || self.origin == StatementOrigin::InternalHelper
+        {
+            return Ok(());
+        }
+        self.connection.maybe_update_schema();
+        if !self
+            .program
+            .prepare_context
+            .matches_connection(&self.connection)
+            || !self
+                .program
+                .prepare_context
+                .matches_schema_version(&self.connection)
+            || !self.matches_attached_schema_versions()
+        {
+            self.reprepare().map_err(|error| self.format_error(error))?;
+        }
+        Ok(())
+    }
+
+    fn matches_attached_schema_versions(&self) -> bool {
+        let has_attached = self
+            .program
+            .prepared
+            .write_databases
+            .iter()
+            .chain(self.program.prepared.read_databases.iter())
+            .any(|db_id| db_id != crate::MAIN_DB_ID && db_id != crate::TEMP_DB_ID);
+        if !has_attached {
+            return true;
+        }
+        for insn in &self.program.prepared.insns {
+            let vdbe::insn::Insn::Transaction {
+                db, schema_cookie, ..
+            } = insn
+            else {
+                continue;
+            };
+            if *db == crate::MAIN_DB_ID || *db == crate::TEMP_DB_ID {
+                continue;
+            }
+            if !self
+                .connection
+                .attached_schema_version_matches(*db, *schema_cookie)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn reprepare(&mut self) -> Result<()> {
         tracing::trace!("repreparing statement");
         let conn = self.connection.clone();
