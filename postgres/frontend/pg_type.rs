@@ -19,6 +19,7 @@ mod integer_operators;
 mod json;
 mod length;
 mod macaddr;
+mod money;
 mod name;
 mod network;
 mod network_functions;
@@ -85,6 +86,11 @@ pub use varchar::Varchar;
 pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
 
 /// Whether `byte` is white space as C's `isspace` says in the C locale.
+/// PostgreSQL's FLOAT8_FITS_IN_INT64: whether `value` converts to an `i64`.
+pub(crate) fn fits_in_i64(value: f64) -> bool {
+    value >= i64::MIN as f64 && value < -(i64::MIN as f64)
+}
+
 fn is_c_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }

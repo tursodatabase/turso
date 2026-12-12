@@ -310,6 +310,8 @@ const RESOLVED_SOURCES: &[&str] = &[
     "pg_get_indexdef_ext",
 ];
 
+/// FIXME(pg-proc-only): Do not use this list. A function must not run by its
+/// name: it runs the function of the `prosrc` of a row of `pg_proc`.
 /// The functions that are found by their name and not by a row of `pg_proc`.
 /// Registering a function that is not in this list, and is not resolved, fails.
 /// Do not add a function: resolve it. Remove a function when it is resolved.
