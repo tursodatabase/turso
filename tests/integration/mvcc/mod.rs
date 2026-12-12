@@ -1,5 +1,6 @@
 mod busy_log_storage;
 mod checkpoint;
+mod commit_gc;
 mod concurrent_inserts;
 // The cursor work counters exist in debug builds only.
 #[cfg(debug_assertions)]
