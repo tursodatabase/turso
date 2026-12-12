@@ -1522,16 +1522,14 @@ expect {
     r|c2|d9
 }
 
-# The loop of an IN column cannot read its values in descending order yet.
-# Thus the seek stops before the IN column, and a backward scan of the index
-# gives the order without a sort.
+# The value loop follows the index scan in reverse for ORDER BY DESC.
 @setup in_key_pk4
 @skip-if sqlite "query plan explanation output is different in sqlite"
 test in-key-plan-order-by-in-column-desc-limit {
     EXPLAIN QUERY PLAN SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p', 'z') ORDER BY b DESC, c DESC LIMIT 6;
 }
 expect {
-    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=?)
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
 }
 
 @setup in_key_pk4
@@ -1722,4 +1720,31 @@ expect {
 @skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
 snapshot in-key-skip-bytecode {
     SELECT count(*) FROM ko WHERE EXISTS (SELECT 1 FROM ks WHERE ks.a = ko.x AND ks.b IN (6, 7, 8, 9, 10));
+}
+
+@setup in_key_desc
+@skip-if sqlite "Turso query plans"
+test in-key-desc-index-order {
+    EXPLAIN QUERY PLAN SELECT id FROM ds WHERE a = 1 AND b IN (3, 1) ORDER BY b DESC, c;
+    EXPLAIN QUERY PLAN SELECT id FROM ds WHERE a = 1 AND b IN (3, 1) ORDER BY b, c DESC;
+}
+expect {
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
+}
+
+@setup in_key_desc
+test in-key-desc-index-order-and-limit {
+    SELECT id FROM ds WHERE a = 1 AND b IN (3, NULL, 1, 1, 2) ORDER BY b DESC, c LIMIT 4;
+    SELECT id FROM ds WHERE a = 1 AND b IN (2, 3, NULL, 1) ORDER BY b, c DESC LIMIT 4;
+}
+expect {
+    3
+    2
+    4
+    1
+    7
+    1
+    4
+    2
 }

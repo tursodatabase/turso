@@ -412,6 +412,8 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                         }
                     }
                 }
+                let reverse = (self.seek_def.iter_dir == IterationDirection::Backwards)
+                    != (idx.columns[pos].order == SortOrder::Desc);
                 let meta = emit_in_values_loop_start(
                     self.program,
                     self.tables,
@@ -419,6 +421,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     Some(idx),
                     source,
                     pos,
+                    reverse,
                     self.loop_end,
                 )?;
                 // Only literal values have the same encoding and sort order
