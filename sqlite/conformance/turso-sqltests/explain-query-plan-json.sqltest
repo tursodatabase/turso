@@ -103,6 +103,35 @@ expect {
     {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT u.name, (SELECT count(*) FROM orders o WHERE o.user_id = u.id)\n    FROM users u\n    WHERE u.age IN (SELECT age FROM users WHERE city_id = 3);","result_columns":["name","(SELECT count(*) FROM orders o WHERE o.user_id = u.id)"],"nodes":[{"id":1,"parent":null,"detail":"LIST SUBQUERY 1","op":{"type":"list_subquery","subquery_id":1,"correlated":false}},{"id":4,"parent":1,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":100000,"output_rows":100000,"access_cost":23000,"total_cost":23000}}},{"id":13,"parent":null,"detail":"SEARCH u USING INDEX idx_users_age (age=?)","op":{"type":"search","table":"users","alias":"u","search_kind":"in_seek","index":{"name":"idx_users_age","covering":false,"ephemeral":false},"constraints":["age=?"],"estimate":{"input_rows":1,"rows_per_input":1000,"output_rows":1000,"access_cost":3139.4238618387276,"total_cost":3139.4238618387276}}},{"id":23,"parent":null,"detail":"CORRELATED SCALAR SUBQUERY 2","op":{"type":"scalar_subquery","subquery_id":2,"correlated":true}},{"id":26,"parent":23,"detail":"SEARCH o USING COVERING INDEX idx_orders_user (user_id=?)","op":{"type":"search","table":"orders","alias":"o","search_kind":"seek","index":{"name":"idx_orders_user","covering":true,"ephemeral":false},"constraints":["user_id=?"],"estimate":{"input_rows":1000,"rows_per_input":1000,"output_rows":1000000,"access_cost":7888.633333333333,"total_cost":7888.633333333333}}}]}
 }
 
+setup in_key_probe {
+    CREATE TABLE o (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER);
+    CREATE INDEX t_ab ON t(a, b);
+}
+
+# The probe of t seeks once for each IN value. Each seek reads the rows of
+# one key, as `t.b = 1` does, so the estimate is 3 times the estimate of
+# `t.b = 1` (10 rows for each row of o).
+@setup in_key_probe
+test an-in-key-in-a-join-probe-reads-one-key-for-each-value {
+    EXPLAIN QUERY PLAN FORMAT=JSON
+    SELECT t.c FROM o CROSS JOIN t ON t.a = o.x WHERE t.b IN (1, 2, 3);
+}
+expect {
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT t.c FROM o CROSS JOIN t ON t.a = o.x WHERE t.b IN (1, 2, 3);","result_columns":["c"],"nodes":[{"id":1,"parent":null,"detail":"SCAN o","op":{"type":"scan","table":"o","source":"table","estimate":{"input_rows":1,"rows_per_input":1000000,"output_rows":1000000,"access_cost":23000,"total_cost":23000}}},{"id":2,"parent":null,"detail":"SEARCH t USING INDEX t_ab (a=? AND b=?)","op":{"type":"search","table":"t","join":"cross","search_kind":"seek","index":{"name":"t_ab","covering":false,"ephemeral":false},"constraints":["a=?","b=?"],"estimate":{"input_rows":1000000,"rows_per_input":30,"output_rows":30000000,"access_cost":3764713.5951242857,"total_cost":3787713.5951242857}}}]}
+}
+
+# The candidate search ranks a scan with the cost of its IN filter. The cost
+# of the plan counts the IN filter once, with the other WHERE terms.
+@setup schema
+test an-in-filter-is-in-the-cost-once {
+    EXPLAIN QUERY PLAN FORMAT=JSON
+    SELECT name FROM users WHERE city_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+}
+expect {
+    {"version":1,"sql":"EXPLAIN QUERY PLAN FORMAT=JSON\n    SELECT name FROM users WHERE city_id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);","result_columns":["name"],"nodes":[{"id":1,"parent":null,"detail":"SCAN users","op":{"type":"scan","table":"users","source":"table","estimate":{"input_rows":1,"rows_per_input":10,"output_rows":10,"access_cost":50000,"total_cost":50000}}}]}
+}
+
 @setup schema
 test an-or-over-two-indexes-lists-both-branches {
     EXPLAIN QUERY PLAN FORMAT=JSON

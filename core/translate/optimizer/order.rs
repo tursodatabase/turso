@@ -1082,9 +1082,26 @@ fn index_columns_order_consumed<'a>(
         if target_col.table_id != table_ref.internal_id {
             break;
         }
-        let eq_prefix_usable = constraint_refs
-            .iter()
-            .any(|constraint| constraint.index_col_pos == idx_pos && constraint.eq.is_some());
+        // An IN column does not hold one value. The search reads the IN
+        // values in ascending order, so when the scan goes forwards on an ASC
+        // index column, the column gives an order like a column without a
+        // constraint.
+        // FIXME: SQLite also reads the IN values from the last to the first,
+        // for a backward scan or a DESC index column. The loop code cannot do
+        // that yet, so then the column gives no order.
+        if constraint_refs.iter().any(|constraint| {
+            constraint.index_col_pos == idx_pos
+                && constraint.is_in_key()
+                && (iter_dir == IterationDirection::Backwards
+                    || constraint.sort_order == SortOrder::Desc)
+        }) {
+            break;
+        }
+        let eq_prefix_usable = constraint_refs.iter().any(|constraint| {
+            constraint.index_col_pos == idx_pos
+                && constraint.eq.is_some()
+                && !constraint.is_in_key()
+        });
         if eq_prefix_usable {
             if constraint_refs.iter().any(|constraint| {
                 constraint.index_col_pos == idx_pos

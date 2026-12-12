@@ -363,6 +363,8 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             params,
             resolver,
         )?;
+        // FIXME: A branch does not use an IN column in a seek key yet.
+        table_constraints.remove_in_seek_keys();
         // Branch-local constraints originate from synthetic `WhereTerm`s, so copy
         // out their constraining expressions while those temporary terms still
         // exist.
