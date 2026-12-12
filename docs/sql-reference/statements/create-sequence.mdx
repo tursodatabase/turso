@@ -240,6 +240,12 @@ for this case. For autocommit, `BEGIN`, `BEGIN IMMEDIATE`, and `BEGIN DEFERRED`,
 the outer holds the exclusive lock and the inner write runs inline — under
 those modes a `ROLLBACK` un-burns the value (SQLite-like).
 
+If another connection changed the schema (for example with `DROP SEQUENCE`
+or `CREATE TABLE`) after a `BEGIN CONCURRENT` transaction started,
+`nextval()` in that transaction fails with "Database schema conflict" and
+the transaction is rolled back. A `COMMIT` of that transaction after a write
+fails with the same error.
+
 In rollback cases, generated values are not guaranteed to be reused and are
 not guaranteed to remain gaps. Reuse depends on the outer transaction mode
 and on whether another committed transaction advanced the durable watermark
