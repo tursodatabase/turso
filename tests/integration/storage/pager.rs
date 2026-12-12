@@ -201,6 +201,9 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM t"), 500);
 
     // Exactly one frame written inside a savepoint must also be rewound.
+    // Update row 500, not row 2: rows 2 and 3 share a leaf that this
+    // transaction already flushed, so a flush writes that leaf over its frame
+    // and appends nothing.
     conn.execute("BEGIN").unwrap();
     conn.execute("UPDATE t SET x = zeroblob(20) WHERE id = 3")
         .unwrap();
@@ -209,7 +212,7 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
     }
     conn.execute("SAVEPOINT one_frame_sp").unwrap();
     let one_frame = wal.get_max_frame();
-    conn.execute("UPDATE t SET x = zeroblob(10) WHERE id = 2")
+    conn.execute("UPDATE t SET x = zeroblob(10) WHERE id = 500")
         .unwrap();
     for c in conn.cacheflush().unwrap() {
         db.io.wait_for_completion(c).unwrap();
@@ -223,10 +226,40 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
     assert_eq!(wal.get_max_frame(), one_frame);
     conn.execute("COMMIT").unwrap();
     assert_eq!(
-        query_i64(&conn, "SELECT length(x) FROM t WHERE id = 2"),
+        query_i64(&conn, "SELECT length(x) FROM t WHERE id = 500"),
         1000
     );
     assert_eq!(query_i64(&conn, "SELECT length(x) FROM t WHERE id = 3"), 20);
+
+    // A cache flush inside a savepoint writes the leaf of rows 2 and 3 over
+    // its frame from before the savepoint. `ROLLBACK TO` must restore the leaf
+    // from the subjournal, not from that frame, and the commit must compute
+    // the stale checksums again from that frame on.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("UPDATE t SET x = zeroblob(30) WHERE id = 3")
+        .unwrap();
+    for c in conn.cacheflush().unwrap() {
+        db.io.wait_for_completion(c).unwrap();
+    }
+    conn.execute("SAVEPOINT overwrite_sp").unwrap();
+    let overwrite_frame = wal.get_max_frame();
+    conn.execute("UPDATE t SET x = zeroblob(10) WHERE id = 2")
+        .unwrap();
+    for c in conn.cacheflush().unwrap() {
+        db.io.wait_for_completion(c).unwrap();
+    }
+    assert_eq!(
+        wal.get_max_frame(),
+        overwrite_frame,
+        "the flush must write over the frame of the leaf"
+    );
+    conn.execute("ROLLBACK TO overwrite_sp").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        query_i64(&conn, "SELECT length(x) FROM t WHERE id = 2"),
+        1000
+    );
+    assert_eq!(query_i64(&conn, "SELECT length(x) FROM t WHERE id = 3"), 30);
 
     // Recovery reads the checksum chain of the WAL, and the frames after a
     // rewind chain from the checksum that the rewind restored. Copy the files
