@@ -1077,6 +1077,24 @@ impl AccessMethodSearch<'_, '_> {
                     .index
                     .as_ref()
                     .expect("an IN prefix requires an index");
+                // A short covering scan can check the list for less than it
+                // costs to build the temporary index, even with duplicates.
+                if let AccessMethodParams::BTreeTable {
+                    index: Some(current),
+                    ..
+                } = &best.params
+                {
+                    let filter_cost = self.input_cardinality
+                        * best.estimated_rows_per_outer_row
+                        * rhs.len() as f64
+                        * ctx.params.cpu_cost_per_where_step;
+                    if filter_cost <= build_cost.0
+                        && Arc::ptr_eq(current, index)
+                        && self.rhs_table.index_is_covering(index)
+                    {
+                        continue;
+                    }
+                }
                 prefix.clear();
                 fill_usable_constraints_for_lhs_mask(
                     constraints,
@@ -1089,10 +1107,18 @@ impl AccessMethodSearch<'_, '_> {
                     continue;
                 }
                 prefix.truncate(column_pos);
+                // Count distinct values only for a viable plan. All compatible
+                // indexes and join orders for this list share the estimate.
                 let column = &index.columns[column_pos];
                 let column_affinity =
                     self.rhs_table.columns()[column.pos_in_table].comparison_affinity();
-                let probes = rhs.len().max(1) as f64;
+                let probes = *candidate.probes.get_or_init(|| {
+                    super::constraints::estimate_distinct_in_values(
+                        rhs,
+                        column_affinity,
+                        &column.collation,
+                    )
+                });
                 if prefix.iter().any(|r| {
                     constraints[r.eq.as_ref().unwrap().constraint_pos].constraining_expr_is_volatile
                 }) {

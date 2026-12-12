@@ -333,6 +333,7 @@ pub(super) struct PrefixedIn {
     pub constraint_pos: usize,
     /// Each pair identifies an index candidate and the position of the IN column.
     pub indexes: SmallVec<[(usize, usize); 1]>,
+    pub probes: std::cell::OnceCell<f64>,
     pub build_cost: super::cost::Cost,
 }
 
@@ -1356,6 +1357,7 @@ fn collect_prefixed_in_lists(
             cs.prefixed_in.push(PrefixedIn {
                 constraint_pos,
                 indexes,
+                probes: std::cell::OnceCell::new(),
                 build_cost: super::cost::estimate_ephemeral_index_build_cost(
                     rhs.len() as f64,
                     params,
@@ -1363,6 +1365,45 @@ fn collect_prefixed_in_lists(
             });
         }
     }
+}
+
+/// Estimate the number of non-NULL probes. Only the temporary index removes
+/// duplicates at execution time. Parameters and expressions can all differ.
+pub(super) fn estimate_distinct_in_values(
+    rhs: &[Box<ast::Expr>],
+    affinity: Affinity,
+    collation: &CollationSeq,
+) -> f64 {
+    use crate::types::AsValueRef;
+    use std::hash::Hasher;
+
+    if !collation.can_hash() || matches!(collation, CollationSeq::Type(_)) {
+        return rhs.len().max(1) as f64;
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut unknown = 0;
+    for item in rhs {
+        let value = match item.as_ref() {
+            ast::Expr::Literal(ast::Literal::Null) => continue,
+            ast::Expr::Literal(literal) if !literal.varies_between_statements() => {
+                crate::translate::alter::literal_default_value(literal).ok()
+            }
+            ast::Expr::Unary(_, _) => crate::util::parse_signed_number(item).ok(),
+            _ => None,
+        };
+        let Some(value) = value else {
+            unknown += 1;
+            continue;
+        };
+        let converted = affinity.convert_for_compare(&value);
+        let key = converted
+            .as_ref()
+            .map_or(value.as_value_ref(), AsValueRef::as_value_ref);
+        let mut hasher = rustc_hash::FxHasher::default();
+        collation.hash_value(key, &mut hasher);
+        seen.insert(hasher.finish());
+    }
+    (seen.len() + unknown).max(1) as f64
 }
 
 /// The position of the column and whether it is the rowid, for the left

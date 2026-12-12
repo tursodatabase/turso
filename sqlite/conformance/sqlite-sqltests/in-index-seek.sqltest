@@ -1498,3 +1498,39 @@ test in-key-desc-conflict-order {
 expect {
     2
 }
+
+@skip-if sqlite "Turso chooses between a prefix scan and repeated seeks using its own cost estimates"
+test in-key-probe-cost {
+    CREATE TABLE t(a INT, b INT, c INT);
+    CREATE INDEX abc ON t(a, b, c);
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('t', 'abc', '100000 20 1 1');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE a = 1 AND b IN (1,2,3,4,5,6,7,8,9,10);
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE a = 1 AND b IN (1,'01',1.0,NULL,1,1,1,1,1,1);
+    UPDATE sqlite_stat1 SET stat = '10000 1000 1000 1';
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t
+      WHERE a = 1 AND b IN (1,2) AND rowid IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20);
+}
+expect {
+    1|0|0|SEARCH t USING COVERING INDEX abc (a=?)
+    1|0|0|SEARCH t USING COVERING INDEX abc (a=? AND b=?)
+    1|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+@skip-if sqlite "Check the cost of building an IN list for a small prefix"
+test in-key-small-prefix-scan {
+    CREATE TABLE u(a INTEGER, b INTEGER, PRIMARY KEY(a, b));
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('u', 'sqlite_autoindex_u_1', '3000 3 1');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM u WHERE a=1 AND b IN (0,1,2);
+    EXPLAIN QUERY PLAN SELECT count(*) FROM u WHERE a=1 AND b IN (0,0,0,0,0,0,0,0,0,0);
+}
+expect {
+    1|0|0|SEARCH u USING COVERING INDEX sqlite_autoindex_u_1 (a=?)
+    1|0|0|SEARCH u USING COVERING INDEX sqlite_autoindex_u_1 (a=?)
+}
