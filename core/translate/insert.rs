@@ -2405,20 +2405,14 @@ fn bind_insert(
                 .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
-            // Resolve Expr::Default in all VALUES rows before any compilation.
-            if let OneSelect::Values(values_expr) = &mut select.body.select {
-                for row in values_expr.iter_mut() {
-                    resolve_defaults_in_row(row, table, columns, resolver)?;
-                }
-            }
-            for compound in select.body.compounds.iter_mut() {
-                if let OneSelect::Values(values_expr) = &mut compound.select {
+            if select.body.compounds.is_empty() {
+                // DEFAULT is a value only in a VALUES list that is the source
+                // itself. In a compound SELECT it stays, and binding refuses it.
+                if let OneSelect::Values(values_expr) = &mut select.body.select {
                     for row in values_expr.iter_mut() {
                         resolve_defaults_in_row(row, table, columns, resolver)?;
                     }
                 }
-            }
-            if select.body.compounds.is_empty() {
                 match &mut select.body.select {
                     // TODO see how to avoid clone
                     OneSelect::Values(values_expr) if values_expr.len() <= 1 => {

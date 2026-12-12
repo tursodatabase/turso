@@ -3349,3 +3349,13 @@ test bytea-array-literal-elements-print-as-hex {
 expect {
     {"\\\\x6162","\\\\x63"}|{"\\\\x"}|{NULL,"\\\\x612262"}
 }
+
+test values-of-numerics-alone {
+    VALUES (1.5);
+    VALUES (1), (1.5);
+}
+expect {
+    1.5
+    1
+    1.5
+}

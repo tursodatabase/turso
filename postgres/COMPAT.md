@@ -508,6 +508,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | MERGE | ❌ Not supported | |
 | MERGE ... RETURNING | ❌ Not supported | |
 | Multirow VALUES | ✅ Supported | In INSERT and as standalone VALUES lists |
+| VALUES list in UNION, INTERSECT and EXCEPT | 🟡 Partial | The VALUES list takes the common type of the set operation. Rejected with `0A000` when a column of the list has only string literals, NULLs or parameters: PostgreSQL gives such a column the type text. Cast a value of the column, such as `'a'::text` |
 | ORDER BY / LIMIT on a standalone VALUES list | ❌ Not supported | Rejected: "ORDER BY clause is not allowed with VALUES clause" |
 | Non-decimal integer literals | ✅ Supported | `0x`, `0o`, `0b` |
 | ORDER BY NULLS FIRST/LAST | ✅ Supported | Honored in SELECT, window, and compound SELECT ORDER BY; without it, NULLs sort last for ASC and first for DESC, as in PostgreSQL |

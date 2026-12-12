@@ -2828,30 +2828,11 @@ impl PostgreSQLTranslator {
         }
 
         // VALUES clause: standalone VALUES (1,'a'), (2,'b') ...
-        if !select.values_lists.is_empty() && select.target_list.is_empty() {
-            let mut rows = Vec::new();
-            for row_node in &select.values_lists {
-                let Some(pg_query::protobuf::node::Node::List(list)) = &row_node.node else {
-                    return Err(ParseError::internal_error(
-                        "VALUES: expected list node".to_string(),
-                    ));
-                };
-                let mut exprs = Vec::new();
-                for item in &list.items {
-                    exprs.push(Box::new(self.translate_expr(item)?));
-                }
-                rows.push(exprs);
-            }
-
-            let expected_len = rows[0].len();
-            if rows.iter().any(|row| row.len() != expected_len) {
-                return Err(ParseError::syntax_error(
-                    "VALUES lists must all be the same length",
-                ));
-            }
-
+        if is_values(select) {
             let body = ast::SelectBody {
-                select: ast::OneSelect::Values(rows),
+                select: ast::OneSelect::Values(
+                    self.translate_values(&select.values_lists, false)?.0,
+                ),
                 compounds: vec![],
             };
             let order_by = self.translate_select_order_by(&select.sort_clause)?;
@@ -3075,6 +3056,13 @@ impl PostgreSQLTranslator {
         if !select.locking_clause.is_empty() {
             return Err(ParseError::not_supported(
                 "SELECT ... FOR UPDATE / FOR SHARE",
+            ));
+        }
+
+        if is_values(select) {
+            refuse_untyped_values_column(select)?;
+            return Ok(ast::OneSelect::Values(
+                self.translate_values(&select.values_lists, false)?.0,
             ));
         }
 
@@ -12272,6 +12260,48 @@ fn reject_positions_in_empty_select_list(
 fn is_set_operation(stmt: &pg_query::protobuf::SelectStmt) -> bool {
     use pg_query::protobuf::SetOperation;
     !matches!(stmt.op(), SetOperation::SetopNone | SetOperation::Undefined)
+}
+
+/// Whether `stmt` is a VALUES list and not a SELECT.
+fn is_values(stmt: &pg_query::protobuf::SelectStmt) -> bool {
+    !stmt.values_lists.is_empty() && stmt.target_list.is_empty()
+}
+
+/// Refuses a VALUES list that is an input of a set operation when a column of
+/// it has only string literals, NULLs and parameters.
+// FIXME(pg-catalog): PostgreSQL gives such a column the type text before the
+// set operation reads it (select_common_type). The engine reads the values
+// as untyped inputs of the set operation. An expression tree that carries
+// PostgreSQL types replaces this refusal.
+fn refuse_untyped_values_column(stmt: &pg_query::protobuf::SelectStmt) -> Result<(), ParseError> {
+    use pg_query::protobuf::node::Node;
+    let rows: Vec<&[pg_query::protobuf::Node]> = stmt
+        .values_lists
+        .iter()
+        .filter_map(|row| match &row.node {
+            Some(Node::List(list)) => Some(list.items.as_slice()),
+            _ => None,
+        })
+        .collect();
+    fn is_untyped(value: &pg_query::protobuf::Node) -> bool {
+        match &value.node {
+            Some(Node::ParamRef(_)) => true,
+            Some(Node::CollateClause(collate)) => collate.arg.as_deref().is_some_and(is_untyped),
+            _ => is_untyped_literal(value),
+        }
+    }
+    let columns = rows.first().map_or(0, |row| row.len());
+    let has_untyped_column = (0..columns).any(|column| {
+        rows.iter()
+            .all(|row| row.get(column).is_some_and(is_untyped))
+    });
+    if has_untyped_column {
+        return Err(ParseError::not_supported(
+            "a VALUES list in a set operation with a column of only string literals, NULLs or parameters",
+        )
+        .with_hint("Cast a value of the column to its type, such as 'a'::text."));
+    }
+    Ok(())
 }
 
 fn has_own_select_clauses(stmt: &pg_query::protobuf::SelectStmt) -> bool {
