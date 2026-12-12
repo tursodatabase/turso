@@ -1,0 +1,114 @@
+# Known tursopg gaps against PostgreSQL: numeric values
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current wrong answer. When tursopg
+# gives the PostgreSQL answer, the tursopg run fails with "gap fixed": then
+# delete only `@compat-gap` and the `expect @tursopg` block, and keep the
+# test. A test without `@compat-gap` matches PostgreSQL and guards against
+# regressions.
+
+@database :memory:
+
+setup n_int_primary_key {
+    CREATE TABLE n (id int PRIMARY KEY);
+    INSERT INTO n VALUES (1), (2);
+}
+
+setup n_bigint_primary_key {
+    CREATE TABLE n (id bigint PRIMARY KEY);
+    INSERT INTO n VALUES (1), (2);
+}
+
+# PostgreSQL compares an integer with a numeric value as numeric, so 1 = 1.0.
+# tursopg matches no row when the integer is a primary key, so an UPDATE or a
+# DELETE by id does nothing without an error.
+@compat-gap "operator:int4 = numeric"
+@setup n_int_primary_key
+test int-primary-key-equals-numeric {
+    SELECT count(*) FROM n WHERE id = 1.0;
+}
+expect {
+    1
+}
+expect @tursopg {
+    0
+}
+
+@compat-gap "operator:int4 >= numeric"
+@setup n_int_primary_key
+test int-primary-key-greater-or-equal-numeric {
+    SELECT count(*) FROM n WHERE id >= 1.0;
+}
+expect {
+    2
+}
+expect @tursopg {
+    0
+}
+
+@compat-gap "operator:int8 = numeric"
+@setup n_bigint_primary_key
+test bigint-primary-key-equals-numeric {
+    SELECT count(*) FROM n WHERE id = 2.0;
+}
+expect {
+    1
+}
+expect @tursopg {
+    0
+}
+
+@compat-gap "operator:int4 = numeric"
+@setup n_int_primary_key
+test delete-by-int-primary-key-equals-numeric {
+    DELETE FROM n WHERE id = 2.0;
+    SELECT id FROM n ORDER BY id;
+}
+expect {
+    1
+}
+expect @tursopg {
+    1
+    2
+}
+
+# Without an index on the column, tursopg gets it right.
+test int-column-without-index-equals-numeric {
+    CREATE TABLE u (id int);
+    INSERT INTO u VALUES (1), (2);
+    SELECT count(*) FROM u WHERE id = 1.0;
+}
+expect {
+    1
+}
+
+# PostgreSQL's sqrt(numeric) and ln(numeric) return numeric. tursopg refuses to
+# store their result in a numeric column.
+@compat-gap "function:sqrt"
+test sqrt-of-numeric-stored-in-numeric-column {
+    CREATE TABLE m (v numeric);
+    INSERT INTO m SELECT sqrt(2::numeric);
+    SELECT v FROM m;
+}
+expect {
+    1.414213562373095
+}
+@sqlstate 23000
+expect @tursopg error {
+    cannot store REAL value as type numeric \(BASE BLOB\)
+}
+
+@compat-gap "function:ln"
+test ln-of-numeric-stored-in-numeric-column {
+    CREATE TABLE m (v numeric);
+    INSERT INTO m SELECT ln(10::numeric);
+    SELECT v FROM m;
+}
+expect {
+    2.3025850929940457
+}
+@sqlstate 23000
+expect @tursopg error {
+    cannot store REAL value as type numeric \(BASE BLOB\)
+}
