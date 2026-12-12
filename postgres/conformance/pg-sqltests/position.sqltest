@@ -1,30 +1,88 @@
-# POSITION(needle IN haystack) is the call of `position` with the haystack first,
-# which has a row of pg_proc for text, bytea and bit strings. The expected rows
-# are PostgreSQL 18's.
+# POSITION(a IN b) is the function position(b, a) of pg_proc: textpos for text
+# and byteapos for bytea. The expected values are from PostgreSQL 18.
 
 @database :memory:
 
 test position-in-text {
-    SELECT position('b' IN 'abc'), position('z' IN 'abc'), position('' IN 'abc');
+    SELECT position('b' IN 'abc'), position('a' IN 'abc'), position('z' IN 'abc');
 }
 expect {
-    2|0|1
+    2|1|0
+}
+
+test position-counts-characters-not-bytes {
+    SELECT position('é' IN 'aéb'), position('b' IN 'aéb');
+}
+expect {
+    2|3
+}
+
+test position-finds-the-first-match {
+    SELECT position('xx' IN 'axxxb');
+}
+expect {
+    2
+}
+
+test position-of-an-empty-string-is-one {
+    SELECT position('' IN 'abc'), position('' IN '');
+}
+expect {
+    1|1
+}
+
+test position-of-a-longer-string-is-zero {
+    SELECT position('abc' IN 'ab');
+}
+expect {
+    0
+}
+
+test position-in-varchar {
+    SELECT position('b'::text IN 'abc'::varchar);
+}
+expect {
+    2
 }
 
 test position-in-bytea {
-    SELECT position('\x01'::bytea IN '\x0001'::bytea);
+    SELECT position('b'::bytea IN 'abc'::bytea);
 }
 expect {
     2
 }
 
-test position-in-a-bytea-column {
-    CREATE TABLE t (b bytea, needle bytea);
-    INSERT INTO t VALUES ('\x0001', '\x01');
-    SELECT position(needle IN b) FROM t;
+test position-in-bytea-counts-bytes {
+    SELECT position('c'::bytea IN '\x616263'::bytea), position('\x'::bytea IN 'abc'::bytea), position('abcd'::bytea IN 'abc'::bytea);
 }
 expect {
-    2
+    3|1|0
+}
+
+test position-with-null-is-null {
+    SELECT position(NULL::text IN 'a') IS NULL, position('a'::bytea IN NULL::bytea) IS NULL;
+}
+expect {
+    t|t
+}
+
+test position-of-bytea-in-text-is-refused {
+    SELECT position('b'::bytea IN 'abc'::text);
+}
+@sqlstate 42883
+expect error {}
+
+test position-of-integers-is-refused {
+    SELECT position(1 IN 2);
+}
+@sqlstate 42883
+expect error {}
+
+test position-can-be-called-as-a-function {
+    SELECT pg_catalog.position('abc', 'b'), pg_catalog.position('abc'::bytea, 'c'::bytea);
+}
+expect {
+    2|3
 }
 
 test position-of-an-interval-is-refused {

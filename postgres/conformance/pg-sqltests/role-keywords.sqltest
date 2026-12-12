@@ -157,11 +157,11 @@ test keyword-inside-an-expression-is-shown-as-the-keyword {
         d text,
         CHECK (d <> (session_user || 'x'))
     );
-    SELECT pg_get_expr(adbin, adrelid) ~ 'CURRENT_USER', position('`' in pg_get_expr(adbin, adrelid))
+    SELECT pg_get_expr(adbin, adrelid) ~ 'CURRENT_USER', position('`' in pg_get_expr(adbin, adrelid)::text)
     FROM pg_attrdef WHERE adrelid = 'shown'::regclass;
-    SELECT pg_get_constraintdef(oid) ~ 'SESSION_USER', position('`' in pg_get_constraintdef(oid))
+    SELECT pg_get_constraintdef(oid) ~ 'SESSION_USER', position('`' in pg_get_constraintdef(oid)::text)
     FROM pg_constraint WHERE conrelid = 'shown'::regclass;
-    SELECT column_default ~ 'CURRENT_USER', position('`' in column_default)
+    SELECT column_default ~ 'CURRENT_USER', position('`' in column_default::text)
     FROM information_schema.columns WHERE table_name = 'shown' AND column_name = 'a';
 }
 expect {
