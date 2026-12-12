@@ -14,28 +14,14 @@ const DEEPEST_ARITHMETIC: usize = 49;
 /// depth up to the limit must give a result.
 #[test]
 fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
-    std::thread::Builder::new()
-        .stack_size(WORKER_STACK)
-        .spawn(|| {
-            let db = Database::open(
-                Arc::new(MemoryIO::new()),
-                ":memory:",
-                OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default())),
-            )
-            .unwrap();
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
-            for depth in 1..=DEEPEST_ARITHMETIC {
-                let sql = format!("SELECT {}1{}", "1+(".repeat(depth), ")".repeat(depth));
-                if let Err(err) = conn.execute(&sql) {
-                    panic!("depth {depth}: {err}");
-                }
+    on_worker_stack(|conn| {
+        for depth in 1..=DEEPEST_ARITHMETIC {
+            let sql = format!("SELECT {}1{}", "1+(".repeat(depth), ")".repeat(depth));
+            if let Err(err) = conn.execute(&sql) {
+                panic!("depth {depth}: {err}");
             }
-        })
-        .expect("failed to spawn worker thread")
-        .join()
-        .expect("worker thread panicked");
+        }
+    });
 }
 
 /// pg_query gives the parse tree to the translator as a Protobuf message, and
@@ -43,14 +29,45 @@ fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
 /// subquery is about six messages, so 16 nested subqueries failed with
 /// "recursion limit reached". PostgreSQL accepts more than 1000.
 ///
-/// When pg_query fails, the PostgreSQL dialect parses the statement again
-/// with the SQLite parser. The innermost value is `1::bigint`, which only the
+/// Some PostgreSQL errors cause a retry with the SQLite parser.
+/// The innermost value is `1::bigint`, which only the
 /// PostgreSQL parser accepts, so the statement runs only if pg_query parses it.
 #[test]
 fn nested_scalar_subqueries_64_deep_run_through_the_postgresql_parser() {
+    on_worker_stack(|conn| {
+        for depth in [16, 64] {
+            let sql = format!(
+                "SELECT {}1::bigint{}",
+                "(SELECT ".repeat(depth),
+                ")".repeat(depth)
+            );
+            if let Err(err) = conn.execute(&sql) {
+                panic!("depth {depth}: {err}");
+            }
+        }
+    });
+}
+
+/// A depth error from either parsing or translation must stop the statement.
+/// Retrying it with the SQLite parser can overflow the worker stack.
+#[test]
+fn depth_errors_stop_before_sqlite_fallback() {
+    on_worker_stack(|conn| {
+        for depth in [100, 1000, 10_000] {
+            let sql = format!("SELECT {}1{}", "(SELECT ".repeat(depth), ")".repeat(depth));
+            let error = conn.execute(&sql).unwrap_err();
+            let report = turso_pg::ErrorReport::from(&error);
+            assert_eq!(report.sqlstate, "54001", "depth {depth}: {error}");
+            assert_eq!(report.message, "stack depth limit exceeded");
+            conn.execute("SELECT 1::bigint").unwrap();
+        }
+    });
+}
+
+fn on_worker_stack(test: impl FnOnce(&Arc<turso_core::Connection>) + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(WORKER_STACK)
-        .spawn(|| {
+        .spawn(move || {
             let db = Database::open(
                 Arc::new(MemoryIO::new()),
                 ":memory:",
@@ -60,16 +77,7 @@ fn nested_scalar_subqueries_64_deep_run_through_the_postgresql_parser() {
             let conn = db
                 .connect(ConnectOpts::new(SessionRole::Superuser))
                 .unwrap();
-            for depth in [16, 64] {
-                let sql = format!(
-                    "SELECT {}1::bigint{}",
-                    "(SELECT ".repeat(depth),
-                    ")".repeat(depth)
-                );
-                if let Err(err) = conn.execute(&sql) {
-                    panic!("depth {depth}: {err}");
-                }
-            }
+            test(&conn);
         })
         .expect("failed to spawn worker thread")
         .join()
