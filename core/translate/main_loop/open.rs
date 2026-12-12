@@ -676,7 +676,7 @@ pub(super) fn emit_table_read_start(
                         }
                     }
                 }
-                Search::InSeek { index, source } => {
+                Search::InSeek { index, source, .. } => {
                     let meta = emit_in_seek_start(
                         program,
                         table_references,

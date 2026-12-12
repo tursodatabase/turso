@@ -187,13 +187,12 @@ impl Display for SelectPlan {
                             )?;
                         }
                         Search::InSeek {
-                            index: Some(index), ..
+                            index: Some(index),
+                            prefix,
+                            ..
                         } => {
-                            let constraint = if let Some(col) = index.columns.first() {
-                                format!(" ({}=?)", col.name)
-                            } else {
-                                String::new()
-                            };
+                            let constraint =
+                                in_seek_constraint_annotation(index, prefix.as_deref());
                             let covering = if reference.utilizes_covering_index() {
                                 "COVERING "
                             } else {
@@ -304,13 +303,11 @@ impl Display for DeletePlan {
                         )?;
                     }
                     Search::InSeek {
-                        index: Some(index), ..
+                        index: Some(index),
+                        prefix,
+                        ..
                     } => {
-                        let constraint = if let Some(col) = index.columns.first() {
-                            format!(" ({}=?)", col.name)
-                        } else {
-                            String::new()
-                        };
+                        let constraint = in_seek_constraint_annotation(index, prefix.as_deref());
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
@@ -429,13 +426,11 @@ impl fmt::Display for UpdatePlan {
                         )?;
                     }
                     Search::InSeek {
-                        index: Some(index), ..
+                        index: Some(index),
+                        prefix,
+                        ..
                     } => {
-                        let constraint = if let Some(col) = index.columns.first() {
-                            format!(" ({}=?)", col.name)
-                        } else {
-                            String::new()
-                        };
+                        let constraint = in_seek_constraint_annotation(index, prefix.as_deref());
                         writeln!(
                             f,
                             "{}SEARCH {} USING INDEX {}{constraint}",
@@ -472,6 +467,11 @@ impl fmt::Display for UpdatePlan {
 
         Ok(())
     }
+}
+
+fn in_seek_constraint_annotation(index: &crate::schema::Index, prefix: Option<&SeekDef>) -> String {
+    let parts = super::eqp::in_seek_constraint_parts(index, prefix);
+    format!(" ({})", parts.join(" AND "))
 }
 
 fn write_multi_index_scan(

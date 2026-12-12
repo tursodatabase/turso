@@ -3355,12 +3355,31 @@ fn operation_for_unmatched_right_rows(
         }
         AccessMethodParams::InSeek {
             index,
+            prefix,
             affinity,
             where_term_idx,
         } => {
             let source = in_seek_source(&original_where_clause[where_term_idx].expr, affinity)?;
+            mark_seek_constraints_consumed(
+                &table_constraints.constraints,
+                &prefix,
+                where_clause_for_unmatched_rows,
+                false,
+                false,
+            );
+            let prefix = in_seek_prefix(
+                &table_constraints.constraints,
+                &prefix,
+                original_where_clause,
+                table_references,
+                resolver,
+            )?;
             where_clause_for_unmatched_rows[where_term_idx].consumed = true;
-            Ok(Operation::Search(Search::InSeek { index, source }))
+            Ok(Operation::Search(Search::InSeek {
+                index,
+                source,
+                prefix,
+            }))
         }
         AccessMethodParams::MultiIndexScan {
             branches,
@@ -3802,6 +3821,7 @@ fn apply_table_access_plan(
             }
             AccessMethodParams::InSeek {
                 index,
+                prefix,
                 affinity,
                 where_term_idx,
             } => {
@@ -3818,10 +3838,26 @@ fn apply_table_access_plan(
                         is_outer_join,
                     );
                 }
+                let constraints = &constraints_per_table[table_idx].constraints;
+                mark_seek_constraints_consumed(
+                    constraints,
+                    prefix,
+                    where_clause,
+                    is_outer_join,
+                    hash_join_build_only_tables.get(table_idx),
+                );
+                let prefix = in_seek_prefix(
+                    constraints,
+                    prefix,
+                    where_clause,
+                    table_references,
+                    resolver,
+                )?;
                 where_clause[*where_term_idx].consumed = true;
                 table_references.joined_tables_mut()[table_idx].op =
                     Operation::Search(Search::InSeek {
                         index: index.clone(),
+                        prefix,
                         source,
                     });
             }
@@ -4028,6 +4064,26 @@ fn btree_search_operation(
             Some(resolver),
         )?,
     }))
+}
+
+fn in_seek_prefix(
+    constraints: &[Constraint],
+    prefix: &[RangeConstraintRef],
+    where_clause: &[WhereTerm],
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> Result<Option<Box<SeekDef>>> {
+    if prefix.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(build_seek_def_from_constraints(
+        constraints,
+        prefix,
+        IterationDirection::Forwards,
+        where_clause,
+        Some(table_references),
+        Some(resolver),
+    )?)))
 }
 
 fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {

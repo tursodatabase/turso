@@ -145,6 +145,7 @@ pub enum AccessMethodParams {
     /// IN-list driven index seek.
     InSeek {
         index: Option<Arc<Index>>,
+        prefix: Vec<RangeConstraintRef>,
         affinity: Affinity,
         where_term_idx: usize,
     },
@@ -743,6 +744,7 @@ impl AccessMethodSearch<'_, '_> {
                 consumed_where_terms: iter::once(chosen.constraint_idx).try_collect()?,
                 params: AccessMethodParams::InSeek {
                     index: chosen.index,
+                    prefix: Vec::new(),
                     affinity: chosen.affinity,
                     where_term_idx: chosen.constraint_idx,
                 },
