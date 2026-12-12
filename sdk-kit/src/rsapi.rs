@@ -403,6 +403,7 @@ impl TursoDatabaseConfig {
                 "multiprocess_wal" => opts.with_multiprocess_wal(true),
                 "without_rowid" => opts.with_without_rowid(true),
                 "mvcc_passive_checkpoint" => opts.with_experimental_mvcc_passive_checkpoint(true),
+                "mvcc_replication" => opts.with_mvcc_replication(true),
                 // "strict" and "generated_columns" are always enabled, kept for backwards compatibility
                 _ => opts,
             };
@@ -1094,6 +1095,11 @@ impl TursoDatabase {
     /// creates database connection
     /// database must be already opened with [Self::open] method
     pub fn connect(&self) -> Result<Arc<TursoConnection>, TursoError> {
+        Ok(TursoConnection::new(&self.config, self.connect_core()?))
+    }
+
+    /// Open a fresh embedded connection with this database's page codec or encryption key.
+    pub fn connect_core(&self) -> Result<Arc<Connection>, TursoError> {
         let inner_db = self.db.lock().unwrap();
         let Some(db) = inner_db.as_ref() else {
             return Err(TursoError::Misuse(
@@ -1118,7 +1124,7 @@ impl TursoDatabase {
             )?
         };
 
-        Ok(TursoConnection::new(&self.config, connection))
+        Ok(connection)
     }
 
     /// helper method to get C raw container with TursoDatabase instance
@@ -2141,6 +2147,10 @@ mod tests {
         assert!(opts.enable_attach);
         assert!(opts.enable_multiprocess_wal);
         assert!(opts.enable_without_rowid);
+        assert_eq!(
+            config_with_features(Some("mvcc_replication")).database_opts(),
+            turso_core::DatabaseOpts::new().with_mvcc_replication(true)
+        );
 
         // Whitespace is trimmed; `strict`, `generated_columns` and unknown names are ignored.
         let opts = config_with_features(Some(" views , strict , unknown_one ")).database_opts();
@@ -2185,6 +2195,10 @@ mod tests {
 
         {
             let db = open_database_with_page_codec(db_path, codec);
+            db.connect_core()
+                .unwrap()
+                .execute("SELECT value FROM test")
+                .unwrap();
             let conn = db.connect().unwrap();
 
             let mut stmt = conn

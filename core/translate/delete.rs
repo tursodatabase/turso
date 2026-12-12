@@ -37,7 +37,7 @@ fn validate_delete(
     connection: &Arc<crate::Connection>,
 ) -> Result<Arc<Table>> {
     // Check if this is a system table that should be protected from direct writes
-    if !connection.is_nested_stmt()
+    if !connection.can_modify_internal_table(tbl_name)
         && !connection.is_mvcc_bootstrap_connection()
         && !crate::schema::allow_user_dml(tbl_name)
     {

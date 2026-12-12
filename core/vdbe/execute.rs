@@ -19621,6 +19621,14 @@ fn op_journal_mode_inner(
                     return Err(LimboError::ReadOnly.into());
                 }
 
+                if connection.db.opts.enable_mvcc_replication
+                    && new_mode != journal_mode::JournalMode::Mvcc
+                {
+                    return Err(LimboError::InvalidArgument(
+                        "cannot change journal mode while this database is open for MVCC replication".into(),
+                    ).into());
+                }
+
                 // CDC capture is connection-level state that feeds off the
                 // current journal mode's write path. Changing the mode while
                 // capture is active silently stops capture while the capture
@@ -20295,7 +20303,6 @@ fn op_vacuum_into_inner(
                     source_custom_types,
                     target_mvcc_enabled: source_db.mvcc_enabled(),
                     target_auto_vacuum_mode: source_auto_vacuum_mode,
-                    copy_mvcc_metadata_table: false,
                 };
 
                 vacuum_state._output_db = Some(output_db);

@@ -64,7 +64,7 @@ fn validate(
 ) -> Result<()> {
     // Only the engine's own statements, which run nested, may alter a system
     // table, as a frontend does to add a column to its catalog table.
-    if !connection.is_nested_stmt()
+    if !connection.can_modify_internal_table(table_name)
         && !connection.is_mvcc_bootstrap_connection()
         && crate::schema::is_system_table(table_name)
     {

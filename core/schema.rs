@@ -1138,12 +1138,34 @@ pub fn is_materialized_view_state_table(table_name: &str) -> bool {
     .any(|prefix| table_name.starts_with(prefix))
 }
 
-pub fn allow_user_dml(table_name: &str) -> bool {
-    const NAMES: [&str; 2] = [SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT];
-    !(NAMES.iter().any(|n| n.eq_ignore_ascii_case(table_name))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableWriteAccess {
+    User,
+    /// Nested statements may maintain these internal tables.
+    Nested,
+    /// Even a nested statement needs an explicit engine write to change these tables.
+    EngineOnly,
+}
+
+pub(crate) fn table_write_access(table_name: &str) -> TableWriteAccess {
+    if table_name.eq_ignore_ascii_case(crate::mvcc::database::MVCC_META_TABLE_NAME) {
+        return TableWriteAccess::EngineOnly;
+    }
+    if [SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(table_name))
         || table_name
             .get(..TURSO_INTERNAL_PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TURSO_INTERNAL_PREFIX)))
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(TURSO_INTERNAL_PREFIX))
+    {
+        TableWriteAccess::Nested
+    } else {
+        TableWriteAccess::User
+    }
+}
+
+pub fn allow_user_dml(table_name: &str) -> bool {
+    table_write_access(table_name) == TableWriteAccess::User
 }
 
 // Sequence persistence design

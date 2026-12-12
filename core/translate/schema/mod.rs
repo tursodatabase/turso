@@ -2408,7 +2408,7 @@ fn validate_drop_table(
     tbl_name: &str,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    if !connection.is_nested_stmt()
+    if !connection.can_modify_internal_table(tbl_name)
         && crate::schema::is_system_table(tbl_name)
         // special case, allow dropping `sqlite_stat1`
         && !tbl_name.eq_ignore_ascii_case(STATS_TABLE)

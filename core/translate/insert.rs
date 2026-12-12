@@ -21,7 +21,7 @@ use crate::{
     error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
     schema::{
         self, BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, ResolvedFkRef,
-        Table, SQLITE_SEQUENCE_TABLE_NAME,
+        Table, TableWriteAccess, SQLITE_SEQUENCE_TABLE_NAME,
     },
     sync::Arc,
     translate::{
@@ -81,16 +81,24 @@ use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use turso_macros::turso_assert;
 
+pub(super) fn is_engine_metadata_insert(
+    origin: crate::statement::StatementOrigin,
+    table_name: &str,
+) -> bool {
+    origin == crate::statement::StatementOrigin::EngineSchemaWrite
+        && schema::table_write_access(table_name) == TableWriteAccess::EngineOnly
+}
+
 /// Validate anything with this insert statement that should throw an early parse error
 fn validate(
     table_name: &str,
     resolver: &Resolver,
-    _table: &Table,
     namespace: NamespaceRef,
     conn: &Arc<Connection>,
 ) -> Result<()> {
     // Check if this is a system table that should be protected from direct writes
-    if !conn.is_nested_stmt()
+    if resolver.origin != crate::statement::StatementOrigin::EngineSchemaWrite
+        && !conn.can_modify_internal_table(table_name)
         && !conn.is_mvcc_bootstrap_connection()
         && !crate::schema::allow_user_dml(table_name)
     {
@@ -297,7 +305,7 @@ pub fn translate_insert(
     if program.trigger.is_some() && table.virtual_table().is_some() {
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
-    validate(table_name.as_str(), resolver, &table, namespace, connection)?;
+    validate(table_name.as_str(), resolver, namespace, connection)?;
     let lowercase_name = table.legacy_name_ref();
     roles::check_write_privileges(
         resolver,
@@ -1031,7 +1039,10 @@ pub fn translate_insert(
 
     resolver.register_columns.clear();
 
-    let mut insert_flags = InsertFlags::new().set_last_rowid();
+    let mut insert_flags = InsertFlags::new();
+    if !is_engine_metadata_insert(resolver.origin, btree_table.name.as_str()) {
+        insert_flags = insert_flags.set_last_rowid();
+    }
 
     // For REPLACE (statement-level or constraint-level), we need to force a seek on the
     // insert, as we may have already deleted the conflicting row and the cursor is not

@@ -82,28 +82,35 @@ pub fn open_mv_store(
                 ));
         }
     }
-    let storage: Arc<dyn mvcc::persistent_storage::DurableStorage> =
-        if let Some(storage) = durable_storage {
-            storage
-        } else {
-            let db_path = db_path.as_ref();
-            let log_path = db_path.with_extension("db-log");
-            let string_path = log_path
-                .as_os_str()
-                .to_str()
-                .expect("path should be valid string");
-            let file = io.open_file(string_path, flags, false)?;
-            Arc::new(mvcc::persistent_storage::Storage::new(
-                file,
-                io,
-                encryption_ctx,
-            ))
-        };
+    let (storage, native_storage): (
+        Arc<dyn mvcc::persistent_storage::DurableStorage>,
+        Option<Arc<mvcc::persistent_storage::Storage>>,
+    ) = if let Some(storage) = durable_storage {
+        (storage, None)
+    } else {
+        let db_path = db_path.as_ref();
+        let log_path = db_path.with_extension("db-log");
+        let string_path = log_path
+            .as_os_str()
+            .to_str()
+            .expect("path should be valid string");
+        let file = io.open_file(string_path, flags, false)?;
+        let storage = Arc::new(mvcc::persistent_storage::Storage::new(
+            file,
+            io,
+            encryption_ctx,
+        ));
+        (storage.clone(), Some(storage))
+    };
 
-    Ok(Arc::new(MvStore::new_in(
+    let mut store = MvStore::new_in(
         mvcc::MvccClock::new(),
         storage,
         allocator,
         experimental_mvcc_passive_checkpoint,
-    )?))
+    )?;
+    if let Some(native_storage) = native_storage {
+        store.set_native_storage(native_storage);
+    }
+    Ok(Arc::new(store))
 }

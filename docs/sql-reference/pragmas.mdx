@@ -306,6 +306,8 @@ PRAGMA pragma_list;
 
 Returns or sets the journal mode.
 
+A database opened for native MVCC replication stays in MVCC mode until all handles for that file close. To switch it to WAL, reopen it without the replication option.
+
 ```sql
 PRAGMA journal_mode;
 -- wal

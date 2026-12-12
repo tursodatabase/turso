@@ -231,7 +231,7 @@ fn validate_update(
 ) -> crate::Result<()> {
     // Check if this is a system table that should be protected from direct writes
     if !is_internal_schema_change
-        && !conn.is_nested_stmt()
+        && !conn.can_modify_internal_table(table_name)
         && !conn.is_mvcc_bootstrap_connection()
         && !crate::schema::allow_user_dml(table_name)
     {

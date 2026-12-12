@@ -4795,6 +4795,15 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// per database (via `Database::durable_storage`) for testing or custom durability.
     storage: Arc<dyn crate::mvcc::persistent_storage::DurableStorage>,
 
+    /// The native writer this store opened, if it opened one itself.
+    ///
+    /// Replication exports native frames, so it must use the writer that owns the
+    /// physical log, its append boundary, and its sync completions. A store built
+    /// around an injected `DurableStorage` leaves this `None`, even when the
+    /// injected storage wraps a native writer, because only the opened store knows
+    /// how its wrapper bounds the log.
+    native_storage: Option<Arc<crate::mvcc::persistent_storage::Storage>>,
+
     /// The transaction ID of a transaction that has acquired an exclusive write lock, if any.
     ///
     /// An exclusive MVCC transaction is one that has a write lock on the pager, which means
@@ -5021,6 +5030,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             clock,
             storage,
             exclusive_tx: AtomicU64::new(NO_EXCLUSIVE_TX),
+            native_storage: None,
             commit_coordinator: Arc::new(CommitCoordinator::new()),
             global_header: Arc::new(RwLock::new(None)),
             backfill_floor: Arc::new(RwLock::new(WalPos::ORIGIN)),
@@ -5264,6 +5274,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
+    /// Keep the log generation in place while other connections append frames.
+    pub(super) fn try_begin_replication_read(&self) -> Result<()> {
+        if self.blocking_checkpoint_lock.read() {
+            Ok(())
+        } else {
+            Err(LimboError::Busy)
+        }
+    }
+
     /// Release the MVCC stop-the-world gate acquired by `try_begin_vacuum_gate`.
     pub(crate) fn release_vacuum_gate(&self) {
         self.blocking_checkpoint_lock.unlock();
@@ -5380,6 +5399,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             match st {
                 InitMetadataTableState::Start => {
                     let stmt = connection.prepare_sqlite(format!(
+                        // Every insert needs an explicit rowid. Row 1 stores the checkpoint
+                        // timestamp. Receipts use all other signed rowids, including i64::MAX.
                         "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
                     ))?;
                     *st = InitMetadataTableState::CreateTable {
@@ -5435,7 +5456,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 ReadPersistentTxTsMaxState::Start => {
                     let query_result = connection.query(format!(
                         "SELECT v FROM {MVCC_META_TABLE_NAME}
-                         WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
+                         WHERE rowid = 1 AND k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
                     ));
                     let maybe_stmt = match query_result {
                         Ok(stmt) => stmt,
@@ -9342,6 +9363,40 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     pub fn get_logical_log_file(&self) -> Arc<dyn File> {
         self.storage.get_logical_log_file()
+    }
+
+    pub(super) fn replication_checkpoint_txid(&self) -> u64 {
+        self.durable_txid_max.load(Ordering::Acquire)
+    }
+
+    /// Record the native writer this store opened.
+    ///
+    /// Only [`crate::storage::journal_mode::open_mv_store`] calls this, and only
+    /// when it opened the storage itself. A store with injected storage keeps
+    /// `None`, so replication refuses it instead of reading a wrapper's log.
+    pub(crate) fn set_native_storage(
+        &mut self,
+        storage: Arc<crate::mvcc::persistent_storage::Storage>,
+    ) {
+        self.native_storage = Some(storage);
+    }
+
+    pub(crate) fn rotate_vacuum_log_header(&self) -> Result<Option<Completion>> {
+        // Checkpoint zero cannot be exported. Injected storage has no native
+        // writer, so it cannot rotate a cursor's generation.
+        if self.replication_checkpoint_txid() == 0 {
+            return Ok(None);
+        }
+        let Some(storage) = self.native_storage.as_deref() else {
+            return Ok(None);
+        };
+        storage.logical_log.write().rotate_checkpoint_header()
+    }
+
+    pub(crate) fn replication_storage(&self) -> Result<&crate::mvcc::persistent_storage::Storage> {
+        self.native_storage.as_deref().ok_or_else(|| {
+            LimboError::InvalidArgument("storage does not support native MVCC replication".into())
+        })
     }
 
     pub fn logical_log_offset(&self) -> u64 {

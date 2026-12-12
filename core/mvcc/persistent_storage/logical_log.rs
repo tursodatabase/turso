@@ -258,7 +258,6 @@ use turso_macros::spec;
 use crate::storage::encryption::EncryptionContext;
 use crate::File;
 
-#[cfg(feature = "conn_raw_api")]
 pub mod frame_codec;
 mod serializer;
 use serializer::EncryptedPayload;
@@ -595,6 +594,8 @@ struct PendingHeaderChange {
     empties_log: bool,
 }
 
+type ConfirmedLogPrefix = Arc<RwLock<Option<(u64, u32)>>>;
+
 #[cfg_attr(feature = "aristo-instr", derive(aristo::instrument::Inspect))]
 pub struct LogicalLog {
     pub file: Arc<dyn File>,
@@ -617,8 +618,11 @@ pub struct LogicalLog {
     encryption_ctx: Option<EncryptionContext>,
     /// Plaintext bytes per encrypted payload chunk. Production uses the fixed format constant;
     /// tests may override via `new_with_encrypted_payload_chunk_size_for_test`.
-    encrypted_payload_chunk_size: usize,
+    pub(super) encrypted_payload_chunk_size: usize,
     max_appended_commit_ts: u64,
+    // Syncs carry their generation's slot through completion, even if the log
+    // has since rotated. Writers without subscribers allocate no slot.
+    pub(super) confirmed_prefix: Option<ConfirmedLogPrefix>,
 }
 
 #[cfg(feature = "aristo-instr")]
@@ -650,6 +654,7 @@ impl LogicalLog {
             encryption_ctx,
             encrypted_payload_chunk_size,
             max_appended_commit_ts: 0,
+            confirmed_prefix: None,
         }
     }
 
@@ -673,6 +678,7 @@ impl LogicalLog {
 
     pub(crate) fn set_header(&mut self, header: LogHeader) {
         self.finish_pending_header_change();
+        self.confirmed_prefix = None;
         self.running_crc = derive_initial_crc(header.salt);
         self.header = Some(header);
     }
@@ -759,6 +765,9 @@ impl LogicalLog {
             .expect("log header must be set before writing");
         if header.version == LOG_VERSION_V2 {
             if is_first_write {
+                if portable_changes_enabled {
+                    self.confirmed_prefix = None;
+                }
                 header.version = LOG_VERSION;
             } else if portable_changes_enabled {
                 return Err(LimboError::InternalError(
@@ -1007,12 +1016,55 @@ impl LogicalLog {
         self.pending_running_crc = None;
     }
 
+    pub(super) fn confirmed_replication_cursor(
+        &mut self,
+        checkpoint_txid: u64,
+    ) -> Result<Option<crate::mvcc::replication::MvccLogCursor>> {
+        self.try_finish_header_change()?;
+        let prefix = self
+            .confirmed_prefix
+            .get_or_insert_with(|| Arc::new(RwLock::new(None)));
+        let confirmed = *prefix.read();
+        Ok(
+            confirmed.map(|(offset, crc32c)| crate::mvcc::replication::MvccLogCursor {
+                checkpoint_txid,
+                header: self
+                    .header
+                    .as_ref()
+                    .expect("a confirmed sync has a header")
+                    .encode(),
+                offset,
+                crc32c,
+            }),
+        )
+    }
+
     pub fn sync(&mut self, sync_type: FileSyncType) -> Result<Completion> {
-        let completion = Completion::new_sync(move |_| {
+        // Capture the owned boundary at submission. Later writes may finish before
+        // this completion, and an old completion may arrive after a checkpoint.
+        self.publish_finished_header_change();
+        let prefix = self
+            .confirmed_prefix
+            .as_ref()
+            .filter(|_| {
+                self.header.is_some()
+                    && (!cfg!(target_vendor = "apple") || sync_type == FileSyncType::FullFsync)
+            })
+            .cloned();
+        let offset = self.offset.max(LOG_HDR_SIZE as u64);
+        let crc = self.running_crc;
+        let completion = Completion::new_sync(move |result| {
+            if let Some(prefix) = &prefix {
+                if result.is_ok() {
+                    let mut confirmed = prefix.write();
+                    if confirmed.is_none_or(|(previous, _)| previous < offset) {
+                        *confirmed = Some((offset, crc));
+                    }
+                }
+            }
             tracing::debug!("logical_log_sync finish");
         });
-        let c = self.file.sync(completion, sync_type)?;
-        Ok(c)
+        self.file.sync(completion, sync_type)
     }
 
     fn current_or_new_header(&self) -> Result<LogHeader> {
@@ -1079,8 +1131,26 @@ impl LogicalLog {
         Ok((header, c))
     }
 
+    /// VACUUM changes the mapping from root pages to tables. A saved cursor
+    /// for the old mapping must not accept frames written after the rewrite.
+    pub(crate) fn rotate_checkpoint_header(&mut self) -> Result<Option<Completion>> {
+        self.try_finish_header_change()?;
+        turso_assert!(
+            self.offset <= LOG_HDR_SIZE as u64,
+            "VACUUM requires a checkpointed log"
+        );
+        if self.file.size()? < LOG_HDR_SIZE as u64 {
+            // No complete header on disk could belong to a saved checkpoint.
+            return Ok(None);
+        }
+        let mut header = self.current_or_new_header()?;
+        header.salt = self.io.generate_random_number() as u64;
+        self.write_header_and_publish_on_success(header, None)
+            .map(Some)
+    }
+
     pub fn update_header(&mut self) -> Result<Completion> {
-        self.finish_pending_header_change();
+        self.try_finish_header_change()?;
         let header = self.current_or_new_header()?;
         self.write_header_and_publish_on_success(header, None)
     }
@@ -1147,6 +1217,7 @@ impl LogicalLog {
         // The log is empty after the reset, so the CRC chain restarts from the
         // header salt: the current salt until the new header is written, the
         // new salt once that write succeeded.
+        self.confirmed_prefix = None;
         self.offset = 0;
         self.pending_running_crc = None;
         self.running_crc = derive_initial_crc(header.salt);
@@ -1164,6 +1235,14 @@ impl LogicalLog {
             self.file.truncate(LOG_HDR_SIZE as u64, c)
         })?;
         Ok(group.build())
+    }
+
+    fn try_finish_header_change(&mut self) -> Result<()> {
+        self.publish_finished_header_change();
+        if self.pending_header_change.is_some() {
+            return Err(LimboError::Busy);
+        }
+        Ok(())
     }
 
     /// Publishes a finished header write or truncate and checks that none is
@@ -1199,12 +1278,19 @@ impl LogicalLog {
             empties_log,
             ..
         } = pending;
+        if empties_log
+            || self.header.as_ref().is_none_or(|previous| {
+                previous.version != header.version || previous.salt != header.salt
+            })
+        {
+            self.confirmed_prefix = None;
+        }
         if empties_log {
             self.offset = 0;
             self.pending_running_crc = None;
             self.max_appended_commit_ts = 0;
         }
-        if self.offset == 0 {
+        if self.offset <= LOG_HDR_SIZE as u64 {
             // No frame is chained yet, so the CRC chain starts from this
             // header's salt.
             self.running_crc = derive_initial_crc(header.salt);
@@ -6701,6 +6787,18 @@ mod tests {
             LOG_HDR_SIZE + TX_HEADER_SIZE + expected_blob_size + TX_TRAILER_SIZE
         );
 
+        // Export must use the same chunk boundaries as the writer. The second
+        // chunk contributes its own nonce and tag even though it is not full.
+        let bytes = read_file_bytes(file.clone(), &io);
+        let layout = super::frame_codec::inspect_frame_prefix_with_chunk_size(
+            &bytes[LOG_HDR_SIZE..],
+            Some((enc_ctx.tag_size(), enc_ctx.nonce_size())),
+            TEST_CHUNK_SIZE,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(layout.stored_size(), bytes.len() - LOG_HDR_SIZE);
+
         let ops = parse_only_encrypted_tx_ops_with_chunk_size_for_test(
             file,
             &io,
@@ -7226,6 +7324,20 @@ mod tests {
         let (truncate_c, outcome) = storage.truncate(u64::MAX).unwrap();
         assert_eq!(outcome, LogicalLogTruncateOutcome::Truncated);
         assert!(!truncate_c.finished());
+        // Capture and VACUUM can be retried after the caller stopped waiting
+        // on an earlier header operation. Neither can rewrite it yet.
+        assert!(matches!(
+            storage.confirmed_replication_cursor(1),
+            Err(crate::LimboError::Busy)
+        ));
+        assert!(matches!(
+            storage.update_header(),
+            Err(crate::LimboError::Busy)
+        ));
+        assert!(matches!(
+            storage.logical_log.write().rotate_checkpoint_header(),
+            Err(crate::LimboError::Busy)
+        ));
         assert_eq!(log_state(), before);
         assert_eq!(storage.logical_log_offset(), before.0);
         let next_tx = crate::mvcc::database::LogRecord::for_test(

@@ -284,6 +284,13 @@ impl Connection {
     }
 
     fn validate_attach_target(db: &Database, is_fresh: bool, alias: &str) -> Result<()> {
+        // A WAL main can bypass the target's MVCC writer if its journal mode
+        // changes after ATTACH. All writes to a replication source must use MVCC.
+        if db.opts.enable_mvcc_replication {
+            return Err(LimboError::InvalidArgument(format!(
+                "cannot attach database '{alias}' while it is open for MVCC replication"
+            )));
+        }
         if is_fresh && Self::database_has_existing_wal_state(db) {
             return Err(LimboError::InvalidArgument(format!(
                 "cannot attach database '{alias}': main database file is uninitialized but WAL state exists"

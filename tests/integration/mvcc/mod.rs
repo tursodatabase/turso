@@ -10,6 +10,7 @@ mod group_commit;
 mod hermitage;
 mod logical_log;
 mod persistence;
+mod replication;
 mod store;
 mod test_db;
 mod transactions;
@@ -127,16 +128,17 @@ fn test_mvcc_custom_durable_storage_injected(tmp_db: TempDatabase) -> anyhow::Re
     );
     let recording = Arc::new(RecordingDurableStorage::new(default_storage));
 
-    // Open DB with injected durable storage, then enable MVCC.
+    // Open the replication source with injected durable storage.
     let db = Database::open(
         tmp_db.io.clone(),
         db_path.to_str().unwrap(),
-        turso_core::OpenOptions::new(Arc::new(SqliteDialect)).durable_storage(
-            recording.clone() as Arc<dyn turso_core::mvcc::persistent_storage::DurableStorage>
-        ),
+        turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(turso_core::DatabaseOpts::new().with_mvcc_replication(true))
+            .durable_storage(
+                recording.clone() as Arc<dyn turso_core::mvcc::persistent_storage::DurableStorage>
+            ),
     )?;
     let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
-    conn.pragma_update("journal_mode", "'mvcc'")?;
 
     // Cause a commit that should append to the MVCC logical log.
     conn.execute("CREATE TABLE t(x INTEGER)")?;
@@ -149,6 +151,16 @@ fn test_mvcc_custom_durable_storage_injected(tmp_db: TempDatabase) -> anyhow::Re
     // Assert the injected storage was actually used.
     // The MVCC commit must call the injected DurableStorage::log_tx().
     assert_that!(recording.saw_log_tx()).is_true();
+
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    // `RecordingDurableStorage` delegates every method to the native storage it
+    // wraps. Replication must still refuse it, because the wrapper does not
+    // bound the native log.
+    assert!(matches!(
+        conn.with_mvcc_replication_snapshot(|_| Ok(())),
+        Err(turso_core::LimboError::InvalidArgument(message))
+            if message.contains("storage does not support native MVCC replication")
+    ));
 
     conn.close()?;
     Ok(())

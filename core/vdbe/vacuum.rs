@@ -475,8 +475,6 @@ pub(crate) struct VacuumTargetBuildConfig {
     pub target_mvcc_enabled: bool,
     /// Auto-vacuum mode to use while rebuilding the target image.
     pub target_auto_vacuum_mode: AutoVacuumMode,
-    /// Whether to copy the source MVCC metadata table into the target image.
-    pub copy_mvcc_metadata_table: bool,
 }
 
 /// Context for the vacuum target build. Holds the target connection and all
@@ -651,26 +649,12 @@ pub(crate) fn vacuum_target_build_step(
                 // roll it back reliably on error.
                 state.target_conn.execute("BEGIN IMMEDIATE")?;
 
-                // Query sqlite_schema with rootpage, ordered by rowid.
-                // Decide whether schema replay should include the internal MVCC metadata table.
-                // VACUUM INTO excludes it because an MVCC destination bootstraps that table
-                // itself. In-place VACUUM includes it because the temp image is the future
-                // physical source database and must preserve the table as-is.
                 let escaped_schema_name = &config.escaped_schema_name;
-                let schema_sql = if config.copy_mvcc_metadata_table {
-                    format!(
-                        "SELECT type, name, tbl_name, rootpage, sql \
-                         FROM \"{escaped_schema_name}\".sqlite_schema \
-                         WHERE sql IS NOT NULL ORDER BY rowid"
-                    )
-                } else {
-                    format!(
-                        "SELECT type, name, tbl_name, rootpage, sql \
-                         FROM \"{escaped_schema_name}\".sqlite_schema \
-                         WHERE sql IS NOT NULL AND name <> '{}' ORDER BY rowid",
-                        crate::mvcc::database::MVCC_META_TABLE_NAME
-                    )
-                };
+                let schema_sql = format!(
+                    "SELECT type, name, tbl_name, rootpage, sql \
+                     FROM \"{escaped_schema_name}\".sqlite_schema \
+                     WHERE sql IS NOT NULL ORDER BY rowid"
+                );
                 let schema_stmt = config.source_conn.prepare_internal(schema_sql.as_str())?;
 
                 state.phase = VacuumTargetBuildPhase::CollectSchemaRows {
@@ -694,6 +678,13 @@ pub(crate) fn vacuum_target_build_step(
                         let (tables_create, tables_copy, indexes_create, post_data) =
                             classify_schema_entries(&state.schema_entries);
                         state.tables_to_create = tables_create;
+                        if config.target_mvcc_enabled {
+                            // VACUUM INTO bootstraps its own MVCC metadata table.
+                            state.tables_to_create.retain(|&idx| {
+                                state.schema_entries[idx].name
+                                    != crate::mvcc::database::MVCC_META_TABLE_NAME
+                            });
+                        }
                         state.tables_to_copy = tables_copy;
                         // Backing-btree indexes are implementation details of custom index
                         // methods. i.e. when custom indexes are created, they are created automatically
@@ -908,18 +899,27 @@ pub(crate) fn vacuum_target_build_step(
                 };
                 let escaped_table_name = bare_name.replace('"', "\"\"");
 
-                let (select_sql, insert_sql) = build_copy_sql(
+                let (mut select_sql, insert_sql) = build_copy_sql(
                     &escaped_schema_name,
                     &escaped_table_name,
                     (!namespace.is_root()).then_some(escaped_schema_name.as_str()),
                     source_btree_table.as_deref(),
                 )?;
 
-                // SELECT from source, INSERT into the target.
+                let is_mvcc_metadata = table_name == crate::mvcc::database::MVCC_META_TABLE_NAME;
+                if is_mvcc_metadata && config.target_mvcc_enabled {
+                    // The target has its own checkpoint metadata row.
+                    select_sql.push_str(" WHERE ");
+                    select_sql.push_str(crate::mvcc::receipts::RECEIPT_FILTER);
+                }
                 let select_stmt = config.source_conn.prepare_internal(&select_sql)?;
-
-                let target_insert_stmt =
-                    prepare_on_target(&state.target_conn, table_name, &insert_sql)?;
+                let target_insert_stmt = if is_mvcc_metadata {
+                    state
+                        .target_conn
+                        .prepare_engine_schema_statement(&insert_sql)?
+                } else {
+                    prepare_on_target(&state.target_conn, table_name, &insert_sql)?
+                };
 
                 state.phase = VacuumTargetBuildPhase::CopyRows {
                     select_stmt: Box::new(select_stmt),
@@ -1347,6 +1347,12 @@ enum VacuumInPlacePhase {
     /// `begin_vacuum_blocking_tx`: checkpoint_lock is already held from Preflight;
     /// this acquires the exclusive VACUUM lock and installs the source snapshot.
     BeginSourceTx,
+    /// The new native log generation must reach the device before the
+    /// replacement database image can become visible after a crash.
+    SyncMvccHeader {
+        completion: Completion,
+        syncing: bool,
+    },
     /// Read source database header metadata for the target-build config.
     ReadSourceMetadata,
     /// Create temp DB and run the shared target-build engine.
@@ -1899,6 +1905,15 @@ fn vacuum_in_place_step(
                         // SQLite drops the pending PRAGMA page_size when it vacuums a WAL
                         // database in place, so a later VACUUM INTO does not use it.
                         connection.next_page_size.store(0, Ordering::SeqCst);
+                        if let Some(guard) = &cleanup_state.mvcc_guard {
+                            if let Some(completion) = guard.mv_store.rotate_vacuum_log_header()? {
+                                *phase = VacuumInPlacePhase::SyncMvccHeader {
+                                    completion,
+                                    syncing: false,
+                                };
+                                continue;
+                            }
+                        }
                         *phase = VacuumInPlacePhase::ReadSourceMetadata;
                         continue;
                     }
@@ -1909,6 +1924,34 @@ fn vacuum_in_place_step(
                 }
             }
 
+            VacuumInPlacePhase::SyncMvccHeader {
+                completion,
+                syncing,
+            } => {
+                if !completion.finished() {
+                    return Ok(IOResult::IO(IOCompletions(completion.clone())));
+                }
+                if !completion.succeeded() {
+                    return Err(
+                        vacuum_completion_error(completion, "MVCC log header rotation").into(),
+                    );
+                }
+                if !*syncing {
+                    use crate::mvcc::persistent_storage::DurableStorage;
+                    let guard = cleanup_state
+                        .mvcc_guard
+                        .as_ref()
+                        .expect("MVCC VACUUM gate held");
+                    *completion = guard
+                        .mv_store
+                        .replication_storage()?
+                        .sync(crate::io::FileSyncType::FullFsync)?;
+                    *syncing = true;
+                    continue;
+                }
+                *phase = VacuumInPlacePhase::ReadSourceMetadata;
+                continue;
+            }
             VacuumInPlacePhase::ReadSourceMetadata => {
                 turso_assert!(
                     cleanup_state.checkpoint_cleanup == CheckpointLockCleanup::ReleaseRaw,
@@ -1949,7 +1992,6 @@ fn vacuum_in_place_step(
                     source_custom_types,
                     target_mvcc_enabled: false,
                     target_auto_vacuum_mode: source_pager.get_auto_vacuum_mode(),
-                    copy_mvcc_metadata_table: source_db.mvcc_enabled(),
                 };
 
                 let target_build_context = VacuumTargetBuildContext::new(new_temp_db.conn.clone());
