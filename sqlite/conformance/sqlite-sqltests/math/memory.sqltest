@@ -3190,3 +3190,16 @@ expect @js {
     |||null|null
     |||null|null
 }
+
+test integer-column-arithmetic-overflow {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (4294967296, 4294967296), (-4294967296, 4294967296), (9223372036854775807, -1), (-9223372036854775808, -1), (3037000499, 3037000499);
+    SELECT typeof(a + b), typeof(a - b), typeof(a * b), a * b = a * CAST(b AS REAL) FROM t;
+}
+expect {
+    integer|integer|real|1
+    integer|integer|real|1
+    integer|real|integer|0
+    real|integer|real|1
+    integer|integer|integer|0
+}
