@@ -1,0 +1,95 @@
+@database :memory:
+
+test prefix-minus-of-a-string-literal-is-not-unique {
+    SELECT -'5.0';
+}
+@sqlstate 42725
+expect error {}
+
+test prefix-bitwise-not-of-a-string-literal-is-not-unique {
+    SELECT ~'5';
+}
+@sqlstate 42725
+expect error {}
+
+test sum-of-two-string-literals-is-not-unique {
+    SELECT '1' + '2';
+}
+@sqlstate 42725
+expect error {}
+
+test difference-of-two-string-literals-is-not-unique {
+    SELECT '1' - '2';
+}
+@sqlstate 42725
+expect error {}
+
+test product-of-two-string-literals-is-not-unique {
+    SELECT '1' * '2';
+}
+@sqlstate 42725
+expect error {}
+
+test bit-and-of-two-string-literals-is-not-unique {
+    SELECT '1' & '2';
+}
+@sqlstate 42725
+expect error {}
+
+test a-string-literal-that-is-not-a-number-is-not-unique-either {
+    SELECT 'a' + '2';
+}
+@sqlstate 42725
+expect error {}
+
+test string-literals-are-joined-and-compared-as-text {
+    SELECT '1' || '2', '1' = '1.0', '10' < '9';
+}
+expect {
+    12|f|t
+}
+
+test a-typed-operand-picks-the-row-for-a-string-literal {
+    SELECT 1 + '2', '3'::int8 - '1', -'5'::int4;
+}
+expect {
+    3|2|-5
+}
+
+test prefix-minus-of-null-is-not-unique {
+    SELECT -NULL;
+}
+@sqlstate 42725
+expect error {}
+
+test null-plus-a-string-literal-is-not-unique {
+    SELECT NULL + '1';
+}
+@sqlstate 42725
+expect error {}
+
+test two-nulls-are-not-unique {
+    SELECT NULL + NULL;
+}
+@sqlstate 42725
+expect error {}
+
+test null-next-to-a-typed-operand-is-null {
+    SELECT 1 + NULL, NULL::int - 1;
+}
+expect {
+    |
+}
+
+test a-cast-of-a-string-literal-is-read-as-the-type {
+    SELECT +'5'::int, '2020-01-02'::date - 1;
+}
+expect {
+    5|2020-01-01
+}
+
+test a-cast-of-a-string-literal-that-is-not-a-value-fails {
+    SELECT +'abc'::int;
+}
+@sqlstate 22P02
+expect error {}

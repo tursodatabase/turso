@@ -4,7 +4,7 @@ use turso_pg_catalog::{
     PG_TYPE,
 };
 
-use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
+use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow, Rejection};
 
 /// The built-in rows of the PostgreSQL 18 catalogs.
 pub struct Builtins;
@@ -20,17 +20,18 @@ impl Catalog for Builtins {
             .map(|row| row.oid)
     }
 
-    fn operator(&self, name: &str, left: Option<u32>, right: u32) -> Option<OperatorRow> {
+    fn operators(&self, name: &str) -> Vec<OperatorRow> {
         PG_OPERATOR
             .iter()
-            .find(|row| {
-                row.oprname == name && row.oprleft == left.unwrap_or(0) && row.oprright == right
-            })
+            .filter(|row| row.oprname == name)
             .map(|row| OperatorRow {
                 oid: row.oid,
+                left: Some(row.oprleft).filter(|&oid| oid != 0),
+                right: row.oprright,
                 function: row.oprcode,
                 result: row.oprresult,
             })
+            .collect()
     }
 
     fn cast(&self, source: u32, target: u32) -> Option<CastRow> {
@@ -62,6 +63,16 @@ impl Catalog for Builtins {
     // the engine's: the order of text_ops depends on the collation, and
     // float_ops orders NaN above every number. An index that records its
     // operator classes (pg_index.indclass) replaces this.
+    // FIXME(pg-catalog): the typer's own catalog has no format_type.
+    fn type_name(&self, _oid: u32) -> Option<String> {
+        None
+    }
+
+    // FIXME(pg-catalog): the typer's own catalog has no input functions.
+    fn constant(&self, _ty: u32, _text: &str) -> Result<Option<ast::Literal>, Rejection> {
+        Ok(None)
+    }
+
     fn comparison(&self, operator: u32) -> Option<ast::Operator> {
         // The btree strategy numbers (BTLessStrategyNumber and the others
         // in stratnum.h).

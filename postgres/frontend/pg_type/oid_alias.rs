@@ -7,7 +7,7 @@ use super::{FormatName, RegisteredType};
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, Type};
-use turso_core::{Connection, LimboError, Result, Value};
+use turso_core::{Connection, Result, Value};
 
 /// An oid alias value is the oid of the object, stored as that integer.
 #[derive(Debug, Clone, Copy)]
@@ -21,7 +21,10 @@ impl OidAlias {
     /// looks the object up, so it needs a connection.
     fn read(self, connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
         let connection = connection.ok_or_else(|| {
-            LimboError::InternalError(format!("the input of {} needs a connection", self.name()))
+            crate::error::not_supported(format_args!(
+                "the input of {} without a connection",
+                self.name()
+            ))
         })?;
         let oid = match self {
             OidAlias::RegClass => crate::catalog::regclass_oid_of_text(connection, text)?,

@@ -92,6 +92,26 @@ expect {
     5
 }
 
+test plus-reads-a-string-literal-as-float8 {
+    SELECT +'5.0', +'1e2', +' 7 ';
+}
+expect {
+    5|100|7
+}
+
+test plus-of-a-string-literal-that-is-not-a-float8 {
+    SELECT +'abc';
+}
+@sqlstate 22P02
+expect error {}
+
+test plus-of-a-string-literal-is-a-float8 {
+    SELECT +'5' / 2;
+}
+expect {
+    2.5
+}
+
 test plus-of-a-date-is-refused {
     SELECT +'2024-01-01'::date;
 }
@@ -128,17 +148,17 @@ test plus-of-a-bytea-is-refused {
 @sqlstate 42883
 expect error {}
 
-# pg_operator has no rows for jsonb besides its comparisons, so the engine runs
-# every other operator on a jsonb operand.
-@compat-gap "operator:+ jsonb"
 test plus-of-a-jsonb-is-refused {
     SELECT +'1'::jsonb;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    1
+
+test plus-of-a-json-is-refused {
+    SELECT +'1'::json;
 }
+@sqlstate 42883
+expect error {}
 
 test plus-of-an-inet-is-refused {
     SELECT +'1.2.3.4'::inet;
