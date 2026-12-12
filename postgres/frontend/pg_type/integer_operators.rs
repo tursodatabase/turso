@@ -34,6 +34,7 @@ enum Kind {
     ShiftLeft,
     ShiftRight,
     Negate,
+    Plus,
     Not,
 }
 
@@ -83,7 +84,7 @@ impl IntegerOperator {
                     result: left,
                 });
             }
-            for kind in [Kind::Negate, Kind::Not] {
+            for kind in [Kind::Negate, Kind::Plus, Kind::Not] {
                 operators.push(IntegerOperator {
                     kind,
                     left: None,
@@ -172,6 +173,7 @@ impl IntegerOperator {
             Kind::Or => Some(left | right),
             Kind::ShiftLeft | Kind::ShiftRight => Some(self.shift(left, right)),
             Kind::Negate => right.checked_neg(),
+            Kind::Plus => Some(right),
             Kind::Not => Some(!right),
         };
         result
@@ -214,7 +216,7 @@ impl IntegerOperator {
 impl Kind {
     fn symbol(self) -> &'static str {
         match self {
-            Kind::Add => "+",
+            Kind::Add | Kind::Plus => "+",
             Kind::Subtract | Kind::Negate => "-",
             Kind::Multiply => "*",
             Kind::Divide => "/",
@@ -239,6 +241,7 @@ impl Kind {
             Kind::ShiftLeft => "shl",
             Kind::ShiftRight => "shr",
             Kind::Negate => "um",
+            Kind::Plus => "up",
             Kind::Not => "not",
         }
     }
@@ -309,6 +312,7 @@ mod tests {
         assert_eq!(name("<<", Some(Int2), Int4), "int2shl");
         assert_eq!(name(">>", Some(Int8), Int4), "int8shr");
         assert_eq!(name("-", None, Int4), "int4um");
+        assert_eq!(name("+", None, Int8), "int8up");
         assert_eq!(name("~", None, Int2), "int2not");
         assert!(IntegerOperator::find("%", Some(Int2), Int4).is_none());
         assert!(IntegerOperator::find("<<", Some(Int4), Int8).is_none());
