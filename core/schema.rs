@@ -7312,6 +7312,87 @@ impl BTreeTable {
         });
     }
 
+    /// Replaces the column-level foreign keys of the column `column_name` with
+    /// the `REFERENCES` clauses in `constraints`, keeps the `FOREIGN KEY (...)`
+    /// table constraints, and numbers all the foreign keys of the table again
+    /// with `renumber_foreign_keys`. `column_name` must already be a column of
+    /// the table. On error, the table does not change.
+    ///
+    /// ALTER COLUMN calls this because its new definition replaces the old one
+    /// in the stored SQL. ADD COLUMN calls it for the new column.
+    pub(crate) fn replace_column_foreign_keys(
+        &mut self,
+        column_name: &str,
+        constraints: &[ast::NamedColumnConstraint],
+        supports_namespaces: bool,
+    ) -> Result<()> {
+        let rules = self.name.rules();
+        let references = constraints
+            .iter()
+            .filter(|c| matches!(c.constraint, ast::ColumnConstraint::ForeignKey { .. }));
+
+        // The rank only orders the keys of this column among themselves.
+        // renumber_foreign_keys gives the final numbers.
+        let mut new_foreign_keys = vec![];
+        for (rank, constraint) in references.enumerate() {
+            let fk = ForeignKey::from_column_constraint(
+                column_name,
+                constraint,
+                rank,
+                supports_namespaces,
+                rules,
+                // ALTER TABLE does not check the referenced table and columns.
+                ForeignKeyColumnCountCheck::WhenParsed,
+            )?;
+            new_foreign_keys.push(Arc::new(fk));
+        }
+
+        self.foreign_keys.retain(|fk| {
+            fk.placement == ConstraintPlacement::Table
+                || !crate::schema::ident::same(rules, &fk.child_columns[0], column_name)
+        });
+        self.foreign_keys.extend(new_foreign_keys);
+        self.renumber_foreign_keys();
+        Ok(())
+    }
+
+    /// Sets the `decl_order` of each foreign key in declaration order: the
+    /// `REFERENCES` clauses in column order, then the `FOREIGN KEY` table
+    /// constraints. PRAGMA foreign_key_list takes its ids from `decl_order`,
+    /// and the order of the parent-side actions comes from it
+    /// (`Schema::resolved_fks_referencing`). CREATE TABLE, ADD COLUMN and
+    /// ALTER COLUMN all call this, so the ids and the action order do not
+    /// change when the database is opened again.
+    ///
+    /// `self.foreign_keys` has a different order: `create_table` puts the
+    /// table constraints first, then the `REFERENCES` clauses in column order.
+    /// This function keeps that order, so the table after ALTER COLUMN is the
+    /// same as after a reopen. The child-side checks go through the keys in
+    /// this order (`Schema::resolved_fks_for_child`).
+    fn renumber_foreign_keys(&mut self) {
+        let mut foreign_keys = std::mem::replace(&mut self.foreign_keys, vec![]);
+        foreign_keys.sort_by_key(|fk| match fk.placement {
+            ConstraintPlacement::Column => {
+                let (column_index, _) = self
+                    .get_column(&fk.child_columns[0])
+                    .expect("a REFERENCES clause is in the definition of a column of its table");
+                (0, column_index, fk.decl_order)
+            }
+            ConstraintPlacement::Table => (1, 0, fk.decl_order),
+        });
+
+        for (decl_order, fk) in foreign_keys.iter_mut().enumerate() {
+            if fk.decl_order != decl_order {
+                Arc::make_mut(fk).decl_order = decl_order;
+            }
+        }
+
+        let column_fk_count =
+            foreign_keys.partition_point(|fk| fk.placement == ConstraintPlacement::Column);
+        foreign_keys.rotate_left(column_fk_count);
+        self.foreign_keys = foreign_keys;
+    }
+
     /// Binds each generated column, CHECK constraint and DEFAULT that is not
     /// bound yet, for a statement that uses a copy of the table that the
     /// schema does not have, as ALTER TABLE does. The schema binds its own tables in
@@ -7892,22 +7973,11 @@ pub fn create_table(
             // are pushed has room for at least four, and doubles its room when
             // it is full.
             cols.try_reserve_exact(columns.len())?;
-            let column_fk_count = columns
-                .iter()
-                .flat_map(|col| col.constraints.iter())
-                .filter(|constraint| {
-                    matches!(
-                        &constraint.constraint,
-                        ast::ColumnConstraint::ForeignKey { .. }
-                    )
-                })
-                .count();
 
             // we need to preserve order of unique sets definition
             // but also, we analyze constraints first in order to check PRIMARY KEY constraint and recognize rowid alias properly
             // that's why we maintain 2 unique_set sequences and merge them together in the end
 
-            let mut table_fk_order = column_fk_count;
             for c in constraints {
                 if let ast::TableConstraint::PrimaryKey {
                     columns,
@@ -7961,13 +8031,14 @@ pub fn create_table(
                     let fk = ForeignKey::from_table_constraint(
                         tbl_name,
                         c,
-                        table_fk_order,
+                        // Ranks the table constraints among themselves;
+                        // renumber_foreign_keys gives the final numbers.
+                        foreign_keys.len(),
                         supports_namespaces,
                         rules,
                         fk_column_count_check,
                     )?;
                     foreign_keys.try_push(Arc::new(fk))?;
-                    table_fk_order += 1;
                 } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
                     check_constraints.try_push(CheckConstraint::new(
                         c.name.as_ref(),
@@ -7983,7 +8054,6 @@ pub fn create_table(
             // Issue: https://github.com/tursodatabase/turso/issues/3665
             let mut primary_key_desc_columns_constraint = false;
 
-            let mut column_fk_order = 0;
             for ast::ColumnDefinition {
                 col_name,
                 col_type,
@@ -8128,13 +8198,15 @@ pub fn create_table(
                             let fk = ForeignKey::from_column_constraint(
                                 &name,
                                 c_def,
-                                column_fk_order,
+                                // Ranks the REFERENCES clauses of one column
+                                // among themselves; renumber_foreign_keys gives
+                                // the final numbers.
+                                foreign_keys.len(),
                                 supports_namespaces,
                                 rules,
                                 fk_column_count_check,
                             )?;
                             foreign_keys.try_push(Arc::new(fk))?;
-                            column_fk_order += 1;
                         }
                         ast::ColumnConstraint::Identity(kind) => {
                             identity_col = Some(*kind);
@@ -8354,6 +8426,7 @@ pub fn create_table(
         schema_order: None,
         column_dependencies: Default::default(),
     };
+    table.renumber_foreign_keys();
     table.prepare_generated_columns()?;
     if table.is_strict {
         for column in table.columns.iter_mut() {
