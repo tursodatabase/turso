@@ -5572,21 +5572,6 @@ impl PostgreSQLTranslator {
             }
         }
 
-        // Rewrite PG-specific function-name spellings to their core-native
-        // equivalents so the core resolver doesn't need to carry aliases
-        // that only matter when a query came through the PG parser. This
-        // keeps core's resolve_function focused on functions Turso itself
-        // implements; PG-name routing lives here in the translator.
-        //
-        // `position(needle IN haystack)` is parsed by libpg_query into a
-        // regular function call with operands already in `(haystack, needle)`
-        // order — the same shape SQLite's `instr` and PostgreSQL's `strpos`
-        // take — so the rewrite is purely a name change.
-        let func_name = match func_name.as_str() {
-            "position" => "strpos".to_string(),
-            _ => func_name,
-        };
-
         // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
         // PG type-cast functions: float8(x) → CAST(x AS REAL), int4(x) → CAST(x AS int4), etc.
         let cast_type = match func_name.to_uppercase().as_str() {

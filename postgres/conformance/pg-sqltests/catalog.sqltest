@@ -1512,10 +1512,6 @@ test pg-get-indexdef-has-no-form-with-two-arguments {
 expect error {
     function pg_get_indexdef\(regclass, boolean\) does not exist
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: pg_get_indexdef
-}
 
 # tursopg prints the expressions and the predicate of an index with all their
 # parentheses when pretty is true.

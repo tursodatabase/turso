@@ -21,8 +21,8 @@ use crate::operators::{BOOL, BYTEA, FLOAT8, INT4, NUMERIC, TEXT};
 pub(crate) type ProcFunction = fn(&[Value]) -> Result<Value>;
 
 /// The implementation of the function whose row of `pg_proc` has this `prosrc`.
-pub(crate) fn proc_function(_prosrc: &str) -> Option<ProcFunction> {
-    None
+pub(crate) fn proc_function(prosrc: &str) -> Option<ProcFunction> {
+    crate::varlena::proc_function(prosrc)
 }
 
 /// The type of the result of a built-in function, which the engine reads from

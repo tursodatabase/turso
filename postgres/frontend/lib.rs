@@ -45,6 +45,7 @@ mod text_functions;
 mod typing;
 mod typing_hook;
 mod unnest;
+mod varlena;
 
 pub use catalog::{PostgresDialect, TypingMode};
 pub use copy::CopyTextEncoder;

@@ -446,6 +446,7 @@ impl Dialect for PostgresDialect {
 
     fn chooses_function_named(&self, name: &str) -> bool {
         crate::function_choice::is_network_function_name(name)
+            || crate::procs::is_resolved(&name.to_ascii_lowercase())
     }
 
     fn choose_function(
