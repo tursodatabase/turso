@@ -13,16 +13,16 @@ use crate::names::{
 use crate::policy_condition::written_condition;
 use crate::role_keyword::RoleKeyword;
 use crate::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_DUPLICATE_OBJECT,
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INVALID_COLUMN_REFERENCE,
-    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME,
-    SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_RECURSION, SQLSTATE_INVALID_SCHEMA_DEFINITION,
-    SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
-    SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
-    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WINDOWING_ERROR,
-    SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_COLUMN,
+    SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR,
+    SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_INVALID_ESCAPE_SEQUENCE,
+    SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_OBJECT_DEFINITION,
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_RECURSION,
+    SQLSTATE_INVALID_SCHEMA_DEFINITION, SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER,
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR,
+    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_UNDEFINED_PARAMETER, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
+    SQLSTATE_WINDOWING_ERROR, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
@@ -2175,6 +2175,53 @@ impl PostgreSQLTranslator {
                 "DROP {}",
                 drop_object_type_name(remove_type)
             )));
+        }
+
+        // A built-in type belongs to the system: PostgreSQL refuses to drop it,
+        // with IF EXISTS or CASCADE too, and DROP DOMAIN says it is not a domain,
+        // each with its own SQLSTATE. Any built-in name left for the engine is one
+        // PostgreSQL has no type by, such as `bigint`
+        // (`Dialect::drop_type_finds_builtin_types`). The array of any other
+        // type is refused below.
+        if let (ObjectType::ObjectType | ObjectType::ObjectDomain, [object]) =
+            (remove_type, drop.objects.as_slice())
+        {
+            match &object.node {
+                // PostgreSQL refuses a type modifier (42601) before it finds the
+                // type is built in; a name with one is left to the check below.
+                Some(Node::TypeName(tn)) if tn.typmods.is_empty() => {
+                    if let Some(name) = crate::create_function::builtin_type_name(tn)? {
+                        return Err(if remove_type == ObjectType::ObjectType {
+                            ParseError::sqlstate(
+                                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                                format!(
+                                    "cannot drop type {name} because it is required by the database system"
+                                ),
+                            )
+                        } else {
+                            ParseError::sqlstate(
+                                SQLSTATE_WRONG_OBJECT_TYPE,
+                                format!("\"{name}\" is not a domain"),
+                            )
+                        });
+                    }
+                    if !tn.array_bounds.is_empty() && !drop.missing_ok {
+                        // A built-in type without an array type, such as `void[]`.
+                        // With IF EXISTS PostgreSQL skips it; the array check below
+                        // refuses it then, as it does the array of any type.
+                        let element = pg_query::protobuf::TypeName {
+                            array_bounds: Vec::new(),
+                            ..tn.clone()
+                        };
+                        if crate::create_function::builtin_type_name(&element)?.is_some() {
+                            return Err(type_does_not_exist(
+                                &crate::create_function::type_name_text(tn)?,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
 
         if drop.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32 {

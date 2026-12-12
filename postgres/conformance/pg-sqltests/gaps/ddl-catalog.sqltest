@@ -1453,6 +1453,15 @@ expect error {}
 @sqlstate 0A000
 expect @tursopg error {}
 
+@compat-gap "syntax:drop-type"
+test drop-type-with-a-modifier-on-a-built-in-type {
+    DROP TYPE int4(5);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
 # DROP SCHEMA ... CASCADE drops the columns of other schemas that use its types
 @compat-gap "syntax:drop-schema"
 test drop-schema-cascade-with-a-type-that-a-column-of-another-schema-uses {
