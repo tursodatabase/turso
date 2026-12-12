@@ -1300,7 +1300,14 @@ pub(super) fn table_constraints_from_where_clause(
 
     // For each constraint we found, add a reference to it for each index that may be able to use it.
     for (i, constraint) in cs.constraints.iter().enumerate() {
-        let is_in_key = constraint.is_in_list_seek_key(where_clause);
+        // A WHERE filter must still see the NULL row of an outer join.
+        // Only that table's ON clause can use the list to find matches.
+        let is_in_key = constraint.is_in_list_seek_key(where_clause)
+            && (!table_references.outer_join_may_null_extend(table_reference.internal_id)
+                || where_clause[constraint.where_clause_pos.0]
+                    .origin
+                    .join_origin()
+                    == Some(JoinOrigin::Outer(table_reference.internal_id)));
         // Skip constraints that don't participate in range-seek matching (IN, collation mismatches)
         if !(constraint.usable || is_in_key) || !constraint.outer_join_compatible {
             continue;

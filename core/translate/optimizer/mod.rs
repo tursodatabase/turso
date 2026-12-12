@@ -3115,16 +3115,8 @@ fn find_table_access_plan(
         params,
         resolver,
     )?;
-    // FIXME: The loop code of an outer join, and of the unmatched rows of a
-    // RIGHT or FULL JOIN, does not support an IN column in a seek key yet.
-    let has_right_or_full_join = table_references.has_right_or_full_join();
-    for (table, constraints) in table_references
-        .joined_tables()
-        .iter()
-        .zip(constraints_per_table.iter_mut())
-    {
-        let is_outer = table.join_info.as_ref().is_some_and(JoinInfo::is_outer);
-        if !in_seek_keys || is_outer || has_right_or_full_join {
+    if !in_seek_keys {
+        for constraints in &mut constraints_per_table {
             constraints.remove_in_seek_keys();
         }
     }
