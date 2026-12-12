@@ -1,9 +1,10 @@
 //! The types that are the oid of an object of the catalog: regclass, the oid
-//! of a relation, regtype, the oid of a type, and regnamespace, the oid of a
-//! schema.
+//! of a relation, regtype, the oid of a type, regnamespace, the oid of a
+//! schema, and regrole, the oid of a role.
 
 use super::oid::oid_coerce;
 use super::regnamespace::regnamespace_oid_of_text;
+use super::regrole::regrole_oid_of_text;
 use super::regtype::regtype_oid_of_text;
 use super::{FormatName, RegisteredType};
 use std::sync::Arc;
@@ -17,6 +18,7 @@ pub(super) enum OidAlias {
     Class,
     Type,
     Namespace,
+    Role,
 }
 
 impl OidAlias {
@@ -30,6 +32,7 @@ impl OidAlias {
             OidAlias::Class => crate::catalog::regclass_oid_of_text(connection, text)?,
             OidAlias::Type => regtype_oid_of_text(connection, text)?,
             OidAlias::Namespace => regnamespace_oid_of_text(connection, text)?,
+            OidAlias::Role => regrole_oid_of_text(connection, text)?,
         };
         Ok(Value::from_i64(oid))
     }
@@ -39,6 +42,7 @@ impl OidAlias {
             OidAlias::Class => "regclass",
             OidAlias::Type => "regtype",
             OidAlias::Namespace => "regnamespace",
+            OidAlias::Role => "regrole",
         }
     }
 }
@@ -64,6 +68,7 @@ impl Type for OidAlias {
             OidAlias::Class => |connection, text| OidAlias::Class.read(connection, text),
             OidAlias::Type => |connection, text| OidAlias::Type.read(connection, text),
             OidAlias::Namespace => |connection, text| OidAlias::Namespace.read(connection, text),
+            OidAlias::Role => |connection, text| OidAlias::Role.read(connection, text),
         })
     }
 

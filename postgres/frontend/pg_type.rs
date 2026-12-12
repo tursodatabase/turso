@@ -32,6 +32,7 @@ mod ordinal;
 mod pseudo;
 mod regclass;
 mod regnamespace;
+mod regrole;
 mod regtype;
 mod resolve;
 mod text;
@@ -76,6 +77,7 @@ pub(crate) use numeric_operators::{
 pub(crate) use oid::{check_oid_range, oid_input};
 pub(crate) use regclass::{parse_regclass, RegClassInput};
 pub(crate) use regnamespace::regnamespace_text;
+pub(crate) use regrole::regrole_text;
 pub(crate) use regtype::{regtype_oid_of_text, regtype_text};
 pub(crate) use resolve::{
     array_element_type, is_array_of_array, missing_type, resolve_type, resolve_user_type,
@@ -272,7 +274,7 @@ macro_rules! built_in_types {
 /// another type without reading its text, such as point, xml or money, and a
 /// type that it refuses as the type of a column, such as time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 55] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 56] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", &boolean::Boolean, InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", &bytea::Bytea, InformationSchemaFacts::None),
     (18, "char", "Z", false, 1, true, "c", "p", 1002, ",", &byte_char::ByteChar, InformationSchemaFacts::None),
@@ -310,6 +312,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 55] = built_in_types! {
     (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", &oid_alias::OidAlias::Class, InformationSchemaFacts::None),
     (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", &oid_alias::OidAlias::Type, InformationSchemaFacts::None),
     (4089, "regnamespace", "N", false, 4, true, "i", "p", 4090, ",", &oid_alias::OidAlias::Namespace, InformationSchemaFacts::None),
+    (4096, "regrole", "N", false, 4, true, "i", "p", 4097, ",", &oid_alias::OidAlias::Role, InformationSchemaFacts::None),
     (32, "pg_ddl_command", "P", false, 8, true, "d", "p", 0, ",", &pseudo::Pseudo("pg_ddl_command"), InformationSchemaFacts::None),
     (269, "table_am_handler", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("table_am_handler"), InformationSchemaFacts::None),
     (325, "index_am_handler", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("index_am_handler"), InformationSchemaFacts::None),

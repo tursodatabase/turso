@@ -1,0 +1,73 @@
+# The regrole type: the oid of a role, written as the name of the role.
+
+@database :memory:
+
+test regrole-reads-the-name-of-a-role {
+    SELECT 'postgres'::regrole, 'postgres'::regrole::oid, 'pg_database_owner'::regrole,
+           '"postgres"'::regrole, 'POSTGRES'::regrole;
+}
+expect {
+    postgres|10|pg_database_owner|postgres|postgres
+}
+
+test regrole-reads-a-number-and-a-dash {
+    SELECT 10::regrole, '10'::regrole, 0::regrole, '-'::regrole::oid, 99999::regrole;
+}
+expect {
+    postgres|postgres|-|0|99999
+}
+
+test regrole-of-a-role-that-does-not-exist {
+    SELECT 'nosuch'::regrole;
+}
+@sqlstate 42704
+expect error {
+    role "nosuch" does not exist
+}
+
+test regrole-compares-with-an-oid-column {
+    SELECT rolname FROM pg_roles WHERE oid = 'postgres'::regrole;
+    SELECT nspname, nspowner::regrole FROM pg_namespace WHERE nspname = 'pg_catalog' AND nspowner = 'postgres'::pg_catalog.regrole;
+}
+expect {
+    postgres
+    pg_catalog|postgres
+}
+
+test regrole-casts-to-and-from-integers {
+    SELECT 10::int2::regrole, 10::int8::regrole, 'postgres'::regrole::int4,
+           'postgres'::regrole::int8, 'postgres'::regrole::text;
+}
+expect {
+    postgres|postgres|10|10|postgres
+}
+
+test regrole-has-its-row-in-pg-type {
+    SELECT typname, typcategory, typlen, typarray FROM pg_type WHERE oid = 'regrole'::regtype;
+}
+expect {
+    regrole|N|4|4097
+}
+
+test regrole-drops-the-spaces-around-a-name {
+    SELECT ' postgres '::regrole, '  "pg_database_owner"  '::regrole;
+}
+expect {
+    postgres|pg_database_owner
+}
+
+test regrole-refuses-a-dotted-name {
+    SELECT 'a.b'::regrole;
+}
+@sqlstate 42602
+expect error {
+    invalid name syntax
+}
+
+test regrole-refuses-an-empty-name {
+    SELECT ''::regrole;
+}
+@sqlstate 42602
+expect error {
+    invalid name syntax
+}

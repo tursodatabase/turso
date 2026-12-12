@@ -664,6 +664,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "text" => Text,
         "regtype" => RegType,
         "regnamespace" => RegNamespace,
+        "regrole" => RegRole,
         "int2vector" => Int2Vector,
         "oidvector" => OidVector,
         "bytea" => Bytea,
@@ -730,7 +731,6 @@ const ENGINE_RULE_TYPES: &[&str] = &[
     "regoperator",
     "regconfig",
     "regdictionary",
-    "regrole",
     "regcollation",
 ];
 
