@@ -12,7 +12,10 @@ use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
-    expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
+    expr::{
+        choose_table_function_arguments, expr_is_nondeterministic, expr_is_volatile,
+        expr_vector_size, BindScope, WalkControl,
+    },
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
 };
@@ -1158,6 +1161,7 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
         .catalog
         .dialect
         .table_function_arguments_read_only_earlier_tables();
+    let mut bound = Vec::with_capacity(vtab_predicates.len());
     for mut expr in vtab_predicates.drain(..) {
         let table_function = vtab_predicate_table_id(&expr)
             .expect("a table-function argument must constrain its hidden column");
@@ -1183,7 +1187,10 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
             program,
             connection,
         )?;
-
+        bound.push((table_function, expr));
+    }
+    choose_table_functions(&mut bound, table_references, resolver)?;
+    for (table_function, expr) in bound {
         // SQLite treats a table-function argument as an ON term for that table.
         // This keeps the term with the table when a later RIGHT JOIN adds NULL rows.
         let table_reference = table_references
@@ -1203,6 +1210,56 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
         });
     }
     Ok(())
+}
+
+/// Asks the dialect to choose each table function from the types of its bound
+/// arguments, which `bound` lists in the order of the call, a table function
+/// after another.
+fn choose_table_functions(
+    bound: &mut [(TableInternalId, Expr)],
+    table_references: &mut TableReferences,
+    resolver: &Resolver,
+) -> Result<()> {
+    let mut rest = bound;
+    while let Some(&(table_function, _)) = rest.first() {
+        let count = rest
+            .iter()
+            .take_while(|(table, _)| *table == table_function)
+            .count();
+        let (call, after) = rest.split_at_mut(count);
+        rest = after;
+        let table = table_references
+            .find_joined_table_by_internal_id(table_function)
+            .expect("a table-function argument must have a table reference");
+        let mut arguments: Vec<&mut Expr> = call
+            .iter_mut()
+            .map(|(_, predicate)| table_function_argument(predicate))
+            .collect();
+        let column_type = choose_table_function_arguments(
+            table.table.name(),
+            &mut arguments,
+            table_references,
+            resolver,
+        )?;
+        if let Some(column_type) = column_type {
+            let table = table_references
+                .find_joined_table_by_internal_id_mut(table_function)
+                .expect("a table-function argument must have a table reference");
+            table.table = table.table.with_visible_column_type(&column_type);
+        }
+    }
+    Ok(())
+}
+
+/// The argument in the term that `transform_args_into_where_terms` made of it.
+fn table_function_argument(predicate: &mut Expr) -> &mut Expr {
+    let Expr::Binary(_, _, argument) = predicate else {
+        unreachable!("a table-function argument is compared with its hidden column")
+    };
+    let Expr::Unary(ast::UnaryOperator::Positive, argument) = argument.as_mut() else {
+        unreachable!("a table-function argument has a unary plus")
+    };
+    argument
 }
 
 /// The table `first` and every table listed after it.

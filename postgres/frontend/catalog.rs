@@ -451,6 +451,14 @@ impl Dialect for PostgresDialect {
         crate::function_choice::choose_function(name, windowed, args)
     }
 
+    fn choose_table_function(
+        &self,
+        name: &str,
+        args: &dyn Fn() -> Vec<turso_core::dialect::OperandType>,
+    ) -> Result<turso_core::dialect::FunctionChoice> {
+        crate::function_resolution::choose_table_function(name, &args())
+    }
+
     fn choose_list_operator(
         &self,
         op: &str,

@@ -455,6 +455,14 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn choose_table_function(
+        &self,
+        _name: &str,
+        _args: &dyn Fn() -> Vec<OperandType>,
+    ) -> Result<FunctionChoice> {
+        Ok(FunctionChoice::LeftToTheEngine)
+    }
+
     fn choose_list_operator(
         &self,
         _op: &str,

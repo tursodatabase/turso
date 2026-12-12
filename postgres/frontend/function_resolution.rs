@@ -68,6 +68,15 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
     })))
 }
 
+/// Chooses the `pg_proc` row of a call of a table function in FROM. `None`
+/// choice for any other function.
+pub(crate) fn choose_table_function(
+    _name: &str,
+    _arguments: &[OperandType],
+) -> Result<FunctionChoice> {
+    Ok(FunctionChoice::LeftToTheEngine)
+}
+
 /// The type the resolver is given for an argument, or `None` for a type that
 /// `pg_type` has no row for here: an enum, a record, or an engine type that
 /// stands for no one type.
