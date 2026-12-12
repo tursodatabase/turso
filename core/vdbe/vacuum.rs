@@ -435,7 +435,7 @@ pub(crate) fn finalize_vacuum_into_output(target: &VacuumTargetBuildContext) -> 
 pub(crate) fn mirror_symbols(source: &Connection, target: &Connection) {
     let source_syms = source.syms.read();
     let mut target_syms = target.syms.write();
-    extend_symbol_map(&mut target_syms.functions, &source_syms.functions);
+    target_syms.extend_functions(&source_syms);
     extend_symbol_map(
         &mut target_syms.functions_by_id,
         &source_syms.functions_by_id,

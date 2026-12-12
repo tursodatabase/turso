@@ -33,10 +33,56 @@ struct sqlite3_stmt {
     link(name = "turso_sqlite3", kind = "raw-dylib")
 )]
 extern "C" {
+    fn sqlite3_user_data(context: *mut libc::c_void) -> *mut libc::c_void;
+    fn sqlite3_aggregate_context(context: *mut libc::c_void, bytes: i32) -> *mut libc::c_void;
+    fn sqlite3_result_error(context: *mut libc::c_void, message: *const libc::c_char, len: i32);
+    fn sqlite3_create_function(
+        db: *mut sqlite3,
+        name: *const libc::c_char,
+        n_args: i32,
+        enc: i32,
+        context: *mut libc::c_void,
+        func: Option<unsafe extern "C" fn(*mut libc::c_void, i32, *mut *mut libc::c_void)>,
+        step: Option<unsafe extern "C" fn(*mut libc::c_void, i32, *mut *mut libc::c_void)>,
+        final_: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+    ) -> i32;
+    fn sqlite3_create_collation(
+        db: *mut sqlite3,
+        name: *const libc::c_char,
+        enc: i32,
+        context: *mut libc::c_void,
+        compare: Option<
+            unsafe extern "C" fn(
+                *mut libc::c_void,
+                i32,
+                *const libc::c_void,
+                i32,
+                *const libc::c_void,
+            ) -> i32,
+        >,
+    ) -> i32;
+    fn sqlite3_create_collation_v2(
+        db: *mut sqlite3,
+        name: *const libc::c_char,
+        enc: i32,
+        context: *mut libc::c_void,
+        compare: Option<
+            unsafe extern "C" fn(
+                *mut libc::c_void,
+                i32,
+                *const libc::c_void,
+                i32,
+                *const libc::c_void,
+            ) -> i32,
+        >,
+        destroy: Option<unsafe extern "C" fn(*mut libc::c_void)>,
+    ) -> i32;
     fn sqlite3_libversion() -> *const libc::c_char;
     fn sqlite3_libversion_number() -> i32;
     fn sqlite3_close(db: *mut sqlite3) -> i32;
+    fn sqlite3_close_v2(db: *mut sqlite3) -> i32;
     fn sqlite3_open(filename: *const libc::c_char, db: *mut *mut sqlite3) -> i32;
+    fn sqlite3_db_readonly(db: *mut sqlite3, db_name: *const libc::c_char) -> i32;
     fn sqlite3_db_filename(db: *mut sqlite3, db_name: *const libc::c_char) -> *const libc::c_char;
     fn sqlite3_exec(
         db: *mut sqlite3,
@@ -53,6 +99,7 @@ extern "C" {
         errmsg: *mut *mut libc::c_char,
     ) -> i32;
     fn sqlite3_errcode(db: *mut sqlite3) -> i32;
+    fn sqlite3_extended_errcode(db: *mut sqlite3) -> i32;
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const libc::c_char;
     fn sqlite3_free(ptr: *mut libc::c_void);
     fn sqlite3_prepare_v2(
@@ -65,6 +112,22 @@ extern "C" {
     fn sqlite3_step(stmt: *mut sqlite3_stmt) -> i32;
     fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> i32;
     fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> i32;
+    fn sqlite3_blob_open(
+        db: *mut sqlite3,
+        database: *const libc::c_char,
+        table: *const libc::c_char,
+        column: *const libc::c_char,
+        rowid: i64,
+        flags: i32,
+        output: *mut *mut libc::c_void,
+    ) -> i32;
+    fn libsql_wal_insert_frame(
+        db: *mut sqlite3,
+        frame_no: u32,
+        frame: *const u8,
+        frame_len: u32,
+        conflict: *mut i32,
+    ) -> i32;
     fn sqlite3_wal_checkpoint(db: *mut sqlite3, db_name: *const libc::c_char) -> i32;
     fn sqlite3_wal_checkpoint_v2(
         db: *mut sqlite3,
@@ -193,9 +256,10 @@ extern "C" {
     fn sqlite3_value_dup(value: *mut libc::c_void) -> *mut libc::c_void;
     fn sqlite3_value_free(value: *mut libc::c_void);
     fn sqlite3_context_db_handle(context: *mut libc::c_void) -> *mut libc::c_void;
-    fn sqlite3_user_data(context: *mut libc::c_void) -> *mut libc::c_void;
 }
 
+const SQLITE_BUSY: i32 = 5;
+const SQLITE_CONSTRAINT: i32 = 19;
 const SQLITE_OK: i32 = 0;
 const SQLITE_ERROR: i32 = 1;
 const SQLITE_MISUSE: i32 = 21;
@@ -225,6 +289,1775 @@ const SQLITE_OPEN_URI: i32 = 0x00000040;
 mod tests {
     use super::*;
 
+    struct ScalarData {
+        db: *mut sqlite3,
+        value: i64,
+        destroyed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    unsafe extern "C" fn scalar_value(ctx: *mut libc::c_void, _: i32, _: *mut *mut libc::c_void) {
+        let data = &*sqlite3_user_data(ctx).cast::<ScalarData>();
+        if sqlite3_context_db_handle(ctx).cast::<sqlite3>() != data.db {
+            sqlite3_result_error(ctx, c"wrong callback database".as_ptr(), -1);
+        } else {
+            sqlite3_result_int64(ctx, data.value);
+        }
+    }
+
+    unsafe extern "C" fn scalar_destroy(data: *mut libc::c_void) {
+        let data = Box::from_raw(data.cast::<ScalarData>());
+        data.destroyed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    unsafe fn scalar_register(
+        db: *mut sqlite3,
+        name: &std::ffi::CStr,
+        argc: i32,
+        value: i64,
+    ) -> (i32, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let destroyed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let data = Box::into_raw(Box::new(ScalarData {
+            db,
+            value,
+            destroyed: destroyed.clone(),
+        }));
+        (
+            sqlite3_create_function_v2(
+                db,
+                name.as_ptr(),
+                argc,
+                SQLITE_UTF8,
+                data.cast(),
+                Some(scalar_value),
+                None,
+                None,
+                Some(scalar_destroy),
+            ),
+            destroyed,
+        )
+    }
+
+    unsafe fn scalar_prepare(db: *mut sqlite3, sql: &str) -> *mut sqlite3_stmt {
+        let sql = std::ffi::CString::new(sql).unwrap();
+        let mut stmt = ptr::null_mut();
+        assert_eq!(
+            sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+            SQLITE_OK,
+            "{sql:?}: {}",
+            std::ffi::CStr::from_ptr(sqlite3_errmsg(db)).to_string_lossy()
+        );
+        stmt
+    }
+
+    unsafe fn scalar_query(db: *mut sqlite3, sql: &str, expected: i64) {
+        let stmt = scalar_prepare(db, sql);
+        assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+        assert_eq!(sqlite3_column_int64(stmt, 0), expected);
+        assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+    }
+
+    #[test]
+    fn scalar_registrations_have_no_process_capacity_limit() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            for n in 0..64 {
+                let name = std::ffi::CString::new(format!("scalar_many_{n}")).unwrap();
+                assert_eq!(
+                    scalar_register(db, &name, 0, n).0,
+                    SQLITE_OK,
+                    "registration {n}"
+                );
+            }
+            for n in 0..64 {
+                scalar_query(db, &format!("SELECT scalar_many_{n}()"), n);
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn scalar_signatures_replace_and_delete_independently() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, zero) = scalar_register(db, c"scalar_overload", 0, 10);
+            assert_eq!(rc, SQLITE_OK);
+            let (rc, one) = scalar_register(db, c"scalar_overload", 1, 11);
+            assert_eq!(rc, SQLITE_OK);
+            let (rc, variadic) = scalar_register(db, c"scalar_overload", -1, 99);
+            assert_eq!(rc, SQLITE_OK);
+            scalar_query(db, "SELECT scalar_overload()", 10);
+            scalar_query(db, "SELECT scalar_overload(7)", 11);
+            scalar_query(db, "SELECT scalar_overload(7,8)", 99);
+            assert_eq!(scalar_register(db, c"scalar_overload", 1, 21).0, SQLITE_OK);
+            assert_eq!(one.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(zero.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(variadic.load(std::sync::atomic::Ordering::SeqCst), 0);
+            scalar_query(db, "SELECT scalar_overload(7)", 21);
+            assert_eq!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"scalar_overload".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                SQLITE_OK
+            );
+            let mut deleted = ptr::null_mut();
+            assert_ne!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT scalar_overload(7)".as_ptr(),
+                    -1,
+                    &mut deleted,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            scalar_query(db, "SELECT scalar_overload(7,8)", 99);
+            assert_eq!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"scalar_overload".as_ptr(),
+                    -1,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                SQLITE_OK
+            );
+            let mut stmt = ptr::null_mut();
+            assert_ne!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT scalar_overload(7)".as_ptr(),
+                    -1,
+                    &mut stmt,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            scalar_query(db, "SELECT scalar_overload()", 10);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(zero.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(variadic.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn scalar_fixed_arity_wins_in_both_registration_orders() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            for (name, reverse) in [(c"scalar_order_a", false), (c"scalar_order_b", true)] {
+                let mut registrations = vec![(0, 10), (1, 11), (-1, 99)];
+                if reverse {
+                    registrations.reverse();
+                }
+                for (argc, value) in registrations {
+                    assert_eq!(scalar_register(db, name, argc, value).0, SQLITE_OK);
+                }
+                let name = name.to_str().unwrap();
+                scalar_query(db, &format!("SELECT {name}()"), 10);
+                scalar_query(db, &format!("SELECT {name}(7)"), 11);
+                scalar_query(db, &format!("SELECT {name}(7,8)"), 99);
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn scalar_and_aggregate_share_registration_signature() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, destroyed) = scalar_register(db, c"scalar_then_aggregate", 1, 10);
+            assert_eq!(rc, SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"scalar_then_aggregate".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    None,
+                    Some(signature_aggregate_step),
+                    Some(signature_aggregate_final)
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            scalar_query(
+                db,
+                "WITH data(x) AS (VALUES (1), (2)) SELECT scalar_then_aggregate(x) FROM data",
+                77,
+            );
+            assert_eq!(
+                scalar_register(db, c"scalar_then_aggregate", 1, 20).0,
+                SQLITE_OK
+            );
+            scalar_query(db, "SELECT scalar_then_aggregate(1)", 20);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    unsafe extern "C" fn signature_aggregate_step(
+        _: *mut libc::c_void,
+        _: i32,
+        _: *mut *mut libc::c_void,
+    ) {
+    }
+    unsafe extern "C" fn signature_aggregate_final(ctx: *mut libc::c_void) {
+        sqlite3_result_int64(ctx, 77);
+    }
+
+    #[test]
+    fn scalar_failed_registration_destroys_userdata_once() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, destroyed) = scalar_register(db, c"scalar_rejected", -2, 1);
+            assert_ne!(rc, SQLITE_OK);
+            assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    unsafe fn reject_aggregate_registration(
+        db: *mut sqlite3,
+        context: *mut libc::c_void,
+        destroy: unsafe extern "C" fn(*mut libc::c_void),
+    ) -> i32 {
+        sqlite3_create_function_v2(
+            db,
+            c"aggregate_rejected".as_ptr(),
+            -2,
+            SQLITE_UTF8,
+            context,
+            None,
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(*mut libc::c_void, i32, *mut *mut libc::c_void),
+                unsafe extern "C" fn(),
+            >(signature_aggregate_step)),
+            Some(std::mem::transmute::<
+                unsafe extern "C" fn(*mut libc::c_void),
+                unsafe extern "C" fn(),
+            >(signature_aggregate_final)),
+            Some(destroy),
+        )
+    }
+
+    unsafe fn reject_partial_aggregate(
+        db: *mut sqlite3,
+        context: *mut libc::c_void,
+        final_only: bool,
+        destroy: unsafe extern "C" fn(*mut libc::c_void),
+    ) -> i32 {
+        let step = std::mem::transmute::<
+            unsafe extern "C" fn(*mut libc::c_void, i32, *mut *mut libc::c_void),
+            unsafe extern "C" fn(),
+        >(signature_aggregate_step);
+        let final_ = std::mem::transmute::<
+            unsafe extern "C" fn(*mut libc::c_void),
+            unsafe extern "C" fn(),
+        >(signature_aggregate_final);
+        sqlite3_create_function_v2(
+            db,
+            c"partial_aggregate".as_ptr(),
+            1,
+            SQLITE_UTF8,
+            context,
+            None,
+            if final_only { None } else { Some(step) },
+            if final_only { Some(final_) } else { None },
+            Some(destroy),
+        )
+    }
+
+    #[test]
+    fn incomplete_aggregate_registration_destroys_userdata_once() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut calls = 0_i32;
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            for final_only in [false, true] {
+                assert_ne!(
+                    reject_partial_aggregate(
+                        db,
+                        (&mut calls as *mut i32).cast(),
+                        final_only,
+                        count_collation_destroy
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(calls, if final_only { 2 } else { 1 });
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(calls, 2);
+        }
+    }
+
+    #[test]
+    fn aggregate_failed_registration_destroys_userdata_once() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut calls = 0_i32;
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_ne!(
+                reject_aggregate_registration(
+                    db,
+                    (&mut calls as *mut i32).cast(),
+                    count_collation_destroy
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(calls, 1);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn rejected_function_destructor_reentry_child() {
+        if std::env::var_os("TURSO_REJECTED_FUNCTION_CHILD").is_none() {
+            return;
+        }
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut probe = CollationOwnerProbe {
+                db,
+                calls: 0,
+                reenter: true,
+                closing: false,
+            };
+            assert_ne!(
+                reject_aggregate_registration(
+                    db,
+                    (&mut probe as *mut CollationOwnerProbe).cast(),
+                    probe_collation_destroy
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(probe.calls, 1);
+            assert_ne!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"scalar_reentry_rejected".as_ptr(),
+                    -2,
+                    SQLITE_UTF8,
+                    (&mut probe as *mut CollationOwnerProbe).cast(),
+                    Some(signature_aggregate_step),
+                    None,
+                    None,
+                    Some(probe_collation_destroy)
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(probe.calls, 2);
+            for final_only in [false, true] {
+                assert_ne!(
+                    reject_partial_aggregate(
+                        db,
+                        (&mut probe as *mut CollationOwnerProbe).cast(),
+                        final_only,
+                        probe_collation_destroy
+                    ),
+                    SQLITE_OK
+                );
+            }
+            assert_eq!(probe.calls, 4);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(probe.calls, 4);
+        }
+    }
+
+    #[test]
+    fn rejected_function_destructor_reentry_is_bounded() {
+        bounded_destructor_child(
+            "tests::rejected_function_destructor_reentry_child",
+            "TURSO_REJECTED_FUNCTION_CHILD",
+        );
+    }
+
+    #[test]
+    fn successful_function_destructor_reentry_child() {
+        if std::env::var_os("TURSO_SUCCESSFUL_FUNCTION_CHILD").is_none() {
+            return;
+        }
+        unsafe {
+            let step_raw = std::mem::transmute::<
+                unsafe extern "C" fn(*mut libc::c_void, i32, *mut *mut libc::c_void),
+                unsafe extern "C" fn(),
+            >(signature_aggregate_step);
+            let final_raw = std::mem::transmute::<
+                unsafe extern "C" fn(*mut libc::c_void),
+                unsafe extern "C" fn(),
+            >(signature_aggregate_final);
+            for mode in 0..4 {
+                let mut db = ptr::null_mut();
+                assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+                let mut old = CollationOwnerProbe {
+                    db,
+                    calls: 0,
+                    reenter: true,
+                    closing: false,
+                };
+                let mut new = CollationOwnerProbe {
+                    db,
+                    calls: 0,
+                    reenter: true,
+                    closing: false,
+                };
+                let aggregate = mode == 1;
+                assert_eq!(
+                    sqlite3_create_function_v2(
+                        db,
+                        c"reentrant".as_ptr(),
+                        1,
+                        SQLITE_UTF8,
+                        (&mut old as *mut CollationOwnerProbe).cast(),
+                        (!aggregate).then_some(signature_aggregate_step),
+                        aggregate.then_some(step_raw),
+                        aggregate.then_some(final_raw),
+                        Some(probe_collation_destroy),
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(
+                    sqlite3_create_function_v2(
+                        db,
+                        if mode == 3 { c"absent" } else { c"reentrant" }.as_ptr(),
+                        1,
+                        SQLITE_UTF8,
+                        (&mut new as *mut CollationOwnerProbe).cast(),
+                        (mode == 0).then_some(signature_aggregate_step),
+                        aggregate.then_some(step_raw),
+                        aggregate.then_some(final_raw),
+                        Some(probe_collation_destroy),
+                    ),
+                    SQLITE_OK
+                );
+                assert_eq!(old.calls, i32::from(mode != 3));
+                #[cfg(not(feature = "sqlite3"))]
+                assert_eq!(new.calls, i32::from(mode >= 2));
+                assert_eq!(sqlite3_close(db), SQLITE_OK);
+                assert_eq!(old.calls, 1);
+                assert_eq!(new.calls, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn successful_function_destructor_reentry_is_bounded() {
+        bounded_destructor_child(
+            "tests::successful_function_destructor_reentry_child",
+            "TURSO_SUCCESSFUL_FUNCTION_CHILD",
+        );
+    }
+
+    #[test]
+    fn trigger_messages_preserve_engine_prefix_text() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"CREATE TABLE messages(value)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            for message in [
+                "Internal error: user payload",
+                "Parse error: user payload",
+                "Corrupt database: user payload",
+                "Env variable error: user payload",
+            ] {
+                let sql = std::ffi::CString::new(format!(
+                    "CREATE TRIGGER reject BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT,'{message}'); END"
+                )).unwrap();
+                assert_eq!(
+                    sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+                    SQLITE_OK
+                );
+                let mut error = ptr::null_mut();
+                assert_eq!(
+                    sqlite3_exec(
+                        db,
+                        c"INSERT INTO messages VALUES(1)".as_ptr(),
+                        None,
+                        ptr::null_mut(),
+                        &mut error,
+                    ),
+                    SQLITE_CONSTRAINT
+                );
+                assert!(!error.is_null());
+                assert_eq!(std::ffi::CStr::from_ptr(error).to_str().unwrap(), message);
+                assert_eq!(
+                    std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                        .to_str()
+                        .unwrap(),
+                    message
+                );
+                sqlite3_free(error.cast());
+                assert_eq!(
+                    sqlite3_exec(
+                        db,
+                        c"DROP TRIGGER reject".as_ptr(),
+                        None,
+                        ptr::null_mut(),
+                        ptr::null_mut()
+                    ),
+                    SQLITE_OK
+                );
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn scalar_prepared_replacement_keeps_userdata_alive() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, old) = scalar_register(db, c"scalar_prepared", 0, 10);
+            assert_eq!(rc, SQLITE_OK);
+            let stmt = scalar_prepare(db, "SELECT scalar_prepared()");
+            let (rc, new) = scalar_register(db, c"scalar_prepared", 0, 20);
+            assert_eq!(rc, SQLITE_OK);
+            #[cfg(not(feature = "sqlite3"))]
+            assert_eq!(old.load(std::sync::atomic::Ordering::SeqCst), 0);
+            #[cfg(feature = "sqlite3")]
+            assert_eq!(old.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 20);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(old.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(new.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(new.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn scalar_deferred_close_keeps_callback_database_alive() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, destroyed) = scalar_register(db, c"scalar_deferred", 0, 42);
+            assert_eq!(rc, SQLITE_OK);
+            let stmt = scalar_prepare(db, "SELECT scalar_deferred()");
+            assert_eq!(sqlite3_close(db), SQLITE_BUSY);
+            assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(sqlite3_close_v2(db), SQLITE_OK);
+            assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 42);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn scalar_deleted_signature_can_be_registered_during_an_active_statement() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, variadic) = scalar_register(db, c"scalar_deleted_active", -1, 99);
+            assert_eq!(rc, SQLITE_OK);
+            let (rc, old) = scalar_register(db, c"scalar_deleted_active", 1, 10);
+            assert_eq!(rc, SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"scalar_deleted_active".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(old.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let mut deleted = ptr::null_mut();
+            assert_ne!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT scalar_deleted_active(7)".as_ptr(),
+                    -1,
+                    &mut deleted,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            let active = scalar_prepare(db, "SELECT 1 UNION ALL SELECT 2");
+            assert_eq!(sqlite3_step(active), SQLITE_ROW);
+            assert_eq!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"scalar_deleted_active".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                SQLITE_OK
+            );
+            let (rc, new) = scalar_register(db, c"scalar_deleted_active", 1, 20);
+            assert_eq!(rc, SQLITE_OK);
+            assert_eq!(new.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(sqlite3_step(active), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(active, 0), 2);
+            assert_eq!(sqlite3_step(active), SQLITE_DONE);
+            assert_eq!(sqlite3_finalize(active), SQLITE_OK);
+            scalar_query(db, "SELECT scalar_deleted_active(7)", 20);
+            scalar_query(db, "SELECT scalar_deleted_active(7,8)", 99);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(old.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(new.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(variadic.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn scalar_active_replacement_is_busy_and_destroys_rejected_userdata() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, old) = scalar_register(db, c"scalar_active", 0, 10);
+            assert_eq!(rc, SQLITE_OK);
+            let stmt = scalar_prepare(
+                db,
+                "SELECT scalar_active() UNION ALL SELECT scalar_active()",
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            let (rc, rejected) = scalar_register(db, c"scalar_active", 0, 20);
+            assert_eq!(rc, SQLITE_BUSY);
+            assert_eq!(rejected.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"scalar_active".as_ptr(),
+                    0,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                SQLITE_BUSY
+            );
+            assert_eq!(old.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 10);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            scalar_query(db, "SELECT scalar_active()", 10);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(old.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn scalar_active_replacement_sets_busy_error_message() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let (rc, _) = scalar_register(db, c"scalar_busy", 1, 7);
+            assert_eq!(rc, SQLITE_OK);
+            let stmt = scalar_prepare(db, "SELECT scalar_busy(1) UNION ALL SELECT 2");
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            let (rc, _) = scalar_register(db, c"scalar_busy", 1, 8);
+            assert_eq!(rc, SQLITE_BUSY);
+            assert_eq!(sqlite3_errcode(db), SQLITE_BUSY);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_str()
+                    .unwrap(),
+                "unable to delete/modify user-function due to active statements"
+            );
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    /// As in SQLite, a collation cannot be replaced or deleted while a
+    /// statement runs. A new collation name can still be registered.
+    #[test]
+    fn collation_change_during_active_statement_is_busy() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut compares = 0_i32;
+            let mut destroyed = 0_i32;
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let register = |db, name: &std::ffi::CStr, compare, destroyed: *mut i32| {
+                sqlite3_create_collation_v2(
+                    db,
+                    name.as_ptr(),
+                    SQLITE_UTF8,
+                    destroyed.cast(),
+                    compare,
+                    Some(count_collation_destroy),
+                )
+            };
+            assert_eq!(
+                sqlite3_create_collation_v2(
+                    db,
+                    c"busy_coll".as_ptr(),
+                    SQLITE_UTF8,
+                    (&mut compares as *mut i32).cast(),
+                    Some(legacy_reverse),
+                    None
+                ),
+                SQLITE_OK
+            );
+            let stmt = scalar_prepare(db, "SELECT 'a' COLLATE busy_coll < 'b' UNION ALL SELECT 2");
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+
+            for compare in [Some(legacy_reverse as _), None] {
+                assert_eq!(
+                    register(db, c"busy_coll", compare, &mut destroyed),
+                    SQLITE_BUSY
+                );
+                assert_eq!(sqlite3_errcode(db), SQLITE_BUSY);
+                assert_eq!(
+                    std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                        .to_str()
+                        .unwrap(),
+                    "unable to delete/modify collation sequence due to active statements"
+                );
+            }
+            assert_eq!(destroyed, 0, "a refused registration keeps its owner");
+            assert_eq!(
+                register(db, c"other_coll", Some(legacy_reverse), &mut destroyed),
+                SQLITE_OK
+            );
+
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(
+                register(db, c"busy_coll", Some(legacy_reverse), &mut destroyed),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(destroyed, 2);
+        }
+    }
+
+    /// SQLite refuses these registrations with SQLITE_MISUSE and runs xDestroy
+    /// once for each of them.
+    #[test]
+    fn invalid_function_registrations_are_misuse() {
+        unsafe extern "C" fn unused_final(_ctx: *mut libc::c_void) {}
+        type Step = unsafe extern "C" fn(*mut libc::c_void, i32, *mut *mut libc::c_void);
+        type Final = unsafe extern "C" fn(*mut libc::c_void);
+        type Opaque = unsafe extern "C" fn();
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let longest = std::ffi::CString::new("a".repeat(255)).unwrap();
+            let too_long = std::ffi::CString::new("b".repeat(256)).unwrap();
+            for (name, argc, expected) in [
+                // SQLite before 3.48 allows 127 arguments, and later versions 1000.
+                (c"args_127", 127, SQLITE_OK),
+                (c"args_1001", 1001, SQLITE_MISUSE),
+                (c"args_minus_2", -2, SQLITE_MISUSE),
+                (longest.as_c_str(), 0, SQLITE_OK),
+                (too_long.as_c_str(), 0, SQLITE_MISUSE),
+            ] {
+                let (rc, destroyed) = scalar_register(db, name, argc, 1);
+                assert_eq!(rc, expected, "{name:?} with {argc} arguments");
+                let destroyed_now = usize::from(expected != SQLITE_OK);
+                assert_eq!(
+                    destroyed.load(std::sync::atomic::Ordering::SeqCst),
+                    destroyed_now
+                );
+            }
+            let step = Some(std::mem::transmute::<Step, Opaque>(scalar_value));
+            let final_ = Some(std::mem::transmute::<Final, Opaque>(unused_final));
+            for (func, step, final_) in [
+                (Some(scalar_value as Step), step, final_),
+                (Some(scalar_value as Step), None, final_),
+                (None, step, None),
+                (None, None, final_),
+            ] {
+                let destroyed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let data = Box::into_raw(Box::new(ScalarData {
+                    db,
+                    value: 1,
+                    destroyed: destroyed.clone(),
+                }));
+                assert_eq!(
+                    sqlite3_create_function_v2(
+                        db,
+                        c"mixed_callbacks".as_ptr(),
+                        1,
+                        SQLITE_UTF8,
+                        data.cast(),
+                        func,
+                        step,
+                        final_,
+                        Some(scalar_destroy),
+                    ),
+                    SQLITE_MISUSE
+                );
+                assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn callback_error_message_has_no_engine_prefix() {
+        unsafe extern "C" fn fail(ctx: *mut libc::c_void, _: i32, _: *mut *mut libc::c_void) {
+            sqlite3_result_error(ctx, c"SQL error!".as_ptr(), -1);
+        }
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"fail".as_ptr(),
+                    0,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    Some(fail),
+                    None,
+                    None,
+                    None,
+                ),
+                SQLITE_OK
+            );
+            let mut error = ptr::null_mut();
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"SELECT fail()".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    &mut error
+                ),
+                SQLITE_ERROR
+            );
+            assert_eq!(
+                std::ffi::CStr::from_ptr(error).to_str().unwrap(),
+                "SQL error!"
+            );
+            sqlite3_free(error.cast());
+            assert_eq!(
+                std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_str()
+                    .unwrap(),
+                "SQL error!"
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn scalar_registrations_are_connection_local() {
+        unsafe {
+            let (mut a, mut b) = (ptr::null_mut(), ptr::null_mut());
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut a), SQLITE_OK);
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut b), SQLITE_OK);
+            let (rc, a_destroyed) = scalar_register(a, c"scalar_shared", 0, 111);
+            assert_eq!(rc, SQLITE_OK);
+            let prepared = scalar_prepare(a, "SELECT scalar_shared()");
+            let (rc, b_destroyed) = scalar_register(b, c"scalar_shared", 0, 222);
+            assert_eq!(rc, SQLITE_OK);
+            assert_eq!(sqlite3_step(prepared), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(prepared, 0), 111);
+            assert_eq!(sqlite3_finalize(prepared), SQLITE_OK);
+            scalar_query(a, "SELECT scalar_shared()", 111);
+            scalar_query(b, "SELECT scalar_shared()", 222);
+            let (rc, replacement) = scalar_register(b, c"scalar_shared", 0, 333);
+            assert_eq!(rc, SQLITE_OK);
+            assert_eq!(b_destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(a_destroyed.load(std::sync::atomic::Ordering::SeqCst), 0);
+            scalar_query(b, "SELECT scalar_shared()", 333);
+            assert_eq!(sqlite3_close(b), SQLITE_OK);
+            assert_eq!(replacement.load(std::sync::atomic::Ordering::SeqCst), 1);
+            scalar_query(a, "SELECT scalar_shared()", 111);
+            assert_eq!(sqlite3_close(a), SQLITE_OK);
+            assert_eq!(a_destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn legacy_scalar_function_registration_executes_callback() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"legacy_answer".as_ptr(),
+                    0,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    Some(legacy_answer),
+                    None,
+                    None
+                ),
+                SQLITE_OK
+            );
+            let mut statement = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT legacy_answer()".as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(statement), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int(statement, 0), 42);
+            assert_eq!(sqlite3_finalize(statement), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    unsafe extern "C" fn legacy_answer(
+        context: *mut libc::c_void,
+        _argc: i32,
+        _argv: *mut *mut libc::c_void,
+    ) {
+        sqlite3_result_int(context, 42);
+    }
+
+    #[test]
+    fn legacy_collation_registration_passes_context_to_callback() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut calls = 0_i32;
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_collation(
+                    db,
+                    c"legacy_reverse".as_ptr(),
+                    SQLITE_UTF8,
+                    &mut calls as *mut i32 as *mut libc::c_void,
+                    Some(legacy_reverse)
+                ),
+                SQLITE_OK
+            );
+            let mut statement = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"SELECT 'a' COLLATE legacy_reverse < 'b'".as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(statement), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int(statement, 0), 0);
+            assert!(calls > 0);
+            assert_eq!(sqlite3_finalize(statement), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    unsafe extern "C" fn count_collation_destroy(context: *mut libc::c_void) {
+        *(context as *mut i32) += 1;
+    }
+
+    #[test]
+    fn null_collation_owner_survives_until_close() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut calls = 0_i32;
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_collation_v2(
+                    db,
+                    c"inactive".as_ptr(),
+                    SQLITE_UTF8,
+                    (&mut calls as *mut i32).cast(),
+                    None,
+                    Some(count_collation_destroy)
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(calls, 0, "registration must retain the new owner");
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(calls, 1);
+        }
+    }
+
+    struct CollationOwnerProbe {
+        db: *mut sqlite3,
+        calls: i32,
+        reenter: bool,
+        closing: bool,
+    }
+
+    unsafe extern "C" fn probe_collation_destroy(context: *mut libc::c_void) {
+        let probe = &mut *context.cast::<CollationOwnerProbe>();
+        probe.calls += 1;
+        if probe.reenter {
+            assert_eq!(sqlite3_changes(probe.db), 0);
+            if probe.closing && !cfg!(feature = "sqlite3") {
+                let mut rejected = 0_i32;
+                assert_eq!(
+                    sqlite3_create_collation_v2(
+                        probe.db,
+                        c"rejected".as_ptr(),
+                        SQLITE_UTF8,
+                        (&mut rejected as *mut i32).cast(),
+                        None,
+                        Some(count_collation_destroy)
+                    ),
+                    SQLITE_MISUSE
+                );
+                assert_eq!(rejected, 0);
+            }
+        }
+    }
+
+    unsafe fn register_inactive(probe: &mut CollationOwnerProbe, name: &std::ffi::CStr) {
+        assert_eq!(
+            sqlite3_create_collation_v2(
+                probe.db,
+                name.as_ptr(),
+                SQLITE_UTF8,
+                (probe as *mut CollationOwnerProbe).cast(),
+                None,
+                Some(probe_collation_destroy)
+            ),
+            SQLITE_OK
+        );
+    }
+
+    #[test]
+    fn null_collation_deferred_close_retains_owner() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut probe = CollationOwnerProbe {
+                db,
+                calls: 0,
+                reenter: false,
+                closing: false,
+            };
+            register_inactive(&mut probe, c"inactive");
+            let mut stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(db, c"SELECT 1".as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_BUSY);
+            assert_eq!(probe.calls, 0);
+            assert_eq!(sqlite3_close_v2(db), SQLITE_OK);
+            assert_eq!(probe.calls, 0);
+            #[cfg(not(feature = "sqlite3"))]
+            {
+                let mut rejected = 0_i32;
+                assert_eq!(
+                    sqlite3_create_collation_v2(
+                        db,
+                        c"inactive".as_ptr(),
+                        SQLITE_UTF8,
+                        (&mut rejected as *mut i32).cast(),
+                        None,
+                        Some(count_collation_destroy)
+                    ),
+                    SQLITE_MISUSE
+                );
+                assert_eq!(rejected, 0);
+            }
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(probe.calls, 1);
+        }
+    }
+
+    #[test]
+    fn null_collation_replacement_releases_each_owner() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            let mut first = CollationOwnerProbe {
+                db,
+                calls: 0,
+                reenter: false,
+                closing: false,
+            };
+            let mut second = CollationOwnerProbe {
+                db,
+                calls: 0,
+                reenter: false,
+                closing: false,
+            };
+            register_inactive(&mut first, c"INACTIVE");
+            register_inactive(&mut second, c"inactive");
+            // SQLite overwrites an already-NULL owner's destructor without calling it.
+            #[cfg(not(feature = "sqlite3"))]
+            assert_eq!(first.calls, 1);
+            #[cfg(feature = "sqlite3")]
+            assert_eq!(first.calls, 0);
+            assert_eq!(second.calls, 0);
+            assert_eq!(
+                sqlite3_create_collation(
+                    db,
+                    c"InAcTiVe".as_ptr(),
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    Some(compare_collation_probe)
+                ),
+                SQLITE_OK
+            );
+            #[cfg(not(feature = "sqlite3"))]
+            assert_eq!(second.calls, 1);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"SELECT 'a' COLLATE inactive < 'b'".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_create_collation(
+                    db,
+                    c"inactive".as_ptr(),
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    None
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"SELECT 'a' COLLATE inactive < 'b'".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_ERROR
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    unsafe extern "C" fn compare_collation_probe(
+        _: *mut libc::c_void,
+        _: i32,
+        _: *const libc::c_void,
+        _: i32,
+        _: *const libc::c_void,
+    ) -> i32 {
+        -1
+    }
+
+    #[test]
+    #[cfg(not(feature = "sqlite3"))]
+    fn rejected_collation_registration_keeps_caller_owner() {
+        unsafe {
+            let mut calls = 0_i32;
+            assert_eq!(
+                sqlite3_create_collation_v2(
+                    ptr::null_mut(),
+                    c"inactive".as_ptr(),
+                    SQLITE_UTF8,
+                    (&mut calls as *mut i32).cast(),
+                    None,
+                    Some(count_collation_destroy)
+                ),
+                SQLITE_MISUSE
+            );
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            #[cfg(not(feature = "sqlite3"))]
+            assert_eq!(
+                sqlite3_create_collation_v2(
+                    db,
+                    ptr::null(),
+                    SQLITE_UTF8,
+                    (&mut calls as *mut i32).cast(),
+                    None,
+                    Some(count_collation_destroy)
+                ),
+                SQLITE_MISUSE
+            );
+            assert_eq!(calls, 0);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(calls, 0);
+        }
+    }
+
+    #[test]
+    fn null_collation_destructor_reentry_child() {
+        if std::env::var_os("TURSO_COLLATION_REENTRY_CHILD").is_none() {
+            return;
+        }
+        unsafe {
+            for mode in 0..5 {
+                let mut db = ptr::null_mut();
+                assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+                let mut probe = CollationOwnerProbe {
+                    db,
+                    calls: 0,
+                    reenter: true,
+                    closing: mode != 3,
+                };
+                if mode == 4 {
+                    probe.closing = false;
+                    assert_eq!(
+                        sqlite3_create_collation_v2(
+                            db,
+                            c"inactive".as_ptr(),
+                            SQLITE_UTF8,
+                            (&mut probe as *mut CollationOwnerProbe).cast(),
+                            Some(compare_collation_probe),
+                            Some(probe_collation_destroy)
+                        ),
+                        SQLITE_OK
+                    );
+                    let mut removed_owner = 0_i32;
+                    assert_eq!(
+                        sqlite3_create_collation_v2(
+                            db,
+                            c"inactive".as_ptr(),
+                            SQLITE_UTF8,
+                            (&mut removed_owner as *mut i32).cast(),
+                            None,
+                            Some(count_collation_destroy)
+                        ),
+                        SQLITE_OK
+                    );
+                    assert_eq!(probe.calls, 1);
+                    assert_eq!(removed_owner, 0);
+                    assert_eq!(sqlite3_close(db), SQLITE_OK);
+                    assert_eq!(removed_owner, 1);
+                    continue;
+                }
+                register_inactive(&mut probe, c"inactive");
+                assert_eq!(probe.calls, 0);
+                if mode == 2 {
+                    let mut stmt = ptr::null_mut();
+                    assert_eq!(
+                        sqlite3_prepare_v2(
+                            db,
+                            c"SELECT 1".as_ptr(),
+                            -1,
+                            &mut stmt,
+                            ptr::null_mut()
+                        ),
+                        SQLITE_OK
+                    );
+                    assert_eq!(sqlite3_close_v2(db), SQLITE_OK);
+                    assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+                } else if mode == 3 {
+                    assert_eq!(
+                        sqlite3_create_collation(
+                            db,
+                            c"inactive".as_ptr(),
+                            SQLITE_UTF8,
+                            ptr::null_mut(),
+                            Some(compare_collation_probe)
+                        ),
+                        SQLITE_OK
+                    );
+                    assert_eq!(sqlite3_close(db), SQLITE_OK);
+                } else if mode == 1 {
+                    assert_eq!(sqlite3_close_v2(db), SQLITE_OK);
+                } else {
+                    assert_eq!(sqlite3_close(db), SQLITE_OK);
+                }
+                #[cfg(not(feature = "sqlite3"))]
+                assert_eq!(probe.calls, 1);
+                #[cfg(feature = "sqlite3")]
+                assert_eq!(probe.calls, if mode == 3 { 0 } else { 1 });
+            }
+        }
+    }
+
+    #[test]
+    fn null_collation_destructor_reentry_is_bounded() {
+        bounded_destructor_child(
+            "tests::null_collation_destructor_reentry_child",
+            "TURSO_COLLATION_REENTRY_CHILD",
+        );
+    }
+
+    fn bounded_destructor_child(test: &str, flag: &str) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(flag, "1")
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("destructor reentry timed out: {test}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    unsafe extern "C" fn legacy_reverse(
+        context: *mut libc::c_void,
+        left_len: i32,
+        left: *const libc::c_void,
+        right_len: i32,
+        right: *const libc::c_void,
+    ) -> i32 {
+        *(context as *mut i32) += 1;
+        let left = std::slice::from_raw_parts(left as *const u8, left_len as usize);
+        let right = std::slice::from_raw_parts(right as *const u8, right_len as usize);
+        match right.cmp(left) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }
+    }
+
+    #[test]
+    fn exec_failure_updates_connection_error_state() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"CREATE TABLE example(id INTEGER PRIMARY KEY); INSERT INTO example VALUES(1)"
+                        .as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"INSERT INTO example VALUES(1)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_CONSTRAINT
+            );
+            assert_eq!(sqlite3_errcode(db), SQLITE_CONSTRAINT);
+            let message = std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                .to_str()
+                .unwrap();
+            assert!(message.contains("UNIQUE"), "{message}");
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"SELECT 1".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_errcode(db), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "sqlite3"))]
+    fn mvcc_exec_conflict_sets_busy_error_on_connection() {
+        unsafe {
+            let dir = tempfile::tempdir().unwrap();
+            let path =
+                std::ffi::CString::new(dir.path().join("conflict.db").to_str().unwrap()).unwrap();
+            let mut first = ptr::null_mut();
+            let mut second = ptr::null_mut();
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut first), SQLITE_OK);
+            assert_eq!(sqlite3_exec(first, c"PRAGMA journal_mode=mvcc; CREATE TABLE example(id INTEGER PRIMARY KEY, value INTEGER); INSERT INTO example VALUES(1,0)".as_ptr(), None, ptr::null_mut(), ptr::null_mut()), SQLITE_OK);
+            assert_eq!(sqlite3_open(path.as_ptr(), &mut second), SQLITE_OK);
+            assert_eq!(
+                sqlite3_exec(
+                    first,
+                    c"BEGIN CONCURRENT; UPDATE example SET value=1 WHERE id=1".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_exec(
+                    second,
+                    c"BEGIN CONCURRENT; UPDATE example SET value=2 WHERE id=1".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_BUSY
+            );
+            assert_eq!(sqlite3_errcode(second), SQLITE_BUSY);
+            assert_eq!(
+                sqlite3_exec(
+                    first,
+                    c"COMMIT".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_close(second), SQLITE_OK);
+            assert_eq!(sqlite3_close(first), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn aggregate_misuse_returns_error_without_aborting() {
+        bounded_destructor_child(
+            "tests::aggregate_misuse_child",
+            "TURSO_AGGREGATE_MISUSE_CHILD",
+        );
+    }
+
+    #[test]
+    fn aggregate_misuse_child() {
+        if std::env::var_os("TURSO_AGGREGATE_MISUSE_CHILD").is_none() {
+            return;
+        }
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"agg".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    None,
+                    Some(signature_aggregate_step),
+                    Some(signature_aggregate_final),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"CREATE TABLE t(x); INSERT INTO t VALUES(1),(2)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            for sql in [
+                "SELECT max(agg(x)) FROM t",
+                "SELECT sum(agg(x)) FROM t",
+                "SELECT agg(agg(x)) FROM t",
+                "SELECT x FROM t WHERE agg(x)>0",
+                "SELECT x FROM t WHERE (SELECT agg(t.x))>0",
+                "SELECT sum((SELECT agg(t.x))) FROM t",
+            ] {
+                let sql = std::ffi::CString::new(sql).unwrap();
+                assert_eq!(
+                    sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+                    SQLITE_ERROR
+                );
+                let message = std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                    .to_str()
+                    .unwrap();
+                assert!(message.contains("misuse of aggregate"), "{message}");
+                scalar_query(db, "SELECT agg(x) FROM t", 77);
+            }
+            scalar_query(db, "SELECT abs(agg(x)) FROM t", 77);
+            scalar_query(db, "SELECT max(a) FROM (SELECT agg(x) AS a FROM t)", 77);
+            scalar_query(db, "SELECT (SELECT agg(t.x)) FROM t", 77);
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    c"CREATE TABLE e(x)".as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            scalar_query(
+                db,
+                "SELECT coalesce((SELECT agg(t.x) FROM e), -1) FROM t",
+                -1,
+            );
+            scalar_query(db, "SELECT (SELECT agg(t.x) FROM t AS u) FROM t", 77);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn aggregate_step_error_stops_execution_and_finalizes_once() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut calls = [0_i32; 3];
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"failing_aggregate".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    calls.as_mut_ptr().cast(),
+                    None,
+                    Some(failing_aggregate_step),
+                    Some(failing_aggregate_final),
+                ),
+                SQLITE_OK
+            );
+            let mut statement = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"WITH input(x) AS (VALUES (1), (2)) SELECT failing_aggregate(x) FROM input"
+                        .as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(statement), SQLITE_ERROR);
+            assert_eq!(sqlite3_errcode(db), SQLITE_ERROR);
+            assert!(std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                .to_str()
+                .unwrap()
+                .contains("aggregate step failed"));
+            assert_eq!(calls, [1, 1, 1]);
+            sqlite3_finalize(statement);
+            assert_eq!(calls, [1, 1, 1]);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    unsafe extern "C" fn failing_aggregate_step(
+        context: *mut libc::c_void,
+        _argc: i32,
+        _argv: *mut *mut libc::c_void,
+    ) {
+        let calls = sqlite3_user_data(context).cast::<i32>();
+        *calls += 1;
+        let state =
+            sqlite3_aggregate_context(context, std::mem::size_of::<i32>() as i32).cast::<i32>();
+        if !state.is_null() {
+            *state += 1;
+        }
+        sqlite3_result_error(context, c"aggregate step failed".as_ptr(), -1);
+    }
+
+    unsafe extern "C" fn failing_aggregate_final(context: *mut libc::c_void) {
+        let calls = sqlite3_user_data(context).cast::<i32>();
+        *calls.add(1) += 1;
+        let state = sqlite3_aggregate_context(context, 0).cast::<i32>();
+        *calls.add(2) = if state.is_null() { -1 } else { *state };
+        sqlite3_result_int(context, 42);
+    }
+
+    #[test]
+    fn aggregate_finalizes_when_another_expression_fails() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut calls = [0_i32; 3];
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"cleanup_track".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    calls.as_mut_ptr().cast(),
+                    None,
+                    Some(cleanup_track_step),
+                    Some(failing_aggregate_final)
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"cleanup_boom".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    ptr::null_mut(),
+                    Some(cleanup_boom),
+                    None,
+                    None
+                ),
+                SQLITE_OK
+            );
+            let mut statement = ptr::null_mut();
+            assert_eq!(sqlite3_prepare_v2(db,
+                c"WITH input(x) AS (VALUES(1),(2)) SELECT cleanup_track(x), sum(cleanup_boom(x)) FROM input".as_ptr(),
+                -1, &mut statement, ptr::null_mut()), SQLITE_OK);
+            assert_eq!(sqlite3_step(statement), SQLITE_ERROR);
+            assert!(std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                .to_str()
+                .unwrap()
+                .contains("separate scalar failed"));
+            sqlite3_finalize(statement);
+            assert_eq!(calls, [1, 1, 1]);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(calls, [1, 1, 1]);
+        }
+    }
+
+    #[test]
+    fn aggregate_finalizes_once_after_success_and_reset() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut calls = [0_i32; 3];
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"cleanup_success".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    calls.as_mut_ptr().cast(),
+                    None,
+                    Some(cleanup_track_step),
+                    Some(failing_aggregate_final)
+                ),
+                SQLITE_OK
+            );
+            let mut statement = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"WITH input(x) AS (VALUES(1),(2)) SELECT cleanup_success(x) FROM input"
+                        .as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            for run in 1..=2 {
+                assert_eq!(sqlite3_step(statement), SQLITE_ROW);
+                assert_eq!(sqlite3_column_int(statement, 0), 42);
+                assert_eq!(sqlite3_step(statement), SQLITE_DONE);
+                assert_eq!(calls, [run * 2, run, 2]);
+                assert_eq!(sqlite3_reset(statement), SQLITE_OK);
+                assert_eq!(calls, [run * 2, run, 2]);
+            }
+            assert_eq!(sqlite3_finalize(statement), SQLITE_OK);
+            assert_eq!(calls, [4, 2, 2]);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn aggregate_finalizes_after_interruption_and_can_be_reused() {
+        unsafe {
+            let mut db = ptr::null_mut();
+            let mut calls = [0_i32; 3];
+            assert_eq!(sqlite3_open(c":memory:".as_ptr(), &mut db), SQLITE_OK);
+            assert_eq!(
+                sqlite3_create_function(
+                    db,
+                    c"cleanup_interrupt".as_ptr(),
+                    1,
+                    SQLITE_UTF8,
+                    calls.as_mut_ptr().cast(),
+                    None,
+                    Some(cleanup_interrupt_step),
+                    Some(failing_aggregate_final)
+                ),
+                SQLITE_OK
+            );
+            let mut statement = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(
+                    db,
+                    c"WITH RECURSIVE input(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM input WHERE x<10000) SELECT cleanup_interrupt(x) FROM input"
+                        .as_ptr(),
+                    -1,
+                    &mut statement,
+                    ptr::null_mut()
+                ),
+                SQLITE_OK
+            );
+            for run in 1..=2 {
+                let previous_steps = calls[0];
+                assert_eq!(sqlite3_step(statement), SQLITE_INTERRUPT);
+                sqlite3_reset(statement);
+                assert!(calls[0] > previous_steps);
+                assert_eq!(calls[1], run);
+                assert_eq!(calls[2], calls[0] - previous_steps);
+            }
+            let after_reset = calls;
+            sqlite3_finalize(statement);
+            assert_eq!(calls, after_reset);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    unsafe extern "C" fn cleanup_interrupt_step(
+        context: *mut libc::c_void,
+        argc: i32,
+        argv: *mut *mut libc::c_void,
+    ) {
+        cleanup_track_step(context, argc, argv);
+        sqlite3_interrupt(sqlite3_context_db_handle(context).cast());
+    }
+
+    unsafe extern "C" fn cleanup_track_step(
+        context: *mut libc::c_void,
+        _argc: i32,
+        _argv: *mut *mut libc::c_void,
+    ) {
+        let calls = sqlite3_user_data(context).cast::<i32>();
+        *calls += 1;
+        let state =
+            sqlite3_aggregate_context(context, std::mem::size_of::<i32>() as i32).cast::<i32>();
+        if !state.is_null() {
+            *state += 1;
+        }
+    }
+
+    unsafe extern "C" fn cleanup_boom(
+        context: *mut libc::c_void,
+        _argc: i32,
+        _argv: *mut *mut libc::c_void,
+    ) {
+        sqlite3_result_error(context, c"separate scalar failed".as_ptr(), -1);
+    }
+
     #[test]
     fn test_libversion() {
         unsafe {
@@ -249,11 +2082,180 @@ mod tests {
     #[test]
     fn test_open_not_found() {
         unsafe {
-            let mut db = ptr::null_mut();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("absent/local.db");
+            let filename = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            for use_v2 in [false, true] {
+                for close_v2 in [false, true] {
+                    let mut db = ptr::dangling_mut();
+                    let rc = if use_v2 {
+                        sqlite3_open_v2(filename.as_ptr(), &mut db, 6, ptr::null())
+                    } else {
+                        sqlite3_open(filename.as_ptr(), &mut db)
+                    };
+                    assert_eq!(rc, SQLITE_CANTOPEN);
+                    assert!(!db.is_null(), "failed open must return an error handle");
+                    assert_ne!(
+                        db,
+                        ptr::dangling_mut(),
+                        "open must replace the output pointer"
+                    );
+                    assert_eq!(sqlite3_errcode(db), SQLITE_CANTOPEN);
+                    assert_eq!(sqlite3_extended_errcode(db), SQLITE_CANTOPEN);
+                    let message = std::ffi::CStr::from_ptr(sqlite3_errmsg(db))
+                        .to_str()
+                        .unwrap();
+                    assert!(!message.is_empty());
+                    assert_ne!(message, "out of memory");
+                    assert_eq!(sqlite3_errcode(db), SQLITE_CANTOPEN);
+                    assert_eq!(
+                        if close_v2 {
+                            sqlite3_close_v2(db)
+                        } else {
+                            sqlite3_close(db)
+                        },
+                        SQLITE_OK
+                    );
+                    assert!(!path.exists());
+                    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_null_error_introspection() {
+        unsafe {
+            assert_eq!(sqlite3_errcode(ptr::null_mut()), 7);
+            assert_eq!(sqlite3_extended_errcode(ptr::null_mut()), 7);
             assert_eq!(
-                sqlite3_open(c"not-found/local.db".as_ptr(), &mut db),
-                SQLITE_CANTOPEN
+                std::ffi::CStr::from_ptr(sqlite3_errmsg(ptr::null_mut())),
+                c"out of memory"
             );
+        }
+    }
+
+    #[cfg(not(feature = "sqlite3"))]
+    #[test]
+    fn test_failed_open_operations() {
+        unsafe {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("absent/local.db");
+            let filename = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(filename.as_ptr(), &mut db), SQLITE_CANTOPEN);
+            assert!(!db.is_null());
+            let message = std::ffi::CStr::from_ptr(sqlite3_errmsg(db)).to_owned();
+            let mut stmt = ptr::dangling_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(db, c"SELECT 1".as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                SQLITE_MISUSE
+            );
+            assert!(stmt.is_null());
+            for sql in [c"", c"SELECT 1"] {
+                assert_eq!(
+                    sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()),
+                    SQLITE_MISUSE
+                );
+            }
+            assert_eq!(sqlite3_db_readonly(db, c"main".as_ptr()), -1);
+            assert_eq!(sqlite3_changes64(db), 0);
+            assert_eq!(sqlite3_total_changes64(db), 0);
+            assert_eq!(sqlite3_last_insert_rowid(db), 0);
+            assert_eq!(sqlite3_get_autocommit(db), 1);
+            assert_eq!(
+                sqlite3_busy_handler(db, None, ptr::null_mut()),
+                SQLITE_MISUSE
+            );
+            assert_eq!(sqlite3_busy_timeout(db, 1), SQLITE_MISUSE);
+            sqlite3_progress_handler(db, 1, None, ptr::null_mut());
+            sqlite3_interrupt(db);
+            assert_eq!(
+                sqlite3_create_collation(db, c"unused".as_ptr(), 1, ptr::null_mut(), None),
+                SQLITE_MISUSE
+            );
+            assert_eq!(
+                sqlite3_create_function_v2(
+                    db,
+                    c"unused".as_ptr(),
+                    0,
+                    1,
+                    ptr::null_mut(),
+                    None,
+                    None,
+                    None,
+                    None
+                ),
+                SQLITE_MISUSE
+            );
+            assert_eq!(
+                sqlite3_table_column_metadata(
+                    db,
+                    c"main".as_ptr(),
+                    c"unused".as_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                SQLITE_MISUSE
+            );
+            let mut blob = ptr::dangling_mut();
+            assert_eq!(
+                sqlite3_blob_open(
+                    db,
+                    c"main".as_ptr(),
+                    c"unused".as_ptr(),
+                    c"unused".as_ptr(),
+                    1,
+                    0,
+                    &mut blob
+                ),
+                SQLITE_MISUSE
+            );
+            assert!(blob.is_null());
+            let (rc, destroyed) = scalar_register(db, c"failed_registration", 0, 1);
+            assert_eq!(rc, SQLITE_MISUSE);
+            assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(sqlite3_wal_checkpoint(db, ptr::null()), SQLITE_MISUSE);
+            let mut frame_count = 0;
+            assert_eq!(libsql_wal_frame_count(db, &mut frame_count), SQLITE_MISUSE);
+            assert_eq!(
+                libsql_wal_get_frame(db, 1, ptr::null_mut(), 0),
+                SQLITE_MISUSE
+            );
+            assert_eq!(libsql_wal_disable_checkpoint(db), SQLITE_MISUSE);
+            assert_eq!(
+                libsql_wal_insert_frame(db, 1, ptr::null(), 0, ptr::null_mut()),
+                SQLITE_MISUSE
+            );
+            assert_eq!(sqlite3_errcode(db), SQLITE_CANTOPEN);
+            assert_eq!(sqlite3_extended_errcode(db), SQLITE_CANTOPEN);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(sqlite3_errmsg(db)),
+                message.as_c_str()
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+            assert_eq!(destroyed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[cfg(not(feature = "sqlite3"))]
+    #[test]
+    fn test_open_invalid_input_clears_output() {
+        unsafe {
+            for use_v2 in [false, true] {
+                let mut db = ptr::dangling_mut();
+                let rc = if use_v2 {
+                    sqlite3_open_v2(ptr::null(), &mut db, 6, ptr::null())
+                } else {
+                    sqlite3_open(ptr::null(), &mut db)
+                };
+                assert_eq!(rc, SQLITE_MISUSE);
+                assert!(db.is_null());
+            }
         }
     }
 
