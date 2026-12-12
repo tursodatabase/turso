@@ -2605,6 +2605,111 @@ async fn test_batch_executes_parameterized_statements_in_order() {
 }
 
 #[tokio::test]
+async fn test_batch_reports_only_the_rowids_inserted_by_each_statement() {
+    let conn = memory_connection().await;
+    let results = conn
+        .batch([
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+            "CREATE TABLE tags(id INTEGER PRIMARY KEY)",
+            "INSERT INTO notes VALUES (0, 'zero')",
+            "INSERT INTO tags VALUES (0)",
+            "INSERT INTO tags VALUES (9)",
+            "INSERT INTO notes VALUES (0, 'updated') ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            "INSERT INTO notes VALUES (2, 'new'), (0, 'mixed') ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING id",
+            "CREATE TABLE copied AS SELECT * FROM notes",
+            "INSERT OR IGNORE INTO notes VALUES (2, 'ignored')",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.last_insert_rowid())
+            .collect::<Vec<_>>(),
+        [
+            None,
+            None,
+            Some(0),
+            Some(0),
+            Some(9),
+            None,
+            Some(2),
+            None,
+            None
+        ],
+    );
+}
+
+#[tokio::test]
+async fn test_returning_rows_report_insert_rowid_after_completion() {
+    let conn = memory_connection().await;
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)", ())
+        .await
+        .unwrap();
+    let mut stmt = conn.prepare(
+        "INSERT INTO notes VALUES (0, ?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING body",
+    ).await.unwrap();
+
+    let mut inserted = stmt.query(["inserted"]).await.unwrap();
+    assert!(inserted.next().await.unwrap().is_some());
+    assert_eq!(inserted.last_insert_rowid(), None);
+    assert!(inserted.next().await.unwrap().is_none());
+    assert_eq!(inserted.last_insert_rowid(), Some(0));
+
+    let mut updated = stmt.query(["updated"]).await.unwrap();
+    assert!(updated.next().await.unwrap().is_some());
+    assert!(updated.next().await.unwrap().is_none());
+    assert_eq!(updated.last_insert_rowid(), None);
+    assert_eq!(inserted.last_insert_rowid(), Some(0));
+    assert!(inserted.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn test_failed_returning_cursor_stays_finished_after_statement_reuse() {
+    let conn = memory_connection().await;
+    for sql in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO parent VALUES (2)",
+    ] {
+        conn.execute(sql, ()).await.unwrap();
+    }
+
+    let mut stmt = conn
+        .prepare("INSERT INTO child VALUES (?1, ?1) RETURNING id")
+        .await
+        .unwrap();
+    let mut failed = stmt.query([1]).await.unwrap();
+    assert_eq!(
+        failed.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        1
+    );
+    let error = failed.next().await.unwrap_err();
+    assert!(
+        error.to_string().contains("FOREIGN KEY constraint failed"),
+        "{error}"
+    );
+    assert_eq!(failed.last_insert_rowid(), None);
+
+    let mut inserted = stmt.query([2]).await.unwrap();
+    assert!(failed.next().await.unwrap().is_none());
+    assert_eq!(
+        inserted
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<i64>(0)
+            .unwrap(),
+        2
+    );
+    assert!(inserted.next().await.unwrap().is_none());
+    assert_eq!(inserted.last_insert_rowid(), Some(2));
+    assert_eq!(failed.last_insert_rowid(), None);
+}
+
+#[tokio::test]
 async fn test_batch_accepts_strings_and_pairs() {
     let conn = memory_connection().await;
     conn.execute("CREATE TABLE t (x INTEGER)", ())
