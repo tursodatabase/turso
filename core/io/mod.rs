@@ -1,4 +1,4 @@
-use crate::alloc::DynBoxedSlice;
+use crate::alloc::{DynBoxedSlice, DynVec};
 use crate::storage::buffer_pool::ArenaBuffer;
 use crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE;
 use crate::sync::Arc;
@@ -695,12 +695,12 @@ pub enum SharedBufferData {
 
 #[derive(Clone)]
 pub struct SharedBufferView {
-    data: Arc<DynBoxedSlice<u8>>,
+    data: Arc<DynVec<u8>>,
     start: usize,
 }
 
 impl SharedBufferView {
-    fn new(data: Arc<DynBoxedSlice<u8>>, start: usize) -> Self {
+    fn new(data: Arc<DynVec<u8>>, start: usize) -> Self {
         assert!(
             start <= data.len(),
             "SharedBufferData::new_view: start ({start}) > data.len() ({})",
@@ -718,11 +718,11 @@ impl SharedBufferView {
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.data.as_ref().as_ref()[self.start..]
+        &self.data[self.start..]
     }
 
     pub fn as_ptr(&self) -> *const u8 {
-        unsafe { self.data.as_ref().as_ptr().add(self.start) }
+        unsafe { self.data.as_ptr().add(self.start) }
     }
 }
 
@@ -731,7 +731,7 @@ impl SharedBufferData {
         Self::Full(data)
     }
 
-    pub fn new_view(data: Arc<DynBoxedSlice<u8>>, start: usize) -> Self {
+    pub fn new_view(data: Arc<DynVec<u8>>, start: usize) -> Self {
         Self::View(SharedBufferView::new(data, start))
     }
 
@@ -973,7 +973,7 @@ crate::thread::thread_local! {
 mod buffer_tests {
     use super::*;
 
-    fn shared_bytes(bytes: &[u8]) -> Arc<DynBoxedSlice<u8>> {
+    fn shared_bytes(bytes: &[u8]) -> DynVec<u8> {
         let mut data =
             <crate::alloc::DynVec<u8> as crate::alloc::TursoVecInExt<
                 u8,
@@ -981,7 +981,7 @@ mod buffer_tests {
             >>::try_with_capacity_in(bytes.len(), crate::alloc::DynAllocator::default())
             .expect("failed to allocate shared buffer test data");
         data.extend_from_slice(bytes);
-        Arc::new(data.into_boxed_slice())
+        data
     }
 
     #[test]
@@ -1002,7 +1002,7 @@ mod buffer_tests {
 
     #[test]
     fn shared_buffer_exposes_arc_bytes() {
-        let data = shared_bytes(&[1, 2, 3, 4]);
+        let data = Arc::new(shared_bytes(&[1, 2, 3, 4]).into_boxed_slice());
         let buffer = Buffer::new_shared(data.clone());
 
         assert_eq!(buffer.len(), 4);
@@ -1014,13 +1014,13 @@ mod buffer_tests {
 
     #[test]
     fn shared_buffer_view_exposes_tail_without_copying() {
-        let data = shared_bytes(&[0, 1, 2, 3, 4]);
+        let data = Arc::new(shared_bytes(&[0, 1, 2, 3, 4]));
         let shared = SharedBufferData::new_view(data.clone(), 2);
         let buffer = Buffer::new_shared_data(shared.clone());
 
         assert_eq!(shared.len(), 3);
         assert_eq!(shared.as_slice(), &[2, 3, 4]);
-        assert_eq!(shared.as_ptr(), unsafe { data.as_ref().as_ptr().add(2) });
+        assert_eq!(shared.as_ptr(), unsafe { data.as_ptr().add(2) });
         assert_eq!(buffer.len(), 3);
         assert_eq!(buffer.as_slice(), &[2, 3, 4]);
         assert_eq!(buffer.as_ptr(), shared.as_ptr());

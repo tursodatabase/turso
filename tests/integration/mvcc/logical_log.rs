@@ -1,7 +1,7 @@
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::commit_tx;
 use super::transactions::generate_simple_string_row;
-use crate::common::maybe_setup_tracing;
+use crate::common::{maybe_setup_tracing, ExecRows};
 use rand::rng;
 use rand::Rng;
 use rand_chacha::rand_core::RngCore;
@@ -416,4 +416,71 @@ fn test_logical_log_read_table_and_index_rows() {
         };
         assert_eq!(index_rowid_val, row_id, "Index rowid should match");
     }
+}
+
+/// What this test checks: The bytes that a commit appends to the logical log for a new row and for
+/// an update of a row that a checkpoint wrote to the B-tree.
+/// Why this matters: Recovery and raw-log readers decode these bytes.
+#[test]
+fn test_logical_log_bytes_of_insert_and_update() {
+    const TX_HEADER_SIZE: usize = 24;
+    const TX_TRAILER_SIZE: usize = 8;
+    const UPSERT_TABLE: u8 = 0;
+    const DELETE_TABLE: u8 = 1;
+    const UPSERT_INDEX: u8 = 2;
+    const DELETE_INDEX: u8 = 3;
+    const BTREE_RESIDENT: u8 = 1;
+
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let log_path = std::path::Path::new(db.path()).with_extension("db-log");
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX t_v ON t(v)").unwrap();
+    conn.execute("INSERT INTO t VALUES (5, 'a')").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    // The first commit after a checkpoint also writes the log header.
+    conn.execute("INSERT INTO t VALUES (6, 'b')").unwrap();
+
+    let root_page = |name: &str| -> i32 {
+        let rows: Vec<(i64,)> = conn.exec_rows(&format!(
+            "SELECT rootpage FROM sqlite_schema WHERE name = '{name}'"
+        ));
+        rows[0].0 as i32
+    };
+    let (table, index) = (root_page("t"), root_page("t_v"));
+    let op = |tag: u8, flags: u8, root_page: i32, payload: &[u8]| {
+        let mut bytes = vec![tag, flags];
+        bytes.extend((-root_page).to_le_bytes());
+        bytes.push(payload.len() as u8);
+        bytes.extend(payload);
+        bytes
+    };
+    let logged_ops = |sql: &str| {
+        let start = std::fs::read(&log_path).unwrap().len();
+        conn.execute(sql).unwrap();
+        let log = std::fs::read(&log_path).unwrap();
+        log[start + TX_HEADER_SIZE..log.len() - TX_TRAILER_SIZE].to_vec()
+    };
+
+    // A table op holds the rowid, then the record (NULL, 'c'). An index op
+    // holds the record ('c', 7).
+    assert_eq!(
+        logged_ops("INSERT INTO t VALUES (7, 'c')"),
+        [
+            op(UPSERT_INDEX, 0, index, &[3, 15, 1, b'c', 7]),
+            op(UPSERT_TABLE, 0, table, &[7, 3, 0, 15, b'c']),
+        ]
+        .concat()
+    );
+    assert_eq!(
+        logged_ops("UPDATE t SET v = 'd' WHERE id = 5"),
+        [
+            op(DELETE_INDEX, BTREE_RESIDENT, index, &[3, 15, 1, b'a', 5]),
+            op(UPSERT_INDEX, 0, index, &[3, 15, 1, b'd', 5]),
+            op(DELETE_TABLE, BTREE_RESIDENT, table, &[5]),
+            op(UPSERT_TABLE, BTREE_RESIDENT, table, &[5, 3, 0, 15, b'd']),
+        ]
+        .concat()
+    );
 }

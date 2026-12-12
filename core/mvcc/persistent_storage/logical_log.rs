@@ -881,12 +881,8 @@ impl LogicalLog {
 
         // 6. Observer hook: gets shared ownership of a zero-copy view into the
         // on-disk bytes.
-        let raw = Arc::new(tx.buf.into_boxed_slice());
-        let shared = if is_first_write {
-            SharedBufferData::new(raw)
-        } else {
-            SharedBufferData::new_view(raw, LOG_HDR_SIZE)
-        };
+        let start = if is_first_write { 0 } else { LOG_HDR_SIZE };
+        let shared = SharedBufferData::new_view(Arc::new(tx.buf), start);
         if let Some(cb) = on_serialization_complete {
             // `self.running_crc` has not been touched yet in this write: it is
             // still the committed pre-frame chain value (seeded from the salt
@@ -4260,7 +4256,7 @@ mod tests {
         };
 
         let row1 = generate_simple_string_row((-2).into(), 1, "first");
-        let tx1 = crate::mvcc::database::LogRecord::for_test(
+        let mut tx1 = crate::mvcc::database::LogRecord::for_test(
             1,
             &[(
                 row1.id,
@@ -4277,12 +4273,15 @@ mod tests {
             )],
             None,
         );
+        // With spare capacity, a shrink of the buffer can move its bytes.
+        tx1.buf.reserve(1024 * 1024);
+        let first_ptr = tx1.buf.as_ptr();
         let (c, first_len) = log.log_tx_deferred_offset(tx1, Some(&callback)).unwrap();
         io.wait_for_completion(c).unwrap();
         log.advance_offset_after_success(first_len);
 
         let row2 = generate_simple_string_row((-2).into(), 2, "second");
-        let tx2 = crate::mvcc::database::LogRecord::for_test(
+        let mut tx2 = crate::mvcc::database::LogRecord::for_test(
             2,
             &[(
                 row2.id,
@@ -4299,6 +4298,9 @@ mod tests {
             )],
             None,
         );
+        tx2.buf.reserve(1024 * 1024);
+        // The log header slot is not part of the second write.
+        let second_ptr = tx2.buf[LOG_HDR_SIZE..].as_ptr();
         let (c, second_len) = log.log_tx_deferred_offset(tx2, Some(&callback)).unwrap();
         io.wait_for_completion(c).unwrap();
         log.advance_offset_after_success(second_len);
@@ -4307,8 +4309,8 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert_eq!(captured[0].0.len(), first_len as usize);
         assert_eq!(captured[1].0.len(), second_len as usize);
-        assert!(matches!(&captured[0].0, SharedBufferData::Full(_)));
-        assert!(matches!(&captured[1].0, SharedBufferData::View(_)));
+        assert_eq!(captured[0].0.as_ptr(), first_ptr);
+        assert_eq!(captured[1].0.as_ptr(), second_ptr);
 
         let first_on_disk = read_file_range_bytes(&file, &io, 0, first_len as usize);
         let second_on_disk = read_file_range_bytes(&file, &io, first_len, second_len as usize);
