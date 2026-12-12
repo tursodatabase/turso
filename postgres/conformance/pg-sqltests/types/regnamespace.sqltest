@@ -1,0 +1,95 @@
+# The regnamespace type: the oid of a schema, written as the name of the schema.
+
+@database :memory:
+
+test regnamespace-reads-the-name-of-a-schema {
+    CREATE SCHEMA "My S";
+    SELECT 'pg_catalog'::regnamespace, 'public'::regnamespace::oid, '"My S"'::regnamespace,
+           'PUBLIC'::regnamespace, 'information_schema'::regnamespace;
+}
+expect {
+    pg_catalog|2200|"My S"|public|information_schema
+}
+
+test regnamespace-reads-a-number-and-a-dash {
+    SELECT 11::regnamespace, '2200'::regnamespace, 0::regnamespace, '-'::regnamespace::oid,
+           99999::regnamespace;
+}
+expect {
+    pg_catalog|public|-|0|99999
+}
+
+test regnamespace-of-a-schema-that-does-not-exist {
+    SELECT 'nosuch'::regnamespace;
+}
+@sqlstate 3F000
+expect error {
+    schema "nosuch" does not exist
+}
+
+test regnamespace-compares-with-an-oid-column {
+    CREATE TABLE t (id integer PRIMARY KEY);
+    SELECT relname FROM pg_class
+    WHERE relnamespace = 'public'::regnamespace AND relname = 't';
+    SELECT nspname, oid::regnamespace FROM pg_namespace WHERE oid = 'pg_catalog'::regnamespace;
+    SELECT count(*) FROM pg_opclass WHERE opcnamespace = 'pg_catalog'::pg_catalog.regnamespace AND false;
+}
+expect {
+    t
+    pg_catalog|pg_catalog
+    0
+}
+
+test regnamespace-casts-to-and-from-integers {
+    SELECT 11::int2::regnamespace, 11::int8::regnamespace, 'public'::regnamespace::int4,
+           'public'::regnamespace::int8, 'public'::regnamespace::text;
+}
+expect {
+    pg_catalog|pg_catalog|2200|2200|public
+}
+
+test regnamespace-has-its-row-in-pg-type {
+    SELECT typname, typcategory, typlen, typarray FROM pg_type WHERE oid = 'regnamespace'::regtype;
+}
+expect {
+    regnamespace|N|4|4090
+}
+
+test regnamespace-drops-the-spaces-around-a-name {
+    SELECT ' pg_catalog '::regnamespace, '  "public"  '::regnamespace;
+}
+expect {
+    pg_catalog|public
+}
+
+test regnamespace-refuses-a-name-with-a-schema {
+    SELECT 'a.b'::regnamespace;
+}
+@sqlstate 42602
+expect error {
+    invalid name syntax
+}
+
+test regnamespace-refuses-a-quote-with-no-end {
+    SELECT '"Pg_catalog'::regnamespace;
+}
+@sqlstate 42602
+expect error {
+    invalid name syntax
+}
+
+test regnamespace-refuses-an-empty-name {
+    SELECT ''::regnamespace;
+}
+@sqlstate 42602
+expect error {
+    invalid name syntax
+}
+
+test regnamespace-reads-digits-between-spaces-as-a-name {
+    SELECT ' 11 '::regnamespace;
+}
+@sqlstate 3F000
+expect error {
+    schema "11" does not exist
+}

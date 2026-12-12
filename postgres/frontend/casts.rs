@@ -17,9 +17,9 @@ use crate::pg_type::{
 };
 use crate::pg_type::{
     date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, interval_text, interval_to_time,
-    mac_address_text, network_text, regtype_text, time_out_of_range, time_text, time_to_interval,
-    timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamp_to_time, timestamptz_text,
-    vector_text, Interval,
+    mac_address_text, network_text, regnamespace_text, regtype_text, time_out_of_range, time_text,
+    time_to_interval, timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamp_to_time,
+    timestamptz_text, vector_text, Interval,
 };
 use crate::text::encode_bytea;
 use std::sync::Arc;
@@ -53,6 +53,7 @@ pub(crate) enum CastType {
     RegClass,
     Uuid,
     RegType,
+    RegNamespace,
     Int2Vector,
     OidVector,
     Bytea,
@@ -94,6 +95,7 @@ impl CastType {
             Self::RegClass => "regclass",
             Self::Uuid => "uuid",
             Self::RegType => "regtype",
+            Self::RegNamespace => "regnamespace",
             Self::Int2Vector => "int2vector",
             Self::OidVector => "oidvector",
             Self::Bytea => "bytea",
@@ -140,6 +142,7 @@ impl CastType {
             "regclass" => Self::RegClass,
             "uuid" => Self::Uuid,
             "regtype" => Self::RegType,
+            "regnamespace" => Self::RegNamespace,
             "int2vector" => Self::Int2Vector,
             "oidvector" => Self::OidVector,
             "bytea" => Self::Bytea,
@@ -177,7 +180,7 @@ impl CastType {
             Self::Int2 => Some(i64::from(i16::MIN)),
             Self::Int4 => Some(i64::from(i32::MIN)),
             Self::Int8 => Some(i64::MIN),
-            Self::Oid | Self::RegClass | Self::RegType => Some(0),
+            Self::Oid | Self::RegClass | Self::RegType | Self::RegNamespace => Some(0),
             _ => None,
         }
     }
@@ -272,6 +275,13 @@ const CASTS: &[Cast] = &[
     cast(RegType, Oid, I),
     cast(RegType, Int4, A),
     cast(RegType, Int8, A),
+    cast(Int2, RegNamespace, I),
+    cast(Int4, RegNamespace, I),
+    cast(Int8, RegNamespace, I),
+    cast(Oid, RegNamespace, I),
+    cast(RegNamespace, Oid, I),
+    cast(RegNamespace, Int4, A),
+    cast(RegNamespace, Int8, A),
     cast_by(Int2, Bytea, E, 6367),
     cast_by(Int4, Bytea, E, 6368),
     cast_by(Int8, Bytea, E, 6369),
@@ -505,7 +515,7 @@ pub(crate) fn convert(
     if target.is_float() {
         return to_float(value, source, target);
     }
-    if matches!(target, Oid | RegClass | RegType) {
+    if matches!(target, Oid | RegClass | RegType | RegNamespace) {
         return to_oid(value, source);
     }
     match target {
@@ -644,7 +654,9 @@ fn to_oid(value: &Value, source: CastType) -> Result<Value> {
 fn to_integer(value: &Value, source: CastType, target: CastType) -> Result<Value> {
     let number = match (value, source) {
         (Value::Text(text), CastType::Numeric) => numeric_text_to_i64(text.as_str(), target)?,
-        (Value::Numeric(Numeric::Integer(n)), Oid | RegClass | RegType) if target == Int4 => {
+        (Value::Numeric(Numeric::Integer(n)), Oid | RegClass | RegType | RegNamespace)
+            if target == Int4 =>
+        {
             i64::from(*n as u32 as i32)
         }
         (Value::Numeric(Numeric::Integer(n)), _) => *n,
@@ -795,6 +807,9 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         }
         (Value::Numeric(Numeric::Integer(n)), CastType::RegClass) => regclass_text(connection, *n),
         (Value::Numeric(Numeric::Integer(n)), CastType::RegType) => regtype_text(connection, *n),
+        (Value::Numeric(Numeric::Integer(n)), CastType::RegNamespace) => {
+            regnamespace_text(connection, *n)
+        }
         (Value::Numeric(Numeric::Integer(stored)), CastType::Date) => i32::try_from(*stored)
             .map(date_text)
             .map_err(|_| date_out_of_range())?,

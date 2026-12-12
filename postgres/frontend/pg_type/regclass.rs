@@ -65,6 +65,13 @@ pub(super) fn dash_or_oid(text: &str) -> Result<Option<i64>> {
     }
 }
 
+/// The name that `text` gives when it is one identifier with no qualifier.
+pub(super) fn single_name(text: &str) -> Result<String> {
+    <[String; 1]>::try_from(qualified_names(text)?)
+        .map(|[name]| name)
+        .map_err(|_| invalid_name_syntax())
+}
+
 /// The identifiers of a dotted name, as PostgreSQL's SplitIdentifierString
 /// reads them.
 fn qualified_names(text: &str) -> Result<Vec<String>> {

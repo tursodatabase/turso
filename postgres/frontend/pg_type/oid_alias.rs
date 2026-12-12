@@ -1,7 +1,9 @@
 //! The types that are the oid of an object of the catalog: regclass, the oid
-//! of a relation, and regtype, the oid of a type.
+//! of a relation, regtype, the oid of a type, and regnamespace, the oid of a
+//! schema.
 
 use super::oid::oid_coerce;
+use super::regnamespace::regnamespace_oid_of_text;
 use super::regtype::regtype_oid_of_text;
 use super::{FormatName, RegisteredType};
 use std::sync::Arc;
@@ -12,8 +14,9 @@ use turso_core::{Connection, LimboError, Result, Value};
 /// An oid alias value is the oid of the object, stored as that integer.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum OidAlias {
-    RegClass,
-    RegType,
+    Class,
+    Type,
+    Namespace,
 }
 
 impl OidAlias {
@@ -24,16 +27,18 @@ impl OidAlias {
             LimboError::InternalError(format!("the input of {} needs a connection", self.name()))
         })?;
         let oid = match self {
-            OidAlias::RegClass => crate::catalog::regclass_oid_of_text(connection, text)?,
-            OidAlias::RegType => regtype_oid_of_text(connection, text)?,
+            OidAlias::Class => crate::catalog::regclass_oid_of_text(connection, text)?,
+            OidAlias::Type => regtype_oid_of_text(connection, text)?,
+            OidAlias::Namespace => regnamespace_oid_of_text(connection, text)?,
         };
         Ok(Value::from_i64(oid))
     }
 
     fn name(self) -> &'static str {
         match self {
-            OidAlias::RegClass => "regclass",
-            OidAlias::RegType => "regtype",
+            OidAlias::Class => "regclass",
+            OidAlias::Type => "regtype",
+            OidAlias::Namespace => "regnamespace",
         }
     }
 }
@@ -56,8 +61,9 @@ impl Type for OidAlias {
 
     fn input(&self) -> Option<TextInput> {
         Some(match self {
-            OidAlias::RegClass => |connection, text| OidAlias::RegClass.read(connection, text),
-            OidAlias::RegType => |connection, text| OidAlias::RegType.read(connection, text),
+            OidAlias::Class => |connection, text| OidAlias::Class.read(connection, text),
+            OidAlias::Type => |connection, text| OidAlias::Type.read(connection, text),
+            OidAlias::Namespace => |connection, text| OidAlias::Namespace.read(connection, text),
         })
     }
 

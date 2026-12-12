@@ -8381,8 +8381,9 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),
         "REGTYPE" => "regtype".into(),
+        "REGNAMESPACE" => "regnamespace".into(),
         "REGPROC" | "REGPROCEDURE" | "REGOPER" | "REGOPERATOR" | "REGCONFIG" | "REGDICTIONARY"
-        | "REGNAMESPACE" | "REGROLE" => return None,
+        | "REGROLE" => return None,
 
         // Unknown types pass through as-is (e.g. user-defined enums).
         // The custom type system will validate at CREATE TABLE time.

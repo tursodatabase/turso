@@ -2228,6 +2228,9 @@ enum JsonElement {
     RegClass,
     /// The name of the type that has the value as its oid, as a JSON string.
     RegType,
+    /// The name of the schema that has the value as its oid, as a JSON
+    /// string.
+    RegNamespace,
     /// A JSON string with the date as `2024-01-05`.
     Date,
     /// A JSON string with the time as `10:00:00`.
@@ -2260,6 +2263,7 @@ impl JsonElement {
             "uuid" => Self::Uuid,
             "regclass" => Self::RegClass,
             "regtype" => Self::RegType,
+            "regnamespace" => Self::RegNamespace,
             "date" => Self::Date,
             "time" => Self::Time,
             "timestamp" => Self::Timestamp,
@@ -2337,6 +2341,9 @@ fn write_json_element(
         }
         (JsonElement::RegType, Value::Numeric(Numeric::Integer(oid))) => {
             write_json_string(&regtype_text(connection, *oid), json)
+        }
+        (JsonElement::RegNamespace, Value::Numeric(Numeric::Integer(oid))) => {
+            write_json_string(&crate::pg_type::regnamespace_text(connection, *oid), json)
         }
         (JsonElement::Boolean, Value::Numeric(Numeric::Integer(0))) => json.push_str("false"),
         (JsonElement::Boolean, Value::Numeric(_)) => json.push_str("true"),

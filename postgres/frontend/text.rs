@@ -26,6 +26,8 @@ pub enum TextType {
     RegClass,
     /// An integer prints as the name of the type that has it as oid.
     RegType,
+    /// An integer prints as the name of the schema that has it as oid.
+    RegNamespace,
     /// An int2vector or an oidvector prints as its elements, separated by spaces.
     Vector,
 }
@@ -59,6 +61,7 @@ impl TextType {
             "TIMESTAMPTZ" => Some(TextType::TimestampTz),
             "REGCLASS" => Some(TextType::RegClass),
             "REGTYPE" => Some(TextType::RegType),
+            "REGNAMESPACE" => Some(TextType::RegNamespace),
             "INT2VECTOR" | "OIDVECTOR" => Some(TextType::Vector),
             _ => None,
         }
@@ -110,6 +113,9 @@ pub fn value_text<'a>(
         }
         Value::Numeric(Numeric::Integer(i)) if *text_type == TextType::RegType => {
             Cow::Owned(regtype_text(connection, *i))
+        }
+        Value::Numeric(Numeric::Integer(i)) if *text_type == TextType::RegNamespace => {
+            Cow::Owned(crate::pg_type::regnamespace_text(connection, *i))
         }
         Value::Numeric(Numeric::Integer(i)) => Cow::Owned(pgwire_text::encode_integer(*i)),
         Value::Numeric(Numeric::Float(f)) => {

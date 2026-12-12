@@ -1790,12 +1790,12 @@ fn check_operator(op: &str, types: &[Option<i64>], guesses: Guesses) -> Result<(
 /// FIXME(pg-catalog): The rule that regclass and regtype take the operators of oid is hand-coded here and in `fits`, `choose_operator` and `choose_list_operator`, by the type's name. PostgreSQL has no `pg_operator` rows for them: it takes those of oid through the binary-coercible `pg_cast` row from regclass to oid. A lookup of the implicit casts of `pg_cast` from an operand type to a type that has rows replaces this.
 /// The types whose operators are decided by the rows of `OPERATORS`. Varchar
 /// and bpchar have no rows of their own: they take the operators of text.
-/// Regclass and regtype have none either: they take the operators of oid. Json has no rows,
+/// Regclass, regtype and regnamespace have none either: they take the operators of oid. Json has no rows,
 /// because PostgreSQL has no comparison of json: a comparison with a json
 /// operand finds no operator. Only the comparisons of json and jsonb are
 /// decided here, and `jsonb - x` in `jsonb_operator_choice`. text[] is listed
 /// for the row of `jsonb - text[]`.
-const CHECKED_TYPES: [i64; 33] = [
+const CHECKED_TYPES: [i64; 34] = [
     BOOL,
     BYTEA,
     CHAR,
@@ -1803,6 +1803,7 @@ const CHECKED_TYPES: [i64; 33] = [
     OID,
     REGCLASS,
     REGTYPE,
+    REGNAMESPACE,
     INT2,
     INT4,
     INT8,
@@ -1952,7 +1953,7 @@ fn guesses(types: &[Option<Checked>]) -> Guesses {
 
 /// Whether the type is one of the reg types that take the operators of oid.
 fn is_oid_alias(oid: i64) -> bool {
-    oid == REGCLASS || oid == REGTYPE
+    oid == REGCLASS || oid == REGTYPE || oid == REGNAMESPACE
 }
 
 /// An oid and a reg type have the same typcategory as the integers but take
@@ -2021,6 +2022,7 @@ const OID: i64 = 26;
 const JSON: i64 = 114;
 const REGCLASS: i64 = 2205;
 const REGTYPE: i64 = 2206;
+const REGNAMESPACE: i64 = 4089;
 const FLOAT4: i64 = 700;
 const FLOAT8: i64 = 701;
 const CIDR: i64 = 650;
