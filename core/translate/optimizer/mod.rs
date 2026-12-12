@@ -1506,7 +1506,7 @@ fn choose_select_table_plan(
         // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
         // comes between.
         !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
-        true,
+        false,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
 
@@ -2900,8 +2900,7 @@ fn optimize_table_access(
         initial_input_cardinality,
         None,
         true,
-        // FIXME: UPDATE and DELETE do not use an IN column in a seek key yet.
-        false,
+        true,
     )?
     else {
         return Ok(None);
@@ -2935,7 +2934,7 @@ fn find_table_access_plan(
     initial_input_cardinality: f64,
     cost_limit: Option<Cost>,
     rows_pass_through: bool,
-    in_seek_keys: bool,
+    preserve_write_order: bool,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -3142,7 +3141,11 @@ fn find_table_access_plan(
         params,
         resolver,
     )?;
-    if !in_seek_keys {
+    let check_write_order = preserve_write_order
+        && constraints_per_table.len() == 1
+        && maybe_order_target.is_none()
+        && !constraints_per_table[0].in_keys.is_empty();
+    if preserve_write_order && !check_write_order {
         for constraints in &mut constraints_per_table {
             constraints.remove_in_seek_keys();
         }
@@ -3173,18 +3176,36 @@ fn find_table_access_plan(
         params,
     };
 
-    let Some(best_join_order_result) = compute_best_join_order_with_context(
-        table_references.joined_tables(),
-        initial_input_cardinality,
-        planning_context,
-        &constraints_per_table,
-        &base_table_rows,
-        &mut access_methods_arena,
-        &index_method_candidates,
-    )?
+    let choose = |constraints: &[TableConstraints], methods: &mut Vec<AccessMethod>| {
+        compute_best_join_order_with_context(
+            table_references.joined_tables(),
+            initial_input_cardinality,
+            planning_context,
+            constraints,
+            &base_table_rows,
+            methods,
+            &index_method_candidates,
+        )
+    };
+    let Some(mut best_join_order_result) =
+        choose(&constraints_per_table, &mut access_methods_arena)?
     else {
         return Ok(None);
     };
+    if check_write_order {
+        // A different index can change which row wins UPDATE OR IGNORE.
+        // Compare with the original read, even if the new costs chose a
+        // scan. Removing the candidate refs keeps the constraint positions.
+        constraints_per_table[0].remove_in_seek_keys();
+        let Some(original) = choose(&constraints_per_table, &mut access_methods_arena)? else {
+            return Ok(None);
+        };
+        let proposed = &access_methods_arena[best_join_order_result.best_plan.data[0].1];
+        let prior = &access_methods_arena[original.best_plan.data[0].1];
+        if !extends_write_seek(proposed, prior) {
+            best_join_order_result = original;
+        }
+    }
 
     let BestJoinOrderResult {
         best_plan,
@@ -3238,6 +3259,36 @@ fn find_table_access_plan(
         sort_eliminated,
         initial_input_rows: initial_input_cardinality,
     }))
+}
+
+/// An IN loop can skip nonmatching rows in an existing equality
+/// search while preserving the order in which the statement writes.
+fn extends_write_seek(proposed: &AccessMethod, prior: &AccessMethod) -> bool {
+    let (
+        AccessMethodParams::BTreeTable {
+            index: Some(index),
+            iter_dir,
+            constraint_refs: keys,
+            build_index: false,
+        },
+        AccessMethodParams::BTreeTable {
+            index: Some(old_index),
+            iter_dir: old_dir,
+            constraint_refs: prefix,
+            build_index: false,
+        },
+    ) = (&proposed.params, &prior.params)
+    else {
+        return false;
+    };
+    Arc::ptr_eq(index, old_index)
+        && iter_dir == old_dir
+        && !prefix.is_empty()
+        && keys.len() == prefix.len() + 1
+        && keys.last().is_some_and(|key| key.is_in_key())
+        && prefix.iter().zip(keys).all(|(old, new)| {
+            matches!((&old.eq, &new.eq), (Some(lhs), Some(rhs)) if lhs.constraint_pos == rhs.constraint_pos)
+        })
 }
 
 /// Plan the read that finds the unmatched right rows of each RIGHT or FULL JOIN.

@@ -197,6 +197,27 @@ expect {
     1
 }
 
+# All rows have a = 1. A scan visits b = 1 first. Changing to t_ab
+# would visit b = 2 first and change which update succeeds.
+test update-ignore-preserves-table-scan {
+    CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER, d INTEGER UNIQUE);
+    CREATE INDEX t_ab ON t(a, b DESC);
+    INSERT INTO t VALUES (1, 1, 1, 2), (1, 2, 1, 1);
+    WITH RECURSIVE n(i) AS (VALUES (3) UNION ALL SELECT i + 1 FROM n WHERE i < 1024)
+    INSERT INTO t SELECT 1, 1 + i % 128, 0, 10 + i FROM n;
+    ANALYZE;
+    UPDATE OR IGNORE t SET d = 4 WHERE a = 1 AND c = 1 AND b IN (
+        1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,
+        1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,
+        1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2,1,2
+    );
+    SELECT b, d FROM t WHERE c = 1 ORDER BY b;
+}
+expect {
+    1|4
+    2|1
+}
+
 # The list reads the table itself, so it stays a filter. Its equality
 # prefix still depends on the scalar subquery.
 test correlated-prefix-filter-join {
