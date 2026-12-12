@@ -220,6 +220,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (3058, "concat", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[2276], 25, "text_concat"),
     (3059, "concat_ws", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_concat_ws"),
     (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23, "array_cardinality"),
+    (3425, "pg_partition_ancestors", "f", false, true, true, "v", "s", 1.0, 10.0, 0, &[2205], 2205, "pg_partition_ancestors"),
     (3461, "make_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1114, "make_timestamp"),
     (3462, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1184, "make_timestamptz"),
     (3463, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701, 25], 1184, "make_timestamptz_at_timezone"),
@@ -556,6 +557,30 @@ pub(crate) fn is_stable(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rows_that_return_a_set_are_the_set_returning_functions_that_tursopg_runs() {
+        use turso_pg_parser::table_functions::table_function;
+        for proc in PROCS {
+            assert_eq!(
+                proc.returns_set,
+                table_function(proc.source).is_some(),
+                "{} returns a set, or has a table function, and not both",
+                proc.source
+            );
+        }
+        for row in turso_pg_catalog::PG_PROC
+            .iter()
+            .filter(|row| row.proretset && table_function(row.prosrc).is_some())
+        {
+            assert!(
+                proc_with_oid(i64::from(row.oid)).is_some(),
+                "PROCS has no row for {} with oid {}",
+                row.proname,
+                row.oid
+            );
+        }
+    }
 
     #[test]
     fn every_native_source_is_the_source_of_a_row() {

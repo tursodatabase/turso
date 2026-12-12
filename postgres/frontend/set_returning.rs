@@ -128,3 +128,12 @@ impl VirtualTableCursor for SetReturningCursor {
         Ok(IOResult::Done(!self.rows.is_empty()))
     }
 }
+
+/// `pg_partition_ancestors(regclass)`. tursopg has no partitioned tables, so
+/// no relation has an ancestor.
+pub(crate) const PG_PARTITION_ANCESTORS: SetReturningFunction = SetReturningFunction {
+    schema: "CREATE TABLE pg_partition_ancestors (relid regclass, partitionid regclass HIDDEN)",
+    result_columns: 1,
+    arguments: 1,
+    rows: |_| Ok(Vec::new()),
+};

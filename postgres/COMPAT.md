@@ -217,6 +217,10 @@ exposes it for policy discovery. `pg_publication`, `pg_publication_rel`, and
 `pg_publication_namespace` expose hidden `tableoid` for publication discovery.
 `pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL:
 PostgreSQL triggers are not supported and `pg_trigger` is empty.
+`pg_partition_ancestors(regclass)` works in FROM and returns no rows:
+partitioned tables are not supported. An argument whose type has only an
+explicit cast to `regclass`, such as `name`, is accepted; PostgreSQL fails
+with 42883.
 Catalog introspection functions: `format_type`,
 `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_expr` (`pg_get_expr` and
 `pg_get_constraintdef` print `CHECK` constraints, `pg_get_expr` prints
