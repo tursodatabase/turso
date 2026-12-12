@@ -432,3 +432,79 @@ fn test_descending_sequence_compaction() {
         "after restart, descending seq should resume from most advanced value"
     );
 }
+
+/// Log replay and checkpoint must keep the bytes of the newest index version, not the
+/// bytes of the first version that compares equal.
+#[test]
+fn test_index_nocase_update_survives_log_replay_and_checkpoint() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    db.get_mvcc_store().set_checkpoint_threshold(-1);
+    {
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE)")
+            .unwrap();
+        conn.execute("CREATE INDEX ts ON t(s)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'XyZ')").unwrap();
+        conn.execute("UPDATE t SET s = 'xYz' WHERE id = 1").unwrap();
+        conn.close().unwrap();
+    }
+
+    db.restart();
+    {
+        let conn = db.connect();
+        let rows = get_rows(&conn, "SELECT s FROM t INDEXED BY ts");
+        assert_eq!(rows[0][0].to_string(), "xYz");
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.close().unwrap();
+    }
+
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT s FROM t INDEXED BY ts");
+    assert_eq!(rows[0][0].to_string(), "xYz");
+    assert_integrity_ok(&conn);
+}
+
+#[test]
+fn test_index_nocase_update_of_checkpointed_row_survives_reopen() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    {
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE)")
+            .unwrap();
+        conn.execute("CREATE INDEX ts ON t(s)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'XyZ')").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.execute("UPDATE t SET s = 'xYz' WHERE id = 1").unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        conn.close().unwrap();
+    }
+
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT s FROM t INDEXED BY ts");
+    assert_eq!(rows[0][0].to_string(), "xYz");
+    assert_integrity_ok(&conn);
+}
+
+#[test]
+fn test_index_after_rolled_back_equal_key_survives_reopen() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    db.get_mvcc_store().set_checkpoint_threshold(-1);
+    {
+        let conn = db.connect();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT COLLATE NOCASE)")
+            .unwrap();
+        conn.execute("CREATE INDEX ts ON t(s)").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'ABC')").unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'abc')").unwrap();
+        conn.close().unwrap();
+    }
+
+    db.restart();
+    let conn = db.connect();
+    let rows = get_rows(&conn, "SELECT s FROM t INDEXED BY ts");
+    assert_eq!(rows[0][0].to_string(), "abc");
+}
