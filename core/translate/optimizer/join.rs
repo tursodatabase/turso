@@ -23,7 +23,7 @@ use crate::{
     stats::AnalyzeStats,
     translate::{
         emitter::Resolver,
-        expr::expr_references_subquery_id,
+        expr::{expr_references_any_subquery, expr_references_subquery_id},
         optimizer::{
             access_method::{
                 estimate_hash_join_cost, tables_in_hashable_equal_test,
@@ -620,7 +620,7 @@ fn join_lhs_and_rhs(
         join_order.last().unwrap().table_id,
         rhs_table_reference.internal_id
     );
-    let search = AccessMethodSearch {
+    let access_search = AccessMethodSearch {
         planning_context,
         rhs_table: rhs_table_reference,
         rhs_constraints,
@@ -631,7 +631,7 @@ fn join_lhs_and_rhs(
         table_rows: rhs_table_rows,
         multi_index_work: Some(&multi_index_work[rhs_table_number]),
     };
-    let Some(mut best_access_method) = search.find_best_access_method()? else {
+    let Some(mut best_access_method) = access_search.find_best_access_method()? else {
         return Ok(None);
     };
 
@@ -1028,7 +1028,9 @@ fn join_lhs_and_rhs(
                             && (!needs_materialization || build_has_rowid)
                             && (!materialization_too_large
                                 || *join_type == HashJoinType::FullOuter)
-                            && !materialization_reads_an_outer_query;
+                            && !materialization_reads_an_outer_query
+                            && (!needs_materialization
+                                || can_materialize_in_seeks(search, lhs, access_methods_arena));
 
                         if hash_join_allowed {
                             let should_materialize = needs_materialization && build_has_rowid;
@@ -1224,6 +1226,34 @@ fn join_lhs_and_rhs(
         cost,
         prefix_cardinalities,
     }))
+}
+
+/// A materialized hash build checks the WHERE terms again. It could
+/// evaluate a volatile prefix twice or use a correlated subquery before
+/// the filter computes its result. Keep the original loops in these cases.
+fn can_materialize_in_seeks(search: &JoinSearch, lhs: &JoinN, methods: &[AccessMethod]) -> bool {
+    let context = &search.planning_context;
+    lhs.data.iter().all(|&(table, method)| {
+        let AccessMethodParams::BTreeTable {
+            constraint_refs, ..
+        } = &methods[method].params
+        else {
+            return true;
+        };
+        if !constraint_refs.last().is_some_and(|key| key.is_in_key()) {
+            return true;
+        }
+        constraint_refs.iter().all(|key| {
+            let eq = key.eq.as_ref().expect("an IN key follows equalities");
+            let constraint = &search.constraints[table].constraints[eq.constraint_pos];
+            !constraint.constraining_expr_is_volatile
+                && (constraint.lhs_mask.is_empty()
+                    || context.subqueries.is_empty()
+                    || !expr_references_any_subquery(
+                        &context.where_clause[constraint.where_clause_pos.0].expr,
+                    ))
+        })
+    })
 }
 
 /// The tables of each term are the ones that `where_terms` read once for the

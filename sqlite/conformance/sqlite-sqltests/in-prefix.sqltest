@@ -148,3 +148,38 @@ expect {
     1|2
     2|
 }
+
+# A hash build must wait for the scalar subquery that supplies the prefix.
+test correlated-prefix-join {
+    CREATE TABLE l(x INTEGER);
+    INSERT INTO l VALUES (1);
+    CREATE TABLE r(a INTEGER, b INTEGER);
+    CREATE INDEX r_ab ON r(a, b);
+    INSERT INTO r VALUES (1, 1);
+    CREATE TABLE q(f INTEGER);
+    INSERT INTO q VALUES (1);
+    SELECT count(*) FROM l CROSS JOIN r ON r.rowid = l.rowid JOIN q ON r.b = q.f
+    WHERE r.a = (SELECT l.x) AND r.b IN (1, 2);
+    SELECT count(*) FROM l CROSS JOIN r ON r.rowid = l.rowid JOIN q ON r.b = q.f
+    WHERE r.a = (SELECT coalesce(l.x, abs(-9223372036854775808))) AND r.b IN (1, 2);
+}
+expect {
+    1
+    1
+}
+
+@skip-if sqlite "test_nondet_counter is a Turso test helper"
+test volatile-prefix-join {
+    CREATE TABLE r(a INTEGER, b INTEGER);
+    CREATE INDEX ab ON r(a, b);
+    INSERT INTO r VALUES (0, 1), (0, 2), (1, 1), (1, 2);
+    CREATE TABLE q(f INTEGER);
+    INSERT INTO q VALUES (1), (2);
+    SELECT count(*) FROM r JOIN q ON r.b = q.f
+    WHERE r.a = test_nondet_counter() AND r.b IN (1, 2);
+    SELECT test_nondet_counter();
+}
+expect {
+    2
+    1
+}
