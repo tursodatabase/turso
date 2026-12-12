@@ -83,7 +83,7 @@ fn emit_seek_multi_index_branch(
         .max(seek_def.size(&seek_def.end))
         .max(1);
     let key_start_reg = program.alloc_registers(max_key_regs);
-    SeekEmitter::new(
+    let in_values = SeekEmitter::new(
         program,
         table_references,
         seek_def,
@@ -94,6 +94,10 @@ fn emit_seek_multi_index_branch(
         branch.index.as_ref(),
     )
     .emit(branch_loop_start, false)?;
+    turso_assert!(
+        in_values.is_none(),
+        "a multi-index branch cannot loop over an IN key"
+    );
 
     if is_index {
         program.emit_insn(Insn::IdxRowId {
