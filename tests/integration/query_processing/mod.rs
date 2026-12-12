@@ -11,6 +11,7 @@ mod test_read_path;
 mod test_stored_schema_exprs;
 mod test_vacuum;
 mod test_vacuum_into_mvcc;
+mod test_vacuum_peak_rss;
 mod test_write_path;
 
 mod encryption;
