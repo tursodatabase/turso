@@ -62,8 +62,7 @@ pub fn wrong_argument_count(name: &str, expected: usize, given: usize) -> (Strin
 pub fn try_extract_prepare(
     parse_result: &ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
-    let Some((NodeRef::PrepareStmt(stmt), ..)) = parse_result.protobuf.nodes().into_iter().next()
-    else {
+    let Some(NodeEnum::PrepareStmt(stmt)) = crate::first_statement_mut(parse_result) else {
         return Ok(None);
     };
     let translator = PostgreSQLTranslator::new();

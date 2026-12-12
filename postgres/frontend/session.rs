@@ -600,7 +600,7 @@ fn translate_parsed<'a>(
     };
 
     check_statement_target(&pg_conn.conn, &parse_result)?;
-    if let Some(stmt) = try_prepare_special(pg_conn, sql, &parse_result, result_kind)? {
+    if let Some(stmt) = try_prepare_special(pg_conn, sql, &mut parse_result, result_kind)? {
         return Ok(Translation::Prepared(Box::new(
             stmt.with_tx_tracking(
                 Arc::clone(&pg_conn.conn),
@@ -2787,7 +2787,7 @@ fn reject_catalog_ddl(conn: &Connection, stmt: &ast::Stmt) -> Result<()> {
 fn try_prepare_special(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
-    parse_result: &turso_pg_parser::ParseResult,
+    parse_result: &mut turso_pg_parser::ParseResult,
     mut result_kind: StatementResultKind,
 ) -> Result<Option<crate::Statement>> {
     let Some(stmt) =
