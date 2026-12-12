@@ -13899,6 +13899,9 @@ pub fn op_open_write(
                 .replace(cursor.into_cursor());
         }
     }
+    if let Some(pending) = state.sequence_inner_tx_pending.as_mut() {
+        pending.cursors.push(*cursor_id);
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -14880,8 +14883,9 @@ fn decode_saved_outer_mv_tx(
 /// `sequence_inner_retry_count`; the count resets on the first
 /// successful commit. Higher than typical contention windows but
 /// bounded so a structurally-degenerate conflict pattern surfaces as
-/// Busy rather than spinning forever.
-const SEQUENCE_INNER_TX_RETRY_BUDGET: u32 = 100;
+/// Busy rather than spinning forever. A write-write conflict at a write in
+/// the inner tx uses the same budget (see `Program::retry_sequence_inner_tx`).
+pub(crate) const SEQUENCE_INNER_TX_RETRY_BUDGET: u32 = 100;
 
 /// Begin the autonomous inner tx for a sequence RMW. Single-step. See
 /// `Insn::SequenceBeginInnerTx` doc for full semantics.
@@ -14899,7 +14903,7 @@ const SEQUENCE_INNER_TX_RETRY_BUDGET: u32 = 100;
 /// cross-process), so any value emitted-then-rolled-back was never
 /// observed by a live reader; re-emission after rollback is acceptable.
 pub fn op_sequence_begin_inner_tx(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
@@ -14974,7 +14978,26 @@ pub fn op_sequence_begin_inner_tx(
         db: *db,
         inner_tx_id,
         saved_outer: outer_tx,
+        retry_pc: state.pc,
+        cursors: Vec::new(),
     });
+    // The statement was compiled for the schema of the outer tx. If another
+    // connection changed the schema after the outer tx started, for example
+    // renamed or dropped the AUTOINCREMENT table, the inner tx would write the
+    // sequence under the old name and commit it on its own. A statement that
+    // changes rows makes the outer tx unable to commit after a schema change
+    // (its commit fails with SchemaConflict), so fail before the inner tx
+    // writes. The error path rolls back the inner tx and the outer tx. A
+    // read-only outer tx, as for `SELECT nextval(..)`, can still commit, so
+    // it continues.
+    if program.change_cnt_on {
+        if let Some((outer_id, _)) = outer_tx {
+            let cookie = |tx_id| mv_store.with_header(|h| h.schema_cookie.get(), Some(&tx_id));
+            if cookie(outer_id)? != cookie(inner_tx_id)? {
+                return Err(LimboError::SchemaConflict.into());
+            }
+        }
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -15102,15 +15125,7 @@ pub fn op_sequence_commit_inner_tx(
             ) =>
         {
             state.sequence_inner_commit = None;
-            // Inner tx may already be in a state where rollback is a
-            // no-op (e.g. self-aborted); `is_tx_rollbackable` guards.
-            if let Some((inner_tx_id, _)) = conn.get_mv_tx_for_db(*db) {
-                if mv_store.is_tx_rollbackable(inner_tx_id) {
-                    mv_store.rollback_tx(inner_tx_id, pager.clone(), &conn, *db);
-                }
-            }
-            state.sequence_inner_tx_pending = None;
-            conn.set_mv_tx_for_db(*db, saved_outer);
+            rollback_sequence_inner_tx_for_retry(state, &conn, &mv_store, pager, *db, saved_outer);
             // Bail out with Busy when the retry budget is exhausted.
             // Routing this through `Insn::Halt { err_code: SQLITE_BUSY }`
             // would land in `op_halt`'s constraint_error catch-all and be
@@ -15118,13 +15133,6 @@ pub fn op_sequence_commit_inner_tx(
             // error code ...")` — `halt()` is for permanent statement
             // errors, not transient retryable ones. Returning Err here
             // surfaces as a proper `LimboError::Busy` to the caller.
-            state.sequence_inner_retry_count = state.sequence_inner_retry_count.saturating_add(1);
-            // Mirror onto the connection so cross-statement observers (tests
-            // asserting that the non-CYCLE hot path is conflict-free) can
-            // witness retries that the per-statement counter would discard.
-            connection
-                .sequence_inner_retries
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _ = err;
             // The translator-emitted retry jump reads the status register.
             // Busy is returned only after pc moves to that jump: the inner
@@ -15144,16 +15152,57 @@ pub fn op_sequence_commit_inner_tx(
         }
         Err(e) => {
             state.sequence_inner_commit = None;
-            if let Some((inner_tx_id, _)) = conn.get_mv_tx_for_db(*db) {
-                if mv_store.is_tx_rollbackable(inner_tx_id) {
-                    mv_store.rollback_tx(inner_tx_id, pager.clone(), &conn, *db);
-                }
-            }
-            state.sequence_inner_tx_pending = None;
-            conn.set_mv_tx_for_db(*db, saved_outer);
+            rollback_sequence_inner_tx(state, &conn, &mv_store, pager, *db, saved_outer);
             Err(e)
         }
     }
+}
+
+/// Rolls back the sequence inner tx of `db` after a conflict, makes
+/// `saved_outer` the current tx of the connection again and counts the retry
+/// that follows. A conflict at the commit of the inner tx
+/// (`op_sequence_commit_inner_tx`) and at a write in it
+/// (`Program::retry_sequence_inner_tx`) both use this. Returns the pending
+/// inner tx state that the rollback removed.
+pub(crate) fn rollback_sequence_inner_tx_for_retry(
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    mv_store: &Arc<MvStore>,
+    pager: &Arc<Pager>,
+    db: usize,
+    saved_outer: Option<(TxID, TransactionMode)>,
+) -> Option<crate::vdbe::SequenceInnerTxState> {
+    let pending = rollback_sequence_inner_tx(state, connection, mv_store, pager, db, saved_outer);
+    state.sequence_inner_retry_count = state.sequence_inner_retry_count.saturating_add(1);
+    // Mirror onto the connection so cross-statement observers (tests
+    // asserting that the non-CYCLE hot path is conflict-free) can
+    // witness retries that the per-statement counter would discard.
+    connection
+        .sequence_inner_retries
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pending
+}
+
+/// Rolls back the sequence inner tx that is the current tx of the connection
+/// for `db`, and makes `saved_outer` the current tx again. Returns the pending
+/// inner tx state that the rollback removed.
+fn rollback_sequence_inner_tx(
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    mv_store: &Arc<MvStore>,
+    pager: &Arc<Pager>,
+    db: usize,
+    saved_outer: Option<(TxID, TransactionMode)>,
+) -> Option<crate::vdbe::SequenceInnerTxState> {
+    // Inner tx may already be in a state where rollback is a
+    // no-op (e.g. self-aborted); `is_tx_rollbackable` guards.
+    if let Some((inner_tx_id, _)) = connection.get_mv_tx_for_db(db) {
+        if mv_store.is_tx_rollbackable(inner_tx_id) {
+            mv_store.rollback_tx(inner_tx_id, pager.clone(), connection, db);
+        }
+    }
+    connection.set_mv_tx_for_db(db, saved_outer);
+    state.sequence_inner_tx_pending.take()
 }
 
 pub fn op_drop_trigger(

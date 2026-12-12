@@ -12078,6 +12078,246 @@ fn test_sequence_write_conflict_rolls_back_outer_tx_and_rejects_commit() {
     );
 }
 
+/// Two `BEGIN CONCURRENT` transactions insert into one AUTOINCREMENT table (issue
+/// #9509). The id allocation of A runs in an inner transaction. B allocates an id and
+/// commits while that inner transaction is open, so A then writes rows that B changed
+/// after the snapshot of the inner transaction: a write-write conflict at write time.
+/// The id allocation of A must start again in a new inner transaction, as after a
+/// conflict at the commit of the inner transaction, and the transaction of A must not
+/// roll back.
+#[test]
+fn test_autoincrement_write_conflict_in_sequence_inner_tx_retries() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    {
+        let setup = db.connect();
+        setup
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, w)")
+            .unwrap();
+        setup.execute("CREATE TABLE u(x)").unwrap();
+        setup.execute("INSERT INTO t(w) VALUES (0)").unwrap();
+        // Move the rows of the sequence to the B-tree, so that the `Last` of the next
+        // id allocation yields at `AdvanceBtreeBackwardProgress`.
+        setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        setup.close().unwrap();
+    }
+
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    conn_a.reset_sequence_inner_retries();
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("INSERT INTO u VALUES (1)").unwrap();
+
+    // Stop A in its inner transaction, before it writes.
+    let injector =
+        FixedYieldInjector::new([CursorYieldPoint::AdvanceBtreeBackwardProgress.point()]);
+    conn_a.set_yield_injector(Some(injector.clone()));
+    let mut insert_a = conn_a.prepare("INSERT INTO t(w) VALUES (1)").unwrap();
+    loop {
+        match insert_a.step().unwrap() {
+            StepResult::IO | StepResult::Yield => {
+                if injector.is_empty() {
+                    break;
+                }
+                conn_a.get_pager().io.step().unwrap();
+            }
+            other => panic!("A's insert should yield in its id allocation, got {other:?}"),
+        }
+    }
+    conn_a.set_yield_injector(None);
+
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_b.execute("INSERT INTO t(w) VALUES (2)").unwrap();
+    conn_b.execute("COMMIT").unwrap();
+
+    insert_a.run_collect_rows().unwrap();
+    drop(insert_a);
+    conn_a.execute("COMMIT").unwrap();
+    assert!(
+        conn_a.sequence_inner_retries() > 0,
+        "the id allocation of A did not start again"
+    );
+
+    let reader = db.connect();
+    let int = Value::from_i64;
+    assert_eq!(
+        get_rows(&reader, "SELECT id, w FROM t ORDER BY id"),
+        vec![
+            vec![int(1), int(0)],
+            vec![int(2), int(2)],
+            vec![int(3), int(1)],
+        ]
+    );
+    assert_eq!(
+        get_rows(&reader, "SELECT seq FROM sqlite_sequence WHERE name = 't'"),
+        vec![vec![int(3)]]
+    );
+    assert_eq!(get_rows(&reader, "SELECT x FROM u"), vec![vec![int(1)]]);
+}
+
+/// Like `test_autoincrement_write_conflict_in_sequence_inner_tx_retries`, but B
+/// renames or drops the table instead of inserting into it. The id allocation of A
+/// was compiled for the old schema. Its retry must not commit a sqlite_sequence row
+/// for a table that no longer has that name: the insert of A fails, and A can no
+/// longer commit.
+#[test]
+fn test_autoincrement_write_conflict_after_schema_change_fails() {
+    for (ddl, after_ddl, expected_seq) in [
+        (
+            "ALTER TABLE t RENAME TO t2",
+            "INSERT INTO t2(w) VALUES (2)",
+            vec![vec![Value::build_text("t2"), Value::from_i64(2)]],
+        ),
+        ("DROP TABLE t", "SELECT 1", vec![]),
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        {
+            let setup = db.connect();
+            setup
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, w)")
+                .unwrap();
+            setup.execute("INSERT INTO t(w) VALUES (0)").unwrap();
+            // Move the rows of the sequence to the B-tree, so that the `Last` of the
+            // next id allocation yields at `AdvanceBtreeBackwardProgress`.
+            setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            setup.close().unwrap();
+        }
+
+        let conn_a = db.connect();
+        let conn_b = db.connect();
+        conn_a.execute("BEGIN CONCURRENT").unwrap();
+
+        // Stop A in its inner transaction, before it writes.
+        let injector =
+            FixedYieldInjector::new([CursorYieldPoint::AdvanceBtreeBackwardProgress.point()]);
+        conn_a.set_yield_injector(Some(injector.clone()));
+        let mut insert_a = conn_a.prepare("INSERT INTO t(w) VALUES (1)").unwrap();
+        loop {
+            match insert_a.step().unwrap() {
+                StepResult::IO | StepResult::Yield => {
+                    if injector.is_empty() {
+                        break;
+                    }
+                    conn_a.get_pager().io.step().unwrap();
+                }
+                other => panic!("A's insert should yield in its id allocation, got {other:?}"),
+            }
+        }
+        conn_a.set_yield_injector(None);
+
+        conn_b.execute(ddl).unwrap();
+
+        let insert = insert_a.run_collect_rows();
+        assert!(
+            matches!(insert, Err(LimboError::SchemaConflict)),
+            "{ddl}: A's insert must fail with a schema conflict, got {insert:?}"
+        );
+        drop(insert_a);
+        assert!(
+            conn_a.execute("COMMIT").is_err(),
+            "{ddl}: A must not commit"
+        );
+
+        conn_b.execute(after_ddl).unwrap();
+        let reader = db.connect();
+        assert_eq!(
+            get_rows(
+                &reader,
+                "SELECT name, seq FROM sqlite_sequence ORDER BY name"
+            ),
+            expected_seq,
+            "{ddl}: sqlite_sequence must not keep a row for the old table name"
+        );
+    }
+}
+
+/// A `BEGIN CONCURRENT` transaction inserts into an AUTOINCREMENT table after
+/// another connection renamed or dropped that table. The statement was compiled for
+/// the schema of the transaction, but the inner tx of the id allocation starts on
+/// the new schema. It must not commit a sqlite_sequence row for the old table name.
+#[test]
+fn test_autoincrement_after_concurrent_schema_change_fails() {
+    for (ddl, expected_seq) in [
+        (
+            "ALTER TABLE t RENAME TO t2",
+            vec![vec![Value::build_text("t2"), Value::from_i64(1)]],
+        ),
+        ("DROP TABLE t", vec![]),
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        {
+            let setup = db.connect();
+            setup
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, w)")
+                .unwrap();
+            setup.execute("CREATE TABLE u(x)").unwrap();
+            setup.execute("INSERT INTO t(w) VALUES (0)").unwrap();
+            setup.close().unwrap();
+        }
+
+        let conn_a = db.connect();
+        let conn_b = db.connect();
+        conn_a.execute("BEGIN CONCURRENT").unwrap();
+        conn_a.execute("INSERT INTO u VALUES (1)").unwrap();
+        conn_b.execute(ddl).unwrap();
+
+        let insert = conn_a.execute("INSERT INTO t(w) VALUES (1)");
+        assert!(
+            matches!(insert, Err(LimboError::SchemaConflict)),
+            "{ddl}: A's insert must fail with a schema conflict, got {insert:?}"
+        );
+        assert!(
+            conn_a.execute("COMMIT").is_err(),
+            "{ddl}: A must not commit"
+        );
+
+        let reader = db.connect();
+        assert_eq!(
+            get_rows(
+                &reader,
+                "SELECT name, seq FROM sqlite_sequence ORDER BY name"
+            ),
+            expected_seq,
+            "{ddl}: sqlite_sequence must not keep a row for the old table name"
+        );
+        assert_eq!(
+            get_rows(&reader, "SELECT count(*) FROM u"),
+            vec![vec![Value::from_i64(0)]]
+        );
+    }
+}
+
+/// A read-only `BEGIN CONCURRENT` transaction can commit after another connection
+/// changed the schema, so `nextval` in it must still work then.
+#[test]
+fn test_nextval_in_read_only_concurrent_tx_after_schema_change() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    {
+        let setup = db.connect();
+        setup.execute("CREATE SEQUENCE s").unwrap();
+        setup.execute("CREATE TABLE u(x)").unwrap();
+        setup.close().unwrap();
+    }
+
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        get_rows(&conn_a, "SELECT count(*) FROM u"),
+        vec![vec![Value::from_i64(0)]]
+    );
+    conn_b.execute("CREATE TABLE x(a)").unwrap();
+
+    assert_eq!(
+        get_rows(&conn_a, "SELECT nextval('s')"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    conn_a.execute("COMMIT").unwrap();
+    assert_eq!(
+        get_rows(&db.connect(), "SELECT nextval('s')"),
+        vec![vec![Value::from_i64(2)]]
+    );
+}
+
 /// Regression: a multi-row `INSERT INTO autoinc_table VALUES (...), (...)`
 /// inside `BEGIN CONCURRENT` whose second-row nextval exhausts the
 /// AUTOINCREMENT sequence must leave NO partial row committed — even
