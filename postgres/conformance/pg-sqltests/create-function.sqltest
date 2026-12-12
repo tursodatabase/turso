@@ -1960,6 +1960,77 @@ expect @tursopg error {
     ORDER BY may not be used with non-aggregate ten\(\)
 }
 
+test call-of-a-sql-function-with-a-star-errors {
+    CREATE FUNCTION z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT z(*);
+}
+@sqlstate 42809
+expect error {
+    z\(\*\) specified, but z is not an aggregate function
+}
+
+test call-of-a-sql-function-with-a-star-and-over-errors {
+    CREATE FUNCTION z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT z(*) OVER ();
+}
+@sqlstate 42809
+expect error {
+    z\(\*\) specified, but z is not an aggregate function
+}
+
+test call-of-a-schema-qualified-sql-function-with-a-star-errors {
+    CREATE SCHEMA s;
+    CREATE FUNCTION s.w() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT s.w(*);
+}
+@sqlstate 42809
+expect error {
+    s\.w\(\*\) specified, but s\.w is not an aggregate function
+}
+
+# A call in the schema pg_catalog finds no function that a user defined.
+test call-with-a-star-and-the-schema-pg-catalog-of-a-sql-function-errors {
+    CREATE FUNCTION z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT pg_catalog.z(*);
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog\.z\(\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    function pg_catalog\.z does not exist
+}
+
+# tursopg translates the body of a function without the check of f(*), so
+# the call finds no function.
+@compat-gap "syntax:create-function"
+test call-with-a-star-of-a-sql-function-in-the-body-of-a-function-errors {
+    CREATE FUNCTION z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION g() RETURNS int LANGUAGE sql AS 'SELECT z(*)';
+}
+@sqlstate 42809
+expect error {
+    z\(\*\) specified, but z is not an aggregate function
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: z
+}
+
+test call-with-a-star-of-a-sql-function-that-has-parameters-errors {
+    CREATE FUNCTION y(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    SELECT y(*);
+}
+@sqlstate 42883
+expect error {
+    function y\(\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: y
+}
+
 @compat-gap "syntax:create-function"
 test sql-function-in-an-index-expression {
     CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
@@ -2852,15 +2923,12 @@ expect @tursopg error {
     function f is not supported in domain CHECK expressions
 }
 
-@compat-gap "syntax:create-function"
 test function-body-of-another-type-than-the-return-type {
     CREATE FUNCTION bad() RETURNS int LANGUAGE sql AS $$ SELECT 'abc'::text $$;
 }
 @sqlstate 42P13
 expect error {
     return type mismatch in function declared to return integer
-}
-expect @tursopg {
 }
 
 # How a stored expression that calls a function is printed
@@ -5870,7 +5938,6 @@ expect error {
     integer out of range
 }
 
-@compat-gap "syntax:create-function"
 test function-that-returns-integer-with-a-body-of-null-errors {
     CREATE FUNCTION r() RETURNS int LANGUAGE sql AS 'SELECT NULL';
     SELECT r() IS NULL;
@@ -5879,11 +5946,7 @@ test function-that-returns-integer-with-a-body-of-null-errors {
 expect error {
     return type mismatch in function declared to return integer
 }
-expect @tursopg {
-    t
-}
 
-@compat-gap "syntax:create-function"
 test function-that-returns-integer-with-a-body-of-a-text-literal-errors {
     CREATE FUNCTION r() RETURNS int LANGUAGE sql AS $$ SELECT '42' $$;
     SELECT r();
@@ -5892,11 +5955,7 @@ test function-that-returns-integer-with-a-body-of-a-text-literal-errors {
 expect error {
     return type mismatch in function declared to return integer
 }
-expect @tursopg {
-    42
-}
 
-@compat-gap "syntax:create-function"
 test function-that-returns-boolean-with-a-body-of-an-integer-errors {
     CREATE FUNCTION r() RETURNS boolean LANGUAGE sql AS 'SELECT 1';
     SELECT r();
@@ -5905,11 +5964,7 @@ test function-that-returns-boolean-with-a-body-of-an-integer-errors {
 expect error {
     return type mismatch in function declared to return boolean
 }
-expect @tursopg {
-    t
-}
 
-@compat-gap "syntax:create-function"
 test function-that-returns-integer-with-a-body-of-a-boolean-errors {
     CREATE FUNCTION r() RETURNS int LANGUAGE sql AS 'SELECT true';
     SELECT r();
@@ -5918,8 +5973,122 @@ test function-that-returns-integer-with-a-body-of-a-boolean-errors {
 expect error {
     return type mismatch in function declared to return integer
 }
+
+test function-that-returns-integer-with-a-body-of-a-comparison-errors {
+    CREATE FUNCTION r(x int) RETURNS int LANGUAGE sql AS 'SELECT x = 1';
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return integer
+}
+
+test function-that-returns-integer-with-a-body-of-a-text-parameter-errors {
+    CREATE FUNCTION r(x text) RETURNS int LANGUAGE sql AS 'SELECT x';
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return integer
+}
+
+test function-that-returns-boolean-with-a-body-of-a-parenthesized-parameter-errors {
+    CREATE FUNCTION r(int) RETURNS boolean LANGUAGE sql AS 'SELECT ($1)';
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return boolean
+}
+
+# PostgreSQL has no cast from integer to date, or from date to integer.
+test function-that-returns-date-with-a-body-of-an-integer-errors {
+    CREATE FUNCTION r() RETURNS date LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return date
+}
+
+test function-that-returns-integer-with-a-body-of-a-date-errors {
+    CREATE FUNCTION r() RETURNS int LANGUAGE sql AS $$ SELECT '2024-01-02'::date $$;
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return integer
+}
+
+# A string literal that a query selects is of type text, which PostgreSQL
+# does not convert to uuid on assignment.
+test function-that-returns-uuid-with-a-body-of-a-text-literal-errors {
+    CREATE FUNCTION r() RETURNS uuid LANGUAGE sql
+        AS $$ SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' $$;
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return uuid
+}
+
+# PostgreSQL converts the value to the return type on assignment: int4 to
+# int8 implicitly, numeric to int4 with an assignment cast, which rounds,
+# and any type to text through its text.
+test function-body-of-a-type-that-converts-to-the-return-type-on-assignment {
+    CREATE FUNCTION r(x int) RETURNS bigint LANGUAGE sql AS 'SELECT x + 1';
+    CREATE FUNCTION s() RETURNS int LANGUAGE sql AS 'SELECT 2.5';
+    CREATE FUNCTION t(x int) RETURNS text LANGUAGE sql AS 'SELECT x';
+    CREATE FUNCTION u() RETURNS numeric LANGUAGE sql AS 'SELECT 1::smallint';
+    SELECT r(1), s(), t(3), u();
+}
+expect {
+    2|3|3|1
+}
+
+# PostgreSQL checks the function that the statement replaces before the
+# body.
+test duplicate-function-is-reported-before-a-body-of-another-type {
+    CREATE FUNCTION r() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION r() RETURNS int LANGUAGE sql AS 'SELECT true';
+}
+@sqlstate 42723
+expect error {
+    function "r" already exists with same argument types
+}
+
+test create-or-replace-function-with-a-body-of-another-type-errors {
+    CREATE FUNCTION r() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION r() RETURNS int LANGUAGE sql AS 'SELECT true';
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return integer
+}
+
+# tursopg does not know the type of a function call in the body, and casts
+# its value to the return type.
+@compat-gap "syntax:create-function"
+test function-that-returns-integer-with-a-body-of-a-text-function-call-errors {
+    CREATE FUNCTION r() RETURNS int LANGUAGE sql AS $$ SELECT lower('A') $$;
+    SELECT r();
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return integer
+}
+@sqlstate 22P02
+expect @tursopg error {
+    invalid input syntax for type integer: "a"
+}
+
+# tursopg does not know the type of NOT, and casts its value to the return
+# type.
+@compat-gap "syntax:create-function"
+test function-that-returns-integer-with-a-body-of-not-errors {
+    CREATE FUNCTION r(x boolean) RETURNS int LANGUAGE sql AS 'SELECT NOT x';
+    SELECT r(true);
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return integer
+}
 expect @tursopg {
-    1
+    0
 }
 
 # Schemas and privileges
