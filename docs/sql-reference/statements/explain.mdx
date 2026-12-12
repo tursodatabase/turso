@@ -78,6 +78,11 @@ EXPLAIN QUERY PLAN SELECT * FROM users WHERE name = 'Alice';
 
 Rowid range searches show their lower bound first, for example `(rowid>? AND rowid<?)` for `WHERE rowid > 2 AND rowid < 8`; inclusive bounds use `>=` and `<=`.
 
+For an index on `(a, b)`, a query with `WHERE a = 1 AND b IN (2, 3)` can show
+`(a=? AND b=?)`. Turso uses both columns to look up each distinct non-NULL
+value in the list. If the plan shows only `(a=?)`, Turso checks the list
+against the rows it finds for `a = 1`.
+
 ### Common Detail Messages
 
 | Detail Pattern | Meaning |

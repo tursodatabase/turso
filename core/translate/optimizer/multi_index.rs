@@ -1323,6 +1323,7 @@ mod tests {
                 constraints: Vec::new(),
                 candidates: Vec::new(),
                 temporary_index_terms: SmallVec::new(),
+                prefixed_in: Vec::new(),
             },
             lhs_mask,
             join_order: &[],

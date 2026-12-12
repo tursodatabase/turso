@@ -17,7 +17,7 @@ use crate::{
         optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
         order_by::EmitOrderBy,
         plan::{
-            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
+            BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt, InSeekSource,
             IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
             Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate, SubqueryEvalPhase,
             SubqueryOrigin, SubqueryState, TableReferences,
@@ -1055,6 +1055,22 @@ fn build_materialized_build_input_plan(
                                 break;
                             }
                         }
+                    }
+                }
+            }
+            Operation::Search(Search::InSeek {
+                prefix: Some(prefix),
+                source: InSeekSource::LiteralList { values, .. },
+                ..
+            }) => {
+                let keys = prefix.iter(&prefix.start).filter_map(|key| match key {
+                    SeekKeyComponent::Expr(expr) => Some(expr),
+                    _ => None,
+                });
+                for expr in keys.chain(values) {
+                    if expr_depends_outside_prefix(expr)? {
+                        reset_op = true;
+                        break;
                     }
                 }
             }

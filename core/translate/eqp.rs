@@ -534,17 +534,13 @@ pub(crate) fn eqp_detail_for_table_op(
                     seek_constraint_parts(index.as_deref(), seek_def),
                     seek_def.iter_dir == IterationDirection::Backwards,
                 ),
-                Search::InSeek { index, .. } => (
+                Search::InSeek { index, prefix, .. } => (
                     EqpSearchKind::InSeek,
                     index
                         .as_ref()
                         .map(|index| eqp_index(index, table.utilizes_covering_index())),
                     match index {
-                        Some(index) => index
-                            .columns
-                            .first()
-                            .map(|col| vec![format!("{}=?", col.name)])
-                            .unwrap_or_default(),
+                        Some(index) => in_seek_constraint_parts(index, prefix.as_deref()),
                         None => vec!["rowid=?".to_string()],
                     },
                     false,
@@ -985,4 +981,12 @@ pub fn program_plan_json(program: &Program) -> String {
 
     top.finish();
     out
+}
+
+pub(crate) fn in_seek_constraint_parts(index: &Index, prefix: Option<&SeekDef>) -> Vec<String> {
+    let key_len = prefix.map_or(0, |p| p.prefix.len()) + 1;
+    index.columns[..key_len]
+        .iter()
+        .map(|column| format!("{}=?", column.name))
+        .collect()
 }

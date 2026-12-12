@@ -324,6 +324,17 @@ pub struct TableConstraints {
     pub candidates: Vec<ConstraintUseCandidate>,
     /// Conditions that a temporary index may use for a lookup.
     pub temporary_index_terms: SmallVec<[ConstraintRef; 4]>,
+    /// List probes to try after the join order fixes the equality prefix.
+    pub(super) prefixed_in: Vec<PrefixedIn>,
+}
+
+#[derive(Debug)]
+pub(super) struct PrefixedIn {
+    pub constraint_pos: usize,
+    /// Each pair identifies an index candidate and the position of the IN column.
+    pub indexes: SmallVec<[(usize, usize); 1]>,
+    pub probes: std::cell::OnceCell<f64>,
+    pub build_cost: super::cost::Cost,
 }
 
 /// Build the search terms for an automatic index.
@@ -795,10 +806,12 @@ pub fn table_constraints_from_where_clause(
         .iter()
         .position(|c| c.is_rowid_alias());
 
+    let mut has_in_list = false;
     let mut cs = TableConstraints {
         table_id: table_reference.internal_id,
         constraints: Vec::new(),
         temporary_index_terms: SmallVec::new(),
+        prefixed_in: Vec::new(),
         candidates: available_indexes
             .indexes_for_table(table_reference.internal_id)
             .map_or(Vec::new(), |indexes| {
@@ -1045,6 +1058,7 @@ pub fn table_constraints_from_where_clause(
             if let Some((table_col_pos, is_rowid)) =
                 in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
             {
+                has_in_list |= !not && !is_rowid && !rhs_is_volatile;
                 // SQLite's `comparisonAffinity` for IN-list (`x IN (lit, ...)`)
                 // is the LHS column's affinity; the RHS literals are not folded.
                 let cmp_aff = Some(get_expr_affinity(
@@ -1268,8 +1282,139 @@ pub fn table_constraints_from_where_clause(
         }
         true
     });
+    if has_in_list && table_reference.indexed.is_none() {
+        collect_prefixed_in_lists(
+            &mut cs,
+            table_reference,
+            table_references,
+            where_clause,
+            params,
+        );
+    }
     cs.temporary_index_terms = automatic_index_terms(table_reference, &cs, schema);
     Ok(cs)
+}
+
+/// Match lists to indexes once. The join search checks which equalities
+/// are available for each outer row.
+fn collect_prefixed_in_lists(
+    cs: &mut TableConstraints,
+    table: &JoinedTable,
+    tables: &TableReferences,
+    where_clause: &[WhereTerm],
+    params: &CostModelParams,
+) {
+    let may_null_extend = tables.outer_join_may_null_extend(table.internal_id);
+    for (constraint_pos, constraint) in cs.constraints.iter().enumerate() {
+        if !matches!(
+            constraint.operator,
+            ConstraintOperator::In { not: false, .. }
+        ) || constraint.is_rowid
+            || !constraint.outer_join_compatible
+            || constraint.constraining_expr_is_volatile
+        {
+            continue;
+        }
+        let term = &where_clause[constraint.where_clause_pos.0];
+        if may_null_extend
+            && term.origin.join_origin() != Some(JoinOrigin::Outer(table.internal_id))
+        {
+            continue;
+        }
+        let (Some(pos), ast::Expr::InList { rhs, .. }) = (constraint.table_col_pos, &term.expr)
+        else {
+            continue;
+        };
+        let affinity = table.columns()[pos].comparison_affinity();
+        if !constraint.satisfies_index_affinity(affinity) {
+            continue;
+        }
+        let mut indexes = SmallVec::new();
+        for (candidate_pos, candidate) in cs.candidates.iter().enumerate() {
+            let Some(index) = &candidate.index else {
+                continue;
+            };
+            if candidate.refs.is_empty() {
+                continue;
+            }
+            let Some(column_pos) = index.column_table_pos_to_index_pos(pos) else {
+                continue;
+            };
+            if column_pos == 0
+                || column_pos > candidate.refs.len()
+                || !constraint.index_column_can_serve(&index.columns[column_pos])
+            {
+                continue;
+            }
+            let mut next = 0;
+            for r in &candidate.refs {
+                if r.index_col_pos > next || next == column_pos {
+                    break;
+                }
+                let term = &cs.constraints[r.constraint_vec_pos];
+                if r.index_col_pos == next
+                    && is_equality_operator(term.operator)
+                    && !term.constraining_expr_is_volatile
+                {
+                    next += 1;
+                }
+            }
+            if next != column_pos {
+                continue;
+            }
+            indexes.push((candidate_pos, column_pos));
+        }
+        if !indexes.is_empty() {
+            cs.prefixed_in.push(PrefixedIn {
+                constraint_pos,
+                indexes,
+                probes: std::cell::OnceCell::new(),
+                build_cost: super::cost::estimate_ephemeral_index_build_cost(
+                    rhs.len() as f64,
+                    params,
+                ),
+            });
+        }
+    }
+}
+
+/// Estimate the number of non-NULL probes. Only the temporary index removes
+/// duplicates at execution time. Parameters and expressions can all differ.
+pub(super) fn estimate_distinct_in_values(
+    rhs: &[Box<ast::Expr>],
+    affinity: Affinity,
+    collation: &CollationSeq,
+) -> f64 {
+    use crate::types::AsValueRef;
+    use std::hash::Hasher;
+
+    if !collation.can_hash() || matches!(collation, CollationSeq::Type(_)) {
+        return rhs.len().max(1) as f64;
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut unknown = 0;
+    for item in rhs {
+        let value = match item.as_ref() {
+            ast::Expr::Literal(ast::Literal::Null) => continue,
+            ast::Expr::Literal(literal) if !literal.varies_between_statements() => {
+                crate::translate::alter::literal_default_value(literal).ok()
+            }
+            ast::Expr::Unary(_, _) => crate::util::parse_signed_number(item).ok(),
+            _ => None,
+        };
+        let Some(value) = value else {
+            unknown += 1;
+            continue;
+        };
+        let converted = affinity.convert_for_compare(&value);
+        let key = converted
+            .as_ref()
+            .map_or(value.as_value_ref(), AsValueRef::as_value_ref);
+        let mut hasher = rustc_hash::FxHasher::default();
+        collation.hash_value(key, &mut hasher);
+        seen.insert(hasher.finish());
+    }
+    (seen.len() + unknown).max(1) as f64
 }
 
 /// The position of the column and whether it is the rowid, for the left

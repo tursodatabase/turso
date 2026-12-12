@@ -707,12 +707,34 @@ pub(super) fn emit_table_read_advance(
                         });
                     }
                 }
-                Search::InSeek { index, .. } => {
+                Search::InSeek { index, prefix, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
                         .as_ref()
                         .expect("InSeek must have metadata");
                     let matching_rows_cursor_id = index.as_ref().map(|_| iteration_cursor_id);
+                    // A failed prefix lookup skips opening the IN cursor. The
+                    // NULL row of an outer join must not advance that cursor.
+                    let skip = if prefix.is_some()
+                        && table
+                            .join_info
+                            .as_ref()
+                            .is_some_and(|join| join.keeps_left_rows())
+                    {
+                        let end = program.allocate_label();
+                        let dest = program.alloc_register();
+                        program.emit_insn(Insn::IfNullRow {
+                            cursor_id: iteration_cursor_id,
+                            target_pc: end,
+                            dest,
+                        });
+                        Some(end)
+                    } else {
+                        None
+                    };
                     emit_in_seek_end(program, matching_rows_cursor_id, loop_start, meta);
+                    if let Some(end) = skip {
+                        program.preassign_label_to_next_insn(end);
+                    }
                 }
             }
         }
@@ -975,7 +997,10 @@ fn replace_subquery_output(
         Operation::Search(Search::Seek { seek_def, .. }) => {
             operation_uses_subquery |= replace_in_seek(seek_def, subquery_id, new_query_type)?;
         }
-        Operation::Search(Search::InSeek { source, .. }) => {
+        Operation::Search(Search::InSeek { source, prefix, .. }) => {
+            if let Some(prefix) = prefix {
+                operation_uses_subquery |= replace_in_seek(prefix, subquery_id, new_query_type)?;
+            }
             operation_uses_subquery |=
                 replace_in_source(source, subquery_id, old_query_type, new_query_type)?;
         }

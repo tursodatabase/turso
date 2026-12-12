@@ -4247,6 +4247,8 @@ pub enum Search {
     /// for each value seeks into the real index (or table, if seek by rowid).
     InSeek {
         index: Option<Arc<Index>>,
+        /// Equalities before the IN column, evaluated once per outer row.
+        prefix: Option<Box<SeekDef>>,
         source: InSeekSource,
     },
 }

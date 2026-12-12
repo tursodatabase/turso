@@ -1442,3 +1442,132 @@ expect {
     3
     4
 }
+
+# A prefix scan returns the same rows but tests the list for every entry.
+# Check the seek key before and after loading the statistics from #11598.
+test in-key-plan-after-equality {
+    CREATE TABLE p(compartment_id TEXT, object_id INT, payload TEXT);
+    CREATE INDEX p_key ON p(compartment_id, object_id);
+    EXPLAIN QUERY PLAN SELECT count(*) FROM p
+      WHERE compartment_id = '0' AND object_id IN (1, 2000, 3999);
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('p', 'p_key', '200000 200000 1');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM p
+      WHERE compartment_id = '0' AND object_id IN (1, 2000, 3999);
+}
+expect pattern {
+    (?s)(SEARCH p USING COVERING INDEX p_key \(compartment_id=\? AND object_id=\?\).*?){2}
+}
+
+@setup in_key_pk4
+test in-key-plan-after-two-equalities {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4
+      WHERE b = 'p' AND c IN ('c1', 'c4') AND 'x' = a;
+}
+expect pattern {
+    SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 \(a=\? AND b=\? AND c=\?\)
+}
+
+@setup in_key_collate
+test in-key-deduplicate-with-in-column-collation {
+    SELECT id FROM co WHERE a = 1 AND b IN ('abc', 'ABC', NULL, 'DEF', 'def');
+}
+expect unordered {
+    1
+    2
+    3
+}
+
+@setup in_key_affinity
+test in-key-deduplicate-with-in-column-affinity {
+    SELECT id FROM af WHERE a = '1' AND b IN (2, '02', 2.0, NULL);
+}
+expect unordered {
+    1
+}
+
+test in-key-desc-conflict-order {
+    CREATE TABLE t(a INT, b INT, c INT UNIQUE);
+    CREATE INDEX ab ON t(a, b DESC);
+    INSERT INTO t VALUES (1, 1, 1), (1, 2, 2), (1, 3, 3);
+    UPDATE OR IGNORE t SET c = 4 WHERE a = 1 AND b IN (1, 2);
+    SELECT b FROM t WHERE c = 4;
+}
+expect {
+    2
+}
+
+# The first prefix is NULL, before the join has visited any list values.
+@setup in_key_join
+test in-key-left-join-null-first-prefix {
+    INSERT INTO lo VALUES (0, NULL);
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (1, 2)
+      ORDER BY lo.id, li.id;
+}
+expect {
+    0|
+    1|10
+    1|11
+    2|16
+    3|
+    4|
+}
+
+@skip-if sqlite "Turso chooses between a prefix scan and repeated seeks using its own cost estimates"
+test in-key-probe-cost {
+    CREATE TABLE t(a INT, b INT, c INT);
+    CREATE INDEX abc ON t(a, b, c);
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('t', 'abc', '100000 20 1 1');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE a = 1 AND b IN (1,2,3,4,5,6,7,8,9,10);
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t WHERE a = 1 AND b IN (1,'01',1.0,NULL,1,1,1,1,1,1);
+    UPDATE sqlite_stat1 SET stat = '10000 1000 1000 1';
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM t
+      WHERE a = 1 AND b IN (1,2) AND rowid IN (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20);
+}
+expect {
+    1|0|0|SEARCH t USING COVERING INDEX abc (a=?)
+    1|0|0|SEARCH t USING COVERING INDEX abc (a=? AND b=?)
+    1|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)
+}
+
+@skip-if sqlite "Check that Turso preserves index order without a temporary sort"
+@setup in_key_desc
+test in-key-prefix-ordered-limit {
+    EXPLAIN QUERY PLAN SELECT b FROM ds WHERE a = 1 AND b IN (1, 2) ORDER BY b DESC LIMIT 1;
+    EXPLAIN QUERY PLAN SELECT b FROM ds WHERE a = 1 AND b IN (1, 2) ORDER BY b LIMIT 1;
+}
+expect {
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=?)
+}
+
+@skip-if sqlite "Check how Turso costs repeated probes without statistics"
+@setup in_key_join
+test in-key-prefix-unmeasured-join {
+    EXPLAIN QUERY PLAN SELECT count(*) FROM lo CROSS JOIN li ON li.a = lo.k
+      AND li.b IN (1,2,3,4,5,6,7,8,9,10,11,12);
+}
+expect pattern {
+    SEARCH li USING COVERING INDEX li_ab \(a=\?\)
+}
+
+@skip-if sqlite "Check the cost of building an IN list for a small prefix"
+test in-key-small-prefix-scan {
+    CREATE TABLE u(a INTEGER, b INTEGER, PRIMARY KEY(a, b));
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('u', 'sqlite_autoindex_u_1', '3000 3 1');
+    ANALYZE sqlite_schema;
+    EXPLAIN QUERY PLAN SELECT count(*) FROM u WHERE a=1 AND b IN (0,1,2);
+    EXPLAIN QUERY PLAN SELECT count(*) FROM u WHERE a=1 AND b IN (0,0,0,0,0,0,0,0,0,0);
+}
+expect {
+    1|0|0|SEARCH u USING COVERING INDEX sqlite_autoindex_u_1 (a=?)
+    1|0|0|SEARCH u USING COVERING INDEX sqlite_autoindex_u_1 (a=?)
+}
