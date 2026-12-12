@@ -5292,6 +5292,76 @@ fn dropping_passive_checkpoint_after_pager_commit_does_not_release_write_lock_tw
     assert_eq!(ids, vec![1, 2, 3]);
 }
 
+/// A passive checkpoint stages the page-1 header before its publish window. If a CREATE
+/// TABLE commits between the two, the publish must not move the schema cookie back, else
+/// each later write sees a cookie mismatch and fails with "Database schema changed".
+#[test]
+fn passive_checkpoint_publish_keeps_newer_schema_cookie() {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let setup = db.connect();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    setup.execute("INSERT INTO t VALUES (1)").unwrap();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+
+    let ckpt_conn = db.connect();
+    ckpt_conn
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let park = FixedYieldInjector::new([CheckpointYieldPoint::BeforePublishWindow.point()]);
+    ckpt_conn.set_yield_injector(Some(park.clone()));
+    let mut delayed = ckpt_conn.prepare("INSERT INTO t VALUES (2)").unwrap();
+    let io = ckpt_conn.get_pager().io.clone();
+    let mut parked = false;
+    for _ in 0..200_000 {
+        match delayed.step().unwrap() {
+            turso_core::StepResult::Yield | turso_core::StepResult::IO => {
+                if park.is_empty() {
+                    parked = true;
+                    break;
+                }
+                io.step().unwrap();
+            }
+            turso_core::StepResult::Done => break,
+            other => panic!("unexpected checkpoint step: {other:?}"),
+        }
+    }
+    ckpt_conn.set_yield_injector(None);
+    assert!(
+        parked,
+        "auto-checkpoint should park after it stages the header and before it publishes"
+    );
+
+    let ddl = db.connect();
+    ddl.execute("CREATE TABLE u(x)").unwrap();
+    let cookie_after_ddl = get_rows(&ddl, "PRAGMA schema_version")[0][0]
+        .as_int()
+        .unwrap();
+
+    step_until_done(&mut delayed, &io, "parked checkpoint");
+    drop(delayed);
+
+    let writer = db.connect();
+    assert!(
+        get_rows(&writer, "PRAGMA schema_version")[0][0]
+            .as_int()
+            .unwrap()
+            >= cookie_after_ddl,
+        "checkpoint publish must not move the schema cookie back"
+    );
+    writer.execute("INSERT INTO u VALUES (1)").unwrap();
+    writer.execute("CREATE TABLE v(x)").unwrap();
+    assert_eq!(
+        get_rows(&writer, "SELECT count(*) FROM u")[0][0]
+            .as_int()
+            .unwrap(),
+        1
+    );
+}
+
 #[test]
 fn commit_between_checkpoint_snapshot_and_collection_survives_restart() {
     use turso_core::StepResult;
