@@ -544,6 +544,63 @@ fn populate_until_page_count(
     }
 }
 
+/// `BEGIN DEFERRED` starts no read transaction, so `VACUUM INTO` used to copy what the
+/// connection had cached from its last transaction and miss rows that another connection
+/// committed after that.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER);")]
+fn test_vacuum_into_copies_rows_committed_by_another_connection(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn1 = tmp_db.connect_limbo();
+    conn1.execute("INSERT INTO t VALUES (1)")?;
+    // Reading warms the page cache of this connection.
+    let cached: Vec<(i64,)> = conn1.exec_rows("SELECT a FROM t");
+    assert_eq!(cached, vec![(1,)]);
+
+    let conn2 = tmp_db.connect_limbo();
+    conn2.execute("INSERT INTO t VALUES (2)")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("copy.db");
+    conn1.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
+
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, tmp_db.db_opts);
+    let dest_conn = dest_db.connect_limbo();
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    let copied: Vec<(i64,)> = dest_conn.exec_rows("SELECT a FROM t ORDER BY a");
+    assert_eq!(copied, vec![(1,), (2,)]);
+    Ok(())
+}
+
+/// A schema change that another connection committed made the first run of `VACUUM INTO`
+/// fail with "output file already exists", and left a file behind.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER);")]
+fn test_vacuum_into_copies_table_created_by_another_connection(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn1 = tmp_db.connect_limbo();
+    conn1.execute("INSERT INTO t VALUES (1)")?;
+    let cached: Vec<(i64,)> = conn1.exec_rows("SELECT a FROM t");
+    assert_eq!(cached, vec![(1,)]);
+
+    let conn2 = tmp_db.connect_limbo();
+    conn2.execute("CREATE TABLE u (b INTEGER)")?;
+    conn2.execute("INSERT INTO u VALUES (7)")?;
+
+    let dest_dir = TempDir::new()?;
+    let dest_path = dest_dir.path().join("copy.db");
+    conn1.execute(format!("VACUUM INTO '{}'", dest_path.to_str().unwrap()))?;
+
+    let dest_db = TempDatabase::new_with_existent_with_opts(&dest_path, tmp_db.db_opts);
+    let dest_conn = dest_db.connect_limbo();
+    assert_eq!(run_integrity_check(&dest_conn), "ok");
+    let u_rows: Vec<(i64,)> = dest_conn.exec_rows("SELECT b FROM u");
+    assert_eq!(u_rows, vec![(7,)]);
+    let t_rows: Vec<(i64,)> = dest_conn.exec_rows("SELECT a FROM t");
+    assert_eq!(t_rows, vec![(1,)]);
+    Ok(())
+}
+
 #[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (a INTEGER, b TEXT, c BLOB);")]
 fn test_vacuum_into_basic(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let _ = env_logger::try_init();
