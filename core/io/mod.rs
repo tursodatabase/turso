@@ -63,8 +63,10 @@ pub use memory_yield::MemoryYieldIO;
 pub mod clock;
 mod common;
 mod completions;
+mod decode;
 pub use clock::Clock;
 pub use completions::*;
+pub(crate) use decode::{drive_decoder, Decode, InFlightRead, ReadRequest};
 
 /// Platform-independent file identity, analogous to SQLite's `struct unixFileId`.
 /// On Unix: (st_dev, st_ino). On Windows: (dwVolumeSerialNumber, nFileIndex).
