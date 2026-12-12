@@ -1499,6 +1499,22 @@ expect {
     2
 }
 
+# The first prefix is NULL, before the join has visited any list values.
+@setup in_key_join
+test in-key-left-join-null-first-prefix {
+    INSERT INTO lo VALUES (0, NULL);
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (1, 2)
+      ORDER BY lo.id, li.id;
+}
+expect {
+    0|
+    1|10
+    1|11
+    2|16
+    3|
+    4|
+}
+
 @skip-if sqlite "Turso chooses between a prefix scan and repeated seeks using its own cost estimates"
 test in-key-probe-cost {
     CREATE TABLE t(a INT, b INT, c INT);
@@ -1529,6 +1545,16 @@ test in-key-prefix-ordered-limit {
 expect {
     1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
     1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=?)
+}
+
+@skip-if sqlite "Check how Turso costs repeated probes without statistics"
+@setup in_key_join
+test in-key-prefix-unmeasured-join {
+    EXPLAIN QUERY PLAN SELECT count(*) FROM lo CROSS JOIN li ON li.a = lo.k
+      AND li.b IN (1,2,3,4,5,6,7,8,9,10,11,12);
+}
+expect pattern {
+    SEARCH li USING COVERING INDEX li_ab \(a=\?\)
 }
 
 @skip-if sqlite "Check the cost of building an IN list for a small prefix"

@@ -1282,23 +1282,29 @@ pub fn table_constraints_from_where_clause(
         }
         true
     });
-    if has_in_list
-        && table_reference.indexed.is_none()
-        && table_references.joined_tables().len() == 1
-    {
-        collect_prefixed_in_lists(&mut cs, table_reference, where_clause, params);
+    if has_in_list && table_reference.indexed.is_none() {
+        collect_prefixed_in_lists(
+            &mut cs,
+            table_reference,
+            table_references,
+            where_clause,
+            params,
+        );
     }
     cs.temporary_index_terms = automatic_index_terms(table_reference, &cs, schema);
     Ok(cs)
 }
 
-/// Match lists to the indexes that have equalities on all preceding columns.
+/// Match lists to indexes once. The join search checks which equalities
+/// are available for each outer row.
 fn collect_prefixed_in_lists(
     cs: &mut TableConstraints,
     table: &JoinedTable,
+    tables: &TableReferences,
     where_clause: &[WhereTerm],
     params: &CostModelParams,
 ) {
+    let may_null_extend = tables.outer_join_may_null_extend(table.internal_id);
     for (constraint_pos, constraint) in cs.constraints.iter().enumerate() {
         if !matches!(
             constraint.operator,
@@ -1310,6 +1316,11 @@ fn collect_prefixed_in_lists(
             continue;
         }
         let term = &where_clause[constraint.where_clause_pos.0];
+        if may_null_extend
+            && term.origin.join_origin() != Some(JoinOrigin::Outer(table.internal_id))
+        {
+            continue;
+        }
         let (Some(pos), ast::Expr::InList { rhs, .. }) = (constraint.table_col_pos, &term.expr)
         else {
             continue;

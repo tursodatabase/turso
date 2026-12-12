@@ -409,7 +409,7 @@ pub(crate) fn estimate_rows_per_seek(
 /// Default number of rows that match `=` on the first column of an index
 /// without ANALYZE stats. This is the value SQLite's sqlite3DefaultRowEst()
 /// uses for a one-column prefix.
-const DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX: f64 = 10.0;
+pub(super) const DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX: f64 = 10.0;
 
 /// Rows per seek with `=` on only the first column of a unique index with
 /// several columns, such as a composite primary key, when ANALYZE has no

@@ -1063,7 +1063,12 @@ impl AccessMethodSearch<'_, '_> {
             if !self.lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask) {
                 continue;
             }
-            let build_cost = candidate.build_cost;
+            let builds = if constraint.lhs_mask.is_empty() {
+                1.0
+            } else {
+                self.input_cardinality
+            };
+            let build_cost = Cost(builds * candidate.build_cost.0);
             if build_cost >= *best_cost {
                 continue;
             }
@@ -1137,8 +1142,16 @@ impl AccessMethodSearch<'_, '_> {
                         &column.collation,
                     )
                 });
+                // A join repeats the whole list for each outer row. Without
+                // statistics, keep the prefix scan if the list alone has as many
+                // probes as the default number of rows for one join key.
+                let long_unmeasured_list = probes
+                    >= super::cost::DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX
+                    && matches!(self.table_rows.rows, RowCountEstimate::HardcodedFallback(_));
                 if prefix.iter().any(|r| {
-                    constraints[r.eq.as_ref().unwrap().constraint_pos].constraining_expr_is_volatile
+                    let term = &constraints[r.eq.as_ref().unwrap().constraint_pos];
+                    term.constraining_expr_is_volatile
+                        || (long_unmeasured_list && !term.lhs_mask.is_empty())
                 }) {
                     continue;
                 }
