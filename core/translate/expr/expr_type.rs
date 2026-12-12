@@ -796,15 +796,7 @@ fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType 
                 .dialect
                 .virtual_columns_have_declared_types()
         });
-    if declared {
-        if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
-            return ExprType::Custom {
-                type_def: Arc::clone(type_def),
-                params: column.ty_params.clone(),
-            };
-        }
-    }
-    column_type(column, table.is_strict(), schema)
+    column_type(column, table.is_strict() || declared, schema)
 }
 
 /// The type of a struct field or union variant, as declared in CREATE TYPE.
