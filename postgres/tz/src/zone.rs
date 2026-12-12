@@ -95,6 +95,21 @@ impl Zone {
         self.segment(utc).current.offset()
     }
 
+    /// The offset that `abbreviation`, in uppercase, has in the zone around the UTC instant `utc`, found as PostgreSQL's `pg_interpret_timezone_abbrev` finds it: the latest period before `utc` that uses it, then the first before any transition, then the first period after `utc`.
+    pub fn offset_of_abbreviation(&self, abbreviation: &str, utc: i64) -> Option<Offset<'_>> {
+        let cutoff = self.transitions.partition_point(|t| t.at <= utc);
+        let (before, after) = self.transitions.split_at(cutoff);
+        before
+            .iter()
+            .rev()
+            .map(|t| t.type_index)
+            .chain(std::iter::once(self.default_type))
+            .chain(after.iter().map(|t| t.type_index))
+            .map(|type_index| &self.types[type_index])
+            .find(|zone_type| zone_type.abbreviation == abbreviation)
+            .map(ZoneType::offset)
+    }
+
     /// The UTC instant of a local time, given as seconds since 1970-01-01 as if it were UTC.
     pub fn resolve_local(&self, local: i64) -> Resolved<'_> {
         let utc_fallback = Resolved {

@@ -265,3 +265,25 @@ fn a_lookup_of_a_posix_string_uses_uppercase() {
     assert_eq!(found.name(), "PST8");
     assert_eq!(found.zone().offset_at(0).abbreviation, "PST");
 }
+
+#[test]
+fn an_abbreviation_has_the_meaning_it_had_around_the_instant() {
+    let moscow = named("Europe/Moscow");
+    let summer_2026 = instant(2026, 7, 1, 7, 0, 0);
+    let meaning = |abbreviation: &str, utc: i64| {
+        moscow
+            .offset_of_abbreviation(abbreviation, utc)
+            .map(|offset| (offset.utc_offset, offset.is_dst))
+    };
+    assert_eq!(meaning("MSK", summer_2026), Some((3 * 3600, false)));
+    assert_eq!(
+        meaning("MSD", instant(2010, 7, 1, 0, 0, 0)),
+        Some((4 * 3600, true))
+    );
+    assert_eq!(meaning("MSD", summer_2026), Some((4 * 3600, true)));
+    assert_eq!(
+        meaning("LMT", summer_2026),
+        Some((2 * 3600 + 30 * 60 + 17, false))
+    );
+    assert_eq!(meaning("XYZ", summer_2026), None);
+}
