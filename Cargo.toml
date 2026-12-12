@@ -212,8 +212,8 @@ shuttle = { version = "0.8.1" }
 # uses prost and prost-derive 0.13.5 from the tursodatabase/prost fork, whose
 # turso-main branch decodes deeply nested parse trees in less stack.
 [patch.crates-io]
-prost = { git = "https://github.com/tursodatabase/prost", rev = "e27dfe2413df633496a57b4508d8c17c1b19d032" }
-prost-derive = { git = "https://github.com/tursodatabase/prost", rev = "e27dfe2413df633496a57b4508d8c17c1b19d032" }
+prost = { git = "https://github.com/tursodatabase/prost", rev = "1709196c6ed25847fbd1d625def005d047fad35f" }
+prost-derive = { git = "https://github.com/tursodatabase/prost", rev = "1709196c6ed25847fbd1d625def005d047fad35f" }
 
 # Proc macros run inside rustc each time that a crate that uses them compiles.
 # For example, #[turso_macros::test] runs on more than 800 functions in each

@@ -254,11 +254,11 @@ dependencies = [
 
 [[package]]
 name = "ar_archive_writer"
-version = "0.5.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7eb93bbb63b9c227414f6eb3a0adfddca591a8ce1e9b60661bb08969b87e340b"
+checksum = "f0c269894b6fe5e9d7ada0cf69b5bf847ff35bc25fc271f08e1d080fce80339a"
 dependencies = [
- "object 0.37.3",
+ "object 0.32.2",
 ]
 
 [[package]]
@@ -4172,18 +4172,18 @@ checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
 name = "object"
-version = "0.36.7"
+version = "0.32.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
+checksum = "a6a622008b6e321afc04970976f62ee297fdbaa6f95318ca343e3eebb9648441"
 dependencies = [
  "memchr",
 ]
 
 [[package]]
 name = "object"
-version = "0.37.3"
+version = "0.36.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
+checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
 dependencies = [
  "memchr",
 ]
@@ -4750,10 +4750,11 @@ dependencies = [
 [[package]]
 name = "prost"
 version = "0.13.5"
-source = "git+https://github.com/tursodatabase/prost?rev=e27dfe2413df633496a57b4508d8c17c1b19d032#e27dfe2413df633496a57b4508d8c17c1b19d032"
+source = "git+https://github.com/tursodatabase/prost?rev=1709196c6ed25847fbd1d625def005d047fad35f#1709196c6ed25847fbd1d625def005d047fad35f"
 dependencies = [
  "bytes",
  "prost-derive 0.13.5",
+ "psm",
  "stacker",
 ]
 
@@ -4790,7 +4791,7 @@ dependencies = [
 [[package]]
 name = "prost-derive"
 version = "0.13.5"
-source = "git+https://github.com/tursodatabase/prost?rev=e27dfe2413df633496a57b4508d8c17c1b19d032#e27dfe2413df633496a57b4508d8c17c1b19d032"
+source = "git+https://github.com/tursodatabase/prost?rev=1709196c6ed25847fbd1d625def005d047fad35f#1709196c6ed25847fbd1d625def005d047fad35f"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
@@ -4823,9 +4824,9 @@ dependencies = [
 
 [[package]]
 name = "psm"
-version = "0.1.29"
+version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa96cb91275ed31d6da3e983447320c4eb219ac180fa1679a0889ff32861e2d"
+checksum = "d11f2fedc3b7dafdc2851bc52f277377c5473d378859be234bc7ebb593144d01"
 dependencies = [
  "ar_archive_writer",
  "cc",
