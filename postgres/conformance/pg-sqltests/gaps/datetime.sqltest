@@ -139,7 +139,6 @@ expect {
     2026-01-01 10:00:00+00
 }
 
-@compat-gap "type:timestamptz"
 test timestamptz-input-zone-name {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00:00 Europe/Helsinki');
@@ -148,8 +147,6 @@ test timestamptz-input-zone-name {
 expect {
     2026-01-01 08:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test timestamptz-input-mdy-slashes {
     CREATE TABLE t (id int, created_at timestamptz);
@@ -834,17 +831,12 @@ expect @tursopg error {
     a type modifier in a cast is not supported
 }
 
-@compat-gap "type:time"
 test time-input-with-a-zone-of-the-tz-database {
     SELECT '10:00 Europe/Helsinki'::time;
 }
 @sqlstate 22007
 expect error {
     invalid input syntax for type time: "10:00 Europe/Helsinki"
-}
-@sqlstate 0A000
-expect @tursopg error {
-    time zone "europe/helsinki" is not supported
 }
 
 # The frontend has no function for generate_series over timestamps with an

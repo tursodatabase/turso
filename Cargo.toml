@@ -39,6 +39,8 @@ members = [
     "postgres/scanner",
     "postgres/dump-fuzzer",
     "postgres/server",
+    "postgres/tz",
+    "postgres/tz/generator",
     "postgres/tests",
     "serverless/rust",
     "serverless/rust/conformance",
@@ -148,6 +150,7 @@ turso_pg_client = { path = "postgres/client", version = "0.9.0-pre.9" }
 turso_pg_parser = { path = "postgres/parser", version = "0.9.0-pre.9" }
 turso_pg_scanner = { path = "postgres/scanner", version = "0.9.0-pre.9" }
 turso_pg_server = { path = "postgres/server", version = "0.9.0-pre.9" }
+turso_pg_tz = { path = "postgres/tz", version = "0.9.0-pre.9" }
 sql_generation = { path = "sql_generation" }
 turso-dbhash = { path = "tools/dbhash" }
 strum = { version = "0.26", features = ["derive"] }

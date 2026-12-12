@@ -11,6 +11,8 @@ pub(super) const HOURS_PER_DAY: i32 = 24;
 
 pub(super) const POSTGRES_EPOCH_JDATE: i32 = 2_451_545;
 pub(super) const UNIX_EPOCH_JDATE: i32 = 2_440_588;
+pub(super) const UNIX_TO_POSTGRES_SECONDS: i64 =
+    (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) as i64 * 86_400;
 
 const JULIAN_MINYEAR: i32 = -4713;
 const JULIAN_MINMONTH: i32 = 11;
