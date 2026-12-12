@@ -1,0 +1,12 @@
+# The arguments of a table function in FROM are chosen from their types, as
+# the arguments of a function in an expression are.
+
+@database :memory:
+
+test generate-series-of-inet-does-not-exist {
+    SELECT * FROM generate_series('10.0.0.1'::inet, '10.0.0.3'::inet);
+}
+@sqlstate 42883
+expect error {
+    function generate_series\(inet, inet\) does not exist
+}

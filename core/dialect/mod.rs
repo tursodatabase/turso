@@ -876,6 +876,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// only called by a dialect that needs them. An error refuses the call. A
     /// function that the dialect does not choose runs as the engine runs it,
     /// whatever the arguments are.
+    ///
+    /// A table function in FROM is chosen the same way, from the types of its
+    /// arguments, with `windowed` false. The choice casts the arguments it
+    /// names. The table function that runs is the one that was written, and
+    /// its columns have their own types, so a choice that names a function or
+    /// a result type is an error.
     fn choose_function(
         &self,
         name: &str,
