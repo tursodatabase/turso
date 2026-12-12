@@ -77,6 +77,15 @@ pub struct SerialSequence {
     pub options: SequenceOptions,
 }
 
+/// Only a top-level SELECT INTO can supply the new table. Only EXISTS
+/// can have a SELECT with an empty target list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectContext {
+    Ordinary,
+    Into,
+    Exists,
+}
+
 /// Whether a schema, by name, has a relation of a name.
 type RelationNameCheck = Box<dyn Fn(&str, &str) -> bool>;
 
@@ -395,10 +404,10 @@ impl PostgreSQLTranslator {
             NodeRef::SelectStmt(select) => {
                 // Top-level SELECT ... INTO is PG's legacy spelling of
                 // CREATE TABLE AS.
-                if select.into_clause.is_some() {
-                    self.translate_select_into(select)?
+                if let Some(into) = &select.into_clause {
+                    self.translate_ctas_table(into, select, false, SelectContext::Into)?
                 } else {
-                    let select_ast = self.translate_select(select)?;
+                    let select_ast = self.translate_select(select, SelectContext::Ordinary)?;
                     ast::Stmt::Select(select_ast)
                 }
             }
@@ -2358,7 +2367,12 @@ impl PostgreSQLTranslator {
         };
 
         if objtype == ObjectType::ObjectTable {
-            return self.translate_ctas_table(into_clause, select_stmt, ctas.if_not_exists);
+            return self.translate_ctas_table(
+                into_clause,
+                select_stmt,
+                ctas.if_not_exists,
+                SelectContext::Ordinary,
+            );
         }
 
         let relation = into_clause.rel.as_ref().ok_or_else(|| {
@@ -2386,7 +2400,7 @@ impl PostgreSQLTranslator {
             })
             .collect();
 
-        let select = self.translate_select(select_stmt)?;
+        let select = self.translate_select(select_stmt, SelectContext::Ordinary)?;
 
         Ok(ast::Stmt::CreateMaterializedView {
             if_not_exists: ctas.if_not_exists,
@@ -2397,12 +2411,13 @@ impl PostgreSQLTranslator {
     }
 
     /// Translate CREATE TABLE AS / SELECT INTO into Turso's
-    /// `CREATE TABLE ... AS SELECT`. The new table's schema is derived from
+    /// `CREATE TABLE ... AS SELECT`.
     fn translate_ctas_table(
         &self,
         into_clause: &pg_query::protobuf::IntoClause,
         select_stmt: &pg_query::protobuf::SelectStmt,
         if_not_exists: bool,
+        context: SelectContext,
     ) -> Result<ast::Stmt, ParseError> {
         let relation = into_clause
             .rel
@@ -2421,7 +2436,7 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        let mut select = self.translate_select(select_stmt)?;
+        let mut select = self.translate_select(select_stmt, context)?;
 
         // WITH NO DATA: create the table from the SELECT's shape without
         // copying rows. LIMIT 0 keeps schema derivation intact while
@@ -2439,21 +2454,6 @@ impl PostgreSQLTranslator {
             tbl_name,
             body: ast::CreateTableBody::AsSelect(select),
         })
-    }
-
-    /// Translate top-level `SELECT ... INTO table FROM ...`, which PG parses
-    /// as a SelectStmt carrying an IntoClause and treats as CREATE TABLE AS.
-    fn translate_select_into(
-        &self,
-        select: &pg_query::protobuf::SelectStmt,
-    ) -> Result<ast::Stmt, ParseError> {
-        let into_clause = select
-            .into_clause
-            .as_ref()
-            .expect("caller checked into_clause");
-        let mut inner = crate::copy_parse_tree(select)?;
-        inner.into_clause = None;
-        self.translate_ctas_table(into_clause, &inner, false)
     }
 
     fn translate_insert(
@@ -2589,7 +2589,7 @@ impl PostgreSQLTranslator {
             }
         } else {
             // INSERT ... SELECT
-            let select = self.translate_select(select_stmt)?;
+            let select = self.translate_select(select_stmt, SelectContext::Ordinary)?;
             (ast::InsertBody::Select(select, upsert), columns)
         };
 
@@ -2811,12 +2811,10 @@ impl PostgreSQLTranslator {
     fn translate_select(
         &self,
         select: &pg_query::protobuf::SelectStmt,
+        context: SelectContext,
     ) -> Result<ast::Select, ParseError> {
         self.check_stack_depth()?;
-        // Top-level SELECT INTO is intercepted (and its IntoClause stripped)
-        // before translation, so an INTO seen here is in a nested position,
-        // which PG rejects during parse analysis.
-        if select.into_clause.is_some() {
+        if context != SelectContext::Into && select.into_clause.is_some() {
             return Err(ParseError::syntax_error(
                 "SELECT ... INTO is not allowed here",
             ));
@@ -2878,14 +2876,22 @@ impl PostgreSQLTranslator {
         };
 
         let target_list = &select.target_list;
-        if target_list.is_empty() {
+        let result_columns = if !target_list.is_empty() {
+            self.translate_target_list(target_list)?
+        } else if context == SelectContext::Exists {
+            // EXISTS needs only the presence of a row. Give the engine a
+            // column without copying the subquery to change its target list.
+            reject_positions_in_empty_select_list(select)?;
+            vec![ast::ResultColumn::Expr(
+                Box::new(ast::Expr::Literal(ast::Literal::Numeric("1".into()))),
+                Some(ast::As::ImplicitColumnName(exact_name("?column?"))),
+            )]
+        } else {
             return Err(ParseError::sqlstate(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 "SELECT requires at least one column or expression".to_string(),
             ));
-        }
-
-        let result_columns = self.translate_target_list(target_list)?;
+        };
 
         let where_clause = if let Some(where_clause) = &select.where_clause {
             Some(self.translate_expr(where_clause)?)
@@ -3051,7 +3057,7 @@ impl PostgreSQLTranslator {
             columns: vec![ast::ResultColumn::Star],
             from: Some(ast::FromClause {
                 select: Box::new(ast::SelectTable::Select {
-                    select: self.translate_select(stmt)?,
+                    select: self.translate_select(stmt, SelectContext::Ordinary)?,
                     alias: None,
                     lateral: false,
                 }),
@@ -3293,7 +3299,7 @@ impl PostgreSQLTranslator {
                 ));
             }
         };
-        let mut select = self.translate_select(select_stmt)?;
+        let mut select = self.translate_select(select_stmt, SelectContext::Ordinary)?;
         if let Some(alias) = &range_sub.alias {
             rename_result_columns(&mut select, &alias.aliasname, alias_column_names(alias)?)?;
         }
@@ -3896,7 +3902,7 @@ impl PostgreSQLTranslator {
         &self,
         target_list: &[pg_query::protobuf::Node],
     ) -> Result<Vec<ast::ResultColumn>, ParseError> {
-        let mut result_columns = Vec::new();
+        let mut result_columns = Vec::with_capacity(target_list.len());
 
         for target in target_list {
             match &target.node {
@@ -5983,10 +5989,11 @@ impl PostgreSQLTranslator {
                 ));
             }
         };
-        let select = Box::new(match sub_link.sub_link_type() {
-            SubLinkType::ExistsSublink => self.translate_exists_subquery(select_stmt)?,
-            _ => self.translate_select(select_stmt)?,
-        });
+        let context = match sub_link.sub_link_type() {
+            SubLinkType::ExistsSublink => SelectContext::Exists,
+            _ => SelectContext::Ordinary,
+        };
+        let select = Box::new(self.translate_select(select_stmt, context)?);
 
         match sub_link.sub_link_type() {
             SubLinkType::ExistsSublink => Ok(ast::Expr::Exists(select)),
@@ -6031,39 +6038,6 @@ impl PostgreSQLTranslator {
                 "unexpected SubLink type {other:?}"
             ))),
         }
-    }
-
-    /// EXISTS only checks whether its subquery returns a row, and PostgreSQL
-    /// lets that subquery select no columns: `EXISTS (SELECT FROM t)`. A Turso
-    /// SELECT needs a column, so such a subquery selects the constant 1.
-    fn translate_exists_subquery(
-        &self,
-        select: &pg_query::protobuf::SelectStmt,
-    ) -> Result<ast::Select, ParseError> {
-        use pg_query::protobuf::{a_const, node::Node, AConst, Integer, ResTarget};
-
-        if !select.target_list.is_empty()
-            || !select.values_lists.is_empty()
-            || is_set_operation(select)
-        {
-            return self.translate_select(select);
-        }
-        reject_positions_in_empty_select_list(select)?;
-        let one = AConst {
-            val: Some(a_const::Val::Ival(Integer { ival: 1 })),
-            ..Default::default()
-        };
-        let target = ResTarget {
-            val: Some(Box::new(pg_query::protobuf::Node {
-                node: Some(Node::AConst(one)),
-            })),
-            ..Default::default()
-        };
-        let mut select = crate::copy_parse_tree(select)?;
-        select.target_list.push(pg_query::protobuf::Node {
-            node: Some(Node::ResTarget(Box::new(target))),
-        });
-        self.translate_select(&select)
     }
 
     fn translate_array_subquery(select: ast::Select) -> ast::Expr {
@@ -6212,7 +6186,9 @@ impl PostgreSQLTranslator {
                 .as_ref()
                 .ok_or_else(|| ParseError::internal_error("CTE missing query body"))?;
             let select = match &cte_query.node {
-                Some(Node::SelectStmt(select_stmt)) => self.translate_select(select_stmt)?,
+                Some(Node::SelectStmt(select_stmt)) => {
+                    self.translate_select(select_stmt, SelectContext::Ordinary)?
+                }
                 _ => {
                     return Err(ParseError::sqlstate(
                         SQLSTATE_FEATURE_NOT_SUPPORTED,
