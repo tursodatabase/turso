@@ -597,14 +597,10 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     mvcc_range_end: Option<RowKey>,
     /// Forward scan over `index_rows`; see [`IndexShadowScan`].
     index_shadow_scan: IndexShadowScan<A>,
-    /// [`MvStore::table_rows_epoch`] or [`MvStore::index_rows_epoch`], by cursor
-    /// type, read before the MVCC peek was taken.
-    /// See [`Self::mvcc_head_is_stale`].
-    mvcc_peek_epoch: u64,
-    /// The write counter and the abort flag of the cursor's transaction. See
+    /// The write counters and the abort flag of the cursor's transaction. See
     /// [`Self::mvcc_head_is_stale`] and [`Self::tx_should_abort`].
     tx_shared: Arc<TxSharedState>,
-    /// The value of the write counter before the MVCC peek was taken.
+    /// The value of [`Self::tx_writes`] before the MVCC peek was taken.
     mvcc_peek_tx_writes: u64,
     /// The work counters of the statement that opened the cursor.
     /// See [`crate::vdbe::metrics::CursorWork`].
@@ -680,7 +676,6 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             eq_bound: None,
             mvcc_range_end: None,
             index_shadow_scan: IndexShadowScan::default(),
-            mvcc_peek_epoch: 0,
             tx_shared,
             mvcc_peek_tx_writes: 0,
             work: new_cursor_work_handle(),
@@ -946,37 +941,29 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             .query_btree_version_is_valid(self.table_id, key, self.tx_id)
     }
 
-    fn mvcc_rows_epoch(&self) -> u64 {
-        match self.mv_cursor_type {
-            MvccCursorType::Table => self.db.table_rows_epoch(),
-            MvccCursorType::Index(_) => self.db.index_rows_epoch(),
-        }
-    }
-
-    /// Records the state of the MvStore before the MvStore head is positioned.
+    /// Records the writes of the cursor's transaction before the MvStore head is positioned.
     fn note_mvcc_head_positioned(&mut self) {
-        self.mvcc_peek_epoch = self.mvcc_rows_epoch();
-        self.mvcc_peek_tx_writes = self.tx_shared.writes.load(AtomicOrdering::SeqCst);
+        self.mvcc_peek_tx_writes = self.tx_writes();
     }
 
-    /// Whether the MvStore head can be stale: a write of the cursor's own transaction came
-    /// after the head was positioned. Such a write can add a key between the current row
-    /// and the head, or change the chain that the head holds, and the MvStore iterator
-    /// sees neither. Writes of other transactions are not visible to this transaction, so
-    /// they do not make the head stale. A head that each foreign write made stale would
-    /// examine the same hidden entries again after each page read.
-    fn mvcc_head_is_stale(&mut self) -> bool {
-        let epoch = self.mvcc_rows_epoch();
-        if epoch == self.mvcc_peek_epoch {
-            // Each write of the own transaction also changes the epoch. The epoch is one
-            // atomic load, so it is checked first.
-            return false;
-        }
-        if self.tx_shared.writes.load(AtomicOrdering::SeqCst) != self.mvcc_peek_tx_writes {
-            return true;
-        }
-        self.mvcc_peek_epoch = epoch;
-        false
+    /// Whether the MvStore head can be stale: a write of the cursor's own transaction to the
+    /// map that the cursor reads came after the head was positioned. Such a write can add a key
+    /// between the current row and the head, or change the chain that the head holds, and the
+    /// MvStore iterator sees neither. Writes of other transactions are not visible to this
+    /// transaction, so they do not make the head stale. A head that each foreign write made
+    /// stale would examine the same hidden entries again after each page read.
+    fn mvcc_head_is_stale(&self) -> bool {
+        self.tx_writes() != self.mvcc_peek_tx_writes
+    }
+
+    /// The number of writes of the cursor's transaction to the MvStore map that the cursor
+    /// reads.
+    fn tx_writes(&self) -> u64 {
+        let writes = match self.mv_cursor_type {
+            MvccCursorType::Table => &self.tx_shared.table_writes,
+            MvccCursorType::Index(_) => &self.tx_shared.index_writes,
+        };
+        writes.load(AtomicOrdering::SeqCst)
     }
 
     /// Moves the cursor one row in `dir`. This is the body of `next` and `prev`.

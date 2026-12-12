@@ -13870,13 +13870,14 @@ impl YieldInjector for YieldOnceAt {
     }
 }
 
-/// Runs `scan` in a transaction over checkpointed rows 1..=20. After `rows_before_yield`
-/// rows, the scan yields at `point`, and at the yield the same transaction runs `write`.
-/// Returns the column `id_column` of each row of the scan.
+/// Runs `before_scan` and `scan` in a transaction over checkpointed rows 1..=20. After
+/// `rows_before_yield` rows, the scan yields at `point`, and at the yield the same
+/// transaction runs `write`. Returns the column `id_column` of each row of the scan.
 fn scan_with_own_write_at_step_yield(
     rows_before_yield: usize,
     point: YieldPoint,
     mvcc_tail: &str,
+    before_scan: &[&str],
     write: &str,
     scan: &str,
     id_column: usize,
@@ -13891,6 +13892,9 @@ fn scan_with_own_write_at_step_yield(
         mvcc_tail,
         "BEGIN",
     ] {
+        conn.execute(sql).unwrap();
+    }
+    for sql in before_scan {
         conn.execute(sql).unwrap();
     }
     let injector = Arc::new(YieldOnceAt {
@@ -13935,6 +13939,7 @@ fn step_sees_own_write_made_at_yield() {
         1,
         point,
         tail,
+        &[],
         "UPDATE t SET w = 7 WHERE id = 2",
         "SELECT id FROM t",
         0,
@@ -13944,6 +13949,7 @@ fn step_sees_own_write_made_at_yield() {
         1,
         point,
         "UPDATE t SET w = 5 WHERE id = 1",
+        &[],
         "UPDATE t SET w = 7 WHERE id = 19",
         "SELECT id FROM t ORDER BY id DESC",
         0,
@@ -13954,6 +13960,7 @@ fn step_sees_own_write_made_at_yield() {
         1,
         point,
         "UPDATE t SET v = 20 WHERE id = 20",
+        &[],
         "UPDATE t SET v = 2 WHERE id = 2",
         "SELECT v, id FROM t INDEXED BY tv WHERE v > 0 ORDER BY v",
         1,
@@ -13964,6 +13971,7 @@ fn step_sees_own_write_made_at_yield() {
         1,
         CursorYieldPoint::AdvanceBtreeForwardProgress.point(),
         tail,
+        &[],
         "UPDATE t SET w = 7 WHERE id = 2",
         "SELECT id FROM t",
         0,
@@ -13981,6 +13989,7 @@ fn edge_walk_sees_own_write_made_at_yield() {
         0,
         CursorYieldPoint::AdvanceBtreeForwardProgress.point(),
         "UPDATE t SET w = 5 WHERE id = 20",
+        &[],
         "UPDATE t SET w = 7 WHERE id = 1",
         "SELECT id FROM t",
         0,
@@ -13990,11 +13999,33 @@ fn edge_walk_sees_own_write_made_at_yield() {
         0,
         CursorYieldPoint::AdvanceBtreeBackwardProgress.point(),
         "UPDATE t SET w = 5 WHERE id = 1",
+        &[],
         "UPDATE t SET w = 7 WHERE id = 20",
         "SELECT id FROM t ORDER BY id DESC",
         0,
     );
     assert_eq!(ids, (1..=20).rev().collect::<Vec<_>>());
+}
+
+/// A `ROLLBACK TO` at a yield of a step brings back row 1, which the MvStore iterator already
+/// passed because the transaction deleted it. The scan must return the row.
+#[test]
+fn step_sees_own_rollback_to_made_at_yield() {
+    for scan in [
+        "SELECT id FROM t NOT INDEXED",
+        "SELECT id FROM t INDEXED BY tv WHERE v > -1 ORDER BY v",
+    ] {
+        let ids = scan_with_own_write_at_step_yield(
+            1,
+            CursorYieldPoint::AdvanceBtreeForwardProgress.point(),
+            "INSERT OR REPLACE INTO t VALUES (0, 0, 5), (1, 1, 5), (20, 20, 5)",
+            &["SAVEPOINT s", "DELETE FROM t WHERE id = 1"],
+            "ROLLBACK TO s",
+            scan,
+            0,
+        );
+        assert_eq!(ids, (0..=20).collect::<Vec<_>>(), "{scan}");
+    }
 }
 
 /// Regression for #8447: `SAVEPOINT s; INSERT ...; COMMIT` where the COMMIT

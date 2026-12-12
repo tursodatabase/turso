@@ -1318,7 +1318,7 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The portable logical-change setting of the connection when this transaction
     /// began.
     portable_logical_changes: bool,
-    /// The write counter and the abort flag. The cursors of the transaction keep a clone.
+    /// The write counters and the abort flag. The cursors of the transaction keep a clone.
     shared: Arc<TxSharedState>,
 }
 
@@ -1326,11 +1326,13 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
 /// keeps it and reads it without a lookup of the transaction.
 #[derive(Debug)]
 pub(crate) struct TxSharedState {
-    /// Incremented after each write of this transaction to a version chain, and after
-    /// each undo of such writes at `ROLLBACK TO`. Cursors compare it to find out whether
+    /// Incremented after each write of this transaction to a table version chain, and after
+    /// each undo of such writes at `ROLLBACK TO`. Table cursors compare it to find out whether
     /// their MvStore head can be stale. Writes of other transactions do not change it,
     /// because this transaction does not see them.
-    pub(crate) writes: AtomicU64,
+    pub(crate) table_writes: AtomicU64,
+    /// Like `table_writes`, for index version chains and index cursors.
+    pub(crate) index_writes: AtomicU64,
     /// Flag: a depended-on transaction aborted; this transaction must abort too.
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
@@ -1340,7 +1342,8 @@ pub(crate) struct TxSharedState {
 impl TxSharedState {
     pub(crate) fn new() -> Self {
         Self {
-            writes: AtomicU64::new(0),
+            table_writes: AtomicU64::new(0),
+            index_writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
         }
     }
@@ -1550,7 +1553,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Record a version that was created during the current savepoint.
     fn record_created_table_version(&self, rowid: RowID, version_id: u64) {
-        self.note_write();
+        self.note_table_write();
         if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
             tracing::debug!(
                 "record_created_table_version(tx_id={}, table_id={}, row_id={}, version_id={})",
@@ -1569,7 +1572,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         key: (MVTableId, Arc<SortableIndexKey>),
         version_id: u64,
     ) {
-        self.note_write();
+        self.note_index_write();
         if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
             tracing::debug!(
                 "record_created_index_version(tx_id={}, table_id={}, version_id={})",
@@ -1583,7 +1586,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Record a version that was deleted during the current savepoint.
     fn record_deleted_table_version(&self, rowid: RowID, version_id: u64) {
-        self.note_write();
+        self.note_table_write();
         if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
             tracing::debug!(
                 "record_deleted_table_version(tx_id={}, table_id={}, row_id={}, version_id={})",
@@ -1602,7 +1605,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         key: (MVTableId, Arc<SortableIndexKey>),
         version_id: u64,
     ) {
-        self.note_write();
+        self.note_index_write();
         if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
             tracing::debug!(
                 "record_deleted_index_version(tx_id={}, table_id={}, version_id={})",
@@ -1614,9 +1617,14 @@ impl<A: RowVersionAllocator> Transaction<A> {
         }
     }
 
-    /// Counts a write of this transaction. See [`Self::writes`].
-    fn note_write(&self) {
-        self.shared.writes.fetch_add(1, Ordering::SeqCst);
+    /// Counts a table write of this transaction. See [`TxSharedState::table_writes`].
+    fn note_table_write(&self) {
+        self.shared.table_writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts an index write of this transaction. See [`TxSharedState::index_writes`].
+    fn note_index_write(&self) {
+        self.shared.index_writes.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -4763,17 +4771,11 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// table identifier into account.
     pub index_rows: SkipMap<MVTableId, IndexRowsMap<A>, BasicComparator, A>,
     /// Bumped whenever an index version is inserted or deleted (including the
-    /// undo at `ROLLBACK TO`), or a key is removed from `index_rows`. Index
-    /// cursors compare it on each step to find out whether a key they already
-    /// looked at may have changed: forward scans reseed
-    /// [`crate::mvcc::cursor::IndexShadowScan`] on a mismatch (#7578), and
-    /// `MvccLazyCursor` seeks its next MVCC index entry again.
+    /// undo at `ROLLBACK TO`), or a key is removed from `index_rows`. Forward
+    /// index scans compare it to find out whether a key they already looked at
+    /// may have changed, and reseed [`crate::mvcc::cursor::IndexShadowScan`] on
+    /// a mismatch (#7578).
     index_rows_epoch: AtomicU64,
-    /// Bumped whenever a table version is inserted or deleted, including the
-    /// undo at `ROLLBACK TO`. Table cursors compare it on each step and seek
-    /// their next MVCC row again on a mismatch, like index cursors do with
-    /// [`Self::index_rows_epoch`].
-    table_rows_epoch: AtomicU64,
     txs: SkipMap<TxID, Transaction<A>, BasicComparator, A>,
     /// Final state for removed transactions. Readers may still race with stale TxID
     /// references in row versions after a transaction is removed from `txs`.
@@ -5008,7 +5010,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             table_id_to_rootpage,
             index_rows: SkipMap::new_in(alloc.clone()),
             index_rows_epoch: AtomicU64::new(0),
-            table_rows_epoch: AtomicU64::new(0),
             txs: SkipMap::new_in(alloc.clone()),
             finalized_tx_states: SkipMap::new_in(alloc.clone()),
             checkpoint_dirty_table_keys: SkipMap::new_in(alloc.clone()),
@@ -6047,7 +6048,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let chain_in_write_set = chain_has_version_written_by(&locked_row_versions, tx_id);
                 if let Some(version_id) = self.end_visible_version(tx, &mut locked_row_versions)? {
                     drop(locked_row_versions);
-                    self.bump_table_rows_epoch();
                     if !chain_in_write_set {
                         tx.add_to_write_set(id.clone(), row_versions);
                     }
@@ -6069,7 +6069,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let version_id =
                     self.insert_tombstone(tx_id, Some(data), &mut locked_row_versions)?;
                 drop(locked_row_versions);
-                self.bump_table_rows_epoch();
                 tx.record_created_table_version(id.clone(), version_id);
                 if !chain_in_write_set {
                     tx.add_to_write_set(id, row_versions);
@@ -7882,9 +7881,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }
             }
         }
-        if undoes_table_versions {
-            self.bump_table_rows_epoch();
-        }
         if undoes_index_versions {
             self.bump_index_rows_epoch();
         }
@@ -7893,8 +7889,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .txs
             .get(&tx_id)
             .unwrap_or_else(|| panic!("Transaction {tx_id} not found while restoring savepoint"));
-        if undoes_table_versions || undoes_index_versions {
-            tx.value().note_write();
+        if undoes_table_versions {
+            tx.value().note_table_write();
+        }
+        if undoes_index_versions {
+            tx.value().note_index_write();
         }
         let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
@@ -9033,7 +9032,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
             self.insert_version_raw(&mut versions, row_version)?;
             drop(versions);
-            self.bump_table_rows_epoch();
             return Ok((row_versions, chain_in_write_set));
         }
     }
@@ -9115,22 +9113,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         crate::thread::yield_now();
     }
 
-    /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
+    /// The write counters and the abort flag of transaction `tx_id`. See [`TxSharedState`].
     pub(crate) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
         self.txs
             .get(&tx_id)
             .map(|tx| tx.value().shared.clone())
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
-    }
-
-    /// Current epoch of table version changes; see the field docs.
-    pub(crate) fn table_rows_epoch(&self) -> u64 {
-        self.table_rows_epoch.load(Ordering::SeqCst)
-    }
-
-    /// A table version was inserted, deleted or rolled back; see field docs.
-    fn bump_table_rows_epoch(&self) {
-        self.table_rows_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::IndexRowsEntry)]
