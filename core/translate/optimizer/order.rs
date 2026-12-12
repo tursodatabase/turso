@@ -1089,7 +1089,7 @@ fn index_columns_order_consumed<'a>(
         // FIXME: SQLite also reads the IN values from the last to the first,
         // for a backward scan or a DESC index column. The loop code cannot do
         // that yet, so then the column gives no order.
-        if constraint_refs.iter().any(|constraint| {
+        if constraint_refs.last().is_some_and(|constraint| {
             constraint.index_col_pos == idx_pos
                 && constraint.is_in_key()
                 && (iter_dir == IterationDirection::Backwards

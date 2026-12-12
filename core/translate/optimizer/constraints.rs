@@ -35,6 +35,8 @@ use crate::{
 };
 use crate::{turso_assert, turso_debug_assert};
 use smallvec::SmallVec;
+use std::cell::OnceCell;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use turso_ext::{ConstraintInfo, ConstraintOp};
 
@@ -351,12 +353,19 @@ pub struct TableConstraints {
     pub(super) candidates: Vec<ConstraintUseCandidate>,
     /// Conditions that a temporary index may use for a lookup.
     pub(super) temporary_index_terms: SmallVec<[ConstraintRef; 4]>,
+    /// Constraint positions and probe counts for lists that can extend a key.
+    /// Several indexes and join orders can use the same list.
+    pub(super) in_keys: Vec<(usize, OnceCell<NonZeroUsize>)>,
 }
 
 impl TableConstraints {
     /// Remove the index key references of IN constraints, for a read whose
     /// loop code cannot seek once for each IN value.
     pub(super) fn remove_in_seek_keys(&mut self) {
+        if self.in_keys.is_empty() {
+            return;
+        }
+        self.in_keys.clear();
         let constraints = &self.constraints;
         for candidate in self.candidates.iter_mut() {
             candidate.refs.retain(|cref| {
@@ -367,6 +376,70 @@ impl TableConstraints {
             });
         }
     }
+
+    /// Compute the probe count only when a plan can use it. The filter
+    /// and the temporary index still process the full list.
+    pub(super) fn in_key_probes(&self, pos: usize, terms: &[WhereTerm]) -> NonZeroUsize {
+        let (_, count) = self
+            .in_keys
+            .iter()
+            .find(|(key, _)| *key == pos)
+            .expect("an IN key must have a probe count");
+        *count.get_or_init(|| {
+            let constraint = &self.constraints[pos];
+            let ast::Expr::InList { rhs, .. } = &terms[constraint.where_clause_pos.0].expr else {
+                unreachable!("an IN seek key must come from an IN list");
+            };
+            let affinity = do_comparison_affinity(
+                constraint.comparison_affinity.unwrap_or(Affinity::Blob),
+                Affinity::None,
+            );
+            estimate_distinct_in_values(
+                rhs,
+                affinity,
+                constraint.collation.as_ref().expect("IN list collation"),
+            )
+        })
+    }
+}
+
+/// Estimate the number of non-NULL probes. Only the temporary index removes
+/// duplicates at execution time. Parameters and expressions can all differ.
+fn estimate_distinct_in_values(
+    rhs: &[Box<ast::Expr>],
+    affinity: Affinity,
+    collation: &CollationSeq,
+) -> NonZeroUsize {
+    use crate::types::AsValueRef;
+    use std::hash::Hasher;
+
+    if !collation.can_hash() || matches!(collation, CollationSeq::Type(_)) {
+        return NonZeroUsize::new(rhs.len()).unwrap_or(NonZeroUsize::MIN);
+    }
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut unknown = 0;
+    for item in rhs {
+        let value = match item.as_ref() {
+            ast::Expr::Literal(ast::Literal::Null) => continue,
+            ast::Expr::Literal(literal) if !literal.varies_between_statements() => {
+                crate::translate::alter::literal_default_value(literal).ok()
+            }
+            ast::Expr::Unary(_, _) => crate::util::parse_signed_number(item).ok(),
+            _ => None,
+        };
+        let Some(value) = value else {
+            unknown += 1;
+            continue;
+        };
+        let converted = affinity.convert_for_compare(&value);
+        let key = converted
+            .as_ref()
+            .map_or(value.as_value_ref(), AsValueRef::as_value_ref);
+        let mut hasher = rustc_hash::FxHasher::default();
+        collation.hash_value(key, &mut hasher);
+        seen.insert(hasher.finish());
+    }
+    NonZeroUsize::new(seen.len() + unknown).unwrap_or(NonZeroUsize::MIN)
 }
 
 /// Build the search terms for an automatic index.
@@ -875,6 +948,7 @@ pub(super) fn table_constraints_from_where_clause(
         table_id: table_reference.internal_id,
         constraints: Vec::new(),
         temporary_index_terms: SmallVec::new(),
+        in_keys: Vec::new(),
         candidates,
     };
     // Add a candidate for the rowid index, which is always available when the table has a rowid alias.
@@ -1225,7 +1299,7 @@ pub(super) fn table_constraints_from_where_clause(
         .sort_by_key(|c| !is_equality_operator(c.operator));
 
     // For each constraint we found, add a reference to it for each index that may be able to use it.
-    for (i, constraint) in cs.constraints.iter_mut().enumerate() {
+    for (i, constraint) in cs.constraints.iter().enumerate() {
         let is_in_key = constraint.is_in_list_seek_key(where_clause);
         // Skip constraints that don't participate in range-seek matching (IN, collation mismatches)
         if !(constraint.usable || is_in_key) || !constraint.outer_join_compatible {
@@ -1309,6 +1383,23 @@ pub(super) fn table_constraints_from_where_clause(
                         None
                     }
                 }) {
+                    if is_in_key {
+                        // All equalities are already present. A gap or
+                        // a range cannot extend a leading equality prefix.
+                        if !(0..position_in_index).all(|pos| {
+                            index_candidate.refs.iter().any(|r| {
+                                r.index_col_pos == pos
+                                    && is_equality_operator(
+                                        cs.constraints[r.constraint_vec_pos].operator,
+                                    )
+                            })
+                        }) {
+                            continue;
+                        }
+                        if cs.in_keys.last().is_none_or(|(pos, _)| *pos != i) {
+                            cs.in_keys.push((i, OnceCell::new()));
+                        }
+                    }
                     index_candidate.refs.push(ConstraintRef {
                         constraint_vec_pos: i,
                         index_col_pos: position_in_index,
@@ -1322,7 +1413,19 @@ pub(super) fn table_constraints_from_where_clause(
 
     for candidate in cs.candidates.iter_mut() {
         // Sort by index_col_pos, ascending -- index columns must be consumed in contiguous order.
-        candidate.refs.sort_by_key(|cref| cref.index_col_pos);
+        if cs.in_keys.is_empty() {
+            candidate.refs.sort_by_key(|cref| cref.index_col_pos);
+        } else {
+            // Try the IN key first, then the range on the same column.
+            // WHERE term order must not decide which plan is available.
+            candidate.refs.sort_by_key(|cref| {
+                let op = cs.constraints[cref.constraint_vec_pos].operator;
+                (
+                    cref.index_col_pos,
+                    !is_equality_operator(op) && !matches!(op, ConstraintOperator::In { .. }),
+                )
+            });
+        }
     }
     cs.candidates.retain(|c| {
         if let Some(idx) = &c.index {
@@ -1405,7 +1508,7 @@ pub(super) struct EqConstraintRef {
     /// For `x IN (...)`: the estimated number of IN values. The search seeks
     /// once for each value, so the column holds more than one value in the
     /// rows that it returns. None for `=` and `IS`.
-    pub(super) in_values: Option<f64>,
+    pub(super) in_values: Option<NonZeroUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1562,7 +1665,7 @@ pub(super) fn usable_constraints_for_lhs_mask(
     table_idx: usize,
 ) -> SmallVec<[RangeConstraintRef; 2]> {
     let mut usable = SmallVec::new();
-    fill_usable_constraints_for_lhs_mask(constraints, refs, lhs_mask, table_idx, &mut usable);
+    fill_usable_constraints_for_lhs_mask(constraints, refs, lhs_mask, table_idx, true, &mut usable);
     usable
 }
 
@@ -1574,6 +1677,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
     refs: &[ConstraintRef],
     lhs_mask: &TableMask,
     table_idx: usize,
+    include_in: bool,
     usable: &mut SmallVec<[RangeConstraintRef; 2]>,
 ) {
     turso_debug_assert!(refs.is_sorted_by_key(|x| x.index_col_pos));
@@ -1674,7 +1778,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                     not: false,
                     estimated_values,
                     ..
-                } => RangeConstraintRef {
+                } if include_in => RangeConstraintRef {
                     table_col_pos,
                     index_col_pos: cref.index_col_pos,
                     sort_order: cref.sort_order,
@@ -1682,7 +1786,7 @@ pub(super) fn fill_usable_constraints_for_lhs_mask(
                     eq: Some(EqConstraintRef {
                         constraint_pos: cref.constraint_vec_pos,
                         null_matching: false,
-                        in_values: Some(estimated_values),
+                        in_values: NonZeroUsize::new(estimated_values.max(1.0) as usize),
                     }),
                     lower_bound: None,
                     upper_bound: None,

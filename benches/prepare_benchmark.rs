@@ -158,6 +158,27 @@ fn select_in_list(bencher: Bencher, n: usize) {
     bench_prepare(bencher, &sql);
 }
 
+// The prefix matches three rows. Check the cost of planning a prefix
+// scan when the optimizer can skip counting distinct list values.
+#[turso_macros::divan_bench_single_call(args = [10, 100, 1000])]
+fn select_in_list_small_prefix(bencher: Bencher, n: usize) {
+    let (db, conn) = open_db();
+    for sql in [
+        "CREATE TABLE u(a INTEGER, b INTEGER, PRIMARY KEY (a, b))",
+        "ANALYZE",
+        "INSERT INTO sqlite_stat1 VALUES ('u', 'sqlite_autoindex_u_1', '3000 3 1')",
+        "ANALYZE sqlite_schema",
+    ] {
+        execute(&db, &conn, sql);
+    }
+    let values = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT count(*) FROM u WHERE a = 1 AND b IN ({values})");
+    let _warmup = conn.prepare(&sql).unwrap();
+    bencher.bench_local(|| {
+        black_box(conn.prepare(black_box(&sql)).unwrap());
+    });
+}
+
 // The parser rejects expression trees deeper than 100 and each nesting step
 // below adds more than one depth unit, so 32 is the largest safe step.
 #[turso_macros::divan_bench_single_call(args = [4, 16, 32])]
