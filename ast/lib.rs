@@ -803,7 +803,7 @@ pub enum Expr {
     TypedConst { value: Literal, ty: DialectType },
     /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
     /// Operators and casts are calls too. Not SQL syntax. The arguments are
-    /// typed nodes or columns.
+    /// typed nodes, columns or parameters that have a declared type.
     TypedCall {
         function: FunctionId,
         args: Vec<Box<Expr>>,
@@ -873,6 +873,16 @@ impl Parameter {
             index,
             kind: ParameterKind::Anonymous,
         }
+    }
+
+    /// Whether the statement leaves the type of the value to the context of
+    /// the marker: a bare, numbered or named marker. A declared marker has a
+    /// type, and a column of the caller has the type of the column.
+    pub fn has_no_type_yet(&self) -> bool {
+        matches!(
+            self.kind,
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_)
+        )
     }
 
     /// A marker numbered by `index` whose value has type `ty`.
