@@ -1669,6 +1669,9 @@ pub struct SharedPagerState {
     /// Encrypted sample for checking keys before the first write and on cached opens.
     encryption_verifier: Option<Box<[u8]>>,
     page_size: AtomicU32,
+    /// Shared by the pagers of all connections, so that a connection sees the
+    /// mode that another connection wrote to page 1 after it connected.
+    auto_vacuum_mode: AtomicU8,
 }
 
 impl SharedPagerState {
@@ -1710,6 +1713,7 @@ impl SharedPagerState {
             encryption_cipher: cipher,
             encryption_verifier,
             page_size: AtomicU32::new(page_size),
+            auto_vacuum_mode: AtomicU8::new(AutoVacuumMode::None.into()),
         })
     }
 
@@ -1814,7 +1818,6 @@ pub struct Pager {
     commit_info: RwLock<CommitInfo>,
     checkpoint_state: RwLock<CheckpointState>,
     syncing: Arc<AtomicBool>,
-    auto_vacuum_mode: AtomicU8,
     /// The state of the current allocate page operation.
     allocate_page_state: RwLock<AllocatePageState>,
     /// The state of the current allocate page1 operation.
@@ -2079,7 +2082,6 @@ impl Pager {
             syncing: Arc::new(AtomicBool::new(false)),
             checkpoint_state: RwLock::new(CheckpointState::default()),
             buffer_pool,
-            auto_vacuum_mode: AtomicU8::new(AutoVacuumMode::None.into()),
             allocate_page1_state,
             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
@@ -2747,11 +2749,13 @@ impl Pager {
     }
 
     pub fn get_auto_vacuum_mode(&self) -> AutoVacuumMode {
-        self.auto_vacuum_mode.load(Ordering::SeqCst).into()
+        self.shared.auto_vacuum_mode.load(Ordering::SeqCst).into()
     }
 
     pub fn set_auto_vacuum_mode(&self, mode: AutoVacuumMode) {
-        self.auto_vacuum_mode.store(mode.into(), Ordering::SeqCst);
+        self.shared
+            .auto_vacuum_mode
+            .store(mode.into(), Ordering::SeqCst);
     }
 
     /// Persist the auto-vacuum mode to page 1 and keep the pager cache in sync.
@@ -2990,8 +2994,7 @@ impl Pager {
         //  If autovacuum is enabled, we need to allocate a new page number that is greater than the largest root page number
         #[cfg(feature = "autovacuum")]
         {
-            let auto_vacuum_mode =
-                AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst));
+            let auto_vacuum_mode = self.root_page_auto_vacuum_mode()?;
             match auto_vacuum_mode {
                 AutoVacuumMode::None => {
                     let page =
@@ -3079,13 +3082,23 @@ impl Pager {
                     }
                 }
                 AutoVacuumMode::Incremental => {
-                    return Err(LimboError::InternalError(
-                        "Incremental auto-vacuum is not supported".to_string(),
-                    )
-                    .into());
+                    unreachable!("root_page_auto_vacuum_mode refuses INCREMENTAL mode");
                 }
             }
         }
+    }
+
+    /// Returns the auto-vacuum mode that `btree_create` uses, or the error that
+    /// `btree_create` gives because it cannot create a root page in that mode.
+    pub fn root_page_auto_vacuum_mode(&self) -> Result<AutoVacuumMode> {
+        let auto_vacuum_mode = self.get_auto_vacuum_mode();
+        #[cfg(feature = "autovacuum")]
+        if auto_vacuum_mode == AutoVacuumMode::Incremental {
+            return Err(LimboError::InternalError(
+                "Incremental auto-vacuum is not supported".to_string(),
+            ));
+        }
+        Ok(auto_vacuum_mode)
     }
 
     /// Allocate a new overflow page.
@@ -6192,10 +6205,8 @@ impl Pager {
                     #[cfg(feature = "autovacuum")]
                     let mut ptrmap_page_id = None;
                     #[cfg(feature = "autovacuum")]
-                    if matches!(
-                        AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst)),
-                        AutoVacuumMode::Full
-                    ) && is_ptrmap_page(new_db_size, header.page_size.get() as usize)
+                    if matches!(self.get_auto_vacuum_mode(), AutoVacuumMode::Full)
+                        && is_ptrmap_page(new_db_size, header.page_size.get() as usize)
                     {
                         ptrmap_page_id = Some(new_db_size);
                         new_db_size += 1;
