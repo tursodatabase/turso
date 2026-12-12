@@ -113,3 +113,13 @@ test column-default-negates-a-negative-number {
 expect {
     1
 }
+
+test default-in-each-row-of-a-values-list-that-is-the-source {
+    CREATE TABLE t (a int DEFAULT 7, b int DEFAULT 8);
+    INSERT INTO t VALUES (DEFAULT, 1), (5, DEFAULT);
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    5|8
+    7|1
+}
