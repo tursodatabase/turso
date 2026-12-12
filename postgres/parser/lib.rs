@@ -350,7 +350,7 @@ fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
 /// FUNCTION do not end the statement. Text with a syntax error is an error,
 /// because PostgreSQL runs none of the statements in it.
 pub fn split_statements(sql: &str) -> Result<Vec<String>, ParseError> {
-    let parts = pg_query::split_with_parser(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
+    let parts = pg_query::split_with_parser(sql).map_err(parse_error)?;
     Ok(parts
         .into_iter()
         .map(|s| s.trim().to_string())
