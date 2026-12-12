@@ -412,6 +412,41 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                         }
                     }
                 }
+                // A missing prefix can save the whole cost of building a large
+                // list. Avoid the extra probe on short lists or inside joins.
+                // Expressions and custom type encoders can raise errors even
+                // when the prefix has no rows.
+                const MIN_LIST_FOR_PREFIX_PROBE: usize = 32;
+                let probe_prefix = match source {
+                    InSeekSource::LiteralList { values, .. } => {
+                        pos > 0
+                            && values.len() >= MIN_LIST_FOR_PREFIX_PROBE
+                            && self.tables.joined_tables().len() == 1
+                            && self.tables.outer_query_refs().is_empty()
+                            && self.t_ctx.resolver.schema().type_registry().is_empty()
+                            && values.iter().all(|expr| {
+                                matches!(expr, ast::Expr::Literal(_) | ast::Expr::Parameter(_))
+                            })
+                    }
+                    InSeekSource::Subquery { .. } => false,
+                };
+                if probe_prefix {
+                    self.program.emit_insn(Insn::SeekGE {
+                        is_index: true,
+                        cursor_id: self.seek_cursor_id,
+                        start_reg: self.start_reg,
+                        num_regs: pos,
+                        target_pc: self.loop_end,
+                        eq_only: true,
+                        null_matching_mask: null_matching_mask.clone(),
+                    });
+                    self.program.emit_insn(Insn::IdxGT {
+                        cursor_id: self.seek_cursor_id,
+                        start_reg: self.start_reg,
+                        num_regs: pos,
+                        target_pc: self.loop_end,
+                    });
+                }
                 let reverse = (self.seek_def.iter_dir == IterationDirection::Backwards)
                     != (idx.columns[pos].order == SortOrder::Desc);
                 let meta = emit_in_values_loop_start(

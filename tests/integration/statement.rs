@@ -497,6 +497,32 @@ fn test_seek_metrics_separate_index_and_table_work() {
 }
 
 #[test]
+fn test_missing_prefix_skips_large_in_list() {
+    let conn = open_test_connection().unwrap();
+    conn.execute("CREATE TABLE t(a INT, b INT)").unwrap();
+    conn.execute("CREATE INDEX t_ab ON t(a, b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (2, 1), (NULL, 3)")
+        .unwrap();
+    let list = (0..100)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    for prefix in ["a = 1", "a = 3"] {
+        let mut stmt = conn
+            .prepare(format!("SELECT b FROM t WHERE {prefix} AND b IN ({list})"))
+            .unwrap();
+        assert!(stmt.run_collect_rows().unwrap().is_empty());
+        assert_eq!(stmt.metrics().btree_index_seeks, 1);
+    }
+    for prefix in ["a = 2", "a IS NULL"] {
+        let mut stmt = conn
+            .prepare(format!("SELECT b FROM t WHERE {prefix} AND b IN ({list})"))
+            .unwrap();
+        assert_eq!(stmt.run_collect_rows().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn test_correlated_subquery_runs_after_selective_join() {
     let conn = open_test_connection().unwrap();
     conn.execute("CREATE TABLE outer_rows(id INTEGER PRIMARY KEY, allowed_id INTEGER)")
