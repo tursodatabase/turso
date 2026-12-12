@@ -1001,7 +1001,7 @@ impl AccessMethodSearch<'_, '_> {
                 );
             }
 
-            if maybe_order_target.is_none() && !rhs_constraints.prefixed_in.is_empty() {
+            if !rhs_constraints.prefixed_in.is_empty() {
                 self.consider_prefixed_in_seeks(
                     &mut best_access_method,
                     &mut best_cost_with_filters,
@@ -1077,6 +1077,24 @@ impl AccessMethodSearch<'_, '_> {
                     .index
                     .as_ref()
                     .expect("an IN prefix requires an index");
+                // The list follows the forward order of this index. Keep a
+                // backwards scan or a different index selected for its order.
+                if ctx.maybe_order_target.is_some() {
+                    let current = match &best.params {
+                        AccessMethodParams::BTreeTable {
+                            index: Some(index),
+                            iter_dir: IterationDirection::Forwards,
+                            ..
+                        }
+                        | AccessMethodParams::InSeek {
+                            index: Some(index), ..
+                        } => index,
+                        _ => continue,
+                    };
+                    if !Arc::ptr_eq(current, index) {
+                        continue;
+                    }
+                }
                 // A short covering scan can check the list for less than it
                 // costs to build the temporary index, even with duplicates.
                 if let AccessMethodParams::BTreeTable {

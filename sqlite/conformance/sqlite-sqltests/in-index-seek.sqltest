@@ -1520,6 +1520,17 @@ expect {
     1|0|0|SEARCH t USING INTEGER PRIMARY KEY (rowid=?)
 }
 
+@skip-if sqlite "Check that Turso preserves index order without a temporary sort"
+@setup in_key_desc
+test in-key-prefix-ordered-limit {
+    EXPLAIN QUERY PLAN SELECT b FROM ds WHERE a = 1 AND b IN (1, 2) ORDER BY b DESC LIMIT 1;
+    EXPLAIN QUERY PLAN SELECT b FROM ds WHERE a = 1 AND b IN (1, 2) ORDER BY b LIMIT 1;
+}
+expect {
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=?)
+}
+
 @skip-if sqlite "Check the cost of building an IN list for a small prefix"
 test in-key-small-prefix-scan {
     CREATE TABLE u(a INTEGER, b INTEGER, PRIMARY KEY(a, b));

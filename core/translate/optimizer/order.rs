@@ -375,6 +375,20 @@ pub fn plan_satisfies_order_target(
                     )
                 }
             }
+            // A prefixed list visits the keys in forward index order.
+            // Only the columns before IN are fixed for the entire loop.
+            AccessMethodParams::InSeek { index, prefix, .. } if !prefix.is_empty() => {
+                btree_access_order_consumed(
+                    table_ref,
+                    IterationDirection::Forwards,
+                    index.as_deref(),
+                    prefix,
+                    &table_constraints[*table_index].constraints,
+                    order_target,
+                    target_col_idx,
+                    resolver,
+                )
+            }
             AccessMethodParams::MaterializedSubquery {
                 index,
                 constraint_refs,
