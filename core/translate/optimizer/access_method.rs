@@ -566,9 +566,8 @@ impl AccessMethodSearch<'_, '_> {
     /// generic btree chooser reasons about a single continuous scan/seek over one
     /// candidate, while `InSeek` emits a two-level loop that materializes the RHS
     /// into an ephemeral cursor and performs one equality seek per RHS value.
-    /// Because of that execution shape, only rowid or the first column of an index
-    /// can drive `InSeek`, and the comparison collation must match the chosen
-    /// index's first-key collation.
+    /// This chooser handles rowid and the first index column. A list after
+    /// an equality prefix competes separately with the best of these plans.
     ///
     /// A branch of a multi-index scan passes its own constraints, its own terms and
     /// one input row.
@@ -1002,6 +1001,13 @@ impl AccessMethodSearch<'_, '_> {
                 );
             }
 
+            if maybe_order_target.is_none() && !rhs_constraints.prefixed_in.is_empty() {
+                self.consider_prefixed_in_seeks(
+                    &mut best_access_method,
+                    &mut best_cost_with_filters,
+                )?;
+            }
+
             // Multi-index scans do not record matched rowids for a RIGHT or FULL JOIN,
             // so the unmatched-row pass would emit matched right rows again.
             // They also check each branch's conditions on rows before the loop
@@ -1041,6 +1047,161 @@ impl AccessMethodSearch<'_, '_> {
         }
 
         Ok(Some(best_access_method))
+    }
+
+    fn consider_prefixed_in_seeks(
+        &self,
+        best: &mut AccessMethod,
+        best_cost: &mut Cost,
+    ) -> Result<()> {
+        let ctx = self.planning_context;
+        let constraints = &self.rhs_constraints.constraints;
+        let table_idx = self.join_order.last().unwrap().original_idx;
+        let mut prefix = SmallVec::new();
+        for candidate in &self.rhs_constraints.prefixed_in {
+            let constraint = &constraints[candidate.constraint_pos];
+            if !self.lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask) {
+                continue;
+            }
+            let build_cost = candidate.build_cost;
+            if build_cost >= *best_cost {
+                continue;
+            }
+            let where_term_idx = constraint.where_clause_pos.0;
+            let ast::Expr::InList { rhs, .. } = &ctx.where_clause[where_term_idx].expr else {
+                unreachable!("a prefixed list comes from an IN expression");
+            };
+            for &(candidate_pos, column_pos) in &candidate.indexes {
+                let access = &self.rhs_constraints.candidates[candidate_pos];
+                let index = access
+                    .index
+                    .as_ref()
+                    .expect("an IN prefix requires an index");
+                prefix.clear();
+                fill_usable_constraints_for_lhs_mask(
+                    constraints,
+                    &access.refs,
+                    self.lhs_mask,
+                    table_idx,
+                    &mut prefix,
+                );
+                if prefix.iter().take_while(|r| r.eq.is_some()).count() != column_pos {
+                    continue;
+                }
+                prefix.truncate(column_pos);
+                let column = &index.columns[column_pos];
+                let column_affinity =
+                    self.rhs_table.columns()[column.pos_in_table].comparison_affinity();
+                let probes = rhs.len().max(1) as f64;
+                if prefix.iter().any(|r| {
+                    constraints[r.eq.as_ref().unwrap().constraint_pos].constraining_expr_is_volatile
+                }) {
+                    continue;
+                }
+                let index_info = IndexInfo {
+                    unique: index.unique,
+                    covering: self.rhs_table.index_is_covering(index),
+                    column_count: index.columns.len(),
+                    rows_per_leaf_page: rows_per_leaf_page_for_index(
+                        index.columns.len(),
+                        self.rhs_table,
+                        ctx.params.rows_per_table_page,
+                    ),
+                };
+                let (probe_cost, estimated_rows_per_outer_row) =
+                    self.estimate_prefixed_in_seek(index, index_info, &prefix, probes);
+                let cost = probe_cost + build_cost;
+                if cost >= *best_cost {
+                    continue;
+                }
+                let mut consumed_where_terms =
+                    consumed_where_terms_from_constraint_refs(constraints, &prefix)?;
+                consumed_where_terms.set(where_term_idx)?;
+                if let Some(index) = partial_index(Some(index)) {
+                    consume_partial_index_predicate_terms(
+                        &mut consumed_where_terms,
+                        index,
+                        self.rhs_table,
+                        ctx.where_clause,
+                    )?;
+                }
+                let affinity = do_comparison_affinity(column_affinity, Affinity::None);
+                let method = AccessMethod {
+                    cost,
+                    estimated_rows_per_outer_row,
+                    consumed_where_terms,
+                    params: AccessMethodParams::InSeek {
+                        index: Some(index.clone()),
+                        prefix: prefix.to_vec(),
+                        affinity,
+                        where_term_idx,
+                    },
+                };
+                replace_if_cheaper(
+                    best,
+                    best_cost,
+                    method,
+                    self.ready_where,
+                    self.input_cardinality,
+                    ctx.params,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn estimate_prefixed_in_seek(
+        &self,
+        index: &Arc<Index>,
+        index_info: IndexInfo,
+        prefix: &[RangeConstraintRef],
+        probes: f64,
+    ) -> (Cost, f64) {
+        let params = self.planning_context.params;
+        let ctx = AnalyzeCtx {
+            rhs_table: self.rhs_table,
+            index: Some(index),
+            stats: self.planning_context.analyze_stats,
+        };
+        let prefix_rows = estimate_rows_per_seek(
+            index_info,
+            &self.rhs_constraints.constraints,
+            prefix,
+            self.table_rows.rows,
+            Some(&ctx),
+        )
+        .max(1.0);
+        let key_len = prefix.len() + 1;
+        let can_match_null = prefix.iter().any(|r| r.eq.as_ref().unwrap().null_matching);
+        let rows_per_probe = if index.unique && key_len == index.columns.len() && !can_match_null {
+            1.0
+        } else {
+            // NULLs can share one bucket even in a unique index.
+            let avg = if can_match_null {
+                None
+            } else {
+                ctx.rows_for_prefix(key_len)
+            };
+            avg.unwrap_or_else(|| (prefix_rows * params.sel_eq_indexed).sqrt())
+                .max(1.0)
+        };
+        // The first probe descends the whole tree. The rest visit the same
+        // prefix in index order, so they share the upper pages. A small prefix
+        // can fit several probes on the same leaf page.
+        let depth = self.table_rows.btree_depth;
+        let prefix_pages = prefix_rows / index_info.rows_per_leaf_page;
+        let probe_depth = estimate_btree_depth(prefix_rows, index_info.rows_per_leaf_page)
+            .min(1.0 + prefix_pages / probes)
+            .min(depth);
+        let cost = estimate_index_cost(
+            *self.table_rows.rows,
+            probe_depth,
+            index_info,
+            probes * self.input_cardinality,
+            rows_per_probe,
+            params,
+        ) + Cost((depth - probe_depth) * self.input_cardinality);
+        (cost, (rows_per_probe * probes).min(prefix_rows))
     }
 
     fn find_best_access_method_for_vtab(

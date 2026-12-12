@@ -485,8 +485,6 @@ fn estimate_rows_from_analyze_stats(
     ctx: &AnalyzeCtx,
     constraint_refs: &[RangeConstraintRef],
 ) -> Option<f64> {
-    let index = ctx.index?;
-
     // Only count leading equality-constrained columns. ANALYZE stats give
     // avg rows per distinct prefix value, which is only meaningful for
     // equality lookups. A range constraint (>, <, >=, <=) scans a portion
@@ -514,17 +512,20 @@ fn estimate_rows_from_analyze_stats(
         return None;
     }
 
-    let table_stats = ctx
-        .stats
-        .table_stats(ctx.rhs_table.namespace.id, ctx.rhs_table.table.name())?;
-    let idx_stats = table_stats.index_stat(&index.name)?;
+    ctx.rows_for_prefix(eq_prefix_len)
+}
 
-    if eq_prefix_len <= idx_stats.avg_rows_per_distinct_prefix.len() {
-        Some(idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64)
-    } else {
-        // Stats exist for this index but don't cover the equality prefix length.
-        // Return None to fall through to selectivity-based estimation.
-        None
+impl AnalyzeCtx<'_> {
+    pub(super) fn rows_for_prefix(&self, key_len: usize) -> Option<f64> {
+        let index = self.index?;
+        let table = self
+            .stats
+            .table_stats(self.rhs_table.namespace.id, self.rhs_table.table.name())?;
+        let stats = table.index_stat(&index.name)?;
+        stats
+            .avg_rows_per_distinct_prefix
+            .get(key_len - 1)
+            .map(|&rows| rows as f64)
     }
 }
 

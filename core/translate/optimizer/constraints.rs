@@ -324,6 +324,16 @@ pub struct TableConstraints {
     pub candidates: Vec<ConstraintUseCandidate>,
     /// Conditions that a temporary index may use for a lookup.
     pub temporary_index_terms: SmallVec<[ConstraintRef; 4]>,
+    /// List probes to try after the join order fixes the equality prefix.
+    pub(super) prefixed_in: Vec<PrefixedIn>,
+}
+
+#[derive(Debug)]
+pub(super) struct PrefixedIn {
+    pub constraint_pos: usize,
+    /// Each pair identifies an index candidate and the position of the IN column.
+    pub indexes: SmallVec<[(usize, usize); 1]>,
+    pub build_cost: super::cost::Cost,
 }
 
 /// Build the search terms for an automatic index.
@@ -795,10 +805,12 @@ pub fn table_constraints_from_where_clause(
         .iter()
         .position(|c| c.is_rowid_alias());
 
+    let mut has_in_list = false;
     let mut cs = TableConstraints {
         table_id: table_reference.internal_id,
         constraints: Vec::new(),
         temporary_index_terms: SmallVec::new(),
+        prefixed_in: Vec::new(),
         candidates: available_indexes
             .indexes_for_table(table_reference.internal_id)
             .map_or(Vec::new(), |indexes| {
@@ -1045,6 +1057,7 @@ pub fn table_constraints_from_where_clause(
             if let Some((table_col_pos, is_rowid)) =
                 in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
             {
+                has_in_list |= !not && !is_rowid && !rhs_is_volatile;
                 // SQLite's `comparisonAffinity` for IN-list (`x IN (lit, ...)`)
                 // is the LHS column's affinity; the RHS literals are not folded.
                 let cmp_aff = Some(get_expr_affinity(
@@ -1268,8 +1281,88 @@ pub fn table_constraints_from_where_clause(
         }
         true
     });
+    if has_in_list
+        && table_reference.indexed.is_none()
+        && table_references.joined_tables().len() == 1
+    {
+        collect_prefixed_in_lists(&mut cs, table_reference, where_clause, params);
+    }
     cs.temporary_index_terms = automatic_index_terms(table_reference, &cs, schema);
     Ok(cs)
+}
+
+/// Match lists to the indexes that have equalities on all preceding columns.
+fn collect_prefixed_in_lists(
+    cs: &mut TableConstraints,
+    table: &JoinedTable,
+    where_clause: &[WhereTerm],
+    params: &CostModelParams,
+) {
+    for (constraint_pos, constraint) in cs.constraints.iter().enumerate() {
+        if !matches!(
+            constraint.operator,
+            ConstraintOperator::In { not: false, .. }
+        ) || constraint.is_rowid
+            || !constraint.outer_join_compatible
+            || constraint.constraining_expr_is_volatile
+        {
+            continue;
+        }
+        let term = &where_clause[constraint.where_clause_pos.0];
+        let (Some(pos), ast::Expr::InList { rhs, .. }) = (constraint.table_col_pos, &term.expr)
+        else {
+            continue;
+        };
+        let affinity = table.columns()[pos].comparison_affinity();
+        if !constraint.satisfies_index_affinity(affinity) {
+            continue;
+        }
+        let mut indexes = SmallVec::new();
+        for (candidate_pos, candidate) in cs.candidates.iter().enumerate() {
+            let Some(index) = &candidate.index else {
+                continue;
+            };
+            if candidate.refs.is_empty() {
+                continue;
+            }
+            let Some(column_pos) = index.column_table_pos_to_index_pos(pos) else {
+                continue;
+            };
+            if column_pos == 0
+                || column_pos > candidate.refs.len()
+                || !constraint.index_column_can_serve(&index.columns[column_pos])
+            {
+                continue;
+            }
+            let mut next = 0;
+            for r in &candidate.refs {
+                if r.index_col_pos > next || next == column_pos {
+                    break;
+                }
+                let term = &cs.constraints[r.constraint_vec_pos];
+                if r.index_col_pos == next
+                    && is_equality_operator(term.operator)
+                    && !term.constraining_expr_is_volatile
+                {
+                    next += 1;
+                }
+            }
+            if next != column_pos {
+                continue;
+            }
+            indexes.push((candidate_pos, column_pos));
+        }
+        if !indexes.is_empty() {
+            cs.prefixed_in.push(PrefixedIn {
+                constraint_pos,
+                indexes,
+                build_cost: super::cost::estimate_ephemeral_index_build_cost(
+                    rhs.len() as f64,
+                    params,
+                ),
+            });
+        }
+    }
 }
 
 /// The position of the column and whether it is the rowid, for the left
