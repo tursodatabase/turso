@@ -583,6 +583,91 @@ fn open_with_page_codec_result(
     open_with_page_codec_with_opts_result(io, path, codec, DatabaseOpts::new())
 }
 
+/// A read-write open of a file that this process already has open read-only
+/// fails at open. The shared file handle was opened read-only, so it cannot
+/// serve writes. Before, the open succeeded and every write failed later.
+/// When the read-only handle is gone, the read-write open works.
+#[cfg(feature = "fs")]
+#[test]
+fn read_write_open_of_a_file_open_read_only_fails() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir.path().join("shared.db");
+    let path = path.to_str().unwrap();
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    {
+        let db = open_with_flags(&io, path, OpenFlags::Create).unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.close().unwrap();
+    }
+
+    let read_only = open_with_flags(&io, path, OpenFlags::ReadOnly).unwrap();
+    for (name, result) in [
+        ("open", open_with_flags(&io, path, OpenFlags::None)),
+        (
+            "open_async",
+            open_async_with_flags(&io, path, OpenFlags::None),
+        ),
+    ] {
+        let Err(err) = result else {
+            panic!("{name}: a read-write open of a file open read-only succeeded");
+        };
+        assert!(
+            err.to_string()
+                .contains("already open read-only in this process"),
+            "{name}: {err}"
+        );
+    }
+    // A read-only open of the same file still shares the handle.
+    let again = open_with_flags(&io, path, OpenFlags::ReadOnly).unwrap();
+    assert!(Arc::ptr_eq(&read_only, &again));
+    drop((read_only, again));
+
+    let db = open_with_flags(&io, path, OpenFlags::None).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+}
+
+#[cfg(feature = "fs")]
+fn open_with_flags(
+    io: &Arc<dyn IO>,
+    path: &str,
+    flags: OpenFlags,
+) -> turso_core::Result<Arc<Database>> {
+    Database::open_file_with_flags(
+        io.clone(),
+        path,
+        flags,
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+}
+
+#[cfg(feature = "fs")]
+fn open_async_with_flags(
+    io: &Arc<dyn IO>,
+    path: &str,
+    flags: OpenFlags,
+) -> turso_core::Result<Arc<Database>> {
+    let file = io.open_file(path, flags, true)?;
+    let db_file: Arc<dyn DatabaseStorage> = Arc::new(DatabaseFile::new(file));
+    let mut state = OpenDbAsyncState::new();
+    let options = OpenOptions::new(Arc::new(SqliteDialect))
+        .storage(db_file)
+        .flags(flags);
+    loop {
+        match Database::open_async(&mut state, io.clone(), path, &options)? {
+            IOResult::Done(db) => return Ok(db),
+            IOResult::IO(completion) => completion.wait(&**io)?,
+        }
+    }
+}
+
 #[cfg(feature = "fs")]
 fn open_with_page_codec_with_opts_result(
     io: Arc<dyn IO>,

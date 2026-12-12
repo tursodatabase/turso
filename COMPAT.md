@@ -545,7 +545,7 @@ Modifiers:
 | Interface              | Status  | Comment |
 |------------------------|---------|---------|
 | sqlite3_open           | ✅ Yes     |         |
-| sqlite3_open_v2        | 🚧 Partial | URI filenames parsed; VFS parameter ignored |
+| sqlite3_open_v2        | 🚧 Partial | URI filenames parsed; VFS parameter ignored. A read-write open of a file that the process already has open read-only fails; SQLite allows it |
 | sqlite3_open16         | ❌ No      |         |
 | sqlite3_close          | ✅ Yes     |         |
 | sqlite3_close_v2       | ✅ Yes     | Same as sqlite3_close |

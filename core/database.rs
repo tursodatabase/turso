@@ -844,6 +844,10 @@ pub struct Database<
     #[cfg(host_shared_wal)]
     shared_wal_coordination: OnceLock<Arc<MappedSharedWalCoordination>>,
     pub(crate) open_flags: OpenFlags,
+    /// True when the caller that opened the file asked for read-only access.
+    /// The shared file handle is then read-only, so a read-write open of the
+    /// same file in this process cannot use this database.
+    readonly_requested_at_open: bool,
     // Use parking lot RwLock here and not `crate::sync::RwLock` because it relies on `data_ptr` and that is experimental
     // in std.
     pub builtin_syms: parking_lot::RwLock<SymbolTable>,
@@ -1023,6 +1027,7 @@ impl Database {
             dialect,
             io: io.clone(),
             open_flags: flags,
+            readonly_requested_at_open: flags.contains(OpenFlags::ReadOnly),
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
@@ -1279,6 +1284,7 @@ impl Database {
     /// database is already open in this process.
     fn lookup_in_registry(
         path: &str,
+        requested_flags: OpenFlags,
         encryption_opts: &Option<EncryptionOpts>,
         dialect: &dyn Dialect,
         page_codec: Option<&dyn PageCodec>,
@@ -1302,12 +1308,13 @@ impl Database {
         };
         drop(registry);
 
-        db.validate_encryption_options(encryption_opts.as_ref())?;
-        db.validate_page_codec(page_codec)?;
-
-        Self::check_registry_dialect(&db, dialect)?;
-        db.validate_requested_page_size(requested_page_size)?;
-
+        db.validate_reuse(
+            requested_flags,
+            encryption_opts.as_ref(),
+            page_codec,
+            dialect,
+            requested_page_size,
+        )?;
         Ok(Some(db))
     }
 
@@ -1412,6 +1419,7 @@ impl Database {
         if use_registry {
             if let Some(db) = Self::lookup_in_registry(
                 path,
+                options.flags,
                 &options.encryption,
                 options.dialect.as_ref(),
                 options.page_codec.as_deref(),
@@ -1574,10 +1582,13 @@ impl Database {
                             drop(registry);
                             tracing::debug!("took database {path:?} from the registry");
 
-                            db.validate_encryption_options(options.encryption.as_ref())?;
-                            db.validate_page_codec(options.page_codec.as_deref())?;
-                            Self::check_registry_dialect(&db, options.dialect.as_ref())?;
-                            db.validate_requested_page_size(options.page_size)?;
+                            db.validate_reuse(
+                                flags,
+                                options.encryption.as_ref(),
+                                options.page_codec.as_deref(),
+                                options.dialect.as_ref(),
+                                options.page_size,
+                            )?;
                             return Ok(IOResult::Done(db));
                         }
                         // Weak ref expired — treat as absent, fall through to insert Opening.
@@ -1954,6 +1965,38 @@ impl Database {
                 }
             }
         }
+    }
+
+    /// Checks that an open that found this database in the registry can use
+    /// it. Both registry lookups call it, so that they make the same checks.
+    fn validate_reuse(
+        &self,
+        requested_flags: OpenFlags,
+        encryption_opts: Option<&EncryptionOpts>,
+        page_codec: Option<&dyn PageCodec>,
+        dialect: &dyn Dialect,
+        requested_page_size: Option<PageSize>,
+    ) -> Result<()> {
+        self.validate_requested_access(requested_flags)?;
+        self.validate_encryption_options(encryption_opts)?;
+        self.validate_page_codec(page_codec)?;
+        Self::check_registry_dialect(self, dialect)?;
+        self.validate_requested_page_size(requested_page_size)
+    }
+
+    /// Refuses a read-write open of a file that this process already has open
+    /// read-only. The shared file handle was opened read-only: it took no
+    /// lock and made no WAL file, so it cannot serve writes. SQLite allows
+    /// this open, because its file handles are per connection; an upgrade of
+    /// the shared handle can make Turso allow it too.
+    fn validate_requested_access(&self, requested: OpenFlags) -> Result<()> {
+        if self.readonly_requested_at_open && !requested.contains(OpenFlags::ReadOnly) {
+            return Err(LimboError::InvalidArgument(format!(
+                "cannot open {} for writing: it is already open read-only in this process",
+                self.path
+            )));
+        }
+        Ok(())
     }
 
     fn validate_requested_page_size(&self, requested: Option<PageSize>) -> Result<()> {
