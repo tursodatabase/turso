@@ -262,7 +262,7 @@ ALTER TABLE t ALTER COLUMN id TO k TEXT;
 -- Parse error: PRIMARY KEY constraint cannot be altered
 ```
 
-Use `RENAME COLUMN` to rename such a column. A `PRIMARY KEY` or `UNIQUE` constraint written after the columns, such as `PRIMARY KEY (a)`, is kept, but a column in a table-level `PRIMARY KEY` cannot change between `INTEGER` and another type.
+Use `RENAME COLUMN` to rename such a column. A `PRIMARY KEY` or `UNIQUE` constraint written after the columns, such as `PRIMARY KEY (a)`, is kept, but a column in a table-level `PRIMARY KEY` cannot change between `INTEGER` and another type. In a `WITHOUT ROWID` table, a column in the `PRIMARY KEY` cannot get a new definition that converts its existing values, such as a different type affinity, or that changes how its values sort, such as a different collation.
 
 A `STORED` generated column cannot be altered, and neither can a column that a `STORED` column reads, directly or through other generated columns.
 
