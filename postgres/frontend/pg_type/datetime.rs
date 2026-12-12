@@ -14,6 +14,7 @@ pub(super) mod interval;
 mod operators;
 mod part;
 mod to_char;
+mod unit;
 mod zone_argument;
 mod zones;
 

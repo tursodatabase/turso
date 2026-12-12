@@ -348,15 +348,12 @@ expect {
     2026-08-19 00:00:00+00
 }
 
-@compat-gap "function:date_trunc"
 test date-trunc-with-zone {
     SELECT date_trunc('day', timestamptz '2026-08-19 01:00+00', 'Asia/Tokyo');
 }
 expect {
     2026-08-18 15:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test date-trunc-invalid-field {
     SELECT date_trunc('fortnight', timestamptz '2026-08-19 13:45:56.789012+00');

@@ -126,8 +126,8 @@ fn refusal_hint_reaches_the_client() {
         ),
         (
             // Refused by the frontend, after translation.
-            "SELECT date_trunc('month', TIMESTAMPTZ '2020-02-03 00:00:00+00', 'UTC')",
-            "Leave out the time zone argument; the session time zone is UTC.",
+            "CREATE TABLE c AS SELECT TIMESTAMPTZ '2024-03-05 12:34:56.789+02' AS ts",
+            "Create the table with CREATE TABLE, then fill it with INSERT ... SELECT.",
         ),
     ] {
         let fields = error_fields(&mut client, sql);

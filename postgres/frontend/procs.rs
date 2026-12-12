@@ -95,8 +95,11 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1188, "timestamptz_mi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1184, 1184], 1186, "timestamptz_mi"),
     (1189, "timestamptz_pl_interval", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1184, 1186], 1184, "timestamptz_pl_interval"),
     (1190, "timestamptz_mi_interval", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1184, 1186], 1184, "timestamptz_mi_interval"),
+    (1217, "date_trunc", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 1184], 1184, "timestamptz_trunc"),
+    (1218, "date_trunc", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1186], 1186, "interval_trunc"),
     (1273, "date_part", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1266], 701, "timetz_part"),
     (1282, "quote_ident", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "quote_ident"),
+    (1284, "date_trunc", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1184, 25], 1184, "timestamptz_trunc_zone"),
     (1299, "now", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[], 1184, "now"),
     (1317, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 23, "textlen"),
     (1318, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042], 23, "bpcharlen"),
@@ -136,6 +139,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "byteanlike"),
     (2010, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "byteaoctetlen"),
     (2011, "byteacat", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17, "byteacat"),
+    (2020, "date_trunc", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1114], 1114, "timestamp_trunc"),
     (2021, "date_part", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1114], 701, "timestamp_part"),
     (2031, "timestamp_mi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114, 1114], 1186, "timestamp_mi"),
     (2032, "timestamp_pl_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114, 1186], 1114, "timestamp_pl_interval"),
@@ -264,6 +268,10 @@ const NATIVE_SOURCES: &[&str] = &[
 /// The `prosrc` of the functions that the frontend implements under that
 /// name, and that the resolver chooses the row of.
 const RESOLVED_SOURCES: &[&str] = &[
+    "timestamp_trunc",
+    "timestamptz_trunc",
+    "timestamptz_trunc_zone",
+    "interval_trunc",
     "timestamptz_at_local",
     "timestamp_at_local",
     "timetz_at_local",
@@ -354,7 +362,6 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "current_schemas",
     "current_setting",
     "current_user",
-    "date_trunc",
     "format",
     "format_type",
     "gen_random_uuid",

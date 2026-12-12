@@ -9,13 +9,14 @@ use super::super::calendar::{
     days_in_month, is_valid_timestamp, timestamp_to_tm, HOURS_PER_DAY, SECS_PER_MINUTE,
     USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC,
 };
+use super::super::unit::not_supported;
 use super::output::Fields;
 use super::Interval;
 use crate::error::{division_by_zero, sqlstate_error};
 use crate::pg_type::fits_in_i64;
 use turso_core::Result;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::{SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED};
+use turso_pg_parser::sqlstate::SQLSTATE_DATETIME_FIELD_OVERFLOW;
 
 pub(super) const DAYS_PER_MONTH: i32 = 30;
 const SECS_PER_DAY: f64 = 86_400.0;
@@ -599,9 +600,9 @@ pub(crate) fn interval_truncate(
 ) -> Result<Interval> {
     use DatetimeUnit::*;
     let unsupported = || {
-        sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!("unit \"{name}\" not supported for type interval"),
+        not_supported(
+            name,
+            "interval",
             (unit == Week).then(|| "Months usually have fractional weeks.".to_string()),
         )
     };
