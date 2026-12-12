@@ -5368,11 +5368,11 @@ impl PostgreSQLTranslator {
         let unsupported = || {
             ParseError::not_supported("a function body that is not one SELECT of one expression")
         };
-        let parse_result = crate::parse(source)?;
-        let [statement] = parse_result.protobuf.stmts.as_slice() else {
+        let mut parse_result = crate::parse(source)?;
+        let [statement] = parse_result.protobuf.stmts.as_mut_slice() else {
             return Err(unsupported());
         };
-        let Some(Node::SelectStmt(select)) = statement.stmt.as_ref().and_then(|s| s.node.as_ref())
+        let Some(Node::SelectStmt(select)) = statement.stmt.as_mut().and_then(|s| s.node.as_mut())
         else {
             return Err(unsupported());
         };
@@ -5393,16 +5393,16 @@ impl PostgreSQLTranslator {
         if has_other_clauses {
             return Err(unsupported());
         }
-        let [target] = select.target_list.as_slice() else {
+        let [target] = select.target_list.as_mut_slice() else {
             return Err(unsupported());
         };
         if is_bare_star(target) {
             return Err(unsupported());
         }
-        let Some(Node::ResTarget(target)) = &target.node else {
+        let Some(Node::ResTarget(target)) = &mut target.node else {
             return Err(unsupported());
         };
-        let value = target.val.as_deref().ok_or_else(unsupported)?;
+        let value = target.val.take().ok_or_else(unsupported)?;
         // A body that already ends in a cast to the return type needs no
         // second one.
         let is_cast_to_return_type = matches!(
@@ -5410,12 +5410,12 @@ impl PostgreSQLTranslator {
             Some(Node::TypeCast(cast)) if cast.type_name.as_ref() == Some(return_type)
         );
         if is_cast_to_return_type {
-            return self.translate_expr(value);
+            return self.translate_expr(&value);
         }
         // FIXME(pg-catalog): The body is cast to the return type with an explicit cast, so a body of another type is accepted: `RETURNS int AS 'SELECT ''abc''::text'` is created, and a call fails when the text is not a number. PostgreSQL's check_sql_fn_retval accepts the body only when its type is the return type or has an implicit or assignment cast to it (pg_cast.castcontext 'i' or 'a'), and fails with 42P13 "return type mismatch" otherwise; there is no such cast from text to integer. An expression tree that carries PostgreSQL types, with the casts of pg_cast, replaces the explicit cast.
         self.translate_expr(&pg_query::protobuf::Node {
             node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
-                arg: Some(Box::new(crate::copy_parse_tree(value)?)),
+                arg: Some(value),
                 type_name: Some(return_type.clone()),
                 location: -1,
             }))),
