@@ -540,7 +540,7 @@ fn translate_statement<'a>(
 ) -> Result<Translation<'a>> {
     reject_sqlite_catalog_access(sql)?;
 
-    let parse_result = turso_pg_parser::parse(sql).map_err(crate::error::sql_parse_error)?;
+    let mut parse_result = turso_pg_parser::parse(sql).map_err(crate::error::sql_parse_error)?;
 
     // In an aborted transaction block PostgreSQL accepts only the statements
     // that end it and rejects everything else with 25P02.
@@ -565,7 +565,7 @@ fn translate_statement<'a>(
         StatementResultKind::Command
     };
 
-    if let Some(stmt) = try_prepare_special(pg_conn, sql, &parse_result, result_kind)? {
+    if let Some(stmt) = try_prepare_special(pg_conn, sql, &mut parse_result, result_kind)? {
         return Ok(Translation::Prepared(Box::new(
             stmt.with_tx_tracking(
                 Arc::clone(&pg_conn.conn),
@@ -2324,7 +2324,7 @@ fn reject_sqlite_catalog_access(sql: &str) -> Result<()> {
 fn try_prepare_special(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
-    parse_result: &turso_pg_parser::ParseResult,
+    parse_result: &mut turso_pg_parser::ParseResult,
     mut result_kind: StatementResultKind,
 ) -> Result<Option<crate::Statement>> {
     let Some(stmt) =

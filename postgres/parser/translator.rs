@@ -10249,15 +10249,10 @@ pub struct PgDropSchemaStmt {
 
 /// Try to extract a CREATE SCHEMA statement from pg_query parse output.
 pub fn try_extract_create_schema(
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<PgCreateSchemaStmt>, ParseError> {
-    use pg_query::NodeRef;
-
-    let nodes = parse_result.protobuf.nodes();
-    if nodes.is_empty() {
-        return Ok(None);
-    }
-    let NodeRef::CreateSchemaStmt(cs) = &nodes[0].0 else {
+    let Some(pg_query::NodeEnum::CreateSchemaStmt(cs)) = crate::first_statement_mut(parse_result)
+    else {
         return Ok(None);
     };
     if cs.authrole.is_some() {
@@ -10266,7 +10261,7 @@ pub fn try_extract_create_schema(
     Ok(Some(PgCreateSchemaStmt {
         if_not_exists: cs.if_not_exists,
         name: cs.schemaname.clone(),
-        elements: create_schema_elements(&cs.schema_elts, &cs.schemaname)?,
+        elements: create_schema_elements(std::mem::take(&mut cs.schema_elts), &cs.schemaname)?,
     }))
 }
 
@@ -10276,15 +10271,15 @@ pub fn try_extract_create_schema(
 /// and the statements run grouped by kind, so that a view can come before
 /// the table it reads.
 fn create_schema_elements(
-    elements: &[pg_query::protobuf::Node],
+    elements: Vec<pg_query::protobuf::Node>,
     schema: &str,
 ) -> Result<Vec<String>, ParseError> {
     use pg_query::NodeEnum;
 
     let mut elements = elements
-        .iter()
+        .into_iter()
         .map(|element| {
-            let mut element = crate::copy_parse_tree(element)?
+            let mut element = element
                 .node
                 .expect("CREATE SCHEMA elements are statements");
             let (order, relation) = match &mut element {
@@ -11156,10 +11151,11 @@ pub enum FrontendStmt {
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
-/// it is translated.
+/// it is translated. PREPARE and CREATE SCHEMA take their nested
+/// statements from the parse tree to deparse them.
 pub fn frontend_stmt(
     sql: &str,
-    parse_result: &ParseResult,
+    parse_result: &mut ParseResult,
 ) -> Result<Option<FrontendStmt>, ParseError> {
     if let Some(stmt) = try_extract_create_function(sql, parse_result)? {
         return Ok(Some(FrontendStmt::CreateFunction(Box::new(stmt))));
@@ -12596,26 +12592,28 @@ mod tests {
     #[test]
     fn frontend_stmt_names_each_kind_the_frontend_runs() {
         let kind = |sql: &str| {
-            let parsed = crate::parse(sql).unwrap();
-            frontend_stmt(sql, &parsed).unwrap().map(|stmt| match stmt {
-                FrontendStmt::Set(_) => "set",
-                FrontendStmt::SetTransaction => "set transaction",
-                FrontendStmt::Show(_) => "show",
-                FrontendStmt::ResetAll => "reset all",
-                FrontendStmt::DiscardAll => "discard all",
-                FrontendStmt::CreateSchema(_) => "create schema",
-                FrontendStmt::DropSchema(_) => "drop schema",
-                FrontendStmt::DropRelations(_) => "drop relations",
-                FrontendStmt::CreateFunction(_) => "create function",
-                FrontendStmt::DropFunction(_) => "drop function",
-                FrontendStmt::RefreshMatview(_) => "refresh matview",
-                FrontendStmt::CommentOn(_) => "comment on",
-                FrontendStmt::Grant(_) => "grant",
-                FrontendStmt::CopyFrom(_) => "copy from",
-                FrontendStmt::CopyTo(_) => "copy to",
-                FrontendStmt::Prepare(_) => "prepare",
-                FrontendStmt::Deallocate(_) => "deallocate",
-            })
+            let mut parsed = crate::parse(sql).unwrap();
+            frontend_stmt(sql, &mut parsed)
+                .unwrap()
+                .map(|stmt| match stmt {
+                    FrontendStmt::Set(_) => "set",
+                    FrontendStmt::SetTransaction => "set transaction",
+                    FrontendStmt::Show(_) => "show",
+                    FrontendStmt::ResetAll => "reset all",
+                    FrontendStmt::DiscardAll => "discard all",
+                    FrontendStmt::CreateSchema(_) => "create schema",
+                    FrontendStmt::DropSchema(_) => "drop schema",
+                    FrontendStmt::DropRelations(_) => "drop relations",
+                    FrontendStmt::CreateFunction(_) => "create function",
+                    FrontendStmt::DropFunction(_) => "drop function",
+                    FrontendStmt::RefreshMatview(_) => "refresh matview",
+                    FrontendStmt::CommentOn(_) => "comment on",
+                    FrontendStmt::Grant(_) => "grant",
+                    FrontendStmt::CopyFrom(_) => "copy from",
+                    FrontendStmt::CopyTo(_) => "copy to",
+                    FrontendStmt::Prepare(_) => "prepare",
+                    FrontendStmt::Deallocate(_) => "deallocate",
+                })
         };
         for (sql, want) in [
             ("SET search_path TO app", "set"),
@@ -15330,8 +15328,8 @@ mod tests {
             ("CREATE SCHEMA AUTHORIZATION bob", "AUTHORIZATION"),
             ("CREATE SCHEMA s AUTHORIZATION bob", "AUTHORIZATION"),
         ] {
-            let parsed = crate::parse(sql).unwrap();
-            let err = try_extract_create_schema(&parsed)
+            let mut parsed = crate::parse(sql).unwrap();
+            let err = try_extract_create_schema(&mut parsed)
                 .expect_err(sql)
                 .to_string();
             assert!(
@@ -15342,8 +15340,8 @@ mod tests {
         let parsed = crate::parse("DROP SCHEMA a, b").unwrap();
         assert!(try_extract_drop_schema(&parsed).is_none());
         assert_not_supported("DROP SCHEMA a, b", "several objects");
-        let parsed = crate::parse("CREATE SCHEMA IF NOT EXISTS s").unwrap();
-        assert!(try_extract_create_schema(&parsed).unwrap().is_some());
+        let mut parsed = crate::parse("CREATE SCHEMA IF NOT EXISTS s").unwrap();
+        assert!(try_extract_create_schema(&mut parsed).unwrap().is_some());
     }
 
     #[test]

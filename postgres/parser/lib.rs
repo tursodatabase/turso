@@ -329,6 +329,17 @@ fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
     parsed.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()
 }
 
+fn first_statement_mut(parsed: &mut ParseResult) -> Option<&mut NodeEnum> {
+    parsed
+        .protobuf
+        .stmts
+        .first_mut()?
+        .stmt
+        .as_mut()?
+        .node
+        .as_mut()
+}
+
 /// Split a multi-statement SQL string into individual statements.
 /// Returns the individual statement strings (without trailing semicolons).
 ///
