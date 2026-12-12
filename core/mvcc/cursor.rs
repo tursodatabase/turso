@@ -7,7 +7,7 @@ use turso_macros::spec;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    RowKey, RowVersions, SortableIndexKey, Transaction,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -601,9 +601,9 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// type, read before the MVCC peek was taken.
     /// See [`Self::mvcc_head_is_stale`].
     mvcc_peek_epoch: u64,
-    /// The write counter and the abort flag of the cursor's transaction. See
-    /// [`Self::mvcc_head_is_stale`] and [`Self::tx_should_abort`].
-    tx_shared: Arc<TxSharedState>,
+    /// The cursor's transaction. See [`Self::mvcc_head_is_stale`] and
+    /// [`Self::tx_should_abort`].
+    tx: Arc<Transaction<A>>,
     /// The value of the write counter before the MVCC peek was taken.
     mvcc_peek_tx_writes: u64,
     /// The work counters of the statement that opened the cursor.
@@ -640,8 +640,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // dropped (and possibly reused) the page during collection while we still reference it at an
         // older snapshot. The WAL read mark keeps the pages readable; this keeps the in-memory
         // root_page -> table_id reverse lookup snapshot-consistent. See `retired_rootpages`.
-        let snapshot = db.read_snapshot(tx_id)?;
-        let tx_shared = db.tx_shared_state(tx_id)?;
+        let tx = db.active_tx(tx_id)?;
+        let snapshot = tx.read_snapshot();
         let table_id = if connection.experimental_mvcc_passive_checkpoint_enabled() {
             // Under PASSIVE checkpointing a transaction can capture a schema cookie older than
             // the drop committed within its own snapshot (the drop publishes its cookie after
@@ -681,7 +681,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             mvcc_range_end: None,
             index_shadow_scan: IndexShadowScan::default(),
             mvcc_peek_epoch: 0,
-            tx_shared,
+            tx,
             mvcc_peek_tx_writes: 0,
             work: new_cursor_work_handle(),
         })
@@ -794,7 +794,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// transaction only goes from false to true, so a false flag gives the same answer
     /// without the lookup of the transaction. [`Self::current_row`] checks it for each row.
     fn tx_should_abort(&self) -> bool {
-        self.tx_shared.abort_now.load(AtomicOrdering::Acquire)
+        self.tx.shared.abort_now.load(AtomicOrdering::Acquire)
             && self.db.tx_should_abort(self.tx_id)
     }
 
@@ -956,7 +956,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// Records the state of the MvStore before the MvStore head is positioned.
     fn note_mvcc_head_positioned(&mut self) {
         self.mvcc_peek_epoch = self.mvcc_rows_epoch();
-        self.mvcc_peek_tx_writes = self.tx_shared.writes.load(AtomicOrdering::SeqCst);
+        self.mvcc_peek_tx_writes = self.tx.shared.writes.load(AtomicOrdering::SeqCst);
     }
 
     /// Whether the MvStore head can be stale: a write of the cursor's own transaction came
@@ -972,7 +972,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             // atomic load, so it is checked first.
             return false;
         }
-        if self.tx_shared.writes.load(AtomicOrdering::SeqCst) != self.mvcc_peek_tx_writes {
+        if self.tx.shared.writes.load(AtomicOrdering::SeqCst) != self.mvcc_peek_tx_writes {
             return true;
         }
         self.mvcc_peek_epoch = epoch;
