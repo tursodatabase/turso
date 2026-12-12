@@ -4691,6 +4691,65 @@ impl RootEntry {
     }
 }
 
+/// The [`RootEntry`] of each table and index.
+#[derive(Debug)]
+pub struct RootPageMap<A: ConcurrentAllocator> {
+    map: SkipMap<MVTableId, RootEntry, BasicComparator, A>,
+    /// Goes up after each change of the map.
+    change_count: AtomicU64,
+}
+
+impl<A: ConcurrentAllocator> RootPageMap<A> {
+    fn new_in(alloc: A) -> Self {
+        Self {
+            map: SkipMap::new_in(alloc),
+            change_count: AtomicU64::new(0),
+        }
+    }
+
+    pub fn change_count(&self) -> u64 {
+        self.change_count.load(Ordering::Acquire)
+    }
+
+    pub fn get(
+        &self,
+        table_id: &MVTableId,
+    ) -> Option<Entry<'_, MVTableId, RootEntry, BasicComparator, A>> {
+        self.map.get(table_id)
+    }
+
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = Entry<'_, MVTableId, RootEntry, BasicComparator, A>> {
+        self.map.iter()
+    }
+
+    pub fn insert(&self, table_id: MVTableId, entry: RootEntry) {
+        self.map.insert(table_id, entry);
+        self.note_change();
+    }
+
+    pub fn try_insert(&self, table_id: MVTableId, entry: RootEntry) -> Result<(), TryReserveError> {
+        self.map.try_insert(table_id, entry)?;
+        self.note_change();
+        Ok(())
+    }
+
+    pub fn remove(&self, table_id: &MVTableId) {
+        self.map.remove(table_id);
+        self.note_change();
+    }
+
+    pub fn clear(&self) {
+        self.map.clear();
+        self.note_change();
+    }
+
+    fn note_change(&self) {
+        self.change_count.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// What a transaction looked like when [`MvStore::tx_snapshot`] read it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TxSnapshot {
@@ -4757,7 +4816,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// been checkpointed yet have no real root page assigned yet.
     ///
     /// Versioned root bindings; passive checkpoints update these at publish, not during collection.
-    pub table_id_to_rootpage: SkipMap<MVTableId, RootEntry, BasicComparator, A>,
+    pub table_id_to_rootpage: RootPageMap<A>,
     /// Unlike table rows which are stored in a single map, we have a separate map for every index
     /// because operations like last() on an index are much easier when we don't have to take the
     /// table identifier into account.
@@ -5000,7 +5059,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         experimental_mvcc_passive_checkpoint: bool,
     ) -> Result<Self> {
         let logical_log_alloc = DynAllocator::new(alloc.clone());
-        let table_id_to_rootpage = SkipMap::new_in(alloc.clone());
+        let table_id_to_rootpage = RootPageMap::new_in(alloc.clone());
         // table id 1 / root page 1 is always sqlite_schema.
         table_id_to_rootpage.try_insert(SQLITE_SCHEMA_MVCC_TABLE_ID, RootEntry::live(Some(1)))?;
         Ok(Self {
@@ -5115,18 +5174,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .unwrap_or(u64::MAX)
     }
 
-    pub(crate) fn read_snapshot(&self, tx_id: TxID) -> Result<MvccReadSnapshot> {
+    /// The snapshot and the [`TxSharedState`] that a cursor of transaction `tx_id` uses.
+    pub(crate) fn cursor_tx_state(
+        &self,
+        tx_id: TxID,
+    ) -> Result<(MvccReadSnapshot, Arc<TxSharedState>)> {
         let tx = self
             .txs
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
         turso_assert_eq!(tx.state, TransactionState::Active);
-        Ok(MvccReadSnapshot {
+        let snapshot = MvccReadSnapshot {
             tx_id,
             begin_ts: tx.begin_ts,
             read_mark: tx.read_mark,
-        })
+        };
+        Ok((snapshot, tx.shared.clone()))
     }
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
@@ -9113,14 +9177,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.index_rows_epoch.fetch_add(1, Ordering::SeqCst);
         #[cfg(shuttle)]
         crate::thread::yield_now();
-    }
-
-    /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
-    pub(crate) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
-        self.txs
-            .get(&tx_id)
-            .map(|tx| tx.value().shared.clone())
-            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
     }
 
     /// Current epoch of table version changes; see the field docs.
