@@ -440,7 +440,7 @@ pub(crate) fn mirror_symbols(source: &Connection, target: &Connection) {
         &mut target_syms.functions_by_id,
         &source_syms.functions_by_id,
     );
-    extend_symbol_map(&mut target_syms.vtab_modules, &source_syms.vtab_modules);
+    target_syms.extend_vtab_modules(&source_syms.vtab_modules);
     extend_symbol_map(&mut target_syms.index_methods, &source_syms.index_methods);
 }
 

@@ -5601,14 +5601,58 @@ impl SymbolTable {
             .map(|external| external.collation)
     }
 
+    /// Resolves a virtual table module by ASCII case-insensitive name,
+    /// matching SQLite's module lookup rules.
+    pub fn resolve_vtab_module(&self, name: &str) -> Option<&Arc<crate::ext::VTabImpl>> {
+        self.vtab_modules.get(name).or_else(|| {
+            self.vtab_modules
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        })
+    }
+
     pub fn extend(&mut self, other: &SymbolTable) {
         extend_symbol_map(&mut self.functions, &other.functions);
         extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
         extend_symbol_map(&mut self.collations, &other.collations);
         extend_symbol_map(&mut self.vtabs, &other.vtabs);
-        extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
+        self.extend_vtab_modules(&other.vtab_modules);
         extend_symbol_map(&mut self.index_methods, &other.index_methods);
         extend_symbol_map(&mut self.table_overlays, &other.table_overlays);
+    }
+
+    /// Registers a virtual table module, replacing any existing entry whose
+    /// name matches ASCII case-insensitively.
+    pub fn insert_vtab_module(&mut self, name: String, module: Arc<crate::ext::VTabImpl>) {
+        let vtab_modules = Arc::make_mut(&mut self.vtab_modules);
+        if let Some(existing_key) = vtab_modules
+            .keys()
+            .find(|k| *k != &name && k.eq_ignore_ascii_case(&name))
+            .cloned()
+        {
+            vtab_modules.remove(&existing_key);
+        }
+        vtab_modules.insert(name, module);
+    }
+
+    /// Adds all virtual table modules from `source`, sharing the map when
+    /// `self.vtab_modules` is empty and replacing case-insensitive matches
+    /// otherwise.
+    pub(crate) fn extend_vtab_modules(
+        &mut self,
+        source: &Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
+    ) {
+        if source.is_empty() {
+            return;
+        }
+        if self.vtab_modules.is_empty() {
+            self.vtab_modules = Arc::clone(source);
+            return;
+        }
+        for (name, module) in source.iter() {
+            self.insert_vtab_module(name.clone(), module.clone());
+        }
     }
 }
 
