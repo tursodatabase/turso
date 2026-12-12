@@ -442,17 +442,7 @@ impl CommitState {
                 state_machine,
                 db_id: attached_db_id,
                 ..
-            } if !state_machine.is_finalized() => {
-                if connection
-                    .database_schemas()
-                    .write()
-                    .remove(attached_db_id)
-                    .is_some()
-                {
-                    connection.bump_prepare_context_generation();
-                }
-                *attached_db_id
-            }
+            } if !state_machine.is_finalized() => *attached_db_id,
             CommitState::CommittingMvcc { state_machine } if !state_machine.is_finalized() => {
                 crate::MAIN_DB_ID
             }
@@ -468,6 +458,18 @@ impl CommitState {
         // The locks/exclusive slot the SM acquired are released by the same
         // cleanup path on drop.
         *self = CommitState::Ready;
+        // The drop above publishes the local schema of an attached database if
+        // the commit was already in the log, so remove it only now: what is
+        // left belongs to a rolled-back transaction.
+        if db_id != crate::MAIN_DB_ID
+            && connection
+                .database_schemas()
+                .write()
+                .remove(&db_id)
+                .is_some()
+        {
+            connection.bump_prepare_context_generation();
+        }
         connection.end_abandoned_mvcc_commit(db_id);
 
         connection.rollback_attached_mvcc_txs(true);
