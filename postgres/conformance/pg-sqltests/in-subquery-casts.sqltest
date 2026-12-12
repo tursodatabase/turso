@@ -1,0 +1,74 @@
+# `x IN (SELECT y ...)` is `x = ANY (SELECT y ...)`: the `=` that PostgreSQL
+# chooses for x and y casts an operand when pg_cast has an implicit cast.
+
+@database :memory:
+
+setup oids_and_integers {
+    CREATE TABLE ints (i int, b bigint);
+    INSERT INTO ints VALUES (23, 25), (-1, 0);
+    CREATE TABLE o (id oid, ids oid[]);
+    INSERT INTO o VALUES (23, '{23,25}'), (4294967295, '{1}');
+}
+
+@setup oids_and_integers
+test oid-in-a-subquery-of-integers {
+    SELECT id FROM o WHERE id IN (SELECT i FROM ints) ORDER BY id;
+}
+expect {
+    23
+    4294967295
+}
+
+@setup oids_and_integers
+test oid-in-a-subquery-of-bigints {
+    SELECT id FROM o WHERE id IN (SELECT b FROM ints);
+}
+expect {
+}
+
+@setup oids_and_integers
+test integer-in-a-subquery-of-oids {
+    SELECT i FROM ints WHERE i IN (SELECT id FROM o) ORDER BY i;
+}
+expect {
+    -1
+    23
+}
+
+@setup oids_and_integers
+test oid-in-values-a-compound-select-and-a-cte {
+    SELECT id FROM o WHERE id IN (VALUES (23), (7));
+    SELECT id FROM o WHERE id IN (SELECT 7 UNION SELECT i FROM ints WHERE i > 0);
+    WITH c AS (SELECT i FROM ints WHERE i > 0) SELECT id FROM o WHERE id IN (SELECT i FROM c);
+    SELECT id FROM o WHERE id = ANY (SELECT i FROM ints WHERE i > 0);
+}
+expect {
+    23
+    23
+    23
+    23
+}
+
+@setup oids_and_integers
+test oid-not-in-a-subquery-of-integers {
+    SELECT id FROM o WHERE id NOT IN (SELECT i FROM ints WHERE i > 0);
+}
+expect {
+    4294967295
+}
+
+@setup oids_and_integers
+test row-of-an-oid-in-a-subquery-of-integers {
+    SELECT id FROM o WHERE (id, 1) IN (SELECT i, 1 FROM ints WHERE i > 0);
+}
+expect {
+    23
+}
+
+@setup oids_and_integers
+test catalog-oid-in-a-subquery-of-integers {
+    SELECT typname FROM pg_type WHERE oid IN (SELECT i FROM ints);
+}
+expect {
+    int4
+}

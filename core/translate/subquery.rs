@@ -378,7 +378,7 @@ fn plan_subquery_result(
         plan_bound_subquery(
             program,
             &mut subquery,
-            lhs.as_deref(),
+            lhs.as_deref_mut(),
             table_references,
             resolver,
         )?;
@@ -400,7 +400,7 @@ fn plan_subquery_result(
 fn plan_bound_subquery(
     program: &mut ProgramBuilder,
     subquery: &mut NonFromClauseSubquery,
-    lhs: Option<&ast::Expr>,
+    lhs: Option<&mut ast::Expr>,
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
@@ -623,14 +623,17 @@ fn finish_row_value_subquery_plan(
 }
 
 /// Gives a planned IN subquery the ephemeral index that its rows go into.
+/// Before that, the operands get the casts of their comparison.
 fn finish_in_subquery_plan(
     program: &mut ProgramBuilder,
     plan: &mut Plan,
     subquery_id: TableInternalId,
-    lhs: &ast::Expr,
+    lhs: &mut ast::Expr,
     referenced_tables: &TableReferences,
     resolver: &Resolver,
 ) -> Result<SubqueryType> {
+    cast_in_subquery_operands(lhs, referenced_tables, plan, resolver)?;
+    let lhs = &*lhs;
     let result_columns = plan.select_result_columns();
     let table_references = plan.select_table_references();
     // e.g. (x,y) IN (SELECT ...)
@@ -715,6 +718,64 @@ fn finish_in_subquery_plan(
         cursor_id,
         affinity_str: in_affinity_str,
     })
+}
+
+/// Casts the operands of `lhs IN (subquery)` as the `=` that the dialect
+/// chooses for each column says: the column of `lhs`, or the result column of
+/// the subquery in every SELECT of it.
+fn cast_in_subquery_operands(
+    lhs: &mut ast::Expr,
+    referenced_tables: &TableReferences,
+    plan: &mut Plan,
+    resolver: &Resolver,
+) -> Result<()> {
+    let lhs_columns = row_columns_mut(lhs);
+    if lhs_columns.len() != plan.select_result_columns().len() {
+        return Ok(());
+    }
+    for (column, lhs) in lhs_columns.into_iter().enumerate() {
+        let [lhs_cast, rhs_cast] = {
+            let lhs_context = ExprContext::new(Some(referenced_tables), resolver);
+            let rhs_context = ExprContext::new(Some(plan.select_table_references()), resolver);
+            crate::translate::expr::in_subquery_operator_casts(
+                lhs,
+                &lhs_context.type_env(),
+                &plan.select_result_columns()[column].expr,
+                &rhs_context.type_env(),
+                crate::translate::expr::expr_type::query_column_type(plan, column, resolver),
+                resolver,
+            )?
+        };
+        if let Some(type_name) = lhs_cast {
+            let value = std::mem::replace(lhs, ast::Expr::Literal(ast::Literal::Null));
+            *lhs = ast::Expr::Cast {
+                expr: Box::new(value),
+                type_name: Some(type_name),
+            };
+        }
+        if let Some(type_name) = rhs_cast {
+            plan.cast_select_result_column(column, &type_name)?;
+        }
+    }
+    Ok(())
+}
+
+/// The columns of `expr`: the values of a row value, or `expr` itself.
+fn row_columns_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
+    let values = match expr {
+        ast::Expr::Parenthesized(exprs) => exprs.len(),
+        _ => 0,
+    };
+    if values == 0 {
+        return vec![expr];
+    }
+    let ast::Expr::Parenthesized(exprs) = expr else {
+        unreachable!("the expression has values in parentheses");
+    };
+    if values == 1 {
+        return row_columns_mut(&mut exprs[0]);
+    }
+    exprs.iter_mut().map(|expr| expr.as_mut()).collect()
 }
 
 /// Binds the names and the subqueries of `exprs`, which are in `clause` of a
