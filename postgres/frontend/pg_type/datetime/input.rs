@@ -51,6 +51,7 @@ const BIT_YEAR: u32 = 1 << 2;
 const BIT_DAY: u32 = 1 << 3;
 const BIT_TZ: u32 = 1 << 5;
 const BIT_DTZ: u32 = 1 << 6;
+const BIT_DYNTZ: u32 = 1 << 7;
 const BIT_AMPM: u32 = 1 << 9;
 const BIT_HOUR: u32 = 1 << 10;
 const BIT_MINUTE: u32 = 1 << 11;
@@ -384,6 +385,7 @@ fn decode_fields(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<D
     let mut parts = Parts::default();
     let mut tz = 0i32;
     let mut named_zone: Option<FoundZone> = None;
+    let mut abbreviation_zone: Option<AbbreviationZone> = None;
     let mut kind = DecodedKind::Date;
 
     for field in fields {
@@ -509,9 +511,8 @@ fn decode_fields(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<D
                             mask = if is_dst { BIT_DTZ | BIT_TZ } else { BIT_TZ };
                         }
                         Abbreviation::Zone(name) => {
-                            return Err(DateTimeError::NotSupported(format!(
-                                "time zone abbreviation \"{name}\" is not supported"
-                            )));
+                            abbreviation_zone = Some(AbbreviationZone::new(name, &field.text));
+                            mask = BIT_DYNTZ | BIT_TZ;
                         }
                     }
                 } else {
@@ -669,6 +670,11 @@ fn decode_fields(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<D
             return Err(DateTimeError::BadFormat);
         }
         tz = seconds_west(found.zone(), &parts.tm);
+    } else if let Some(abbreviation) = &abbreviation_zone {
+        if fmask & BIT_DTZMOD != 0 {
+            return Err(DateTimeError::BadFormat);
+        }
+        tz = abbreviation.seconds_west(&parts.tm);
     } else if fmask & BIT_TZ == 0 {
         tz = seconds_west(session, &parts.tm);
     }
@@ -689,6 +695,7 @@ fn time_of_day(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<i64
     let mut bc = false;
     let mut parts = Parts::default();
     let mut named_zone: Option<FoundZone> = None;
+    let mut abbreviation_zone: Option<AbbreviationZone> = None;
 
     for (index, field) in fields.iter().enumerate() {
         let tmask: u32;
@@ -792,9 +799,8 @@ fn time_of_day(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<i64
                             mask = if is_dst { BIT_DTZ | BIT_TZ } else { BIT_TZ };
                         }
                         Abbreviation::Zone(name) => {
-                            return Err(DateTimeError::NotSupported(format!(
-                                "time zone abbreviation \"{name}\" is not supported"
-                            )));
+                            abbreviation_zone = Some(AbbreviationZone::new(name, &field.text));
+                            mask = BIT_DYNTZ | BIT_TZ;
                         }
                     }
                 } else {
@@ -890,6 +896,12 @@ fn time_of_day(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<i64
         if found.zone().fixed_offset().is_none() && fmask & DATE_MASK != DATE_MASK {
             return Err(DateTimeError::BadFormat);
         }
+    }
+
+    if abbreviation_zone.is_some()
+        && (fmask & BIT_DTZMOD != 0 || !matches!(fmask & DATE_MASK, 0 | DATE_MASK))
+    {
+        return Err(DateTimeError::BadFormat);
     }
 
     Ok(
@@ -1350,15 +1362,48 @@ fn find_zone(name: &str) -> Parsed<FoundZone> {
     turso_pg_tz::lookup(name).ok_or_else(|| DateTimeError::BadTimeZone(name.to_string()))
 }
 
+/// An abbreviation that PostgreSQL resolves with the rules of a zone, such as `MSK`.
+struct AbbreviationZone {
+    zone: &'static Zone,
+    abbreviation: String,
+}
+
+impl AbbreviationZone {
+    fn new(zone_name: &str, abbreviation: &str) -> Self {
+        AbbreviationZone {
+            zone: turso_pg_tz::zone(zone_name)
+                .expect("the database has the zone of every abbreviation")
+                .zone,
+            abbreviation: abbreviation.to_ascii_uppercase(),
+        }
+    }
+
+    /// The seconds west of UTC that the abbreviation has in its zone at the local time `tm`: what the zone has there if the abbreviation is not one of its own, as `DetermineTimeZoneAbbrevOffset` does.
+    fn seconds_west(&self, tm: &Tm) -> i32 {
+        let Some(local) = local_seconds(tm) else {
+            return 0;
+        };
+        let resolved = self.zone.resolve_local(local);
+        let offset = self
+            .zone
+            .offset_of_abbreviation(&self.abbreviation, resolved.utc)
+            .unwrap_or(resolved.offset);
+        -offset.utc_offset
+    }
+}
+
 /// The seconds west of UTC that `zone` has at the local time `tm`.
 fn seconds_west(zone: &Zone, tm: &Tm) -> i32 {
+    local_seconds(tm).map_or(0, |local| -zone.resolve_local(local).offset.utc_offset)
+}
+
+/// The local time `tm` as seconds since 1970-01-01, as if it were UTC.
+fn local_seconds(tm: &Tm) -> Option<i64> {
     if !is_valid_julian(tm.year, tm.mon) {
-        return 0;
+        return None;
     }
     let days = i64::from(date2j(tm.year, tm.mon, tm.mday) - UNIX_EPOCH_JDATE);
-    let local =
-        days * 86400 + i64::from(tm.hour) * 3600 + i64::from(tm.min) * 60 + i64::from(tm.sec);
-    -zone.resolve_local(local).offset.utc_offset
+    Some(days * 86400 + i64::from(tm.hour) * 3600 + i64::from(tm.min) * 60 + i64::from(tm.sec))
 }
 
 /// The timestamp `instant` as the local time of `zone`, as a timestamp.

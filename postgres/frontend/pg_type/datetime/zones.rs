@@ -1084,3 +1084,23 @@ const ABBREVIATIONS: &[(&str, Abbreviation)] = &[
         },
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_abbreviation_of_a_zone_names_a_zone_of_the_database() {
+        let zones: Vec<&str> = ABBREVIATIONS
+            .iter()
+            .filter_map(|(_, abbreviation)| match abbreviation {
+                Abbreviation::Zone(name) => Some(*name),
+                Abbreviation::Fixed { .. } => None,
+            })
+            .collect();
+        assert!(!zones.is_empty());
+        for name in zones {
+            assert!(turso_pg_tz::zone(name).is_some(), "{name}");
+        }
+    }
+}
