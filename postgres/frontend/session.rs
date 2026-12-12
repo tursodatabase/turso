@@ -684,7 +684,7 @@ fn translate_statement<'a>(
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
-        .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
+        .with_type_modifier_check(crate::pg_type::check_written_modifiers)
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |schema, table, name| {
@@ -828,6 +828,20 @@ fn execute_prepared(
         }
     }
     Ok(stmt.with_executed_tag(tag))
+}
+
+/// Refuses the modifiers written after the types of a function, as
+/// PostgreSQL does before it ignores them.
+fn check_function_modifiers(
+    definition: &turso_pg_parser::translator::SqlFunctionDefinition,
+) -> std::result::Result<(), ParseError> {
+    for parameter in &definition.parameters {
+        crate::pg_type::check_written_modifiers(&parameter.type_name, &parameter.type_modifiers)?;
+    }
+    crate::pg_type::check_written_modifiers(
+        &definition.return_type,
+        &definition.return_type_modifiers,
+    )
 }
 
 /// Prepares the query of a `PREPARE`, so that an error in it comes when
@@ -2414,6 +2428,10 @@ fn try_prepare_special(
     };
     if let FrontendStmt::Prepare(prepare) = &stmt {
         check_prepare(pg_conn, prepare)?;
+    }
+    if let FrontendStmt::CreateFunction(create) = &stmt {
+        check_function_modifiers(&create.definition)
+            .map_err(|e| translation_error(&pg_conn.conn, e))?;
     }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),

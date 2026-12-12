@@ -31,8 +31,7 @@ use turso_core::{
 };
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
-    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -703,25 +702,16 @@ fn out_of_range(target: CastType) -> LimboError {
     sqlstate_error(SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, message, None)
 }
 
-fn input_error(text: &str, type_name: &str) -> LimboError {
-    sqlstate_error(
-        SQLSTATE_INVALID_TEXT_REPRESENTATION,
-        format!("invalid input syntax for type {type_name}: \"{text}\""),
-        None,
-    )
-}
-
 fn to_float(value: &Value, source: CastType, target: CastType) -> Result<Value> {
     let single = target == Float4;
     let number = match value {
         Value::Numeric(number) => *number,
         Value::Text(text) if source == CastType::Numeric => {
-            let float = text
-                .as_str()
-                .trim()
-                .parse()
-                .map_err(|_| input_error(text.as_str(), "numeric"))?;
-            Numeric::Float(turso_core::Double::new(float))
+            let read = type_input(target.oid()).expect("a float type has an INPUT");
+            match read(None, text.as_str())? {
+                Value::Numeric(number) => number,
+                other => return Ok(other),
+            }
         }
         _ => return Ok(value.clone()),
     };

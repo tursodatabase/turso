@@ -1004,6 +1004,7 @@ impl Definition {
         let SqlFunctionDefinition {
             parameters,
             return_type,
+            return_type_modifiers: _,
             volatility,
             source,
             mut body,

@@ -2353,6 +2353,7 @@ fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
     parameters
         .and_then(|parameters| {
             crate::pg_type::type_modifier(sqlite_type_to_pg_oid(&column.ty_str), &parameters)
+                .ok()?
         })
         .unwrap_or(-1)
 }
