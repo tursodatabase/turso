@@ -482,7 +482,22 @@ fn rewrite_terminal_expr(
                             crate::bail_parse_error!("misuse of aggregate: {}()", name);
                         }
                     }
-                    rewrite_expr_as_subquery_column(expr, ctx, false);
+                    // The whole expression moves into the source subquery. If an
+                    // aggregate of this query appears in it, e.g. as the left operand
+                    // of `max(x) IN (SELECT ...)`, the new column must be evaluated
+                    // after aggregation there, like any other aggregate expression.
+                    let mut contains_aggregates = false;
+                    walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
+                        if aggregates
+                            .iter()
+                            .any(|a| exprs_are_equivalent(&a.original_expr, e))
+                        {
+                            contains_aggregates = true;
+                            return Ok(WalkControl::SkipChildren);
+                        }
+                        Ok(WalkControl::Continue)
+                    })?;
+                    rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);
                     return Ok(WalkControl::SkipChildren);
                 }
                 _ => {}
