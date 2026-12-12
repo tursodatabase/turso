@@ -6,7 +6,7 @@ use std::{
 
 use turso_core::{
     io::{FileId, FileSyncType},
-    Buffer, Clock, Completion, CompletionError, File, OpenFlags, IO,
+    Buffer, Clock, Completion, CompletionError, File, LimboError, OpenFlags, IO,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +86,7 @@ struct QueuedIoState {
     owner: Mutex<String>,
     ordinals: Mutex<HashMap<String, u32>>,
     fail_next: Mutex<Option<QueuedIoOpKind>>,
+    fail_next_submit: Mutex<Option<QueuedIoOpKind>>,
     wal_read_limit: Mutex<Option<usize>>,
 }
 
@@ -99,6 +100,7 @@ impl QueuedIoState {
             owner: Mutex::new("unowned".to_string()),
             ordinals: Mutex::new(HashMap::new()),
             fail_next: Mutex::new(None),
+            fail_next_submit: Mutex::new(None),
             wal_read_limit: Mutex::new(None),
         }
     }
@@ -273,10 +275,18 @@ impl QueuedIo {
         *self.state.fail_next.lock().unwrap() = Some(kind);
     }
 
+    /// Makes the next submit of a request of this kind, on any file, return an
+    /// error, as the unix I/O backend does when the system call fails. The
+    /// request is not queued. Only one submit fails.
+    pub(crate) fn fail_next_submit(&self, kind: QueuedIoOpKind) {
+        *self.state.fail_next_submit.lock().unwrap() = Some(kind);
+    }
+
     /// Removes the active queued-I/O fault so cleanup and integrity checks can run normally.
     pub(crate) fn clear_fault(&self) {
         *self.state.fault.lock().unwrap() = None;
         *self.state.fail_next.lock().unwrap() = None;
+        *self.state.fail_next_submit.lock().unwrap() = None;
     }
 }
 
@@ -360,6 +370,16 @@ impl QueuedFile {
         completion: Completion,
         action: impl FnOnce() -> turso_core::Result<()> + Send + 'static,
     ) -> turso_core::Result<Completion> {
+        {
+            let mut next = self.state.fail_next_submit.lock().unwrap();
+            if *next == Some(kind) {
+                *next = None;
+                return Err(LimboError::CompletionError(CompletionError::IOError(
+                    ErrorKind::Other,
+                    "queued_io",
+                )));
+            }
+        }
         let owner = self.state.owner.lock().unwrap().clone();
         let ordinal = {
             let mut ordinals = self.state.ordinals.lock().unwrap();
