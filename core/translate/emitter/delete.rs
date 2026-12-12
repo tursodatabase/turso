@@ -166,7 +166,7 @@ fn emit_row_loop_delete(
             connection,
             program,
             &mut t_ctx,
-            &mut plan.table_references,
+            &plan.table_references,
             &mut plan.non_from_clause_subqueries,
             &plan.result_columns,
             rowid_reg,
@@ -213,7 +213,7 @@ fn emit_row_loop_delete(
             connection,
             program,
             &mut t_ctx,
-            &mut plan.table_references,
+            &plan.table_references,
             &mut plan.non_from_clause_subqueries,
             &plan.result_columns,
             resolver,
@@ -568,23 +568,22 @@ fn emit_delete_insns<'a>(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx<'a>,
-    table_references: &mut TableReferences,
+    table_references: &TableReferences,
     non_from_clause_subqueries: &mut [NonFromClauseSubquery],
     result_columns: &'a [ResultSetColumn],
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
 ) -> Result<()> {
-    // we can either use this obviously safe raw pointer or we can clone it
-    let table_reference: *const JoinedTable = table_references.joined_tables().first().unwrap();
-    if unsafe { &*table_reference }
+    let table_reference = table_references.joined_tables().first().unwrap();
+    if table_reference
         .virtual_table()
         .is_some_and(|t| t.readonly())
     {
         return Err(crate::LimboError::ReadOnly);
     }
-    let internal_id = unsafe { (*table_reference).internal_id };
+    let internal_id = table_reference.internal_id;
 
-    let cursor_id = match unsafe { &(*table_reference).op } {
+    let cursor_id = match &table_reference.op {
         Operation::Scan { .. } => program.resolve_cursor_id(&CursorKey::table(internal_id)),
         Operation::Search(search) => match search {
             Search::RowidEq { .. }
@@ -609,16 +608,16 @@ fn emit_delete_insns<'a>(
             unreachable!("access through MultiIndexScan is not supported for delete statements")
         }
     };
-    let btree_table = unsafe { &*table_reference }.btree();
-    let namespace = unsafe { (*table_reference).namespace };
+    let btree_table = table_reference.btree();
+    let namespace = table_reference.namespace;
     let main_table_cursor_id = program.resolve_cursor_id(&CursorKey::table(internal_id));
-    let iteration_index = unsafe { &*table_reference }.op.index();
+    let iteration_index = table_reference.op.index();
     let has_returning = !result_columns.is_empty();
     let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
         delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
     });
 
-    let cols_len = unsafe { &*table_reference }.columns().len();
+    let cols_len = table_reference.columns().len();
     let (columns_start_reg, rowid_reg): (Option<usize>, usize) = {
         // An index can supply all values without moving the table cursor.
         // SQLite finishes the deferred move before it reads the row for deletion.
@@ -633,7 +632,7 @@ fn emit_delete_insns<'a>(
             cursor_id: main_table_cursor_id,
             dest: rowid_reg,
         });
-        if unsafe { &*table_reference }.virtual_table().is_some() {
+        if table_reference.virtual_table().is_some() {
             // VUpdate requires a NULL second argument ("new rowid") for deletion
             let new_rowid_reg = program.alloc_register();
             program.emit_insn(Insn::Null {
@@ -652,7 +651,7 @@ fn emit_delete_insns<'a>(
             emit_deleted_row(
                 program,
                 table_references,
-                unsafe { &*table_reference },
+                table_reference,
                 main_table_cursor_id,
                 columns_start_reg,
                 resolver,
@@ -731,10 +730,10 @@ fn emit_delete_row_common(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
-    table_references: &mut TableReferences,
+    table_references: &TableReferences,
     non_from_clause_subqueries: &mut [NonFromClauseSubquery],
     result_columns: &[ResultSetColumn],
-    table_reference: *const JoinedTable,
+    table_reference: &JoinedTable,
     rowid_reg: usize,
     columns_start_reg: Option<usize>, // must be provided when there are triggers or RETURNING
     main_table_cursor_id: usize,
@@ -742,27 +741,27 @@ fn emit_delete_row_common(
     virtual_table_cursor_id: Option<usize>,
     returning_buffer: Option<&ReturningBufferCtx>,
 ) -> Result<()> {
-    let internal_id = unsafe { (*table_reference).internal_id };
-    let table_name = unsafe { &*table_reference }.table.legacy_name();
+    let internal_id = table_reference.internal_id;
+    let table_name = table_reference.table.legacy_name();
 
     // Phase 1: Before Delete - cancel the violations of the row's own child
     // keys, build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
     let prepared_fk_actions =
-        if connection.foreign_keys_enabled() && unsafe { &*table_reference }.btree().is_some() {
+        if connection.foreign_keys_enabled() && table_reference.btree().is_some() {
             ForeignKeyActions::prepare_fk_delete_actions(
                 program,
                 &mut t_ctx.resolver,
                 &table_name,
                 main_table_cursor_id,
                 rowid_reg,
-                unsafe { (*table_reference).namespace },
+                table_reference.namespace,
             )?
         } else {
             ForeignKeyActions::default()
         };
 
-    if unsafe { &*table_reference }.virtual_table().is_some() {
+    if table_reference.virtual_table().is_some() {
         let conflict_action = 0u16;
         let cursor_id = virtual_table_cursor_id.unwrap_or(main_table_cursor_id);
 
@@ -775,7 +774,7 @@ fn emit_delete_row_common(
     } else {
         // Delete from the indexes that the DELETE writes, before the main
         // table.
-        let delete_namespace = unsafe { (*table_reference).namespace };
+        let delete_namespace = table_reference.namespace;
         let all_indices =
             indexes_written_by_delete(program, &t_ctx.resolver, delete_namespace, &table_name);
 
@@ -844,10 +843,7 @@ fn emit_delete_row_common(
 
         // Emit update in the CDC table if necessary (before DELETE updated the table)
         if let Some(cdc_cursor_id) = t_ctx.cdc_cursor_id {
-            let columns = {
-                let table_reference = unsafe { &*table_reference };
-                table_reference.table.columns()
-            };
+            let columns = table_reference.table.columns();
             emit_cdc_delete(
                 program,
                 &t_ctx.resolver,
@@ -872,9 +868,8 @@ fn emit_delete_row_common(
     if !result_columns.is_empty() {
         let columns_start_reg = columns_start_reg
             .expect("columns_start_reg must be provided when there are triggers or RETURNING");
-        let delete_table = unsafe { &*table_reference };
         let delete_layout = ColumnLayout::Identity {
-            column_count: delete_table.columns().len(),
+            column_count: table_reference.columns().len(),
         };
         let cache_state = seed_returning_row_image_in_cache(
             table_references,
@@ -889,7 +884,7 @@ fn emit_delete_row_common(
                 .filter(|s| !s.has_been_evaluated() && s.is_post_write_returning())
             {
                 let rerun_for_target_scan =
-                    subquery.reads_table(delete_table.namespace, delete_table.table.name());
+                    subquery.reads_table(table_reference.namespace, table_reference.table.name());
                 let subquery_plan = subquery.consume_plan(EvalAt::Loop(0));
                 emit_non_from_clause_subquery(
                     program,
@@ -919,7 +914,7 @@ fn emit_delete_row_common(
     // Per SQLite docs, the parent row must be deleted before FK cascade actions fire,
     // so triggers during cascade see the parent row as already deleted.
     {
-        let delete_db_id = unsafe { (*table_reference).namespace.database_id };
+        let delete_db_id = table_reference.namespace.database_id;
         prepared_fk_actions.fire_prepared_fk_delete_actions(
             program,
             &mut t_ctx.resolver,
@@ -939,7 +934,7 @@ fn emit_delete_insns_when_triggers_present(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
-    table_references: &mut TableReferences,
+    table_references: &TableReferences,
     non_from_clause_subqueries: &mut [NonFromClauseSubquery],
     result_columns: &[ResultSetColumn],
     rowid_reg: usize,
@@ -957,20 +952,20 @@ fn emit_delete_insns_when_triggers_present(
         target_pc: skip_not_found_label,
     });
 
-    let table_reference: *const JoinedTable = table_references.joined_tables().first().unwrap();
-    if unsafe { &*table_reference }
+    let table_reference = table_references.joined_tables().first().unwrap();
+    if table_reference
         .virtual_table()
         .is_some_and(|t| t.readonly())
     {
         return Err(crate::LimboError::ReadOnly);
     }
-    let btree_table = unsafe { &*table_reference }.btree();
-    let namespace = unsafe { (*table_reference).namespace };
+    let btree_table = table_reference.btree();
+    let namespace = table_reference.namespace;
     let has_returning = !result_columns.is_empty();
     let has_delete_triggers = btree_table.as_ref().is_some_and(|btree_table| {
         delete_fires_triggers(program, &t_ctx.resolver, namespace, btree_table, connection)
     });
-    let cols_len = unsafe { &*table_reference }.columns().len();
+    let cols_len = table_reference.columns().len();
 
     let columns_start_reg = if !has_returning && !has_delete_triggers {
         None
@@ -979,7 +974,7 @@ fn emit_delete_insns_when_triggers_present(
         emit_deleted_row(
             program,
             table_references,
-            unsafe { &*table_reference },
+            table_reference,
             main_table_cursor_id,
             columns_start_reg,
             resolver,
@@ -987,7 +982,7 @@ fn emit_delete_insns_when_triggers_present(
         Some(columns_start_reg)
     };
 
-    let cols_len = unsafe { &*table_reference }.columns().len();
+    let cols_len = table_reference.columns().len();
 
     // Fire BEFORE DELETE triggers
     if has_delete_triggers {
@@ -1202,7 +1197,7 @@ pub(crate) fn emit_replace_delete(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     connection: &Arc<Connection>,
-    table_references: &mut TableReferences,
+    table_references: &TableReferences,
     table: &BTreeTable,
     table_internal_id: TableInternalId,
     table_cursor_id: usize,
