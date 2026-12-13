@@ -178,6 +178,29 @@ fn computed_bytea_is_described_as_bytea() {
     );
 }
 
+/// A parameter that the client declares as integer does not choose a
+/// function: the engine does not know the type that the client declared.
+#[test]
+fn declared_parameter_does_not_choose_a_function_of_two_schemas() {
+    const INT4_OID: u32 = 23;
+    let server = TestServer::start();
+    let mut client = server.connect();
+    for sql in [
+        "CREATE SCHEMA s",
+        "CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public' $$",
+        "CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's' $$",
+        "SET search_path = s, public",
+    ] {
+        query(&mut client, sql);
+    }
+    let events = query_with_parameter(&mut client, "SELECT f($1)", INT4_OID, "5");
+    let sqlstate = events.iter().find_map(|event| match event {
+        BackendEvent::ErrorResponse(fields) => fields.get(&b'C').cloned(),
+        _ => None,
+    });
+    assert_eq!(sqlstate.as_deref(), Some("0A000"), "{events:?}");
+}
+
 /// A "char" value is described as "char", whether it is a column, a cast or a
 /// column of a catalog, and is sent as its character.
 #[test]
@@ -330,6 +353,46 @@ fn query(client: &mut PgConn, sql: &str) -> Vec<String> {
         }
     }
     values
+}
+
+/// Runs `sql` with the extended protocol and one parameter that has the type
+/// `type_oid` and the text `value`. Returns every event up to ReadyForQuery.
+fn query_with_parameter(
+    client: &mut PgConn,
+    sql: &str,
+    type_oid: u32,
+    value: &str,
+) -> Vec<BackendEvent> {
+    let mut parse = vec![0];
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&1u16.to_be_bytes());
+    parse.extend_from_slice(&type_oid.to_be_bytes());
+    let mut bind = vec![0, 0];
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&1u16.to_be_bytes());
+    bind.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    bind.extend_from_slice(value.as_bytes());
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    let mut execute = vec![0];
+    execute.extend_from_slice(&0u32.to_be_bytes());
+    for (tag, body) in [
+        (b'P', parse),
+        (b'B', bind),
+        (b'E', execute),
+        (b'S', Vec::new()),
+    ] {
+        client.write_message(tag, &body).unwrap();
+    }
+    let mut events = Vec::new();
+    loop {
+        let event = client.read_event().unwrap();
+        let done = matches!(event, BackendEvent::ReadyForQuery(_));
+        events.push(event);
+        if done {
+            return events;
+        }
+    }
 }
 
 /// Runs `sql`, which must fail, and returns the error message.

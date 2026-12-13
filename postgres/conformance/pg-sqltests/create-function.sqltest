@@ -2260,9 +2260,7 @@ expect {
 }
 
 # PostgreSQL chooses among the functions of the schemas of the search path
-# by the types of the arguments. tursopg takes the first schema that has the
-# name and the number of arguments, which could be the wrong function here.
-@compat-gap "syntax:create-function"
+# by the types of the arguments.
 test call-without-a-schema-of-a-name-that-two-schemas-define-with-other-types {
     CREATE SCHEMA s;
     CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
@@ -2273,10 +2271,233 @@ test call-without-a-schema-of-a-name-that-two-schemas-define-with-other-types {
 expect {
     public.f 1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    a call without a schema of function f, which the schemas s and public of the search path define with different parameter types, is not supported
+
+test the-types-of-the-arguments-choose-the-function-in-either-order-of-the-search-path {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(1), f('a'::text), f('b');
+    SET search_path = public, s;
+    SELECT f(1), f('a'::text);
 }
+expect {
+    public.f 1|s.f a|s.f b
+    public.f 1|s.f a
+}
+
+test the-type-of-a-column-or-an-expression-chooses-the-function {
+    CREATE SCHEMA s;
+    CREATE TABLE t (i integer, x text, v varchar(10));
+    INSERT INTO t VALUES (1, 'a', 'b');
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(i), f(x), f(v) FROM t;
+    SELECT f(i + 1), f(i::text), f(coalesce(x, 'q')), f(substr(x, 1, 1)) FROM t;
+    SELECT f(CASE WHEN i = 1 THEN i ELSE 0 END), f((SELECT max(i) FROM t)) FROM t;
+    SELECT f(f(i)) FROM t;
+    SELECT x FROM t WHERE f(i) = 'public.f 1';
+}
+expect {
+    public.f 1|s.f a|s.f b
+    public.f 2|s.f 1|s.f a|s.f a
+    public.f 1|public.f 1
+    s.f public.f 1
+    a
+}
+
+# tursopg gives the result of some functions and operators a type of the
+# engine, which stands for more than one type of PostgreSQL. It does not choose
+# a function from such a type.
+@compat-gap "syntax:create-function"
+test the-result-of-a-function-with-an-engine-type-does-not-choose-the-function {
+    CREATE SCHEMA s;
+    CREATE TABLE t (i integer, x text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(lower(x)) FROM t;
+}
+expect {
+    s.f a
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:create-function"
+test the-result-of-an-operator-with-an-engine-type-does-not-choose-the-function {
+    CREATE SCHEMA s;
+    CREATE TABLE t (i integer, x text);
+    INSERT INTO t VALUES (1, 'a');
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(x || 'z') FROM t;
+}
+expect {
+    s.f az
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL gives CURRENT_USER the type name, and calls the function that
+# takes a name. tursopg gives it a type of the engine.
+@compat-gap "syntax:create-function"
+test a-role-keyword-for-a-name-that-two-schemas-define-for-name-and-text {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x name) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f(name)' || substr(x::text, 1, 0) $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f(text)' || substr(x, 1, 0) $$;
+    SET search_path = s, public;
+    SELECT f(CURRENT_USER);
+}
+expect {
+    public.f(name)
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test the-types-choose-the-function-inside-an-aggregate-and-a-window-call {
+    CREATE SCHEMA s;
+    CREATE TABLE t (i integer, x text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT count(f(i)), max(f(x)) FROM t;
+    SELECT i FROM t GROUP BY i HAVING max(f(i)) = 'public.f 2';
+    SELECT f(i), count(*) FROM t GROUP BY f(i) ORDER BY 1;
+    SELECT row_number() OVER (ORDER BY f(i) DESC), i FROM t ORDER BY 2;
+    SELECT f(i) FROM t ORDER BY f(x) DESC;
+}
+expect {
+    2|s.f b
+    2
+    public.f 1|1
+    public.f 2|1
+    2|1
+    1|2
+    public.f 2
+    public.f 1
+}
+
+test the-types-choose-the-function-in-insert-update-and-delete {
+    CREATE SCHEMA s;
+    CREATE TABLE u (y text);
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    INSERT INTO u VALUES (f(1)), (f('q'));
+    UPDATE u SET y = f(y) WHERE y = f(1);
+    SELECT y FROM u ORDER BY 1;
+    DELETE FROM u WHERE y = f('q');
+    SELECT y FROM u;
+}
+expect {
+    s.f public.f 1
+    s.f q
+    s.f public.f 1
+}
+
+test the-exact-type-of-an-argument-chooses-between-integer-and-bigint {
+    CREATE SCHEMA s;
+    CREATE TABLE t (i integer, b bigint);
+    INSERT INTO t VALUES (1, 2);
+    CREATE FUNCTION s.k(x integer) RETURNS integer LANGUAGE sql AS $$ SELECT x + 1 $$;
+    CREATE FUNCTION public.k(x bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT x + 100 $$;
+    SET search_path = s, public;
+    SELECT k(1), k(1::bigint), k(i), k(b) FROM t;
+}
+expect {
+    2|101|2|102
+}
+
+test an-argument-that-no-function-of-the-search-path-takes {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(true);
+}
+@sqlstate 42883
+expect error {
+    function f\(boolean\) does not exist
+}
+
+test a-null-chooses-the-function-as-an-untyped-literal-does {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(NULL) IS NULL;
+}
+expect {
+    t
+}
+
+# The column of unnest has the type of the elements of the array in
+# PostgreSQL. It has no type in tursopg.
+@compat-gap "syntax:create-function"
+test a-column-of-unnest-for-a-name-that-two-schemas-define-with-other-types {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(x) FROM unnest(ARRAY[1, 2]) AS x;
+}
+expect {
+    public.f 1
+    public.f 2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:create-function"
+test a-column-of-unnest-of-another-type-than-the-parameter {
+    CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    SELECT add_one(x) FROM unnest(ARRAY[true]) AS x;
+}
+@sqlstate 42883
+expect error {
+    function add_one\(boolean\) does not exist
+}
+expect @tursopg {
+    2
+}
+
+# PostgreSQL chooses the function for the column of a table function too. Such
+# a column has no type in tursopg.
+@compat-gap "syntax:create-function"
+test a-column-of-a-table-function-for-a-name-that-two-schemas-define-with-other-types {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(v) FROM generate_series(1, 2) AS v;
+}
+expect {
+    public.f 1
+    public.f 2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# The body of a function is read before its arguments have types.
+@compat-gap "syntax:create-function"
+test function-body-that-calls-a-name-that-two-schemas-define-with-other-types {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    CREATE FUNCTION public.w(x int) RETURNS text LANGUAGE sql AS $$ SELECT f(x) || '!' $$;
+    SELECT w(1);
+}
+expect {
+    public.f 1!
+}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test call-with-a-schema-of-a-name-that-two-schemas-define-with-other-types {
     CREATE SCHEMA s;
@@ -2529,7 +2750,6 @@ expect @tursopg error {
     function public.h0 makes an expression that is nested more than 48 levels deep, which is not supported
 }
 
-@compat-gap "syntax:create-function"
 test call-with-an-argument-that-has-no-implicit-cast-to-the-parameter {
     CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
     SELECT add_one(1.5);
@@ -2538,11 +2758,7 @@ test call-with-an-argument-that-has-no-implicit-cast-to-the-parameter {
 expect error {
     function add_one\(numeric\) does not exist
 }
-expect @tursopg {
-    3
-}
 
-@compat-gap "syntax:create-function"
 test call-with-a-text-argument-for-an-integer-parameter {
     CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
     SELECT add_one('7'::text);
@@ -2551,8 +2767,36 @@ test call-with-a-text-argument-for-an-integer-parameter {
 expect error {
     function add_one\(text\) does not exist
 }
-expect @tursopg {
-    8
+
+test call-with-a-boolean-argument-for-an-integer-parameter {
+    CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    SELECT add_one(true);
+}
+@sqlstate 42883
+expect error {
+    function add_one\(boolean\) does not exist
+}
+
+test call-with-an-argument-that-has-an-implicit-cast-to-the-parameter {
+    CREATE TABLE t (s smallint, i integer);
+    INSERT INTO t VALUES (1, 2);
+    CREATE FUNCTION big(x bigint) RETURNS bigint LANGUAGE sql AS 'SELECT x + 1';
+    CREATE FUNCTION num(x numeric) RETURNS numeric LANGUAGE sql AS 'SELECT x + 0.5';
+    SELECT big(s), big(i), big(3), num(i), num(1) FROM t;
+}
+expect {
+    2|3|4|2.5|1.5
+}
+
+# The column of a table function has no type in tursopg, so the only function
+# of the name is called, as before.
+test call-with-a-column-of-a-table-function {
+    CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    SELECT add_one(v) FROM generate_series(1, 2) AS v;
+}
+expect {
+    2
+    3
 }
 
 test policy-that-calls-a-sql-function {
