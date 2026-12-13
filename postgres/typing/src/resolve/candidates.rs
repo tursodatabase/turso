@@ -4,7 +4,7 @@ use super::catalog::{Catalog, INVALID_OID, PG_CATALOG_NAMESPACE};
 use super::Reason;
 
 /// The name of the function of a call, and the namespaces that the name is
-/// looked up in: the namespace of the schema that the call names, or the
+/// looked up in, first to last: the namespace of the schema that the call names, or the
 /// namespaces of the search path of the session. PostgreSQL puts `pg_catalog`
 /// in a search path that does not name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,8 @@ pub struct FuncCandidate {
     /// How many of the arguments the variadic parameter takes, 0 for a row
     /// that is not variadic.
     pub nvargs: usize,
+    /// The place of the namespace of the row in the namespaces of the name.
+    pub pathpos: usize,
 }
 
 pub fn funcname_get_candidates(
@@ -46,9 +48,13 @@ pub fn funcname_get_candidates(
         let proargtypes = procform.arg_types;
         let pronargs = proargtypes.len();
 
-        if !funcname.namespaces.contains(&procform.namespace) {
+        let Some(pathpos) = funcname
+            .namespaces
+            .iter()
+            .position(|nsp| procform.namespace == *nsp)
+        else {
             continue;
-        }
+        };
 
         let variadic = pronargs <= nargs && procform.variadic != INVALID_OID;
 
@@ -76,6 +82,17 @@ pub fn funcname_get_candidates(
             .iter_mut()
             .find(|prev_result| prev_result.args == args);
         if let Some(prev_result) = prev_result {
+            // The row of the namespace that is earlier in the namespaces of
+            // the name wins.
+            if pathpos > prev_result.pathpos {
+                continue;
+            }
+            if pathpos < prev_result.pathpos {
+                prev_result.oid = procform.oid;
+                prev_result.nvargs = nvargs;
+                prev_result.pathpos = pathpos;
+                continue;
+            }
             // Both rows take these arguments. A row that is not variadic wins,
             // as in namespace.c: jsonb_delete(jsonb, text) and
             // jsonb_delete(jsonb, VARIADIC text[]) are both there.
@@ -97,6 +114,7 @@ pub fn funcname_get_candidates(
                 oid: procform.oid,
                 args,
                 nvargs,
+                pathpos,
             },
         );
     }
@@ -178,6 +196,13 @@ mod tests {
         assert_eq!(oids(&rows, &[PG_CATALOG, PUBLIC]), vec![1, 2]);
         assert_eq!(oids(&rows, &[OTHER]), vec![3]);
         assert_eq!(oids(&rows, &[PG_CATALOG]), vec![1]);
+    }
+
+    #[test]
+    fn rows_with_the_same_argument_types_give_the_one_of_the_earlier_namespace() {
+        let rows = Rows(vec![(2, PUBLIC, vec![INT4]), (3, OTHER, vec![INT4])]);
+        assert_eq!(oids(&rows, &[PUBLIC, OTHER]), vec![2]);
+        assert_eq!(oids(&rows, &[OTHER, PUBLIC]), vec![3]);
     }
 
     #[test]
