@@ -993,7 +993,15 @@ pub struct UnbuiltViewsAndIndexes {
     from_sql_indexes: Vec<UnparsedFromSqlIndex>,
     /// Automatic indexes, by table name: index name and root page.
     automatic_indices: HashMap<String, Vec<(String, i64)>>,
+    /// Quoted integer keys of tables read in this batch.
+    quoted_integer_keys: Vec<UnbuiltQuotedIntegerKey>,
     views: UnbuiltViews,
+}
+
+struct UnbuiltQuotedIntegerKey {
+    namespace: NamespaceId,
+    table_key: String,
+    stored_name: String,
 }
 
 impl Default for UnbuiltViewsAndIndexes {
@@ -1001,6 +1009,7 @@ impl Default for UnbuiltViewsAndIndexes {
         Self {
             from_sql_indexes: crate::alloc::vec![],
             automatic_indices: HashMap::default(),
+            quoted_integer_keys: Vec::new(),
             views: UnbuiltViews::default(),
         }
     }
@@ -3756,8 +3765,6 @@ impl Schema {
         automatic_indices: HashMap<String, Vec<(String, i64)>>,
         mvcc_enabled: bool,
     ) -> Result<()> {
-        self.recover_quoted_integer_rowid_aliases(&automatic_indices);
-
         for automatic_index in automatic_indices {
             // Autoindexes must be parsed in definition order.
             // The SQL statement parser enforces that the column definitions come first, and compounds are defined after that,
@@ -3917,69 +3924,38 @@ impl Schema {
     /// automatic indexes of the file say which of the two wrote it.
     fn recover_quoted_integer_rowid_aliases(
         &mut self,
+        keys: Vec<UnbuiltQuotedIntegerKey>,
         automatic_indices: &HashMap<String, Vec<(String, i64)>>,
     ) {
-        for (namespace_id, namespace) in &mut self.namespaces {
-            for schema_table in namespace.tables.values_mut() {
-                let Table::BTree(btree) = Arc::make_mut(schema_table) else {
-                    continue;
-                };
-                let btree = Arc::make_mut(btree);
-                let [(column_name, order)] = btree.primary_key_columns.as_slice() else {
-                    continue;
-                };
-                if !btree.has_rowid
-                    || (btree.primary_key_placement == Some(ConstraintPlacement::Column)
-                        && *order == SortOrder::Desc)
-                {
-                    continue;
-                }
-                let Some(column_index) = btree.columns().iter().position(|column| {
-                    column.name.as_deref().is_some_and(|name| {
-                        crate::schema::ident::same(btree.name.rules(), name, column_name)
-                    })
-                }) else {
-                    continue;
-                };
-                let column = &btree.columns()[column_index];
-                if !column.primary_key()
-                    || column.is_rowid_alias()
-                    || column.is_array()
-                    || !column.ty_str.eq_ignore_ascii_case("INTEGER")
-                    || !column.ty_params.is_empty()
-                    || !column
-                        .written_ty_str
-                        .as_deref()
-                        .is_some_and(is_quoted_integer_type_name)
-                {
-                    continue;
-                }
-                let Some(primary_key_set) = btree.unique_sets.iter().position(|set| {
-                    set.is_primary_key
-                        && set.columns.len() == 1
-                        && crate::schema::ident::same(
-                            btree.name.rules(),
-                            &set.columns[0].name,
-                            column_name,
-                        )
-                }) else {
-                    continue;
-                };
-                // A table with an automatic index for each of its unique sets
-                // is a table that an older Turso version wrote.
-                let mangled_name = mangle_name(*namespace_id, btree.name.as_str());
-                let autoindex_count = automatic_indices
-                    .iter()
-                    .find(|(table_name, _)| table_name.eq_ignore_ascii_case(&mangled_name))
-                    .map_or(0, |(_, indices)| indices.len());
-                if btree.unique_sets.len() != autoindex_count + 1 {
-                    continue;
-                }
-
-                let primary_key_set = btree.unique_sets.remove(primary_key_set);
-                btree.rowid_alias_conflict_clause = primary_key_set.conflict_clause;
-                btree.columns_mut()[column_index].set_rowid_alias(true);
+        // An incremental reparse has no index rows for old tables. Only
+        // compare counts for the tables read in the same batch as the indexes.
+        for key in keys {
+            let autoindex_count = automatic_indices.get(&key.stored_name).map_or(0, Vec::len);
+            let table = self
+                .namespace_mut(key.namespace)
+                .tables
+                .get_mut(key.table_key.as_str())
+                .expect("quoted integer key table was added in this schema batch");
+            let Table::BTree(btree) = table.as_ref() else {
+                unreachable!("quoted integer key belongs to a B-tree table");
+            };
+            // Loading type definitions may already have resolved this key.
+            let Some((column, primary_key_set)) = btree.quoted_integer_key() else {
+                continue;
+            };
+            // When UNIQUE repeats the primary key columns, SQLite and older
+            // Turso can write the same index count. Keep the legacy layout
+            // when the schema rows do not distinguish the two layouts.
+            if btree.unique_sets.len() != autoindex_count + 1 {
+                continue;
             }
+            let Table::BTree(btree) = Arc::make_mut(table) else {
+                unreachable!("quoted integer key belongs to a B-tree table");
+            };
+            let btree = Arc::make_mut(btree);
+            let primary_key_set = btree.unique_sets.remove(primary_key_set);
+            btree.rowid_alias_conflict_clause = primary_key_set.conflict_clause;
+            btree.columns_mut()[column].set_rowid_alias(true);
         }
     }
 
@@ -4323,6 +4299,7 @@ impl Schema {
         let UnbuiltViewsAndIndexes {
             from_sql_indexes,
             automatic_indices,
+            quoted_integer_keys,
             views,
         } = unbuilt;
         if !self.custom_types_enabled {
@@ -4331,6 +4308,7 @@ impl Schema {
         if !type_sqls.is_empty() {
             self.load_type_definitions(&**dialect, type_sqls)?;
         }
+        self.recover_quoted_integer_rowid_aliases(quoted_integer_keys, &automatic_indices);
         if !self.namespace_names_loaded && !views.view_info.is_empty() {
             // A view body names tables by their namespace, so the views wait
             // for the names of the namespaces. No index is on a view: CREATE
@@ -4886,6 +4864,12 @@ impl Schema {
                     }
 
                     table.resolve_types_and_domains(self)?;
+                    let quoted_integer_key =
+                        table.quoted_integer_key().map(|_| UnbuiltQuotedIntegerKey {
+                            namespace,
+                            table_key: table_name,
+                            stored_name: name.to_string(),
+                        });
                     let has_autoinc = table.has_autoincrement;
                     let tbl_name = name.to_string();
                     // The rows of `sqlite_schema` come in the order in which
@@ -4894,6 +4878,9 @@ impl Schema {
                     self.last_table_schema_order += 1;
                     table.schema_order = NonZeroU64::new(self.last_table_schema_order);
                     self.add_btree_table(namespace, Arc::new(table))?;
+                    if let Some(key) = quoted_integer_key {
+                        unbuilt.quoted_integer_keys.push(key);
+                    }
 
                     // Create the hidden sequence object owned by this
                     // AUTOINCREMENT table. The `__turso_internal_autoincrement_`
@@ -6937,6 +6924,33 @@ impl BTreeTable {
                 .as_ref()
                 .is_some_and(|n| crate::schema::ident::same(self.name.rules(), n, name))
         })
+    }
+
+    /// Finds the column and unique set for a stored quoted integer key whose
+    /// rowid alias status depends on the automatic indexes in the file.
+    fn quoted_integer_key(&self) -> Option<(usize, usize)> {
+        let [(name, order)] = self.primary_key_columns.as_slice() else {
+            return None;
+        };
+        if !self.has_rowid
+            || (self.primary_key_placement == Some(ConstraintPlacement::Column)
+                && *order == SortOrder::Desc)
+        {
+            return None;
+        }
+        let (column_index, column) = self.get_column(name)?;
+        if column.is_rowid_alias()
+            || column.is_array()
+            || !column.ty_params.is_empty()
+            || !column
+                .written_ty_str
+                .as_deref()
+                .is_some_and(is_quoted_integer_type_name)
+        {
+            return None;
+        }
+        let primary_key_set = self.unique_sets.iter().position(|set| set.is_primary_key)?;
+        Some((column_index, primary_key_set))
     }
 
     /// Builds a table from the SQLite text of its `CREATE TABLE`.

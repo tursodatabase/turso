@@ -1027,7 +1027,9 @@ pub(crate) fn is_quoted_integer_type_name(type_name: &str) -> bool {
 /// definition a rowid alias, as SQLite decides it.
 pub(crate) fn is_rowid_alias_type_in_new_definition(written_type: &ast::Type) -> bool {
     is_rowid_alias_type(written_type)
-        || (!written_type.is_array() && is_quoted_integer_type_name(&written_type.name))
+        || (!written_type.is_array()
+            && written_type.size.is_none()
+            && is_quoted_integer_type_name(&written_type.name))
 }
 
 #[derive(Debug, Default, PartialEq)]

@@ -1,5 +1,38 @@
 @database :memory:
 
+test create_table_quoted_integer_primary_key_alias {
+    CREATE TABLE a(id "INTEGER" PRIMARY KEY, val);
+    CREATE TABLE b(id 'INTEGER' PRIMARY KEY, val);
+    CREATE TABLE c(id `INTEGER` PRIMARY KEY, val);
+    CREATE TABLE d(id [INTEGER] PRIMARY KEY, val);
+    INSERT INTO a VALUES (5, 'double');
+    INSERT INTO b VALUES (6, 'single');
+    INSERT INTO c VALUES (7, 'backtick');
+    INSERT INTO d VALUES (8, 'bracket');
+    SELECT id, rowid FROM a;
+    SELECT id, rowid FROM b;
+    SELECT id, rowid FROM c;
+    SELECT id, rowid FROM d;
+}
+expect {
+    5|5
+    6|6
+    7|7
+    8|8
+}
+
+test create_table_quoted_integer_with_size_keeps_separate_rowid {
+    CREATE TABLE t(id "INTEGER"(8) PRIMARY KEY, val);
+    INSERT INTO t VALUES (5, 'value');
+    INSERT OR IGNORE INTO t VALUES (5, 'duplicate');
+    SELECT id, rowid FROM t;
+    SELECT name FROM sqlite_schema WHERE type = 'index';
+}
+expect {
+    5|1
+    sqlite_autoindex_t_1
+}
+
 @cross-check-integrity
 test create_table_one_unique_set {
     CREATE TABLE t4 (a, unique(b));

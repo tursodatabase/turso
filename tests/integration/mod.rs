@@ -39,6 +39,7 @@ mod native_extension;
 mod pragma;
 mod query_processing;
 mod query_timeout;
+mod quoted_integer_rowid_alias;
 mod queued_io;
 mod reindex;
 mod schema;

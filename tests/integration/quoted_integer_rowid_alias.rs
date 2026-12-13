@@ -1,36 +1,10 @@
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
-use turso_core::{ConnectOpts, Database, OpenOptions, PlatformIO, SessionRole, Value};
-use turso_sqlite::SqliteDialect;
+use crate::common::{ExecRows, TempDatabase};
 
-fn read_rowid_pair(path: &Path) -> Vec<Vec<Value>> {
-    let io = Arc::new(PlatformIO::new().unwrap());
-    let options = OpenOptions::new(Arc::new(SqliteDialect));
-    let db = Database::open(io, path.to_str().unwrap(), options).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-    let mut stmt = conn.prepare("SELECT a, rowid FROM t").unwrap();
-    stmt.run_collect_rows().unwrap()
-}
-
-#[test]
-fn sqlite_quoted_integer_primary_key_is_loaded_as_rowid_alias() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("quoted-integer.db");
-    {
-        let sqlite = rusqlite::Connection::open(&path).unwrap();
-        sqlite
-            .execute_batch(
-                "CREATE TABLE t(a \"INTEGER\" PRIMARY KEY, b); INSERT INTO t VALUES(5, 1);",
-            )
-            .unwrap();
-    }
-
-    assert_eq!(
-        read_rowid_pair(&path),
-        vec![vec![Value::from_i64(5), Value::from_i64(5)]]
-    );
+fn read_rowid_pair(path: &Path) -> Vec<(i64, i64)> {
+    let db = TempDatabase::new_with_existent(path);
+    db.connect_limbo().exec_rows("SELECT a, rowid FROM t")
 }
 
 #[test]
@@ -51,11 +25,7 @@ fn sqlite_quoted_integer_primary_key_desc_forms() {
                 ))
                 .unwrap();
         }
-        assert_eq!(
-            read_rowid_pair(&path),
-            vec![vec![Value::from_i64(5), Value::from_i64(expected)]],
-            "{suffix}"
-        );
+        assert_eq!(read_rowid_pair(&path), vec![(5, expected)], "{suffix}");
     }
 }
 
@@ -75,45 +45,23 @@ fn legacy_quoted_integer_with_additional_unique_index_preserves_values() {
                 .unwrap();
             sqlite.execute_batch("PRAGMA schema_version = 2;").unwrap();
         }
-        assert_eq!(
-            read_rowid_pair(&path),
-            vec![vec![Value::from_i64(5), Value::from_i64(7)]],
-            "{written}"
-        );
+        assert_eq!(read_rowid_pair(&path), vec![(5, 7)], "{written}");
     }
 }
 
 #[test]
-fn turso_created_quoted_integer_primary_key_is_rowid_alias() {
+fn turso_created_quoted_integer_primary_key_keeps_rowid_alias_on_reopen() {
     for written in ["\"INTEGER\"", "'INTEGER'", "`INTEGER`", "[INTEGER]"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("turso-quoted-integer.db");
         {
-            let io = Arc::new(PlatformIO::new().unwrap());
-            let db = Database::open(
-                io,
-                path.to_str().unwrap(),
-                OpenOptions::new(Arc::new(SqliteDialect)),
-            )
-            .unwrap();
-            let conn = db
-                .connect(ConnectOpts::new(SessionRole::Superuser))
-                .unwrap();
+            let db = TempDatabase::new_with_existent(&path);
+            let conn = db.connect_limbo();
             conn.execute(format!("CREATE TABLE t(a {written} PRIMARY KEY, b)"))
                 .unwrap();
             conn.execute("INSERT INTO t VALUES(5, 1)").unwrap();
-            let mut stmt = conn.prepare("SELECT a, rowid FROM t").unwrap();
-            assert_eq!(
-                stmt.run_collect_rows().unwrap(),
-                vec![vec![Value::from_i64(5), Value::from_i64(5)]],
-                "{written}"
-            );
         }
-        assert_eq!(
-            read_rowid_pair(&path),
-            vec![vec![Value::from_i64(5), Value::from_i64(5)]],
-            "reopen {written}"
-        );
+        assert_eq!(read_rowid_pair(&path), vec![(5, 5)], "reopen {written}");
     }
 }
 
@@ -130,11 +78,7 @@ fn sqlite_integer_primary_key_all_quoting_styles() {
                 ))
                 .unwrap();
         }
-        assert_eq!(
-            read_rowid_pair(&path),
-            vec![vec![Value::from_i64(5), Value::from_i64(5)]],
-            "{written}"
-        );
+        assert_eq!(read_rowid_pair(&path), vec![(5, 5)], "{written}");
     }
 }
 
@@ -151,10 +95,7 @@ fn sqlite_quoted_integer_primary_key_keeps_other_unique_indexes() {
             .unwrap();
     }
 
-    assert_eq!(
-        read_rowid_pair(&path),
-        vec![vec![Value::from_i64(5), Value::from_i64(5)]]
-    );
+    assert_eq!(read_rowid_pair(&path), vec![(5, 5)]);
 }
 
 #[test]
@@ -173,25 +114,25 @@ fn legacy_integer_primary_key_all_quoting_styles_keeps_stored_value() {
                 .unwrap();
             sqlite.execute_batch("PRAGMA schema_version = 2;").unwrap();
         }
-        assert_eq!(
-            read_rowid_pair(&path),
-            vec![vec![Value::from_i64(5), Value::from_i64(7)]],
-            "{written}"
-        );
+        assert_eq!(read_rowid_pair(&path), vec![(5, 7)], "{written}");
     }
 }
 
 #[test]
-fn legacy_quoted_integer_primary_key_with_autoindex_keeps_stored_value() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("legacy-quoted-integer.db");
-    {
-        let sqlite = rusqlite::Connection::open(&path).unwrap();
-        sqlite
+fn legacy_quoted_integer_primary_key_survives_incremental_ddl() {
+    for ddl in [
+        "CREATE TABLE u(x)",
+        "CREATE INDEX t_b ON t(b)",
+        "CREATE VIEW v AS SELECT a FROM t",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-ddl.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
             .execute_batch(
                 r#"CREATE TABLE t(a INT PRIMARY KEY, b);
-                   INSERT INTO t VALUES(5, 1);
-                   UPDATE t SET rowid = 7;
+                   INSERT INTO t VALUES(5, 1), (7, 2);
                    PRAGMA writable_schema = ON;
                    UPDATE sqlite_schema
                    SET sql = 'CREATE TABLE t(a "INTEGER" PRIMARY KEY, b)'
@@ -199,10 +140,19 @@ fn legacy_quoted_integer_primary_key_with_autoindex_keeps_stored_value() {
                    PRAGMA schema_version = 2;"#,
             )
             .unwrap();
-    }
+        {
+            let db = TempDatabase::new_with_existent(&path);
+            let conn = db.connect_limbo();
+            conn.execute(ddl).unwrap();
 
-    assert_eq!(
-        read_rowid_pair(&path),
-        vec![vec![Value::from_i64(5), Value::from_i64(7)]]
-    );
+            let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, rowid FROM t ORDER BY rowid");
+            assert_eq!(rows, vec![(5, 1), (7, 2)], "{ddl}");
+            conn.execute("INSERT INTO t VALUES(9, 3)").unwrap();
+            let inserted: Vec<(i64, i64)> = conn.exec_rows("SELECT a, rowid FROM t WHERE a = 9");
+            assert_eq!(inserted, vec![(9, 3)], "{ddl}");
+        }
+        let db = TempDatabase::new_with_existent(&path);
+        let integrity: Vec<(String,)> = db.connect_limbo().exec_rows("PRAGMA integrity_check");
+        assert_eq!(integrity, vec![("ok".to_owned(),)], "{ddl}");
+    }
 }
