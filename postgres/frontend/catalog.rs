@@ -1128,18 +1128,24 @@ impl DialectChecks for PostgresDialect {
                 if child_namespace == namespace && btree.name.is(table) {
                     continue;
                 }
-                if removed_together.as_deref().is_some_and(|tables| {
-                    tables
-                        .iter()
-                        .any(|(ns, name)| *ns == child_namespace && btree.name.is(name))
-                }) {
+                let mut keys = btree
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk.parent_namespace == namespace && fk.parent_table.is(table))
+                    .peekable();
+                // Only a table with a key on `table` is looked up in
+                // `removed_together`, so a removal of R tables does not cost
+                // R lookups for each table of the schema.
+                if keys.peek().is_none()
+                    || removed_together.as_deref().is_some_and(|tables| {
+                        tables
+                            .iter()
+                            .any(|(ns, name)| *ns == child_namespace && btree.name.is(name))
+                    })
+                {
                     continue;
                 }
-                for fk in &btree.foreign_keys {
-                    if fk.parent_namespace == namespace && fk.parent_table.is(table) {
-                        referencing.push((child_namespace, btree.as_ref(), fk.as_ref()));
-                    }
-                }
+                referencing.extend(keys.map(|fk| (child_namespace, btree.as_ref(), fk.as_ref())));
             }
         }
         if referencing.is_empty() {
