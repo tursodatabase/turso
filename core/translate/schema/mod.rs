@@ -2508,9 +2508,7 @@ pub fn translate_drop_table(
         )
     }) {
         Ok(()) => {}
-        Err(LimboError::DependentObjects(refusal)) if !dependents.is_empty() => {
-            dependents.extend(refusal.dependents);
-        }
+        Err(LimboError::DependentObjects(refusal)) => dependents.extend(refusal.dependents),
         Err(err) => return Err(err),
     }
     if !dependents.is_empty() {
