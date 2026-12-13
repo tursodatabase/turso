@@ -1,6 +1,6 @@
 // Translated from PostgreSQL 18.6, src/backend/parser/parse_func.c. See licenses/postgres-license.md.
 
-use super::candidates::{funcname_get_candidates, FuncCandidate};
+use super::candidates::{funcname_get_candidates, FuncCandidate, FunctionName};
 use super::catalog::{
     get_base_type, get_type_category_preferred, is_complex, is_polymorphic_type,
     typeid_type_is_composite, Catalog, INTERNALOID, INVALID_OID, RECORDOID, TYPCATEGORY_INVALID,
@@ -40,7 +40,7 @@ pub struct FuncDetail {
 
 pub fn parse_func_or_column(
     catalog: &dyn Catalog,
-    funcname: &str,
+    funcname: FunctionName<'_>,
     fargs: &[ArgType],
 ) -> Result<Result<ResolvedCall, ResolveError>, Reason> {
     if fargs.len() > FUNC_MAX_ARGS {
@@ -64,7 +64,7 @@ pub fn parse_func_or_column(
         FuncDetailCode::Multiple => {
             return Ok(Err(function_is_not_unique(&func_signature_string(
                 catalog,
-                funcname,
+                funcname.name,
                 &actual_arg_types,
             ))));
         }
@@ -74,7 +74,7 @@ pub fn parse_func_or_column(
             }
             return Ok(Err(function_does_not_exist(&func_signature_string(
                 catalog,
-                funcname,
+                funcname.name,
                 &actual_arg_types,
             ))));
         }
@@ -132,7 +132,11 @@ pub enum CallResult {
 /// for a function, an aggregate or a window function. `None` when no row is
 /// picked, or the result type is polymorphic, except for an aggregate (see
 /// `CallResult::Argument`), or `internal`.
-pub fn call_result(catalog: &dyn Catalog, funcname: &str, fargs: &[ArgType]) -> Option<CallResult> {
+pub fn call_result(
+    catalog: &dyn Catalog,
+    funcname: FunctionName<'_>,
+    fargs: &[ArgType],
+) -> Option<CallResult> {
     let argtypes = actual_types(fargs);
     let detail = func_get_detail(catalog, funcname, &argtypes).ok()?;
     match detail.code {
@@ -165,7 +169,7 @@ fn actual_types(fargs: &[ArgType]) -> Vec<i64> {
 
 pub fn func_get_detail(
     catalog: &dyn Catalog,
-    funcname: &str,
+    funcname: FunctionName<'_>,
     argtypes: &[i64],
 ) -> Result<FuncDetail, Reason> {
     let nargs = argtypes.len();
@@ -186,7 +190,7 @@ pub fn func_get_detail(
 
     if best_candidate.is_none() {
         if nargs == 1 {
-            if let Some(target_type) = func_name_as_type(catalog, funcname)? {
+            if let Some(target_type) = func_name_as_type(catalog, funcname.name)? {
                 let source_type = argtypes[0];
 
                 let iscoercion = if source_type == UNKNOWNOID {
@@ -244,7 +248,7 @@ pub fn func_get_detail(
     }
 
     let pform = catalog
-        .pg_proc(funcname)
+        .pg_proc(funcname.name)
         .into_iter()
         .find(|pform| pform.oid == best_candidate.oid)
         .unwrap_or_else(|| panic!("cache lookup failed for function {}", best_candidate.oid));

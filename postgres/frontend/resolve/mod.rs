@@ -22,7 +22,7 @@ mod tests {
     const UUID: i64 = 2950;
 
     fn resolve(name: &str, arguments: &[ArgType]) -> Resolution {
-        resolve_function(&PgCatalog, name, arguments)
+        resolve_function(&PgCatalog, FunctionName::built_in(name), arguments)
     }
 
     fn proname(oid: i64) -> &'static str {
@@ -40,11 +40,14 @@ mod tests {
 
     #[test]
     fn the_result_type_of_a_call_is_the_prorettype_of_its_row() {
-        let result =
-            |name: &str, args: &[ArgType]| match resolve_call_result(&PgCatalog, name, args) {
-                Some(CallResult::Type(oid)) => Some(oid),
-                _ => None,
-            };
+        let result = |name: &str, args: &[ArgType]| match resolve_call_result(
+            &PgCatalog,
+            FunctionName::built_in(name),
+            args,
+        ) {
+            Some(CallResult::Type(oid)) => Some(oid),
+            _ => None,
+        };
         let (int8, numeric, float8) = (20, 1700, 701);
         assert_eq!(result("count", &[]), Some(int8));
         assert_eq!(result("count", &[ArgType::Known(INT4)]), Some(int8));
@@ -126,7 +129,9 @@ mod tests {
     #[test]
     fn the_result_of_an_aggregate_over_anyelement_is_the_type_of_its_argument() {
         const FLOAT8: i64 = 701;
-        let result = |name: &str, args: &[ArgType]| resolve_call_result(&PgCatalog, name, args);
+        let result = |name: &str, args: &[ArgType]| {
+            resolve_call_result(&PgCatalog, FunctionName::built_in(name), args)
+        };
         for argument in [DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL, INT4] {
             assert_eq!(
                 result(

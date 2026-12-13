@@ -34,7 +34,11 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
             None => return Err(no_function()),
         }
     }
-    let call = match resolve_function(&PgCatalog, name, &argument_types) {
+    let call = match resolve_function(
+        &PgCatalog,
+        crate::resolve::FunctionName::built_in(name),
+        &argument_types,
+    ) {
         Resolution::Resolved(call) => call,
         Resolution::Unsupported(reason) => {
             return Err(not_supported(format!(
@@ -79,7 +83,11 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
 /// subquery or a column of a table that is not STRICT, fails here, and an
 /// engine type is read as the PostgreSQL type it most often stands for. Typing
 /// every value removes both.
-fn argument_type(name: &str, index: usize, argument: &OperandType) -> Result<Option<ArgType>> {
+pub(crate) fn argument_type(
+    name: &str,
+    index: usize,
+    argument: &OperandType,
+) -> Result<Option<ArgType>> {
     let (oid, array_dimensions) = match argument {
         OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Null => {
             return Ok(Some(ArgType::Unknown))
