@@ -2,9 +2,8 @@
 
 use super::candidates::{funcname_get_candidates, FuncCandidate, FunctionName};
 use super::catalog::{
-    get_base_type, get_type_category_preferred, is_complex, is_polymorphic_type,
-    typeid_type_is_composite, Catalog, INTERNALOID, INVALID_OID, RECORDOID, TYPCATEGORY_INVALID,
-    TYPCATEGORY_STRING, UNKNOWNOID,
+    get_base_type, get_type_category_preferred, is_complex, is_polymorphic_type, Catalog,
+    INTERNALOID, INVALID_OID, RECORDOID, TYPCATEGORY_INVALID, TYPCATEGORY_STRING, UNKNOWNOID,
 };
 use super::coerce::{
     can_coerce_type, coerce_type, find_coercion_pathway, is_element_polymorphic_type,
@@ -510,7 +509,7 @@ fn func_name_as_type(catalog: &dyn Catalog, funcname: &str) -> Result<Option<i64
         return Ok(None);
     };
 
-    if typeid_type_is_composite(catalog, typid)? {
+    if is_complex(catalog, typid)? {
         return Ok(None);
     }
 
