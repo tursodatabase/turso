@@ -43,6 +43,9 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
         }
         Resolution::Error(error) => return Err(resolve_error(&error)),
     };
+    if call.variadic.is_some() {
+        return Err(not_supported(format!("{name}() with a variadic parameter")));
+    }
     let row = PROCS
         .iter()
         .find(|row| row.oid == call.oid)
@@ -122,7 +125,7 @@ fn cast_type(oid: i64) -> Option<ast::Type> {
     })
 }
 
-fn resolve_error(error: &ResolveError) -> LimboError {
+pub(crate) fn resolve_error(error: &ResolveError) -> LimboError {
     match error.hint() {
         Some(hint) => sqlstate_error_with_hint(error.sqlstate(), error.message(), hint),
         None => sqlstate_error(error.sqlstate(), error.message(), None),

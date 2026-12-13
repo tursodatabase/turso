@@ -135,7 +135,11 @@ pub(crate) fn choose_function(
     windowed: bool,
     args: &dyn Fn() -> Vec<OperandType>,
 ) -> Result<FunctionChoice> {
-    let name = name.to_ascii_lowercase();
+    let name = match name {
+        turso_pg_parser::functions::GREATEST_FUNCTION => "greatest".to_string(),
+        turso_pg_parser::functions::LEAST_FUNCTION => "least".to_string(),
+        other => other.to_ascii_lowercase(),
+    };
     if name == NUMERIC_SUM || name == NUMERIC_AVG {
         return Ok(cast_result("numeric"));
     }
@@ -245,8 +249,6 @@ pub(crate) fn choose_function(
             FunctionChoice::LeftToTheEngine => aggregate_of_floats(args, Some("float8")),
             chosen => chosen,
         },
-        // The translator writes `greatest` and `least` as the `max` and `min` of several
-        // arguments.
         // The translator writes ARRAY[...] as a call of `array`.
         "array" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" if args.len() > 1 => common_type_choice(&name, args)?,

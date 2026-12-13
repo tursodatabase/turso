@@ -308,6 +308,16 @@ fails undoes its own changes.
 
 ## Data Types, Functions, & Operators
 
+A call of a function that `pg_proc` has, and that no row of it takes, fails with
+42883 while the call is analyzed, as in PostgreSQL: `abs('1 day'::interval)`,
+`upper(timestamptz_column)`, `concat_ws(uuid_column, 'x')` and
+`format(jsonb_column, 1)`. The typer judges a call when it types every argument:
+a column, a number, a string literal, a boolean, or a cast of one of them. A call
+with an argument that it cannot type, such as the result of another function or
+an `ARRAY[...]`, and a call of a function that `pg_proc` does not have, run as the
+engine runs them (see `FIXME(pg-proc-only)`). `GREATEST` and `LEAST` are not
+calls of a function, and `max(a, b)` fails with 42883.
+
 Type mapping: serial, smallserial and bigserial (and serial2/4/8) become
 `int4`, `smallint` and `bigint` with `NOT NULL DEFAULT nextval(...)` and an
 implicit sequence named `<table>_<column>_seq`, or, when a relation of the

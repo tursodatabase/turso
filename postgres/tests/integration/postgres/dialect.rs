@@ -3951,14 +3951,14 @@ fn test_postgres_update_with_alias(db: TempDatabase) {
 fn test_postgres_booleq_boolne(db: TempDatabase) {
     let conn = db.connect_postgres();
 
-    conn.execute("CREATE TABLE booltbl (f1 INTEGER)").unwrap();
-    conn.execute("INSERT INTO booltbl VALUES (1)").unwrap();
-    conn.execute("INSERT INTO booltbl VALUES (0)").unwrap();
-    conn.execute("INSERT INTO booltbl VALUES (1)").unwrap();
+    conn.execute("CREATE TABLE booltbl (f1 BOOLEAN)").unwrap();
+    conn.execute("INSERT INTO booltbl VALUES (true)").unwrap();
+    conn.execute("INSERT INTO booltbl VALUES (false)").unwrap();
+    conn.execute("INSERT INTO booltbl VALUES (true)").unwrap();
 
-    // booleq: select rows where f1 equals 0 (false)
+    // booleq: select rows where f1 equals false
     let mut rows = conn
-        .query("SELECT f1 FROM booltbl WHERE booleq(0, f1)")
+        .query("SELECT f1 FROM booltbl WHERE booleq(false, f1)")
         .unwrap()
         .unwrap();
     let StepResult::Row = rows.step().unwrap() else {
@@ -3970,9 +3970,9 @@ fn test_postgres_booleq_boolne(db: TempDatabase) {
     };
     drop(rows);
 
-    // boolne: select rows where f1 is not equal to 0
+    // boolne: select rows where f1 is not equal to false
     let mut rows = conn
-        .query("SELECT f1 FROM booltbl WHERE boolne(f1, 0)")
+        .query("SELECT f1 FROM booltbl WHERE boolne(f1, false)")
         .unwrap()
         .unwrap();
     let StepResult::Row = rows.step().unwrap() else {

@@ -26,6 +26,7 @@ pub const ANYCOMPATIBLERANGEOID: i64 = 5080;
 pub const TYPCATEGORY_INVALID: char = '\0';
 pub const TYPCATEGORY_STRING: char = 'S';
 
+#[turso_macros::delegatable(module = crate::resolve::catalog)]
 pub trait Catalog {
     fn pg_type(&self, oid: i64) -> Option<TypeRow>;
 

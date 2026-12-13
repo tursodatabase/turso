@@ -374,6 +374,30 @@ impl Dialect for PostgresDialect {
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        // FIXME(pg-minmax-expr): GREATEST and LEAST are the nodes MinMaxExpr in
+        // PostgreSQL. The translator writes them as calls of two names that
+        // PostgreSQL does not have, and the engine runs them as its scalar max
+        // and min, which order the values of a registered type as the type
+        // orders them. A node of its own replaces this.
+        if arg_count > 0 {
+            match name {
+                turso_pg_parser::functions::GREATEST_FUNCTION => {
+                    return Ok(Some(Func::Scalar(ScalarFunc::Max)))
+                }
+                turso_pg_parser::functions::LEAST_FUNCTION => {
+                    return Ok(Some(Func::Scalar(ScalarFunc::Min)))
+                }
+                _ => {}
+            }
+        }
+        // FIXME(pg-proc-only): `position(needle IN haystack)` is the call of
+        // `position` with the haystack first, which has the rows textpos,
+        // byteapos and bitposition in pg_proc. The engine runs it as its
+        // `strpos`, which finds a needle in text and in bytes. The rows
+        // replace this.
+        if name == "position" && arg_count == 2 {
+            return turso_core::dialect::resolve_builtin_function("strpos", arg_count);
+        }
         // FIXME(pg-proc-only): Do not use this. The last line of this function
         // runs a SQLite function for any name that no row of `PROCS` has, on the
         // stored form of the arguments, which has another meaning in
@@ -6040,18 +6064,7 @@ fn render_expr(conn: &Connection, expr: &ast::Expr) -> String {
                 *word = keyword.as_str().to_string();
             }
         }
-        if let ast::Expr::FunctionCall { name, args, .. } = expr {
-            if args.len() > 1 {
-                let pg_name = match name.as_str().to_ascii_uppercase().as_str() {
-                    "MAX" => Some("greatest"),
-                    "MIN" => Some("least"),
-                    _ => None,
-                };
-                if let Some(pg_name) = pg_name {
-                    *name = ast::Name::from_string(pg_name);
-                }
-            }
-        }
+        name_min_max_call(expr);
         Ok(WalkControl::Continue)
     })
     .expect("rewriting keywords, functions and collations does not fail");
@@ -6298,9 +6311,30 @@ impl CatalogIndex {
     /// this index, as pg_get_expr prints it. An expression that the printer
     /// cannot print in that form is shown as the engine prints it.
     fn expression_text(&self, conn: &Connection, expression: &ast::Expr) -> String {
-        crate::deparse::condition_text(conn, expression, &self.table)
-            .unwrap_or_else(|| crate::deparse::name_reg_constants(conn, expression).to_string())
+        crate::deparse::condition_text(conn, expression, &self.table).unwrap_or_else(|| {
+            let mut expression = crate::deparse::name_reg_constants(conn, expression);
+            walk_expr_mut(&mut expression, &mut |node| {
+                name_min_max_call(node);
+                Ok(WalkControl::Continue)
+            })
+            .expect("naming GREATEST and LEAST does not fail");
+            expression.to_string()
+        })
     }
+}
+
+/// Gives the call that the translator wrote for `GREATEST` or `LEAST` the name
+/// that PostgreSQL prints.
+fn name_min_max_call(expr: &mut ast::Expr) {
+    let ast::Expr::FunctionCall { name, .. } = expr else {
+        return;
+    };
+    let pg_name = match name.as_str() {
+        turso_pg_parser::functions::GREATEST_FUNCTION => "greatest",
+        turso_pg_parser::functions::LEAST_FUNCTION => "least",
+        _ => return,
+    };
+    *name = ast::Name::from_string(pg_name);
 }
 
 /// PostgreSQL's text of what `expression` stands for: the expressions of an
