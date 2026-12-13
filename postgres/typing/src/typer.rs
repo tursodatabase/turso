@@ -231,7 +231,7 @@ impl Typer<'_> {
         for arg in args {
             types.push(self.argument_type(arg)?);
         }
-        match resolve::resolve_function(resolver, name, &types) {
+        match resolve::resolve_function(resolver, resolve::FunctionName::built_in(name), &types) {
             Resolution::Error(error) => Err(Error::Rejected(error)),
             Resolution::Resolved(_) | Resolution::Unsupported(_) => Ok(()),
         }

@@ -4,6 +4,7 @@ use super::Reason;
 use crate::Coercion;
 
 pub const INVALID_OID: i64 = 0;
+pub const PG_CATALOG_NAMESPACE: i64 = 11;
 pub const INT2VECTOROID: i64 = 22;
 pub const OIDVECTOROID: i64 = 30;
 pub const UNKNOWNOID: i64 = 705;

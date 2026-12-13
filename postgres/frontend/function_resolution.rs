@@ -34,7 +34,11 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
             None => return Err(no_function()),
         }
     }
-    let call = match resolve_function(&PgCatalog, name, &argument_types) {
+    let call = match resolve_function(
+        &PgCatalog,
+        crate::resolve::FunctionName::built_in(name),
+        &argument_types,
+    ) {
         Resolution::Resolved(call) => call,
         Resolution::Unsupported(reason) => {
             return Err(not_supported(format!(
