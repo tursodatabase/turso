@@ -102,7 +102,7 @@ impl From<u8> for DropBehavior {
 pub struct Transaction<'conn> {
     conn: &'conn Connection,
     drop_behavior: DropBehavior,
-    generation: u64,
+    begins: u64,
     in_progress: bool,
 }
 
@@ -130,14 +130,14 @@ impl Transaction<'_> {
         conn: &Connection,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        conn.transaction_control(behavior.begin_sql(), None)
-            .await
-            .map(move |generation| Transaction {
-                generation,
-                conn,
-                drop_behavior: DropBehavior::Rollback,
-                in_progress: true,
-            })
+        conn.transaction_control(behavior.begin_sql(), None).await?;
+        let begins = conn.note_transaction_begin();
+        Ok(Transaction {
+            begins,
+            conn,
+            drop_behavior: DropBehavior::Rollback,
+            in_progress: true,
+        })
     }
 
     // Use the Connection to Prepare a statement.
@@ -171,8 +171,12 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _commit(&mut self) -> Result<()> {
+        // SQL on the connection can end this transaction and start another one.
+        // Commit what is open, as SQL and rusqlite do, but never a transaction
+        // that another live handle started.
+        let target = self.conn.transaction_target(self.begins)?;
         self.conn
-            .transaction_control("COMMIT", Some(self.generation))
+            .transaction_control("COMMIT", Some(target))
             .await?;
         self.in_progress = false;
         Ok(())
@@ -186,8 +190,9 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _rollback(&mut self) -> Result<()> {
+        let target = self.conn.transaction_target(self.begins)?;
         self.conn
-            .transaction_control("ROLLBACK", Some(self.generation))
+            .transaction_control("ROLLBACK", Some(target))
             .await?;
         self.in_progress = false;
         Ok(())
@@ -238,7 +243,7 @@ impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if self.in_progress {
             self.conn
-                .defer_transaction(self.generation, self.drop_behavior());
+                .defer_transaction(self.begins, self.drop_behavior());
         }
     }
 }

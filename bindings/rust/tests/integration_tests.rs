@@ -1124,8 +1124,8 @@ async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Resul
     for commit in [true, false] {
         let old = conn.transaction().await?;
         old.execute("ROLLBACK", ()).await?;
-        other.execute("BEGIN", ()).await?;
-        other.execute("INSERT INTO t VALUES (2)", ()).await?;
+        let active = other.transaction().await?;
+        active.execute("INSERT INTO t VALUES (2)", ()).await?;
         let result = if commit {
             old.commit().await
         } else {
@@ -1136,7 +1136,7 @@ async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Resul
             matches!(&error, Error::Misuse(msg) if msg == "transaction is no longer active"),
             "{error}"
         );
-        other.execute("COMMIT", ()).await?;
+        active.commit().await?;
     }
     let row = db
         .connect()?
@@ -1145,6 +1145,59 @@ async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Resul
         .query_row(())
         .await?;
     assert_eq!(row.get::<i64>(0)?, 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_commit_and_rollback_after_own_sql_restarts_transaction() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
+    let observer = db.connect()?;
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    let mut count = observer.prepare("SELECT count(*) FROM t").await?;
+
+    for commit in [true, false] {
+        let tx = conn.transaction().await?;
+        tx.execute("ROLLBACK", ()).await?;
+        tx.execute("BEGIN", ()).await?;
+        tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+        if commit {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        // The transaction is finished, so the connection is back in autocommit
+        // mode and another connection can write.
+        assert!(conn.is_autocommit()?);
+        let expected = i64::from(commit);
+        assert_eq!(count.query_row(()).await?.get::<i64>(0)?, expected);
+        assert_eq!(
+            observer.execute("DELETE FROM t", ()).await?,
+            expected as u64
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_drop_rolls_back_transaction_started_by_own_sql() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+
+    let tx = conn.transaction().await?;
+    tx.execute("ROLLBACK", ()).await?;
+    tx.execute("BEGIN", ()).await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    drop(tx);
+
+    conn.execute("INSERT INTO t VALUES (2)", ()).await?;
+    let count = conn
+        .prepare("SELECT count(*) FROM t")
+        .await?
+        .query_row(())
+        .await?;
+    assert_eq!(count.get::<i64>(0)?, 1);
     Ok(())
 }
 

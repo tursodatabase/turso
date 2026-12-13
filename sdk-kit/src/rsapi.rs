@@ -1667,9 +1667,10 @@ impl TursoStatement {
         self.with_step_guard(|stmt| step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref()))
     }
 
-    /// Step BEGIN, COMMIT or ROLLBACK on behalf of an owning transaction handle.
-    /// Capture and check its generation under the same guard as the SQL step,
-    /// so a clone cannot change the active transaction between the two.
+    /// Step BEGIN, COMMIT or ROLLBACK on behalf of a transaction handle.
+    /// The handle passes the generation of the transaction that it observed,
+    /// and the check runs under the same guard as the step, so a clone cannot
+    /// change the active transaction between the two.
     pub fn step_transaction_control(
         &mut self,
         owner: Option<u64>,

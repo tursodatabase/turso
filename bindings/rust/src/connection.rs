@@ -37,6 +37,18 @@ pub(crate) struct ConnectionOperationGuard {
     operation: Operation,
 }
 
+/// The transaction state that the clones of one connection share.
+#[derive(Default)]
+struct TransactionState {
+    /// The action to apply for a dropped `Transaction`, with the generation of
+    /// the transaction that is open when the handle drops.
+    pending: Option<(u64, DropBehavior)>,
+    /// Counts the transactions that `Transaction` handles started. A handle
+    /// stops acting on its transaction when another handle starts one, because
+    /// a `BEGIN` succeeds only after the first transaction ended.
+    begins: u64,
+}
+
 // A database connection.
 pub struct Connection {
     /// Inner is an Option so that when a Connection is dropped we can take the inner
@@ -45,9 +57,10 @@ pub struct Connection {
     /// inner connection has been recyled into the connection pool
     inner: Option<Arc<turso_sdk_kit::rsapi::TursoConnection>>,
     pub(crate) transaction_behavior: TransactionBehavior,
-    // The transaction generation prevents an old Rust handle from acting on a
-    // later BEGIN issued through SQL or a clone of this connection.
-    dangling_tx: Arc<Mutex<Option<(u64, DropBehavior)>>>,
+    /// The pending cleanup of a dropped `Transaction` and the generation of the
+    /// transaction that a live handle started. Clones share this state because
+    /// they all use the same inner connection.
+    transaction_state: Arc<Mutex<TransactionState>>,
     pub(crate) extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
     operation_gate: Arc<ConnectionOperationGate>,
 }
@@ -59,7 +72,7 @@ impl Clone for Connection {
         Self {
             inner: self.inner.clone(),
             transaction_behavior: self.transaction_behavior,
-            dangling_tx: self.dangling_tx.clone(),
+            transaction_state: self.transaction_state.clone(),
             extra_io: self.extra_io.clone(),
             operation_gate: self.operation_gate.clone(),
         }
@@ -75,7 +88,7 @@ impl Connection {
         let connection = Connection {
             inner: Some(conn),
             transaction_behavior: TransactionBehavior::Deferred,
-            dangling_tx: Arc::new(Mutex::new(None)),
+            transaction_state: Arc::new(Mutex::new(TransactionState::default())),
             extra_io,
             operation_gate: Arc::new(ConnectionOperationGate::new()),
         };
@@ -95,16 +108,50 @@ impl Connection {
         self.inner
             .as_ref()
             .is_some_and(|conn| !conn.get_auto_commit())
-            && self.dangling_tx.lock().unwrap().is_some()
+            && self.transaction_state.lock().unwrap().pending.is_some()
     }
 
-    pub(crate) fn defer_transaction(&self, generation: u64, behavior: DropBehavior) {
-        let mut pending = self.dangling_tx.lock().unwrap();
-        if self.inner.as_ref().is_some_and(|conn| {
-            !conn.get_auto_commit() && conn.explicit_transaction_generation() == generation
-        }) {
-            *pending = (behavior != DropBehavior::Ignore).then_some((generation, behavior));
+    /// Record that a `Transaction` handle started a transaction and return the
+    /// number of that begin.
+    pub(crate) fn note_transaction_begin(&self) -> u64 {
+        let mut state = self.transaction_state.lock().unwrap();
+        state.begins += 1;
+        state.begins
+    }
+
+    /// The generation of the transaction that a handle may commit or roll
+    /// back. SQL on the connection can end the handle's transaction and start
+    /// another one; the handle acts on that one, as SQL and rusqlite do, but
+    /// not after another handle started a transaction.
+    pub(crate) fn transaction_target(&self, begins: u64) -> Result<u64> {
+        let state = self.transaction_state.lock().unwrap();
+        if state.begins != begins {
+            return Err(Error::Misuse("transaction is no longer active".to_string()));
         }
+        Ok(self
+            .get_inner_connection()?
+            .explicit_transaction_generation())
+    }
+
+    /// Store the cleanup of a dropped `Transaction` handle. A transaction that
+    /// another handle started after this one stays untouched.
+    pub(crate) fn defer_transaction(&self, begins: u64, behavior: DropBehavior) {
+        let mut state = self.transaction_state.lock().unwrap();
+        let Some(conn) = self.inner.as_ref() else {
+            return;
+        };
+        // The engine already ended the transaction, so there is nothing to
+        // clean up. A stored ROLLBACK would fail on every later call.
+        if conn.get_auto_commit() {
+            return;
+        }
+        if state.begins != begins {
+            return;
+        }
+        // Clean up the transaction that is open now. SQL can have ended the
+        // handle's transaction and started another one.
+        state.pending = (behavior != DropBehavior::Ignore)
+            .then_some((conn.explicit_transaction_generation(), behavior));
     }
 
     pub(crate) async fn transaction_control(&self, sql: &str, owner: Option<u64>) -> Result<u64> {
@@ -422,7 +469,8 @@ impl Connection {
     }
 
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
-        let Some((generation, mut behavior)) = *self.dangling_tx.lock().unwrap() else {
+        let Some((generation, mut behavior)) = self.transaction_state.lock().unwrap().pending
+        else {
             return Ok(());
         };
         let conn = self.get_inner_connection()?;
@@ -443,20 +491,20 @@ impl Connection {
                 {
                     // This transaction cannot commit. Record the rollback before
                     // polling it so another call can finish it after cancellation.
-                    let mut current = self.dangling_tx.lock().unwrap();
-                    if *current != Some((generation, behavior)) {
+                    let mut current = self.transaction_state.lock().unwrap();
+                    if current.pending != Some((generation, behavior)) {
                         return Err(error);
                     }
                     behavior = DropBehavior::Rollback;
-                    *current = Some((generation, behavior));
+                    current.pending = Some((generation, behavior));
                     commit_error = Some(error);
                 }
                 Err(error) => return Err(commit_error.unwrap_or(error)),
             }
         }
-        let mut current = self.dangling_tx.lock().unwrap();
-        if *current == Some((generation, behavior)) {
-            *current = None;
+        let mut current = self.transaction_state.lock().unwrap();
+        if current.pending == Some((generation, behavior)) {
+            current.pending = None;
         }
         commit_error.map_or(Ok(()), Err)
     }
