@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
@@ -8,6 +8,8 @@ use crate::alloc::TursoIteratorExt;
 use crate::function::Func;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Schema;
+use crate::security::permission::{Action, Object, PermissionDenied};
+use crate::security::roles::RoleId;
 use crate::sync::Arc;
 use crate::util::normalize_ident;
 use crate::{AggregateClause, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
@@ -46,6 +48,11 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: Vec<NamespaceRef>,
+    /// The role that needs USAGE on a namespace of the main database to look
+    /// an object up in it, or None when no role does: the statement is the
+    /// engine's, or its role is a superuser. See
+    /// [`CatalogContext::limit_to_usable_namespaces`].
+    usage_role: Cell<Option<RoleId>>,
 }
 
 /// How deep an expression may be after the calls of SQL functions in it
@@ -129,7 +136,60 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(None),
             has_temp_schema,
             search_order: qualifiers.search_order_targets(search_path),
+            usage_role: Cell::new(None),
         }
+    }
+
+    /// Makes the lookups of the statement need USAGE of `role` on the
+    /// namespaces of the main database, as in PostgreSQL: a name without a
+    /// qualifier is not looked up in a namespace without it, so the search
+    /// order leaves those out, and a name qualified with one fails with
+    /// `permission denied` (see [`CatalogContext::check_namespace_usage`]).
+    pub(crate) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
+        let (schema, dialect) = (self.schema, self.dialect.clone());
+        self.search_order
+            .retain(|&namespace| role_may_use_namespace(&*dialect, schema, namespace, role));
+        self.usage_role.set(Some(role));
+    }
+
+    /// Runs `f` with no USAGE checks, for an expression of a definition that
+    /// is stored. PostgreSQL keeps the objects that such a definition names,
+    /// so using it needs no USAGE on their namespaces.
+    pub(crate) fn without_usage_checks<T>(&self, f: impl FnOnce() -> T) -> T {
+        let role = self.usage_role.replace(None);
+        let result = f();
+        self.usage_role.set(role);
+        result
+    }
+
+    /// The role whose USAGE on a namespace a lookup needs, None for none.
+    /// Replaced while the statement compiles something as the superuser.
+    pub(crate) fn replace_usage_role(&self, role: Option<RoleId>) -> Option<RoleId> {
+        self.usage_role.replace(role)
+    }
+
+    /// The role whose USAGE on a namespace a name that the statement writes
+    /// needs, or None when no role needs it. As in PostgreSQL, a definition
+    /// that is stored, such as the body of a view, needs none: it was checked
+    /// when it was created, and PostgreSQL keeps the objects it names rather
+    /// than their names.
+    pub(crate) fn lookup_usage_role(&self) -> Option<RoleId> {
+        self.usage_role
+            .get()
+            .filter(|_| self.database_scope.borrow().is_none())
+    }
+
+    /// Fails with `permission denied for schema` when the statement looks an
+    /// object up in `namespace`, which a qualifier `name` names, and its role
+    /// lacks USAGE on it.
+    pub(crate) fn check_namespace_usage(&self, namespace: NamespaceRef, name: &str) -> Result<()> {
+        let Some(role) = self.lookup_usage_role() else {
+            return Ok(());
+        };
+        if role_may_use_namespace(&*self.dialect, self.schema, namespace, role) {
+            return Ok(());
+        }
+        Err(namespace_usage_denied(name))
     }
 
     pub(crate) fn fork(&self) -> Self {
@@ -146,6 +206,7 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(self.database_scope.borrow().clone()),
             has_temp_schema: self.has_temp_schema,
             search_order: self.search_order.clone(),
+            usage_role: Cell::new(self.usage_role.get()),
         }
     }
 
@@ -244,10 +305,20 @@ impl<'a> CatalogContext<'a> {
         args: &[Box<ast::Expr>],
         clauses: AggregateClauses,
         depth: usize,
+        written: WrittenCall,
     ) -> Result<Option<ast::Expr>> {
         let mut added = 0;
-        let Some(mut inlined) =
-            self.inline_one_function_call(name, args, clauses, name, depth, &mut added)?
+        let usage_role = match written {
+            WrittenCall::ByStatement => self.lookup_usage_role(),
+            WrittenCall::InDefinition => None,
+        };
+        let Some(mut inlined) = self.inline_one_function_call(
+            name,
+            args,
+            clauses,
+            (name, depth, usage_role),
+            &mut added,
+        )?
         else {
             return Ok(None);
         };
@@ -286,9 +357,18 @@ impl<'a> CatalogContext<'a> {
         } = &*expr
         {
             let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-            if let Some(inlined) =
-                self.inline_one_function_call(name.as_str(), args, clauses, called, depth, added)?
-            {
+            // As in PostgreSQL, the body of an SQL function is read again
+            // for each call, so its calls need USAGE of the role of the
+            // statement, also when the call of the function itself is in a
+            // stored definition, such as a default.
+            let usage_role = self.usage_role.get();
+            if let Some(inlined) = self.inline_one_function_call(
+                name.as_str(),
+                args,
+                clauses,
+                (called, depth, usage_role),
+                added,
+            )? {
                 *expr = ast::Expr::Parenthesized(vec![Box::new(inlined)]);
             }
         }
@@ -311,14 +391,14 @@ impl<'a> CatalogContext<'a> {
     /// as the dialect wrote them. None when the call is not of an SQL
     /// function. The call is a part of the expression that takes the place
     /// of a call of function `called`, `depth` levels below that call, and
-    /// `added` counts the expressions that inlining has added for it.
+    /// `added` counts the expressions that inlining has added for it. The
+    /// call needs USAGE of `usage_role` on the namespace of its name.
     fn inline_one_function_call(
         &self,
         name: &str,
         args: &[Box<ast::Expr>],
         clauses: AggregateClauses,
-        called: &str,
-        depth: usize,
+        (called, depth, usage_role): (&str, usize, Option<RoleId>),
         added: &mut usize,
     ) -> Result<Option<ast::Expr>> {
         // The sort terms of WITHIN GROUP are arguments of the function too:
@@ -329,15 +409,19 @@ impl<'a> CatalogContext<'a> {
         // each argument only.
         if clauses.within_group > 0
             && self
-                .resolve_sql_function(name, args.len() + clauses.within_group)?
+                .resolve_sql_function_as(name, args.len() + clauses.within_group, usage_role)?
                 .is_none()
         {
-            if self.resolve_sql_function(name, args.len())?.is_some() {
+            if self
+                .resolve_sql_function_as(name, args.len(), usage_role)?
+                .is_some()
+            {
                 crate::bail_parse_error!("no such function: {name}");
             }
             return Ok(None);
         }
-        let Some(function) = self.resolve_sql_function(name, args.len() + clauses.within_group)?
+        let Some(function) =
+            self.resolve_sql_function_as(name, args.len() + clauses.within_group, usage_role)?
         else {
             return Ok(None);
         };
@@ -447,6 +531,17 @@ impl<'a> CatalogContext<'a> {
         name: &str,
         argument_count: usize,
     ) -> Result<Option<crate::dialect::SqlFunction>> {
+        self.resolve_sql_function_as(name, argument_count, None)
+    }
+
+    /// [`CatalogContext::resolve_sql_function`] for a call that needs USAGE
+    /// of `usage_role` on the namespace that qualifies `name`.
+    pub(crate) fn resolve_sql_function_as(
+        &self,
+        name: &str,
+        argument_count: usize,
+        usage_role: Option<RoleId>,
+    ) -> Result<Option<crate::dialect::SqlFunction>> {
         // A name with the wrong number of arguments for a built-in function
         // is still that function's name.
         if !matches!(
@@ -455,9 +550,11 @@ impl<'a> CatalogContext<'a> {
         ) {
             return Ok(None);
         }
-        let function =
-            self.dialect
-                .resolve_sql_function(&self.function_scope(), name, argument_count)?;
+        let function = self.dialect.resolve_sql_function(
+            &self.function_scope(usage_role),
+            name,
+            argument_count,
+        )?;
         if let Some(function) = &function {
             crate::turso_assert!(
                 !expr_contains_subquery(&function.body),
@@ -467,12 +564,14 @@ impl<'a> CatalogContext<'a> {
         Ok(function)
     }
 
-    /// What the dialect looks its own functions up in.
-    fn function_scope(&self) -> crate::dialect::FunctionScope<'_> {
+    /// What the dialect looks its own functions up in, for a call that needs
+    /// USAGE of `usage_role` on the namespace that qualifies its name.
+    fn function_scope(&self, usage_role: Option<RoleId>) -> crate::dialect::FunctionScope<'_> {
         crate::dialect::FunctionScope {
             schema: self.schema,
             qualifiers: self.qualifiers,
             search_order: &self.search_order,
+            usage_role,
         }
     }
 
@@ -740,6 +839,7 @@ impl<'a> CatalogContext<'a> {
             || schema
                 .get_materialized_view(namespace, table_name)
                 .is_some()
+            || schema.get_sequence(namespace, table_name).is_some()
     }
 
     pub(crate) fn resolve_existing_index(
@@ -830,6 +930,20 @@ impl<'a> CatalogContext<'a> {
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
+        let resolved = self.resolve_namespace_without_usage(qualified_name)?;
+        if let Some(name) = &qualified_name.namespace {
+            let name = normalize_ident(self.schema().ident_rules(), name.as_str());
+            self.check_namespace_usage(resolved, &name)?;
+        }
+        Ok(resolved)
+    }
+
+    /// [`CatalogContext::resolve_namespace`] for a statement that creates an
+    /// object, which needs CREATE on the namespace and not USAGE.
+    fn resolve_namespace_without_usage(
+        &self,
+        qualified_name: &ast::QualifiedName,
+    ) -> Result<NamespaceRef> {
         let resolved = if let Some(db_name) = &qualified_name.namespace {
             let db_name_normalized = normalize_ident(self.schema().ident_rules(), db_name.as_str());
             self.namespace_named(&db_name_normalized).ok_or_else(|| {
@@ -876,7 +990,7 @@ impl<'a> CatalogContext<'a> {
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
         if qualified_name.namespace.is_some() {
-            return self.resolve_namespace(qualified_name);
+            return self.resolve_namespace_without_usage(qualified_name);
         }
         self.search_order.first().copied().ok_or_else(|| {
             LimboError::ParseError("no schema has been selected to create in".to_string())
@@ -1118,4 +1232,40 @@ fn substitute_arguments(body: &mut ast::Expr, args: &[Cow<'_, ast::Expr>]) -> Re
         Ok(WalkControl::SkipChildren)
     })?;
     Ok(())
+}
+
+/// Who wrote a call of an SQL function, which decides whether the call
+/// needs USAGE on the namespace that qualifies the name of the function.
+#[derive(Clone, Copy)]
+pub(crate) enum WrittenCall {
+    /// The statement wrote the call, so it needs USAGE, as PostgreSQL's
+    /// LookupExplicitNamespace decides when it analyzes the statement.
+    ByStatement,
+    /// A definition that is stored, such as a column default, has the call.
+    /// PostgreSQL keeps the function it found when the definition was
+    /// created, so the call needs no USAGE.
+    InDefinition,
+}
+
+/// The `permission denied for schema` error of a role that lacks USAGE on
+/// the namespace that a qualifier `name` names.
+pub(crate) fn namespace_usage_denied(name: &str) -> LimboError {
+    LimboError::PermissionDenied(Box::new(PermissionDenied::privilege(
+        Action::Read,
+        Object::Schema(name.to_string()),
+    )))
+}
+
+/// Whether `role` may look objects up in `namespace`. A namespace of an
+/// attached database and the root namespace need no USAGE; any other
+/// namespace needs it, as the dialect decides.
+pub(crate) fn role_may_use_namespace(
+    dialect: &dyn crate::dialect::Dialect,
+    schema: &Schema,
+    namespace: NamespaceRef,
+    role: RoleId,
+) -> bool {
+    namespace.database_id != crate::MAIN_DB_ID
+        || namespace.id.is_root()
+        || dialect.role_has_namespace_privilege(schema, namespace.id, role, ast::Privilege::Usage)
 }

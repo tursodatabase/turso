@@ -1,6 +1,6 @@
 use super::*;
 use crate::dialect::CastDecision;
-use crate::translate::catalog::AggregateClauses;
+use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::types::StrictType;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
@@ -1299,6 +1299,7 @@ fn translate_function_call_expr(
         args,
         AggregateClauses::new(distinctness, order_by, within_group, filter_over),
         program.depth_of_compiled_expr(),
+        WrittenCall::InDefinition,
     )? {
         return translate_expr(
             program,
@@ -1320,7 +1321,9 @@ fn translate_function_call_expr(
         CollationSeq::BINARY
     };
     let func_ctx = FuncCtx {
-        pure_call: schema_expr.0,
+        pure_call: schema_expr
+            .0
+            .filter(|kind| *kind != ast::SchemaExprKind::ColumnDefault),
         func,
         arg_count: crate::vdbe::insn::to_u32(args_count),
         collation,
@@ -2162,15 +2165,24 @@ fn translate_function_call_expr(
                     target_register,
                     func_ctx,
                 ),
-                ScalarFunc::CurrVal => {
+                ScalarFunc::CurrVal | ScalarFunc::CurrValOfComputedName => {
                     let runtime_args = qualify_sequence_argument(args, resolver);
+                    // The statement computes a name that is not a string
+                    // literal when it runs, and looks it up then.
+                    let func = match args.first().map(AsRef::as_ref) {
+                        Some(ast::Expr::Literal(ast::Literal::String(_))) => ScalarFunc::CurrVal,
+                        _ => ScalarFunc::CurrValOfComputedName,
+                    };
                     translate_function(
                         program,
                         runtime_args.as_deref().unwrap_or(args),
                         referenced_tables,
                         resolver,
                         target_register,
-                        func_ctx,
+                        FuncCtx {
+                            func: Func::Scalar(func),
+                            ..func_ctx
+                        },
                     )
                 }
             }
@@ -3189,8 +3201,7 @@ fn translate_unary_expr(
             translate_expr(program, referenced_tables, expr, target_register, resolver)
         }
         (UnaryOperator::Negative, ast::Expr::Literal(ast::Literal::Numeric(numeric_value))) => {
-            let numeric_value = "-".to_owned() + numeric_value;
-            match parse_numeric_literal(&numeric_value)? {
+            match parse_negated_numeric_literal(numeric_value)? {
                 Value::Numeric(Numeric::Integer(int_value)) => {
                     program.emit_insn(Insn::Integer {
                         value: int_value,
@@ -3294,6 +3305,7 @@ fn translate_parameter_expr(
         }
         ast::ParameterKind::Anonymous
         | ast::ParameterKind::Numbered
+        | ast::ParameterKind::Declared(_)
         | ast::ParameterKind::Named(_) => {
             let index = program.register_parameter(parameter);
             program.emit_insn(Insn::Variable {

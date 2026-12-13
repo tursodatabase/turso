@@ -217,10 +217,18 @@ impl VirtualTable {
     pub(crate) fn columns_from_definitions(
         definitions: &[ast::ColumnDefinition],
     ) -> crate::Result<Vec<Column>> {
-        let mut columns = definitions
-            .iter()
-            .map(|definition| Column::from_definition(definition, FromDefinitionFlags::empty()))
-            .collect::<crate::Result<Vec<Column>>>()?;
+        // A table keeps its columns for as long as the schema has it. A collect
+        // of results does not know the length: the list has room for at least
+        // four columns, and doubles its room when it is full.
+        let mut columns: Vec<Column> = Vec::new();
+        columns.try_reserve_exact(definitions.len())?;
+        for definition in definitions {
+            // The room is reserved, so the push does not allocate.
+            columns.push(Column::from_definition(
+                definition,
+                FromDefinitionFlags::empty(),
+            )?);
+        }
         // Like SQLite, HIDDEN marks the column and is not part of its declared type.
         for column in columns.iter_mut().filter(|column| column.hidden()) {
             column.ty_str = column

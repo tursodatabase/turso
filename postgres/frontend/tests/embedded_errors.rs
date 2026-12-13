@@ -207,6 +207,46 @@ fn foreign_key_violation_reports_structured_fields() {
 }
 
 #[test]
+fn foreign_key_of_incomparable_array_types_names_the_types_in_the_detail() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t_parent (id INT[] PRIMARY KEY)")
+        .unwrap();
+    let e = exec_err(
+        &conn,
+        "CREATE TABLE t_child (pid BIGINT[] REFERENCES t_parent)",
+    );
+    assert_eq!(e.sqlstate, "42804");
+    assert_eq!(
+        e.message,
+        "foreign key constraint \"t_child_pid_fkey\" cannot be implemented"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "Key columns \"pid\" of the referencing table and \"id\" of the referenced table are of incompatible types: bigint[] and integer[]."
+        )
+    );
+}
+
+#[test]
+fn foreign_key_of_incomparable_types_names_the_first_pair_that_fails_in_the_detail() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE t_parent (a INT, b TEXT, PRIMARY KEY (a, b))")
+        .unwrap();
+    let e = exec_err(
+        &conn,
+        "CREATE TABLE t_child (x INT, y TEXT, FOREIGN KEY (y, x) REFERENCES t_parent)",
+    );
+    assert_eq!(e.sqlstate, "42804");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "Key columns \"y\" of the referencing table and \"a\" of the referenced table are of incompatible types: text and integer."
+        )
+    );
+}
+
+#[test]
 fn not_null_violation_reports_column_name() {
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE t_nn (id INT PRIMARY KEY, name TEXT NOT NULL)")
@@ -374,7 +414,6 @@ fn lookup_and_input_errors_report_postgres_sqlstates() {
         ("SELECT currval('nosuchschema.q')", "42P01"),
         ("SELECT setval('nosuchschema.q', 1)", "42P01"),
         ("DROP VIEW nosuchschema.v", "3F000"),
-        ("CREATE VIEW nosuchschema.v AS SELECT 1", "3F000"),
         ("CREATE SEQUENCE nosuchschema.q", "3F000"),
         ("CREATE TABLE nosuchschema.t (a INT)", "3F000"),
         ("DROP TABLE nosuchschema.t", "3F000"),
@@ -2604,7 +2643,9 @@ fn catalog_checks_do_not_execute_during_prepare() {
     .unwrap();
     let conn = Connection::connect(&db).unwrap();
     let other = Connection::connect(&db).unwrap();
-    conn.execute("CREATE TABLE t (v INT); CREATE VIEW v AS SELECT v FROM t")
+    conn.execute("CREATE TABLE t (v INT)").unwrap();
+    conn.inner()
+        .execute("CREATE VIEW v AS SELECT v FROM t")
         .unwrap();
     other.execute("CREATE SEQUENCE t_v_idx; ALTER TABLE t ADD COLUMN w INT DEFAULT 9; INSERT INTO t (v) VALUES (7)")
         .unwrap();
@@ -2704,15 +2745,8 @@ struct CountedYieldIO {
     steps: std::sync::atomic::AtomicUsize,
 }
 
-impl turso_core::Clock for CountedYieldIO {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = self.inner)]
+impl turso_core::Clock for CountedYieldIO {}
 
 impl turso_core::IO for CountedYieldIO {
     fn open_file(

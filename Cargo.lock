@@ -1810,6 +1810,8 @@ dependencies = [
  "tracing-subscriber",
  "turso_core",
  "turso_parser",
+ "turso_pg",
+ "turso_pg_client",
  "turso_sqlite",
 ]
 
@@ -6139,11 +6141,13 @@ name = "sql_gen"
 version = "0.9.0-pre.9"
 dependencies = [
  "anarchist-readable-name-generator-lib",
+ "pg_query",
  "proptest",
  "rand 0.9.4",
  "serde",
  "sql_gen_macros",
  "strum",
+ "turso_pg_client",
 ]
 
 [[package]]
@@ -7465,6 +7469,7 @@ dependencies = [
  "turso_pg_client",
  "turso_pg_parser",
  "turso_pg_typing",
+ "turso_pg_tz",
  "turso_sqlite",
 ]
 
@@ -7570,7 +7575,6 @@ dependencies = [
  "rusqlite",
  "serial_test",
  "similar-asserts",
- "sql_generation",
  "tempfile",
  "test-log",
  "tokio",
@@ -7590,7 +7594,20 @@ name = "turso_pg_typing"
 version = "0.9.0-pre.9"
 dependencies = [
  "turso_ast",
+ "turso_macros",
  "turso_pg_catalog",
+]
+
+[[package]]
+name = "turso_pg_tz"
+version = "0.9.0-pre.9"
+
+[[package]]
+name = "turso_pg_tz_gen"
+version = "0.9.0-pre.9"
+dependencies = [
+ "clap",
+ "tempfile",
 ]
 
 [[package]]
@@ -7701,6 +7718,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "shuttle",
+ "sql_generation",
  "tempfile",
  "tokio",
  "tracing-appender",

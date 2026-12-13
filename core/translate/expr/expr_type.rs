@@ -1144,6 +1144,8 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             // PostgreSQL resolves such an expression to text too.
             _ => engine(EngineType::Text),
         },
+        // PostgreSQL resolves a CASE, coalesce or nullif of only NULLs to text.
+        ExprType::Null => engine(EngineType::Text),
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
             OperandType::Enum(ast::Type {
@@ -1300,6 +1302,29 @@ pub(crate) fn type_ref_of_name(
         array_dimensions,
         modifiers,
     }
+}
+
+/// The declared type of the table column `column`, with its modifiers, and
+/// the type of its values: the declared type without its domains, also the
+/// domain of the elements of an array. None when the column holds values of
+/// any type, as a column without a declared type does.
+pub fn column_type_refs(
+    column: &crate::schema::Column,
+    is_strict: bool,
+    schema: &Schema,
+) -> Option<(TypeRef, TypeRef)> {
+    let CastSource::Typed(base, _) =
+        dialect_cast_source(column_type(column, is_strict, schema), schema)
+    else {
+        return None;
+    };
+    let declared = type_ref_of_name(
+        &column.ty_str,
+        column.array_dimensions(),
+        column_modifiers(column),
+        schema,
+    );
+    Some((declared, base))
 }
 
 fn common_of_types(types: impl Iterator<Item = ExprType>, schema: &Schema) -> ExprType {

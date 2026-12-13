@@ -4,6 +4,8 @@
 
 mod arrays;
 
+pub(crate) use arrays::convert_array;
+
 use crate::casts::{
     convert, modifier_coercion_function, resolve, CastType, CastType::*, Resolution,
 };
@@ -13,7 +15,6 @@ use crate::text::output_function_call;
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
-use turso_core::schema::TypeDef;
 use turso_core::{Connection, DialectError, LimboError, Register, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -61,7 +62,7 @@ pub(crate) fn apply_cast(
         cast.target,
         target,
         context,
-    )))
+    )?))
 }
 
 /// `operand` cast to the type modifier of `target`, as the function that the
@@ -77,19 +78,19 @@ fn coerce_to_modifier(
     ty: CastType,
     target: &TypeRef,
     context: CastContext,
-) -> ast::Expr {
+) -> Result<ast::Expr> {
     if target.array_dimensions > 0 {
-        return operand;
+        return Ok(operand);
     }
-    let Some((function, typmod)) = modifier_typmod(ty, target) else {
-        return operand;
+    let Some((function, typmod)) = modifier_typmod(ty, target)? else {
+        return Ok(operand);
     };
     let number = |value: i64| ast::Expr::Literal(ast::Literal::Numeric(value.to_string()));
     let mut args = vec![operand, number(typmod)];
     if function.arg_types.len() == 3 {
         args.push(number(i64::from(context == CastContext::Explicit)));
     }
-    ast::Expr::FunctionCall {
+    Ok(ast::Expr::FunctionCall {
         name: ast::Name::exact(function.name.to_string()),
         distinctness: None,
         args: args.into_iter().map(Box::new).collect(),
@@ -100,20 +101,27 @@ fn coerce_to_modifier(
             over_clause: None,
         },
         schema_expr: Default::default(),
-    }
+    })
 }
 
 /// The function that coerces to the type `ty`, and the type modifier that
 /// `target` writes for it, when `ty` has such a function.
-fn modifier_typmod(ty: CastType, target: &TypeRef) -> Option<(&'static crate::procs::Proc, i64)> {
-    let function = modifier_coercion_function(ty)?;
-    let modifiers = target
+fn modifier_typmod(
+    ty: CastType,
+    target: &TypeRef,
+) -> Result<Option<(&'static crate::procs::Proc, i64)>> {
+    let Some(function) = modifier_coercion_function(ty) else {
+        return Ok(None);
+    };
+    let Some(modifiers) = target
         .modifiers
         .iter()
         .map(crate::catalog::type_parameter_value)
-        .collect::<Option<Vec<_>>>()?;
-    let typmod = crate::pg_type::type_modifier(ty.oid(), &modifiers)?;
-    Some((function, typmod))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    Ok(crate::pg_type::type_modifier(ty.oid(), &modifiers)?.map(|typmod| (function, typmod)))
 }
 
 /// Fails for a cast of a typed value from or to an enum type, unless it is a cast to the same enum
@@ -131,7 +139,7 @@ fn check_enum_cast(
     let CastSource::Typed(source, _) = source() else {
         return Ok(());
     };
-    let (source_enum, target_enum) = (enum_type(&source), enum_type(target));
+    let (source_enum, target_enum) = (source.enum_type(), target.enum_type());
     if source_enum.is_none() && target_enum.is_none() {
         return Ok(());
     }
@@ -176,30 +184,29 @@ fn cannot_cast(source: String, target: String, context: CastContext) -> LimboErr
     }
 }
 
-/// The enum type that `ty` is, when it is one and not an array of one.
-fn enum_type(ty: &TypeRef) -> Option<&Arc<TypeDef>> {
-    match &ty.identity {
-        TypeIdentity::Registered(type_def)
-            if ty.array_dimensions == 0
-                && !type_def.is_builtin
-                && type_def.enum_values().is_some() =>
-        {
-            Some(type_def)
-        }
-        _ => None,
-    }
-}
-
 /// The name of `ty` as PostgreSQL writes it in an error message.
-fn type_in_message(ty: &TypeRef) -> String {
-    let name = match &ty.identity {
+///
+/// FIXME(pg-search-path): PostgreSQL (format_type_be) writes the schema of a
+/// type made by CREATE TYPE or CREATE DOMAIN when search_path does not find
+/// the type, such as `es.col`. The callers have no connection, so they cannot
+/// read search_path, and this function leaves the schema out.
+/// `custom_type_name` of catalog.rs, which takes a connection, writes the
+/// schema.
+pub(crate) fn type_in_message(ty: &TypeRef) -> String {
+    let element = match &ty.identity {
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
             turso_pg_parser::quote_identifier(type_def.display_name())
         }
-        _ => crate::catalog::pg_type_oid(ty.name())
+        _ => crate::catalog::element_type_oid(ty)
             .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
     };
-    format!("{name}{}", "[]".repeat(ty.array_dimensions as usize))
+    // PostgreSQL writes one pair of brackets for an array type of any number
+    // of dimensions.
+    if ty.array_dimensions > 0 {
+        format!("{element}[]")
+    } else {
+        element
+    }
 }
 
 /// FIXME(pg-catalog): The engine casts a domain by its own rules, which read the text of a numeric as input of the base type. PostgreSQL casts a domain as the type it is based on. pg_type rows with typbasetype let the cast table decide a domain.

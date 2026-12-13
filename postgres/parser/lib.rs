@@ -464,6 +464,77 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
     ))
 }
 
+/// What a statement creates or alters. PostgreSQL checks that the current
+/// role may do that before it resolves the other names of the statement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StatementTarget {
+    /// The schema, if the statement names one, that CREATE TABLE or CREATE
+    /// DOMAIN creates in.
+    CreatedIn(Option<String>),
+    /// The schema, if the statement names one, that CREATE FUNCTION creates
+    /// in.
+    FunctionCreatedIn(Option<String>),
+    /// The schema, if the statement names one, and the name of the table of
+    /// ALTER TABLE, CREATE INDEX or CREATE POLICY.
+    Table(Option<String>, String),
+}
+
+/// What the statement creates or alters, when PostgreSQL checks the current
+/// role for it before it resolves the types, tables and functions that the
+/// statement names. None for other statements. None for CREATE TABLE IF NOT
+/// EXISTS, which core checks for
+/// [`translator::create_table_if_not_exists_name`], and for CREATE TEMPORARY
+/// TABLE, which the translation refuses.
+pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::{ObjectType, RangeVar};
+    use pg_query::NodeRef;
+
+    let schema_of = |relation: &RangeVar| {
+        (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone())
+    };
+    let table = |relation: &Option<RangeVar>| {
+        let relation = relation.as_ref()?;
+        Some(StatementTarget::Table(
+            schema_of(relation),
+            relation.relname.clone(),
+        ))
+    };
+    // The schema of a name that is written as `schema.name`.
+    let schema_of_name = |name: &[pg_query::protobuf::Node]| match name {
+        [schema, _] => match &schema.node {
+            Some(Node::String(schema)) => Some(schema.sval.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let nodes = parse_result.protobuf.nodes();
+    match &nodes.first()?.0 {
+        NodeRef::CreateStmt(create) => {
+            let relation = create.relation.as_ref()?;
+            if create.if_not_exists || relation.relpersistence == "t" {
+                return None;
+            }
+            Some(StatementTarget::CreatedIn(schema_of(relation)))
+        }
+        NodeRef::CreateDomainStmt(domain) => Some(StatementTarget::CreatedIn(schema_of_name(
+            &domain.domainname,
+        ))),
+        NodeRef::CreateFunctionStmt(function) => Some(StatementTarget::FunctionCreatedIn(
+            schema_of_name(&function.funcname),
+        )),
+        // The translation refuses ALTER TABLE IF EXISTS.
+        NodeRef::AlterTableStmt(alter)
+            if alter.objtype == ObjectType::ObjectTable as i32 && !alter.missing_ok =>
+        {
+            table(&alter.relation)
+        }
+        NodeRef::IndexStmt(index) => table(&index.relation),
+        NodeRef::CreatePolicyStmt(policy) => table(&policy.table),
+        _ => None,
+    }
+}
+
 /// The schema, if the statement names one, and name of the table being
 /// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
 /// t ADD CONSTRAINT`. Returns None for all other statements.
@@ -510,6 +581,41 @@ pub fn positional_insert_table(parse_result: &ParseResult) -> Option<(Option<Str
         (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
         relation.relname.clone(),
     ))
+}
+
+/// The relations that the FROM list of an UPDATE, or the USING list of a
+/// DELETE, joins with the target: the schema each name has, if any, and the
+/// name itself, in the order they are written. It leaves out a relation that
+/// only a subquery or a CTE names.
+pub fn write_from_relations(parse_result: &ParseResult) -> Vec<(Option<String>, String)> {
+    use pg_query::NodeRef;
+
+    fn add(node: &pg_query::protobuf::Node, relations: &mut Vec<(Option<String>, String)>) {
+        match node.node.as_ref() {
+            Some(NodeEnum::RangeVar(relation)) => relations.push((
+                (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
+                relation.relname.clone(),
+            )),
+            Some(NodeEnum::JoinExpr(join)) => {
+                for side in [&join.larg, &join.rarg].into_iter().flatten() {
+                    add(side, relations);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut relations = Vec::new();
+    let nodes = parse_result.protobuf.nodes();
+    let list = match nodes.first() {
+        Some((NodeRef::UpdateStmt(update), ..)) => &update.from_clause,
+        Some((NodeRef::DeleteStmt(delete), ..)) => &delete.using_clause,
+        _ => return relations,
+    };
+    for node in list {
+        add(node, &mut relations);
+    }
+    relations
 }
 
 /// A table that a foreign key of a CREATE TABLE or ALTER TABLE statement
@@ -613,15 +719,57 @@ pub fn reg_constants_to_resolve(parse_result: &ParseResult) -> Vec<RegConstant> 
             collect_stored_expressions(node, &mut stored);
         }
     }
-    let mut constants: Vec<RegConstant> = stored
-        .expressions
-        .iter()
-        .flat_map(|expression| expression.nodes())
-        .filter_map(|(node, ..)| reg_constant(node))
+    let nodes = || {
+        stored
+            .expressions
+            .iter()
+            .flat_map(|expression| expression.nodes())
+            .map(|(node, ..)| node)
+    };
+    let sequence_names: Vec<usize> = nodes().filter_map(sequence_name_location).collect();
+    let mut constants: Vec<RegConstant> = nodes()
+        .filter_map(reg_constant)
+        .filter(|constant| !sequence_names.contains(&constant.location))
         .chain(stored.defaults)
         .collect();
     constants.sort_by_key(|constant| constant.location);
     constants
+}
+
+/// Whether the engine runs the function `name` with `argument_count`
+/// arguments as one of its sequence functions, which take the name of the
+/// sequence as text where `pg_proc` has a regclass parameter.
+pub(crate) fn takes_sequence_name(name: &str, argument_count: usize) -> bool {
+    const SEQUENCE_SOURCES: [&str; 4] = ["nextval_oid", "currval_oid", "setval_oid", "setval3_oid"];
+    turso_pg_catalog::PG_PROC.iter().any(|row| {
+        row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE
+            && usize::try_from(row.pronargs) == Ok(argument_count)
+            && row.proname.eq_ignore_ascii_case(name)
+            && SEQUENCE_SOURCES.contains(&row.prosrc)
+    })
+}
+
+/// The location of the string constant that a call of a sequence function
+/// casts to regclass, which the call reads as the name of the sequence.
+fn sequence_name_location(node: pg_query::NodeRef) -> Option<usize> {
+    let pg_query::NodeRef::FuncCall(call) = node else {
+        return None;
+    };
+    let name = call.funcname.last()?;
+    let Some(NodeEnum::String(name)) = &name.node else {
+        return None;
+    };
+    if !takes_sequence_name(&name.sval, call.args.len()) {
+        return None;
+    }
+    let Some(NodeEnum::TypeCast(cast)) = call.args.first()?.node.as_ref() else {
+        return None;
+    };
+    let constant = string_constant(
+        cast.arg.as_ref()?.node.as_ref()?,
+        reg_kind(cast.type_name.as_ref()?)?,
+    )?;
+    Some(constant.location)
 }
 
 /// What a statement stores: the expressions it keeps, and the string
@@ -642,10 +790,18 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         }
     };
     match node {
-        NodeEnum::ViewStmt(_)
-        | NodeEnum::IndexStmt(_)
-        | NodeEnum::CreatePolicyStmt(_)
-        | NodeEnum::AlterPolicyStmt(_) => stored.expressions.push(node),
+        NodeEnum::ViewStmt(_) | NodeEnum::IndexStmt(_) => stored.expressions.push(node),
+        // The walk of pg_query does not go into the conditions of a policy.
+        NodeEnum::CreatePolicyStmt(policy) => {
+            stored
+                .expressions
+                .extend(policy_conditions(&policy.qual, &policy.with_check));
+        }
+        NodeEnum::AlterPolicyStmt(policy) => {
+            stored
+                .expressions
+                .extend(policy_conditions(&policy.qual, &policy.with_check));
+        }
         NodeEnum::CreateTableAsStmt(create) => {
             if create.objtype == pg_query::protobuf::ObjectType::ObjectMatview as i32 {
                 stored.expressions.push(node);
@@ -673,6 +829,16 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         }
         _ => {}
     }
+}
+
+/// The USING and WITH CHECK conditions of a policy, where it has them.
+fn policy_conditions<'a>(
+    qual: &'a Option<Box<pg_query::protobuf::Node>>,
+    with_check: &'a Option<Box<pg_query::protobuf::Node>>,
+) -> impl Iterator<Item = &'a NodeEnum> {
+    [qual, with_check]
+        .into_iter()
+        .filter_map(|condition| condition.as_deref()?.node.as_ref())
 }
 
 /// The string constants that `constraints` give as the default of a column or
@@ -964,6 +1130,57 @@ mod tests {
     }
 
     #[test]
+    fn statement_target_is_what_the_statement_creates_or_alters() {
+        let target = |sql: &str| statement_target(&parse(sql).unwrap());
+        let table = |schema: Option<&str>, name: &str| {
+            Some(StatementTarget::Table(
+                schema.map(str::to_string),
+                name.to_string(),
+            ))
+        };
+        let app = || Some("app".to_string());
+        assert_eq!(
+            target("CREATE TABLE t (x int)"),
+            Some(StatementTarget::CreatedIn(None))
+        );
+        assert_eq!(
+            target("CREATE TABLE app.t (x int)"),
+            Some(StatementTarget::CreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE DOMAIN app.d AS int"),
+            Some(StatementTarget::CreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            Some(StatementTarget::FunctionCreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            Some(StatementTarget::FunctionCreatedIn(None))
+        );
+        assert_eq!(
+            target("ALTER TABLE app.t ADD COLUMN y int"),
+            table(Some("app"), "t")
+        );
+        assert_eq!(target("CREATE INDEX i ON t (x)"), table(None, "t"));
+        assert_eq!(
+            target("CREATE POLICY p ON app.t USING (true)"),
+            table(Some("app"), "t")
+        );
+        // Core checks CREATE TABLE IF NOT EXISTS, and the translation refuses
+        // the other two.
+        assert_eq!(target("CREATE TABLE IF NOT EXISTS t (x int)"), None);
+        assert_eq!(target("CREATE TEMPORARY TABLE t (x int)"), None);
+        assert_eq!(target("ALTER TABLE IF EXISTS t ADD COLUMN y int"), None);
+        // PostgreSQL resolves the names of these before it checks the role.
+        assert_eq!(target("CREATE TABLE t AS SELECT 1 AS x"), None);
+        assert_eq!(target("CREATE SEQUENCE s"), None);
+        assert_eq!(target("ALTER SEQUENCE s OWNED BY t.x"), None);
+        assert_eq!(target("SELECT 1"), None);
+    }
+
+    #[test]
     fn reg_constants_to_resolve_are_found_in_the_statements_that_store_them() {
         let constants = |sql: &str| {
             reg_constants_to_resolve(&parse(sql).unwrap())
@@ -983,6 +1200,19 @@ mod tests {
         assert_eq!(
             constants(check),
             [(check.find("'t'").unwrap(), "t".to_string())]
+        );
+        let policy = "CREATE POLICY p ON r USING ('t'::regclass IS NOT NULL) WITH CHECK ('u'::regtype IS NOT NULL)";
+        assert_eq!(
+            constants(policy),
+            [
+                (policy.find("'t'").unwrap(), "t".to_string()),
+                (policy.find("'u'").unwrap(), "u".to_string()),
+            ]
+        );
+        let alter = "ALTER POLICY p ON r USING ('t'::regclass IS NOT NULL)";
+        assert_eq!(
+            constants(alter),
+            [(alter.find("'t'").unwrap(), "t".to_string())]
         );
         let domain = "CREATE DOMAIN d AS regclass DEFAULT 't' CHECK (value <> 'u'::regclass)";
         assert_eq!(
@@ -1004,6 +1234,14 @@ mod tests {
                 .map(|constant| constant.kind)
                 .collect::<Vec<_>>(),
             [RegKind::Type, RegKind::Class]
+        );
+        let sequence = "CREATE TABLE r (c bigint DEFAULT nextval('s'::regclass), d regclass DEFAULT 't', e bigint DEFAULT setval('s'::regclass, 1) + abs('u'::regclass::oid))";
+        assert_eq!(
+            constants(sequence),
+            [
+                (sequence.find("'t'").unwrap(), "t".to_string()),
+                (sequence.find("'u'").unwrap(), "u".to_string()),
+            ]
         );
         assert!(constants("SELECT 't'::regclass").is_empty());
         assert!(constants("CREATE TABLE s AS SELECT 't'::regclass").is_empty());

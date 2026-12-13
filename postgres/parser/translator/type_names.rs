@@ -1,6 +1,6 @@
 //! How the translator reads the name of a type.
 
-use super::{check_array_dimensions, PostgreSQLTranslator};
+use super::{check_array_dimensions, type_name_integer_typmods, PostgreSQLTranslator};
 use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
 };
@@ -107,10 +107,15 @@ impl PostgreSQLTranslator {
                 name
             }
         };
-        Ok(WrittenType {
+        let written = WrittenType {
             base,
             dimensions: dimensions as u32,
-        })
+        };
+        if !type_name.typmods.is_empty() {
+            let modifiers = type_name_integer_typmods(type_name)?;
+            self.check_type_modifiers(&written.sql_name(), &modifiers)?;
+        }
+        Ok(written)
     }
 
     pub(super) fn column_type_name(

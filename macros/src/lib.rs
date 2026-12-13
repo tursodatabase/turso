@@ -83,6 +83,7 @@
 extern crate proc_macro;
 mod atomic_enum;
 mod codspeed;
+mod delegate;
 mod ext;
 mod funnel;
 mod test;
@@ -809,6 +810,68 @@ pub fn spec(attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn funnel_bypass(input: TokenStream) -> TokenStream {
     let funnel::BypassExpr { expr } = parse_macro_input!(input as funnel::BypassExpr);
     TokenStream::from(quote!(#expr))
+}
+
+/// Lets `#[delegate]` implement this trait for a decorator. A decorator holds
+/// an inner value that implements the trait, and forwards most calls to it.
+///
+/// `module` is the path of the module of the trait, from the root of the
+/// crate. A macro cannot find the module of an item, so it must get the path.
+///
+/// The attribute keeps the trait. It adds a hidden macro with the name of the
+/// trait, so a `use` of the trait also imports the macro. It also adds a
+/// hidden module next to the trait, with an alias for each type in the method
+/// signatures. Thus the impl does not import the types of the trait.
+///
+/// The attribute does not support a generic trait or `cfg` on a method.
+///
+/// ```ignore
+/// #[turso_macros::delegatable(module = crate::io::clock)]
+/// pub trait Clock {
+///     fn current_time_monotonic(&self) -> MonotonicInstant;
+///     fn current_time_wall_clock(&self) -> WallClockInstant;
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn delegatable(attr: TokenStream, item: TokenStream) -> TokenStream {
+    delegate::delegatable(attr.into(), item.into()).into()
+}
+
+/// Adds to an impl of a trait each method that the impl does not write. An
+/// added method calls the same method of the trait on `to`, the place of the
+/// inner value. The trait must have `#[delegatable]`.
+///
+/// An added method borrows `to` as `&to` or `&mut to`, or moves it if the
+/// method takes `self`. For an inner value behind a pointer, write
+/// `to = *self.inner`.
+///
+/// The macro also forwards a method that has a default body in the trait.
+/// Thus the inner value runs the default body, and a call in it to an other
+/// method goes to the inner value, not to the impl. If the impl must change
+/// the result of such a method, write the method in the impl.
+///
+/// The impl must write each method without `self`, each `async` method, and
+/// each method that uses `Self` in its signature.
+///
+/// ```ignore
+/// struct TestIo {
+///     io: Arc<dyn IO>,
+/// }
+///
+/// #[turso_macros::delegate(to = *self.io)]
+/// impl Clock for TestIo {}
+/// ```
+#[proc_macro_attribute]
+pub fn delegate(attr: TokenStream, item: TokenStream) -> TokenStream {
+    delegate::delegate(attr.into(), item.into()).into()
+}
+
+/// Adds the forwarding methods for `#[delegate]`. Only the macros that
+/// `#[delegatable]` adds call it.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __delegate_impl(input: TokenStream) -> TokenStream {
+    delegate::delegate_impl(input.into()).into()
 }
 
 /// Controls the `#[cfg(not(antithesis))]` fallback in "always" comparison macros.

@@ -203,6 +203,20 @@ impl CatalogWriter {
         );
     }
 
+    /// Inserts `row`, which replaces a built-in row with the same key. The
+    /// caller writes the tombstone of the built-in row in the same
+    /// statement. Fails when a unique index already has its key.
+    pub(crate) fn insert_replacing_builtin(&self, program: &mut ProgramBuilder, row: &RowRegs) {
+        for index in &self.indexes {
+            self.insert_key(program, index, row, Duplicates::Refuse);
+        }
+        self.write_row(
+            program,
+            row,
+            InsertFlags::new().require_seek().skip_all_change_counts(),
+        );
+    }
+
     /// Runs `body` for each row of the table, with the table cursor on the
     /// row and the row in registers. `body` jumps to the label it gets to go
     /// on to the next row.

@@ -1301,6 +1301,7 @@ expect {
 }
 
 @setup array_items
+@compat-gap "syntax:create-view"
 test array-subquery-view-survives-column-rename {
     CREATE VIEW array_view AS SELECT ARRAY(SELECT v FROM array_items ORDER BY v NULLS LAST) AS vals;
     ALTER TABLE array_items RENAME COLUMN v TO number;
@@ -1309,6 +1310,8 @@ test array-subquery-view-survives-column-rename {
 expect {
     {2,9,9,17,NULL}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup array_items
 test array-subquery-as-a-group-key {
@@ -2165,6 +2168,14 @@ expect error {
     schema "main" does not exist
 }
 
+test function-in-schema-auth-errors {
+    SELECT auth.uid();
+}
+@sqlstate 3F000
+expect error {
+    schema "auth" does not exist
+}
+
 test recursive-cte-reference-inside-same-operator-group {
     WITH RECURSIVE r(n) AS (SELECT 1 UNION (SELECT 2 UNION SELECT n + 1 FROM r WHERE n < 3)) SELECT n FROM r ORDER BY 1;
 }
@@ -2312,14 +2323,6 @@ expect error {
 
 test recursive-cte-limit-is-not-implemented-when-a-derived-table-has-its-name {
     WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT n FROM (SELECT 5) AS r(n);
-}
-@sqlstate 0A000
-expect error {
-    LIMIT in a recursive query is not implemented
-}
-
-test create-view-with-recursive-cte-limit-is-not-implemented {
-    CREATE VIEW recursive_cte_limit_view AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT n FROM r;
 }
 @sqlstate 0A000
 expect error {
@@ -2714,7 +2717,6 @@ expect {
 # x IN (a, b) is x = a OR x = b, so a text on the left of IN is read as a time
 # when it is compared with a time: '09:45' IN (tm) is '09:45:00' = tm. That
 # holds for a list and a subquery, correlated or not.
-@compat-gap "operator:text = time"
 test compare-text-on-the-left-of-in-with-time {
     CREATE TABLE in_left_ev (id int PRIMARY KEY, tm time);
     INSERT INTO in_left_ev VALUES (1, '09:45:00'), (2, '10:00:00');
@@ -2743,10 +2745,6 @@ expect {
     list-index|1
     subquery-index|1
     subquery-index|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type text with type time
 }
 
 # DELETE and UPDATE find their rows with the converted text, by a scan and
@@ -3350,4 +3348,14 @@ test bytea-array-literal-elements-print-as-hex {
 }
 expect {
     {"\\\\x6162","\\\\x63"}|{"\\\\x"}|{NULL,"\\\\x612262"}
+}
+
+test values-of-numerics-alone {
+    VALUES (1.5);
+    VALUES (1), (1.5);
+}
+expect {
+    1.5
+    1
+    1.5
 }

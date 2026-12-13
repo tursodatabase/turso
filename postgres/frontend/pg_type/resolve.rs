@@ -2,6 +2,7 @@
 
 use super::pg_catalog_has_type;
 use crate::catalog::{builtin_schemas, namespace_exists};
+use crate::namespace::acl::has_schema_usage;
 use crate::procs::PG_CATALOG;
 use crate::session::{current_schema, current_schemas};
 use std::sync::Arc;
@@ -60,6 +61,12 @@ fn resolve_in_schema(conn: &Connection, schema: &str, name: &str) -> Option<Reso
         }
         return Some(ResolvedType::OnlyInPostgres(namespace));
     }
+    // A schema of the search path without USAGE is not in current_schemas,
+    // so only a schema that the name gives gets here without USAGE.
+    // missing_type then reports that the role lacks USAGE.
+    if !has_schema_usage(conn, schema) {
+        return None;
+    }
     let namespace = conn.qualifier(schema)?;
     conn.with_schema(namespace.database_id(), |s| {
         if namespace.database_id() == MAIN_DB_ID {
@@ -111,11 +118,23 @@ pub(crate) fn resolve_user_type(
             Some(ResolvedType::User(type_def)) => Some(type_def.stored_name().to_string()),
             _ => None,
         }),
-        TypeResolution::Dropped => match resolve_type(conn, schema, name) {
-            Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
-            Some(_) => Ok(None),
-            None => Ok(missing_type_key(conn, schema, name)),
-        },
+        TypeResolution::Dropped => {
+            // As in PostgreSQL, a role without USAGE on the schema learns
+            // that, not whether the schema has the type.
+            if let Some(schema) = schema {
+                if namespace_exists(conn, schema) && !has_schema_usage(conn, schema) {
+                    return Err(ParseError::sqlstate(
+                        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                        format!("permission denied for schema {schema}"),
+                    ));
+                }
+            }
+            match resolve_type(conn, schema, name) {
+                Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
+                Some(_) => Ok(None),
+                None => Ok(missing_type_key(conn, schema, name)),
+            }
+        }
         TypeResolution::Created => created_type_key(conn, schema, name).map(Some),
         TypeResolution::CastTarget { dimensions } => {
             cast_target_key(conn, schema, name, dimensions)
@@ -207,6 +226,10 @@ pub(crate) fn missing_type(
         Some(schema) if !namespace_exists(conn, schema) => (
             SQLSTATE_INVALID_SCHEMA_NAME,
             format!("schema \"{schema}\" does not exist"),
+        ),
+        Some(schema) if !has_schema_usage(conn, schema) => (
+            SQLSTATE_INSUFFICIENT_PRIVILEGE,
+            format!("permission denied for schema {schema}"),
         ),
         _ => (
             SQLSTATE_UNDEFINED_OBJECT,

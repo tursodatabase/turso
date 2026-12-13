@@ -527,7 +527,7 @@ pub fn call_builtin_scalar(
              the disk-only sequence design"
                 .to_string(),
         )),
-        ScalarFunc::CurrVal => {
+        ScalarFunc::CurrVal | ScalarFunc::CurrValOfComputedName => {
             let seq_name = match args[0].get_value() {
                 Value::Text(t) => t.as_str().to_string(),
                 _ => {
@@ -536,6 +536,9 @@ pub fn call_builtin_scalar(
                     ));
                 }
             };
+            if matches!(func, ScalarFunc::CurrValOfComputedName) {
+                connection.check_usage_of_sequence_name(&seq_name)?;
+            }
             let (namespace, sequence) = connection.find_sequence(&seq_name)?;
             roles::check_sequence_read(connection, namespace, &sequence.name)?;
             match connection.get_sequence_currval(
@@ -576,7 +579,7 @@ pub fn call_builtin_scalar(
             }
             let (_, seq) = connection.find_sequence(&seq_name)?;
             if value < seq.min_value || value > seq.max_value {
-                return Err(LimboError::ParseError(format!(
+                return Err(LimboError::NumberOutOfRange(format!(
                     "setval: value {} is out of bounds for sequence \"{}\" ({}..{})",
                     value, seq.name, seq.min_value, seq.max_value
                 )));

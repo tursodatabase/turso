@@ -93,19 +93,17 @@ fn functions_are_stored_in_the_database_file() {
          AS $$ SELECT name || '''#''' || id::text $$",
     )
     .unwrap();
-    conn.execute("CREATE VIEW labels AS SELECT app.label(id, 'row') AS label FROM t")
-        .unwrap();
     conn.execute("INSERT INTO t VALUES (7)").unwrap();
     let oid = query(&conn, "SELECT oid FROM pg_proc WHERE proname = 'label'");
     // The schema, the table and the index of its primary key took the first
-    // three oids, and the view the one after the function's.
+    // three oids.
     assert_eq!(oid, [[Value::from_i64(16387)]]);
     drop(conn);
 
     let db = db.reopen();
     let conn = db.connect_postgres();
     assert_eq!(
-        query(&conn, "SELECT label FROM labels"),
+        query(&conn, "SELECT app.label(id, 'row') AS label FROM t"),
         [[Value::build_text("row'#'7")]]
     );
     assert_eq!(
@@ -116,7 +114,7 @@ fn functions_are_stored_in_the_database_file() {
     conn.execute("CREATE TABLE u (id int)").unwrap();
     assert_eq!(
         query(&conn, "SELECT oid FROM pg_class WHERE relname = 'u'"),
-        [[Value::from_i64(16389)]]
+        [[Value::from_i64(16388)]]
     );
 }
 
@@ -400,13 +398,11 @@ fn drop_function_names_each_object_that_calls_the_function() {
         "CREATE FUNCTION dep(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'",
         "CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "CREATE TABLE d (v int DEFAULT dep(1), w int CHECK (dep(w) > 0), x int DEFAULT other())",
-        "CREATE VIEW dv AS SELECT dep(v) FROM d",
     ] {
         conn.execute(sql).unwrap();
     }
     let of_dep = "the default of column v in table d depends on function dep(integer)\n\
-                  a CHECK constraint in table d depends on function dep(integer)\n\
-                  view dv depends on function dep(integer)";
+                  a CHECK constraint in table d depends on function dep(integer)";
     let error = conn.execute("DROP FUNCTION dep(int)").unwrap_err();
     assert_eq!(error.sqlstate.to_string(), "2BP01");
     assert_eq!(error.detail.as_deref(), Some(of_dep));
@@ -519,4 +515,49 @@ fn a_read_only_database_without_the_functions_table_refuses_create_function() {
         .execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
         .unwrap_err();
     assert_eq!(error.sqlstate, "25006", "{error}");
+}
+
+/// A CHECK constraint that calls a function of a schema checks new rows
+/// after a reopen, with the type that the function returns.
+#[test]
+fn check_constraint_with_a_function_of_a_schema_after_a_reopen() {
+    for (return_type, body, operator, good_row, bad_row) in [
+        ("int", "'SELECT 7'", "<", "1", "8"),
+        (
+            "uuid",
+            "$$ SELECT '00000000-0000-0000-0000-000000000002'::uuid $$",
+            "<>",
+            "'00000000-0000-0000-0000-000000000001'",
+            "'00000000-0000-0000-0000-000000000002'",
+        ),
+    ] {
+        let db = TempDatabase::builder().build();
+        let conn = db.connect_postgres();
+        conn.execute("CREATE SCHEMA auth").unwrap();
+        conn.execute(format!(
+            "CREATE FUNCTION auth.uid() RETURNS {return_type} LANGUAGE sql AS {body}"
+        ))
+        .unwrap();
+        conn.execute(format!(
+            "CREATE TABLE u (b {return_type} CHECK (b {operator} auth.uid()))"
+        ))
+        .unwrap();
+        drop(conn);
+
+        let db = db.reopen();
+        let conn = db.connect_postgres();
+        conn.execute(format!("INSERT INTO u VALUES ({good_row})"))
+            .unwrap();
+        let error = conn
+            .execute(format!("INSERT INTO u VALUES ({bad_row})"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("violates check constraint"),
+            "{return_type}: {error}"
+        );
+        assert_eq!(
+            query(&conn, "SELECT count(*) FROM u"),
+            [[Value::from_i64(1)]]
+        );
+    }
 }
