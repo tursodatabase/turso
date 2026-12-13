@@ -7384,9 +7384,10 @@ impl BTreeTable {
     ///
     /// `self.foreign_keys` has a different order: `create_table` puts the
     /// table constraints first, then the `REFERENCES` clauses in column order.
-    /// This function keeps that order, so the table after ALTER COLUMN is the
-    /// same as after a reopen. The child-side checks go through the keys in
-    /// this order (`Schema::resolved_fks_for_child`).
+    /// This function puts `self.foreign_keys` in that order, so the foreign
+    /// keys of the table after ALTER COLUMN are the same as after a reopen.
+    /// The child-side checks go through the keys in this order
+    /// (`Schema::resolved_fks_for_child`).
     fn renumber_foreign_keys(&mut self) {
         let mut foreign_keys = std::mem::replace(&mut self.foreign_keys, vec![]);
         foreign_keys.sort_by_key(|fk| match fk.placement {
@@ -7405,6 +7406,8 @@ impl BTreeTable {
             }
         }
 
+        // The sort put the REFERENCES clauses first. Move them after the
+        // table constraints, where create_table puts them.
         let column_fk_count =
             foreign_keys.partition_point(|fk| fk.placement == ConstraintPlacement::Column);
         foreign_keys.rotate_left(column_fk_count);
