@@ -81,6 +81,8 @@ pub enum CastMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcRow<'a> {
     pub oid: i64,
+    /// `pronamespace`.
+    pub namespace: i64,
     /// `f` for a function, `a` for an aggregate.
     pub kind: char,
     pub arg_types: &'a [i64],
