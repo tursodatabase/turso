@@ -5,6 +5,7 @@ use turso_pg_typing::resolve::Catalog as ResolverCatalog;
 use turso_pg_typing::{Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow};
 
 use crate::catalog::TypingMode;
+use crate::function_resolution::resolve_error;
 use crate::resolve::PgCatalog;
 
 /// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
@@ -16,6 +17,9 @@ use crate::resolve::PgCatalog;
 /// is the exception: it gets its type from where it is used. The typer types
 /// neither, so a subexpression that it types has the type that PostgreSQL
 /// gives it in any place.
+///
+/// An expression that PostgreSQL rejects fails with the error of PostgreSQL in
+/// both modes.
 pub(crate) fn type_expr(
     expr: &mut ast::Expr,
     context: &dyn ast::TypingContext,
@@ -26,6 +30,7 @@ pub(crate) fn type_expr(
             *expr = typed;
             return Ok(());
         }
+        Err(Error::Rejected(error)) => return Err(resolve_error(&error)),
         Err(Error::Unsupported(reason)) if typing == TypingMode::Strict => {
             return Err(crate::error::not_supported(format_args!(
                 "an expression that the PostgreSQL typer can't type ({reason:?})"
@@ -45,6 +50,7 @@ pub(crate) fn type_expr(
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
             }
+            Err(Error::Rejected(error)) => Err(resolve_error(&error)),
             _ => Ok(WalkControl::Continue),
         }
     })?;

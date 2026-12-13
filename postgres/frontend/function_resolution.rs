@@ -125,7 +125,7 @@ fn cast_type(oid: i64) -> Option<ast::Type> {
     })
 }
 
-fn resolve_error(error: &ResolveError) -> LimboError {
+pub(crate) fn resolve_error(error: &ResolveError) -> LimboError {
     match error.hint() {
         Some(hint) => sqlstate_error_with_hint(error.sqlstate(), error.message(), hint),
         None => sqlstate_error(error.sqlstate(), error.message(), None),

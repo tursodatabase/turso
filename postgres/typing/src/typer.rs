@@ -1,6 +1,7 @@
 use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
 
 use crate::catalog::Catalog;
+use crate::resolve::ResolveError;
 
 /// Why the typer didn't type an expression: it lacks a PostgreSQL rule. It
 /// never means PostgreSQL rejects the expression.
@@ -33,6 +34,8 @@ pub enum Unsupported {
 pub enum Error {
     /// The typer lacks a PostgreSQL rule.
     Unsupported(Unsupported),
+    /// PostgreSQL raises this error while it analyzes the expression.
+    Rejected(ResolveError),
 }
 
 impl From<Unsupported> for Error {
@@ -45,6 +48,7 @@ impl From<Unsupported> for Error {
 /// in parse_expr.c). Returns the typed expression and its type. Constants
 /// become TypedConst; operators and casts become TypedCall of the function
 /// PostgreSQL runs. If any node is unsupported, so is the whole expression.
+/// An expression that PostgreSQL rejects gives [Error::Rejected].
 pub fn type_expr(
     expr: &ast::Expr,
     catalog: &dyn Catalog,
