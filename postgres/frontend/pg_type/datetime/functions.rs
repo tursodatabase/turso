@@ -1,16 +1,18 @@
 //! The functions of PostgreSQL's date and time types that are not operators,
 //! registered under the `prosrc` of their `pg_proc` rows.
 
-use super::arithmetic::is_infinite_timestamp;
+use super::arithmetic::{is_infinite_timestamp, truncate_timestamp};
 use super::calendar::{
     date2j, float_time_overflows, is_valid_julian, is_valid_timestamp, Tm, DATE_NOBEGIN,
     DATE_NOEND, POSTGRES_EPOCH_JDATE, TIMESTAMP_END_JULIAN, UNIX_EPOCH_JDATE, USECS_PER_DAY,
     USECS_PER_SEC,
 };
 use super::input::{validate_date, DATE_MASK};
-use super::interval::Interval;
+use super::interval::{interval_truncate, Interval, StoredInterval};
 use super::part::{part_of, Part, Source};
 use super::to_char::{interval_to_char, timestamp_to_char};
+use super::unit::{not_supported, truncation_unit};
+use super::zone_argument::{truncate_timestamptz_in_zone, truncation_zone_argument};
 use crate::error::sqlstate_error;
 use crate::functions::{
     pg_scalar_function, resolved_function, to_char_arguments, StoredNumeric, Timestamp, Timestamptz,
@@ -80,7 +82,41 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             |_, args| date_part(Source::Interval, args),
         ))
         .extension_function(resolved_function(
+            "date_trunc",
+            FunctionArity::OneOf(&[2, 3]),
+            true,
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamp_trunc",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| truncate(Source::Timestamp, args).map(|micros| micros.map(Timestamp)),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_trunc",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| truncate(Source::Timestamptz, args).map(|micros| micros.map(Timestamptz)),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_trunc_zone",
+            FunctionArity::Exact(3),
+            true,
+            |_, args| truncate_in_zone(args).map(|micros| micros.map(Timestamptz)),
+        ))
+        .extension_function(pg_scalar_function(
+            "interval_trunc",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| truncate_interval(args),
+        ))
+        .extension_function(resolved_function(
             "to_timestamp",
+            FunctionArity::OneOf(&[1, 2]),
+            true,
+        ))
+        .extension_function(resolved_function(
+            "timezone",
             FunctionArity::OneOf(&[1, 2]),
             true,
         ))
@@ -265,6 +301,51 @@ fn part_of_arguments(source: Source, args: &[Register], numeric: bool) -> Result
             "extract got {other}, which is not text"
         ))),
     }
+}
+
+/// `timestamp_trunc` and `timestamptz_trunc`. The session time zone is UTC, so
+/// a timestamptz is cut like a timestamp.
+fn truncate(source: Source, args: &[Register]) -> Result<Option<i64>> {
+    let (Value::Text(field), Value::Numeric(Numeric::Integer(stored))) =
+        (args[0].get_value(), args[1].get_value())
+    else {
+        return Ok(None);
+    };
+    let (unit, name) = truncation_unit(field.as_str(), source.type_name())?;
+    truncate_timestamp(unit, *stored)?
+        .map(Some)
+        .ok_or_else(|| not_supported(&name, source.type_name(), None))
+}
+
+/// `timestamptz_trunc_zone`: the zone is looked up before the unit, as
+/// PostgreSQL does.
+fn truncate_in_zone(args: &[Register]) -> Result<Option<i64>> {
+    let (Value::Text(field), Value::Numeric(Numeric::Integer(instant)), Value::Text(zone)) = (
+        args[0].get_value(),
+        args[1].get_value(),
+        args[2].get_value(),
+    ) else {
+        return Ok(None);
+    };
+    let zone = truncation_zone_argument(zone.as_str())?;
+    let type_name = Source::Timestamptz.type_name();
+    let (unit, name) = truncation_unit(field.as_str(), type_name)?;
+    truncate_timestamptz_in_zone(unit, *instant, &zone)?
+        .map(Some)
+        .ok_or_else(|| not_supported(&name, type_name, None))
+}
+
+/// `interval_trunc`.
+fn truncate_interval(args: &[Register]) -> Result<Option<StoredInterval>> {
+    let (Value::Text(field), value) = (args[0].get_value(), args[1].get_value()) else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let (unit, name) = truncation_unit(field.as_str(), Source::Interval.type_name())?;
+    interval_truncate(unit, &name, Interval::from_value(value)?)
+        .map(|truncated| Some(StoredInterval(truncated.to_value())))
 }
 
 /// `float8_timestamptz`: the timestamptz of the seconds since 1970-01-01.

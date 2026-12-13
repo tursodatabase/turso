@@ -42,6 +42,7 @@ mod sql_functions;
 mod statement;
 mod text;
 mod text_functions;
+mod time_zone;
 mod typing;
 mod typing_hook;
 mod unnest;
@@ -58,6 +59,7 @@ pub use session::{
 };
 pub use statement::{Statement, StatementResultKind};
 pub use text::{value_text, TextType};
+pub use time_zone::check_time_zone;
 pub use turso_core::{
     types, Database, DatabaseOpts, Func, LimboError, Numeric, OpenFlags, PlatformIO, StepResult,
 };

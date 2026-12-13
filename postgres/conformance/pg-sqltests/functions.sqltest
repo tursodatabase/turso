@@ -3972,17 +3972,11 @@ expect {
     1
 }
 
-# A typed NULL unit needs function signature typing in tursopg, which
-# returns NULL.
-@compat-gap "function:date_trunc"
 test date-trunc-typed-null-unit {
     SELECT (date_trunc(NULL::int, '2026-10-08 12:34:56+00'::timestamptz) IS NULL)::int;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    1
-}
 
 # PostgreSQL has no year 0. A decade that starts before year 1 is BC in
 # PostgreSQL, which tursopg cannot store, so it refuses.

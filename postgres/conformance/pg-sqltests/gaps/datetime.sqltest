@@ -348,15 +348,12 @@ expect {
     2026-08-19 00:00:00+00
 }
 
-@compat-gap "function:date_trunc"
 test date-trunc-with-zone {
     SELECT date_trunc('day', timestamptz '2026-08-19 01:00+00', 'Asia/Tokyo');
 }
 expect {
     2026-08-18 15:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test date-trunc-invalid-field {
     SELECT date_trunc('fortnight', timestamptz '2026-08-19 13:45:56.789012+00');
@@ -454,7 +451,6 @@ expect {
     2026
 }
 
-@compat-gap "function:timezone"
 test at-time-zone-utc {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -463,10 +459,7 @@ test at-time-zone-utc {
 expect {
     2026-01-31 10:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:timezone"
 test at-time-zone-name {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -475,8 +468,6 @@ test at-time-zone-name {
 expect {
     2026-01-31 12:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 test isfinite-timestamptz {
     CREATE TABLE t (ts timestamptz);
@@ -632,28 +623,22 @@ expect {
     Asia/Tokyo
     2026-01-31 19:20:30+09
 }
-@sqlstate 42704
+@sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:show"
 test show-timezone {
     SHOW timezone;
 }
 expect {
     Etc/UTC
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:current_setting"
 test current-setting-timezone {
     SELECT current_setting('TimeZone');
 }
 expect {
     Etc/UTC
 }
-@sqlstate 42704
-expect @tursopg error {}
 
 @compat-gap "syntax:set"
 test set-datestyle {

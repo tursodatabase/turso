@@ -43,16 +43,16 @@ pub use bpchar::BpChar;
 pub(crate) use byte_char::{char_from_int4, char_input, char_text, char_to_int4};
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub(crate) use datetime::interval::{
-    interval_text, interval_to_time, interval_truncate, register_interval_aggregates,
+    interval_text, interval_to_time, register_interval_aggregates,
     register_interval_operator_functions, time_to_interval, timestamp_age, Interval,
     IntervalOperator, StoredInterval, INTERVAL_AVG, INTERVAL_SUM,
 };
 pub(crate) use datetime::{
     date_finite, date_out_of_range, date_text, date_to_timestamp, interval_finite,
     register_date_operator_functions, register_datetime_functions, time_out_of_range, time_text,
-    timestamp_finite, timestamp_from_unix, timestamp_json_text, timestamp_out_of_range,
-    timestamp_text, timestamp_to_date, timestamp_to_time, timestamptz_json_text, timestamptz_text,
-    truncate_timestamp, DateOperator,
+    timestamp_at_zone, timestamp_finite, timestamp_from_unix, timestamp_json_text,
+    timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamp_to_time,
+    timestamptz_at_zone, timestamptz_json_text, timestamptz_text, truncate_timestamp, DateOperator,
 };
 pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};

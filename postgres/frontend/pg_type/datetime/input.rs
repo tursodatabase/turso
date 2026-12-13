@@ -7,7 +7,7 @@ use super::calendar::{
     HOURS_PER_DAY, SECS_PER_MINUTE, UNIX_EPOCH_JDATE, UNIX_TO_POSTGRES_SECONDS, USECS_PER_DAY,
     USECS_PER_SEC,
 };
-use super::zones::{abbreviation, Abbreviation};
+use super::zones::{abbreviation, Abbreviation, AbbreviationZone};
 use turso_pg_tz::{FoundZone, Zone};
 
 pub(super) enum DateTimeError {
@@ -674,7 +674,7 @@ fn decode_fields(fields: &[Field], now: Option<i64>, session: &Zone) -> Parsed<D
         if fmask & BIT_DTZMOD != 0 {
             return Err(DateTimeError::BadFormat);
         }
-        tz = abbreviation.seconds_west(&parts.tm);
+        tz = abbreviation_seconds_west(abbreviation, &parts.tm);
     } else if fmask & BIT_TZ == 0 {
         tz = seconds_west(session, &parts.tm);
     }
@@ -1362,34 +1362,9 @@ fn find_zone(name: &str) -> Parsed<FoundZone> {
     turso_pg_tz::lookup(name).ok_or_else(|| DateTimeError::BadTimeZone(name.to_string()))
 }
 
-/// An abbreviation that PostgreSQL resolves with the rules of a zone, such as `MSK`.
-struct AbbreviationZone {
-    zone: &'static Zone,
-    abbreviation: String,
-}
-
-impl AbbreviationZone {
-    fn new(zone_name: &str, abbreviation: &str) -> Self {
-        AbbreviationZone {
-            zone: turso_pg_tz::zone(zone_name)
-                .expect("the database has the zone of every abbreviation")
-                .zone,
-            abbreviation: abbreviation.to_ascii_uppercase(),
-        }
-    }
-
-    /// The seconds west of UTC that the abbreviation has in its zone at the local time `tm`: what the zone has there if the abbreviation is not one of its own, as `DetermineTimeZoneAbbrevOffset` does.
-    fn seconds_west(&self, tm: &Tm) -> i32 {
-        let Some(local) = local_seconds(tm) else {
-            return 0;
-        };
-        let resolved = self.zone.resolve_local(local);
-        let offset = self
-            .zone
-            .offset_of_abbreviation(&self.abbreviation, resolved.utc)
-            .unwrap_or(resolved.offset);
-        -offset.utc_offset
-    }
+/// The seconds west of UTC that the abbreviation has in its zone at the local time `tm`.
+fn abbreviation_seconds_west(abbreviation: &AbbreviationZone, tm: &Tm) -> i32 {
+    local_seconds(tm).map_or(0, |local| -abbreviation.offset_at_local(local))
 }
 
 /// The seconds west of UTC that `zone` has at the local time `tm`.

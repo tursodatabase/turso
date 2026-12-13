@@ -157,16 +157,6 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             )
             .returning_argument_type(0),
         )
-        .extension_function(
-            pg_scalar_function(
-                "date_trunc",
-                FunctionArity::OneOf(&[2, 3]),
-                true,
-                |_, args| exec_date_trunc(args),
-            )
-            .receiving_argument_types()
-            .returning_argument_type(1),
-        )
         .extension_function(pg_scalar_function(
             "age",
             FunctionArity::OneOf(&[1, 2]),
@@ -175,9 +165,6 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
         ))
 }
 
-/// Refuses date_trunc when its second argument is not timestamp or
-/// timestamptz. `types` are the argument type names, with a domain replaced by
-/// its base type, as PostgreSQL resolves it.
 /// `age(first, second)`, and `age(second)` as the age at midnight today. The
 /// arguments are stored timestamps: `choose_function` casts a date and a
 /// literal to one.
@@ -201,106 +188,6 @@ fn exec_age(context: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option
         return Ok(None);
     };
     crate::pg_type::timestamp_age(first, second).map(|age| Some(StoredInterval(age.to_value())))
-}
-
-/// date_trunc(field, timestamp), date_trunc(field, timestamptz) and
-/// date_trunc(field, interval). The result has the type of the second argument,
-/// which `choose_function` limits to those three. Only UTC is supported, so
-/// timestamptz is truncated like timestamp.
-fn exec_date_trunc(args: &[Register]) -> Result<Value> {
-    // Registered with arity 2 or 3; each argument is followed by its type.
-    if args.len() == 6 {
-        let message = "date_trunc with a time zone argument is not supported".to_string();
-        let zone_is_utc = matches!(
-            args[2].get_value(),
-            Value::Text(zone) if zone.as_str().eq_ignore_ascii_case("utc")
-        );
-        return Err(if zone_is_utc {
-            sqlstate_error_with_hint(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                message,
-                "Leave out the time zone argument; the session time zone is UTC.",
-            )
-        } else {
-            sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, message, None)
-        });
-    }
-    let (args, types) = args.split_at(args.len() / 2);
-    let argument_type = types[1].get_value().to_string();
-    // The name PostgreSQL uses for the type in its messages.
-    let type_name = match argument_type.as_str() {
-        "timestamp" => "timestamp without time zone",
-        "timestamptz" => "timestamp with time zone",
-        "interval" => "interval",
-        // A NULL of no type, which has no other value to refuse.
-        _ if matches!(args[1].get_value(), Value::Null) => return Ok(Value::Null),
-        other => {
-            return Err(undefined_function(
-                "date_trunc",
-                &[types[0].get_value().to_string().as_str(), other],
-            ))
-        }
-    };
-    let not_supported = |what: String| sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, what, None);
-    let field = match args[0].get_value() {
-        Value::Text(field) => field,
-        // A SQL NULL unit gives NULL. A typed NULL such as NULL::int is
-        // indistinguishable from it here, because the argument types are
-        // not available for a NULL value.
-        Value::Null => return Ok(Value::Null),
-        other => {
-            return Err(sqlstate_error(
-                SQLSTATE_UNDEFINED_FUNCTION,
-                format!(
-                    "function date_trunc({}, {type_name}) does not exist",
-                    types[0].get_value()
-                ),
-                Some(format!("Got a unit argument that is not text: {other}")),
-            ))
-        }
-    };
-    if argument_type == "interval" {
-        let lowered_field = field.as_str().to_ascii_lowercase();
-        let Some(unit) = DatetimeUnit::parse(field.as_str()) else {
-            return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
-                format!("unit \"{lowered_field}\" not recognized for type interval"),
-                None,
-            ));
-        };
-        return match args[1].get_value() {
-            Value::Null => Ok(Value::Null),
-            value => crate::pg_type::interval_truncate(
-                unit,
-                &lowered_field,
-                crate::pg_type::Interval::from_value(value)?,
-            )
-            .map(crate::pg_type::Interval::to_value),
-        };
-    }
-    let timestamp = match args[1].get_value() {
-        Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
-        Value::Null => return Ok(Value::Null),
-        other => {
-            return Err(not_supported(format!(
-                "date_trunc is not supported for the {argument_type} value {other}"
-            )))
-        }
-    };
-    let lowered_field = field.as_str().to_ascii_lowercase();
-    let Some(unit) = DatetimeUnit::parse(field.as_str()) else {
-        return Err(sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
-            format!("unit \"{lowered_field}\" not recognized for type {type_name}"),
-            None,
-        ));
-    };
-    match crate::pg_type::truncate_timestamp(unit, timestamp)? {
-        Some(truncated) => Ok(Value::from_i64(truncated)),
-        None => Err(not_supported(format!(
-            "unit \"{lowered_field}\" not supported for type {type_name}"
-        ))),
-    }
 }
 
 fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
@@ -458,6 +345,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "now" | "transaction_timestamp"(FunctionArity::Exact(0), false) => {
             timestamptz_at(context.statement_times().transaction)
         },
+        // `timezone(zone, timestamp)`, which is `timestamp AT TIME ZONE zone`.
+        "timestamp_zone"(FunctionArity::Exact(2), true) => {
+            exec_zone(args, crate::pg_type::timestamp_at_zone)?.map(Timestamptz)
+        },
+        // `timezone(zone, timestamptz)`, which is `timestamptz AT TIME ZONE zone`.
+        "timestamptz_zone"(FunctionArity::Exact(2), true) => {
+            exec_zone(args, crate::pg_type::timestamptz_at_zone)?.map(Timestamp)
+        },
         "statement_timestamp"(FunctionArity::Exact(0), false) => {
             timestamptz_at(context.statement_times().statement)
         },
@@ -466,6 +361,17 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             timestamptz_at(context.current_time())
         },
     })
+}
+
+/// The result of a function of a zone and a stored timestamp, or `None` when
+/// either is NULL.
+fn exec_zone(args: &[Register], convert: fn(i64, &str) -> Result<i64>) -> Result<Option<i64>> {
+    let (Value::Text(zone), Value::Numeric(Numeric::Integer(stored))) =
+        (args[0].get_value(), args[1].get_value())
+    else {
+        return Ok(None);
+    };
+    convert(*stored, zone.as_str()).map(Some)
 }
 
 /// The timestamptz of `instant`, a reading of the system clock, with
