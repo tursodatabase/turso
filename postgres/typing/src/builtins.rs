@@ -183,6 +183,19 @@ fn is_true_array(ty: &PgType) -> bool {
 }
 
 impl ResolverCatalog for Builtins {
+    fn range(&self, oid: i64) -> Option<(i64, i64, i64)> {
+        turso_pg_catalog::PG_RANGE
+            .iter()
+            .map(|r| {
+                (
+                    i64::from(r.rngtypid),
+                    i64::from(r.rngsubtype),
+                    i64::from(r.rngmultitypid),
+                )
+            })
+            .find(|&(r, _, m)| r == oid || m == oid)
+    }
+
     fn pg_type(&self, oid: i64) -> Option<TypeRow> {
         let ty = PgType::by_oid(u32::try_from(oid).ok()?)?;
         Some(TypeRow {

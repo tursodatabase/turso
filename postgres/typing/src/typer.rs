@@ -77,34 +77,17 @@ pub enum Coercion {
 /// column of a UNION or a VALUES list (select_common_type in
 /// parse_coerce.c). None when PostgreSQL finds none; it then raises an error,
 /// which the typer leaves to the engine's rules.
-// FIXME(pg-catalog): an input of type unknown, a domain and a polymorphic
-// type are not handled. The typer gives no such types.
 pub fn common_type(inputs: &[DialectType], catalog: &dyn Catalog) -> Option<DialectType> {
-    let (first, rest) = inputs.split_first()?;
-    if rest.iter().all(|ty| ty == first) {
-        return Some(*first);
+    let ids = inputs.iter().map(|t| i64::from(t.id.0)).collect::<Vec<_>>();
+    let oid = resolve::generic::common_oid(catalog, &ids).ok()??;
+    if inputs
+        .iter()
+        .all(|t| t == &inputs[0] && i64::from(t.id.0) == oid)
+    {
+        Some(inputs[0])
+    } else {
+        Some(type_of_oid(oid as u32))
     }
-    let mut common = first.id;
-    let (mut category, mut preferred) = catalog.type_category(common.0)?;
-    for ty in rest {
-        if ty.id == common {
-            continue;
-        }
-        let (next_category, next_preferred) = catalog.type_category(ty.id.0)?;
-        if next_category != category {
-            return None;
-        }
-        if !preferred
-            && can_coerce_implicitly(common, ty.id, catalog)
-            && !can_coerce_implicitly(ty.id, common, catalog)
-        {
-            common = ty.id;
-            category = next_category;
-            preferred = next_preferred;
-        }
-    }
-    // Inputs of different types give no type modifier (select_common_typmod).
-    Some(type_of_oid(common.0))
 }
 
 struct Typer<'a> {
@@ -292,17 +275,6 @@ impl Typer<'_> {
 /// The type named `name` (without a modifier), as `catalog` finds it.
 fn type_named(name: &str, catalog: &dyn Catalog) -> Option<DialectType> {
     catalog.type_oid(name).map(type_of_oid)
-}
-
-/// Whether PostgreSQL converts a value of type `from` to `to` without a
-/// written cast (can_coerce_type with COERCION_IMPLICIT).
-// FIXME(pg-catalog): for the base types that the typer gives, a pg_cast row
-// decides. Domains, arrays and polymorphic types need the other rules of
-// find_coercion_pathway.
-fn can_coerce_implicitly(from: TypeId, to: TypeId, catalog: &dyn Catalog) -> bool {
-    catalog
-        .cast(from.0, to.0)
-        .is_some_and(|row| row.context == 'i')
 }
 
 /// `expr`, of type `from`, converted to `to` as PostgreSQL does in `context`

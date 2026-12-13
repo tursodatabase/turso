@@ -6,6 +6,7 @@ pub mod catalog;
 mod coerce;
 mod error;
 mod function;
+pub(crate) mod generic;
 
 pub use candidates::FunctionName;
 use catalog::ANYOID;
@@ -91,6 +92,8 @@ pub enum Reason {
     TooManyArguments,
     /// The catalog has no `pg_type` row for a type of the call.
     MissingType,
+    /// A concrete polymorphic element has no corresponding array.
+    MissingArrayType,
 }
 
 /// What the result type of the call is: the type of the row that PostgreSQL
@@ -167,6 +170,24 @@ mod tests {
         );
         assert_eq!(
             can_coerce_type(&Builtins, &[class], &[other], Coercion::Implicit),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn compatible_arrays_can_widen_their_elements_but_exact_arrays_cannot() {
+        let actual = [
+            Builtins.pg_type_oid("_int4").unwrap(),
+            Builtins.pg_type_oid("int8").unwrap(),
+        ];
+        let matches =
+            |types: &[i64]| can_coerce_type(&Builtins, &actual, types, Coercion::Implicit);
+        assert_eq!(
+            matches(&[catalog::ANYCOMPATIBLEARRAYOID, catalog::ANYCOMPATIBLEOID]),
+            Ok(true)
+        );
+        assert_eq!(
+            matches(&[catalog::ANYARRAYOID, catalog::ANYELEMENTOID]),
             Ok(false)
         );
     }

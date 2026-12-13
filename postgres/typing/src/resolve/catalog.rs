@@ -38,6 +38,11 @@ pub trait Catalog {
 
     fn pg_proc(&self, name: &str) -> Vec<ProcRow<'_>>;
 
+    /// The range, subtype and multirange for a range or multirange oid.
+    fn range(&self, _oid: i64) -> Option<(i64, i64, i64)> {
+        None
+    }
+
     fn inherits(&self, _child: i64, _parent: i64) -> bool {
         false
     }

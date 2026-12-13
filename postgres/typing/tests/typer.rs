@@ -323,3 +323,12 @@ fn an_argument_that_the_typer_cannot_type_leaves_the_call_unjudged() {
         Err(Error::Unsupported(Unsupported::Node("Numeric")))
     );
 }
+
+#[test]
+fn unknown_inputs_have_text_as_their_common_type() {
+    let unknown = ty(705);
+    assert_eq!(
+        turso_pg_typing::common_type(&[unknown, unknown], &Builtins),
+        Some(ty(25))
+    );
+}

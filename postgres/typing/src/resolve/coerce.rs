@@ -111,13 +111,9 @@ pub fn can_coerce_type(
             continue;
         }
 
-        if is_polymorphic_type_family1(target_type_id) {
+        if is_polymorphic_type(target_type_id) {
             have_generics = true;
             continue;
-        }
-
-        if is_polymorphic_type(target_type_id) {
-            return Err(Reason::Polymorphic);
         }
 
         if input_type_id == UNKNOWNOID {
@@ -148,7 +144,9 @@ pub fn can_coerce_type(
         return Ok(false);
     }
 
-    if have_generics && !check_generic_type_consistency(catalog, input_typeids, target_typeids)? {
+    if have_generics
+        && super::generic::signature(catalog, input_typeids, target_typeids, None)?.is_none()
+    {
         return Ok(false);
     }
 
@@ -157,92 +155,6 @@ pub fn can_coerce_type(
 
 pub fn is_element_polymorphic_type(type_id: i64) -> bool {
     [ANYELEMENTOID, ANYNONARRAYOID, ANYENUMOID].contains(&type_id)
-}
-
-/// Whether the arguments that the row declares `anyelement`, `anynonarray`,
-/// `anyenum`, `anyarray`, `anyrange` or `anymultirange` agree: the element
-/// arguments have one type, an array argument has an array type, and a range
-/// or multirange argument has a range or multirange type. The `anycompatible`
-/// types are not handled.
-fn check_generic_type_consistency(
-    catalog: &dyn Catalog,
-    actual_arg_types: &[i64],
-    declared_arg_types: &[i64],
-) -> Result<bool, Reason> {
-    let mut elem_typeid = INVALID_OID;
-    let mut array_typelem = INVALID_OID;
-    let mut range_typeid = INVALID_OID;
-    let mut multirange_typeid = INVALID_OID;
-    let mut have_anynonarray = false;
-    let mut have_anyenum = false;
-    for (&actual, &declared) in actual_arg_types.iter().zip(declared_arg_types) {
-        if !is_polymorphic_type_family1(declared) {
-            continue;
-        }
-        have_anynonarray |= declared == ANYNONARRAYOID;
-        have_anyenum |= declared == ANYENUMOID;
-        if actual == UNKNOWNOID {
-            continue;
-        }
-        match declared {
-            ANYARRAYOID => {
-                let actual = get_base_type(catalog, actual)?;
-                let elem = get_element_type(catalog, actual);
-                if elem == INVALID_OID {
-                    return Ok(false);
-                }
-                if array_typelem != INVALID_OID && array_typelem != elem {
-                    return Ok(false);
-                }
-                array_typelem = elem;
-            }
-            ANYRANGEOID | ANYMULTIRANGEOID => {
-                let actual = get_base_type(catalog, actual)?;
-                let kind = catalog.pg_type(actual).ok_or(Reason::MissingType)?.kind;
-                let (wanted, seen) = if declared == ANYRANGEOID {
-                    (TypeKind::Range, &mut range_typeid)
-                } else {
-                    (TypeKind::Multirange, &mut multirange_typeid)
-                };
-                if kind != wanted || (*seen != INVALID_OID && *seen != actual) {
-                    return Ok(false);
-                }
-                *seen = actual;
-            }
-            _ => {
-                if elem_typeid != INVALID_OID && elem_typeid != actual {
-                    return Ok(false);
-                }
-                elem_typeid = actual;
-            }
-        }
-    }
-    if (range_typeid != INVALID_OID || multirange_typeid != INVALID_OID)
-        && (elem_typeid != INVALID_OID || array_typelem != INVALID_OID)
-    {
-        return Err(Reason::Polymorphic);
-    }
-    if array_typelem != INVALID_OID {
-        if elem_typeid != INVALID_OID && elem_typeid != array_typelem {
-            return Ok(false);
-        }
-        elem_typeid = array_typelem;
-    }
-    if elem_typeid != INVALID_OID {
-        if have_anynonarray && get_element_type(catalog, elem_typeid) != INVALID_OID {
-            return Ok(false);
-        }
-        if have_anyenum
-            && catalog
-                .pg_type(elem_typeid)
-                .ok_or(Reason::MissingType)?
-                .kind
-                != TypeKind::Enum
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 pub fn type_category(catalog: &dyn Catalog, type_id: i64) -> Result<char, Reason> {
