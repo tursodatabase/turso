@@ -1009,7 +1009,7 @@ impl Default for UnbuiltViewsAndIndexes {
         Self {
             from_sql_indexes: crate::alloc::vec![],
             automatic_indices: HashMap::default(),
-            quoted_integer_keys: Vec::new(),
+            quoted_integer_keys: crate::alloc::vec![],
             views: UnbuiltViews::default(),
         }
     }
