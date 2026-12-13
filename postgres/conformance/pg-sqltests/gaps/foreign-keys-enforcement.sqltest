@@ -369,6 +369,40 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
+# The same kind of difference with a char(5) child key of a text parent key:
+# ON UPDATE CASCADE from 'ab' to 'ab ' writes the child key 'ab' again, which
+# as text is 'ab' and finds no parent key. PostgreSQL does not check the
+# child row when an earlier transaction inserted it, because its key did not
+# change. tursopg cannot tell which transaction inserted the row, so it
+# refuses the UPDATE with 0A000.
+@compat-gap "syntax:foreign-key"
+test fk-cross-type-char-to-text-cascade-to-the-same-char-key {
+    CREATE TABLE p (k text PRIMARY KEY);
+    CREATE TABLE c (k char(5) REFERENCES p (k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('ab');
+    INSERT INTO c VALUES ('ab');
+    UPDATE p SET k = 'ab ';
+    SELECT '[' || k || ']' FROM c;
+}
+expect {
+    [ab]
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL compares a numeric child key with a float8 parent key after it
+# casts the child key to float8, and so does tursopg.
+test fk-cross-type-numeric-to-float8-accepts-matching-row {
+    CREATE TABLE p (k float8 PRIMARY KEY);
+    CREATE TABLE c (k numeric REFERENCES p (k));
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (2);
+    SELECT k FROM c;
+}
+expect {
+    2
+}
+
 test fk-cross-type-text-to-varchar-rejects-orphan {
     CREATE TABLE p (code varchar(4) PRIMARY KEY);
     CREATE TABLE c (code text REFERENCES p (code));
