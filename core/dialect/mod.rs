@@ -177,6 +177,7 @@ impl dyn Dialect {
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
             .foreign_key_order(self.foreign_key_order())
+            .foreign_key_conversion_lookup(self.foreign_key_conversion_lookup())
             .build())
     }
 }
@@ -630,18 +631,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// the table has pending trigger events.
     fn table_removal_runs_foreign_key_actions(&self) -> bool;
 
-    /// How a foreign key compares a key column whose type is `child` with the
-    /// key column it references, whose type is `parent`, when the two types
-    /// store equal values differently. `child` and `parent` are the names that
-    /// the schema stores the types under, without their domains. None when a
-    /// value of one column is equal to a value of the other only if their
-    /// stored forms are equal. SQLite gives None.
-    ///
-    /// Both types must read their stored values unchanged (see
-    /// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because
-    /// an ON DELETE or ON UPDATE action gets the stored key values as
-    /// parameters of these types. The engine asserts this.
-    fn foreign_key_conversion(&self, child: &str, parent: &str) -> Option<ForeignKeyConversion>;
+    /// How a foreign key compares a key column with the key column it
+    /// references when their two types store equal values differently (see
+    /// [ForeignKeyConversionLookup]). The schema keeps the lookup and calls
+    /// it when it resolves a foreign key. SQLite has no such types, so its
+    /// lookup always gives None.
+    fn foreign_key_conversion_lookup(&self) -> ForeignKeyConversionLookup;
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
@@ -1269,14 +1264,26 @@ pub enum ForeignKeyOrder {
     OldestFirst,
 }
 
+/// Finds how a foreign key converts key values between a child key column
+/// whose type is `child` and the parent key column it references, whose type
+/// is `parent`. `child` and `parent` are the names that the schema stores the
+/// types under, without their domains. The lookup gives None when the key
+/// needs no conversion: comparing the stored values with the comparison of
+/// the parent column finds the matching rows on both sides.
+///
+/// Both types of a conversion must read their stored values unchanged (see
+/// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because an
+/// ON DELETE or ON UPDATE action gets the stored key values as parameters of
+/// these types. The engine asserts this when it gives an action such a
+/// parameter.
+pub type ForeignKeyConversionLookup = fn(child: &str, parent: &str) -> Option<ForeignKeyConversion>;
+
 /// The scalar functions that convert a key value of a foreign key between the
 /// stored forms of the types of its child and parent key columns (see
-/// [Dialect::foreign_key_conversion]). Each function takes one stored value
-/// of one type and gives the stored value of the other type that is equal to
-/// it, or NULL when no value of the other type is equal to it. A dialect
-/// gives the functions themselves, so SQL cannot call them by name. Both key
-/// column types must read their stored values unchanged (see
-/// [Dialect::foreign_key_conversion]).
+/// [ForeignKeyConversionLookup]). Each function takes one stored value of one
+/// type and gives the stored value of the other type that is equal to it, or
+/// NULL when no value of the other type is equal to it. A dialect gives the
+/// functions themselves, so SQL cannot call them by name.
 #[derive(Debug, Clone)]
 pub struct ForeignKeyConversion {
     /// From the type of the child key column to that of the parent key column.

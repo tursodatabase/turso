@@ -20,8 +20,8 @@ use crate::turso_debug_assert;
 use crate::{
     error::{SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY},
     schema::{
-        self, BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, ResolvedFkRef,
-        Table, SQLITE_SEQUENCE_TABLE_NAME,
+        self, BTreeCharacteristics, BTreeTable, ColDef, ColDefFlags, Column, Index, KeySide,
+        ResolvedFkRef, Table, SQLITE_SEQUENCE_TABLE_NAME,
     },
     sync::Arc,
     translate::{
@@ -40,8 +40,9 @@ use crate::{
         },
         fkeys::{
             build_index_affinity_string, emit_fk_restrict_halt, emit_fk_violation,
-            emit_guarded_fk_decrement, emit_scan_fk_children, fk_constraint_info, index_probe,
-            open_read_index, open_read_table, KeyConversions, KeySide,
+            emit_guarded_fk_decrement, emit_key_column_conversion, emit_key_conversion,
+            emit_scan_fk_children, fk_constraint_info, index_probe, open_read_index,
+            open_read_table,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -4530,6 +4531,10 @@ pub fn emit_fk_child_insert_checks(
     })? {
         let is_self_ref = fk_ref.is_self_referencing();
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+        // The register of column `pos` in the NEW row.
+        let new_reg = |pos: usize| {
+            layout.column_register(new_start_reg, new_rowid_reg, pos, &child_tbl.columns()[pos])
+        };
 
         let emit_missing_parent = |p: &mut ProgramBuilder| -> crate::Result<()> {
             if is_deferred {
@@ -4537,13 +4542,9 @@ pub fn emit_fk_child_insert_checks(
             }
 
             let fk_col_regs: Vec<usize> = fk_ref
-                .fk
-                .child_columns
+                .columns
                 .iter()
-                .map(|col_name| {
-                    let (i, col) = child_tbl.get_column(col_name).unwrap();
-                    layout.column_register(new_start_reg, new_rowid_reg, i, col)
-                })
+                .map(|column| new_reg(column.child_pos))
                 .collect();
             let constraint_info = Box::new(fk_constraint_info(
                 p,
@@ -4562,24 +4563,18 @@ pub fn emit_fk_child_insert_checks(
 
         // Short-circuit if any NEW component is NULL
         let fk_ok = program.allocate_label();
-        for cname in &fk_ref.fk.child_columns {
-            let (i, col) = child_tbl.get_column(cname).unwrap();
+        for column in fk_ref.columns.iter() {
             program.emit_insn(Insn::IsNull {
-                reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
+                reg: new_reg(column.child_pos),
                 target_pc: fk_ok,
             });
         }
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-            })
-            .expect("parent btree");
+        let parent_tbl = &fk_ref.parent_table;
         if fk_ref.parent_uses_rowid {
-            let pcur = open_read_table(program, &parent_tbl, database_id);
+            let pcur = open_read_table(program, parent_tbl, database_id);
 
             // first child col carries rowid
-            let (i_child, col_child) = child_tbl.get_column(&fk_ref.fk.child_columns[0]).unwrap();
-            let val_reg = layout.column_register(new_start_reg, new_rowid_reg, i_child, col_child);
+            let val_reg = new_reg(fk_ref.columns[0].child_pos);
 
             // Normalize rowid to integer for both the probe and the same-row fast path.
             let tmp = program.alloc_register();
@@ -4625,7 +4620,6 @@ pub fn emit_fk_child_insert_checks(
                 .as_ref()
                 .expect("parent unique index required");
             let ncols = fk_ref.fk.child_columns.len();
-            let conversions = KeyConversions::of(resolver, &fk_ref, &parent_tbl, database_id)?;
 
             if is_self_ref {
                 // A self-referential INSERT is checked before the new row has
@@ -4650,22 +4644,15 @@ pub fn emit_fk_child_insert_checks(
                 // entry yet, so reusing the coerced probe would invent a match
                 // that SQLite rejects.
                 let mismatch = program.allocate_label();
-                for (i, &child_pos) in fk_ref.child_pos.iter().enumerate() {
-                    let child_reg = layout.column_register(
-                        new_start_reg,
-                        new_rowid_reg,
-                        child_pos,
-                        &child_tbl.columns()[child_pos],
+                for column in fk_ref.columns.iter() {
+                    let child_reg = emit_key_column_conversion(
+                        program,
+                        column,
+                        KeySide::Parent,
+                        new_reg(column.child_pos),
+                        mismatch,
                     );
-                    let child_reg =
-                        conversions.emit_column(program, KeySide::Parent, i, child_reg, mismatch);
-                    let parent_pos = fk_ref.parent_pos[i];
-                    let parent_reg = layout.column_register(
-                        new_start_reg,
-                        new_rowid_reg,
-                        parent_pos,
-                        &child_tbl.columns()[parent_pos],
-                    );
+                    let parent_reg = new_reg(column.parent_pos);
                     program.emit_insn(Insn::Ne {
                         lhs: child_reg,
                         rhs: parent_reg,
@@ -4688,10 +4675,9 @@ pub fn emit_fk_child_insert_checks(
             // Build NEW child probe from child NEW values, apply parent-index affinities.
             let probe = {
                 let start = program.alloc_registers(ncols);
-                for (k, cname) in fk_ref.fk.child_columns.iter().enumerate() {
-                    let (i, col) = child_tbl.get_column(cname).unwrap();
+                for (k, column) in fk_ref.columns.iter().enumerate() {
                     program.emit_insn(Insn::Copy {
-                        src_reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
+                        src_reg: new_reg(column.child_pos),
                         dst_reg: start + k,
                         extra_amount: 0,
                     });
@@ -4700,13 +4686,13 @@ pub fn emit_fk_child_insert_checks(
                     program.emit_insn(Insn::Affinity {
                         start_reg: start,
                         count: cnt,
-                        affinities: build_index_affinity_string(idx, &parent_tbl),
+                        affinities: build_index_affinity_string(idx, parent_tbl),
                     });
                 }
                 start
             };
             let missing = program.allocate_label();
-            conversions.emit_in_place(program, KeySide::Parent, probe, missing);
+            emit_key_conversion(program, &fk_ref.columns, KeySide::Parent, probe, missing);
             index_probe(
                 program,
                 icur,
@@ -4739,7 +4725,7 @@ fn build_parent_key_image_for_insert(
     let start = program.alloc_registers(ncols);
     // Copy from the would-be parent insertion
     for (i, pname) in parent_cols.iter().enumerate() {
-        let src = if pref.parent_is_rowid[i] {
+        let src = if pref.columns[i].parent_is_rowid {
             insertion.key_register()
         } else {
             insertion
@@ -4824,7 +4810,6 @@ pub fn emit_parent_side_fk_decrement_on_insert(
         emit_scan_fk_children(
             program,
             &pref,
-            &KeyConversions::of(resolver, &pref, parent_table, database_id)?,
             new_pk_start,
             None,
             database_id,

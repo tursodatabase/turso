@@ -53,12 +53,8 @@ impl Dialect for SqliteDialect {
         None
     }
 
-    fn foreign_key_conversion(
-        &self,
-        _child: &str,
-        _parent: &str,
-    ) -> Option<turso_core::dialect::ForeignKeyConversion> {
-        None
+    fn foreign_key_conversion_lookup(&self) -> turso_core::dialect::ForeignKeyConversionLookup {
+        |_, _| None
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
