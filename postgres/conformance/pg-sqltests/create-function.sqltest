@@ -1877,7 +1877,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    function tw makes an expression that is nested more than 48 levels deep, which is not supported
+    function a makes an expression that is nested more than 48 levels deep, which is not supported
 }
 
 # The sort term of WITHIN GROUP is an argument too, so the call names a

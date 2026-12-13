@@ -528,6 +528,7 @@ impl<'a> CatalogContext<'a> {
         use crate::translate::expr::{expr_contains_function, is_volatile_function};
 
         Ok(expr_contains_subquery(expr)
+            || crate::translate::expr::expr_references_any_subquery(expr)
             || expr_contains_function(expr, self, |func| {
                 is_volatile_function(func, self.dialect.as_ref())
             })?)
@@ -570,11 +571,71 @@ impl<'a> CatalogContext<'a> {
         argument_count: usize,
         usage_role: Option<RoleId>,
     ) -> Result<Option<crate::dialect::SqlFunction>> {
+        // FIXME(pg-catalog): The types of the arguments are not known here,
+        // so a call that they choose the function of is refused. Each caller
+        // is to choose the function as bind_names does, after it has bound
+        // the arguments ([CatalogContext::choose_sql_function]).
         match self.look_up_sql_function(name, argument_count, None, usage_role)? {
             SqlFunctionLookup::None => Ok(None),
             SqlFunctionLookup::Found(function) => Ok(Some(function)),
             SqlFunctionLookup::NeedsArgumentTypes(refusal) => Err(refusal),
         }
+    }
+
+    /// What a call of `name` with `argument_count` arguments finds, before
+    /// the types of the arguments are known. `written` says who wrote the
+    /// call.
+    pub(crate) fn find_sql_function(
+        &self,
+        name: &str,
+        argument_count: usize,
+        written: WrittenCall,
+    ) -> Result<SqlFunctionLookup> {
+        let usage_role = match written {
+            WrittenCall::ByStatement => self.lookup_usage_role(),
+            WrittenCall::InDefinition => None,
+        };
+        self.look_up_sql_function(name, argument_count, None, usage_role)
+    }
+
+    /// The expression that the engine compiles in place of a call of the
+    /// SQL function `name` with the bound arguments `args`, whose types
+    /// `argument_types` gives. None when the call is not of an SQL function.
+    /// `bind_body` binds the body of the function before the arguments take
+    /// the place of its parameters, so each argument is bound only once.
+    /// `added` counts the expressions that the body adds, and comes with the
+    /// expressions that the bodies of the calls in `args` added.
+    pub(crate) fn choose_sql_function(
+        &self,
+        name: &str,
+        args: &[Box<ast::Expr>],
+        clauses: AggregateClauses,
+        argument_types: &dyn Fn() -> Vec<crate::dialect::OperandType>,
+        added: &mut usize,
+        bind_body: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
+    ) -> Result<Option<ast::Expr>> {
+        let usage_role = self.lookup_usage_role();
+        let function =
+            match self.look_up_sql_function(name, args.len(), Some(argument_types), usage_role)? {
+                SqlFunctionLookup::None => return Ok(None),
+                SqlFunctionLookup::Found(function) => function,
+                SqlFunctionLookup::NeedsArgumentTypes(refusal) => return Err(refusal),
+            };
+        clauses.check_scalar_function(name)?;
+        check_sql_function_body(name, &function.body, &*self.dialect, self.symbol_table)?;
+        let mut body = function.body;
+        count_added_expressions(added, expression_count(&body)?, name)?;
+        self.inline_function_calls_in(&mut body, name, 1, added)?;
+        let uses = parameter_uses(&body, args.len())?;
+        bind_body(&mut body)?;
+        // The calls of SQL functions in an argument are chosen before the call
+        // that takes the argument, so an argument is copied as it is.
+        let substitutes =
+            self.arguments_for_parameters(name, args, &uses, name, added, &mut |arg, _| {
+                Ok(Cow::Borrowed(arg))
+            })?;
+        substitute_arguments(&mut body, &substitutes)?;
+        Ok(Some(body))
     }
 
     fn look_up_sql_function(
