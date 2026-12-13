@@ -140,7 +140,9 @@ pub trait DialectChecks {
     fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
 
     /// Refuses `DROP TABLE` or `TRUNCATE` of `table` in `namespace` when a
-    /// foreign key of another table references it.
+    /// foreign key of another table references it. A table in
+    /// [Connection::removal_scope] does not count, because the statement
+    /// removes it too.
     ///
     /// PostgreSQL refuses `DROP TABLE` with 2BP01 and `TRUNCATE` with 0A000.
     /// SQLite allows `DROP TABLE` and handles the foreign keys as for a

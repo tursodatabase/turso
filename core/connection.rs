@@ -6,6 +6,7 @@ use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
+use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
@@ -371,6 +372,34 @@ impl StorageStatsRead {
     }
 }
 
+/// The objects that the running statement removes together with its
+/// target. A dependent object in the scope does not stop the removal,
+/// because the same statement removes it too. The order in which the
+/// statement removes the objects does not matter.
+#[derive(Clone, Debug)]
+pub enum RemovalScope {
+    /// Every object of the namespace, for `DROP SCHEMA ... CASCADE`.
+    Namespace(NamespaceId),
+    /// The tables and views of the main database that one `DROP` or
+    /// `TRUNCATE` of several relations, or `DROP ... CASCADE`, drops or
+    /// empties.
+    Relations(Arc<[(NamespaceId, Ident)]>),
+}
+
+impl RemovalScope {
+    /// Whether the statement removes the table or view `relation` of
+    /// `namespace`: drops it with what it owns, or for `TRUNCATE` deletes
+    /// all of its rows.
+    pub fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
+        match self {
+            Self::Namespace(removed) => *removed == namespace,
+            Self::Relations(relations) => relations.iter().any(|(removed_namespace, removed)| {
+                *removed_namespace == namespace && removed.is(relation)
+            }),
+        }
+    }
+}
+
 /// A stack of triggers. A connection has one stack for the triggers that it
 /// compiles and one for the triggers that it executes.
 pub struct TriggerStack {
@@ -617,9 +646,9 @@ pub struct Connection {
     is_mvcc_bootstrap_connection: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
     fk_pragma: CompiledFlag,
-    /// The namespace whose objects this connection is dropping one statement
-    /// at a time.
-    namespace_being_dropped: RwLock<Option<NamespaceId>>,
+    /// What the statements that this connection prepares remove together
+    /// with their targets.
+    removal_scope: RwLock<Option<RemovalScope>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
     defer_fk_pragma: CompiledFlag,
     pub(crate) fk_deferred_violations: AtomicIsize,
@@ -869,7 +898,7 @@ impl Connection {
             ),
             enable_load_extension: AtomicBool::new(db.can_load_extensions()),
             fk_pragma: CompiledFlag::new(false),
-            namespace_being_dropped: RwLock::new(None),
+            removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
             fk_deferred_violations: AtomicIsize::new(0),
             triggers_enabled: CompiledFlag::new(true),
@@ -1878,16 +1907,16 @@ impl Connection {
         self.fk_pragma.get()
     }
 
-    /// Names the namespace whose objects the statements prepared from now on
-    /// drop one at a time, or None. An object of that namespace that depends
-    /// on a dropped object does not stop the drop, because it is dropped too.
-    pub fn set_namespace_being_dropped(&self, namespace: Option<NamespaceId>) {
-        *self.namespace_being_dropped.write() = namespace;
+    /// Sets what the statements prepared from now on remove together with
+    /// their targets, or None. A dependent object in `scope` does not stop
+    /// such a statement.
+    pub fn set_removal_scope(&self, scope: Option<RemovalScope>) {
+        *self.removal_scope.write() = scope;
         self.bump_prepare_context_generation();
     }
 
-    pub fn namespace_being_dropped(&self) -> Option<NamespaceId> {
-        *self.namespace_being_dropped.read()
+    pub fn removal_scope(&self) -> Option<RemovalScope> {
+        self.removal_scope.read().clone()
     }
 
     /// Turns non-TEMP triggers on or off for statements prepared from now on.

@@ -3290,3 +3290,52 @@ fn removal_of_tables_in_a_foreign_key_cycle_together_succeeds() {
         .unwrap();
     assert_eq!(rows[0][0], Value::from_i64(0));
 }
+
+/// A dependent that the same DROP removes does not stop the DROP, so the
+/// DETAIL lists only the dependents outside the dropped tables.
+#[test]
+fn removal_of_several_tables_reports_only_dependents_that_stay() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE p (id SERIAL PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE q (n INT DEFAULT nextval('p_id_seq'))")
+        .unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id))")
+        .unwrap();
+
+    let e = exec_err(&conn, "DROP TABLE p, q");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop desired object(s) because other objects depend on them"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint c_pid_fkey on table c depends on table p")
+    );
+}
+
+/// A refused DROP of several tables keeps all of them, also the ones that it
+/// dropped before the refusal. The next statement does not skip the
+/// dependents that the refused DROP skipped.
+#[test]
+fn refused_removal_of_several_tables_keeps_them_all() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE p (id SERIAL PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE q (n INT DEFAULT nextval('p_id_seq'))")
+        .unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id))")
+        .unwrap();
+
+    assert_eq!(exec_err(&conn, "DROP TABLE q, p").sqlstate, "2BP01");
+    conn.execute("INSERT INTO q DEFAULT VALUES").unwrap();
+
+    conn.execute("DROP TABLE c").unwrap();
+    let e = exec_err(&conn, "DROP TABLE p");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("the default of column n in table q depends on sequence p_id_seq")
+    );
+}

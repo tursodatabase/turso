@@ -819,7 +819,8 @@ pub fn translate_drop_view(
 
 /// A description of each object that depends on the table or view `name` of
 /// `namespace`, directly or through other objects, nearest first. `name` is
-/// normalized.
+/// normalized. An object in the connection's removal scope does not count,
+/// because the statement removes it too.
 pub(crate) fn dependents_blocking_drop(
     resolver: &Resolver,
     connection: &Connection,
@@ -829,7 +830,7 @@ pub(crate) fn dependents_blocking_drop(
     if namespace.database_id != crate::MAIN_DB_ID {
         return Vec::new();
     }
-    let namespace_being_dropped = connection.namespace_being_dropped();
+    let removal_scope = connection.removal_scope();
     resolver.with_schema(namespace.database_id, |schema| {
         resolver
             .catalog
@@ -838,9 +839,9 @@ pub(crate) fn dependents_blocking_drop(
             .iter()
             .rev()
             .filter(|dependent| match &dependent.object {
-                DependentObject::View { namespace, .. } => {
-                    Some(*namespace) != namespace_being_dropped
-                }
+                DependentObject::View { namespace, name } => !removal_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.removes(*namespace, name)),
             })
             .map(|dependent| describe_dependent(connection, schema, dependent))
             .collect()

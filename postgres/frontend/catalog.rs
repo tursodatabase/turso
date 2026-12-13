@@ -1104,6 +1104,8 @@ impl DialectChecks for PostgresDialect {
         ))
     }
 
+    // FIXME(pg-depend): This finds the foreign keys that reference `table` by
+    // reading every table. The pg_depend rows of `table` replace this scan.
     fn check_table_removal(
         &self,
         removal: TableRemoval,
@@ -1112,15 +1114,9 @@ impl DialectChecks for PostgresDialect {
         namespace: NamespaceId,
         table: &str,
     ) -> Result<()> {
-        let dropped_namespace = connection.namespace_being_dropped();
-        let removed_together = connection
-            .context::<crate::settings::PgSessionState>()
-            .and_then(crate::settings::PgSessionState::removed_together);
+        let removal_scope = connection.removal_scope();
         let mut referencing = Vec::new();
         for child_namespace in schema.namespace_ids() {
-            if dropped_namespace == Some(child_namespace) {
-                continue;
-            }
             for child in schema.tables(child_namespace) {
                 let Table::BTree(btree) = child.as_ref() else {
                     continue;
@@ -1133,15 +1129,13 @@ impl DialectChecks for PostgresDialect {
                     .iter()
                     .filter(|fk| fk.parent_namespace == namespace && fk.parent_table.is(table))
                     .peekable();
-                // Only a table with a key on `table` is looked up in
-                // `removed_together`, so a removal of R tables does not cost
-                // R lookups for each table of the schema.
+                // Only a table with a key on `table` is looked up in the
+                // removal scope, so a removal of R tables does not cost R
+                // lookups for each table of the schema.
                 if keys.peek().is_none()
-                    || removed_together.as_deref().is_some_and(|tables| {
-                        tables
-                            .iter()
-                            .any(|(ns, name)| *ns == child_namespace && btree.name.is(name))
-                    })
+                    || removal_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.removes(child_namespace, btree.name.as_str()))
                 {
                     continue;
                 }

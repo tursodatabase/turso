@@ -10,6 +10,7 @@ use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
+use crate::identifiers::PostgresIdentRules;
 use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_schema_usage};
 use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
@@ -22,11 +23,12 @@ use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
 use turso_core::dialect::Dialect;
 use turso_core::function::Func;
+use turso_core::schema::ident::Ident;
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
-    Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
+    Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId};
 use turso_pg_parser::cmdtag::CommandTag;
@@ -1006,22 +1008,24 @@ enum CommandContext {
     SchemaElement {
         schema: String,
     },
-    /// One statement of `DROP SCHEMA schema`.
+    /// One statement of `DROP SCHEMA schema`. `scope` is the namespace of
+    /// the schema.
     DropSchema {
         schema: String,
+        scope: RemovalScope,
     },
-    /// One statement of a DROP of tables or views with CASCADE. `relations`
-    /// are all the relations that the DROP removes.
+    /// One statement of a DROP of tables or views with CASCADE. `scope` has
+    /// all the relations that the DROP removes.
     Cascade {
-        relations: Arc<[Relation]>,
+        scope: RemovalScope,
     },
     /// One statement of a DROP of several tables or views without CASCADE.
     DropSeveral {
-        relations: Arc<[Relation]>,
+        scope: RemovalScope,
     },
     /// One statement of a TRUNCATE of several tables.
     TruncateSeveral {
-        relations: Arc<[Relation]>,
+        scope: RemovalScope,
     },
 }
 
@@ -1141,57 +1145,53 @@ impl DeferredExecution {
                 set_search_path(&conn, setting.as_deref(), SettingScope::Session)?;
                 result
             }
-            CommandContext::DropSchema { schema } => {
+            CommandContext::DropSchema { schema, scope } => {
                 let schema = schema.clone();
+                let scope = scope.clone();
                 let foreign_keys_enabled = conn.foreign_keys_enabled();
                 if foreign_keys_enabled {
                     conn.set_foreign_keys_enabled(false);
                 }
-                conn.set_namespace_being_dropped(
-                    conn.qualifier(&schema).map(|namespace| namespace.target.id),
-                );
-                let result = self.run_phase_inner(inner);
-                conn.set_namespace_being_dropped(None);
+                let result = self.run_in_removal_scope(inner, scope);
                 if foreign_keys_enabled {
                     conn.set_foreign_keys_enabled(true);
                 }
                 result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade { relations } => {
-                let relations = Arc::clone(relations);
-                self.run_removing_together(inner, relations)
+            CommandContext::Cascade { scope } => {
+                let scope = scope.clone();
+                self.run_in_removal_scope(inner, scope)
                     .map_err(unsupported_cascade_to_other_objects)
             }
-            CommandContext::DropSeveral { relations } => {
-                let relations = Arc::clone(relations);
-                self.run_removing_together(inner, relations)
+            CommandContext::DropSeveral { scope } => {
+                let scope = scope.clone();
+                self.run_in_removal_scope(inner, scope)
                     .map_err(crate::error::several_dropped_objects_have_dependents)
             }
-            CommandContext::TruncateSeveral { relations } => {
-                let relations = Arc::clone(relations);
-                self.run_removing_together(inner, relations)
+            CommandContext::TruncateSeveral { scope } => {
+                let scope = scope.clone();
+                self.run_in_removal_scope(inner, scope)
             }
         }
     }
 
-    /// Runs one statement of a DROP or TRUNCATE that removes `relations`
-    /// together. As in PostgreSQL, a foreign key between two of them does not
-    /// stop the removal, even in a cycle: `check_table_removal` ignores the
-    /// foreign keys among `relations`, and DROP TABLE and TRUNCATE run no
-    /// foreign key actions (`table_removal_runs_foreign_key_actions`).
-    /// `check_table_removal` still refuses a foreign key of a table outside
-    /// `relations`, and the savepoint around the statements undoes the ones
-    /// that ran before a refusal.
-    fn run_removing_together(
+    /// Runs one statement of a DROP or TRUNCATE that removes the objects of
+    /// `scope` together. As in PostgreSQL, a dependent object in `scope`
+    /// does not stop the removal, even in a cycle: the checks that refuse a
+    /// removal skip the objects of the connection's removal scope, and DROP
+    /// TABLE and TRUNCATE run no foreign key actions
+    /// (`table_removal_runs_foreign_key_actions`). A dependent object
+    /// outside `scope` still stops the statement, and the savepoint around
+    /// the statements undoes the ones that ran before the refusal.
+    fn run_in_removal_scope(
         &mut self,
         inner: &mut Statement,
-        relations: Arc<[Relation]>,
+        scope: RemovalScope,
     ) -> Result<IOResult<()>> {
         let conn = Arc::clone(&self.pg_conn.conn);
-        let state = session_state(&conn)?;
-        state.set_removed_together(Some(relations));
+        conn.set_removal_scope(Some(scope));
         let result = self.run_phase_inner(inner);
-        state.set_removed_together(None);
+        conn.set_removal_scope(None);
         result
     }
 
@@ -3120,6 +3120,7 @@ fn drop_schema_commands(
             command: DeferredCommand::Postgres(sql),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                scope: RemovalScope::Namespace(namespace),
             },
         })
         .collect();
@@ -3132,6 +3133,7 @@ fn drop_schema_commands(
             command: object.drop_command(&name),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                scope: RemovalScope::Namespace(namespace),
             },
         }));
     if let Some(namespace) = conn.qualifier(&name) {
@@ -3145,7 +3147,10 @@ fn drop_schema_commands(
         command: DeferredCommand::Ast(ast::Stmt::DropSchema {
             name: ast::Name::exact(name.clone()),
         }),
-        context: CommandContext::DropSchema { schema: name },
+        context: CommandContext::DropSchema {
+            schema: name,
+            scope: RemovalScope::Namespace(namespace),
+        },
     });
     Ok(commands)
 }
@@ -3221,18 +3226,18 @@ fn drop_relations_commands(
             .map(|(_, sql)| sql.clone());
         statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
-    let relations: Arc<[Relation]> = dropped.into();
+    let scope = removal_scope_of(dropped);
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
                 CommandContext::Cascade {
-                    relations: Arc::clone(&relations),
+                    scope: scope.clone(),
                 }
             } else {
                 CommandContext::DropSeveral {
-                    relations: Arc::clone(&relations),
+                    scope: scope.clone(),
                 }
             },
         })
@@ -3246,17 +3251,33 @@ fn truncate_commands(
 ) -> Result<Vec<DeferredStatement>> {
     let (mut statements, targets) =
         resolve_relation_targets(conn, &stmt.names, |quoted| format!("TRUNCATE {quoted}"));
-    let relations: Arc<[Relation]> = targets.iter().map(|(target, _)| target.clone()).collect();
-    statements.extend(targets.into_iter().map(|(_, sql)| sql));
+    let (relations, target_statements): (Vec<Relation>, Vec<String>) = targets.into_iter().unzip();
+    statements.extend(target_statements);
+    let scope = removal_scope_of(relations);
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: CommandContext::TruncateSeveral {
-                relations: Arc::clone(&relations),
+                scope: scope.clone(),
             },
         })
         .collect())
+}
+
+/// The removal scope of a statement that removes `relations` together.
+fn removal_scope_of(relations: Vec<Relation>) -> RemovalScope {
+    RemovalScope::Relations(
+        relations
+            .into_iter()
+            .map(|(namespace, name)| {
+                (
+                    namespace,
+                    Ident::with_rules(name, PostgresIdentRules::get()),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// Splits `names` into the SQL for each name that finds no relation, which

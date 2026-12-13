@@ -134,7 +134,7 @@ pub use cdc::{
 pub use connection::SubqueryUnnestingMode;
 pub(crate) use connection::TransactionState;
 pub use connection::{
-    resolve_ext_path, Connection, ReparseSchemaState, Row, StepResult, StorageStats,
+    resolve_ext_path, Connection, RemovalScope, ReparseSchemaState, Row, StepResult, StorageStats,
     StorageStatsRead, SymbolTable,
 };
 pub use connection_hooks::{ConnectionHooks, SavepointMemo};
