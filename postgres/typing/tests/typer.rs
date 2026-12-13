@@ -4,7 +4,7 @@
 use turso_ast::{
     self as ast, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
 };
-use turso_pg_typing::{type_expr, Builtins, Unsupported};
+use turso_pg_typing::{type_expr, Builtins, Error, Unsupported};
 
 const INT2: u32 = 21;
 const INT4: u32 = 23;
@@ -92,10 +92,7 @@ fn call(function: FunctionId, args: Vec<ast::Expr>, id: u32) -> ast::Expr {
     }
 }
 
-fn typed(
-    expr: ast::Expr,
-    columns: &'static [u32],
-) -> Result<(ast::Expr, DialectType), Unsupported> {
+fn typed(expr: ast::Expr, columns: &'static [u32]) -> Result<(ast::Expr, DialectType), Error> {
     type_expr(&expr, &Builtins, &Engine(columns))
 }
 
@@ -162,7 +159,7 @@ fn a_function_that_the_engine_does_not_run_is_unsupported() {
     // int8pl is PostgreSQL's int8 + int8.
     assert_eq!(
         typed(plus(column(0), column(0)), &[INT8]),
-        Err(Unsupported::NotImplemented)
+        Err(Error::Unsupported(Unsupported::NotImplemented))
     );
 }
 
@@ -171,12 +168,15 @@ fn a_node_outside_the_rules_makes_the_whole_expression_unsupported() {
     let string = ast::Expr::Literal(ast::Literal::String("'1'".to_string()));
     assert_eq!(
         typed(plus(column(0), string), &[INT4]),
-        Err(Unsupported::Node("String"))
+        Err(Error::Unsupported(Unsupported::Node("String")))
     );
-    assert_eq!(typed(column(0), &[]), Err(Unsupported::ColumnType));
+    assert_eq!(
+        typed(column(0), &[]),
+        Err(Error::Unsupported(Unsupported::ColumnType))
+    );
     assert_eq!(
         typed(cast(number("1"), "bigint"), &[]),
-        Err(Unsupported::TypeName)
+        Err(Error::Unsupported(Unsupported::TypeName))
     );
 }
 

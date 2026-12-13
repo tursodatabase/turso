@@ -28,6 +28,19 @@ pub enum Unsupported {
     NotImplemented,
 }
 
+/// Why the typer gave no type to an expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The typer lacks a PostgreSQL rule.
+    Unsupported(Unsupported),
+}
+
+impl From<Unsupported> for Error {
+    fn from(unsupported: Unsupported) -> Self {
+        Error::Unsupported(unsupported)
+    }
+}
+
 /// Types the bound expression `expr` by the PostgreSQL 18 rules (transformExpr
 /// in parse_expr.c). Returns the typed expression and its type. Constants
 /// become TypedConst; operators and casts become TypedCall of the function
@@ -36,7 +49,7 @@ pub fn type_expr(
     expr: &ast::Expr,
     catalog: &dyn Catalog,
     context: &dyn TypingContext,
-) -> Result<(ast::Expr, DialectType), Unsupported> {
+) -> Result<(ast::Expr, DialectType), Error> {
     let typer = Typer { catalog, context };
     typer.typed(expr)
 }
@@ -93,7 +106,7 @@ struct Typer<'a> {
 }
 
 impl Typer<'_> {
-    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Unsupported> {
+    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Error> {
         match expr {
             // A node that the typer wrote keeps its type.
             ast::Expr::TypedConst { ty, .. } => Ok((expr.clone(), *ty)),
@@ -131,8 +144,8 @@ impl Typer<'_> {
                 let operand = self.typed(operand)?;
                 self.cast(operand, target)
             }
-            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into())),
-            _ => Err(Unsupported::Node(expr.into())),
+            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
+            _ => Err(Unsupported::Node(expr.into()).into()),
         }
     }
 
@@ -143,7 +156,7 @@ impl Typer<'_> {
         name: &'static str,
         left: Option<(ast::Expr, DialectType)>,
         right: (ast::Expr, DialectType),
-    ) -> Result<(ast::Expr, DialectType), Unsupported> {
+    ) -> Result<(ast::Expr, DialectType), Error> {
         let left_type = left.as_ref().map(|(_, ty)| ty.id.0);
         let row = self.catalog.operator(name, left_type, right.1.id.0).ok_or(
             Unsupported::NoExactOperator {
@@ -168,7 +181,7 @@ impl Typer<'_> {
         &self,
         operand: (ast::Expr, DialectType),
         target: DialectType,
-    ) -> Result<(ast::Expr, DialectType), Unsupported> {
+    ) -> Result<(ast::Expr, DialectType), Error> {
         let expr = coerce(
             operand.0,
             operand.1,
@@ -181,15 +194,15 @@ impl Typer<'_> {
     }
 
     /// The type that a written type name stands for, as the catalog finds it.
-    fn named_type(&self, type_name: &ast::Type) -> Result<DialectType, Unsupported> {
+    fn named_type(&self, type_name: &ast::Type) -> Result<DialectType, Error> {
         if type_name.size.is_some() || type_name.array_dimensions > 0 {
-            return Err(Unsupported::TypeName);
+            return Err(Unsupported::TypeName.into());
         }
         self.builtin(&type_name.name)
     }
 
-    fn builtin(&self, name: &str) -> Result<DialectType, Unsupported> {
-        type_named(name, self.catalog).ok_or(Unsupported::TypeName)
+    fn builtin(&self, name: &str) -> Result<DialectType, Error> {
+        Ok(type_named(name, self.catalog).ok_or(Unsupported::TypeName)?)
     }
 }
 
