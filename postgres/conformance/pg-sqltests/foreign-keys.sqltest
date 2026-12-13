@@ -1545,3 +1545,151 @@ test fk-drop-unreferenced-column-of-parent {
 expect {
     1
 }
+
+# An ON DELETE or ON UPDATE action finds the child rows with the parent key
+# as parameters. A date stores its day number (8766 for 2024-01-01), which is
+# not valid input of the date type, so each parameter must have the type of
+# its key column. Time and timestamp keys store numbers too.
+test fk-on-delete-cascade-date-key {
+    CREATE TABLE p (k date PRIMARY KEY);
+    CREATE TABLE c (k date REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01');
+    INSERT INTO c VALUES ('2024-01-01');
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+test fk-on-delete-cascade-time-key {
+    CREATE TABLE p (k time PRIMARY KEY);
+    CREATE TABLE c (k time REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('10:00');
+    INSERT INTO c VALUES ('10:00');
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+test fk-on-update-cascade-timestamp-key {
+    CREATE TABLE p (k timestamp PRIMARY KEY);
+    CREATE TABLE c (k timestamp REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01 10:00');
+    INSERT INTO c VALUES ('2024-01-01 10:00');
+    UPDATE p SET k = '2024-02-02 11:00';
+    SELECT k FROM c;
+}
+expect {
+    2024-02-02 11:00:00
+}
+
+test fk-on-delete-set-null-timestamptz-key {
+    CREATE TABLE p (k timestamptz PRIMARY KEY);
+    CREATE TABLE c (k timestamptz REFERENCES p ON DELETE SET NULL);
+    INSERT INTO p VALUES ('2024-01-01 10:00+00');
+    INSERT INTO c VALUES ('2024-01-01 10:00+00');
+    DELETE FROM p;
+    SELECT count(*) FROM c WHERE k IS NULL;
+}
+expect {
+    1
+}
+
+test fk-on-delete-set-default-date-key {
+    CREATE TABLE p (k date PRIMARY KEY);
+    CREATE TABLE c (k date DEFAULT '2000-01-01' REFERENCES p ON DELETE SET DEFAULT);
+    INSERT INTO p VALUES ('2000-01-01'), ('2024-01-01');
+    INSERT INTO c VALUES ('2024-01-01');
+    DELETE FROM p WHERE k = '2024-01-01';
+    SELECT k FROM c;
+}
+expect {
+    2000-01-01
+}
+
+# A numeric parent key and an int child key compare in the order of
+# numeric, which has no collation name.
+test fk-on-update-cascade-numeric-parent-int-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2;
+    SELECT k FROM c;
+}
+expect {
+    2
+}
+
+test fk-on-delete-set-null-numeric-parent-int-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON DELETE SET NULL);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DELETE FROM p;
+    SELECT count(*) FROM c WHERE k IS NULL;
+}
+expect {
+    1
+}
+
+test fk-on-delete-cascade-numeric-parent-bigint-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k bigint REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES (5), (6);
+    INSERT INTO c VALUES (5), (6);
+    DELETE FROM p WHERE k = 5;
+    SELECT k FROM c;
+}
+expect {
+    6
+}
+
+# ON UPDATE CASCADE assigns the new numeric key to the int child column with
+# the cast of an assignment, which rounds 2.5 to 3. No parent key is 3.
+test fk-on-update-cascade-numeric-parent-to-a-fraction-fails {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2.5;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_k_fkey"
+}
+
+# The key (d, d2) has an unconverted column, d (a date child of a date
+# parent), and a converted column, d2 (a date child of a timestamp parent).
+# The action gets the OLD value of d with the parent type, and the OLD value
+# of d2 with the child type.
+test fk-on-update-and-delete-cascade-key-with-converted-and-unconverted-columns {
+    CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
+    CREATE TABLE c (d date, d2 date, FOREIGN KEY (d, d2) REFERENCES p (d, ts) ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01', '2024-01-01 00:00'), ('2024-03-03', '2024-03-03 00:00');
+    INSERT INTO c VALUES ('2024-01-01', '2024-01-01'), ('2024-03-03', '2024-03-03');
+    UPDATE p SET d = '2024-02-02', ts = '2024-02-02 00:00' WHERE d = '2024-01-01';
+    DELETE FROM p WHERE d = '2024-03-03';
+    SELECT d, d2 FROM c;
+}
+expect {
+    2024-02-02|2024-02-02
+}
+
+# ON UPDATE CASCADE assigns the new float8 key to the int child column with
+# the cast of an assignment. The new key is a parameter of type float8, not
+# an untyped literal that the input function of int would read.
+test fk-on-update-cascade-float8-parent-int-child {
+    CREATE TABLE p (k float8 PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2;
+    SELECT k FROM c;
+}
+expect {
+    2
+}

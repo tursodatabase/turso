@@ -1622,10 +1622,12 @@ fn qualified_table_name(table_name: &str, db_name: Option<&str>) -> QualifiedNam
 /// ```
 ///
 /// Parameters `?1..?n` hold the old parent key, and `?n+1..?2n` the new
-/// parent key. A converted key value, and one whose child key compares as a
-/// value of the parent type, has a parameter of its type. A column without a
-/// default gets NULL for SET DEFAULT. Also returns the description of the
-/// action program.
+/// parent key. Each parameter has the type of the key value that it holds,
+/// as a trigger's OLD and NEW parameters do. PostgreSQL gives each parameter
+/// of its foreign key queries the type of the parent key column; here a
+/// converted OLD key value has the type of the child column instead. A column
+/// without a default gets NULL for SET DEFAULT. Also returns the description
+/// of the action program.
 ///
 /// It returns the statement in a [Box] and it is not inlined, so that the frames
 /// on the recursive path of nested programs keep only the [Box] (see
@@ -1643,20 +1645,22 @@ fn generate_fk_action_stmt(
     let where_clause = Some(Box::new(build_fk_match_where_clause(child_cols, |i| {
         let column = &fk_ref.columns[i];
         // The caller converts the OLD key value of a converted column to the
-        // child type, so the action compares two values of one type.
+        // child type, so the action compares two values of one type. Any
+        // other value keeps the type of the parent column. Without a type,
+        // the PostgreSQL frontend reads a parameter as an untyped literal,
+        // with the input function of the type that it is compared with.
         let custom_type = match column.comparison {
             KeyColumnComparison::Converted { .. } => {
                 action_parameter_type(&fk_ref.child_table, column.child_pos, schema)
             }
-            KeyColumnComparison::AsParentType => {
+            KeyColumnComparison::AsParentType | KeyColumnComparison::Unconverted => {
                 action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)
             }
-            KeyColumnComparison::Unconverted => Ok(None),
         }?;
         // SQL can name only a text collation, such as BINARY or NOCASE. A
         // type that has its own order, such as numeric, compares in that
         // order (see comparison_collation), so its parameter names none.
-        let collation = match &column.parent_collation {
+        let collation = match column.collation(KeySide::Child) {
             CollationSeq::Text(collation) => Some(collation.name()),
             CollationSeq::Type(_) => None,
         };
@@ -1708,21 +1712,13 @@ fn generate_fk_action_stmt(
         .map(|(i, col)| {
             let value = match action {
                 RefAct::Cascade => {
-                    // The NEW key of a converted column, or of one that
-                    // compares as the parent type, has the type of the parent
-                    // column, so the action assigns it to the child column
-                    // with the dialect's cast, as PostgreSQL does.
+                    // The NEW key has the type of the parent column, so the
+                    // action assigns it to the child column with the
+                    // dialect's cast, as PostgreSQL does.
                     let column = &fk_ref.columns[i];
-                    let custom_type = match column.comparison {
-                        KeyColumnComparison::Converted { .. }
-                        | KeyColumnComparison::AsParentType => {
-                            action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)?
-                        }
-                        KeyColumnComparison::Unconverted => None,
-                    };
                     Expr::Parameter(ast::Parameter::for_column(
                         fk_param(child_cols.len() + i + 1),
-                        custom_type,
+                        action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)?,
                         None,
                         false,
                     ))
