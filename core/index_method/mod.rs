@@ -80,14 +80,12 @@ pub trait IndexMethodAttachment: std::fmt::Debug + Send + Sync {
     fn init(&self) -> Result<Box<dyn IndexMethodCursor>>;
     fn backing_schema(&self) -> BackingSchema;
 
-    /// Returns a replacement after a table rename, or None if no rebinding is needed.
+    /// Returns a copy of this attachment for the table renamed to `to`.
     fn rename_table(
         &self,
-        _dialect: &dyn crate::dialect::Dialect,
-        _to: &str,
-    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
-        Ok(None)
-    }
+        dialect: &dyn crate::dialect::Dialect,
+        to: &str,
+    ) -> Result<Arc<dyn IndexMethodAttachment>>;
 
     /// Returns the result expression this index provides for the captured query parameters.
     /// The planner compares it with the requested expression before using an index result
@@ -106,12 +104,10 @@ pub trait IndexMethodAttachment: std::fmt::Debug + Send + Sync {
     /// Returns the attachment to use from now on, or None to keep this one
     fn rename_column(
         &self,
-        _dialect: &dyn crate::dialect::Dialect,
-        _from: &str,
-        _to: &str,
-    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
-        Ok(None)
-    }
+        dialect: &dyn crate::dialect::Dialect,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

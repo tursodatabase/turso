@@ -276,9 +276,26 @@ impl IndexMethodAttachment for VectorSparseInvertedIndexMethodAttachment {
         &self,
         dialect: &dyn crate::dialect::Dialect,
         to: &str,
-    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
+    ) -> Result<Arc<dyn IndexMethodAttachment>> {
         let mut configuration = self.configuration.clone();
         configuration.table_name = to.to_string();
+        VectorSparseInvertedIndexMethod.attach(dialect, &configuration)
+    }
+
+    fn rename_column(
+        &self,
+        dialect: &dyn crate::dialect::Dialect,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
+        if !self.configuration.columns[0]
+            .name
+            .eq_ignore_ascii_case(from)
+        {
+            return Ok(None);
+        }
+        let mut configuration = self.configuration.clone();
+        configuration.columns[0].name = to.to_string();
         VectorSparseInvertedIndexMethod
             .attach(dialect, &configuration)
             .map(Some)

@@ -17178,9 +17178,8 @@ pub fn op_rename_table(
             let Some(method) = &index.index_method else {
                 continue;
             };
-            if let Some(replacement) = method.rename_table(dialect.as_ref(), &normalized_to)? {
-                renamed_methods.insert(index.name.key(), replacement);
-            }
+            let replacement = method.rename_table(dialect.as_ref(), &normalized_to)?;
+            renamed_methods.insert(index.name.key(), replacement);
         }
         if let Some(mut indexes) = schema.take_indices(*namespace, &normalized_from) {
             // An automatic index is named after the table's mangled name, the

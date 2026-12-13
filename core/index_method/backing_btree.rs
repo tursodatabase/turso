@@ -39,11 +39,21 @@ impl IndexMethodAttachment for BackingBTreeIndexMethodAttachment {
         &self,
         _dialect: &dyn crate::dialect::Dialect,
         to: &str,
-    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
-        Ok(Some(Arc::new(Self {
+    ) -> Result<Arc<dyn IndexMethodAttachment>> {
+        Ok(Arc::new(Self {
             table_name: to.to_string(),
             index_name: self.index_name.clone(),
-        })))
+        }))
+    }
+
+    /// The attachment holds no column names, so it stays as it is.
+    fn rename_column(
+        &self,
+        _dialect: &dyn crate::dialect::Dialect,
+        _from: &str,
+        _to: &str,
+    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
+        Ok(None)
     }
 
     fn definition<'a>(&'a self) -> IndexMethodDefinition<'a> {

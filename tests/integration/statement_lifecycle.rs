@@ -60,6 +60,26 @@ impl turso_core::index_method::IndexMethodAttachment for FailingPrepareAttachmen
     fn backing_schema(&self) -> turso_core::index_method::BackingSchema {
         turso_core::index_method::BackingSchema::default()
     }
+
+    fn rename_table(
+        &self,
+        _dialect: &dyn turso_core::Dialect,
+        to: &str,
+    ) -> Result<Arc<dyn turso_core::index_method::IndexMethodAttachment>> {
+        Ok(Arc::new(FailingPrepareAttachment {
+            table_name: to.to_string(),
+            index_name: self.index_name.clone(),
+        }))
+    }
+
+    fn rename_column(
+        &self,
+        _dialect: &dyn turso_core::Dialect,
+        _from: &str,
+        _to: &str,
+    ) -> Result<Option<Arc<dyn turso_core::index_method::IndexMethodAttachment>>> {
+        Ok(None)
+    }
 }
 
 impl turso_core::index_method::IndexMethodCursor for FailingPrepareCursor {
