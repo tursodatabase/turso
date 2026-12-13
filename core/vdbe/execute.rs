@@ -20493,6 +20493,7 @@ mod tests {
         let prepare_context = PrepareContext {
             database_ptr: 0,
             generation: 0,
+            schema_version: 0,
         };
         let prepared = builder
             .build_prepared_program(prepare_context, Vec::new(), false, "")

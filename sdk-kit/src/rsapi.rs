@@ -1750,9 +1750,30 @@ impl TursoStatement {
     }
     /// returns column count
     pub fn column_count(&self) -> usize {
-        let handle = self.handle.lock().unwrap();
-        match handle.as_ref() {
-            Some(stmt) => stmt.num_columns(),
+        // Reprepare best-effort while the statement is idle so callers such as
+        // database/sql's Columns() see updated column metadata after DDL
+        // without stepping any bytecode. Declare `_guard` before locking
+        // `handle` so `handle` drops before `ConcurrentGuardToken::drop`
+        // drains deferred drops. Only take the guard in `Init` so per-row
+        // `column_count()` calls avoid atomic guard traffic and cannot race
+        // with other statements on the connection; check `sync_operation_active`
+        // only after holding `_guard` (matching step/execute) so the connection
+        // cannot release its write lock between the check and reprepare.
+        // Reprepare errors (e.g. DROP TABLE) are left for step().
+        let _guard;
+        let mut handle = self.handle.lock().unwrap();
+        match handle.as_mut() {
+            Some(stmt) => {
+                if stmt.execution_state().is_init() {
+                    _guard = self.concurrent_guard.try_use().ok();
+                    if _guard.is_some()
+                        && !sync_operation_active(self.sync_busy.as_ref(), stmt.get_connection())
+                    {
+                        let _ = stmt.reprepare_if_needed();
+                    }
+                }
+                stmt.num_columns()
+            }
             None => 0,
         }
     }
@@ -3212,5 +3233,50 @@ mod tests {
             assert!(matches!(result, Err(TursoError::Busy(_))), "{end}");
         }
         assert_eq!(count_rows(&other), Value::from_i64(2));
+    }
+
+    #[test]
+    fn column_count_skips_reprepare_while_busy_or_syncing() {
+        let (_file, holder, other) = open_holder_and_writer();
+        execute_sql(&holder, "CREATE TABLE t(a INTEGER)");
+        let gate = Arc::new(super::SyncBusyGate::default());
+        let config = config_with_features(None);
+        let other = super::TursoConnection::new_with_sync_busy(
+            &config,
+            other.connection.clone(),
+            Some(gate.clone()),
+        );
+
+        let mut stmt = other.prepare_single("SELECT * FROM t").unwrap();
+        assert_eq!(stmt.column_count(), 1);
+
+        execute_sql(&holder, "ALTER TABLE t ADD COLUMN b TEXT");
+
+        // While a sync operation is active, column_count skips best-effort reprepare.
+        let sync_guard = super::SyncBusyGuard::new(gate.clone());
+        assert_eq!(stmt.column_count(), 1);
+        drop(sync_guard);
+
+        // While the connection's concurrent guard is held, column_count also skips reprepare.
+        let busy_guard = stmt.concurrent_guard.try_use().unwrap();
+        assert_eq!(stmt.column_count(), 1);
+        drop(busy_guard);
+
+        // Once both guards are released, column_count refreshes the column metadata.
+        assert_eq!(stmt.column_count(), 2);
+
+        // While the statement is Running, column_count skips reprepare even when
+        // the connection guard is free, and does not interfere when it is held.
+        execute_sql(&holder, "INSERT INTO t VALUES (1, 'a')");
+        assert_eq!(stmt.step(None).unwrap(), TursoStatusCode::Row);
+        execute_sql(&holder, "ALTER TABLE t ADD COLUMN c INTEGER");
+        assert_eq!(stmt.column_count(), 2);
+        let busy_guard = stmt.concurrent_guard.try_use().unwrap();
+        assert_eq!(stmt.column_count(), 2);
+        drop(busy_guard);
+
+        // After reset returns to Init, column_count picks up the third column.
+        stmt.reset().unwrap();
+        assert_eq!(stmt.column_count(), 3);
     }
 }
