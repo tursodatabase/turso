@@ -434,16 +434,7 @@ impl<'a> CatalogContext<'a> {
         // body reads more than once is a copy with its calls inlined.
         let mut substitutes: Vec<Cow<'_, ast::Expr>> = Vec::with_capacity(args.len());
         for (position, arg) in args.iter().enumerate() {
-            let is_literal = match &**arg {
-                ast::Expr::Literal(_) | ast::Expr::Parameter(_) => true,
-                ast::Expr::Unary(
-                    ast::UnaryOperator::Negative | ast::UnaryOperator::Positive,
-                    operand,
-                ) if matches!(**operand, ast::Expr::Literal(ast::Literal::Numeric(_))) => true,
-                // A dialect can write a literal of its SQL as another
-                // expression, such as a cast.
-                _ => self.dialect.is_constant_that_cannot_fail(arg),
-            };
+            let is_literal = self.is_literal_argument(arg);
             // An argument for a parameter that the body does not read is
             // left out, so it is never compiled: an error in it is not
             // reported, and an aggregate in it does not make the calling
@@ -491,6 +482,21 @@ impl<'a> CatalogContext<'a> {
         }
         substitute_arguments(&mut body, &substitutes)?;
         Ok(Some(body))
+    }
+
+    /// Whether `arg`, an argument of a call of an SQL function, is a literal
+    /// or a parameter of the calling statement.
+    fn is_literal_argument(&self, arg: &ast::Expr) -> bool {
+        match arg {
+            ast::Expr::Literal(_) | ast::Expr::Parameter(_) => true,
+            ast::Expr::Unary(
+                ast::UnaryOperator::Negative | ast::UnaryOperator::Positive,
+                operand,
+            ) if matches!(**operand, ast::Expr::Literal(ast::Literal::Numeric(_))) => true,
+            // A dialect can write a literal of its SQL as another
+            // expression, such as a cast.
+            _ => self.dialect.is_constant_that_cannot_fail(arg),
+        }
     }
 
     /// Whether computing `expr` twice in one statement can give two values:
