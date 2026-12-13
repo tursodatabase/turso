@@ -1,7 +1,12 @@
-//! Foreign keys between a date column and a timestamp or timestamptz column.
+//! Foreign keys whose key columns have PostgreSQL types.
+//!
 //! PostgreSQL compares a date with a timestamp as the timestamp at midnight
 //! of the date, so a date child key finds the parent row at that midnight,
 //! and a timestamp child key finds a date parent row only at midnight.
+//!
+//! An ON DELETE or ON UPDATE action gets the parent key as parameters. Each
+//! parameter has the type of its key value, so that the action reads a
+//! stored date, time, timestamp or float8 key as a value of its type.
 //!
 //! A PostgreSQL session of tursopg does not check foreign keys yet. That is
 //! gap D-01 in `conformance/pg-sqltests/gaps/errors.sqltest`. Each test here
@@ -334,5 +339,186 @@ fn added_foreign_key_from_date_to_timestamp_checks_rows_at_midnight(db: TempData
     assert_eq!(
         error.detail.as_deref(),
         Some(r#"Key (d)=(2024-01-02) is not present in table "p"."#)
+    );
+}
+
+#[turso_macros::test]
+fn cascades_reach_child_rows_of_date_time_and_timestamp_keys(db: TempDatabase) {
+    let conn = connect_with_foreign_keys(&db);
+    for (ty, old, new) in [
+        ("date", "2024-01-01", "2024-02-02"),
+        ("time", "10:00:00", "11:00:00"),
+        ("timestamp", "2024-01-01 10:00:00", "2024-02-02 11:00:00"),
+        (
+            "timestamptz",
+            "2024-01-01 10:00:00+00",
+            "2024-02-02 11:00:00+00",
+        ),
+    ] {
+        // GIVEN: a child row of a parent key of the type, which tursopg
+        // stores as a number.
+        conn.execute(format!(
+            "CREATE TABLE p_{ty} (k {ty} PRIMARY KEY);
+             CREATE TABLE c_{ty} (k {ty} REFERENCES p_{ty} ON UPDATE CASCADE ON DELETE CASCADE);
+             INSERT INTO p_{ty} VALUES ('{old}');
+             INSERT INTO c_{ty} VALUES ('{old}');"
+        ))
+        .unwrap();
+
+        // WHEN: the parent key is updated, and then deleted.
+        conn.execute(format!("UPDATE p_{ty} SET k = '{new}'"))
+            .unwrap();
+        let after_update = texts(&conn, &format!("SELECT k::text FROM c_{ty}"));
+        conn.execute(format!("DELETE FROM p_{ty}")).unwrap();
+
+        // THEN: the update moves the child key, and the delete removes the
+        // child row, as in PostgreSQL.
+        assert_eq!(after_update, [new], "{ty}");
+        assert!(
+            texts(&conn, &format!("SELECT k FROM c_{ty}")).is_empty(),
+            "{ty}"
+        );
+    }
+}
+
+#[turso_macros::test]
+fn set_null_and_set_default_reach_child_rows_of_timestamptz_and_date_keys(db: TempDatabase) {
+    // GIVEN: a timestamptz key with ON DELETE SET NULL, and a date key with
+    // ON DELETE SET DEFAULT, each with one child row.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p1 (k timestamptz PRIMARY KEY);
+         CREATE TABLE c1 (k timestamptz REFERENCES p1 ON DELETE SET NULL);
+         INSERT INTO p1 VALUES ('2024-01-01 10:00:00+00');
+         INSERT INTO c1 VALUES ('2024-01-01 10:00:00+00');
+         CREATE TABLE p2 (k date PRIMARY KEY);
+         CREATE TABLE c2 (k date DEFAULT '2000-01-01' REFERENCES p2 ON DELETE SET DEFAULT);
+         INSERT INTO p2 VALUES ('2000-01-01'), ('2024-01-01');
+         INSERT INTO c2 VALUES ('2024-01-01');",
+    )
+    .unwrap();
+
+    // WHEN: the referenced parent rows are deleted.
+    conn.execute("DELETE FROM p1").unwrap();
+    conn.execute("DELETE FROM p2 WHERE k = '2024-01-01'")
+        .unwrap();
+
+    // THEN: the child keys become NULL and the default.
+    assert_eq!(
+        texts(&conn, "SELECT coalesce(k::text, 'NULL') FROM c1"),
+        ["NULL"]
+    );
+    assert_eq!(texts(&conn, "SELECT k::text FROM c2"), ["2000-01-01"]);
+}
+
+#[turso_macros::test]
+fn actions_from_a_numeric_parent_key_reach_int_and_bigint_child_rows(db: TempDatabase) {
+    // GIVEN: int and bigint child keys of numeric parent keys. They compare
+    // in the order of numeric, which is not a collation that SQL can name.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p1 (k numeric PRIMARY KEY);
+         CREATE TABLE c1 (k int REFERENCES p1 ON UPDATE CASCADE);
+         INSERT INTO p1 VALUES (1);
+         INSERT INTO c1 VALUES (1);
+         CREATE TABLE p2 (k numeric PRIMARY KEY);
+         CREATE TABLE c2 (k int REFERENCES p2 ON DELETE SET NULL);
+         INSERT INTO p2 VALUES (1);
+         INSERT INTO c2 VALUES (1);
+         CREATE TABLE p3 (k numeric PRIMARY KEY);
+         CREATE TABLE c3 (k bigint REFERENCES p3 ON DELETE CASCADE);
+         INSERT INTO p3 VALUES (5), (6);
+         INSERT INTO c3 VALUES (5), (6);",
+    )
+    .unwrap();
+
+    // WHEN: the actions run, and a cascade moves an int key to 2.5.
+    conn.execute("UPDATE p1 SET k = 2").unwrap();
+    conn.execute("DELETE FROM p2").unwrap();
+    conn.execute("DELETE FROM p3 WHERE k = 5").unwrap();
+    let error = conn.execute("UPDATE p1 SET k = 2.5").unwrap_err();
+
+    // THEN: each action changes its child rows. The assignment to int rounds
+    // 2.5 to 3, which no parent key has, so that cascade fails.
+    assert_eq!(texts(&conn, "SELECT k FROM c1"), ["2"]);
+    assert_eq!(
+        texts(&conn, "SELECT coalesce(k::text, 'NULL') FROM c2"),
+        ["NULL"]
+    );
+    assert_eq!(texts(&conn, "SELECT k FROM c3"), ["6"]);
+    assert_eq!(error.sqlstate, "23503");
+}
+
+#[turso_macros::test]
+fn set_null_from_a_char_parent_row_reaches_its_varchar_child_rows(db: TempDatabase) {
+    // GIVEN: varchar(5) child rows of the char(5) key 'ab'. They compare in
+    // the order of bpchar, which is not a collation that SQL can name.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k varchar(5) REFERENCES p (k) ON DELETE SET NULL);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'ab  '), (3, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the parent row 'ab' is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'ab'").unwrap();
+
+    // THEN: both of its child rows lose their key.
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT id || ' ' || coalesce(k, 'NULL') FROM c ORDER BY id"
+        ),
+        ["1 NULL", "2 NULL", "3 cd"]
+    );
+}
+
+#[turso_macros::test]
+fn cascade_from_a_float8_parent_key_assigns_the_new_key_to_an_int_child_key(db: TempDatabase) {
+    // GIVEN: an int child key of a float8 parent key.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k float8 PRIMARY KEY);
+         CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+         INSERT INTO p VALUES (1);
+         INSERT INTO c VALUES (1);",
+    )
+    .unwrap();
+
+    // WHEN: the parent key is updated.
+    conn.execute("UPDATE p SET k = 2").unwrap();
+
+    // THEN: the new float8 key goes to the int column with the cast of an
+    // assignment, and not as text that the input function of int reads.
+    assert_eq!(texts(&conn, "SELECT k FROM c"), ["2"]);
+}
+
+#[turso_macros::test]
+fn actions_on_a_key_with_a_converted_and_an_unconverted_column(db: TempDatabase) {
+    // GIVEN: a key (d, d2) whose column d is a date child of a date parent,
+    // and whose column d2 is a date child of a timestamp parent.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
+         CREATE TABLE c (d date, d2 date,
+             FOREIGN KEY (d, d2) REFERENCES p (d, ts) ON DELETE CASCADE ON UPDATE CASCADE);
+         INSERT INTO p VALUES ('2024-01-01', '2024-01-01 00:00'), ('2024-03-03', '2024-03-03 00:00');
+         INSERT INTO c VALUES ('2024-01-01', '2024-01-01'), ('2024-03-03', '2024-03-03');",
+    )
+    .unwrap();
+
+    // WHEN: one parent key is updated, and the other parent row is deleted.
+    conn.execute("UPDATE p SET d = '2024-02-02', ts = '2024-02-02 00:00' WHERE d = '2024-01-01'")
+        .unwrap();
+    conn.execute("DELETE FROM p WHERE d = '2024-03-03'")
+        .unwrap();
+
+    // THEN: the action gets the OLD value of d with the parent type and the
+    // OLD value of d2 with the child type, and finds both child rows.
+    assert_eq!(
+        texts(&conn, "SELECT d::text || '|' || d2::text FROM c"),
+        ["2024-02-02|2024-02-02"]
     );
 }

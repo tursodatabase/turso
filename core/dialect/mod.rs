@@ -1274,8 +1274,8 @@ pub enum ForeignKeyOrder {
 /// Both types of a conversion must read their stored values unchanged (see
 /// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because an
 /// ON DELETE or ON UPDATE action gets the stored key values as parameters of
-/// these types. The engine asserts this when it gives an action such a
-/// parameter.
+/// these types. An action fails with an error when a type of one of its
+/// parameters does not.
 pub type ForeignKeyConversionLookup = fn(child: &str, parent: &str) -> Option<ForeignKeyConversion>;
 
 /// The scalar functions that convert a key value of a foreign key between the

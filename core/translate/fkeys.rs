@@ -1623,7 +1623,10 @@ fn qualified_table_name(table_name: &str, db_name: Option<&str>) -> QualifiedNam
 /// ```
 ///
 /// Parameters `?1..?n` hold the old parent key, and `?n+1..?2n` the new
-/// parent key. A converted key value has a parameter of its type. A column
+/// parent key. Each parameter has the type of the key value that it holds,
+/// as a trigger's OLD and NEW parameters do. PostgreSQL gives each parameter
+/// of its foreign key queries the type of the parent key column; here a
+/// converted OLD key value has the type of the child column instead. A column
 /// without a default gets NULL for SET DEFAULT. Also returns the description
 /// of the action program.
 ///
@@ -1643,17 +1646,29 @@ fn generate_fk_action_stmt(
     let where_clause = Some(Box::new(build_fk_match_where_clause(child_cols, |i| {
         let column = &fk_ref.columns[i];
         // The caller converts the OLD key value of a converted column to the
-        // child type, so the action compares two values of one type.
+        // child type, so the action compares two values of one type. Any
+        // other value keeps the type of the parent column. Without a type,
+        // the PostgreSQL frontend reads a parameter as an untyped literal,
+        // with the input function of the type that it is compared with.
         let custom_type = match column.comparison {
             KeyColumnComparison::Converted { .. } => {
                 action_parameter_type(&fk_ref.child_table, column.child_pos, schema)?
             }
-            KeyColumnComparison::Unconverted => None,
+            KeyColumnComparison::Unconverted => {
+                action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)?
+            }
+        };
+        // SQL can name only a text collation, such as BINARY or NOCASE. A
+        // type that has its own order, such as numeric, compares in that
+        // order (see comparison_collation), so its parameter names none.
+        let collation = match column.collation(KeySide::Child) {
+            CollationSeq::Text(collation) => Some(collation.name()),
+            CollationSeq::Type(_) => None,
         };
         let parent_key = ast::Parameter::for_column(
             fk_param(i + 1),
             custom_type,
-            Some(&column.parent_collation.name()),
+            collation.as_deref(),
             column.parent_is_rowid,
         );
         Ok((parent_key, Expr::Id(Name::from_string(&child_cols[i]))))
@@ -1683,19 +1698,13 @@ fn generate_fk_action_stmt(
         .map(|(i, col)| {
             let value = match action {
                 RefAct::Cascade => {
-                    // The NEW key of a converted column has the type of the
-                    // parent column, so the action assigns it to the child
-                    // column with the dialect's cast, as PostgreSQL does.
+                    // The NEW key has the type of the parent column, so the
+                    // action assigns it to the child column with the
+                    // dialect's cast, as PostgreSQL does.
                     let column = &fk_ref.columns[i];
-                    let custom_type = match column.comparison {
-                        KeyColumnComparison::Converted { .. } => {
-                            action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)?
-                        }
-                        KeyColumnComparison::Unconverted => None,
-                    };
                     Expr::Parameter(ast::Parameter::for_column(
                         fk_param(child_cols.len() + i + 1),
-                        custom_type,
+                        action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)?,
                         None,
                         false,
                     ))
@@ -1779,14 +1788,21 @@ fn action_parameter_type(
         return Ok(None);
     };
     // The action gives the parameter a stored key value, and a parameter
-    // holds a value as its type reads it.
+    // holds a value as its type reads it. Only a STRUCT or UNION reads its
+    // stored values changed. Neither frontend lets such a type be a key, but
+    // a dialect with custom types can reference a column of one that has no
+    // unique index, so this is an error and not an assertion.
     let reads_stored_values_unchanged = schema
         .resolve_type(&column.ty_str, table.is_strict)?
         .is_some_and(|resolved| resolved.reads_stored_values_unchanged());
-    turso_assert!(
-        reads_stored_values_unchanged,
-        "a key value type must read its stored values unchanged: only a STRUCT or UNION does not, and it has no order, so it cannot be the type of a parent key column or of a converted child key column"
-    );
+    if !reads_stored_values_unchanged {
+        return Err(LimboError::InternalError(format!(
+            "foreign key action cannot pass the key of {}.{} as a value of type {}, which does not read its stored values unchanged",
+            table.name.as_str(),
+            column.name.as_deref().unwrap_or_default(),
+            column.ty_str
+        )));
+    }
     Ok(Some(custom_type.type_name()))
 }
 
