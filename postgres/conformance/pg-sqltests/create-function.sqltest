@@ -1990,6 +1990,21 @@ expect @tursopg error {
     function ten is not supported in an index
 }
 
+# An error before the call in the expression comes first.
+test index-expression-with-a-missing-column-before-a-call-of-a-sql-function-errors {
+    CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
+    CREATE TABLE t (a int);
+    CREATE INDEX t_ten ON t ((nosuch + ten(a)));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: nosuch
+}
+
 @compat-gap "syntax:create-function"
 test sql-function-in-a-generated-column {
     CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
@@ -2471,8 +2486,8 @@ expect @tursopg error {
 
 # A level that is a function call takes the most stack to compile. The
 # parser accepts each body, which has 40 levels. Without the limit on the
-# whole expression, the 80 levels of the two bodies stopped the server:
-# its threads have a stack of 2 MiB.
+# levels that inlining adds, the 80 levels of the two bodies stopped the
+# server: its threads have a stack of 2 MiB.
 @compat-gap "syntax:create-function"
 test functions-whose-bodies-nest-calls-deeply-call-each-other {
     CREATE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(x))))))))))))))))))))))))))))))))))))))))';
@@ -2484,7 +2499,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
+    function h0 makes an expression that is nested more than 48 levels deep, which is not supported
 }
 
 test call-nested-deeply-of-a-function-whose-body-nests-calls {
@@ -2493,6 +2508,21 @@ test call-nested-deeply-of-a-function-whose-body-nests-calls {
 }
 expect {
     1
+}
+
+# The levels above a call count toward the limit too: the engine compiles
+# them with the body of the function on one stack.
+@compat-gap "syntax:create-function"
+test call-nested-more-deeply-of-a-function-whose-body-nests-calls {
+    CREATE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT {{repeat:30:abs(}}x{{repeat:30:)}}';
+    SELECT {{repeat:30:abs(}}h0(-1){{repeat:30:)}};
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function h0 makes an expression that is nested more than 48 levels deep, which is not supported
 }
 
 # The default keeps the call of h0, so an INSERT compiles the body that h0
@@ -3353,9 +3383,8 @@ expect @tursopg error {
     function d9 stands for more than 10000 expressions with the bodies of its functions in place of the calls, which is not supported
 }
 
-# The condition is a chain of 60 OR terms. Without the call, tursopg runs
-# the same condition.
-@compat-gap "syntax:create-function"
+# The condition is a chain of 60 OR terms. Only the levels above the call
+# and the levels that inlining adds count toward the limit.
 test deep-condition-with-a-call-of-a-sql-function {
     CREATE TABLE notes (id int PRIMARY KEY, tenant int);
     INSERT INTO notes VALUES (1, 1), (2, 2);
@@ -3364,10 +3393,6 @@ test deep-condition-with-a-call-of-a-sql-function {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
 }
 
 test statement-with-1001-calls-of-a-function {
@@ -4242,6 +4267,20 @@ expect {
     2
 }
 
+test calls-in-a-named-window {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+    CREATE FUNCTION parity(x int) RETURNS int LANGUAGE sql AS 'SELECT x % 2';
+    SELECT id, sum(a) OVER w FROM t
+        WINDOW w AS (PARTITION BY parity(a) ORDER BY parity(id), id) ORDER BY id;
+}
+expect {
+    1|1
+    2|2
+    3|4
+    4|6
+}
+
 test calls-in-in-exists-and-aggregates {
     CREATE TABLE t (id int PRIMARY KEY, a int, v text);
     INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 2, 'z');
@@ -4999,6 +5038,22 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     an argument of function zero that is not a literal for parameter 1, which its body does not read is not supported
+}
+
+# The missing column comes before the call in the expression, so its error
+# comes first, also when tursopg cannot inline the call.
+test missing-column-before-a-call-that-cannot-be-inlined-errors {
+    CREATE TABLE t (id int);
+    CREATE FUNCTION k(x int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT nocol + k(id) FROM t;
+}
+@sqlstate 42703
+expect error {
+    column "nocol" does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: nocol
 }
 
 # Casts for a parameter that the body does not read

@@ -210,6 +210,6 @@ fn bind_function_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool>
     if function.qualified_name == name.as_str() {
         return Ok(false);
     }
-    *name = ast::Name::exact(function.qualified_name);
+    *name = ast::Name::exact(function.qualified_name.clone());
     Ok(true)
 }

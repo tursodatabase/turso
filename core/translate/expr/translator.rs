@@ -1292,24 +1292,30 @@ fn translate_function_call_expr(
         unreachable!("translate_function_call_expr expects Expr::FunctionCall");
     };
     let args_count = args.len();
+    let func = resolver.resolve_function(name.as_str(), args_count)?;
     // Binding inlines the calls it sees. An expression that is compiled
-    // without binding, like a column default, gets here.
-    if let Some(inlined) = resolver.catalog.inline_function_call(
-        name.as_str(),
-        args,
-        AggregateClauses::new(distinctness, order_by, within_group, filter_over),
-        program.depth_of_compiled_expr(),
-        WrittenCall::InDefinition,
-    )? {
-        return translate_expr(
-            program,
-            referenced_tables,
-            &inlined,
-            target_register,
-            resolver,
-        );
+    // without binding, like a column default, gets here. An SQL function
+    // comes after the functions of the dialect and before the extension
+    // functions, so only a call that finds an extension function or no
+    // function can call one.
+    if matches!(func, None | Some(Func::External(_))) {
+        if let Some(inlined) = resolver.catalog.inline_function_call(
+            name.as_str(),
+            args,
+            AggregateClauses::new(distinctness, order_by, within_group, filter_over),
+            program.depth_of_compiled_expr(),
+            WrittenCall::InDefinition,
+        )? {
+            return translate_expr(
+                program,
+                referenced_tables,
+                &inlined,
+                target_register,
+                resolver,
+            );
+        }
     }
-    let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
+    let Some(func) = func else {
         crate::bail_parse_error!("no such function: {}", name.as_str());
     };
     let collation = if func.needs_collation() {

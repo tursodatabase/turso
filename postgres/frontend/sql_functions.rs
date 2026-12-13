@@ -13,7 +13,7 @@
 //! with simple SQL functions. It means that `user_id = auth.uid()` can use
 //! an index on `user_id`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use turso_core::ast;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
@@ -55,6 +55,11 @@ pub(crate) struct SqlFunction {
     /// can be deep in the compilation of an expression, and the parser
     /// needs a large part of the stack for a deep body.
     definition: turso_core::Result<Definition>,
+    /// What a call of the function finds, made at the first call. Each
+    /// later call shares it and does not copy the body. The schema name in
+    /// it stays correct: tursopg cannot rename a schema or move a function
+    /// to another schema.
+    called: OnceLock<Arc<turso_core::SqlFunction>>,
 }
 
 /// What the stored statement of a function defines, read once from its
@@ -84,7 +89,7 @@ pub(crate) fn resolve_sql_function(
     scope: &FunctionScope<'_>,
     name: &str,
     argument_count: usize,
-) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+) -> turso_core::Result<Option<Arc<turso_core::SqlFunction>>> {
     let (schema_name, function_name) = split_function_name(name);
     let Some(function) = find_function(scope, name, argument_count)? else {
         // The engine matches the names of its functions without regard to
@@ -100,24 +105,7 @@ pub(crate) fn resolve_sql_function(
         }
         return Ok(None);
     };
-    let definition = function.definition()?;
-    let qualified_name = match schema_name {
-        Some(_) => name.to_string(),
-        None => qualified_function_name(function.schema_name(scope.schema)?, function_name),
-    };
-    // translate_function_body casts the body to the return type.
-    let ast::Expr::Cast {
-        type_name: Some(return_type),
-        ..
-    } = &definition.body
-    else {
-        unreachable!("the body of function {name} is not a cast to its return type");
-    };
-    Ok(Some(turso_core::SqlFunction {
-        qualified_name,
-        return_type: return_type.clone(),
-        body: definition.body.clone(),
-    }))
+    function.called(scope.schema).map(Some)
 }
 
 /// A call of a function that a user defined, as PostgreSQL prints it in a
@@ -910,6 +898,7 @@ impl SqlFunction {
             owner,
             argument_count,
             definition,
+            called: OnceLock::new(),
         }
     }
 
@@ -929,6 +918,7 @@ impl SqlFunction {
             owner,
             argument_count: definition.parameters.len(),
             definition: Ok(definition),
+            called: OnceLock::new(),
         }
     }
 
@@ -994,6 +984,33 @@ impl SqlFunction {
     /// What the function's stored statement defines.
     pub(crate) fn definition(&self) -> turso_core::Result<&Definition> {
         self.definition.as_ref().map_err(Clone::clone)
+    }
+
+    /// What a call of the function, which is in `schema`, finds: the body,
+    /// the return type, and the name with the schema, which finds the
+    /// function with any search path.
+    fn called(&self, schema: &Schema) -> turso_core::Result<Arc<turso_core::SqlFunction>> {
+        if let Some(called) = self.called.get() {
+            return Ok(Arc::clone(called));
+        }
+        let definition = self.definition()?;
+        // translate_function_body casts the body to the return type.
+        let ast::Expr::Cast {
+            type_name: Some(return_type),
+            ..
+        } = &definition.body
+        else {
+            unreachable!(
+                "the body of function {} is not a cast to its return type",
+                self.name
+            );
+        };
+        let called = Arc::new(turso_core::SqlFunction {
+            qualified_name: qualified_function_name(self.schema_name(schema)?, &self.name),
+            return_type: return_type.clone(),
+            body: definition.body.clone(),
+        });
+        Ok(Arc::clone(self.called.get_or_init(|| called)))
     }
 }
 
