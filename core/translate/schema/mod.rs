@@ -730,6 +730,7 @@ fn validate(
             resolver.dialect.supports_namespaces(),
             resolver.schema().ident_rules(),
             resolver.dialect.foreign_key_column_count_check(),
+            binder.origin.table_definition_source(),
         )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
@@ -1537,6 +1538,7 @@ fn emit_ctas_insert(
         resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
+        crate::schema::TableDefinitionSource::New,
     )?);
     // SQLite applies the derived CTAS affinity in MakeRecord. This keeps each
     // stored value consistent with the declared type of the CTAS column.
@@ -1848,6 +1850,7 @@ pub fn translate_create_table(
         resolver.catalog.dialect.supports_namespaces(),
         resolver.schema().ident_rules(),
         resolver.catalog.dialect.foreign_key_column_count_check(),
+        resolver.origin.table_definition_source(),
     )?;
     // The schema of the table's database does the same when it loads the
     // table, so the catalog sees the table as a later statement will.

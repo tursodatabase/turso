@@ -6928,7 +6928,7 @@ impl BTreeTable {
 
     /// Finds the column and unique set for a stored quoted integer key whose
     /// rowid alias status depends on the automatic indexes in the file.
-    fn quoted_integer_key(&self) -> Option<(usize, usize)> {
+    pub(crate) fn quoted_integer_key(&self) -> Option<(usize, usize)> {
         let (column, key_set) = self.rowid_alias_candidate(|column| {
             column.ty_params.is_empty()
                 && column
@@ -6951,16 +6951,12 @@ impl BTreeTable {
         let cmd = crate::dialect::parse_statement(dialect, sql)?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateTable { tbl_name, body, .. })) => {
-                // CREATE TABLE refused a stored table whose foreign key columns
-                // do not match, so checking them when parsed finds nothing new.
-                create_table_with_stored_types(
-                    tbl_name.name.as_str(),
+                Self::from_create_table_ast(
+                    &tbl_name,
                     &body,
                     root_page,
                     supports_namespaces,
                     dialect.ident_rules(),
-                    ForeignKeyColumnCountCheck::WhenParsed,
-                    true,
                 )
             }
             Some(Cmd::Stmt(Stmt::CreateVirtualTable(vtab))) => Err(LimboError::Corrupt(format!(
@@ -6973,8 +6969,7 @@ impl BTreeTable {
         }
     }
 
-    /// Build a new table definition from a parsed `CREATE TABLE` statement.
-    /// Stored SQL uses [`BTreeTable::from_stored_sql`] to preserve legacy key layouts.
+    /// Build a table from a stored `CREATE TABLE` parsed by the database frontend.
     pub fn from_create_table_ast(
         tbl_name: &ast::QualifiedName,
         body: &CreateTableBody,
@@ -6989,6 +6984,7 @@ impl BTreeTable {
             supports_namespaces,
             rules,
             ForeignKeyColumnCountCheck::WhenParsed,
+            TableDefinitionSource::Stored,
         )
     }
 
@@ -7932,6 +7928,14 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
     }
 }
 
+/// Stored definitions defer quoted INTEGER key promotion until the
+/// automatic indexes in the file establish the actual layout.
+#[derive(Clone, Copy, Debug)]
+pub enum TableDefinitionSource {
+    New,
+    Stored,
+}
+
 /// `supports_namespaces` says whether the database supports namespaces, so that
 /// a foreign key may name the mangled name of a table of one.
 /// `fk_column_count_check` says when a foreign key whose column lists differ
@@ -7943,30 +7947,7 @@ pub fn create_table(
     supports_namespaces: bool,
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
-) -> Result<BTreeTable> {
-    create_table_with_stored_types(
-        tbl_name,
-        body,
-        root_page,
-        supports_namespaces,
-        rules,
-        fk_column_count_check,
-        false,
-    )
-}
-
-/// `stored_types` says that `body` is the SQL of a table that was read from a
-/// file, so that a quoted `INTEGER` type is not yet a rowid alias:
-/// [`Schema::recover_quoted_integer_rowid_aliases`] decides it from the
-/// automatic indexes of the file.
-fn create_table_with_stored_types(
-    tbl_name: &str,
-    body: &CreateTableBody,
-    root_page: i64,
-    supports_namespaces: bool,
-    rules: &'static dyn IdentRules,
-    fk_column_count_check: ForeignKeyColumnCountCheck,
-    stored_types: bool,
+    source: TableDefinitionSource,
 ) -> Result<BTreeTable> {
     let table_name = normalize_ident(rules, tbl_name);
     trace!("Creating table {}", table_name);
@@ -8120,10 +8101,11 @@ fn create_table_with_stored_types(
                 let mut typename_exactly_integer = false;
                 let ty = match col_type {
                     Some(written_type) => {
-                        typename_exactly_integer = if stored_types {
-                            is_rowid_alias_type(written_type)
-                        } else {
-                            is_rowid_alias_type_in_new_definition(written_type)
+                        typename_exactly_integer = match source {
+                            TableDefinitionSource::Stored => is_rowid_alias_type(written_type),
+                            TableDefinitionSource::New => {
+                                is_rowid_alias_type_in_new_definition(written_type)
+                            }
                         };
                         type_from_name(&ty_str).0
                     }

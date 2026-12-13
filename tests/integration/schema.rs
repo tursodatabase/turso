@@ -60,6 +60,7 @@ fn test_column_definition_matches_create_table() -> Result<()> {
             false,
             turso_core::schema::ident::SqliteIdentRules::get(),
             ForeignKeyColumnCountCheck::WhenParsed,
+            turso_core::schema::TableDefinitionSource::New,
         )?;
         let CreateTableBody::ColumnsAndConstraints { columns, .. } = body else {
             panic!("expected column definitions: {sql}");

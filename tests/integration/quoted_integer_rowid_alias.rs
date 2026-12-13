@@ -2,6 +2,44 @@ use std::path::Path;
 
 use crate::common::{ExecRows, TempDatabase};
 
+#[test]
+fn vacuum_into_preserves_both_quoted_integer_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.db");
+    let copy = dir.path().join("copy.db");
+    // Reproduce an older Turso table with a separate primary key index
+    // alongside a SQLite table with the same declared type.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            r#"CREATE TABLE t(a INT PRIMARY KEY, b);
+               INSERT INTO t VALUES(10, 1), (NULL, 2), ('text', 3);
+               CREATE TABLE u(a "INTEGER" PRIMARY KEY, b);
+               INSERT INTO u VALUES(42, 1);
+               PRAGMA writable_schema = ON;
+               UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a "INTEGER" PRIMARY KEY, b)'
+               WHERE name = 't';
+               PRAGMA schema_version = 2;"#,
+        )
+        .unwrap();
+    let db = TempDatabase::new_with_existent(&path);
+    let dest = copy.to_str().unwrap().replace('\'', "''");
+    db.connect_limbo()
+        .execute(format!("VACUUM INTO '{dest}'"))
+        .unwrap();
+    let target = TempDatabase::new_with_existent(&copy);
+    let conn = target.connect_limbo();
+    let rows: Vec<(String, i64)> = conn.exec_rows("SELECT quote(a), rowid FROM t ORDER BY b");
+    assert_eq!(
+        rows,
+        vec![("10".into(), 1), ("NULL".into(), 2), ("'text'".into(), 3)]
+    );
+    let aliases: Vec<(i64, i64)> = conn.exec_rows("SELECT a, rowid FROM u");
+    assert_eq!(aliases, vec![(42, 42)]);
+    let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(integrity, vec![("ok".to_owned(),)]);
+}
+
 fn read_rowid_pair(path: &Path) -> Vec<(i64, i64)> {
     let db = TempDatabase::new_with_existent(path);
     db.connect_limbo().exec_rows("SELECT a, rowid FROM t")
