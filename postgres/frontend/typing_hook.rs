@@ -1,9 +1,11 @@
 //! `DialectTyping::type_expr` for PostgreSQL.
 
 use turso_core::{ast, walk_expr_mut, Result, WalkControl};
+use turso_pg_typing::resolve::Catalog as ResolverCatalog;
 use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow};
 
 use crate::catalog::TypingMode;
+use crate::resolve::PgCatalog;
 
 /// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
 /// `expr`, strict `typing` refuses `expr`, and fallback `typing` types each
@@ -90,3 +92,6 @@ impl Catalog for RegisteredNames {
         Builtins.comparison(operator)
     }
 }
+
+#[turso_macros::delegate(to = PgCatalog)]
+impl ResolverCatalog for RegisteredNames {}
