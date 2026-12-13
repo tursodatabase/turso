@@ -1771,7 +1771,7 @@ pub fn op_vupdate(
             state.record_rows_written(1);
             state.record_statement_change();
             if is_insert {
-                state.last_insert_rowid = new_rowid;
+                state.last_insert_rowid = Some(new_rowid.unwrap_or(0));
                 connection.update_last_rowid(new_rowid.unwrap_or(0));
             }
             state.pc += 1;
