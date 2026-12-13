@@ -352,3 +352,35 @@ expect {
     yes
     yes
 }
+
+test timezone-setting-keeps-the-name-of-the-zone {
+    SET TIME ZONE 'utc';
+    SHOW TimeZone;
+    SET TimeZone TO 'ETC/utc';
+    SELECT current_setting('timezone');
+    SET TIME ZONE 0;
+    SHOW TimeZone;
+}
+expect {
+    UTC
+    Etc/UTC
+    <+00>-00
+}
+
+test timezone-setting-by-set-config {
+    SELECT set_config('TimeZone', 'uTc', false);
+}
+expect {
+    UTC
+}
+
+test timezone-setting-by-set-config-is-read-in-any-case {
+    SELECT set_config('TimeZone', 'uTc', false);
+    SELECT current_setting('TIMEZONE');
+    SELECT current_setting('timezone');
+}
+expect {
+    UTC
+    UTC
+    UTC
+}

@@ -226,16 +226,10 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
         (16387, "t_name".to_string(), 2200, "i".to_string(), 0)
     );
 
-    pg.execute("CREATE VIEW v AS SELECT id FROM t").unwrap();
-    let (_, _, _, v_kind, _) = class_row(&conn, "v").unwrap();
-    assert_eq!(v_kind, "v");
-
     pg.execute("CREATE SEQUENCE s").unwrap();
     let (_, _, _, s_kind, _) = class_row(&conn, "s").unwrap();
     assert_eq!(s_kind, "S");
 
-    pg.execute("DROP VIEW v").unwrap();
-    assert_eq!(class_row(&conn, "v"), None);
     pg.execute("DROP SEQUENCE s").unwrap();
     assert_eq!(class_row(&conn, "s"), None);
     pg.execute("DROP INDEX t_name").unwrap();
@@ -439,7 +433,6 @@ fn owner_to_resolves_role_keywords_and_reports_missing_names() {
     let pg = db.connect_postgres();
     let conn = db.connect_limbo();
     pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
     pg.execute("CREATE SEQUENCE s").unwrap();
     pg.execute("CREATE INDEX t_x ON t (x)").unwrap();
     pg.execute("CREATE ROLE alice").unwrap();
@@ -448,11 +441,9 @@ fn owner_to_resolves_role_keywords_and_reports_missing_names() {
     assert_eq!(class_row(&conn, "t").unwrap().4, 0);
     pg.execute("ALTER TABLE t OWNER TO SESSION_USER").unwrap();
     assert_eq!(class_row(&conn, "t").unwrap().4, 0);
-    pg.execute("ALTER VIEW v OWNER TO alice").unwrap();
     pg.execute("ALTER SEQUENCE s OWNER TO alice").unwrap();
-    let alice_id = class_row(&conn, "v").unwrap().4;
+    let alice_id = class_row(&conn, "s").unwrap().4;
     assert!(alice_id > 0);
-    assert_eq!(class_row(&conn, "s").unwrap().4, alice_id);
     // An index is owned by its table: ALTER INDEX changes nothing, and
     // ALTER TABLE moves the index with the table.
     pg.execute("ALTER INDEX t_x OWNER TO alice").unwrap();
@@ -678,16 +669,13 @@ fn every_new_class_row_has_all_the_columns_of_pg_class(db: TempDatabase) {
     let conn = db.connect_limbo();
     pg.execute("CREATE TABLE t (id serial, x int)").unwrap();
     pg.execute("CREATE INDEX t_x ON t (x)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
 
     let table = "0,0,2,0,0,0,-1,0,0,1,0,112,114,2,0,0,0,0,0,1,100,0,0,0,0,NULL,NULL";
     let index = "0,0,403,0,0,1,0,0,0,0,0,112,105,1,0,0,0,0,0,1,100,0,0,0,0,NULL,NULL";
     let sequence = "0,0,0,0,0,1,1,0,0,0,0,112,83,3,0,0,0,0,0,1,110,0,0,0,0,NULL,NULL";
-    let view = "0,0,0,0,0,0,-1,0,0,0,0,112,118,1,0,1,0,0,0,1,110,0,0,0,0,NULL,NULL";
     assert_eq!(stored_pg_class_columns(&conn, "t"), table);
     assert_eq!(stored_pg_class_columns(&conn, "t_x"), index);
     assert_eq!(stored_pg_class_columns(&conn, "t_id_seq"), sequence);
-    assert_eq!(stored_pg_class_columns(&conn, "v"), view);
 }
 
 #[turso_macros::test(mvcc)]
@@ -749,14 +737,12 @@ fn grant_select_stores_the_list_in_the_file_and_it_survives_a_reopen(db: TempDat
     let conn = db.connect_limbo();
     pg.execute("CREATE ROLE reader").unwrap();
     pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
     assert_eq!(stored_relacl(&conn, "t"), None);
 
-    pg.execute("GRANT SELECT ON t, v TO reader").unwrap();
+    pg.execute("GRANT SELECT ON t TO reader").unwrap();
     let stored = "{10=arwdDxtm/10,16385=r/10}";
     let list = "{postgres=arwdDxtm/postgres,reader=r/postgres}";
     assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
-    assert_eq!(stored_relacl(&conn, "v").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
 
     drop(pg);
@@ -764,7 +750,7 @@ fn grant_select_stores_the_list_in_the_file_and_it_survives_a_reopen(db: TempDat
     let db = db.reopen();
     let pg = db.connect_postgres();
     let conn = db.connect_limbo();
-    assert_eq!(stored_relacl(&conn, "v").as_deref(), Some(stored));
+    assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
     // The reopened database keeps granting on the stored list.
     pg.execute("GRANT SELECT ON t TO PUBLIC").unwrap();
@@ -818,15 +804,12 @@ fn a_revoke_is_stored_in_the_file_and_survives_a_reopen(db: TempDatabase) {
     let conn = db.connect_limbo();
     pg.execute("CREATE ROLE reader").unwrap();
     pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
-    pg.execute("GRANT SELECT, INSERT ON t, v TO reader")
-        .unwrap();
+    pg.execute("GRANT SELECT, INSERT ON t TO reader").unwrap();
 
-    pg.execute("REVOKE INSERT ON t, v FROM reader").unwrap();
+    pg.execute("REVOKE INSERT ON t FROM reader").unwrap();
     let stored = "{10=arwdDxtm/10,16385=r/10}";
     let list = "{postgres=arwdDxtm/postgres,reader=r/postgres}";
     assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
-    assert_eq!(stored_relacl(&conn, "v").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
 
     drop(pg);
@@ -834,7 +817,7 @@ fn a_revoke_is_stored_in_the_file_and_survives_a_reopen(db: TempDatabase) {
     let db = db.reopen();
     let pg = db.connect_postgres();
     let conn = db.connect_limbo();
-    assert_eq!(stored_relacl(&conn, "v").as_deref(), Some(stored));
+    assert_eq!(stored_relacl(&conn, "t").as_deref(), Some(stored));
     assert_eq!(relacl(&pg, "t").as_deref(), Some(list));
     pg.execute("SET ROLE reader").unwrap();
     assert_eq!(
@@ -843,7 +826,7 @@ fn a_revoke_is_stored_in_the_file_and_survives_a_reopen(db: TempDatabase) {
             .to_string(),
         "permission denied for table t"
     );
-    pg.execute("SELECT x FROM v").unwrap();
+    pg.execute("SELECT x FROM t").unwrap();
     // The reopened database keeps revoking on the stored list.
     pg.execute("RESET ROLE").unwrap();
     pg.execute("REVOKE SELECT ON t FROM reader").unwrap();
@@ -1143,10 +1126,8 @@ fn quoted_relation_names_survive_catalog_updates(db: TempDatabase) {
     pg.execute("CREATE TABLE \"MiXeD\" (id int PRIMARY KEY, x text, \"CoDe\" text UNIQUE)")
         .unwrap();
     pg.execute("CREATE INDEX \"IxX\" ON \"MiXeD\"(x)").unwrap();
-    pg.execute("CREATE VIEW \"ViEw\" AS SELECT x FROM \"MiXeD\"")
-        .unwrap();
     let oid = class_row(pg.inner(), "MiXeD").unwrap().0;
-    for name in ["MiXeD_pkey", "MiXeD_CoDe_key", "IxX", "ViEw"] {
+    for name in ["MiXeD_pkey", "MiXeD_CoDe_key", "IxX"] {
         assert!(class_row(pg.inner(), name).is_some(), "missing {name}");
     }
     pg.execute("ALTER TABLE \"MiXeD\" RENAME TO \"NewName\"")
@@ -1156,32 +1137,6 @@ fn quoted_relation_names_survive_catalog_updates(db: TempDatabase) {
     assert_eq!(class_row(pg.inner(), "NewName").unwrap().0, oid);
 }
 
-#[turso_macros::test(mvcc)]
-fn views_have_class_rows_and_return_rules(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE TABLE t (a int, b text)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT * FROM t").unwrap();
-    let rows = pg.prepare("SELECT c.relkind::text, c.relnatts, c.relhasrules, r.rulename, r.ev_type::text, r.ev_enabled::text, r.is_instead FROM pg_class c JOIN pg_rewrite r ON r.ev_class = c.oid WHERE c.relname = 'v'").unwrap().run_collect_rows().unwrap();
-    assert_eq!(
-        rows,
-        vec![vec![
-            Value::build_text("v"),
-            Value::from_i64(2),
-            Value::from_i64(1),
-            Value::build_text("_RETURN"),
-            Value::build_text("1"),
-            Value::build_text("O"),
-            Value::from_i64(1)
-        ]]
-    );
-    pg.execute("DROP VIEW v").unwrap();
-    assert!(pg
-        .prepare("SELECT * FROM pg_rewrite")
-        .unwrap()
-        .run_collect_rows()
-        .unwrap()
-        .is_empty());
-}
 #[turso_macros::test(mvcc)]
 fn ddl_updates_stored_class_columns(db: TempDatabase) {
     let pg = db.connect_postgres();
@@ -1290,8 +1245,6 @@ fn random_ddl_keeps_stored_classes_in_agreement_with_schema(db: TempDatabase) {
             "CREATE TABLE t{step} (id int {primary}, x int UNIQUE CHECK (x > 0))"
         ))
         .unwrap();
-        pg.execute(format!("CREATE VIEW v{step} AS SELECT id FROM t{step}"))
-            .unwrap();
         pg.execute(format!("CREATE SEQUENCE s{step}")).unwrap();
         pg.execute(format!("CREATE INDEX ix{step} ON t{step} (x)"))
             .unwrap();
@@ -1452,100 +1405,6 @@ fn pg_class_is_a_read_only_virtual_catalog(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
-fn changing_a_star_views_width_is_rejected_before_writing(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE TABLE source (a int)").unwrap();
-    pg.execute("CREATE VIEW star_view AS SELECT * FROM source")
-        .unwrap();
-    let error = pg
-        .execute("ALTER TABLE source ADD COLUMN b int")
-        .unwrap_err();
-    assert_eq!(error.sqlstate, "0A000");
-    assert_eq!(
-        error.message,
-        "cannot alter table \"source\" because it would change the number of columns returned by view \"star_view\""
-    );
-    assert_eq!(
-        error.hint.as_deref(),
-        Some("Drop view \"star_view\", alter table \"source\", and then recreate the view.")
-    );
-    assert_eq!(
-        pg.prepare("SELECT relnatts FROM pg_class WHERE relname IN ('source', 'star_view')")
-            .unwrap()
-            .run_collect_rows()
-            .unwrap(),
-        vec![vec![Value::from_i64(1)], vec![Value::from_i64(1)]]
-    );
-    pg.inner().force_reparse_schema_without_publish().unwrap();
-    pg.execute("DROP VIEW star_view").unwrap();
-    pg.execute("ALTER TABLE source ADD COLUMN b int").unwrap();
-    pg.execute("CREATE VIEW star_view AS SELECT * FROM source")
-        .unwrap();
-    assert_eq!(
-        pg.prepare("SELECT * FROM star_view").unwrap().num_columns(),
-        2
-    );
-    pg.execute("CREATE VIEW dependent_view AS SELECT * FROM star_view")
-        .unwrap();
-    pg.inner().force_reparse_schema_without_publish().unwrap();
-    drop(pg);
-    let db = db.reopen();
-    let pg = db.connect_postgres();
-    assert_eq!(
-        pg.prepare("SELECT a, b FROM dependent_view")
-            .unwrap()
-            .num_columns(),
-        2
-    );
-    assert_eq!(
-        pg.prepare(
-            "SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
-             WHERE c.relname = 'dependent_view' AND a.attnum > 0 ORDER BY a.attnum"
-        )
-        .unwrap()
-        .run_collect_rows()
-        .unwrap(),
-        vec![vec![Value::build_text("a")], vec![Value::build_text("b")]]
-    );
-}
-
-#[turso_macros::test(mvcc)]
-fn joined_view_columns_survive_schema_load(db: TempDatabase) {
-    let pg = db.connect_postgres();
-    pg.execute("CREATE SCHEMA other").unwrap();
-    pg.execute("CREATE TABLE t (a int, b int)").unwrap();
-    pg.execute("CREATE TABLE other.u (a int, c int)").unwrap();
-    pg.execute("INSERT INTO t VALUES (1, 2)").unwrap();
-    pg.execute("INSERT INTO other.u VALUES (1, 3)").unwrap();
-    pg.execute("CREATE VIEW v AS SELECT * FROM t JOIN other.u USING (a)")
-        .unwrap();
-    pg.execute("CREATE VIEW dependent AS SELECT * FROM v")
-        .unwrap();
-    pg.inner().force_reparse_schema_without_publish().unwrap();
-    drop(pg);
-    let db = db.reopen();
-    let pg = db.connect_postgres();
-    assert_eq!(
-        pg.prepare("SELECT * FROM dependent")
-            .unwrap()
-            .run_collect_rows()
-            .unwrap(),
-        vec![vec![
-            Value::from_i64(1),
-            Value::from_i64(2),
-            Value::from_i64(3)
-        ]]
-    );
-    assert_eq!(
-        pg.prepare("SELECT relnatts FROM pg_class WHERE relname IN ('v', 'dependent')")
-            .unwrap()
-            .run_collect_rows()
-            .unwrap(),
-        vec![vec![Value::from_i64(3)], vec![Value::from_i64(3)]]
-    );
-}
-
-#[turso_macros::test(mvcc)]
 fn stored_system_catalogs_reject_policy_and_owner_changes(db: TempDatabase) {
     let pg = db.connect_postgres();
     for table in ["pg_class", "pg_description"] {
@@ -1649,9 +1508,7 @@ fn quoted_relation_names_keep_engine_lookup(db: TempDatabase) {
     pg.execute("CREATE TABLE \"MiXeD\" (id int, x text)")
         .unwrap();
     pg.execute("CREATE INDEX \"IxX\" ON \"MiXeD\"(x)").unwrap();
-    pg.execute("CREATE VIEW \"ViEw\" AS SELECT x FROM \"MiXeD\"")
-        .unwrap();
-    for name in ["MiXeD", "IxX", "ViEw"] {
+    for name in ["MiXeD", "IxX"] {
         assert!(class_row(pg.inner(), name).is_some(), "missing {name}");
     }
     let oid = class_row(pg.inner(), "MiXeD").unwrap().0;
@@ -1661,7 +1518,6 @@ fn quoted_relation_names_keep_engine_lookup(db: TempDatabase) {
     assert_eq!(class_row(pg.inner(), "NewName").unwrap().0, oid);
     pg.execute("INSERT INTO \"NewName\" VALUES (1, 'x')")
         .unwrap();
-    pg.execute("DROP VIEW \"ViEw\"").unwrap();
     pg.execute("DROP TABLE \"NewName\"").unwrap();
     assert!(class_rows(pg.inner()).is_empty());
 }

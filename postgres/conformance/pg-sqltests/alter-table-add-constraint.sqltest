@@ -713,12 +713,15 @@ test add-foreign-key-to-a-missing-table {
 expect error {relation "nosuch" does not exist}
 
 @setup owners_and_pets
+@compat-gap "syntax:create-view"
 test add-foreign-key-to-a-view {
     CREATE VIEW owner_ids AS SELECT id FROM owners;
     ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owner_ids (id);
 }
 @sqlstate 42809
 expect error {referenced relation "owner_ids" is not a table}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test add-foreign-key-to-a-system-catalog {
     CREATE TABLE notes (relid oid);
@@ -874,6 +877,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test add-constraint-to-a-view {
     CREATE TABLE t (id int);
     CREATE VIEW v AS SELECT id FROM t;
@@ -881,8 +885,8 @@ test add-constraint-to-a-view {
 }
 @sqlstate 42809
 expect error {ALTER action ADD CONSTRAINT cannot be performed on relation "v"}
-@sqlstate 42809
-expect @tursopg error {"v" is not a table}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test add-constraint-to-a-missing-table {
     ALTER TABLE nosuch ADD CHECK (id > 0);

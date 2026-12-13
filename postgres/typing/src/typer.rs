@@ -1,27 +1,7 @@
 use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
 
 use crate::catalog::Catalog;
-
-/// Why the typer gives no type to an expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TypeError {
-    /// The typer lacks the PostgreSQL rule.
-    Unsupported(Unsupported),
-    /// PostgreSQL raises 42804 (datatype_mismatch): an argument of
-    /// `construct` (such as "AND" or "IS TRUE") has type `found`, which no
-    /// implicit or assignment cast of pg_cast converts to boolean
-    /// (coerce_to_boolean in parse_coerce.c).
-    NotBoolean {
-        construct: &'static str,
-        found: DialectType,
-    },
-}
-
-impl From<Unsupported> for TypeError {
-    fn from(reason: Unsupported) -> Self {
-        TypeError::Unsupported(reason)
-    }
-}
+use crate::resolve::{self, ArgType, Resolution, ResolveError};
 
 /// Why the typer didn't type an expression: it lacks a PostgreSQL rule. It
 /// never means PostgreSQL rejects the expression.
@@ -47,24 +27,51 @@ pub enum Unsupported {
     Cast,
     /// The engine can't run the function PostgreSQL picked.
     NotImplemented,
+    /// A call of a function. The typer checks that a row of pg_proc takes the
+    /// arguments, and the engine runs the call by its name.
+    Call,
+}
+
+/// Why the typer gave no type to an expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The typer lacks a PostgreSQL rule.
+    Unsupported(Unsupported),
+    /// PostgreSQL raises this error while it analyzes the expression.
+    Rejected(ResolveError),
+    /// PostgreSQL raises 42804 (datatype_mismatch): an argument of
+    /// `construct` (such as "AND" or "IS TRUE") has type `found`, which no
+    /// implicit or assignment cast of pg_cast converts to boolean
+    /// (coerce_to_boolean in parse_coerce.c).
+    NotBoolean {
+        construct: &'static str,
+        found: DialectType,
+    },
+}
+
+impl From<Unsupported> for Error {
+    fn from(unsupported: Unsupported) -> Self {
+        Error::Unsupported(unsupported)
+    }
 }
 
 /// Types the bound expression `expr` by the PostgreSQL 18 rules (transformExpr
 /// in parse_expr.c). Returns the typed expression and its type. Constants
 /// become TypedConst; operators and casts become TypedCall of the function
 /// PostgreSQL runs. If any node is unsupported, so is the whole expression.
+/// An expression that PostgreSQL rejects gives [Error::Rejected].
 pub fn type_expr(
     expr: &ast::Expr,
     catalog: &dyn Catalog,
     context: &dyn TypingContext,
-) -> Result<(ast::Expr, DialectType), TypeError> {
+) -> Result<(ast::Expr, DialectType), Error> {
     let typer = Typer { catalog, context };
     typer.typed(expr)
 }
 
 /// The contexts in which PostgreSQL converts a value to another type
 /// (CoercionContext in primnodes.h).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Coercion {
     /// Without a written cast, as an operand or a column of a UNION.
     Implicit,
@@ -125,7 +132,7 @@ struct Typer<'a> {
 }
 
 impl Typer<'_> {
-    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), TypeError> {
+    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Error> {
         match expr {
             // A node that the typer wrote keeps its type.
             ast::Expr::TypedConst { .. }
@@ -232,8 +239,8 @@ impl Typer<'_> {
                     self.boolean(right, construct),
                 ) {
                     (Ok(left), Ok(right)) => (left, right),
-                    (Err(error @ TypeError::NotBoolean { .. }), _)
-                    | (_, Err(error @ TypeError::NotBoolean { .. }))
+                    (Err(error @ Error::NotBoolean { .. }), _)
+                    | (_, Err(error @ Error::NotBoolean { .. }))
                     | (Err(error), _)
                     | (_, Err(error)) => return Err(error),
                 };
@@ -292,6 +299,23 @@ impl Typer<'_> {
                 let operand = self.typed(operand)?;
                 Ok(self.cast(operand, target)?)
             }
+            // An aggregate or a window call has its own rules: the engine runs it.
+            ast::Expr::FunctionCall {
+                name,
+                distinctness: None,
+                args,
+                order_by,
+                within_group,
+                filter_over,
+                ..
+            } if order_by.is_empty()
+                && within_group.is_empty()
+                && filter_over.filter_clause.is_none()
+                && filter_over.over_clause.is_none() =>
+            {
+                self.function_call(name.as_str(), args)?;
+                Err(Unsupported::Call.into())
+            }
             ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
             _ => Err(Unsupported::Node(expr.into()).into()),
         }
@@ -304,7 +328,7 @@ impl Typer<'_> {
         name: &'static str,
         left: Option<(ast::Expr, DialectType)>,
         right: (ast::Expr, DialectType),
-    ) -> Result<(ast::Expr, DialectType), Unsupported> {
+    ) -> Result<(ast::Expr, DialectType), Error> {
         let left_type = left.as_ref().map(|(_, ty)| ty.id.0);
         let row = self.catalog.operator(name, left_type, right.1.id.0).ok_or(
             Unsupported::NoExactOperator {
@@ -326,14 +350,14 @@ impl Typer<'_> {
 
     /// `expr` typed as an argument of a BoolExpr or a BooleanTest, which must
     /// be boolean.
-    fn boolean(&self, expr: &ast::Expr, construct: &'static str) -> Result<ast::Expr, TypeError> {
+    fn boolean(&self, expr: &ast::Expr, construct: &'static str) -> Result<ast::Expr, Error> {
         let (expr, ty) = self.typed(expr)?;
         let boolean = self.builtin("bool")?;
         if ty.id == boolean.id {
             return Ok(expr);
         }
         if !can_coerce(ty.id, boolean.id, Coercion::Assignment, self.catalog) {
-            return Err(TypeError::NotBoolean {
+            return Err(Error::NotBoolean {
                 construct,
                 found: ty,
             });
@@ -353,7 +377,7 @@ impl Typer<'_> {
         &self,
         operand: (ast::Expr, DialectType),
         target: DialectType,
-    ) -> Result<(ast::Expr, DialectType), Unsupported> {
+    ) -> Result<(ast::Expr, DialectType), Error> {
         let expr = coerce(
             operand.0,
             operand.1,
@@ -365,10 +389,63 @@ impl Typer<'_> {
         Ok((expr, target))
     }
 
+    /// Fails with the error of PostgreSQL when pg_proc has a function `name` and
+    /// no row of it takes `args` (ParseFuncOrColumn).
+    fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Result<(), Error> {
+        let resolver: &dyn resolve::Catalog = self.catalog;
+        // FIXME(pg-proc-only): The engine runs functions that pg_proc does not
+        // have, so a call of an unknown name is not refused. PostgreSQL refuses
+        // it with 42883. A row of pg_proc for every function replaces this.
+        if resolver.pg_proc(name).is_empty() {
+            return Ok(());
+        }
+        let mut types = Vec::with_capacity(args.len());
+        for arg in args {
+            types.push(self.argument_type(arg)?);
+        }
+        match resolve::resolve_function(resolver, name, &types) {
+            Resolution::Error(error) => Err(Error::Rejected(error)),
+            Resolution::Resolved(_) | Resolution::Unsupported(_) => Ok(()),
+        }
+    }
+
+    /// The type of an argument as parse analysis gives it, without a rewrite of
+    /// the argument. A string literal has no type yet.
+    fn argument_type(&self, arg: &ast::Expr) -> Result<ArgType, Error> {
+        match arg {
+            ast::Expr::Parenthesized(items) if items.len() == 1 => self.argument_type(&items[0]),
+            ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null) => {
+                Ok(ArgType::Unknown)
+            }
+            ast::Expr::Literal(ast::Literal::True | ast::Literal::False) => {
+                Ok(ArgType::Known(i64::from(self.builtin("bool")?.id.0)))
+            }
+            ast::Expr::Cast {
+                expr: operand,
+                type_name: Some(type_name),
+            } => {
+                let target = self.named_type(type_name)?;
+                match self.argument_type(operand)? {
+                    ArgType::Unknown => Ok(ArgType::Known(i64::from(target.id.0))),
+                    ArgType::Known(source)
+                        if source == i64::from(target.id.0)
+                            || u32::try_from(source).is_ok_and(|source| {
+                                self.catalog.cast(source, target.id.0).is_some()
+                            }) =>
+                    {
+                        Ok(ArgType::Known(i64::from(target.id.0)))
+                    }
+                    ArgType::Known(_) => Err(Unsupported::Cast.into()),
+                }
+            }
+            arg => Ok(ArgType::Known(i64::from(self.typed(arg)?.1.id.0))),
+        }
+    }
+
     /// The type that a written type name stands for, as the catalog finds it.
-    fn named_type(&self, type_name: &ast::Type) -> Result<DialectType, Unsupported> {
+    fn named_type(&self, type_name: &ast::Type) -> Result<DialectType, Error> {
         if type_name.size.is_some() || type_name.array_dimensions > 0 {
-            return Err(Unsupported::TypeName);
+            return Err(Unsupported::TypeName.into());
         }
         self.builtin(&type_name.name)
     }
@@ -382,8 +459,8 @@ impl Typer<'_> {
         (expr, ty)
     }
 
-    fn builtin(&self, name: &str) -> Result<DialectType, Unsupported> {
-        type_named(name, self.catalog).ok_or(Unsupported::TypeName)
+    fn builtin(&self, name: &str) -> Result<DialectType, Error> {
+        Ok(type_named(name, self.catalog).ok_or(Unsupported::TypeName)?)
     }
 }
 

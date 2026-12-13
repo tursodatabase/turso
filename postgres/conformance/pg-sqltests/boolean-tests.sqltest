@@ -75,19 +75,29 @@ expect {
     ||false|true
 }
 
-# A view and a partial index store their SQL, which is read back when they
-# are used.
+# A partial index stores its SQL, which is read back when it is used.
 @setup tables
-test is-unknown-in-a-view-and-a-partial-index {
-    CREATE VIEW vu AS SELECT id FROM b WHERE v IS UNKNOWN;
-    CREATE VIEW vt AS SELECT id FROM b WHERE v IS NOT TRUE;
+test is-unknown-in-a-partial-index {
     CREATE INDEX bu ON b (id) WHERE v IS UNKNOWN;
-    SELECT (SELECT count(*) FROM vu), (SELECT count(*) FROM vt),
-        (SELECT count(*) FROM b WHERE v IS UNKNOWN AND id = 3);
+    SELECT count(*) FROM b WHERE v IS UNKNOWN AND id = 3;
 }
 expect {
-    1|2|1
+    1
 }
+
+# A view stores its SQL, which is read back when it is used.
+@compat-gap "syntax:create-view"
+@setup tables
+test is-unknown-in-a-view {
+    CREATE VIEW vu AS SELECT id FROM b WHERE v IS UNKNOWN;
+    CREATE VIEW vt AS SELECT id FROM b WHERE v IS NOT TRUE;
+    SELECT (SELECT count(*) FROM vu), (SELECT count(*) FROM vt);
+}
+expect {
+    1|2
+}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # An expression index and an added CHECK also store their SQL.
 test is-unknown-in-an-expression-index-and-a-check {
@@ -101,8 +111,24 @@ expect {
     1
 }
 
+# An added CHECK stores its SQL as text. A boolean test that is an operand
+# of a comparison keeps its parentheses in that text: without them, row 1
+# fails the CHECK.
+test boolean-test-operand-in-a-check {
+    CREATE TABLE b4 (id int4, v boolean, w boolean);
+    ALTER TABLE b4 ADD CONSTRAINT c
+        CHECK (v = (w IS UNKNOWN) AND v = (w IS TRUE) OR id > 1);
+    INSERT INTO b4 VALUES (1, false, false), (2, false, true);
+    SELECT id FROM b4 ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
 # A view stores its SQL as text. A boolean test that is an operand of a
 # comparison keeps its parentheses in that text.
+@compat-gap "syntax:create-view"
 test boolean-test-operand-in-a-view {
     CREATE TABLE b3 (id int4, v boolean, w boolean);
     INSERT INTO b3 VALUES (1, false, true), (2, false, false), (3, NULL, NULL);
@@ -114,6 +140,8 @@ expect {
     2|t|t
     3||
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # A COLLATE inside the operand of a boolean test belongs to the comparison.
 # The boolean that the comparison gives takes no collation, and a boolean

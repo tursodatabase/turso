@@ -7,17 +7,17 @@ use super::catalog::{
     TYPCATEGORY_STRING, UNKNOWNOID,
 };
 use super::coerce::{
-    can_coerce_type, coerce_type, find_coercion_pathway, is_preferred_type, type_category,
-    CoercionPathType,
+    can_coerce_type, coerce_type, find_coercion_pathway, is_element_polymorphic_type,
+    is_preferred_type, type_category, CoercionPathType,
 };
 use super::error::{function_does_not_exist, function_is_not_unique};
-use super::{ArgCoercion, ArgType, Reason, ResolveError, ResolvedCall};
-use turso_core::dialect::CastContext as CoercionContext;
+use super::{ArgCoercion, ArgType, Reason, ResolveError, ResolvedCall, Variadic};
+use crate::Coercion as CoercionContext;
 
 const FUNC_MAX_ARGS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FuncDetailCode {
+pub enum FuncDetailCode {
     NotFound,
     Multiple,
     Normal,
@@ -28,14 +28,17 @@ pub(crate) enum FuncDetailCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FuncDetail {
+pub struct FuncDetail {
     pub code: FuncDetailCode,
     pub funcid: i64,
     pub rettype: i64,
     pub true_typeids: Vec<i64>,
+    /// How many of the arguments a variadic parameter takes, 0 for a row that
+    /// is not variadic.
+    pub nvargs: usize,
 }
 
-pub(crate) fn parse_func_or_column(
+pub fn parse_func_or_column(
     catalog: &dyn Catalog,
     funcname: &str,
     fargs: &[ArgType],
@@ -44,13 +47,7 @@ pub(crate) fn parse_func_or_column(
         return Err(Reason::TooManyArguments);
     }
 
-    let actual_arg_types: Vec<i64> = fargs
-        .iter()
-        .map(|arg| match arg {
-            ArgType::Known(argtype) => *argtype,
-            ArgType::Unknown => UNKNOWNOID,
-        })
-        .collect();
+    let actual_arg_types = actual_types(fargs);
     let nargs = actual_arg_types.len();
 
     let could_be_projection = nargs == 1
@@ -87,6 +84,7 @@ pub(crate) fn parse_func_or_column(
         funcid,
         rettype,
         true_typeids: declared_arg_types,
+        nvargs,
         ..
     } = fdresult;
 
@@ -103,16 +101,69 @@ pub(crate) fn parse_func_or_column(
     }
 
     let coercions = make_fn_arguments(catalog, &actual_arg_types, &declared_arg_types)?;
+    let variadic = (nvargs > 0).then(|| Variadic {
+        count: nvargs,
+        element_type: declared_arg_types[nargs - 1],
+    });
 
     Ok(Ok(ResolvedCall {
         oid: funcid,
         parameter_types: declared_arg_types,
         coercions,
         result_type: rettype,
+        variadic,
     }))
 }
 
-pub(crate) fn func_get_detail(
+/// What the result type of a call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallResult {
+    /// The type with this oid.
+    Type(i64),
+    /// The type of the argument at this index: the result of an aggregate
+    /// that is `anyelement`, `anynonarray` or `anyenum`, as in
+    /// `enforce_generic_type_consistency` of parse_coerce.c. It is the first
+    /// argument declared with one of these types that has a known type, and
+    /// `can_coerce_type` has checked that these arguments have one type.
+    Argument(usize),
+}
+
+/// The result type of the row that PostgreSQL picks for `funcname(fargs)`,
+/// for a function, an aggregate or a window function. `None` when no row is
+/// picked, or the result type is polymorphic, except for an aggregate (see
+/// `CallResult::Argument`), or `internal`.
+pub fn call_result(catalog: &dyn Catalog, funcname: &str, fargs: &[ArgType]) -> Option<CallResult> {
+    let argtypes = actual_types(fargs);
+    let detail = func_get_detail(catalog, funcname, &argtypes).ok()?;
+    match detail.code {
+        FuncDetailCode::Normal | FuncDetailCode::Aggregate | FuncDetailCode::WindowFunc => {}
+        _ => return None,
+    }
+    let rettype = detail.rettype;
+    if detail.code == FuncDetailCode::Aggregate && is_element_polymorphic_type(rettype) {
+        return detail
+            .true_typeids
+            .iter()
+            .zip(&argtypes)
+            .position(|(&declared, &actual)| {
+                is_element_polymorphic_type(declared) && actual != UNKNOWNOID
+            })
+            .map(CallResult::Argument);
+    }
+    (!is_polymorphic_type(rettype) && rettype != INTERNALOID).then_some(CallResult::Type(rettype))
+}
+
+fn actual_types(fargs: &[ArgType]) -> Vec<i64> {
+    fargs
+        .iter()
+        .map(|arg| match arg {
+            ArgType::Known(argtype) => *argtype,
+            ArgType::Unknown => UNKNOWNOID,
+        })
+        .collect()
+}
+
+pub fn func_get_detail(
     catalog: &dyn Catalog,
     funcname: &str,
     argtypes: &[i64],
@@ -123,6 +174,7 @@ pub(crate) fn func_get_detail(
         funcid: INVALID_OID,
         rettype: INVALID_OID,
         true_typeids: Vec::new(),
+        nvargs: 0,
     };
 
     let raw_candidates = funcname_get_candidates(catalog, funcname, nargs)?;
@@ -162,6 +214,7 @@ pub(crate) fn func_get_detail(
                         funcid: INVALID_OID,
                         rettype: target_type,
                         true_typeids: argtypes.to_vec(),
+                        nvargs: 0,
                     });
                 }
             }
@@ -209,10 +262,11 @@ pub(crate) fn func_get_detail(
         funcid: best_candidate.oid,
         rettype: pform.result,
         true_typeids: best_candidate.args,
+        nvargs: best_candidate.nvargs,
     })
 }
 
-pub(crate) fn func_match_argtypes(
+pub fn func_match_argtypes(
     catalog: &dyn Catalog,
     input_typeids: &[i64],
     raw_candidates: Vec<FuncCandidate>,
@@ -233,7 +287,7 @@ pub(crate) fn func_match_argtypes(
     Ok(candidates)
 }
 
-pub(crate) fn func_select_candidate(
+pub fn func_select_candidate(
     catalog: &dyn Catalog,
     input_typeids: &[i64],
     mut candidates: Vec<FuncCandidate>,
@@ -424,7 +478,7 @@ fn keep_candidates_with_most_matches(
     Ok(kept)
 }
 
-pub(crate) fn make_fn_arguments(
+pub fn make_fn_arguments(
     catalog: &dyn Catalog,
     actual_arg_types: &[i64],
     declared_arg_types: &[i64],
@@ -459,11 +513,7 @@ fn func_name_as_type(catalog: &dyn Catalog, funcname: &str) -> Result<Option<i64
     Ok(Some(typid))
 }
 
-pub(crate) fn func_signature_string(
-    catalog: &dyn Catalog,
-    funcname: &str,
-    argtypes: &[i64],
-) -> String {
+pub fn func_signature_string(catalog: &dyn Catalog, funcname: &str, argtypes: &[i64]) -> String {
     let mut argbuf = format!("{funcname}(");
 
     for (i, &argtype) in argtypes.iter().enumerate() {

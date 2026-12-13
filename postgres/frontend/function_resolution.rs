@@ -43,6 +43,9 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
         }
         Resolution::Error(error) => return Err(resolve_error(&error)),
     };
+    if call.variadic.is_some() {
+        return Err(not_supported(format!("{name}() with a variadic parameter")));
+    }
     let row = PROCS
         .iter()
         .find(|row| row.oid == call.oid)
@@ -78,7 +81,9 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
 /// every value removes both.
 fn argument_type(name: &str, index: usize, argument: &OperandType) -> Result<Option<ArgType>> {
     let (oid, array_dimensions) = match argument {
-        OperandType::StringLiteral(_) | OperandType::Untyped => return Ok(Some(ArgType::Unknown)),
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Null => {
+            return Ok(Some(ArgType::Unknown))
+        }
         OperandType::Registered(ty) => match pg_type_oid(&ty.name) {
             Some(oid) => (oid, ty.array_dimensions),
             None => return Ok(None),
@@ -120,7 +125,7 @@ fn cast_type(oid: i64) -> Option<ast::Type> {
     })
 }
 
-fn resolve_error(error: &ResolveError) -> LimboError {
+pub(crate) fn resolve_error(error: &ResolveError) -> LimboError {
     match error.hint() {
         Some(hint) => sqlstate_error_with_hint(error.sqlstate(), error.message(), hint),
         None => sqlstate_error(error.sqlstate(), error.message(), None),

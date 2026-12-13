@@ -87,9 +87,27 @@ fn time_zone_other_than_utc_is_refused_at_connection() {
         assert!(error.contains("0A000"), "{startup:?}: {error}");
         assert!(error.contains("America/New_York"), "{startup:?}: {error}");
     }
-    for startup in [("TimeZone", "UTC"), ("options", "-c TimeZone=Etc/UTC")] {
+    for startup in [
+        ("TimeZone", "UTC"),
+        ("options", "-c TimeZone=Etc/UTC"),
+        ("TimeZone", "UTC0"),
+        ("TimeZone", "GMT0"),
+        ("TimeZone", "Greenwich"),
+    ] {
         let mut client = server.connect_with(&[startup]);
         assert_eq!(query(&mut client, "SELECT 1"), ["1"]);
+    }
+}
+
+#[test]
+fn time_zone_that_does_not_exist_is_refused_at_connection() {
+    let server = TestServer::start();
+    for startup in [
+        vec![("TimeZone", "Nowhere/Land")],
+        vec![("options", "-c TimeZone=Nowhere/Land")],
+    ] {
+        let error = server.connect_error(&startup);
+        assert!(error.contains("22023"), "{startup:?}: {error}");
     }
 }
 
@@ -103,13 +121,13 @@ fn refusal_hint_reaches_the_client() {
     for (sql, hint) in [
         (
             // Refused by the translator.
-            "CREATE OR REPLACE VIEW v AS SELECT 1 AS a",
-            "Run DROP VIEW and CREATE VIEW in one transaction.",
+            "CREATE VIEW v AS SELECT 1 AS a",
+            "Write the query out where you would use the view.",
         ),
         (
             // Refused by the frontend, after translation.
-            "SELECT date_trunc('month', TIMESTAMPTZ '2020-02-03 00:00:00+00', 'UTC')",
-            "Leave out the time zone argument; the session time zone is UTC.",
+            "CREATE TABLE c AS SELECT TIMESTAMPTZ '2024-03-05 12:34:56.789+02' AS ts",
+            "Create the table with CREATE TABLE, then fill it with INSERT ... SELECT.",
         ),
     ] {
         let fields = error_fields(&mut client, sql);

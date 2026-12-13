@@ -1847,11 +1847,19 @@ fn prepare_values_plan(
     Ok(Box::new(plan))
 }
 
-fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
+/// Records the type of each column of a VALUES list in its result column,
+/// which holds only a placeholder. A step that casts the rows afterwards
+/// calls it again.
+pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
         let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
-        plan.result_columns[column].values_type = (is_condition || ty.is_array()).then_some(ty);
+        let is_registered = matches!(
+            ty,
+            crate::translate::expr::expr_type::ExprType::Custom { .. }
+        );
+        plan.result_columns[column].values_type =
+            (is_condition || is_registered || ty.is_array()).then_some(ty);
     }
 }
 

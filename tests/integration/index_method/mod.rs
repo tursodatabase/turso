@@ -262,6 +262,78 @@ fn drop_table_frees_pages_of_index_method_with_backing_btrees_on_the_same_table(
 }
 
 #[turso_macros::test]
+fn drop_table_with_foreign_keys_on_destroys_fts_index_of_referenced_table(tmp_db: TempDatabase) {
+    // GIVEN a table with an FTS index that a CASCADE key references
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts (body)")
+        .unwrap();
+    conn.execute("CREATE TABLE notes (doc_id REFERENCES docs(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'hello world'), (2, 'foo bar')")
+        .unwrap();
+    conn.execute("INSERT INTO notes VALUES (1), (2)").unwrap();
+
+    // WHEN DROP TABLE deletes its rows, then destroys the FTS index
+    conn.execute("DROP TABLE docs").unwrap();
+
+    // THEN the drop and the CASCADE succeed, and the database is consistent
+    let rows: Vec<(String,)> = conn.exec_rows("SELECT name FROM sqlite_schema");
+    assert_eq!(rows, vec![("notes".to_string(),)]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT count(*) FROM notes");
+    assert_eq!(rows, vec![(0,)]);
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(rows, vec![("ok".to_string(),)]);
+}
+
+#[turso_macros::test]
+fn failed_drop_table_with_self_referencing_cascade_keeps_fts_index(tmp_db: TempDatabase) {
+    // GIVEN an FTS-indexed table with a self-referencing CASCADE key, and a RESTRICT child of row 3
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute(
+        "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT, par REFERENCES docs(id) ON DELETE CASCADE)",
+    )
+    .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts (body)")
+        .unwrap();
+    conn.execute("CREATE TABLE pins (doc_id REFERENCES docs(id) ON DELETE RESTRICT)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'alpha', NULL), (2, 'beta', 1), (3, 'gamma', NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO pins VALUES (3)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO docs VALUES (4, 'delta', NULL)")
+        .unwrap();
+
+    // WHEN DROP TABLE in the transaction deletes row 1, the CASCADE deletes row 2, and row 3 fails
+    let err = conn
+        .execute("DROP TABLE docs")
+        .expect_err("DROP TABLE must fail on the row that `pins` references");
+    assert!(
+        err.to_string().contains("FOREIGN KEY constraint failed"),
+        "unexpected error: {err}"
+    );
+
+    // THEN the statement rollback restores rows 1 and 2 and their FTS entries, and keeps row 4
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM docs ORDER BY id");
+    assert_eq!(rows, vec![(1,), (2,), (3,), (4,)]);
+    for (word, id) in [("alpha", 1), ("beta", 2), ("delta", 4)] {
+        let rows: Vec<(i64,)> = conn.exec_rows(&format!(
+            "SELECT id FROM docs WHERE fts_match(body, '{word}')"
+        ));
+        assert_eq!(rows, vec![(id,)], "FTS entries for '{word}' before COMMIT");
+    }
+    conn.execute("COMMIT").unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM docs WHERE fts_match(body, 'beta')");
+    assert_eq!(rows, vec![(2,)]);
+    let rows: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
+    assert_eq!(rows, vec![("ok".to_string(),)]);
+}
+
+#[turso_macros::test]
 fn drop_table_frees_pages_of_index_method_with_backing_btrees_after_table_rename(
     tmp_db: TempDatabase,
 ) {

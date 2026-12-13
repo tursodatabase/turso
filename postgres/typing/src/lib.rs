@@ -5,8 +5,9 @@
 
 mod builtins;
 mod catalog;
+pub mod resolve;
 mod typer;
 
 pub use builtins::Builtins;
 pub use catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
-pub use typer::{coerce, common_type, expr_type, type_expr, Coercion, TypeError, Unsupported};
+pub use typer::{coerce, common_type, expr_type, type_expr, Coercion, Error, Unsupported};

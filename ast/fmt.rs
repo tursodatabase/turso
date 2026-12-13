@@ -887,6 +887,7 @@ impl WriteSql for Stmt {
                 min_value,
                 max_value,
                 cycle,
+                data_type,
             } => {
                 s.keyword("CREATE")?;
                 s.text("SEQUENCE")?;
@@ -896,6 +897,10 @@ impl WriteSql for Stmt {
                     s.keyword("EXISTS")?;
                 }
                 seq_name.write_sql(s, context)?;
+                if let Some(data_type) = data_type {
+                    s.keyword("AS")?;
+                    data_type.write_sql(s, context)?;
+                }
                 if let Some(v) = start {
                     s.text("START")?;
                     s.text("WITH")?;
@@ -1282,6 +1287,7 @@ impl WriteSql for Expr {
                 ParameterKind::Named(name) => s.text(name),
                 ParameterKind::Anonymous
                 | ParameterKind::Numbered
+                | ParameterKind::Declared(_)
                 | ParameterKind::CallerColumn { .. } => {
                     let indexed = format!("?{}", parameter.index.get());
                     s.text(indexed.as_str())
@@ -1802,6 +1808,15 @@ impl WriteSql for Grant {
                 }
                 s.comma(relations, context)?;
             }
+            GrantObjects::Schemas {
+                privileges,
+                schemas,
+            } => {
+                s.comma(privileges, context)?;
+                s.keyword("ON")?;
+                s.text("SCHEMA")?;
+                s.comma(schemas, context)?;
+            }
             GrantObjects::Roles(roles) => {
                 for (i, role) in roles.iter().enumerate() {
                     if i > 0 {
@@ -1833,6 +1848,7 @@ impl WriteSql for Privilege {
             Self::Trigger => s.keyword("TRIGGER"),
             Self::Maintain => s.text("MAINTAIN"),
             Self::Usage => s.text("USAGE"),
+            Self::Create => s.keyword("CREATE"),
             Self::All => s.keyword("ALL"),
         }
     }

@@ -284,6 +284,23 @@ The "current value" reachable from a fresh connection depends on mode:
   one row per AUTOINCREMENT table — at that point both are safe to read with
   normal SQLite-compatible queries.
 
+## Reading a sequence
+
+A sequence can be read in `FROM` like a table. It has one row with the columns
+`last_value`, `log_cnt` and `is_called`. `log_cnt` is always 0.
+
+```sql
+CREATE SEQUENCE s START 10;
+SELECT last_value, is_called FROM s;  -- 10 | 0
+SELECT nextval('s');
+SELECT last_value, is_called FROM s;  -- 10 | 1
+```
+
+`is_called` is 0 until `nextval()` or `setval()` with `is_called` true has run.
+`last_value` is the value of the last call, or the start value before the first.
+The read shows the calls of other connections and the earlier calls of the same
+transaction, as `nextval()` does, and not the snapshot of the transaction.
+
 ## Errors
 
 | Error | Cause |

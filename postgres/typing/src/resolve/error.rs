@@ -2,7 +2,7 @@
 
 /// The error PostgreSQL raises when it cannot choose a function or an operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ResolveError {
+pub enum ResolveError {
     NoMatch {
         message: String,
         hint: Option<&'static str>,
@@ -14,14 +14,14 @@ pub(crate) enum ResolveError {
 }
 
 impl ResolveError {
-    pub(crate) fn sqlstate(&self) -> &'static str {
+    pub fn sqlstate(&self) -> &'static str {
         match self {
             ResolveError::NoMatch { .. } => "42883",
             ResolveError::Ambiguous { .. } => "42725",
         }
     }
 
-    pub(crate) fn message(&self) -> &str {
+    pub fn message(&self) -> &str {
         match self {
             ResolveError::NoMatch { message, .. } | ResolveError::Ambiguous { message, .. } => {
                 message
@@ -29,7 +29,7 @@ impl ResolveError {
         }
     }
 
-    pub(crate) fn hint(&self) -> Option<&'static str> {
+    pub fn hint(&self) -> Option<&'static str> {
         match self {
             ResolveError::NoMatch { hint, .. } => *hint,
             ResolveError::Ambiguous { hint, .. } => Some(hint),
@@ -37,14 +37,14 @@ impl ResolveError {
     }
 }
 
-pub(crate) fn function_does_not_exist(signature: &str) -> ResolveError {
+pub fn function_does_not_exist(signature: &str) -> ResolveError {
     ResolveError::NoMatch {
         message: format!("function {signature} does not exist"),
         hint: Some("No function matches the given name and argument types. You might need to add explicit type casts."),
     }
 }
 
-pub(crate) fn function_is_not_unique(signature: &str) -> ResolveError {
+pub fn function_is_not_unique(signature: &str) -> ResolveError {
     ResolveError::Ambiguous {
         message: format!("function {signature} is not unique"),
         hint:

@@ -177,11 +177,11 @@ fn test_pg_set_config_validates_arguments(db: TempDatabase) {
         ),
         (
             "SELECT set_config('search_path', 5, false)",
-            "set_config requires a text value",
+            "function set_config(unknown, integer, boolean) does not exist",
         ),
         (
             "SELECT set_config('search_path', '', 2)",
-            "set_config requires a boolean",
+            "function set_config(unknown, unknown, integer) does not exist",
         ),
         (
             "SELECT set_config('search_path', 'public,', false)",
@@ -599,15 +599,52 @@ fn test_pg_backend_pid_is_positive_integer(db: TempDatabase) {
     assert!(pids[0] > 0, "pg_backend_pid() must be a positive pid");
 }
 
+/// `pg_get_expr` prints the expressions of an index only for the table of
+/// the index. The stored form of `indexprs` is text that a user can also
+/// write, so the relation argument must be the table that the form names.
+#[turso_macros::test(mvcc)]
+fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    for sql in [
+        "CREATE TABLE t (a int, name text)",
+        "CREATE TABLE u (a int)",
+        "CREATE INDEX t_idx ON t (lower(name))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, expected) in [
+        (
+            "SELECT pg_get_expr(indexprs, indrelid) FROM pg_index \
+             WHERE indexrelid = 't_idx'::regclass",
+            Value::build_text("lower(name)"),
+        ),
+        (
+            "SELECT pg_get_expr(indexprs, 'u'::regclass) FROM pg_index \
+             WHERE indexrelid = 't_idx'::regclass",
+            Value::Null,
+        ),
+        (
+            "SELECT pg_get_expr('{\"indexprs\":' || 't_idx'::regclass::oid::text || '}', 'u'::regclass)",
+            Value::Null,
+        ),
+    ] {
+        assert_eq!(
+            conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
+            vec![vec![expected]],
+            "{sql}"
+        );
+    }
+}
+
 #[turso_macros::test(mvcc)]
 fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     let conn = db.connect_limbo();
     for (sql, expected) in [
         ("SELECT quote_ident('Foo')", Value::build_text("\"Foo\"")),
-        ("SELECT booleq(1, 0)", Value::from_i64(0)),
-        ("SELECT boolne(1, 0)", Value::from_i64(1)),
+        ("SELECT booleq(true, false)", Value::from_i64(0)),
+        ("SELECT boolne(true, false)", Value::from_i64(1)),
         (
-            "SELECT format_type(1043)",
+            "SELECT format_type(1043, NULL)",
             Value::build_text("character varying"),
         ),
         (
@@ -616,10 +653,10 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
         ),
         ("SELECT pg_get_expr('x + 7', 1)", Value::build_text("x + 7")),
         (
-            "SELECT pg_get_expr('x + 7', 1, 1)",
+            "SELECT pg_get_expr('x + 7', 1, true)",
             Value::build_text("x + 7"),
         ),
-        ("SELECT pg_get_expr('x + 7', NULL, 1)", Value::Null),
+        ("SELECT pg_get_expr('x + 7', NULL, true)", Value::Null),
     ] {
         assert_eq!(
             conn.prepare(sql).unwrap().run_collect_rows().unwrap(),

@@ -1223,15 +1223,47 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         if self.full_scan_generation.is_none() {
             self.debug_assert_checkpointable_table_keys_are_dirty()?;
         }
-        self.write_set.sort_by_key(|(row_id, _, _)| {
-            (
-                // Sort by table_id descending (schema changes first)
-                std::cmp::Reverse(row_id.table_id),
-                // Then by row_id ascending
-                row_id.row_id.clone(),
-            )
-        });
+        Self::sort_write_set(&mut self.write_set)?;
         Ok(None)
+    }
+
+    /// Sorts the write set by table id, descending, so that the schema changes come first,
+    /// and then by row id, ascending. The sort is stable: the versions of one row keep their
+    /// order.
+    ///
+    /// A stable sort of the entries allocates scratch space for a copy of all of them, which
+    /// was the largest allocation of a checkpoint. This sorts the positions of the entries,
+    /// and then moves each entry to its place along the cycles of the permutation.
+    #[turso_macros::spec(ensures: |out| out.is_err()
+        || write_set.is_sorted_by(|a, b| Self::write_set_order(a) <= Self::write_set_order(b)))]
+    fn sort_write_set(
+        write_set: &mut [(RowID, RowVersion, Option<SpecialWrite>)],
+    ) -> std::result::Result<(), TryReserveError> {
+        let mut order: Vec<usize> = (0..write_set.len()).try_collect()?;
+        order.sort_by(|&a, &b| {
+            Self::write_set_order(&write_set[a]).cmp(&Self::write_set_order(&write_set[b]))
+        });
+        // `order[i]` is the position of the entry that goes to position `i`. Each step of a
+        // cycle moves one entry to its place, and marks the place as done.
+        for start in 0..order.len() {
+            let mut current = start;
+            while order[current] != start {
+                let next = order[current];
+                write_set.swap(current, next);
+                order[current] = current;
+                current = next;
+            }
+            order[current] = current;
+        }
+        Ok(())
+    }
+
+    /// The sort key of an entry of the write set: the table id, descending, and then the row
+    /// id.
+    fn write_set_order(
+        (row_id, _, _): &(RowID, RowVersion, Option<SpecialWrite>),
+    ) -> (std::cmp::Reverse<MVTableId>, &RowKey) {
+        (std::cmp::Reverse(row_id.table_id), &row_id.row_id)
     }
 
     fn collect_table_rows_from_store(&mut self, processed: &mut usize) -> Result<bool> {
@@ -2650,6 +2682,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     }); // TODO: schema_did_change??
                 }
                 self.lock_states.pager_write_tx = true;
+                // The write sets grow by doubling while the versions are collected, and they
+                // do not change from here. The writes and the GC after them keep the write
+                // sets, so free the room that they do not use.
+                self.write_set.shrink_to_fit();
+                self.index_write_set.shrink_to_fit();
+                // Each table row that the next states write or delete adds its rowid to this
+                // set, so the set gets the room for all of them now. A set that grows keeps its
+                // old and its new table at each growth, while the write set is also live.
+                self.written_table_rowids
+                    .try_reserve(self.write_set.len())?;
                 self.state = CheckpointState::WriteRow {
                     write_set_index: 0,
                     requires_seek: true,
@@ -4123,6 +4165,66 @@ mod tests {
             btree_resident: false,
             materialized_at: crate::mvcc::database::WalPos::ORIGIN,
         }
+    }
+
+    /// The write set gets the order of a stable sort, also for the versions of one row.
+    #[test]
+    fn sort_write_set_gives_the_order_of_a_stable_sort() {
+        // Rows of the schema table (-1) and of two other tables. Some rows have several
+        // versions, which must keep their order.
+        let keys = [
+            (-3, 7),
+            (-1, 2),
+            (-3, 1),
+            (-2, 5),
+            (-1, 2),
+            (-3, 7),
+            (-2, 5),
+            (-1, 1),
+            (-3, 7),
+            (-2, 4),
+            (-1, 2),
+            (-3, 1),
+        ];
+        let mut write_set: std::vec::Vec<(RowID, RowVersion, Option<SpecialWrite>)> = keys
+            .iter()
+            .enumerate()
+            .map(|(id, &(table_id, row_id))| {
+                let version = RowVersion {
+                    id: id as u64,
+                    begin: crate::mvcc::database::PackedTs::pack(Some(TxTimestampOrID::Timestamp(
+                        1,
+                    ))),
+                    end: crate::mvcc::database::PackedTs::pack(None),
+                    data: None,
+                    btree_resident: false,
+                    materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+                };
+                (
+                    RowID::new(MVTableId(table_id), RowKey::Int(row_id)),
+                    version,
+                    None,
+                )
+            })
+            .collect();
+        let mut expected = write_set.clone();
+        expected.sort_by_key(|(row_id, _, _)| {
+            (std::cmp::Reverse(row_id.table_id), row_id.row_id.clone())
+        });
+
+        CheckpointStateMachine::<crate::mvcc::clock::MvccClock>::sort_write_set(&mut write_set)
+            .unwrap();
+
+        let version_ids = |set: &[(RowID, RowVersion, Option<SpecialWrite>)]| {
+            set.iter()
+                .map(|(_, version, _)| version.id)
+                .collect::<std::vec::Vec<_>>()
+        };
+        assert_eq!(version_ids(&write_set), version_ids(&expected));
+        assert_eq!(
+            version_ids(&write_set),
+            [7, 1, 4, 10, 9, 3, 6, 2, 11, 0, 5, 8]
+        );
     }
 
     #[test]

@@ -2,24 +2,24 @@
 
 use super::catalog::{
     get_base_type, get_element_type, get_type_category_preferred, is_complex, is_polymorphic_type,
-    typeid_type_is_composite, CastMethod, Catalog, ANYARRAYOID, ANYCOMPATIBLEARRAYOID,
-    ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID, ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID,
-    ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID, ANYNONARRAYOID, ANYOID, ANYRANGEOID,
-    INT2VECTOROID, INTERNALOID, INVALID_OID, OIDVECTOROID, RECORDARRAYOID, RECORDOID,
-    TYPCATEGORY_INVALID, TYPCATEGORY_STRING, UNKNOWNOID,
+    is_polymorphic_type_family1, typeid_type_is_composite, CastMethod, Catalog, TypeKind,
+    ANYARRAYOID, ANYCOMPATIBLEARRAYOID, ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID,
+    ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID, ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID,
+    ANYNONARRAYOID, ANYOID, ANYRANGEOID, INT2VECTOROID, INTERNALOID, INVALID_OID, OIDVECTOROID,
+    RECORDARRAYOID, RECORDOID, TYPCATEGORY_INVALID, TYPCATEGORY_STRING, UNKNOWNOID,
 };
 use super::{ArgCoercion, Reason};
-use turso_core::dialect::CastContext as CoercionContext;
+use crate::Coercion as CoercionContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CoercionPathType {
+pub enum CoercionPathType {
     None,
     Func(i64),
     RelabelType,
     CoerceViaIo,
 }
 
-pub(crate) fn coerce_type(
+pub fn coerce_type(
     catalog: &dyn Catalog,
     input_type_id: i64,
     target_type_id: i64,
@@ -93,7 +93,7 @@ pub(crate) fn coerce_type(
     );
 }
 
-pub(crate) fn can_coerce_type(
+pub fn can_coerce_type(
     catalog: &dyn Catalog,
     input_typeids: &[i64],
     target_typeids: &[i64],
@@ -104,6 +104,7 @@ pub(crate) fn can_coerce_type(
         target_typeids.len(),
         "every input type has a target type"
     );
+    let mut have_generics = false;
     for (&input_type_id, &target_type_id) in input_typeids.iter().zip(target_typeids) {
         if input_type_id == target_type_id {
             continue;
@@ -114,6 +115,11 @@ pub(crate) fn can_coerce_type(
         }
 
         if target_type_id == ANYOID {
+            continue;
+        }
+
+        if is_polymorphic_type_family1(target_type_id) {
+            have_generics = true;
             continue;
         }
 
@@ -151,16 +157,110 @@ pub(crate) fn can_coerce_type(
         return Ok(false);
     }
 
+    if have_generics && !check_generic_type_consistency(catalog, input_typeids, target_typeids)? {
+        return Ok(false);
+    }
+
     Ok(true)
 }
 
-pub(crate) fn type_category(catalog: &dyn Catalog, type_id: i64) -> Result<char, Reason> {
+pub fn is_element_polymorphic_type(type_id: i64) -> bool {
+    [ANYELEMENTOID, ANYNONARRAYOID, ANYENUMOID].contains(&type_id)
+}
+
+/// Whether the arguments that the row declares `anyelement`, `anynonarray`,
+/// `anyenum`, `anyarray`, `anyrange` or `anymultirange` agree: the element
+/// arguments have one type, an array argument has an array type, and a range
+/// or multirange argument has a range or multirange type. The `anycompatible`
+/// types are not handled.
+fn check_generic_type_consistency(
+    catalog: &dyn Catalog,
+    actual_arg_types: &[i64],
+    declared_arg_types: &[i64],
+) -> Result<bool, Reason> {
+    let mut elem_typeid = INVALID_OID;
+    let mut array_typelem = INVALID_OID;
+    let mut range_typeid = INVALID_OID;
+    let mut multirange_typeid = INVALID_OID;
+    let mut have_anynonarray = false;
+    let mut have_anyenum = false;
+    for (&actual, &declared) in actual_arg_types.iter().zip(declared_arg_types) {
+        if !is_polymorphic_type_family1(declared) {
+            continue;
+        }
+        have_anynonarray |= declared == ANYNONARRAYOID;
+        have_anyenum |= declared == ANYENUMOID;
+        if actual == UNKNOWNOID {
+            continue;
+        }
+        match declared {
+            ANYARRAYOID => {
+                let actual = get_base_type(catalog, actual)?;
+                let elem = get_element_type(catalog, actual);
+                if elem == INVALID_OID {
+                    return Ok(false);
+                }
+                if array_typelem != INVALID_OID && array_typelem != elem {
+                    return Ok(false);
+                }
+                array_typelem = elem;
+            }
+            ANYRANGEOID | ANYMULTIRANGEOID => {
+                let actual = get_base_type(catalog, actual)?;
+                let kind = catalog.pg_type(actual).ok_or(Reason::MissingType)?.kind;
+                let (wanted, seen) = if declared == ANYRANGEOID {
+                    (TypeKind::Range, &mut range_typeid)
+                } else {
+                    (TypeKind::Multirange, &mut multirange_typeid)
+                };
+                if kind != wanted || (*seen != INVALID_OID && *seen != actual) {
+                    return Ok(false);
+                }
+                *seen = actual;
+            }
+            _ => {
+                if elem_typeid != INVALID_OID && elem_typeid != actual {
+                    return Ok(false);
+                }
+                elem_typeid = actual;
+            }
+        }
+    }
+    if (range_typeid != INVALID_OID || multirange_typeid != INVALID_OID)
+        && (elem_typeid != INVALID_OID || array_typelem != INVALID_OID)
+    {
+        return Err(Reason::Polymorphic);
+    }
+    if array_typelem != INVALID_OID {
+        if elem_typeid != INVALID_OID && elem_typeid != array_typelem {
+            return Ok(false);
+        }
+        elem_typeid = array_typelem;
+    }
+    if elem_typeid != INVALID_OID {
+        if have_anynonarray && get_element_type(catalog, elem_typeid) != INVALID_OID {
+            return Ok(false);
+        }
+        if have_anyenum
+            && catalog
+                .pg_type(elem_typeid)
+                .ok_or(Reason::MissingType)?
+                .kind
+                != TypeKind::Enum
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn type_category(catalog: &dyn Catalog, type_id: i64) -> Result<char, Reason> {
     let (typcategory, _) = get_type_category_preferred(catalog, type_id)?;
     assert_ne!(typcategory, TYPCATEGORY_INVALID);
     Ok(typcategory)
 }
 
-pub(crate) fn is_preferred_type(
+pub fn is_preferred_type(
     catalog: &dyn Catalog,
     category: char,
     type_id: i64,
@@ -173,7 +273,7 @@ pub(crate) fn is_preferred_type(
     }
 }
 
-pub(crate) fn find_coercion_pathway(
+pub fn find_coercion_pathway(
     catalog: &dyn Catalog,
     target_type_id: i64,
     source_type_id: i64,

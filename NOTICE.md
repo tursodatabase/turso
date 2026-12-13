@@ -142,6 +142,13 @@ generated from those two files:
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org/
 
+postgres/tz/upstream/tzdata.zi is copied from the src/timezone/data directory
+of the PostgreSQL source tree. It is the time zone database of the IANA, which
+is in the public domain. postgres/tz/zones.bin is built from it:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org/
+
 The numeric type in core/numeric/decimal.rs and core/numeric/decimal/ is a
 port to Rust of parts of src/backend/utils/adt/numeric.c of PostgreSQL:
 

@@ -142,7 +142,8 @@ pub struct ResultSetColumn {
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
-    /// for conditions or an array. `expr` is only a placeholder in a VALUES list.
+    /// for conditions, a registered type or an array. `expr` is only a
+    /// placeholder in a VALUES list.
     pub(crate) values_type: Option<ExprType>,
 }
 
@@ -612,6 +613,35 @@ impl Plan {
             Plan::RecursiveCte(plan) => Some(&plan.query_destination),
             Plan::Delete(_) | Plan::Update(_) => None,
         }
+    }
+
+    /// Casts column `column` of the result of a SELECT plan to `type_name`:
+    /// in each SELECT of a compound SELECT, and in each row of a VALUES list.
+    pub fn cast_select_result_column(
+        &mut self,
+        column: usize,
+        type_name: &ast::Type,
+    ) -> Result<()> {
+        match self {
+            Plan::Select(select) => select.cast_result_column(column, type_name),
+            Plan::CompoundSelect {
+                left, right_most, ..
+            } => {
+                for (select, _) in left {
+                    select.cast_result_column(column, type_name);
+                }
+                right_most.cast_result_column(column, type_name);
+            }
+            Plan::RecursiveCte(_) => {
+                crate::bail_parse_error!(
+                    "a cast of the result of a recursive query in IN is not supported"
+                );
+            }
+            Plan::Delete(_) | Plan::Update(_) => {
+                panic!("cast_select_result_column called on a non-SELECT plan")
+            }
+        }
+        Ok(())
     }
 
     /// Returns a mutable reference to the query destination for Select/CompoundSelect plans.
@@ -1203,6 +1233,21 @@ pub struct SelectPlan {
 }
 
 impl SelectPlan {
+    /// Casts column `column` of the result to `type_name`.
+    pub(crate) fn cast_result_column(&mut self, column: usize, type_name: &ast::Type) {
+        let cast = |expr: &mut Expr| {
+            let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
+            *expr = Expr::Cast {
+                expr: Box::new(value),
+                type_name: Some(type_name.clone()),
+            };
+        };
+        cast(&mut self.result_columns[column].expr);
+        for row in &mut self.values {
+            cast(&mut row[column]);
+        }
+    }
+
     /// The expressions that give result column `column` its values: that of
     /// every row of a VALUES list, whose result columns hold only
     /// placeholders, or else the result column's expression.
@@ -1213,6 +1258,25 @@ impl SelectPlan {
             .is_empty()
             .then(|| &self.result_columns[column].expr);
         values.chain(result_column)
+    }
+
+    /// Replaces the expressions that [Self::column_exprs] gives for `column`
+    /// with `exprs`, which has one expression for each of them, in order.
+    pub(crate) fn set_column_exprs(&mut self, column: usize, exprs: Vec<ast::Expr>) {
+        if self.values.is_empty() {
+            let [expr] = <[ast::Expr; 1]>::try_from(exprs)
+                .unwrap_or_else(|_| panic!("a result column has one expression"));
+            self.result_columns[column].expr = expr;
+            return;
+        }
+        assert_eq!(
+            exprs.len(),
+            self.values.len(),
+            "one expression for each row"
+        );
+        for (row, expr) in self.values.iter_mut().zip(exprs) {
+            *row[column] = expr;
+        }
     }
 
     pub fn joined_tables(&self) -> &[JoinedTable] {
@@ -1279,9 +1343,15 @@ pub enum DmlSafetyReason {
     /// The index method cursor does not materialize results up front,
     /// so writes could invalidate the live iterator.
     IndexMethodNotMaterialized,
+    /// A foreign key that references the target table has an ON UPDATE or ON DELETE
+    /// action (CASCADE, SET NULL or SET DEFAULT), and the statement can change or delete
+    /// the parent key of that foreign key. The action can write the target table while
+    /// the scan is open.
     FkCascade,
-    /// Foreign key constraints are on and the UPDATE changes a child key or a parent
-    /// key. SQLite then collects the rowids first and updates the rows in rowid order.
+    /// Foreign key constraints are on, the WHERE clause can find more than one row, and
+    /// one of these is true: the UPDATE changes a child key or a parent key; the DELETE
+    /// removes rows of a child or parent table. SQLite then collects the rowids first and
+    /// writes the rows in rowid order.
     ForeignKeyChange,
 }
 
@@ -1324,6 +1394,9 @@ pub struct DeletePlan {
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this DELETE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
+    /// True if foreign key constraints are on and the target table is the child or the
+    /// parent of a foreign key (sqlite3FkRequired in SQLite).
+    pub checks_fks: bool,
 }
 
 #[derive(Debug, Clone)]

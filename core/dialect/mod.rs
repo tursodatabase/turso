@@ -64,6 +64,10 @@ pub struct FunctionScope<'a> {
     /// The namespaces that a function name without a qualifier is looked up
     /// in, in order.
     pub search_order: &'a [NamespaceRef],
+    /// The role that needs USAGE on the namespace that qualifies the name,
+    /// or None when the call needs no privilege: a definition that is stored
+    /// makes the call, or the role is a superuser.
+    pub usage_role: Option<RoleId>,
 }
 
 /// A function that a user defined with an SQL expression, as a dialect
@@ -550,6 +554,17 @@ pub trait Dialect: Send + Sync + 'static {
         privilege: Privilege,
     ) -> bool;
 
+    /// Whether `role` has `privilege`, USAGE or CREATE, on `namespace` of the
+    /// main database, from the privileges the dialect stores. A dialect
+    /// without privileges on namespaces gives every role both.
+    fn role_has_namespace_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
     /// Whether table `name` of `namespace` has row-level security enabled.
     /// A dialect without row-level security never has it enabled.
     fn table_rls_enabled(&self, schema: &Schema, namespace: NamespaceId, name: &str) -> bool;
@@ -991,14 +1006,19 @@ pub struct OperatorFunction {
 
 pub use crate::translate::alter::literal_default_value;
 pub use crate::translate::expr::expr_type::{
-    array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
-    same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
+    array_valued_type, cast_type, column_type_refs, field_type, first_and_third_arguments,
+    iif_values, is_domain, same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
 };
 
 /// What a dialect decided for the call of a function.
 #[derive(Debug, Clone)]
 pub enum FunctionChoice {
     /// The engine's own rules run the call. SQLite always gives this.
+    ///
+    /// FIXME(pg-proc-only): The PostgreSQL frontend must not give this. It runs
+    /// a SQLite function on the stored form of the arguments. Every call of the
+    /// PostgreSQL frontend is resolved through pg_proc and runs the function of
+    /// the `prosrc` of its row. It is to be removed from that frontend.
     LeftToTheEngine,
     /// The call runs with the changes of the choice.
     Chosen(ChosenFunction),
@@ -1039,8 +1059,10 @@ pub enum OperandType {
     },
     /// A record, such as the row of a table.
     Record,
+    /// The literal NULL. Its type comes from where it is used.
+    Null,
     /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
-    /// A value that nothing declares a type for: NULL, a subquery, or a value
+    /// A value that nothing declares a type for: a subquery, or a value
     /// read from a column of a table that is not STRICT.
     Unnamed,
 }
@@ -1131,6 +1153,21 @@ impl TypeRef {
         match &self.identity {
             TypeIdentity::Registered(type_def) => type_def.stored_name(),
             TypeIdentity::Name(name) => name,
+        }
+    }
+
+    /// The enum type that this type names. None for any other type, and for
+    /// an array of an enum.
+    pub fn enum_type(&self) -> Option<&TypeDef> {
+        match &self.identity {
+            TypeIdentity::Registered(type_def)
+                if self.array_dimensions == 0
+                    && !type_def.is_builtin
+                    && type_def.enum_values().is_some() =>
+            {
+                Some(type_def)
+            }
+            _ => None,
         }
     }
 }

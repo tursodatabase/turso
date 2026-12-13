@@ -493,10 +493,6 @@ expect {
     b"}|t
 }
 
-# json_object(key, value) with two arguments is a SQLite function. PostgreSQL
-# has no such function and errors. tursopg runs SQLite's function and writes the
-# timestamptz as the number it is stored as.
-@compat-gap "function:json_object"
 test json-object-two-arguments-of-timestamptz {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-10-08 12:00:00.123456+00');
@@ -504,9 +500,6 @@ test json-object-two-arguments-of-timestamptz {
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    {"ts":844776000123456}
-}
 
 # json_group_array is a SQLite aggregate. PostgreSQL has no such function and
 # errors. tursopg runs SQLite's aggregate and writes the timestamptz as the

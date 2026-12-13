@@ -96,8 +96,6 @@ pub enum Untyped {
     /// A column of a compound SELECT or of a VALUES list that has an input
     /// with no dialect type.
     SetInput,
-    /// A VALUES list that is a part of a compound SELECT.
-    ValuesInCompound,
     /// Inputs of these two types, which the dialect gives no common type.
     CommonType(ast::DialectType, ast::DialectType),
     /// A conversion that the dialect doesn't make.

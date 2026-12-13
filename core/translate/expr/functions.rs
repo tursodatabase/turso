@@ -240,6 +240,10 @@ pub(super) fn translate_sequence_function(
     program.begin_write_on_database(database_id, resolver)?;
 
     if is_nextval {
+        // nextval() can fail at runtime with SequenceExhausted. It emits
+        // SequenceComputeNext instead of Insn::Function, so mark the program
+        // as may-abort here so multi-write statements open a statement journal.
+        program.mark_may_abort();
         crate::translate::sequence::emit_disk_read_nextval(
             program,
             resolver,

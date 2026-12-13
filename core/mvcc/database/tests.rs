@@ -1016,6 +1016,47 @@ fn test_lazy_scan_cursor_basic() {
     assert!(cursor.is_empty());
 }
 
+/// What this test checks: a cursor that forgets its position gives no row and no rowid, and a
+/// rewind positions it again.
+/// Why this matters: OpenRead uses an open cursor again for the next run of a subquery, and a
+/// read before the next seek must not see the row of the last run.
+#[test]
+fn test_lazy_cursor_clear_position() {
+    let (db, tx_id, table_id, btree_root_page) = setup_lazy_db(&[1, 2, 3, 4, 5]);
+
+    let mut cursor = MvccLazyCursor::new(
+        db.mvcc_store.clone(),
+        &db.conn,
+        tx_id,
+        i64::from(table_id),
+        MvccCursorType::Table,
+        Box::new(BTreeCursor::new(
+            db.conn.pager.load().clone(),
+            btree_root_page,
+            1,
+        )),
+    )
+    .unwrap();
+
+    let res = cursor
+        .seek(
+            crate::types::SeekKey::TableRowId(3),
+            crate::types::SeekOp::GE { eq_only: true },
+        )
+        .unwrap();
+    assert!(matches!(res, IOResult::Done(_)));
+    assert!(matches!(cursor.rowid().unwrap(), IOResult::Done(Some(3))));
+
+    cursor.clear_position();
+
+    assert!(!cursor.has_record());
+    assert!(matches!(cursor.rowid().unwrap(), IOResult::Done(None)));
+    assert!(matches!(cursor.record().unwrap(), IOResult::Done(None)));
+    let res = cursor.rewind().unwrap();
+    assert!(matches!(res, IOResult::Done(())));
+    assert!(matches!(cursor.rowid().unwrap(), IOResult::Done(Some(1))));
+}
+
 /// What this test checks: Cursor traversal and seek operations honor MVCC visibility and key ordering under updates/deletes.
 /// Why this matters: Read-path correctness is critical: wrong cursor semantics directly surface as wrong query answers.
 #[test]

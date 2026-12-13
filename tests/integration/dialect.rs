@@ -1133,6 +1133,7 @@ impl Dialect for NoMinusForTextDialect {
                 OperandType::Untyped => "untyped".to_string(),
                 OperandType::Record => "record".to_string(),
                 OperandType::Unnamed => "unnamed".to_string(),
+                OperandType::Null => "null".to_string(),
             })
             .collect();
         if op == "=" && type_names.iter().any(|name| name.starts_with("enum ")) {
@@ -3128,5 +3129,57 @@ impl Type for Loud {
 
     fn order(&self) -> Order {
         Order::Stored
+    }
+}
+
+/// A declared parameter names its type in the type registry. A name that is
+/// not in it is an error when the statement is compiled.
+#[test]
+fn a_declared_parameter_of_an_unregistered_type_is_refused() {
+    use turso_core::ast;
+
+    let db = Database::open_file(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    for name in ["no_such_type", "integer"] {
+        let mut parser = turso_parser::parser::Parser::new(b"SELECT ?1 + 1");
+        let Some(ast::Cmd::Stmt(ast::Stmt::Select(mut select))) = parser.next_cmd().unwrap() else {
+            panic!("a SELECT parses to a SELECT");
+        };
+        let ast::OneSelect::Select { columns, .. } = &mut select.body.select else {
+            panic!("a plain SELECT");
+        };
+        let ast::ResultColumn::Expr(expr, _) = &mut columns[0] else {
+            panic!("an expression column");
+        };
+        let ast::Expr::Binary(parameter, ..) = expr.as_mut() else {
+            panic!("a sum");
+        };
+        **parameter = ast::Expr::Parameter(ast::Parameter::declared(
+            std::num::NonZeroU32::new(1).unwrap(),
+            ast::Type {
+                name: name.to_string(),
+                size: None,
+                array_dimensions: 0,
+            },
+        ));
+
+        let err = conn
+            .prepare_ast_stmt(ast::Stmt::Select(select))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "the type {name} of parameter $1 is not a registered type"
+            )),
+            "{err}"
+        );
     }
 }
