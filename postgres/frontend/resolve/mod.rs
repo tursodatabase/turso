@@ -93,6 +93,14 @@ mod tests {
     }
 
     #[test]
+    fn a_range_parameter_takes_no_argument_that_is_not_a_range() {
+        let Resolution::Error(error) = resolve("upper", &[ArgType::Known(TIMESTAMPTZ)]) else {
+            panic!("upper of a timestamptz is not an error");
+        };
+        assert_eq!(error.sqlstate(), "42883");
+    }
+
+    #[test]
     fn an_untyped_argument_is_ambiguous_between_the_rows() {
         let Resolution::Error(error) = resolve("isfinite", &[ArgType::Unknown]) else {
             panic!("isfinite of an unknown literal is not an error");
