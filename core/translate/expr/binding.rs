@@ -653,6 +653,13 @@ impl ast::TypingContext for BoundNames<'_, '_> {
             .resolve_function_id(function, arg_count)
             .is_ok_and(|func| !func.is_aggregate())
     }
+
+    fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool {
+        !matches!(
+            self.resolver.catalog.resolve_sql_function(name, arg_count),
+            Ok(None)
+        )
+    }
 }
 
 /// What the engine tells the dialect about `tables` while the dialect types or

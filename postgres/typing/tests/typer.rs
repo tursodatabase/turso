@@ -31,6 +31,10 @@ impl TypingContext for Engine {
         ]
         .contains(&function)
     }
+
+    fn is_sql_function_call(&self, _name: &str, _arg_count: usize) -> bool {
+        false
+    }
 }
 
 /// The pg_proc row with this name and these argument types.

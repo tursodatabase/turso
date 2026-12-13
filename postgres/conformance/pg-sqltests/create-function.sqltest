@@ -2088,6 +2088,22 @@ expect @tursopg error {
     a function with the name and number of parameters of the built-in function hex is not supported
 }
 
+test function-with-the-name-and-another-number-of-parameters-of-a-built-in-function {
+    CREATE FUNCTION pg_partition_ancestors(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y';
+    SELECT pg_partition_ancestors(1, 2);
+}
+expect {
+    3
+}
+
+test function-with-the-name-and-more-parameters-than-a-built-in-function {
+    CREATE FUNCTION age(x int, y int, z int) RETURNS int LANGUAGE sql AS 'SELECT x + y + z';
+    SELECT age(1, 2, 3);
+}
+expect {
+    6
+}
+
 # PostgreSQL has left(text, integer) and tursopg does not. A call without a
 # schema finds the built-in function first in PostgreSQL.
 @compat-gap "syntax:create-function"
