@@ -144,7 +144,8 @@ use crate::translate::expr::expr_type::{
 };
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
 use crate::util::{
-    column_declared_type, is_rowid_alias_type, type_from_name, UnparsedFromSqlIndex,
+    column_declared_type, is_quoted_integer_type_name, is_rowid_alias_type,
+    is_rowid_alias_type_in_new_definition, type_from_name, UnparsedFromSqlIndex,
 };
 use crate::Result;
 use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
@@ -3755,6 +3756,8 @@ impl Schema {
         automatic_indices: HashMap<String, Vec<(String, i64)>>,
         mvcc_enabled: bool,
     ) -> Result<()> {
+        self.recover_quoted_integer_rowid_aliases(&automatic_indices);
+
         for automatic_index in automatic_indices {
             // Autoindexes must be parsed in definition order.
             // The SQL statement parser enforces that the column definitions come first, and compounds are defined after that,
@@ -3905,6 +3908,79 @@ impl Schema {
             self.add_index(namespace, Arc::new(index))?;
         }
         Ok(())
+    }
+
+    /// SQLite makes a PRIMARY KEY column with the type `"INTEGER"`, `'INTEGER'`
+    /// or `` `INTEGER` `` a rowid alias, so the file has no automatic index for
+    /// it. Older Turso versions did not and wrote an automatic index. A table
+    /// that was read from a file starts as the older versions saw it, and the
+    /// automatic indexes of the file say which of the two wrote it.
+    fn recover_quoted_integer_rowid_aliases(
+        &mut self,
+        automatic_indices: &HashMap<String, Vec<(String, i64)>>,
+    ) {
+        for (namespace_id, namespace) in &mut self.namespaces {
+            for schema_table in namespace.tables.values_mut() {
+                let Table::BTree(btree) = Arc::make_mut(schema_table) else {
+                    continue;
+                };
+                let btree = Arc::make_mut(btree);
+                let [(column_name, order)] = btree.primary_key_columns.as_slice() else {
+                    continue;
+                };
+                if !btree.has_rowid
+                    || (btree.primary_key_placement == Some(ConstraintPlacement::Column)
+                        && *order == SortOrder::Desc)
+                {
+                    continue;
+                }
+                let Some(column_index) = btree.columns().iter().position(|column| {
+                    column.name.as_deref().is_some_and(|name| {
+                        crate::schema::ident::same(btree.name.rules(), name, column_name)
+                    })
+                }) else {
+                    continue;
+                };
+                let column = &btree.columns()[column_index];
+                if !column.primary_key()
+                    || column.is_rowid_alias()
+                    || column.is_array()
+                    || !column.ty_str.eq_ignore_ascii_case("INTEGER")
+                    || !column.ty_params.is_empty()
+                    || !column
+                        .written_ty_str
+                        .as_deref()
+                        .is_some_and(is_quoted_integer_type_name)
+                {
+                    continue;
+                }
+                let Some(primary_key_set) = btree.unique_sets.iter().position(|set| {
+                    set.is_primary_key
+                        && set.columns.len() == 1
+                        && crate::schema::ident::same(
+                            btree.name.rules(),
+                            &set.columns[0].name,
+                            column_name,
+                        )
+                }) else {
+                    continue;
+                };
+                // A table with an automatic index for each of its unique sets
+                // is a table that an older Turso version wrote.
+                let mangled_name = mangle_name(*namespace_id, btree.name.as_str());
+                let autoindex_count = automatic_indices
+                    .iter()
+                    .find(|(table_name, _)| table_name.eq_ignore_ascii_case(&mangled_name))
+                    .map_or(0, |(_, indices)| indices.len());
+                if btree.unique_sets.len() != autoindex_count + 1 {
+                    continue;
+                }
+
+                let primary_key_set = btree.unique_sets.remove(primary_key_set);
+                btree.rowid_alias_conflict_clause = primary_key_set.conflict_clause;
+                btree.columns_mut()[column_index].set_rowid_alias(true);
+            }
+        }
     }
 
     fn order_persisted_views(
@@ -6807,7 +6883,7 @@ impl BTreeTable {
                     && definition
                         .col_type
                         .as_ref()
-                        .is_some_and(is_rowid_alias_type),
+                        .is_some_and(is_rowid_alias_type_in_new_definition),
             );
         }
         Ok(column)
@@ -6875,12 +6951,16 @@ impl BTreeTable {
         let cmd = crate::dialect::parse_statement(dialect, sql)?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateTable { tbl_name, body, .. })) => {
-                Self::from_create_table_ast(
-                    &tbl_name,
+                // CREATE TABLE refused a stored table whose foreign key columns
+                // do not match, so checking them when parsed finds nothing new.
+                create_table_with_stored_types(
+                    tbl_name.name.as_str(),
                     &body,
                     root_page,
                     supports_namespaces,
                     dialect.ident_rules(),
+                    ForeignKeyColumnCountCheck::WhenParsed,
+                    true,
                 )
             }
             Some(Cmd::Stmt(Stmt::CreateVirtualTable(vtab))) => Err(LimboError::Corrupt(format!(
@@ -7867,6 +7947,30 @@ pub fn create_table(
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
 ) -> Result<BTreeTable> {
+    create_table_with_stored_types(
+        tbl_name,
+        body,
+        root_page,
+        supports_namespaces,
+        rules,
+        fk_column_count_check,
+        false,
+    )
+}
+
+/// `stored_types` says that `body` is the SQL of a table that was read from a
+/// file, so that a quoted `INTEGER` type is not yet a rowid alias:
+/// [`Schema::recover_quoted_integer_rowid_aliases`] decides it from the
+/// automatic indexes of the file.
+fn create_table_with_stored_types(
+    tbl_name: &str,
+    body: &CreateTableBody,
+    root_page: i64,
+    supports_namespaces: bool,
+    rules: &'static dyn IdentRules,
+    fk_column_count_check: ForeignKeyColumnCountCheck,
+    stored_types: bool,
+) -> Result<BTreeTable> {
     let table_name = normalize_ident(rules, tbl_name);
     trace!("Creating table {}", table_name);
     let has_rowid;
@@ -8019,7 +8123,11 @@ pub fn create_table(
                 let mut typename_exactly_integer = false;
                 let ty = match col_type {
                     Some(written_type) => {
-                        typename_exactly_integer = is_rowid_alias_type(written_type);
+                        typename_exactly_integer = if stored_types {
+                            is_rowid_alias_type(written_type)
+                        } else {
+                            is_rowid_alias_type_in_new_definition(written_type)
+                        };
                         type_from_name(&ty_str).0
                     }
                     None => Type::Null,
@@ -9058,9 +9166,10 @@ impl Column {
             .unwrap_or_default();
 
         let (ty, typename_exactly_integer) = match value.col_type {
-            Some(ref written_type) => {
-                (type_from_name(&ty_str).0, is_rowid_alias_type(written_type))
-            }
+            Some(ref written_type) => (
+                type_from_name(&ty_str).0,
+                is_rowid_alias_type_in_new_definition(written_type),
+            ),
             None => (Type::Null, false),
         };
 
