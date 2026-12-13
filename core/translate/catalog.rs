@@ -430,8 +430,35 @@ impl<'a> CatalogContext<'a> {
         let mut body = function.body;
         count_added_expressions(added, expression_count(&body)?, called)?;
         let uses = parameter_uses(&body, args.len())?;
-        // The argument that takes the place of each parameter. One that the
-        // body reads more than once is a copy with its calls inlined.
+        // An argument that the body reads more than once is a copy with its
+        // calls of SQL functions inlined, so what such a function computes
+        // decides whether the argument is volatile, and not how it is
+        // declared. The limits on inlining then also end the look at
+        // functions that call each other.
+        let substitutes =
+            self.arguments_for_parameters(name, args, &uses, called, added, &mut |arg, added| {
+                let mut inlined = arg.clone();
+                self.inline_function_calls_in(&mut inlined, called, depth + 1, added)?;
+                Ok(Cow::Owned(inlined))
+            })?;
+        substitute_arguments(&mut body, &substitutes)?;
+        Ok(Some(body))
+    }
+
+    /// The argument that takes the place of each parameter of the SQL function
+    /// `name` in its body, which reads parameter n `uses[n]` times. `copy`
+    /// gives the argument for a parameter that the body reads more than once.
+    /// `added` counts the expressions that the copies add for the call of
+    /// function `called`.
+    fn arguments_for_parameters<'e>(
+        &self,
+        name: &str,
+        args: &'e [Box<ast::Expr>],
+        uses: &[usize],
+        called: &str,
+        added: &mut usize,
+        copy: &mut dyn FnMut(&'e ast::Expr, &mut usize) -> Result<Cow<'e, ast::Expr>>,
+    ) -> Result<Vec<Cow<'e, ast::Expr>>> {
         let mut substitutes: Vec<Cow<'_, ast::Expr>> = Vec::with_capacity(args.len());
         for (position, arg) in args.iter().enumerate() {
             let is_literal = self.is_literal_argument(arg);
@@ -455,14 +482,9 @@ impl<'a> CatalogContext<'a> {
             // The body computes the argument once for each time it reads
             // the parameter, where a call of the function would compute it
             // once. That is the same value unless the argument is volatile,
-            // so a call with such an argument is not inlined. The calls of
-            // SQL functions in the argument are inlined first, so what such
-            // a function computes decides and not how it is declared. The
-            // limits on inlining then also end the look at functions that
-            // call each other.
-            let mut inlined = (**arg).clone();
-            self.inline_function_calls_in(&mut inlined, called, depth + 1, added)?;
-            if self.can_give_another_value(&inlined)? {
+            // so a call with such an argument is not inlined.
+            let argument = copy(arg, added)?;
+            if self.can_give_another_value(&argument)? {
                 return Err(LimboError::NotSupported(format!(
                     "function {name} reads parameter {} more than once, and an argument \
                      for it that can give a different value each time it is computed is \
@@ -475,13 +497,12 @@ impl<'a> CatalogContext<'a> {
             // none.
             count_added_expressions(
                 added,
-                (uses[position] - 1).saturating_mul(expression_count(&inlined)?),
+                (uses[position] - 1).saturating_mul(expression_count(&argument)?),
                 called,
             )?;
-            substitutes.push(Cow::Owned(inlined));
+            substitutes.push(argument);
         }
-        substitute_arguments(&mut body, &substitutes)?;
-        Ok(Some(body))
+        Ok(substitutes)
     }
 
     /// Whether `arg`, an argument of a call of an SQL function, is a literal
