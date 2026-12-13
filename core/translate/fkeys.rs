@@ -10,7 +10,7 @@ use crate::translate::emitter::{
     delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
     emit_columns_and_dependencies,
 };
-use crate::translate::expr::expr_type::column_custom_type_of;
+use crate::translate::expr::expr_type::{column_custom_type_of, ColumnCustomType};
 use crate::translate::expr::{emit_constraint_values_output, emit_stored_column, BindScope};
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
@@ -1650,13 +1650,30 @@ fn generate_fk_action_stmt(
         // other value keeps the type of the parent column. Without a type,
         // the PostgreSQL frontend reads a parameter as an untyped literal,
         // with the input function of the type that it is compared with.
-        let custom_type = match column.comparison {
-            KeyColumnComparison::Converted { .. } => {
-                action_parameter_type(&fk_ref.child_table, column.child_pos, schema)?
-            }
-            KeyColumnComparison::Unconverted => {
-                action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)?
-            }
+        let child_key = Expr::Id(Name::from_string(&child_cols[i]));
+        let (custom_type, child_key) = match &column.comparison {
+            KeyColumnComparison::Converted { .. } => (
+                action_parameter_type(&fk_ref.child_table, column.child_pos, schema)?,
+                child_key,
+            ),
+            KeyColumnComparison::Unconverted => (
+                action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)?,
+                child_key,
+            ),
+            // As in PostgreSQL's query of the action (`$1 = k::bpchar`).
+            KeyColumnComparison::AsParentType { parent_base_type } => (
+                action_parameter_type(&fk_ref.parent_table, column.parent_pos, schema)?,
+                Expr::Cast {
+                    expr: Box::new(child_key),
+                    type_name: Some(
+                        ColumnCustomType {
+                            type_def: Arc::clone(parent_base_type),
+                            params: Vec::new(),
+                        }
+                        .type_name(),
+                    ),
+                },
+            ),
         };
         // SQL can name only a text collation, such as BINARY or NOCASE. A
         // type that has its own order, such as numeric, compares in that
@@ -1671,7 +1688,7 @@ fn generate_fk_action_stmt(
             collation.as_deref(),
             column.parent_is_rowid,
         );
-        Ok((parent_key, Expr::Id(Name::from_string(&child_cols[i]))))
+        Ok((parent_key, child_key))
     })?));
     let description = match (action, parent_change) {
         (RefAct::Cascade, FkActionParentChange::Delete) => {

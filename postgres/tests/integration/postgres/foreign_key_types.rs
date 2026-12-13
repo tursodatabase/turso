@@ -522,3 +522,108 @@ fn actions_on_a_key_with_a_converted_and_an_unconverted_column(db: TempDatabase)
         ["2024-02-02|2024-02-02"]
     );
 }
+
+#[turso_macros::test]
+fn delete_cascade_from_a_char_parent_row_reaches_its_text_child_rows(db: TempDatabase) {
+    // GIVEN: text child rows of the char(5) key 'ab', one with a space at
+    // the end, which PostgreSQL compares as a bpchar.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the parent row 'ab' is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'ab'").unwrap();
+
+    // THEN: both of its child rows are gone.
+    assert_eq!(texts(&conn, "SELECT id FROM c"), ["3"]);
+}
+
+#[turso_macros::test]
+fn update_cascade_from_a_char_parent_row_gives_its_text_child_rows_the_new_text(db: TempDatabase) {
+    // GIVEN: text child rows of the char(5) key 'ab'.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON UPDATE CASCADE);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the parent key 'ab' moves to 'xy'.
+    conn.execute("UPDATE p SET k = 'xy' WHERE k = 'ab'")
+        .unwrap();
+
+    // THEN: both child rows get 'xy' without the spaces of the char(5)
+    // value, as the cast of a bpchar to text removes them.
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT id || ' [' || k || ']' || octet_length(k) FROM c ORDER BY id"
+        ),
+        ["1 [xy]2", "2 [xy]2", "3 [cd]2"]
+    );
+}
+
+#[turso_macros::test]
+fn delete_cascade_from_a_char_parent_row_keeps_a_longer_text_child_row(db: TempDatabase) {
+    // GIVEN: a char(5) parent key 'abcde', its text child row, and a text
+    // child row 'abcdefg' that references no parent row. The rows are
+    // inserted before the checks are on.
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+         INSERT INTO p VALUES ('abcde');
+         INSERT INTO c VALUES (1, 'abcde'), (2, 'abcdefg');",
+    )
+    .unwrap();
+    conn.inner().set_foreign_keys_enabled(true);
+
+    // WHEN: the parent row is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'abcde'").unwrap();
+
+    // THEN: only the child row of 'abcde' is gone, as in PostgreSQL, which
+    // compares 'abcdefg'::bpchar and does not cut it to five characters.
+    assert_eq!(texts(&conn, "SELECT id FROM c"), ["2"]);
+}
+
+#[turso_macros::test]
+fn delete_cascade_from_a_domain_parent_row_keeps_child_rows_that_the_domain_refuses(
+    db: TempDatabase,
+) {
+    // GIVEN: parent keys of domains over bpchar and numeric, a child row of
+    // each, and child rows 'abcdef' and 1000 that reference no parent row and
+    // fail the checks of the domains. The rows are inserted before the
+    // checks are on.
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE DOMAIN short_code AS bpchar CHECK (length(VALUE) <= 3);
+         CREATE TABLE p1 (k short_code PRIMARY KEY);
+         CREATE TABLE c1 (id int PRIMARY KEY, k text REFERENCES p1 (k) ON DELETE CASCADE);
+         INSERT INTO p1 VALUES ('ab');
+         INSERT INTO c1 VALUES (1, 'ab'), (2, 'abcdef');
+         CREATE DOMAIN small_number AS numeric CHECK (VALUE < 100);
+         CREATE TABLE p2 (k small_number PRIMARY KEY);
+         CREATE TABLE c2 (id int PRIMARY KEY, k int REFERENCES p2 (k) ON DELETE CASCADE);
+         INSERT INTO p2 VALUES (1);
+         INSERT INTO c2 VALUES (1, 1), (2, 1000);",
+    )
+    .unwrap();
+    conn.inner().set_foreign_keys_enabled(true);
+
+    // WHEN: the parent rows are deleted.
+    conn.execute("DELETE FROM p1").unwrap();
+    conn.execute("DELETE FROM p2").unwrap();
+
+    // THEN: only the child rows of the parent keys are gone. As in
+    // PostgreSQL, the action casts a child key to the type that the domain is
+    // based on, so the checks of the domain do not run on child keys.
+    assert_eq!(texts(&conn, "SELECT id FROM c1"), ["2"]);
+    assert_eq!(texts(&conn, "SELECT id FROM c2"), ["2"]);
+}

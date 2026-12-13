@@ -42,17 +42,34 @@ pub struct ForeignKeyColumn {
     /// converts its values (see [KeyColumnComparison::Converted]). Only an
     /// index with this collation can enforce the parent key.
     pub parent_collation: CollationSeq,
-    /// Whether a key value is converted to the type of the other column
-    /// before the two compare.
+    /// How a child key value and a parent key value of this column compare
+    /// (see [KeyColumnComparison]).
     pub comparison: KeyColumnComparison,
 }
 
 /// How a child key value and a parent key value of one column compare.
 #[derive(Debug, Clone)]
 pub enum KeyColumnComparison {
-    /// Neither value is converted. The stored values compare as they are,
-    /// with the collation of the parent column.
+    /// No conversion function runs. The stored values compare as they are,
+    /// with the collation of the parent column, as in SQLite's
+    /// `fkScanChildren` and `fkActionTrigger`, also when the child column has
+    /// another collation.
     Unconverted,
+    /// No conversion function runs, and the stored values compare in the
+    /// order of the parent type, which the child column does not compare in,
+    /// such as a PostgreSQL text that references a bpchar. The checks compare
+    /// as for [KeyColumnComparison::Unconverted]. An action casts the child
+    /// key to the parent type, because the dialect can compare a parameter
+    /// of the parent type with the child key in another order: PostgreSQL
+    /// compares `bpchar = text` as text.
+    AsParentType {
+        /// The type of the parent key column without its domains. An action
+        /// casts the child key to this type without its type modifiers, as
+        /// PostgreSQL casts to the input type of the parent key's equality: a
+        /// cast to `char(n)` would cut a longer value, and a cast to a domain
+        /// would run its checks on child values that no parent key has.
+        parent_base_type: Arc<TypeDef>,
+    },
     /// The types of the two columns store equal values differently, such as
     /// a PostgreSQL date that references a timestamp (see
     /// [crate::dialect::ForeignKeyConversionLookup]). A key value is converted to
@@ -67,8 +84,12 @@ pub enum KeyColumnComparison {
 }
 
 impl ForeignKeyColumn {
-    /// The collation that compares a child key value with a parent key value
-    /// when both have the type of the key column of `side`.
+    /// The collation that compares a child key value with a parent key
+    /// value after [ForeignKeyColumn::conversion_to] converts the key value to
+    /// the type of `side`: the collation of the child column for a value
+    /// converted to the child type, and the collation of the parent column in
+    /// all other cases. For [KeyColumnComparison::AsParentType], that is the
+    /// order of the parent type on both sides.
     pub fn collation(&self, side: KeySide) -> &CollationSeq {
         match (&self.comparison, side) {
             (
@@ -78,9 +99,10 @@ impl ForeignKeyColumn {
                 KeySide::Child,
             ) => child_collation,
             (KeyColumnComparison::Converted { .. }, KeySide::Parent)
-            | (KeyColumnComparison::Unconverted, KeySide::Child | KeySide::Parent) => {
-                &self.parent_collation
-            }
+            | (
+                KeyColumnComparison::Unconverted | KeyColumnComparison::AsParentType { .. },
+                KeySide::Child | KeySide::Parent,
+            ) => &self.parent_collation,
         }
     }
 
@@ -89,7 +111,7 @@ impl ForeignKeyColumn {
     /// values alike.
     pub fn conversion_to(&self, side: KeySide) -> Option<&Func> {
         match &self.comparison {
-            KeyColumnComparison::Unconverted => None,
+            KeyColumnComparison::Unconverted | KeyColumnComparison::AsParentType { .. } => None,
             KeyColumnComparison::Converted { conversion, .. } => Some(match side {
                 KeySide::Child => &conversion.to_child,
                 KeySide::Parent => &conversion.to_parent,
@@ -130,6 +152,25 @@ impl Schema {
             child_type.stored_name(),
             parent_type.stored_name(),
         ) else {
+            // FIXME(pg-catalog): This hand-codes the equality that PostgreSQL
+            // chooses for a foreign key when the btree operator family of the
+            // parent key has no operator for the child type: the equality of
+            // the parent type (pg_constraint.conpfeqop, `=(character,character)`
+            // for a text key that references a bpchar key), with the child key
+            // cast to that type. The SQL of an action cannot name that
+            // operator, and the dialect compares `bpchar = text` as text, so
+            // the action compares as the parent type. A comparison with the
+            // conpfeqop of the foreign key replaces this. The rule that finds
+            // it when the key is created is `can_be_compared` in
+            // postgres/frontend/foreign_keys.rs.
+            let parent_collation = parent_column.collation();
+            if matches!(parent_collation, CollationSeq::Type(_))
+                && child_column.collation() != parent_collation
+            {
+                return Ok(KeyColumnComparison::AsParentType {
+                    parent_base_type: parent_type,
+                });
+            }
             return Ok(KeyColumnComparison::Unconverted);
         };
         Ok(KeyColumnComparison::Converted {
