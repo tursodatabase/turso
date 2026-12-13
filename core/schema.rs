@@ -3952,10 +3952,7 @@ impl Schema {
             let Table::BTree(btree) = Arc::make_mut(table) else {
                 unreachable!("quoted integer key belongs to a B-tree table");
             };
-            let btree = Arc::make_mut(btree);
-            let primary_key_set = btree.unique_sets.remove(primary_key_set);
-            btree.rowid_alias_conflict_clause = primary_key_set.conflict_clause;
-            btree.columns_mut()[column].set_rowid_alias(true);
+            Arc::make_mut(btree).promote_rowid_alias(column, Some(primary_key_set));
         }
     }
 
@@ -6780,43 +6777,46 @@ impl BTreeTable {
         &mut self,
         schema: &Schema,
     ) -> Result<()> {
-        let [(key_name, key_order)] = self.primary_key_columns.as_slice() else {
-            return Ok(());
+        if let Some((column, key_set)) = self.rowid_alias_candidate(|column| {
+            schema
+                .get_type_def_unchecked(&column.ty_str)
+                .is_some_and(|type_def| type_def.can_be_rowid_alias)
+        }) {
+            self.promote_rowid_alias(column, key_set);
+        }
+        Ok(())
+    }
+
+    fn rowid_alias_candidate(
+        &self,
+        type_allows: impl FnOnce(&Column) -> bool,
+    ) -> Option<(usize, Option<usize>)> {
+        let [(name, order)] = self.primary_key_columns.as_slice() else {
+            return None;
         };
         if !self.has_rowid
             || (self.primary_key_placement == Some(ConstraintPlacement::Column)
-                && *key_order == SortOrder::Desc)
+                && *order == SortOrder::Desc)
         {
-            return Ok(());
+            return None;
         }
-        let key_name = key_name.clone();
-        let Some(column) = self.columns.iter_mut().find(|col| {
-            col.name
-                .as_deref()
-                .is_some_and(|name| crate::schema::ident::same(self.name.rules(), name, &key_name))
-        }) else {
-            return Ok(());
-        };
-        if column.is_rowid_alias() || column.is_array() {
-            return Ok(());
+        let (index, column) = self.get_column(name)?;
+        if column.is_rowid_alias() || column.is_array() || !type_allows(column) {
+            return None;
         }
-        let can_be_rowid_alias = schema
-            .get_type_def_unchecked(&column.ty_str)
-            .is_some_and(|type_def| type_def.can_be_rowid_alias);
-        if !can_be_rowid_alias {
-            return Ok(());
-        }
-        column.set_rowid_alias(true);
         let key_set = self.unique_sets.iter().position(|set| {
             set.is_primary_key
                 && set.columns.len() == 1
-                && crate::schema::ident::same(self.name.rules(), &set.columns[0].name, &key_name)
+                && crate::schema::ident::same(self.name.rules(), &set.columns[0].name, name)
         });
-        if let Some(key_set) = key_set {
-            self.rowid_alias_conflict_clause = self.unique_sets[key_set].conflict_clause;
-            self.unique_sets.remove(key_set);
+        Some((index, key_set))
+    }
+
+    fn promote_rowid_alias(&mut self, column: usize, key_set: Option<usize>) {
+        self.columns_mut()[column].set_rowid_alias(true);
+        if let Some(index) = key_set {
+            self.rowid_alias_conflict_clause = self.unique_sets.remove(index).conflict_clause;
         }
-        Ok(())
     }
 
     /// Propagate domain NOT NULL and CHECK constraints to table columns.
@@ -6929,28 +6929,14 @@ impl BTreeTable {
     /// Finds the column and unique set for a stored quoted integer key whose
     /// rowid alias status depends on the automatic indexes in the file.
     fn quoted_integer_key(&self) -> Option<(usize, usize)> {
-        let [(name, order)] = self.primary_key_columns.as_slice() else {
-            return None;
-        };
-        if !self.has_rowid
-            || (self.primary_key_placement == Some(ConstraintPlacement::Column)
-                && *order == SortOrder::Desc)
-        {
-            return None;
-        }
-        let (column_index, column) = self.get_column(name)?;
-        if column.is_rowid_alias()
-            || column.is_array()
-            || !column.ty_params.is_empty()
-            || !column
-                .written_ty_str
-                .as_deref()
-                .is_some_and(is_quoted_integer_type_name)
-        {
-            return None;
-        }
-        let primary_key_set = self.unique_sets.iter().position(|set| set.is_primary_key)?;
-        Some((column_index, primary_key_set))
+        let (column, key_set) = self.rowid_alias_candidate(|column| {
+            column.ty_params.is_empty()
+                && column
+                    .written_ty_str
+                    .as_deref()
+                    .is_some_and(is_quoted_integer_type_name)
+        })?;
+        Some((column, key_set?))
     }
 
     /// Builds a table from the SQLite text of its `CREATE TABLE`.
@@ -6987,9 +6973,8 @@ impl BTreeTable {
         }
     }
 
-    /// Build a table definition from an already-parsed `CREATE TABLE`
-    /// statement. This is the single AST-to-table lowering path shared by
-    /// [`BTreeTable::from_stored_sql`] and callers that hold a translated AST.
+    /// Build a new table definition from a parsed `CREATE TABLE` statement.
+    /// Stored SQL uses [`BTreeTable::from_stored_sql`] to preserve legacy key layouts.
     pub fn from_create_table_ast(
         tbl_name: &ast::QualifiedName,
         body: &CreateTableBody,
@@ -6997,8 +6982,6 @@ impl BTreeTable {
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
     ) -> Result<BTreeTable> {
-        // CREATE TABLE refused a stored table whose foreign key columns do
-        // not match, so checking them when parsed finds nothing new.
         create_table(
             tbl_name.name.as_str(),
             body,
