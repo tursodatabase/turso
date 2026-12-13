@@ -108,7 +108,7 @@ use turso_pg_parser::{ParseError, WrittenTypeName};
 
 /// The conversion of a foreign key whose child key column has the type
 /// `child` and whose parent key column has the type `parent` (see
-/// [turso_core::dialect::Dialect::foreign_key_conversion]).
+/// [turso_core::dialect::ForeignKeyConversionLookup]).
 pub(crate) fn foreign_key_conversion(
     child: &str,
     parent: &str,

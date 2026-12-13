@@ -44,12 +44,8 @@ impl Dialect for DialectThatCannotParse {
         None
     }
 
-    fn foreign_key_conversion(
-        &self,
-        _child: &str,
-        _parent: &str,
-    ) -> Option<super::ForeignKeyConversion> {
-        None
+    fn foreign_key_conversion_lookup(&self) -> super::ForeignKeyConversionLookup {
+        |_, _| None
     }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {

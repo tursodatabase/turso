@@ -3,7 +3,7 @@ use crate::ast::{TableInternalId, TriggerEvent};
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
-    schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
+    schema::{BTreeTable, ColumnLayout, ForeignKey, Index, KeySide, ResolvedFkRef},
     sync::Arc,
     translate::{
         emitter::{
@@ -19,8 +19,8 @@ use crate::{
             ReturningBufferCtx,
         },
         fkeys::{
-            build_index_affinity_string, emit_guarded_fk_decrement, open_read_index,
-            open_read_table, ForeignKeyActions, KeyConversions, KeySide,
+            build_index_affinity_string, emit_guarded_fk_decrement, emit_key_conversion,
+            open_read_index, open_read_table, ForeignKeyActions,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
@@ -485,12 +485,8 @@ pub fn emit_fk_child_decrement_for_key(
     };
     if fk_ref.parent_uses_rowid {
         // Probe parent table by rowid
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-            })
-            .expect("parent btree");
-        let pcur = open_read_table(program, &parent_tbl, database_id);
+        let parent_tbl = &fk_ref.parent_table;
+        let pcur = open_read_table(program, parent_tbl, database_id);
 
         let tmpi = program.alloc_register();
         program.emit_insn(Insn::Copy {
@@ -524,11 +520,7 @@ pub fn emit_fk_child_decrement_for_key(
         program.preassign_label_to_next_insn(done);
     } else {
         // Probe parent unique index
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-            })
-            .expect("parent btree");
+        let parent_tbl = &fk_ref.parent_table;
         let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
         let icur = open_read_index(program, idx, database_id);
 
@@ -545,15 +537,10 @@ pub fn emit_fk_child_decrement_for_key(
         program.emit_insn(Insn::Affinity {
             start_reg: probe,
             count: std::num::NonZeroUsize::new(n).unwrap(),
-            affinities: build_index_affinity_string(idx, &parent_tbl),
+            affinities: build_index_affinity_string(idx, parent_tbl),
         });
         let missing = program.allocate_label();
-        KeyConversions::of(resolver, fk_ref, &parent_tbl, database_id)?.emit_in_place(
-            program,
-            KeySide::Parent,
-            probe,
-            missing,
-        );
+        emit_key_conversion(program, &fk_ref.columns, KeySide::Parent, probe, missing);
 
         let ok = program.allocate_label();
         program.emit_insn(Insn::Found {

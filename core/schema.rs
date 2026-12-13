@@ -134,7 +134,10 @@ use crate::ast::{
     SortOrder, TypeOperator,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
-use crate::dialect::{identity_table_sql_marker, ForeignKeyColumnCountCheck, ForeignKeyOrder};
+use crate::dialect::{
+    identity_table_sql_marker, ForeignKeyColumnCountCheck, ForeignKeyConversionLookup,
+    ForeignKeyOrder,
+};
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
 use crate::sync::Mutex;
@@ -208,12 +211,15 @@ use crate::util::quote_identifier as quote_ident;
 
 pub mod alter_table;
 pub mod builtin;
+mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
 pub mod type_key;
 pub mod type_registry;
 pub mod view;
+
+pub use foreign_key_columns::{ForeignKeyColumn, KeyColumnComparison, KeySide};
 
 /// Recursively rewrite `Expr::Id("value")` (case-insensitive) to `Expr::Id(col_name)`.
 pub fn rewrite_value_to_column(expr: &ast::Expr, col_name: &str) -> Box<ast::Expr> {
@@ -1320,6 +1326,10 @@ pub struct Schema {
     /// as the dialect of the database says.
     foreign_key_order: ForeignKeyOrder,
 
+    /// Finds how a foreign key converts key values between two types, as
+    /// the dialect of the database says.
+    foreign_key_conversion_lookup: ForeignKeyConversionLookup,
+
     /// The views met before the names of the namespaces were
     /// loaded, built once they are. A view body names tables by their
     /// namespace, so a view cannot be built until the names are known.
@@ -1430,6 +1440,7 @@ impl SchemaBuilder {
                 namespace_names_loaded: true,
                 last_table_schema_order: 0,
                 foreign_key_order: ForeignKeyOrder::NewestFirst,
+                foreign_key_conversion_lookup: |_, _| None,
                 pending_views: None,
                 dialect_schema: None,
                 enum_ranks: Arc::default(),
@@ -1469,6 +1480,16 @@ impl SchemaBuilder {
     /// The order in which the foreign keys that reference a row apply to it.
     pub(crate) fn foreign_key_order(mut self, order: ForeignKeyOrder) -> Self {
         self.schema.foreign_key_order = order;
+        self
+    }
+
+    /// Sets the lookup that finds how a foreign key converts key values
+    /// between two types.
+    pub(crate) fn foreign_key_conversion_lookup(
+        mut self,
+        lookup: ForeignKeyConversionLookup,
+    ) -> Self {
+        self.schema.foreign_key_conversion_lookup = lookup;
         self
     }
 
@@ -5097,7 +5118,7 @@ impl Schema {
         for fk in &child_tbl.foreign_keys {
             match self.resolve_child_fk(namespace, fk, child_tbl) {
                 Ok(resolved) => {
-                    out.push_within_capacity((Arc::clone(fk), resolved.map(|(fk_ref, _)| fk_ref)))
+                    out.push_within_capacity((Arc::clone(fk), resolved))
                         .expect("dropped child FK vector was preallocated");
                 }
                 Err(LimboError::ForeignKeyConstraint(_)) => continue,
@@ -5186,7 +5207,7 @@ impl Schema {
                     continue;
                 }
             }
-            let (resolved, _) = self
+            let resolved = self
                 .resolve_child_fk(namespace, fk, &child)?
                 .ok_or_else(|| {
                     fk_mismatch_err(
@@ -5201,14 +5222,14 @@ impl Schema {
     }
 
     /// Resolves `fk`, which `child` declares, as `resolved_fks_for_child`
-    /// does, and returns it with the parent table. Returns `None` when no
-    /// table, view or materialized view has the name of the parent table.
+    /// does. Returns `None` when no table, view or materialized view has the
+    /// name of the parent table.
     pub fn resolve_child_fk(
         &self,
         namespace: NamespaceId,
         fk: &Arc<ForeignKey>,
         child: &Arc<BTreeTable>,
-    ) -> crate::Result<Option<(ResolvedFkRef, Arc<BTreeTable>)>> {
+    ) -> crate::Result<Option<ResolvedFkRef>> {
         let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
         let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, &parent_name) else {
             if self.get_table(fk.parent_namespace, &parent_name).is_some()
@@ -5228,7 +5249,7 @@ impl Schema {
             &parent_tbl,
             /*require_unique=*/ true,
         )?;
-        Ok(Some((resolved, parent_tbl)))
+        Ok(Some(resolved))
     }
 
     pub fn resolved_fks_for_check(
@@ -5241,7 +5262,7 @@ impl Schema {
 
         let mut out = Vec::try_with_capacity_ext(foreign_keys.len())?;
         for (fkid, fk) in foreign_keys.into_iter().enumerate() {
-            let Some((resolved, parent_tbl)) = self.resolve_child_fk(namespace, fk, child)? else {
+            let Some(resolved) = self.resolve_child_fk(namespace, fk, child)? else {
                 let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
@@ -5258,18 +5279,21 @@ impl Schema {
                 })?;
                 continue;
             };
+            let child_pos = resolved.columns.iter().map(|c| c.child_pos).try_collect()?;
             let parent = match resolved.parent_unique_index {
                 Some(index) => FkCheckParent::Index {
-                    parent_tbl,
+                    parent_tbl: resolved.parent_table,
                     index,
-                    parent_pos: resolved.parent_pos,
+                    columns: resolved.columns,
                 },
-                None => FkCheckParent::Rowid { parent_tbl },
+                None => FkCheckParent::Rowid {
+                    parent_tbl: resolved.parent_table,
+                },
             };
             out.try_push(FkCheckItem {
                 fkid,
                 parent_table: fk.parent_table.as_str().to_string(),
-                child_pos: resolved.child_pos,
+                child_pos,
                 parent,
             })?;
         }
@@ -5321,47 +5345,43 @@ impl Schema {
             return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
         }
 
-        let mut parent_pos: Vec<usize> = Vec::try_with_capacity_ext(parent_cols.len())?;
-        let mut parent_collations: Vec<CollationSeq> =
-            Vec::try_with_capacity_ext(parent_cols.len())?;
-        let mut key_affinities: Vec<Affinity> = Vec::try_with_capacity_ext(parent_cols.len())?;
-        let mut parent_is_rowid: Vec<bool> = Vec::try_with_capacity_ext(parent_cols.len())?;
-        for (pc, &cpos) in parent_cols.iter().zip(child_pos.iter()) {
-            let (p, collation, parent_affinity, is_rowid) = match parent_tbl.get_column(pc) {
-                Some((i, column)) if column.is_rowid_alias() => {
-                    (i, CollationSeq::BINARY, column.affinity(), true)
-                }
-                Some((i, column)) => (i, column.collation(), column.affinity(), false),
-                None => return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key())),
+        let mut columns: Vec<ForeignKeyColumn> = Vec::try_with_capacity_ext(parent_cols.len())?;
+        for (pc, &child_pos) in parent_cols.iter().zip(child_pos.iter()) {
+            let Some((parent_pos, parent_column)) = parent_tbl.get_column(pc) else {
+                return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
             };
-            key_affinities
-                .push_within_capacity(crate::translate::expr::do_comparison_affinity(
-                    parent_affinity,
-                    child.columns[cpos].affinity(),
-                ))
-                .expect("FK key affinity vector was preallocated to parent_cols.len()");
-            parent_pos
-                .push_within_capacity(p)
-                .expect("parent FK position vector was preallocated to parent_cols.len()");
-            parent_collations
-                .push_within_capacity(collation)
-                .expect("parent FK collation vector was preallocated to parent_cols.len()");
-            parent_is_rowid
-                .push_within_capacity(is_rowid)
-                .expect("parent FK rowid vector was preallocated to parent_cols.len()");
+            let parent_is_rowid = parent_column.is_rowid_alias();
+            let column = ForeignKeyColumn {
+                child_pos,
+                parent_pos,
+                parent_is_rowid,
+                comparison_affinity: crate::translate::expr::do_comparison_affinity(
+                    parent_column.affinity(),
+                    child.columns[child_pos].affinity(),
+                ),
+                parent_collation: if parent_is_rowid {
+                    CollationSeq::BINARY
+                } else {
+                    parent_column.collation()
+                },
+                comparison: self.key_column_comparison(child, child_pos, parent_tbl, parent_pos)?,
+            };
+            columns
+                .push_within_capacity(column)
+                .expect("FK column vector was preallocated to parent_cols.len()");
         }
 
         // A single-column parent key is the rowid when its column is the
         // INTEGER PRIMARY KEY alias. As in SQLite, a parent key names only real
         // columns, so a table's own rowid cannot be one.
-        let parent_uses_rowid = parent_cols.len() == 1 && parent_is_rowid[0];
+        let parent_uses_rowid = columns.len() == 1 && columns[0].parent_is_rowid;
 
         let parent_unique_index = if parent_uses_rowid {
             None
         } else {
             let found = self
                 .get_indices(fk.parent_namespace, parent_tbl.name.as_str())
-                .find(|idx| self.index_enforces_parent_key(idx, &parent_cols, &parent_collations))
+                .find(|idx| self.index_enforces_parent_key(idx, &parent_cols, &columns))
                 .cloned();
             if require_unique && found.is_none() {
                 return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
@@ -5372,26 +5392,24 @@ impl Schema {
         Ok(ResolvedFkRef {
             child_namespace,
             child_table: Arc::clone(child),
+            parent_table: Arc::clone(parent_tbl),
             fk: Arc::clone(fk),
             parent_cols,
-            child_pos: child_pos.into_boxed_slice(),
-            parent_pos: parent_pos.into_boxed_slice(),
-            parent_collations: parent_collations.into_boxed_slice(),
-            key_affinities: key_affinities.into_boxed_slice(),
-            parent_is_rowid: parent_is_rowid.into_boxed_slice(),
+            columns: columns.into_boxed_slice(),
             parent_uses_rowid,
             parent_unique_index,
         })
     }
 
     /// Whether `index` can enforce a parent key with the columns
-    /// `parent_cols` and the collations `parent_collations`: it is a UNIQUE
-    /// index without a WHERE clause on exactly those columns, in that order.
+    /// `parent_cols`, compared as `columns` say: it is a UNIQUE index without
+    /// a WHERE clause on exactly those columns, in that order, with their
+    /// collations.
     pub fn index_enforces_parent_key(
         &self,
         index: &Index,
         parent_cols: &[String],
-        parent_collations: &[CollationSeq],
+        columns: &[ForeignKeyColumn],
     ) -> bool {
         index.unique
             && index.where_clause.is_none()
@@ -5400,9 +5418,10 @@ impl Schema {
                 .columns
                 .iter()
                 .zip(parent_cols.iter())
-                .zip(parent_collations.iter())
-                .all(|((ic, pc), collation)| {
-                    ident::same(self.ident_rules, &ic.name, pc) && ic.collation == *collation
+                .zip(columns.iter())
+                .all(|((ic, pc), column)| {
+                    ident::same(self.ident_rules, &ic.name, pc)
+                        && ic.collation == column.parent_collation
                 })
     }
 
@@ -5785,6 +5804,7 @@ impl TryClone for Schema {
             namespace_names_loaded: self.namespace_names_loaded,
             last_table_schema_order: self.last_table_schema_order,
             foreign_key_order: self.foreign_key_order,
+            foreign_key_conversion_lookup: self.foreign_key_conversion_lookup,
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
@@ -8689,29 +8709,17 @@ pub struct ResolvedFkRef {
     pub child_namespace: NamespaceId,
     /// Child table that owns the FK.
     pub child_table: Arc<BTreeTable>,
+    /// The table that `fk.parent_table` names, as resolved.
+    pub parent_table: Arc<BTreeTable>,
     /// The FK as declared on the child table.
     pub fk: Arc<ForeignKey>,
 
     /// Resolved parent columns: either `fk.parent_columns` or, when that is
     /// empty, the parent table's PRIMARY KEY columns. Always non-empty.
     pub parent_cols: Box<[String]>,
-    /// Column positions in the child/parent tables (pos_in_table)
-    pub child_pos: BoxedSlice<usize>,
-    pub parent_pos: BoxedSlice<usize>,
-    /// The collation of each parent key column, BINARY for the rowid. A child
-    /// key matches a parent key when they compare equal under these
-    /// collations (SQLite's `fkScanChildren` and `fkActionTrigger` compare
-    /// with the parent column's collation), and only an index with these
-    /// collations can enforce the parent key or find the child rows.
-    pub parent_collations: BoxedSlice<CollationSeq>,
-    /// The affinity applied when a child key is compared with a parent key,
-    /// as SQLite compares `parent_col = child_col`.
-    pub key_affinities: BoxedSlice<Affinity>,
-    /// For each parent key column, whether it is the rowid or its INTEGER
-    /// PRIMARY KEY alias. An FK action finds the child rows by comparing them
-    /// with the old parent key, and as in SQLite's `fkActionTrigger` a rowid
-    /// parent column gives that comparison INTEGER affinity.
-    pub parent_is_rowid: BoxedSlice<bool>,
+    /// The key columns, in the order of `fk.child_columns`, and how the
+    /// values of each compare.
+    pub columns: BoxedSlice<ForeignKeyColumn>,
 
     /// If the parent key is rowid or a rowid-alias (single-column only)
     pub parent_uses_rowid: bool,
@@ -8737,9 +8745,8 @@ pub enum FkCheckParent {
     Index {
         parent_tbl: Arc<BTreeTable>,
         index: Arc<Index>,
-        /// The positions of the parent key columns in `parent_tbl`, in the
-        /// order of the child key columns.
-        parent_pos: BoxedSlice<usize>,
+        /// The key columns, in the order of the child key columns.
+        columns: BoxedSlice<ForeignKeyColumn>,
     },
 }
 
@@ -8748,6 +8755,15 @@ impl ResolvedFkRef {
     pub fn is_self_referencing(&self) -> bool {
         self.child_namespace == self.fk.parent_namespace
             && self.child_table.name.is(self.fk.parent_table.as_str())
+    }
+
+    /// Whether a key value of some key column is converted to the type of
+    /// the other column before the two compare (see
+    /// [KeyColumnComparison::Converted]).
+    pub fn converts_key_values(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| matches!(column.comparison, KeyColumnComparison::Converted { .. }))
     }
 
     /// Returns if any referenced parent column can change when these column positions are updated.
@@ -8791,9 +8807,9 @@ impl ResolvedFkRef {
             // Without a rowid alias, a direct rowid update is represented separately with ROWID_SENTINEL
             return true;
         }
-        self.parent_pos
+        self.columns
             .iter()
-            .any(|p| affected_parent_positions.get(*p))
+            .any(|column| affected_parent_positions.get(column.parent_pos))
     }
 
     /// Returns if any child column of this FK is in `updated_child_positions`
@@ -8803,9 +8819,9 @@ impl ResolvedFkRef {
         child_tbl: &BTreeTable,
     ) -> bool {
         if self
-            .child_pos
+            .columns
             .iter()
-            .any(|p| updated_child_positions.get(*p))
+            .any(|column| updated_child_positions.get(column.child_pos))
         {
             return true;
         }

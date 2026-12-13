@@ -1,9 +1,11 @@
 use crate::alloc::{vec, Arc, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt, Vec};
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, FkCheckItem, FkCheckParent, Index, Schema, Table};
+use crate::schema::{
+    BTreeTable, FkCheckItem, FkCheckParent, ForeignKeyColumn, Index, KeySide, Schema, Table,
+};
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
-    copy_context_columns_with_affinity, open_read_index, open_read_table, KeyConversions, KeySide,
+    copy_context_columns_with_affinity, emit_key_conversion, open_read_index, open_read_table,
 };
 use crate::vdbe::{
     builder::{DmlColumnContext, ProgramBuilder},
@@ -106,7 +108,7 @@ fn child_to_check(
     Ok(Some(ChildToCheck { table, items }))
 }
 
-enum OpenParent {
+enum OpenParent<'a> {
     Missing,
     Rowid {
         cursor_id: usize,
@@ -115,7 +117,7 @@ enum OpenParent {
         cursor_id: usize,
         parent_tbl: Arc<BTreeTable>,
         index: Arc<Index>,
-        conversions: KeyConversions,
+        columns: &'a [ForeignKeyColumn],
     },
 }
 
@@ -148,19 +150,12 @@ pub(crate) fn emit_check_of_child(
             FkCheckParent::Index {
                 parent_tbl,
                 index,
-                parent_pos,
+                columns,
             } => OpenParent::Index {
                 cursor_id: open_read_index(program, index, database_id),
                 parent_tbl: parent_tbl.clone(),
                 index: index.clone(),
-                conversions: KeyConversions::new(
-                    resolver,
-                    database_id,
-                    table,
-                    &item.child_pos,
-                    parent_tbl,
-                    parent_pos,
-                )?,
+                columns,
             },
         })?;
     }
@@ -223,7 +218,7 @@ pub(crate) fn emit_check_of_child(
                 cursor_id,
                 parent_tbl,
                 index,
-                conversions,
+                columns: fk_columns,
             } => {
                 let key_len = item.child_pos.len();
                 let key_start = copy_context_columns_with_affinity(
@@ -234,7 +229,7 @@ pub(crate) fn emit_check_of_child(
                     parent_tbl,
                 );
                 let violation = program.allocate_label();
-                conversions.emit_in_place(program, KeySide::Parent, key_start, violation);
+                emit_key_conversion(program, fk_columns, KeySide::Parent, key_start, violation);
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,
                     target_pc: next_fk,

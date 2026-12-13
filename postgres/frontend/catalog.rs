@@ -18,8 +18,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyConversion, ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext,
-        TableRemoval, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyConversionLookup, ForeignKeyOrder, FunctionInfo, ResultAliases,
+        ScalarFuncContext, TableRemoval, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -624,8 +624,8 @@ impl Dialect for PostgresDialect {
         false
     }
 
-    fn foreign_key_conversion(&self, child: &str, parent: &str) -> Option<ForeignKeyConversion> {
-        crate::pg_type::foreign_key_conversion(child, parent)
+    fn foreign_key_conversion_lookup(&self) -> ForeignKeyConversionLookup {
+        crate::pg_type::foreign_key_conversion
     }
 
     fn enforces_foreign_keys_by_default(&self) -> bool {
@@ -1328,18 +1328,14 @@ fn is_only_index_checking_key(
     key: &ReferencingKey,
 ) -> Result<bool> {
     let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child) {
-        Ok(Some((resolved, _))) if !resolved.parent_uses_rowid => resolved,
+        Ok(Some(resolved)) if !resolved.parent_uses_rowid => resolved,
         // Turso checks a key on the rowid, or a key whose parent key no index
         // can check, with no index.
         Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
         Err(err) => return Err(err),
     };
     let checks_key = |candidate: &Index| {
-        schema.index_enforces_parent_key(
-            candidate,
-            &resolved.parent_cols,
-            &resolved.parent_collations,
-        )
+        schema.index_enforces_parent_key(candidate, &resolved.parent_cols, &resolved.columns)
     };
     Ok(checks_key(index)
         && !schema
