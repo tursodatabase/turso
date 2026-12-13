@@ -2,7 +2,7 @@
 //! rules of PostgreSQL 18.
 
 mod candidates;
-mod catalog;
+pub mod catalog;
 mod coerce;
 mod error;
 mod function;
