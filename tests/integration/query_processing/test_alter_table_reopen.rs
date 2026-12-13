@@ -241,6 +241,58 @@ fn test_alter_table_keeps_foreign_key_placement_on_reopen() {
     }
 }
 
+/// Checks that after ALTER COLUMN and ADD COLUMN change `REFERENCES`
+/// clauses, `PRAGMA foreign_key_list` gives the same ids, columns and actions
+/// before and after a reopen. A .sqltest cannot reopen a database, so this
+/// test is in Rust.
+#[test]
+fn test_alter_table_foreign_keys_match_reopen() {
+    type ForeignKeyRow = (i64, String, String, String, String);
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("alter_table_fk_reopen.db");
+    let foreign_key_list =
+        "SELECT id, \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list('c')";
+
+    let before: Vec<ForeignKeyRow> = {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        for sql in [
+            "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE q(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE r(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE c(a REFERENCES p(id), b REFERENCES q(id), FOREIGN KEY(b) REFERENCES r(id))",
+            // `c(a)` names the old column, and ALTER COLUMN renames it to a2.
+            "ALTER TABLE c ALTER COLUMN a TO a2 REFERENCES q(id) ON DELETE CASCADE REFERENCES c(a)",
+            "ALTER TABLE c ADD COLUMN d REFERENCES p(id)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let rows = conn.exec_rows(foreign_key_list);
+        conn.close().unwrap();
+        rows
+    };
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let after: Vec<ForeignKeyRow> = conn.exec_rows(foreign_key_list);
+    assert_eq!(before, after);
+    // As in SQLite, the key declared last gets id 0.
+    let key = |id, table: &str, from: &str, to: &str, on_delete: &str| -> ForeignKeyRow {
+        (id, table.into(), from.into(), to.into(), on_delete.into())
+    };
+    assert_eq!(
+        after,
+        vec![
+            key(0, "r", "b", "id", "NO ACTION"),
+            key(1, "p", "d", "id", "NO ACTION"),
+            key(2, "q", "b", "id", "NO ACTION"),
+            key(3, "c", "a2", "a2", "NO ACTION"),
+            key(4, "q", "a2", "id", "CASCADE"),
+        ]
+    );
+    conn.close().unwrap();
+}
+
 #[test]
 fn test_alter_table_add_column_preserves_collation_on_reopen() {
     let temp_dir = TempDir::new().unwrap();
