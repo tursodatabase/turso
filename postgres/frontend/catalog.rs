@@ -4020,19 +4020,36 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         crate::unnest::Unnest,
     );
     options = options.native_module(
+        "pg_partition_ancestors",
+        VTabKind::TableValuedFunction,
+        crate::set_returning::PG_PARTITION_ANCESTORS,
+    );
+    options = options.native_module(
         "pg_json_each",
         VTabKind::TableValuedFunction,
-        crate::options::TwoColumnFunction {
+        crate::set_returning::SetReturningFunction {
             schema: "CREATE TABLE pg_json_each (key TEXT, value TEXT, input TEXT HIDDEN)",
-            append_rows: crate::functions::exec_json_each,
+            result_columns: 2,
+            arguments: 1,
+            rows: |args| {
+                let mut rows = Vec::new();
+                crate::functions::exec_json_each(&args[0], &mut rows)?;
+                Ok(rows)
+            },
         },
     );
     options = options.native_module(
         "pg_options_to_table",
         VTabKind::TableValuedFunction,
-        crate::options::TwoColumnFunction {
+        crate::set_returning::SetReturningFunction {
             schema: "CREATE TABLE pg_options_to_table (option_name TEXT, option_value TEXT, options_array TEXT HIDDEN)",
-            append_rows: crate::options::append_options,
+            result_columns: 2,
+            arguments: 1,
+            rows: |args| {
+                let mut rows = Vec::new();
+                crate::options::append_options(&args[0], &mut rows)?;
+                Ok(rows)
+            },
         },
     );
 

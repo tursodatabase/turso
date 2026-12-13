@@ -676,6 +676,14 @@ currently returns no rows.
 missing trigger OIDs and NULL arguments. PostgreSQL triggers are not currently
 supported, so no trigger definitions are available.
 
+`pg_partition_ancestors(regclass)` works in the `FROM` clause and returns no
+rows, because partitioned tables are not supported. It also works as a whole
+item of a select list, as in `SELECT a, pg_partition_ancestors(b) FROM t`. In
+a select list it is not supported inside an expression, next to `*`, an
+aggregate, a window function, `GROUP BY`, `DISTINCT ON` or a second
+set-returning function. `generate_series` and `unnest` are supported in the
+`FROM` clause only.
+
 `pg_catalog.pg_rewrite` exposes the hidden system column `tableoid` for rule
 discovery. The catalog currently returns no rows. Select `tableoid` explicitly;
 it is not included in `SELECT *`.
