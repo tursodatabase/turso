@@ -10452,7 +10452,7 @@ pub fn try_extract_drop_relations(parse_result: &ParseResult) -> Option<PgDropRe
 }
 
 /// TRUNCATE that names several tables. The frontend runs one TRUNCATE per
-/// table, referencing tables before the tables they reference.
+/// table, in the order written.
 #[derive(Debug, Clone)]
 pub struct PgTruncateStmt {
     /// The parts of each name: the table, or its schema and the table.

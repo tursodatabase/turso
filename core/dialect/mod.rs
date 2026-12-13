@@ -614,11 +614,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// SQLite runs them: when foreign keys are on and a key references the
     /// table, or the table has a deferred key, `DROP TABLE` first deletes
     /// every row of the table (`sqlite3FkDropTable`). PostgreSQL runs none.
-    /// A dialect can return false only if it has no deferred keys and
+    /// A dialect can return false only if
     /// [DialectChecks::check_table_removal] refuses the statement when a key
     /// of a table that the statement does not remove references the table.
-    /// Then the statement removes every row that references a removed row,
-    /// and no deferred violation of a removed row stays counted.
+    /// Then the statement, with the other statements of the same removal,
+    /// removes every row that references a removed row, so no immediate
+    /// violation remains. The removal does not count rows for deferred keys:
+    /// with [crate::Connection::set_defer_foreign_keys] on, a violation that
+    /// the transaction counted for a removed row stays counted, and COMMIT
+    /// fails. PostgreSQL refuses such a removal earlier, with 55006, because
+    /// the table has pending trigger events.
     fn table_removal_runs_foreign_key_actions(&self) -> bool;
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
