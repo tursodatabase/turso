@@ -2328,6 +2328,16 @@ mod immutable_record {
             dst[1].write((value & 0x7f) as u8);
             return 2;
         }
+        write_long_varint_uninit(dst, value)
+    }
+
+    /// [write_varint_uninit] for values above 0x3fff. Such a varint is rare: a
+    /// text or blob longer than 8,185 bytes, or a header longer than 16 KiB. It
+    /// is out of line because its stack buffer, inlined, makes every record
+    /// writer set up a larger stack frame on each call.
+    #[cold]
+    #[inline(never)]
+    fn write_long_varint_uninit(dst: &mut [std::mem::MaybeUninit<u8>], value: u64) -> usize {
         let mut varint_buf = [0u8; 9];
         let len = write_varint(&mut varint_buf, value);
         copy_to_uninit(&mut dst[..len], &varint_buf[..len]);
