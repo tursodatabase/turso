@@ -43,7 +43,7 @@ pub fn type_expr(
 
 /// The contexts in which PostgreSQL converts a value to another type
 /// (CoercionContext in primnodes.h).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Coercion {
     /// Without a written cast, as an operand or a column of a UNION.
     Implicit,
