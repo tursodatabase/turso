@@ -80,6 +80,15 @@ pub trait IndexMethodAttachment: std::fmt::Debug + Send + Sync {
     fn init(&self) -> Result<Box<dyn IndexMethodCursor>>;
     fn backing_schema(&self) -> BackingSchema;
 
+    /// Returns a replacement after a table rename, or None if no rebinding is needed.
+    fn rename_table(
+        &self,
+        _dialect: &dyn crate::dialect::Dialect,
+        _to: &str,
+    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
+        Ok(None)
+    }
+
     /// Returns the result expression this index provides for the captured query parameters.
     /// The planner compares it with the requested expression before using an index result
     /// instead of evaluating the function. Return None if the index cannot provide it.

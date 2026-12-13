@@ -17170,6 +17170,18 @@ pub fn op_rename_table(
     let conn = connection.clone();
 
     conn.with_database_schema_mut(*db, |schema| -> crate::Result<()> {
+        // Build all replacement attachments before changing the schema so a
+        // failure cannot leave the index list partially renamed.
+        let dialect = conn.dialect();
+        let mut renamed_methods = crate::HashMap::default();
+        for index in schema.indices_including_backing(*namespace, &normalized_from) {
+            let Some(method) = &index.index_method else {
+                continue;
+            };
+            if let Some(replacement) = method.rename_table(dialect.as_ref(), &normalized_to)? {
+                renamed_methods.insert(index.name.key(), replacement);
+            }
+        }
         if let Some(mut indexes) = schema.take_indices(*namespace, &normalized_from) {
             // An automatic index is named after the table's mangled name, the
             // name its schema row has.
@@ -17188,6 +17200,9 @@ pub fn op_rename_table(
                         &normalized_from,
                         &normalized_to,
                     );
+                }
+                if let Some(replacement) = renamed_methods.remove(&index.name.key()) {
+                    index.index_method = Some(replacement);
                 }
                 if let Some(name) = crate::util::renamed_automatic_index_name(
                     index.name.as_str(),
