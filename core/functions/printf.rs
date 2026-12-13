@@ -561,7 +561,18 @@ impl FormatSpec {
         // Precision on %c repeats the character that many times (default 1)
         let repeat = self.precision.unwrap_or(1).max(1);
         let s: String = repeat_n(c, repeat).collect();
-        self.write_text(output, &s);
+
+        // SQLite measures the width of %c in characters even without the ! flag.
+        let spec = FormatSpec {
+            flags: FormatFlags {
+                alt_form_2: true,
+                ..self.flags.clone()
+            },
+            width: self.width,
+            precision: self.precision,
+            spec_type: self.spec_type,
+        };
+        spec.write_text(output, &s);
     }
 
     fn format_sql_quote(&self, output: &mut String, value: &Value) {
