@@ -627,21 +627,49 @@ pub(super) fn emit_table_read_start(
                         })
                     };
 
+                    // A key with IN columns runs the seek once for each
+                    // combination of IN values, with one loop for each IN
+                    // column in key order. A seek that finds no row goes to
+                    // the next value of the last IN column. When the values
+                    // of one IN column end, the loop goes to the next value
+                    // of the IN column before it.
+                    let mut in_loops = Vec::new();
+                    let mut in_values_cursor_ids = Vec::new();
+                    let mut seek_loop_end = loop_end;
+                    for (key_pos, source) in seek_def.in_key_components() {
+                        let meta = emit_in_values_loop_start(
+                            program,
+                            table_references,
+                            &t_ctx.resolver,
+                            index.as_ref(),
+                            source,
+                            key_pos,
+                            seek_loop_end,
+                        )?;
+                        seek_loop_end = meta.next_val_label;
+                        in_values_cursor_ids.push((key_pos, meta.ephemeral_cursor_id));
+                        in_loops.push(meta);
+                    }
+                    t_ctx.meta_seek_in_loops[joined_table_index] = in_loops;
+
                     let max_registers = seek_def
                         .size(&seek_def.start)
                         .max(seek_def.size(&seek_def.end));
                     let start_reg = program.alloc_registers(max_registers);
-                    SeekEmitter::new(
+                    let mut seek_emitter = SeekEmitter::new(
                         program,
                         table_references,
                         seek_def,
                         t_ctx,
                         seek_cursor_id,
                         start_reg,
-                        loop_end,
+                        seek_loop_end,
                         index.as_ref(),
-                    )
-                    .emit(loop_start, bloom_filter)?;
+                    );
+                    if !in_values_cursor_ids.is_empty() {
+                        seek_emitter = seek_emitter.with_in_values(in_values_cursor_ids);
+                    }
+                    seek_emitter.emit(loop_start, bloom_filter)?;
 
                     if let Some(materialized_subquery_storage) = materialized_subquery_storage {
                         let index_cursor_id = index_cursor_id
