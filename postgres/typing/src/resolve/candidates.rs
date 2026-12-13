@@ -7,7 +7,12 @@ use super::Reason;
 pub struct FuncCandidate {
     /// 0 when several rows take these argument types.
     pub oid: i64,
+    /// The argument types of the call. A variadic parameter appears once for
+    /// each argument that it takes, as its element type.
     pub args: Vec<i64>,
+    /// How many of the arguments the variadic parameter takes, 0 for a row
+    /// that is not variadic.
+    pub nvargs: usize,
 }
 
 pub fn funcname_get_candidates(
@@ -21,9 +26,7 @@ pub fn funcname_get_candidates(
         let proargtypes = procform.arg_types;
         let pronargs = proargtypes.len();
 
-        if pronargs <= nargs && procform.variadic != INVALID_OID {
-            return Err(Reason::Variadic);
-        }
+        let variadic = pronargs <= nargs && procform.variadic != INVALID_OID;
 
         if pronargs > nargs {
             if nargs + procform.default_count < pronargs {
@@ -32,14 +35,34 @@ pub fn funcname_get_candidates(
             return Err(Reason::Defaults);
         }
 
-        if pronargs != nargs {
+        if pronargs != nargs && !variadic {
             continue;
         }
 
+        let mut args = proargtypes.to_vec();
+        let nvargs = if variadic {
+            args.truncate(pronargs - 1);
+            args.resize(nargs, procform.variadic);
+            nargs - pronargs + 1
+        } else {
+            0
+        };
+
         let prev_result = result_list
             .iter_mut()
-            .find(|prev_result| prev_result.args == proargtypes);
+            .find(|prev_result| prev_result.args == args);
         if let Some(prev_result) = prev_result {
+            // Both rows take these arguments. A row that is not variadic wins,
+            // as in namespace.c: jsonb_delete(jsonb, text) and
+            // jsonb_delete(jsonb, VARIADIC text[]) are both there.
+            if nvargs > 0 && prev_result.nvargs == 0 {
+                continue;
+            }
+            if nvargs == 0 && prev_result.nvargs > 0 {
+                prev_result.oid = procform.oid;
+                prev_result.nvargs = 0;
+                continue;
+            }
             prev_result.oid = INVALID_OID;
             continue;
         }
@@ -48,7 +71,8 @@ pub fn funcname_get_candidates(
             0,
             FuncCandidate {
                 oid: procform.oid,
-                args: proargtypes.to_vec(),
+                args,
+                nvargs,
             },
         );
     }

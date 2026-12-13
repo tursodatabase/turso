@@ -11,7 +11,7 @@ use super::coerce::{
     is_preferred_type, type_category, CoercionPathType,
 };
 use super::error::{function_does_not_exist, function_is_not_unique};
-use super::{ArgCoercion, ArgType, Reason, ResolveError, ResolvedCall};
+use super::{ArgCoercion, ArgType, Reason, ResolveError, ResolvedCall, Variadic};
 use crate::Coercion as CoercionContext;
 
 const FUNC_MAX_ARGS: usize = 100;
@@ -33,6 +33,9 @@ pub struct FuncDetail {
     pub funcid: i64,
     pub rettype: i64,
     pub true_typeids: Vec<i64>,
+    /// How many of the arguments a variadic parameter takes, 0 for a row that
+    /// is not variadic.
+    pub nvargs: usize,
 }
 
 pub fn parse_func_or_column(
@@ -81,6 +84,7 @@ pub fn parse_func_or_column(
         funcid,
         rettype,
         true_typeids: declared_arg_types,
+        nvargs,
         ..
     } = fdresult;
 
@@ -97,12 +101,17 @@ pub fn parse_func_or_column(
     }
 
     let coercions = make_fn_arguments(catalog, &actual_arg_types, &declared_arg_types)?;
+    let variadic = (nvargs > 0).then(|| Variadic {
+        count: nvargs,
+        element_type: declared_arg_types[nargs - 1],
+    });
 
     Ok(Ok(ResolvedCall {
         oid: funcid,
         parameter_types: declared_arg_types,
         coercions,
         result_type: rettype,
+        variadic,
     }))
 }
 
@@ -165,6 +174,7 @@ pub fn func_get_detail(
         funcid: INVALID_OID,
         rettype: INVALID_OID,
         true_typeids: Vec::new(),
+        nvargs: 0,
     };
 
     let raw_candidates = funcname_get_candidates(catalog, funcname, nargs)?;
@@ -204,6 +214,7 @@ pub fn func_get_detail(
                         funcid: INVALID_OID,
                         rettype: target_type,
                         true_typeids: argtypes.to_vec(),
+                        nvargs: 0,
                     });
                 }
             }
@@ -251,6 +262,7 @@ pub fn func_get_detail(
         funcid: best_candidate.oid,
         rettype: pform.result,
         true_typeids: best_candidate.args,
+        nvargs: best_candidate.nvargs,
     })
 }
 

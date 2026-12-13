@@ -7,6 +7,7 @@ mod coerce;
 mod error;
 mod function;
 
+use catalog::ANYOID;
 pub use catalog::{
     get_element_type, CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow, ANYARRAYOID,
     ANYENUMOID, INVALID_OID,
@@ -42,6 +43,26 @@ pub struct ResolvedCall {
     pub parameter_types: Vec<i64>,
     pub coercions: Vec<ArgCoercion>,
     pub result_type: i64,
+    /// The arguments that the variadic parameter of the row takes, none for a
+    /// row that is not variadic.
+    pub variadic: Option<Variadic>,
+}
+
+/// The trailing arguments of a call that a variadic parameter takes. The
+/// parameter appears in `parameter_types` and `coercions` once for each of
+/// them, as its element type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Variadic {
+    pub count: usize,
+    pub element_type: i64,
+}
+
+impl Variadic {
+    /// Whether the call passes the arguments as one array, which is every
+    /// variadic parameter but `VARIADIC "any"`.
+    pub fn is_packed_into_array(&self) -> bool {
+        self.element_type != ANYOID
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +75,6 @@ pub enum Resolution {
 /// Why a call cannot be resolved here and is left to the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    Variadic,
     /// A parameter or the result is of a polymorphic type, such as `anyelement`.
     Polymorphic,
     Defaults,

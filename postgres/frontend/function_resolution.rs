@@ -43,6 +43,9 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
         }
         Resolution::Error(error) => return Err(resolve_error(&error)),
     };
+    if call.variadic.is_some() {
+        return Err(not_supported(format!("{name}() with a variadic parameter")));
+    }
     let row = PROCS
         .iter()
         .find(|row| row.oid == call.oid)
