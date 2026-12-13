@@ -5,6 +5,7 @@ use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoIteratorExt;
+use crate::dialect::SqlFunctionLookup;
 use crate::function::Func;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Schema;
@@ -569,26 +570,41 @@ impl<'a> CatalogContext<'a> {
         argument_count: usize,
         usage_role: Option<RoleId>,
     ) -> Result<Option<crate::dialect::SqlFunction>> {
+        match self.look_up_sql_function(name, argument_count, None, usage_role)? {
+            SqlFunctionLookup::None => Ok(None),
+            SqlFunctionLookup::Found(function) => Ok(Some(function)),
+            SqlFunctionLookup::NeedsArgumentTypes(refusal) => Err(refusal),
+        }
+    }
+
+    fn look_up_sql_function(
+        &self,
+        name: &str,
+        argument_count: usize,
+        argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
+        usage_role: Option<RoleId>,
+    ) -> Result<SqlFunctionLookup> {
         // A name with the wrong number of arguments for a built-in function
         // is still that function's name.
         if !matches!(
             self.dialect.resolve_function(name, argument_count),
             Ok(None)
         ) {
-            return Ok(None);
+            return Ok(SqlFunctionLookup::None);
         }
-        let function = self.dialect.resolve_sql_function(
+        let lookup = self.dialect.resolve_sql_function(
             &self.function_scope(usage_role),
             name,
             argument_count,
+            argument_types,
         )?;
-        if let Some(function) = &function {
+        if let SqlFunctionLookup::Found(function) = &lookup {
             crate::turso_assert!(
                 !expr_contains_subquery(&function.body),
                 "the body of an SQL function has a subquery"
             );
         }
-        Ok(function)
+        Ok(lookup)
     }
 
     /// What the dialect looks its own functions up in, for a call that needs

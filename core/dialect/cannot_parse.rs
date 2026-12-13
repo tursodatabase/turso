@@ -61,8 +61,9 @@ impl Dialect for DialectThatCannotParse {
         _scope: &crate::dialect::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
-        Ok(None)
+        _argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
+    ) -> crate::Result<crate::dialect::SqlFunctionLookup> {
+        Ok(crate::dialect::SqlFunctionLookup::None)
     }
 
     fn is_stable_function(&self, _func: &crate::function::Func) -> bool {

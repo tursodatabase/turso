@@ -16,11 +16,13 @@
 use std::sync::Arc;
 
 use turso_core::ast;
+use turso_core::dialect::OperandType;
 use turso_core::namespace::{NamespaceId, NamespaceRef, Qualifier};
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    walk_expr_mut, Connection, Dialect, FunctionScope, LimboError, WalkControl, MAIN_DB_ID,
+    walk_expr_mut, Connection, Dialect, FunctionScope, LimboError, SqlFunctionLookup, WalkControl,
+    MAIN_DB_ID,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::sqlstate::{
@@ -84,21 +86,29 @@ pub(crate) fn resolve_sql_function(
     scope: &FunctionScope<'_>,
     name: &str,
     argument_count: usize,
-) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+    _argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
+) -> turso_core::Result<SqlFunctionLookup> {
     let (schema_name, function_name) = split_function_name(name);
-    let Some(function) = find_function(scope, name, argument_count)? else {
-        // The engine matches the names of its functions without regard to
-        // case, and PostgreSQL matches them exactly. No function of tursopg
-        // itself has an uppercase letter in its name, so a name with one
-        // that no user defined names no function.
-        if schema_name.is_some() && function_name.bytes().any(|b| b.is_ascii_uppercase()) {
-            return Err(sqlstate_error(
-                SQLSTATE_UNDEFINED_FUNCTION,
-                format!("no such function: {name}"),
-                None,
-            ));
+    let function = match find_functions(scope, name, argument_count)? {
+        Candidates::None => {
+            // The engine matches the names of its functions without regard to
+            // case, and PostgreSQL matches them exactly. No function of tursopg
+            // itself has an uppercase letter in its name, so a name with one
+            // that no user defined names no function.
+            if schema_name.is_some() && function_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(sqlstate_error(
+                    SQLSTATE_UNDEFINED_FUNCTION,
+                    format!("no such function: {name}"),
+                    None,
+                ));
+            }
+            return Ok(SqlFunctionLookup::None);
         }
-        return Ok(None);
+        Candidates::One(function) => function,
+        // FIXME(pg-catalog): PostgreSQL chooses among the functions of all schemas of the search path by the types of the arguments (func_get_detail, over pg_proc.proargtypes): with public.f(integer) and s.f(text), `f(1)` calls public.f also when s is first in the search path. tursopg takes the first schema that has the name and the number of arguments. That is the function that PostgreSQL chooses when the functions of the later schemas have the same parameter types. When the types are different the choice can be wrong, so the call is refused. A lookup of the argument types in pg_proc replaces the refusal.
+        Candidates::WithOtherTypes(refusal) => {
+            return Ok(SqlFunctionLookup::NeedsArgumentTypes(refusal))
+        }
     };
     let definition = function.definition()?;
     let qualified_name = match schema_name {
@@ -113,7 +123,7 @@ pub(crate) fn resolve_sql_function(
     else {
         unreachable!("the body of function {name} is not a cast to its return type");
     };
-    Ok(Some(turso_core::SqlFunction {
+    Ok(SqlFunctionLookup::Found(turso_core::SqlFunction {
         qualified_name,
         return_type: return_type.clone(),
         body: definition.body.clone(),
@@ -176,14 +186,24 @@ pub(crate) fn printed_call(
     })
 }
 
-/// The function that a call of `name`, as the translated statement names
-/// it, with `argument_count` arguments calls, or None when no function that
-/// a user defined has that name.
-fn find_function<'a>(
+/// The functions that users defined that a call of `name`, as the translated
+/// statement names it, with `argument_count` arguments can call.
+enum Candidates<'a> {
+    None,
+    /// The first schema that has the name and the number of arguments, when
+    /// the functions of the later schemas have the same parameter types.
+    One(&'a Arc<SqlFunction>),
+    /// A later schema of the search path has the name with other parameter
+    /// types, so the types of the arguments choose the function. The error
+    /// refuses a call whose argument types are not known.
+    WithOtherTypes(LimboError),
+}
+
+fn find_functions<'a>(
     scope: &'a FunctionScope<'_>,
     name: &str,
     argument_count: usize,
-) -> turso_core::Result<Option<&'a Arc<SqlFunction>>> {
+) -> turso_core::Result<Candidates<'a>> {
     let (schema_name, function_name) = split_function_name(name);
     let namespaces = match schema_name {
         Some(schema_name) => {
@@ -194,32 +214,38 @@ fn find_function<'a>(
         None => search_namespaces(scope.search_order.iter().copied()),
     };
     let Some(state) = schema_state::schema_state(scope.schema) else {
-        return Ok(None);
+        return Ok(Candidates::None);
     };
-    let mut found = namespaces.into_iter().filter_map(|namespace| {
-        state
-            .functions
-            .get(namespace, function_name, argument_count)
-    });
-    let Some(function) = found.next() else {
-        return Ok(None);
+    let functions: Vec<&Arc<SqlFunction>> = namespaces
+        .into_iter()
+        .filter_map(|namespace| {
+            state
+                .functions
+                .get(namespace, function_name, argument_count)
+        })
+        .collect();
+    let Some(function) = functions.first().copied() else {
+        return Ok(Candidates::None);
     };
-    // FIXME(pg-catalog): PostgreSQL chooses among the functions of all schemas of the search path by the types of the arguments (func_get_detail, over pg_proc.proargtypes): with public.f(integer) and s.f(text), `f(1)` calls public.f also when s is first in the search path. tursopg takes the first schema that has the name and the number of arguments. That is the function that PostgreSQL chooses when the functions of the later schemas have the same parameter types. When the types are different the choice can be wrong, so the call is refused. A lookup of the argument types in pg_proc replaces the refusal.
     let types: Vec<String> = function
         .definition()?
         .parameters
         .iter()
         .map(|parameter| parameter.type_name.clone())
         .collect();
-    if let Some(other) = found.find(|other| !other.has_argument_types(&types)) {
-        return Err(not_supported(format!(
-            "a call without a schema of function {function_name}, which the schemas {} and {} \
-             of the search path define with different parameter types,",
-            function.schema_name(scope.schema)?,
-            other.schema_name(scope.schema)?
-        )));
-    }
-    Ok(Some(function))
+    let Some(other) = functions
+        .iter()
+        .find(|other| !other.has_argument_types(&types))
+    else {
+        return Ok(Candidates::One(function));
+    };
+    let refusal = not_supported(format!(
+        "a call without a schema of function {function_name}, which the schemas {} and {} \
+         of the search path define with different parameter types,",
+        function.schema_name(scope.schema)?,
+        other.schema_name(scope.schema)?
+    ));
+    Ok(Candidates::WithOtherTypes(refusal))
 }
 
 /// Fails with `permission denied for schema` when the call that `scope`
