@@ -390,6 +390,14 @@ impl Dialect for PostgresDialect {
                 _ => {}
             }
         }
+        // FIXME(pg-proc-only): `position(needle IN haystack)` is the call of
+        // `position` with the haystack first, which has the rows textpos,
+        // byteapos and bitposition in pg_proc. The engine runs it as its
+        // `strpos`, which finds a needle in text and in bytes. The rows
+        // replace this.
+        if name == "position" && arg_count == 2 {
+            return turso_core::dialect::resolve_builtin_function("strpos", arg_count);
+        }
         // FIXME(pg-proc-only): Do not use this. The last line of this function
         // runs a SQLite function for any name that no row of `PROCS` has, on the
         // stored form of the arguments, which has another meaning in
