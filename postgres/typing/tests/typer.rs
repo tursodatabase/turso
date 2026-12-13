@@ -4,6 +4,7 @@
 use turso_ast::{
     self as ast, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
 };
+use turso_pg_typing::resolve::ResolveError;
 use turso_pg_typing::{type_expr, Builtins, Error, Unsupported};
 
 const INT2: u32 = 21;
@@ -229,5 +230,92 @@ fn a_btree_comparison_records_the_comparison_it_makes() {
             }
         ),
         "{expr:?}"
+    );
+}
+
+const UUID: u32 = 2950;
+const INTERVAL: u32 = 1186;
+const TIMESTAMPTZ: u32 = 1184;
+
+fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
+    ast::Expr::FunctionCall {
+        name: ast::Name::exact(name.to_string()),
+        distinctness: None,
+        args: args.into_iter().map(Box::new).collect(),
+        order_by: vec![],
+        within_group: vec![],
+        filter_over: ast::FunctionTail {
+            filter_clause: None,
+            over_clause: None,
+        },
+        schema_expr: Default::default(),
+    }
+}
+
+fn string(text: &str) -> ast::Expr {
+    ast::Expr::Literal(ast::Literal::String(format!("'{text}'")))
+}
+
+fn rejected(result: Result<(ast::Expr, DialectType), Error>) -> ResolveError {
+    match result {
+        Err(Error::Rejected(rejection)) => rejection,
+        other => panic!("not a rejection: {other:?}"),
+    }
+}
+
+#[test]
+fn a_call_that_no_row_of_pg_proc_takes_is_rejected() {
+    let upper = function_call("upper", vec![column(0)]);
+    assert_eq!(rejected(typed(upper, &[TIMESTAMPTZ])).sqlstate(), "42883");
+}
+
+#[test]
+fn a_cast_of_a_string_literal_has_the_type_of_the_cast() {
+    let abs = function_call("abs", vec![cast(string("1 day"), "interval")]);
+    assert_eq!(rejected(typed(abs, &[])).sqlstate(), "42883");
+}
+
+#[test]
+fn the_fixed_parameters_of_a_variadic_row_are_checked() {
+    let concat_ws = function_call("concat_ws", vec![column(0), string("x")]);
+    assert_eq!(rejected(typed(concat_ws, &[UUID])).sqlstate(), "42883");
+}
+
+#[test]
+fn a_call_that_a_row_takes_is_left_to_the_engine() {
+    let abs = function_call("abs", vec![column(0)]);
+    assert_eq!(
+        typed(abs, &[INT4]),
+        Err(Error::Unsupported(Unsupported::Call))
+    );
+}
+
+#[test]
+fn a_string_literal_argument_does_not_reject_the_call() {
+    let upper = function_call("upper", vec![string("x")]);
+    assert_eq!(
+        typed(upper, &[]),
+        Err(Error::Unsupported(Unsupported::Call))
+    );
+}
+
+#[test]
+fn a_name_that_pg_proc_lacks_is_not_judged() {
+    for name in ["coalesce", "greatest", "json_group_array"] {
+        let call = function_call(name, vec![column(0), column(0)]);
+        assert_eq!(
+            typed(call, &[INTERVAL]),
+            Err(Error::Unsupported(Unsupported::Call)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_argument_that_the_typer_cannot_type_leaves_the_call_unjudged() {
+    let upper = function_call("upper", vec![number("1.5")]);
+    assert_eq!(
+        typed(upper, &[]),
+        Err(Error::Unsupported(Unsupported::Node("Numeric")))
     );
 }

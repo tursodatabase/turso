@@ -26,3 +26,9 @@ test position-in-a-bytea-column {
 expect {
     2
 }
+
+test position-of-an-interval-is-refused {
+    SELECT position('1 day'::interval IN '2 days'::interval);
+}
+@sqlstate 42883
+expect error {}

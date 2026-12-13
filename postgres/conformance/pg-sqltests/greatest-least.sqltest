@@ -35,17 +35,11 @@ expect {
     4|2
 }
 
-# The engine runs max(a, b) as its SQLite function. PostgreSQL has no such
-# function.
-@compat-gap "function:max"
 test max-of-several-arguments-is-not-a-function {
     SELECT max(1, 2);
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    2
-}
 
 test a-function-named-greatest-is-not-greatest {
     CREATE FUNCTION "greatest"(int, int) RETURNS int LANGUAGE sql AS 'SELECT 42';
