@@ -4658,11 +4658,19 @@ pub fn emit_fk_child_insert_checks(
                         rhs: parent_reg,
                         target_pc: mismatch,
                         flags: CmpInsFlags::default().jump_if_null(),
-                        // Keep this as BINARY. Even with
+                        // Keep this as BINARY for a text collation. Even with
                         // `k TEXT COLLATE NOCASE UNIQUE, pk TEXT REFERENCES t(k)`,
                         // SQLite rejects same-row INSERT `(k, pk)=('A', 'a')`;
                         // NOCASE applies to the later parent-index lookup only.
-                        collation: super::collate::CollationSeq::for_internal_values(),
+                        // A parent type with its own order, which only the
+                        // PostgreSQL frontend has, decides equality itself.
+                        // PostgreSQL checks the row after it is inserted, with
+                        // the equality of the key, so a char(5) key 'ab' and a
+                        // text reference 'ab' in one row match.
+                        collation: match &column.parent_collation {
+                            collation @ CollationSeq::Type(_) => collation.clone(),
+                            CollationSeq::Text(_) => CollationSeq::for_internal_values(),
+                        },
                     });
                 }
                 // All equal: same-row OK

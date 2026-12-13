@@ -627,3 +627,29 @@ fn delete_cascade_from_a_domain_parent_row_keeps_child_rows_that_the_domain_refu
     assert_eq!(texts(&conn, "SELECT id FROM c1"), ["2"]);
     assert_eq!(texts(&conn, "SELECT id FROM c2"), ["2"]);
 }
+
+#[turso_macros::test]
+fn row_that_references_its_own_key_matches_it_in_the_order_of_the_key_type(db: TempDatabase) {
+    // GIVEN: a char(5) key with a text reference in its own table, and a
+    // numeric key with an int reference in its own table.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE t1 (k char(5) PRIMARY KEY, r text REFERENCES t1 (k));
+         CREATE TABLE t2 (k numeric PRIMARY KEY, r int REFERENCES t2 (k));",
+    )
+    .unwrap();
+
+    // WHEN: rows that reference themselves are inserted, and a row whose
+    // reference is not its own key.
+    conn.execute("INSERT INTO t1 VALUES ('ab', 'ab')").unwrap();
+    conn.execute("INSERT INTO t2 VALUES (1, 1)").unwrap();
+    let error = conn
+        .execute("INSERT INTO t1 VALUES ('cd', 'zz')")
+        .unwrap_err();
+
+    // THEN: as in PostgreSQL, a reference that is equal to the key of its
+    // row in the order of the key type finds it. The other row is refused.
+    assert_eq!(texts(&conn, "SELECT r FROM t1"), ["ab"]);
+    assert_eq!(texts(&conn, "SELECT r FROM t2"), ["1"]);
+    assert_eq!(error.sqlstate, "23503");
+}
