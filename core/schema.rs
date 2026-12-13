@@ -7332,6 +7332,12 @@ impl BTreeTable {
     ///
     /// ALTER COLUMN calls this because its new definition replaces the old one
     /// in the stored SQL. ADD COLUMN calls it for the new column.
+    #[turso_macros::spec(
+        requires: self.get_column(column_name).is_some(),
+        captures: self.foreign_keys.iter().map(Arc::as_ptr).collect::<Vec<_>>() as old_keys,
+        ensures: |out| out.is_ok()
+            || self.foreign_keys.iter().map(Arc::as_ptr).eq(old_keys.iter().copied()),
+    )]
     pub(crate) fn replace_column_foreign_keys(
         &mut self,
         column_name: &str,
