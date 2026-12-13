@@ -431,8 +431,7 @@ impl Future for Execute {
 impl Statement {
     fn step(&self, columns: usize, cx: &mut std::task::Context<'_>) -> Poll<Result<Step>> {
         let mut stmt = self.inner.lock().unwrap();
-        let (status, last_insert_rowid) = stmt.step_with_last_insert_rowid(Some(cx.waker()))?;
-        match status {
+        match stmt.step(Some(cx.waker()))? {
             turso_sdk_kit::rsapi::TursoStatusCode::Row => {
                 let mut values = Vec::with_capacity(columns);
                 for i in 0..columns {
@@ -442,7 +441,7 @@ impl Statement {
                 Poll::Ready(Ok(Step::Row(Row { values })))
             }
             turso_sdk_kit::rsapi::TursoStatusCode::Done => {
-                Poll::Ready(Ok(Step::Done(last_insert_rowid)))
+                Poll::Ready(Ok(Step::Done(stmt.last_insert_rowid())))
             }
             turso_sdk_kit::rsapi::TursoStatusCode::Io => {
                 stmt.run_io()?;
