@@ -774,12 +774,22 @@ expect {
 expect @tursopg error {
 }
 
+# The function updates its own row. The inner UPDATE runs the trigger again,
+# and the IF stops the recursion there, with no need for pg_trigger_depth().
+# Then PostgreSQL refuses the outer UPDATE, because the inner UPDATE changed
+# the row first.
 @compat-gap "syntax:plpgsql-sql-statement"
 test before-trigger-updates-its-own-row {
     CREATE TABLE t (id int, a int);
     INSERT INTO t VALUES (1, 0);
-    CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE t SET a = a + 100 WHERE id = NEW.id; RETURN NEW; END $$;
-    CREATE TRIGGER t_bump BEFORE UPDATE ON t FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION bump();
+    CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a < 100 THEN
+            UPDATE t SET a = a + 100 WHERE id = NEW.id;
+        END IF;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER t_bump BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION bump();
     UPDATE t SET a = 1;
 }
 @sqlstate 27000

@@ -113,13 +113,16 @@ expect {
 expect @tursopg error {
 }
 
+# The DELETE skips both rows, so RETURNING gives no row. The runner joins the
+# rows of all statements into one answer. RETURNING gives rows of another form
+# than the SELECT, so a DELETE that removes the rows gives another answer.
 @compat-gap "syntax:plpgsql-return"
 test before-delete-trigger-returns-null {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1), (2);
     CREATE FUNCTION skip_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
     CREATE TRIGGER t_skip BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION skip_row();
-    DELETE FROM t RETURNING a;
+    DELETE FROM t RETURNING 'deleted ' || a;
     SELECT a FROM t ORDER BY a;
 }
 expect {
@@ -520,18 +523,19 @@ expect {
 expect @tursopg error {
 }
 
-# An error in an AFTER trigger undoes the whole statement.
+# An error in an AFTER trigger fails the statement. The runner stops at the
+# first error, so this test cannot show that the rows stay.
 @compat-gap "syntax:trigger-after-row"
-test error-in-after-trigger-undoes-the-statement {
+test error-in-after-trigger-fails-the-statement {
     CREATE TABLE t (a int);
     INSERT INTO t VALUES (1), (2);
-    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused %', OLD.a; END $$;
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
     CREATE TRIGGER t_refuse AFTER DELETE ON t FOR EACH ROW EXECUTE FUNCTION refuse();
     DELETE FROM t;
 }
 @sqlstate P0001
 expect error {
-    refused 1
+    refused
 }
 @sqlstate 0A000
 expect @tursopg error {
@@ -540,22 +544,17 @@ expect @tursopg error {
 @compat-gap "syntax:trigger-after-row"
 test after-update-trigger-reads-old-and-new {
     CREATE TABLE t (a int);
+    CREATE TABLE log (id serial, change text);
     INSERT INTO t VALUES (1);
-    CREATE FUNCTION refuse_decrease() RETURNS trigger LANGUAGE plpgsql AS $$
-    BEGIN
-        IF NEW.a < OLD.a THEN
-            RAISE EXCEPTION 'a went from % to %', OLD.a, NEW.a;
-        END IF;
-        RETURN NULL;
-    END
-    $$;
-    CREATE TRIGGER t_check AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION refuse_decrease();
+    CREATE FUNCTION log_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (change) VALUES (OLD.a || '->' || NEW.a); RETURN NULL; END $$;
+    CREATE TRIGGER t_log AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION log_change();
     UPDATE t SET a = 5;
     UPDATE t SET a = 4;
+    SELECT change FROM log ORDER BY id;
 }
-@sqlstate P0001
-expect error {
-    a went from 5 to 4
+expect {
+    1->5
+    5->4
 }
 @sqlstate 0A000
 expect @tursopg error {

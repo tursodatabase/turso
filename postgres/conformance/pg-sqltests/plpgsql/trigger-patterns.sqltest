@@ -172,6 +172,8 @@ expect @tursopg error {
 # One function sets the timestamps for INSERT and for UPDATE. Schemas often
 # use one BEFORE INSERT OR UPDATE trigger for this. tursopg refuses a trigger
 # for two events (see unsupported.sqltest), so this test uses two triggers.
+# Each statement has its own now(). If the UPDATE takes the INSERT branch,
+# created_at gets the time of the UPDATE, and updated_at is not later.
 @compat-gap "syntax:plpgsql-trigger-variables"
 test one-function-for-insert-and-update {
     CREATE TABLE posts (id int PRIMARY KEY, title text, created_at timestamptz, updated_at timestamptz);
@@ -189,7 +191,7 @@ test one-function-for-insert-and-update {
     CREATE TRIGGER posts_set_timestamps_on_update BEFORE UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION set_timestamps();
     INSERT INTO posts (id, title, created_at) VALUES (1, 'a', '2000-01-01 00:00:00+00');
     UPDATE posts SET title = 'b', created_at = '2000-01-01 00:00:00+00';
-    SELECT title, created_at > '2000-01-01 00:00:00+00', updated_at >= created_at FROM posts;
+    SELECT title, created_at > '2000-01-01 00:00:00+00', updated_at > created_at FROM posts;
 }
 expect {
     b|t|t
@@ -250,15 +252,14 @@ expect {
 expect @tursopg error {
 }
 
-# Refuse an order with more than 10 items. The AFTER triggers run after the
-# whole INSERT, so the trigger of its first row already sees 13 items.
+# Refuse an order with more than 10 items.
 @compat-gap "syntax:trigger-after-row"
 test check-order-size {
     CREATE TABLE order_items (order_id int, qty int);
     CREATE FUNCTION check_order_size() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
         IF (SELECT sum(qty) FROM order_items WHERE order_id = NEW.order_id) > 10 THEN
-            RAISE EXCEPTION 'adding % items makes order % too large', NEW.qty, NEW.order_id;
+            RAISE EXCEPTION 'order % has more than 10 items', NEW.order_id;
         END IF;
         RETURN NULL;
     END $$;
@@ -268,7 +269,38 @@ test check-order-size {
 }
 @sqlstate P0001
 expect error {
-    adding 2 items makes order 1 too large
+    order 1 has more than 10 items
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# The AFTER triggers run after the whole INSERT, so the trigger of each row
+# sees all the rows of the statement. The function of check-order-size also
+# writes the number of items that it sees to a log. A trigger that runs
+# directly after its row gives 4, 8, 9, 10.
+@compat-gap "syntax:trigger-after-row"
+test check-order-size-sees-all-rows-of-the-statement {
+    CREATE TABLE order_items (order_id int, qty int);
+    CREATE TABLE order_size_log (id serial, items int);
+    CREATE FUNCTION check_order_size() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO order_size_log (items) SELECT sum(qty) FROM order_items WHERE order_id = NEW.order_id;
+        IF (SELECT sum(qty) FROM order_items WHERE order_id = NEW.order_id) > 10 THEN
+            RAISE EXCEPTION 'order % has more than 10 items', NEW.order_id;
+        END IF;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER order_items_check_size AFTER INSERT ON order_items FOR EACH ROW EXECUTE FUNCTION check_order_size();
+    INSERT INTO order_items VALUES (1, 4), (1, 4);
+    INSERT INTO order_items VALUES (1, 1), (1, 1);
+    SELECT items FROM order_size_log ORDER BY id;
+}
+expect {
+    8
+    8
+    10
+    10
 }
 @sqlstate 0A000
 expect @tursopg error {
