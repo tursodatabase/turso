@@ -198,5 +198,10 @@ name = "drop_table_benchmark"
 path = "drop_table_benchmark.rs"
 harness = false
 
+[[bench]]
+name = "wal_spill_benchmark"
+path = "wal_spill_benchmark.rs"
+harness = false
+
 [lints]
 workspace = true

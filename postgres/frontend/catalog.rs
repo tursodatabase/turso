@@ -364,7 +364,29 @@ impl Dialect for PostgresDialect {
     // constants below as casts, as it writes casts of a user. A translator
     // that writes `Expr::TypedConst` would replace this.
     fn is_constant_that_cannot_fail(&self, expr: &ast::Expr) -> bool {
-        turso_pg_parser::translator::PostgreSQLTranslator::is_constant_that_cannot_fail(expr)
+        use turso_pg_typing::Catalog as _;
+        match expr {
+            // The typer writes `1::boolean` as a call of the cast function
+            // bool(int4) on the int4 constant 1. It is the same cast as the
+            // translator's cast of 0 or 1 to boolean.
+            ast::Expr::TypedCall { function, args, .. } => {
+                let typing = turso_pg_typing::Builtins;
+                let int4_to_bool = typing
+                    .type_oid("int4")
+                    .zip(typing.type_oid("bool"))
+                    .and_then(|(int4, bool)| typing.cast(int4, bool))
+                    .map(|cast| cast.function);
+                Some(function.0) == int4_to_bool
+                    && matches!(args.as_slice(), [arg] if matches!(&**arg,
+                        ast::Expr::TypedConst {
+                            value: ast::Literal::Numeric(value),
+                            ty,
+                        } if (value == "0" || value == "1") && typing.type_oid("int4") == Some(ty.id.0)))
+            }
+            _ => turso_pg_parser::translator::PostgreSQLTranslator::is_constant_that_cannot_fail(
+                expr,
+            ),
+        }
     }
 
     fn is_stable_function(&self, func: &Func) -> bool {
@@ -426,8 +448,9 @@ impl Dialect for PostgresDialect {
         scope: &turso_core::FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<turso_core::SqlFunction>> {
-        crate::sql_functions::resolve_sql_function(scope, name, argument_count)
+        argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+    ) -> Result<turso_core::SqlFunctionLookup> {
+        crate::sql_functions::resolve_sql_function(scope, name, argument_count, argument_types)
     }
 
     fn call_scalar(
@@ -4027,19 +4050,36 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         crate::unnest::Unnest,
     );
     options = options.native_module(
+        "pg_partition_ancestors",
+        VTabKind::TableValuedFunction,
+        crate::set_returning::PG_PARTITION_ANCESTORS,
+    );
+    options = options.native_module(
         "pg_json_each",
         VTabKind::TableValuedFunction,
-        crate::options::TwoColumnFunction {
+        crate::set_returning::SetReturningFunction {
             schema: "CREATE TABLE pg_json_each (key TEXT, value TEXT, input TEXT HIDDEN)",
-            append_rows: crate::functions::exec_json_each,
+            result_columns: 2,
+            arguments: 1,
+            rows: |args| {
+                let mut rows = Vec::new();
+                crate::functions::exec_json_each(&args[0], &mut rows)?;
+                Ok(rows)
+            },
         },
     );
     options = options.native_module(
         "pg_options_to_table",
         VTabKind::TableValuedFunction,
-        crate::options::TwoColumnFunction {
+        crate::set_returning::SetReturningFunction {
             schema: "CREATE TABLE pg_options_to_table (option_name TEXT, option_value TEXT, options_array TEXT HIDDEN)",
-            append_rows: crate::options::append_options,
+            result_columns: 2,
+            arguments: 1,
+            rows: |args| {
+                let mut rows = Vec::new();
+                crate::options::append_options(&args[0], &mut rows)?;
+                Ok(rows)
+            },
         },
     );
 

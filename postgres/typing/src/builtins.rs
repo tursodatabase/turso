@@ -223,6 +223,7 @@ impl ResolverCatalog for Builtins {
                     .iter()
                     .map(|proc| ProcRow {
                         oid: i64::from(proc.row.oid),
+                        namespace: i64::from(proc.row.pronamespace),
                         kind: proc.row.prokind,
                         arg_types: &proc.arg_types,
                         result: i64::from(proc.row.prorettype),

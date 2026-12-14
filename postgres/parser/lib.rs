@@ -16,6 +16,7 @@ pub use pg_query::ParseResult;
 use thiserror::Error;
 
 pub mod sqlstate;
+pub mod table_functions;
 pub mod translator;
 mod type_name;
 

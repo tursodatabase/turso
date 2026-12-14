@@ -31,6 +31,10 @@ impl TypingContext for Engine {
         ]
         .contains(&function)
     }
+
+    fn is_sql_function_call(&self, _name: &str, _arg_count: usize) -> bool {
+        false
+    }
 }
 
 /// The pg_proc row with this name and these argument types.
@@ -326,6 +330,10 @@ fn coalesce_of_two_varchar_lengths_is_varchar_without_a_length() {
         }
 
         fn has_function(&self, _function: FunctionId, _arg_count: usize) -> bool {
+            false
+        }
+
+        fn is_sql_function_call(&self, _name: &str, _arg_count: usize) -> bool {
             false
         }
     }

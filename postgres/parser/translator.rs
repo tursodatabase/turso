@@ -24,6 +24,7 @@ use crate::sqlstate::{
     SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WINDOWING_ERROR,
     SQLSTATE_WRONG_OBJECT_TYPE,
 };
+use crate::table_functions::table_function;
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
 use pg_query::{NodeRef, ParseResult};
@@ -2847,6 +2848,8 @@ impl PostgreSQLTranslator {
         }
 
         // Regular SELECT — translate FROM, columns, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT
+        let with_function_in_from = self.call_set_returning_function_in_from(select)?;
+        let select = with_function_in_from.as_ref().unwrap_or(select);
         let from_clause = if !select.from_clause.is_empty() {
             Some(self.translate_from_items(&select.from_clause)?)
         } else {
@@ -3066,6 +3069,9 @@ impl PostgreSQLTranslator {
             ));
         }
 
+        let with_function_in_from = self.call_set_returning_function_in_from(select)?;
+        let select = with_function_in_from.as_ref().unwrap_or(select);
+
         let from_clause = if !select.from_clause.is_empty() {
             Some(self.translate_from_items(&select.from_clause)?)
         } else {
@@ -3102,6 +3108,108 @@ impl PostgreSQLTranslator {
             group_by,
             window_clause,
         })
+    }
+
+    /// `select` with the set-returning function of its select list called in
+    /// FROM: `SELECT f(a) FROM t` is `SELECT s.s AS f FROM t, LATERAL f(a) AS
+    /// s(s)`, where `s` is `SELECT_LIST_FUNCTION`. None when the select list
+    /// calls no set-returning function.
+    ///
+    ///
+    /// FIXME(pg-project-set): PostgreSQL computes the rows of a set-returning
+    /// function of a select list in a step of its own (ProjectSet), after
+    /// GROUP BY, the aggregates, the window functions and DISTINCT ON, and
+    /// reads two functions in step. The call in FROM computes the rows before
+    /// all of them, so the statement is moved only when nothing runs between
+    /// WHERE and that step, and is refused otherwise. Such a step in the
+    /// plan of the engine replaces this.
+    fn call_set_returning_function_in_from(
+        &self,
+        select: &pg_query::protobuf::SelectStmt,
+    ) -> Result<Option<pg_query::protobuf::SelectStmt>, ParseError> {
+        use pg_query::protobuf::node::Node;
+        let mut calls = Vec::new();
+        for (position, target) in select.target_list.iter().enumerate() {
+            let Some(Node::ResTarget(target)) = &target.node else {
+                continue;
+            };
+            let Some(Node::FuncCall(call)) = target.val.as_ref().and_then(|val| val.node.as_ref())
+            else {
+                continue;
+            };
+            let name = function_name(&call.funcname)?;
+            if let Some(function) = self.set_returning_function(&name, call.args.len())? {
+                calls.push((position, target, call, function));
+            }
+        }
+        let Some((position, target, call, function)) = calls.pop() else {
+            return Ok(None);
+        };
+        let name = function.proname;
+        let unsupported = |what: &str| {
+            ParseError::not_supported(format!(
+                "the set-returning function {name} in a select list {what}"
+            ))
+            .with_hint("Call the function in FROM.")
+        };
+        if !calls.is_empty() {
+            return Err(unsupported("with another set-returning function"));
+        }
+        if function_column_names(function).len() != 1 {
+            return Err(unsupported("when it returns more than one column"));
+        }
+        let is_distinct_on = select.distinct_clause.iter().any(|key| key.node.is_some());
+        let has_an_earlier_step = !select.group_clause.is_empty()
+            || select.having_clause.is_some()
+            || !select.window_clause.is_empty()
+            || is_distinct_on
+            || has_aggregate_outside_subqueries(&select.target_list)
+            || has_aggregate_outside_subqueries(&select.sort_clause);
+        if has_an_earlier_step {
+            return Err(unsupported(
+                "with GROUP BY, HAVING, DISTINCT ON, an aggregate or a window function",
+            ));
+        }
+        if select.target_list.iter().any(is_bare_star) {
+            return Err(unsupported("with *"));
+        }
+        let string = |value: &str| pg_query::protobuf::Node {
+            node: Some(Node::String(pg_query::protobuf::String {
+                sval: value.to_string(),
+            })),
+        };
+        let mut select = select.clone();
+        select.from_clause.push(pg_query::protobuf::Node {
+            node: Some(Node::RangeFunction(pg_query::protobuf::RangeFunction {
+                lateral: true,
+                functions: vec![pg_query::protobuf::Node {
+                    node: Some(Node::List(pg_query::protobuf::List {
+                        items: vec![pg_query::protobuf::Node {
+                            node: Some(Node::FuncCall(call.clone())),
+                        }],
+                    })),
+                }],
+                alias: Some(pg_query::protobuf::Alias {
+                    aliasname: SELECT_LIST_FUNCTION.to_string(),
+                    colnames: vec![string(SELECT_LIST_FUNCTION)],
+                }),
+                ..Default::default()
+            })),
+        });
+        let mut column = target.as_ref().clone();
+        if column.name.is_empty() {
+            column.name = name.to_string();
+        }
+        column.val = Some(Box::new(pg_query::protobuf::Node {
+            node: Some(Node::ColumnRef(pg_query::protobuf::ColumnRef {
+                fields: vec![string(SELECT_LIST_FUNCTION), string(SELECT_LIST_FUNCTION)],
+                location: -1,
+            })),
+        }));
+        select.target_list[position] = pg_query::protobuf::Node {
+            node: Some(Node::ResTarget(Box::new(column))),
+        };
+        Ok(Some(select))
     }
 
     /// A plain DISTINCT is a list of one empty node; DISTINCT ON is the list of its expressions.
@@ -3384,6 +3492,10 @@ impl PostgreSQLTranslator {
             )));
         }
 
+        if let Some(function) = self.set_returning_function(func_name, func_call.args.len())? {
+            return self.translate_set_returning_function(function, range_func, func_call);
+        }
+
         // Translate arguments
         let args: Vec<Box<ast::Expr>> = func_call
             .args
@@ -3469,7 +3581,6 @@ impl PostgreSQLTranslator {
                 function,
                 range_func,
                 args,
-                alias,
                 CallShape {
                     arg_count: func_call.args.len(),
                     schema_qualified: func_call.funcname.len() > 1,
@@ -3514,6 +3625,120 @@ impl PostgreSQLTranslator {
             args,
             alias,
         ))
+    }
+
+    /// The row of `pg_proc` of the set-returning function `name` that
+    /// tursopg runs and that takes `arg_count` arguments. None when tursopg
+    /// runs no set-returning function of that name and number of arguments:
+    /// a user can define a function with the name and another number.
+    fn set_returning_function(
+        &self,
+        name: &str,
+        arg_count: usize,
+    ) -> Result<Option<&'static turso_pg_catalog::PgProc>, ParseError> {
+        let rows: Vec<_> = set_returning_functions(name)
+            .iter()
+            .filter(|row| table_function(row.prosrc).is_some())
+            .collect();
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        // FIXME(pg-catalog): PostgreSQL chooses the row by the types of the
+        // arguments (func_get_detail), and fills in the default values of
+        // pg_proc.proargdefaults and the VARIADIC array. Only the number of
+        // arguments is known here. Function resolution on an expression
+        // tree that carries PostgreSQL types replaces this.
+        let unsupported = || ParseError::not_supported(format!("this call of {name} in FROM"));
+        if rows
+            .iter()
+            .any(|row| row.pronargdefaults != 0 || row.provariadic != 0)
+        {
+            return Err(unsupported());
+        }
+        let mut with_this_count = rows
+            .iter()
+            .filter(|row| usize::try_from(row.pronargs) == Ok(arg_count));
+        match (with_this_count.next(), with_this_count.next()) {
+            (Some(row), None) => Ok(Some(row)),
+            (Some(_), Some(_)) => Err(unsupported()),
+            (None, _) => Ok(None),
+        }
+    }
+
+    fn translate_set_returning_function(
+        &self,
+        function: &turso_pg_catalog::PgProc,
+        range_func: &pg_query::protobuf::RangeFunction,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<ast::SelectTable, ParseError> {
+        let args = func_call
+            .args
+            .iter()
+            .zip(function.proargtypes)
+            .map(|(arg, arg_type)| Ok(Box::new(self.translate_argument(arg, *arg_type)?)))
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        let table = table_function(function.prosrc)
+            .expect("tursopg runs each set-returning function that the translator chooses");
+        let mut names = function_column_names(function);
+        let sources = table
+            .columns
+            .iter()
+            .map(|column| ast::Expr::Id(exact_name(*column)))
+            .collect();
+        let has_named_result = function.proargnames.is_some();
+        if let ([name], Some(table_alias), false) =
+            (names.as_mut_slice(), &range_func.alias, has_named_result)
+        {
+            name.clone_from(&table_alias.aliasname);
+        }
+        lateral_function_call(
+            range_func,
+            function.proname,
+            ast::QualifiedName::fullname(exact_name("main"), exact_name(table.module)),
+            args,
+            sources,
+            names,
+        )
+    }
+
+    /// The argument `arg` of a function, cast to the type `arg_type` that the
+    /// row of `pg_proc` declares for it.
+    fn translate_argument(
+        &self,
+        arg: &pg_query::protobuf::Node,
+        arg_type: turso_pg_catalog::Oid,
+    ) -> Result<ast::Expr, ParseError> {
+        use pg_query::protobuf::node::Node;
+        let declared = turso_pg_catalog::PG_TYPE
+            .iter()
+            .find(|row| row.oid == arg_type)
+            .expect("pg_type has the type of each argument of a function");
+        if declared.typtype == 'p' {
+            return self.translate_expr(arg);
+        }
+        // FIXME(pg-catalog): The cast is an explicit cast, so an argument
+        // whose type has only an explicit cast to the declared type is
+        // accepted. PostgreSQL's can_coerce_type accepts an argument only
+        // when its type is the declared type or has an implicit cast to it
+        // (pg_cast.castcontext 'i'), and fails with 42883 otherwise. An
+        // expression tree that carries PostgreSQL types replaces this.
+        let name = |name: &str| pg_query::protobuf::Node {
+            node: Some(Node::String(pg_query::protobuf::String {
+                sval: name.to_string(),
+            })),
+        };
+        self.translate_expr(&pg_query::protobuf::Node {
+            node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                arg: Some(Box::new(arg.clone())),
+                type_name: Some(pg_query::protobuf::TypeName {
+                    names: vec![name("pg_catalog"), name(declared.typname)],
+                    typemod: -1,
+                    location: -1,
+                    ..Default::default()
+                }),
+                location: -1,
+            }))),
+        })
     }
 
     fn translate_json_to_record(
@@ -5391,6 +5616,15 @@ impl PostgreSQLTranslator {
         {
             return Err(star_argument_error(&func_call.funcname));
         }
+        if self
+            .set_returning_function(&func_name, func_call.args.len())?
+            .is_some()
+        {
+            return Err(ParseError::not_supported(format!(
+                "the set-returning function {func_name} in this place"
+            ))
+            .with_hint("Call the function in FROM."));
+        }
         if is_operator_function_of_time(&func_name) {
             return Err(ParseError::not_supported(format!("{func_name}()")));
         }
@@ -6898,6 +7132,13 @@ impl PostgreSQLTranslator {
     }
 }
 
+/// The name of the table and of the column of the call in FROM that replaces
+/// a set-returning function of a select list. The parser cuts an identifier
+/// of a statement to 63 bytes, so no statement can write this name.
+const SELECT_LIST_FUNCTION: &str =
+    "the set-returning function of the select list, which no statement names";
+const _: () = assert!(SELECT_LIST_FUNCTION.len() > 63);
+
 /// What a call of a function in FROM looks like, before its arguments are translated.
 #[derive(Clone, Copy)]
 struct CallShape {
@@ -7065,7 +7306,6 @@ fn translate_rewritten_function(
     function: &RewrittenFunction,
     range_func: &pg_query::protobuf::RangeFunction,
     args: Vec<Box<ast::Expr>>,
-    alias: Option<ast::As>,
     call: CallShape,
 ) -> Result<ast::SelectTable, ParseError> {
     (function.check_call)(call)?;
@@ -7084,11 +7324,34 @@ fn translate_rewritten_function(
             "a column definition list is only allowed for functions returning \"record\"",
         ));
     }
-    let (mut sources, mut default_names): (Vec<_>, Vec<_>) =
+    let (sources, mut default_names): (Vec<_>, Vec<_>) =
         (function.columns)(args.len()).into_iter().unzip();
     if let ([name], Some(table_alias)) = (default_names.as_mut_slice(), &range_func.alias) {
         name.clone_from(&table_alias.aliasname);
     }
+    lateral_function_call(
+        range_func,
+        function.name,
+        ast::QualifiedName::fullname(exact_name("main"), exact_name(function.engine_name)),
+        args,
+        sources,
+        default_names,
+    )
+}
+
+/// The function `name` in FROM, as a lateral SELECT from the table function
+/// `module`. `sources` are the columns of the table function that hold the
+/// columns of the result, and `default_names` are the names of the result
+/// without a column alias list.
+#[allow(clippy::vec_box)]
+fn lateral_function_call(
+    range_func: &pg_query::protobuf::RangeFunction,
+    name: &str,
+    module: ast::QualifiedName,
+    args: Vec<Box<ast::Expr>>,
+    mut sources: Vec<ast::Expr>,
+    default_names: Vec<String>,
+) -> Result<ast::SelectTable, ParseError> {
     let names = range_function_column_names(range_func, default_names)?;
     if range_func.ordinality {
         sources.push(row_number());
@@ -7100,15 +7363,45 @@ fn translate_rewritten_function(
             ast::ResultColumn::Expr(Box::new(source), Some(ast::As::Elided(exact_name(name))))
         })
         .collect();
+    let alias = range_func
+        .alias
+        .as_ref()
+        .map_or(name, |alias| alias.aliasname.as_str());
     Ok(ast::SelectTable::Select {
-        select: function_select(
-            ast::QualifiedName::fullname(exact_name("main"), exact_name(function.engine_name)),
-            args,
-            columns,
-        ),
-        alias: Some(alias.unwrap_or_else(|| ast::As::Elided(exact_name(function.name)))),
+        select: function_select(module, args, columns),
+        alias: Some(ast::As::Elided(exact_name(alias))),
         lateral: true,
     })
+}
+
+/// The rows of `pg_proc` of the set-returning functions of pg_catalog that
+/// are named `name`.
+fn set_returning_functions(name: &str) -> &'static [&'static turso_pg_catalog::PgProc] {
+    type Rows = std::collections::HashMap<&'static str, Vec<&'static turso_pg_catalog::PgProc>>;
+    static ROWS: std::sync::LazyLock<Rows> = std::sync::LazyLock::new(|| {
+        let mut rows = Rows::new();
+        for row in &turso_pg_catalog::PG_PROC {
+            if row.proretset && row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE {
+                rows.entry(row.proname).or_default().push(row);
+            }
+        }
+        rows
+    });
+    ROWS.get(name).map_or(&[], Vec::as_slice)
+}
+
+/// The names that PostgreSQL gives the columns of the result of `function`:
+/// the names of its OUT parameters, or its own name when it has none.
+fn function_column_names(function: &turso_pg_catalog::PgProc) -> Vec<String> {
+    let (Some(modes), Some(names)) = (function.proargmodes, function.proargnames) else {
+        return vec![function.proname.to_string()];
+    };
+    modes
+        .iter()
+        .zip(names)
+        .filter(|(mode, _)| matches!(mode, 'o' | 'b' | 't'))
+        .map(|(_, name)| name.to_string())
+        .collect()
 }
 
 /// A SELECT of `columns` from a call of the table function `function`.

@@ -225,11 +225,12 @@ impl Dialect for TestDialect {
         _scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<SqlFunction>> {
+        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+    ) -> Result<SqlFunctionLookup> {
         use turso_core::ast::{Literal, Name, Operator, Parameter};
 
         if argument_count != 1 {
-            return Ok(None);
+            return Ok(SqlFunctionLookup::None);
         }
         let parameter = || {
             Box::new(Expr::Parameter(Parameter::indexed(
@@ -306,9 +307,9 @@ impl Dialect for TestDialect {
                 Operator::Add,
                 Box::new(call_again("test_fork")),
             ),
-            _ => return Ok(None),
+            _ => return Ok(SqlFunctionLookup::None),
         };
-        Ok(Some(SqlFunction {
+        Ok(SqlFunctionLookup::Found(SqlFunction {
             qualified_name: name.to_string(),
             return_type: turso_core::ast::Type {
                 name: "INTEGER".to_string(),

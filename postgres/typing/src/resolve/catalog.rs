@@ -4,6 +4,7 @@ use super::Reason;
 use crate::Coercion;
 
 pub const INVALID_OID: i64 = 0;
+pub const PG_CATALOG_NAMESPACE: i64 = 11;
 pub const INT2VECTOROID: i64 = 22;
 pub const OIDVECTOROID: i64 = 30;
 pub const UNKNOWNOID: i64 = 705;
@@ -81,6 +82,8 @@ pub enum CastMethod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcRow<'a> {
     pub oid: i64,
+    /// `pronamespace`.
+    pub namespace: i64,
     /// `f` for a function, `a` for an aggregate.
     pub kind: char,
     pub arg_types: &'a [i64],

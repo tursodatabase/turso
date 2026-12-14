@@ -399,11 +399,17 @@ impl Typer<'_> {
         if resolver.pg_proc(name).is_empty() {
             return Ok(());
         }
+        // FIXME(pg-catalog): pg_proc has no row here for a function that a
+        // user defined, and the engine chooses the function of such a call.
+        // A row of pg_proc for each such function replaces this.
+        if self.context.is_sql_function_call(name, args.len()) {
+            return Ok(());
+        }
         let mut types = Vec::with_capacity(args.len());
         for arg in args {
             types.push(self.argument_type(arg)?);
         }
-        match resolve::resolve_function(resolver, name, &types) {
+        match resolve::resolve_function(resolver, resolve::FunctionName::built_in(name), &types) {
             Resolution::Error(error) => Err(Error::Rejected(error)),
             Resolution::Resolved(_) | Resolution::Unsupported(_) => Ok(()),
         }

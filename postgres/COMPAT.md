@@ -217,6 +217,15 @@ exposes it for policy discovery. `pg_publication`, `pg_publication_rel`, and
 `pg_publication_namespace` expose hidden `tableoid` for publication discovery.
 `pg_get_triggerdef(oid)` and `pg_get_triggerdef(oid, pretty)` return NULL:
 PostgreSQL triggers are not supported and `pg_trigger` is empty.
+`pg_partition_ancestors(regclass)` works in FROM and in a select list, and
+returns no rows: partitioned tables are not supported. An argument whose type
+has only an explicit cast to `regclass`, such as `name`, is accepted;
+PostgreSQL fails with 42883. In a select list the call must be a whole item
+of the list, as in `SELECT a, pg_partition_ancestors(b) FROM t`. It fails
+with 0A000 inside an expression, in ORDER BY, next to `*`, an aggregate, a
+window function, GROUP BY, DISTINCT ON or a second set-returning function.
+`generate_series` and `unnest` work in FROM only: in a select list they fail
+with 42883.
 Catalog introspection functions: `format_type`,
 `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_expr` (`pg_get_expr` and
 `pg_get_constraintdef` print `CHECK` constraints, `pg_get_expr` prints
@@ -804,7 +813,7 @@ Upgrade is not supported.
 | ALTER TABLE / ENABLE REPLICA TRIGGER/RULE | ❌ Not supported | |
 | BEGIN ATOMIC function bodies | ❌ Not supported | |
 | CALL syntax for executing procedures | ❌ Not supported | |
-| CREATE FUNCTION | 🟡 Partial | Only `LANGUAGE sql` functions that return one value and whose body, given with `AS`, is one `SELECT` of one expression without `FROM`: the function is inlined where it is called, so it cannot return a set, modify data, call itself or have a subquery in its body. Not supported: `SECURITY DEFINER`, `STRICT` with parameters, `SET`, `SUPPORT`, `TRANSFORM`, `WINDOW`, parameter defaults, `OUT` and `VARIADIC` parameters, polymorphic and array types, a function with the name and number of arguments of a built-in function of tursopg or PostgreSQL, a function in `pg_catalog` or `information_schema`, and two functions of a schema with the same name and number of arguments. Only a superuser creates, replaces and drops functions; every role may call one. See MANUAL.md |
+| CREATE FUNCTION | 🟡 Partial | Only `LANGUAGE sql` functions that return one value and whose body, given with `AS`, is one `SELECT` of one expression without `FROM`: the function is inlined where it is called, so it cannot return a set, modify data, call itself or have a subquery in its body. Not supported: `SECURITY DEFINER`, `STRICT` with parameters, `SET`, `SUPPORT`, `TRANSFORM`, `WINDOW`, parameter defaults, `OUT` and `VARIADIC` parameters, polymorphic and array types, a function with the name and number of arguments of a built-in function of tursopg or PostgreSQL, a function in `pg_catalog` or `information_schema`, and two functions of a schema with the same name and number of arguments. The types of the arguments choose the function of a call in a statement, as in PostgreSQL: among the functions that the schemas of the search path define with the name, and a call with an argument that has no implicit cast to the type of the parameter fails with 42883. A function is chosen only from types that are PostgreSQL's. An argument without such a type is passed to the only function of the name, and is refused with 0A000 when schemas define the name with different parameter types: a column of a table function, a role keyword such as `CURRENT_USER`, and the result of a function or an operator that tursopg types as the engine does, such as `lower(x)` and `x || 'z'`. The statement that creates a table, an index or a function checks the calls in it in this way. When a stored DEFAULT, CHECK constraint or index expression runs later, and for a call in the body of another function or in a policy, the types of the arguments are not checked, and a name that schemas define with different parameter types fails with 0A000. Only a superuser creates, replaces and drops functions; every role may call one. See MANUAL.md |
 | DROP FUNCTION | 🟡 Partial | The argument list selects a function by the names of the types of its parameters, without their schema. The drop fails with `2BP01` for a built-in function of PostgreSQL, and while a default, a `CHECK` constraint or a view calls the function. `CASCADE` fails with `0A000` when an object calls the function, because tursopg cannot drop that object too. See MANUAL.md |
 | Column level triggers | ❌ Not supported | |
 | CREATE PROCEDURE syntax for SQL stored procedures | ❌ Not supported | |

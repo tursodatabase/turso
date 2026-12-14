@@ -134,7 +134,7 @@ fn in_after_eq_prefix(bencher: Bencher) {
         bencher,
         "SELECT d FROM pk4 WHERE a = ?1 AND b = ?2 \
          AND c IN (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        &["SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)"],
+        &["SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)"],
         IN_VALUES,
         |n| {
             let mut params = vec![pk4_a(n, 0), pk4_b(n, 0)];
@@ -150,7 +150,7 @@ fn in_on_second_column(bencher: Bencher) {
         bencher,
         "SELECT d FROM pk4 WHERE a = ?1 \
          AND b IN (?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) AND c = ?12",
-        &["SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=?)"],
+        &["SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)"],
         IN_VALUES,
         |n| {
             let mut params = vec![pk4_a(n, 0)];

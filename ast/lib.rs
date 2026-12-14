@@ -558,6 +558,10 @@ pub trait TypingContext {
 
     /// Whether the engine can run `function` with `arg_count` arguments.
     fn has_function(&self, function: FunctionId, arg_count: usize) -> bool;
+
+    /// Whether the engine reads a call of `name` with `arg_count` arguments
+    /// as a call of an SQL function that a user defined.
+    fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool;
 }
 
 /// SQL expression
