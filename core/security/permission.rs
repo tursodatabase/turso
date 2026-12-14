@@ -243,21 +243,34 @@ pub struct RelationPermissions {
 
 /// The [`RelationPermissions`] of the statement that is being translated.
 ///
-/// The statement checks the table that it writes first, as PostgreSQL does,
-/// so that a role that lacks privileges on several relations is told of the
-/// same one. The other relations follow in the order that the statement
-/// first used them.
+/// The statement checks them in the order that PostgreSQL does, so that a
+/// role that lacks privileges on several relations is told of the same one:
+/// first the table that the statement writes, then the relations of each
+/// query before the relations of the queries inside it.
 ///
 /// PostgreSQL keeps one record for each reference to a relation. One record
-/// for each relation gives the same answer, because a statement needs every
-/// privilege of every record.
+/// for each relation of a query gives the same answer, because a statement
+/// needs every privilege of every record.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RequiredPermissions(Rc<RefCell<Vec<RecordedRelation>>>);
+pub(crate) struct RequiredPermissions(Rc<RefCell<RequiredPermissionsState>>);
+
+#[derive(Debug, Default)]
+struct RequiredPermissionsState {
+    relations: Vec<RecordedRelation>,
+    /// The queries that are being planned one inside the other, outermost
+    /// first, each by its number.
+    query_path: Vec<u32>,
+    /// How many queries were planned.
+    queries: u32,
+}
 
 #[derive(Debug)]
 struct RecordedRelation {
     /// The relation is the table that the statement writes.
     is_target: bool,
+    /// The [`RequiredPermissionsState::query_path`] of the query that uses
+    /// the relation. Empty for the table that the statement writes.
+    query_path: Vec<u32>,
     permissions: RelationPermissions,
 }
 
@@ -274,9 +287,15 @@ impl RequiredPermissions {
         privilege: Privilege,
         is_target: bool,
     ) {
-        let mut relations = self.0.borrow_mut();
-        let known = relations.iter_mut().find(|relation| {
+        let mut state = self.0.borrow_mut();
+        let query_path = if is_target {
+            Vec::new()
+        } else {
+            state.query_path.clone()
+        };
+        let known = state.relations.iter_mut().find(|relation| {
             relation.is_target == is_target
+                && relation.query_path == query_path
                 && relation.permissions.namespace == namespace
                 && relation.permissions.name == name
                 && relation.permissions.check_as_user == check_as_user
@@ -287,8 +306,9 @@ impl RequiredPermissions {
                     relation.permissions.required.push(privilege);
                 }
             }
-            None => relations.push(RecordedRelation {
+            None => state.relations.push(RecordedRelation {
                 is_target,
+                query_path,
                 permissions: RelationPermissions {
                     namespace,
                     name: name.to_string(),
@@ -300,13 +320,45 @@ impl RequiredPermissions {
         }
     }
 
+    /// Plans a query with `plan`, inside the query that is being planned.
+    pub(crate) fn in_query<T>(&self, plan: impl FnOnce() -> T) -> T {
+        self.enter_query();
+        let planned = plan();
+        self.leave_query();
+        planned
+    }
+
+    /// Starts the planning of a query inside the query that is being
+    /// planned. [`RequiredPermissions::leave_query`] ends it.
+    pub(crate) fn enter_query(&self) {
+        let mut state = self.0.borrow_mut();
+        state.queries += 1;
+        let query = state.queries;
+        state.query_path.push(query);
+    }
+
+    /// Ends the planning of the query that the last
+    /// [`RequiredPermissions::enter_query`] started.
+    pub(crate) fn leave_query(&self) {
+        self.0.borrow_mut().query_path.pop();
+    }
+
     /// Takes the records out, in the order that the statement checks them.
     ///
-    /// PostgreSQL checks the relations in the order of its range table, and
-    /// the table that the statement writes is the first entry.
+    /// PostgreSQL checks the relations in the order of its flat range table.
+    /// The table that the statement writes is the first entry. The relations
+    /// of a query come before the relations of the queries inside it, because
+    /// the planner adds the range table of a subquery after the range table
+    /// of the query that has it. The order of the query paths is that order:
+    /// a path comes before the paths that it starts, and queries have
+    /// numbers in the order that they were planned.
     pub(crate) fn take(&self) -> Vec<RelationPermissions> {
-        let mut relations = std::mem::take(&mut *self.0.borrow_mut());
-        relations.sort_by_key(|relation| !relation.is_target);
+        let mut relations = std::mem::take(&mut self.0.borrow_mut().relations);
+        relations.sort_by(|a, b| {
+            b.is_target
+                .cmp(&a.is_target)
+                .then_with(|| a.query_path.cmp(&b.query_path))
+        });
         relations
             .into_iter()
             .map(|relation| relation.permissions)
@@ -342,6 +394,46 @@ mod tests {
         );
     }
 
+    fn names(permissions: &RequiredPermissions) -> Vec<String> {
+        permissions
+            .take()
+            .into_iter()
+            .map(|relation| relation.name)
+            .collect()
+    }
+
+    #[test]
+    fn relations_of_a_query_come_before_the_relations_of_the_queries_inside_it() {
+        let permissions = RequiredPermissions::default();
+        // SELECT ... FROM (SELECT ... FROM (SELECT ... FROM a), b), c
+        permissions.enter_query();
+        permissions.enter_query();
+        permissions.enter_query();
+        require(&permissions, "a", Privilege::Select);
+        permissions.leave_query();
+        require(&permissions, "b", Privilege::Select);
+        permissions.leave_query();
+        require(&permissions, "c", Privilege::Select);
+        permissions.leave_query();
+
+        assert_eq!(names(&permissions), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn queries_of_one_query_keep_the_order_that_they_were_planned_in() {
+        let permissions = RequiredPermissions::default();
+        // SELECT ... FROM (SELECT ... FROM (SELECT ... FROM a), b), (SELECT ... FROM c)
+        permissions.enter_query();
+        permissions.enter_query();
+        permissions.in_query(|| require(&permissions, "a", Privilege::Select));
+        require(&permissions, "b", Privilege::Select);
+        permissions.leave_query();
+        permissions.in_query(|| require(&permissions, "c", Privilege::Select));
+        permissions.leave_query();
+
+        assert_eq!(names(&permissions), ["b", "a", "c"]);
+    }
+
     #[test]
     fn table_that_the_statement_writes_comes_first_with_all_its_privileges() {
         let permissions = RequiredPermissions::default();
@@ -356,7 +448,7 @@ mod tests {
                 is_target,
             );
         };
-        require(&permissions, "source", Privilege::Select);
+        permissions.in_query(|| require(&permissions, "source", Privilege::Select));
         target(Privilege::Update);
         target(Privilege::Select);
         target(Privilege::Update);

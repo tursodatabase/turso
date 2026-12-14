@@ -105,7 +105,8 @@ expect error {
 }
 
 # Which table the error names. PostgreSQL checks the table that the statement
-# writes first.
+# writes first, and the tables of a query before the tables of the queries
+# inside it.
 
 test update-names-the-table-it-writes-before-a-table-it-reads {
     CREATE ROLE ct_update;
@@ -165,4 +166,67 @@ test write-with-a-cte-names-the-table-it-writes-first {
 @sqlstate 42501
 expect error {
     permission denied for table ct_cte_write_a
+}
+
+test query-names-its-tables-in-the-order-of-from {
+    CREATE ROLE ct_from;
+    CREATE TABLE ct_from_a (id int);
+    CREATE TABLE ct_from_b (id int);
+    SET ROLE ct_from;
+    SELECT 1 FROM ct_from_b, ct_from_a;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_from_b
+}
+
+test query-names-its-own-table-before-the-table-of-a-subquery-in-from {
+    CREATE ROLE ct_nested;
+    CREATE TABLE ct_nested_a (id int);
+    CREATE TABLE ct_nested_b (id int);
+    SET ROLE ct_nested;
+    SELECT 1 FROM (SELECT id FROM ct_nested_a) s, ct_nested_b;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_nested_b
+}
+
+test query-names-its-own-table-before-the-table-of-a-cte {
+    CREATE ROLE ct_cte;
+    CREATE TABLE ct_cte_a (id int);
+    CREATE TABLE ct_cte_b (id int);
+    SET ROLE ct_cte;
+    WITH w AS (SELECT id FROM ct_cte_a) SELECT 1 FROM w, ct_cte_b;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_cte_b
+}
+
+test subquery-names-its-own-table-before-the-table-of-its-subquery {
+    CREATE ROLE ct_deep;
+    CREATE TABLE ct_deep_a (id int);
+    CREATE TABLE ct_deep_b (id int);
+    CREATE TABLE ct_deep_c (id int);
+    SET ROLE ct_deep;
+    SELECT 1 FROM (SELECT 1 FROM (SELECT id FROM ct_deep_a) s1, ct_deep_b) s2, (SELECT id FROM ct_deep_c) s3;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_deep_b
+}
+
+test union-names-the-tables-of-an-arm-before-the-tables-of-the-next-arm {
+    CREATE ROLE ct_union;
+    CREATE TABLE ct_union_open (id int);
+    CREATE TABLE ct_union_a (id int);
+    CREATE TABLE ct_union_b (id int);
+    GRANT SELECT ON ct_union_open TO ct_union;
+    SET ROLE ct_union;
+    SELECT id FROM ct_union_open UNION SELECT id FROM (SELECT id FROM ct_union_a) s UNION SELECT id FROM ct_union_b;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_union_a
 }

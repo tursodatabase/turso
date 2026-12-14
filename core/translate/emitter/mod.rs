@@ -547,8 +547,10 @@ impl<'a> Resolver<'a> {
             return Err(query_nested_too_deeply_error());
         }
         self.query_nesting_depth.set(depth + 1);
+        self.required_permissions.enter_query();
         Ok(NestedQueryGuard {
             depth: &self.query_nesting_depth,
+            required_permissions: &self.required_permissions,
         })
     }
 
@@ -917,11 +919,13 @@ impl<'a> Resolver<'a> {
 /// planner leaves the nested query.
 pub(crate) struct NestedQueryGuard<'r> {
     depth: &'r Cell<usize>,
+    required_permissions: &'r RequiredPermissions,
 }
 
 impl Drop for NestedQueryGuard<'_> {
     fn drop(&mut self) {
         self.depth.set(self.depth.get() - 1);
+        self.required_permissions.leave_query();
     }
 }
 

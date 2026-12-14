@@ -661,7 +661,10 @@ statement that also has another error, such as a column that does not exist,
 reports that error and not the missing privilege, and a role without the
 privileges can `PREPARE` the statement, and `EXECUTE` fails. When a role lacks
 privileges on several tables, the error names the table that the statement
-writes first. An error that PostgreSQL finds before it runs the statement
+writes first, then the tables of a query before the tables of the queries
+inside it. PostgreSQL orders the tables of subqueries in `WHERE` and in the
+select list by rules of its planner, so for those the error can name another
+of the tables. An error that PostgreSQL finds before it runs the statement
 and tursopg finds only while it runs it, such as a text value that is not a
 number or a division of constants by zero, comes after the missing privilege
 and not before it.
