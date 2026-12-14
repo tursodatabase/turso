@@ -146,7 +146,7 @@ expect @tursopg error {
 
 # PostgreSQL runs the triggers of an event in the byte order of their names.
 @compat-gap "syntax:plpgsql-assignment"
-test triggers-run-in-name-order {
+test triggers-run-in-byte-order-of-names {
     CREATE TABLE t (a int, log text DEFAULT '');
     CREATE FUNCTION add_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.log := NEW.log || 'a'; RETURN NEW; END $$;
     CREATE FUNCTION add_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.log := NEW.log || 'b'; RETURN NEW; END $$;

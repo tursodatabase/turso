@@ -90,7 +90,9 @@ expect error {
 expect @tursopg error {
 }
 
-# Compile errors. PostgreSQL compiles the body when CREATE FUNCTION runs.
+# Compile errors. PostgreSQL compiles the body when CREATE FUNCTION runs. When
+# the error comes from one PL/pgSQL statement, the label names that statement,
+# because the change that adds the statement also adds its check.
 
 @compat-gap "syntax:create-function"
 test trigger-function-with-arguments {
@@ -116,7 +118,7 @@ expect error {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:plpgsql-raise"
 test plpgsql-raise-with-too-few-parameters {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'a % b %', 1; END $$;
 }
@@ -128,7 +130,7 @@ expect error {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:plpgsql-declare"
 test plpgsql-assignment-to-constant {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x CONSTANT int := 1; BEGIN x := 2; RETURN NEW; END $$;
 }
@@ -140,7 +142,7 @@ expect error {
 expect @tursopg error {
 }
 
-@compat-gap "syntax:create-function"
+@compat-gap "syntax:plpgsql-declare"
 test plpgsql-not-null-variable-without-default {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x int NOT NULL; BEGIN RETURN NEW; END $$;
 }
