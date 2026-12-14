@@ -10,6 +10,7 @@ use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
+use crate::identifiers::PostgresIdentRules;
 use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_schema_usage};
 use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
@@ -22,11 +23,12 @@ use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
 use turso_core::dialect::Dialect;
 use turso_core::function::Func;
+use turso_core::schema::ident::Ident;
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
-    Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
+    Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId};
 use turso_pg_parser::cmdtag::CommandTag;
@@ -1006,14 +1008,21 @@ enum CommandContext {
     SchemaElement {
         schema: String,
     },
-    /// One statement of `DROP SCHEMA schema`.
+    /// One statement of `DROP SCHEMA schema`. `scope` is the namespace of
+    /// the schema.
     DropSchema {
         schema: String,
+        scope: RemovalScope,
     },
-    /// One statement of a DROP of tables or views with CASCADE.
-    Cascade,
+    /// One statement of a DROP of tables or views with CASCADE. `scope` has
+    /// all the relations that the DROP removes.
+    Cascade {
+        scope: RemovalScope,
+    },
     /// One statement of a DROP of several tables or views without CASCADE.
-    DropSeveral,
+    DropSeveral {
+        scope: RemovalScope,
+    },
 }
 
 enum DeferredWork {
@@ -1132,29 +1141,50 @@ impl DeferredExecution {
                 set_search_path(&conn, setting.as_deref(), SettingScope::Session)?;
                 result
             }
-            CommandContext::DropSchema { schema } => {
+            CommandContext::DropSchema { schema, scope } => {
                 let schema = schema.clone();
+                let scope = scope.clone();
                 let foreign_keys_enabled = conn.foreign_keys_enabled();
                 if foreign_keys_enabled {
                     conn.set_foreign_keys_enabled(false);
                 }
-                conn.set_namespace_being_dropped(
-                    conn.qualifier(&schema).map(|namespace| namespace.target.id),
-                );
-                let result = self.run_phase_inner(inner);
-                conn.set_namespace_being_dropped(None);
+                let result = self.run_in_removal_scope(inner, scope);
                 if foreign_keys_enabled {
                     conn.set_foreign_keys_enabled(true);
                 }
                 result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade => self
-                .run_phase_inner(inner)
-                .map_err(unsupported_cascade_to_other_objects),
-            CommandContext::DropSeveral => self
-                .run_phase_inner(inner)
-                .map_err(crate::error::several_dropped_objects_have_dependents),
+            CommandContext::Cascade { scope } => {
+                let scope = scope.clone();
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(unsupported_cascade_to_other_objects)
+            }
+            CommandContext::DropSeveral { scope } => {
+                let scope = scope.clone();
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(crate::error::several_dropped_objects_have_dependents)
+            }
         }
+    }
+
+    /// Runs one statement of a DROP that removes the objects of `scope`
+    /// together. As in PostgreSQL, a dependent object in `scope` does not
+    /// stop the removal: the checks that refuse a removal skip the objects of
+    /// the connection's removal scope. A dependent object outside `scope`
+    /// still stops the statement, and the savepoint around the statements
+    /// undoes the ones that ran before the refusal.
+    fn run_in_removal_scope(
+        &mut self,
+        inner: &mut Statement,
+        scope: RemovalScope,
+    ) -> Result<IOResult<()>> {
+        let conn = Arc::clone(&self.pg_conn.conn);
+        conn.set_removal_scope(Some(scope));
+        let result = self.run_phase_inner(inner);
+        conn.set_removal_scope(None);
+        result
     }
 
     fn run_phase_inner(&mut self, inner: &mut Statement) -> Result<IOResult<()>> {
@@ -3075,6 +3105,7 @@ fn drop_schema_commands(
             command: DeferredCommand::Postgres(sql),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                scope: RemovalScope::Namespace(namespace),
             },
         })
         .collect();
@@ -3087,6 +3118,7 @@ fn drop_schema_commands(
             command: object.drop_command(&name),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                scope: RemovalScope::Namespace(namespace),
             },
         }));
     if let Some(namespace) = conn.qualifier(&name) {
@@ -3100,7 +3132,10 @@ fn drop_schema_commands(
         command: DeferredCommand::Ast(ast::Stmt::DropSchema {
             name: ast::Name::exact(name.clone()),
         }),
-        context: CommandContext::DropSchema { schema: name },
+        context: CommandContext::DropSchema {
+            schema: name,
+            scope: RemovalScope::Namespace(namespace),
+        },
     });
     Ok(commands)
 }
@@ -3182,24 +3217,47 @@ fn drop_relations_commands(
             ));
         }
     }
-    for relation in dropped {
+
+    for relation in &dropped {
         let target_sql = targets
             .iter()
-            .find(|(target, _)| *target == relation)
+            .find(|(target, _)| target == relation)
             .map(|(_, sql)| sql.clone());
-        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, &relation)));
+        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
+
+    let scope = removal_scope_of(dropped);
+
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
-                CommandContext::Cascade
+                CommandContext::Cascade {
+                    scope: scope.clone(),
+                }
             } else {
-                CommandContext::DropSeveral
+                CommandContext::DropSeveral {
+                    scope: scope.clone(),
+                }
             },
         })
         .collect())
+}
+
+/// The removal scope of a statement that removes `relations` together.
+fn removal_scope_of(relations: Vec<Relation>) -> RemovalScope {
+    RemovalScope::Relations(
+        relations
+            .into_iter()
+            .map(|(namespace, name)| {
+                (
+                    namespace,
+                    Ident::with_rules(name, PostgresIdentRules::get()),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// A table or view: its namespace and its name.
