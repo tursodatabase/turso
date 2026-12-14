@@ -4286,8 +4286,14 @@ fn build_constraints_to_check(
     rowid_alias_conflict_clause: Option<ResolveType>,
     has_statement_conflict: bool,
 ) -> ConstraintsToCheck {
-    let mut constraints_to_check = Vec::new();
-    if !has_rowid || has_user_provided_rowid {
+    let checks_rowid = !has_rowid || has_user_provided_rowid;
+    let indices: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
+        s.get_indices(namespace.id, table_name).cloned().collect()
+    });
+    // The first push to a Vec makes room for 4 checks, also for the one
+    // check of the rowid of a table without indexes.
+    let mut constraints_to_check = Vec::with_capacity(usize::from(checks_rowid) + indices.len());
+    if checks_rowid {
         // Check uniqueness constraint for rowid if it was provided by user.
         // When the DB allocates it there are no need for separate uniqueness checks.
         let position = upsert_actions
@@ -4295,9 +4301,6 @@ fn build_constraints_to_check(
             .position(|(target, ..)| matches!(target, ResolvedUpsertTarget::PrimaryKey));
         constraints_to_check.push((ResolvedUpsertTarget::PrimaryKey, position));
     }
-    let indices: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
-        s.get_indices(namespace.id, table_name).cloned().collect()
-    });
     for index in &indices {
         let position = upsert_actions
             .iter()
