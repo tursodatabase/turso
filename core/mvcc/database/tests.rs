@@ -3621,6 +3621,23 @@ fn test_removed_versions_do_not_delay_next_gc() {
     assert!(mv.should_gc());
 }
 
+/// With 40 open transactions, only each third commit reads all of them. The commits between
+/// use an older low-water mark, which keeps more versions than needed.
+#[test]
+fn test_commits_share_low_water_mark_when_many_transactions_are_open() {
+    let db = MvccTestDb::new();
+    let mv = &db.mvcc_store;
+    let pager = db.conn.pager.load().clone();
+    let open: Vec<_> = (0..40)
+        .map(|_| mv.begin_tx(pager.clone()).unwrap())
+        .collect();
+    let oldest = mv.txs.get(&open[0]).unwrap().value().begin_ts;
+
+    let end_ts = mv.get_commit_timestamp(|_| {});
+    let marks = [(); 4].map(|_| mv.commit_gc_lwm(end_ts));
+    assert_eq!(marks, [0, 0, oldest, oldest]);
+}
+
 // ─── GC quickcheck property tests ────────────────────────────────────────
 
 /// Represents a version chain entry for quickcheck.
