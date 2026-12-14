@@ -1796,9 +1796,8 @@ fn collect_set_clauses_for_upsert(
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
 
     for set in set_items {
-        let values = split_update_set_values(set.expr.as_ref().clone(), set.col_names.len())?;
-        for (cn, e) in set.col_names.iter().zip(values) {
-            let mut e = Box::new(e);
+        let values = split_update_set_values(set.expr.clone(), set.col_names.len())?;
+        for (cn, mut e) in set.col_names.iter().zip(values) {
             let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {

@@ -103,26 +103,27 @@ pub fn plan_update(
 /// After planning, the right-hand side (SELECT x, y FROM s) becomes a
 /// SubqueryResult with 2 columns, and this is split into 2 1-column SubqueryResult expressions
 /// i.e. one per each SET assignment.
-pub(crate) fn split_update_set_values(
-    mut expr: Expr,
+///
+/// Each value keeps the box of its parsed expression, so that a value is not
+/// moved out of its box and boxed again.
+#[allow(clippy::vec_box)]
+pub(super) fn split_update_set_values(
+    mut expr: Box<Expr>,
     target_count: usize,
-) -> crate::Result<Vec<Expr>> {
-    while let Expr::Parenthesized(mut exprs) = expr {
-        match exprs.len() {
-            1 => expr = *exprs.pop().expect("single parenthesized expr"),
-            _ => {
-                expr = Expr::Parenthesized(exprs);
-                break;
-            }
+) -> crate::Result<Vec<Box<Expr>>> {
+    while let Expr::Parenthesized(exprs) = expr.as_mut() {
+        if exprs.len() != 1 {
+            break;
         }
+        expr = exprs.pop().expect("single parenthesized expr");
     }
 
-    match expr {
+    match *expr {
         Expr::Parenthesized(vals) => {
             if vals.len() != target_count {
                 bail_parse_error!("{} columns assigned {} values", target_count, vals.len());
             }
-            Ok(vals.into_iter().map(|expr| *expr).collect())
+            Ok(vals)
         }
         Expr::SubqueryResult {
             subquery_id,
@@ -140,23 +141,25 @@ pub(crate) fn split_update_set_values(
                 bail_parse_error!("{} columns assigned {} values", target_count, num_regs);
             }
             Ok((0..num_regs)
-                .map(|offset| Expr::SubqueryResult {
-                    subquery_id,
-                    lhs: lhs.clone(),
-                    not_in,
-                    query_type: ast::SubqueryType::RowValue {
-                        result_reg_start,
-                        num_regs: 1,
-                        column: column + offset,
-                        row_count_reg,
-                    },
+                .map(|offset| {
+                    Box::new(Expr::SubqueryResult {
+                        subquery_id,
+                        lhs: lhs.clone(),
+                        not_in,
+                        query_type: ast::SubqueryType::RowValue {
+                            result_reg_start,
+                            num_regs: 1,
+                            column: column + offset,
+                            row_count_reg,
+                        },
+                    })
                 })
                 .collect())
         }
         Expr::Subquery(_) => Err(crate::LimboError::InternalError(
             "UPDATE set clause subquery should be planned before normalization".to_string(),
         )),
-        expr => {
+        _ => {
             if target_count != 1 {
                 bail_parse_error!("{} columns assigned 1 values", target_count);
             }
@@ -848,10 +851,9 @@ fn collect_update_set_clauses(
 
     for set in sets {
         let expr = std::mem::replace(&mut set.expr, Box::new(Expr::Literal(ast::Literal::Null)));
-        let values = split_update_set_values(*expr, set.col_names.len())?;
+        let values = split_update_set_values(expr, set.col_names.len())?;
 
-        for (col_name, expr) in set.col_names.iter().zip(values.into_iter()) {
-            let mut expr = Box::new(expr);
+        for (col_name, mut expr) in set.col_names.iter().zip(values) {
             let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
 
             let col_index = match column_lookup.get(&ident) {
