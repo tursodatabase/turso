@@ -4510,6 +4510,19 @@ pub fn op_row_security_violation(
     Err(LimboError::PermissionDenied(denial.clone()).into())
 }
 
+pub fn op_check_permissions(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(CheckPermissions { relation }, insn);
+    crate::translate::roles::check_relation_permissions(connection, relation)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum OpTransactionState {
     Start,

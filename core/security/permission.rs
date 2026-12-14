@@ -7,7 +7,13 @@
 //! [`Display`](fmt::Display) implementation gives a generic message for
 //! frontends that have no wording of their own.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::rc::Rc;
+
+use crate::ast::Privilege;
+use crate::namespace::NamespaceId;
+use crate::security::roles::RoleId;
 
 /// A role tried to do `action` on `object` and was refused for `reason`.
 ///
@@ -211,6 +217,76 @@ impl fmt::Display for Object {
             Object::Setting(name) => write!(f, "setting {name}"),
             Object::File(name) => write!(f, "file {name}"),
         }
+    }
+}
+
+/// The privileges that a statement needs on one relation of the main
+/// database. Translation only records them; the statement checks them each
+/// time it starts to run, as PostgreSQL does with its `RTEPermissionInfo`.
+/// So a statement that also has another error reports that error, and a role
+/// without the privileges can prepare the statement but not run it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelationPermissions {
+    /// The namespace of the relation.
+    pub namespace: NamespaceId,
+    /// The name that the dialect stores the privileges of the relation under.
+    pub name: String,
+    /// The relation as a denial names it.
+    pub object: Object,
+    /// The role to check the privileges of, when it is not the current role
+    /// of the connection: the owner of the view that reads the relation.
+    pub check_as_user: Option<RoleId>,
+    /// The privileges that the role must have, all of them, in the order that
+    /// the statement asked for them.
+    pub required: Vec<Privilege>,
+}
+
+/// The [`RelationPermissions`] of the statement that is being translated, one
+/// for each relation and role, in the order that the statement first used
+/// them.
+///
+/// PostgreSQL keeps one record for each reference to a relation. One record
+/// for each relation gives the same answer, because a statement needs every
+/// privilege of every record.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RequiredPermissions(Rc<RefCell<Vec<RelationPermissions>>>);
+
+impl RequiredPermissions {
+    /// Records that the statement needs `privilege` on relation `name` of
+    /// `namespace` for the role that `check_as_user` says.
+    pub(crate) fn require(
+        &self,
+        namespace: NamespaceId,
+        name: &str,
+        object: impl FnOnce() -> Object,
+        check_as_user: Option<RoleId>,
+        privilege: Privilege,
+    ) {
+        let mut relations = self.0.borrow_mut();
+        let known = relations.iter_mut().find(|relation| {
+            relation.namespace == namespace
+                && relation.name == name
+                && relation.check_as_user == check_as_user
+        });
+        match known {
+            Some(relation) => {
+                if !relation.required.contains(&privilege) {
+                    relation.required.push(privilege);
+                }
+            }
+            None => relations.push(RelationPermissions {
+                namespace,
+                name: name.to_string(),
+                object: object(),
+                check_as_user,
+                required: vec![privilege],
+            }),
+        }
+    }
+
+    /// Takes the records out, for the program that checks them.
+    pub(crate) fn take(&self) -> Vec<RelationPermissions> {
+        std::mem::take(&mut self.0.borrow_mut())
     }
 }
 

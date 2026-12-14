@@ -1644,7 +1644,6 @@ fn parse_table(
             maybe_alias,
             args,
             indexed,
-            connection,
         );
     }
 
@@ -1677,7 +1676,6 @@ fn parse_table(
             normalized_qualified_name,
             table_name,
             maybe_alias,
-            connection,
         );
     }
 
@@ -1721,14 +1719,13 @@ fn parse_sequence_table(
     maybe_alias: Option<&As>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    roles::check_privilege(
+    roles::require_privilege(
         resolver,
-        connection,
         namespace,
         &sequence.name,
         ast::Privilege::Select,
         || Object::Sequence(sequence.name.clone()),
-    )?;
+    );
     let value_reg = program.alloc_register();
     let is_called_reg = program.alloc_register();
     crate::translate::sequence::emit_sequence_state_read(
@@ -1932,7 +1929,6 @@ fn add_schema_table(
     maybe_alias: Option<&As>,
     args: &[Box<Expr>],
     indexed: Option<ast::Indexed>,
-    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let alias =
         maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
@@ -1948,14 +1944,13 @@ fn add_schema_table(
         if !args.is_empty() {
             crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
         }
-        roles::check_privilege(
+        roles::require_privilege(
             resolver,
-            connection,
             namespace,
             &table.name.key(),
             ast::Privilege::Select,
             || Object::Table(table.name.key()),
-        )?;
+        );
         match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
                 // The statement reads the overlay, and its cursor reads the
@@ -2066,14 +2061,13 @@ fn parse_view_table(
     maybe_alias: Option<&As>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    roles::check_privilege(
+    roles::require_privilege(
         resolver,
-        connection,
         namespace,
         &view.name,
         ast::Privilege::Select,
         || Object::View(view.name.clone()),
-    )?;
+    );
     // Views are essentially query aliases, so just Expand the view as a subquery.
 
     // A persistent view's unqualified table names resolve within the
@@ -2153,7 +2147,6 @@ fn add_materialized_view_table(
     normalized_qualified_name: String,
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
-    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let database_id = namespace.database_id;
     // Every materialized view carries an explicit storage-version marker,
@@ -2182,14 +2175,13 @@ fn add_materialized_view_table(
         ));
     }
 
-    roles::check_privilege(
+    roles::require_privilege(
         resolver,
-        connection,
         namespace,
         view_guard.name(),
         ast::Privilege::Select,
         || Object::View(view_guard.name().to_string()),
-    )?;
+    );
 
     // This is a materialized view with storage - treat it as a regular BTree table
     // Create a BTreeTable from the view's metadata

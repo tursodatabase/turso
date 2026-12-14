@@ -1,0 +1,104 @@
+# When a statement checks the privileges on the tables it uses.
+# As in PostgreSQL, a statement checks them each time it starts to run, after
+# the statement is analyzed. So another error of the statement comes first,
+# and a role without the privileges can prepare the statement.
+# PostgreSQL roles belong to the whole server, not to one database, so every
+# test uses its own role names.
+
+@database :memory:
+
+test error-of-the-statement-comes-before-the-missing-privilege {
+    CREATE ROLE ct_typed;
+    CREATE TABLE ct_typed_t (id int, s text);
+    SET ROLE ct_typed;
+    SELECT id FROM ct_typed_t WHERE s = 1;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text = integer
+}
+
+test missing-column-comes-before-the-missing-privilege {
+    CREATE ROLE ct_column;
+    CREATE TABLE ct_column_t (id int);
+    SET ROLE ct_column;
+    UPDATE ct_column_t SET id = ct_nosuch;
+}
+@sqlstate 42703
+expect error {
+    column "ct_nosuch" does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: ct_nosuch
+}
+
+test role-without-privileges-cannot-run-the-statement-it-prepared {
+    CREATE ROLE ct_prepare;
+    CREATE TABLE ct_prepare_t (id int);
+    SET ROLE ct_prepare;
+    PREPARE ct_prepare_read AS SELECT id FROM ct_prepare_t;
+    EXECUTE ct_prepare_read;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_prepare_t
+}
+
+test statement-prepared-without-privileges-runs-after-a-grant {
+    CREATE ROLE ct_late;
+    CREATE TABLE ct_late_t (id int);
+    INSERT INTO ct_late_t VALUES (1);
+    SET ROLE ct_late;
+    PREPARE ct_late_read AS SELECT id FROM ct_late_t;
+    PREPARE ct_late_write AS INSERT INTO ct_late_t VALUES (2);
+    RESET ROLE;
+    GRANT SELECT, INSERT ON ct_late_t TO ct_late;
+    SET ROLE ct_late;
+    EXECUTE ct_late_write;
+    EXECUTE ct_late_read;
+}
+expect {
+    1
+    2
+}
+
+test statement-prepared-with-privileges-does-not-run-after-a-revoke {
+    CREATE ROLE ct_revoked;
+    CREATE TABLE ct_revoked_t (id int);
+    GRANT SELECT ON ct_revoked_t TO ct_revoked;
+    SET ROLE ct_revoked;
+    PREPARE ct_revoked_read AS SELECT id FROM ct_revoked_t;
+    EXECUTE ct_revoked_read;
+    RESET ROLE;
+    REVOKE SELECT ON ct_revoked_t FROM ct_revoked;
+    SET ROLE ct_revoked;
+    EXECUTE ct_revoked_read;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_revoked_t
+}
+
+test statement-prepared-by-a-superuser-is-checked-for-the-role-that-runs-it {
+    CREATE ROLE ct_other;
+    CREATE TABLE ct_other_t (id int);
+    PREPARE ct_other_read AS SELECT id FROM ct_other_t;
+    SET ROLE ct_other;
+    EXECUTE ct_other_read;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_other_t
+}
+
+test explain-needs-the-privileges-of-the-statement {
+    CREATE ROLE ct_explain;
+    CREATE TABLE ct_explain_t (id int);
+    SET ROLE ct_explain;
+    EXPLAIN SELECT id FROM ct_explain_t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_explain_t
+}

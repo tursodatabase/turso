@@ -34,6 +34,7 @@ use crate::schema::{
     BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
     Table,
 };
+use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
@@ -183,6 +184,10 @@ pub struct Resolver<'a> {
     /// The statement is compiled for a role that is not a superuser, which may
     /// not use a sequence or a PRAGMA anywhere, including inside a view.
     pub(crate) role_is_not_superuser: bool,
+    /// The privileges on relations that the statement needs, which it checks
+    /// when it starts to run. Forks share them, because they compile parts
+    /// of the same statement.
+    pub(crate) required_permissions: RequiredPermissions,
     /// The role whose access row-level security limits in the statement being
     /// compiled. Every caller of [`Resolver::new`] says which role it is, so
     /// that compiling a statement as the superuser is a visible choice: the
@@ -439,6 +444,7 @@ impl<'a> Resolver<'a> {
             fk_action_compile_stack: FkActionCompileStack::default(),
             query_nesting_depth: Rc::default(),
             role_is_not_superuser: false,
+            required_permissions: RequiredPermissions::default(),
             row_security_role,
             origin,
         }
@@ -492,6 +498,7 @@ impl<'a> Resolver<'a> {
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
+            required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
         }
@@ -515,6 +522,7 @@ impl<'a> Resolver<'a> {
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
+            required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
         }

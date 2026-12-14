@@ -590,14 +590,13 @@ fn prepare_update_plan(
             &result_columns,
             &select_subqueries,
         )?;
-        roles::check_write_privileges(
+        roles::require_write_privileges(
             resolver,
-            connection,
             namespace,
             &table_name,
             ast::Privilege::Update,
             reads_target_columns,
-        )?;
+        );
         row_checks = apply_update_policies(
             &mut read_scope_tables,
             &mut where_clause,

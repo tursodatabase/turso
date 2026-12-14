@@ -655,6 +655,15 @@ privileges away again. A role also has the privileges of the roles it
 inherits from (see `GRANT` of roles), and a role with the owner's privileges
 grants as the owner.
 
+As in PostgreSQL, a statement checks the privileges on the tables it reads
+and writes each time it starts to run, not when it is prepared. So a
+statement that also has another error, such as a column that does not exist,
+reports that error and not the missing privilege, and a role without the
+privileges can `PREPARE` the statement, and `EXECUTE` fails. An error that
+PostgreSQL finds before it runs the statement and tursopg finds only while
+it runs it, such as a text value that is not a number or a division of
+constants by zero, comes after the missing privilege and not before it.
+
 `GRANT ... ON SCHEMA` gives roles privileges on schemas. The privileges are
 stored in the schema's access control list, which `pg_namespace.nspacl`
 shows: after `GRANT USAGE ON SCHEMA auth TO PUBLIC` by `postgres`, it reads
