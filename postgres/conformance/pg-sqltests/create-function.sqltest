@@ -468,6 +468,59 @@ expect error {
     SQL functions cannot have arguments of type record\[\]
 }
 
+# An array type has no number of dimensions.
+test record-array-with-two-dimensions-parameter {
+    CREATE FUNCTION f(record[][]) RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
+}
+@sqlstate 42P13
+expect error {
+    SQL functions cannot have arguments of type record\[\]
+}
+
+# cstring[] is a base type in PostgreSQL, and record[] is a pseudo-type.
+@compat-gap "syntax:create-function"
+test cstring-array-parameter {
+    CREATE FUNCTION f(a cstring[]) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT proname FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function parameter of array type cstring\[\] is not supported
+}
+
+@compat-gap "syntax:create-function"
+test cstring-array-result {
+    CREATE FUNCTION f() RETURNS cstring[] LANGUAGE sql AS 'SELECT NULL::cstring[]';
+    SELECT proname FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function result of array type cstring\[\] is not supported
+}
+
+# The other pseudo-types have no array type.
+test array-of-a-pseudo-type-parameter {
+    CREATE FUNCTION f(a trigger[]) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42704
+expect error {
+    type trigger\[\] does not exist
+}
+
+test array-of-a-pseudo-type-result {
+    CREATE FUNCTION f() RETURNS trigger[] LANGUAGE sql AS 'SELECT NULL';
+}
+@sqlstate 42704
+expect error {
+    type "trigger\[\]" does not exist
+}
+
 test any-parameter {
     CREATE FUNCTION f("any") RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
 }

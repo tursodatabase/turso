@@ -577,12 +577,20 @@ fn classify_type(type_name: &TypeName) -> Result<TypeClass, ParseError> {
     if type_name.array_bounds.is_empty() {
         return Ok(class.unwrap_or(not_built_in));
     }
-    // PostgreSQL has arrays of base types and of some pseudo-types, such as
-    // record[], but not of polymorphic types.
+    // PostgreSQL has arrays of base types and of two pseudo-types, but not of
+    // polymorphic types. An array type has no number of dimensions, so
+    // record[][] is record[].
+    // FIXME(pg-catalog): the arrays of pseudo-types are found by name.
+    // PostgreSQL has _cstring, which is a base type, and _record, which is a
+    // pseudo-type (pg_type.typarray and typtype). A lookup in pg_type
+    // replaces the names.
     Ok(match class {
         Some(TypeClass::Base) => TypeClass::Array(type_name_text(type_name)?),
-        Some(TypeClass::Pseudo(name)) => {
-            TypeClass::Pseudo(name + &"[]".repeat(type_name.array_bounds.len()))
+        Some(TypeClass::Pseudo(name)) if name == "cstring" => {
+            TypeClass::Array(type_name_text(type_name)?)
+        }
+        Some(TypeClass::Pseudo(name)) if name == "record" => {
+            TypeClass::Pseudo("record[]".to_string())
         }
         _ => not_built_in,
     })
