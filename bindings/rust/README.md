@@ -208,6 +208,18 @@ while let Some(row) = rows.try_next().await? {
 }
 ```
 
+#### Streaming and timeouts
+
+By default, the timeout set by `Connection::set_query_timeout` includes
+the time you spend consuming each row. If a slow client can delay the
+next fetch, call `rows.pause_timeout_between_rows()?` before the first
+`rows.next().await?`. Each fetch uses the time left on the same statement
+deadline. Database I/O still counts. You can interrupt a paused query
+with `Connection::interrupt`. Resetting the statement restores the default.
+
+Set a separate idle timeout for the client. The serverless Rust driver
+buffers results before returning them, so this option has no effect there.
+
 ### Sync API Reference
 
 #### sync::Builder
