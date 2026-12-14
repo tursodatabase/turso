@@ -235,6 +235,14 @@ pub struct ColumnOrigin {
     pub declared_type: Option<String>,
 }
 
+// Only the interval between a returned row and the next step is optional.
+// I/O, busy waits and VM yields still use the same deadline.
+enum RowWait {
+    Count,
+    Exclude,
+    Paused(Duration),
+}
+
 pub struct Statement {
     pub(crate) program: vdbe::Program,
     state: DynBox<vdbe::ProgramState>,
@@ -251,6 +259,7 @@ pub struct Statement {
     /// - `Some(Some(duration))`: override with a query-specific timeout
     /// - `Some(None)`: disable timeout for this execution
     query_timeout_override: Option<Option<Duration>>,
+    row_wait: RowWait,
     /// True once [Self::step] has returned a [Row].
     has_returned_row: bool,
     /// Byte offset in the original SQL string where this statement ends.
@@ -367,6 +376,7 @@ impl Statement {
             busy: false,
             busy_handler_state: None,
             query_timeout_override: None,
+            row_wait: RowWait::Count,
             has_returned_row: false,
             tail_offset,
             stepped: false,
@@ -508,6 +518,13 @@ impl Statement {
         self.query_timeout_override = timeout;
     }
 
+    /// Exclude time between rows for this execution. Reset restores the default.
+    pub fn pause_timeout_between_rows(&mut self) {
+        if matches!(self.row_wait, RowWait::Count) {
+            self.row_wait = RowWait::Exclude;
+        }
+    }
+
     pub fn execution_state(&self) -> ProgramExecutionState {
         self.state.execution_state
     }
@@ -639,6 +656,10 @@ impl Statement {
                 return Ok(result);
             }
         }
+        if let RowWait::Paused(remaining) = self.row_wait {
+            self.state.query_deadline = Some(self.pager.io.current_time_monotonic() + remaining);
+            self.row_wait = RowWait::Exclude;
+        }
         let _limit = crate::vdbe::value::ValueLimit::enter(self.connection.value_limit());
         let res = match self.query_mode {
             QueryMode::Normal => {
@@ -651,7 +672,7 @@ impl Statement {
                     ProgramStep::Row => {
                         self.state.pending_fresh_tx = None;
                         self.busy = true;
-                        self.has_returned_row = true;
+                        self.record_returned_row();
                         return Ok(StepResult::Row);
                     }
                     step => step.into(),
@@ -865,7 +886,7 @@ impl Statement {
         }
 
         if matches!(res, Ok(StepResult::Row)) {
-            self.has_returned_row = true;
+            self.record_returned_row();
         }
 
         if self.counted_as_active_root
@@ -929,6 +950,17 @@ impl Statement {
         // The interpreter chain carries a boxed error to keep per-row returns
         // register-sized; unbox once at the public boundary.
         res.map_err(|err| (*err).into_structured_constraint())
+    }
+
+    #[inline]
+    fn record_returned_row(&mut self) {
+        self.has_returned_row = true;
+        if matches!(self.row_wait, RowWait::Exclude) {
+            if let Some(deadline) = self.state.query_deadline.take() {
+                let now = self.pager.io.current_time_monotonic();
+                self.row_wait = RowWait::Paused(deadline.duration_since(now));
+            }
+        }
     }
 
     #[inline]
@@ -1726,6 +1758,7 @@ impl Statement {
             .n_change
             .store(0, std::sync::atomic::Ordering::Release);
         self.busy = false;
+        self.row_wait = RowWait::Count;
         self.has_returned_row = false;
     }
 
@@ -1905,6 +1938,7 @@ impl Statement {
         self.busy = false;
         self.busy_handler_state = None;
         self.query_timeout_override = None;
+        self.row_wait = RowWait::Count;
         self.has_returned_row = false;
 
         if let Some(err) = reset_error {
