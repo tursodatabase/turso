@@ -651,6 +651,19 @@ pub fn translate_alter_table(
                 LimboError::ParseError(format!("no such column: \"{column_name}\""))
             })?;
 
+            // PostgreSQL can drop the only column of a table, but it refuses
+            // to drop a column that a foreign key references. That refusal
+            // must come before the refusal below.
+            resolver.with_schema(database_id, |schema| {
+                connection.dialect().checks().check_column_removal(
+                    connection,
+                    schema,
+                    namespace.id,
+                    &btree,
+                    dropped_index,
+                )
+            })?;
+
             if btree.columns().len() == 1 {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": no other columns exist"

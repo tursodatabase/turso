@@ -17,7 +17,7 @@ use turso_core::dialect::{
     OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
 };
 use turso_core::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
 };
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::{
@@ -610,6 +610,27 @@ impl DialectChecks for SqliteDialect {
         _namespace: NamespaceId,
         _table: &str,
         _dependents: &[Dependent],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _index: &Index,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _column: usize,
     ) -> Result<()> {
         Ok(())
     }

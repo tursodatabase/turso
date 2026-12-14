@@ -3426,3 +3426,98 @@ fn removal_in_a_read_only_transaction_is_refused_before_its_dependents() {
         conn.execute("ROLLBACK").unwrap();
     }
 }
+
+#[test]
+fn removal_of_what_a_foreign_key_needs_reports_postgres_message_detail_and_hint() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY, code INT UNIQUE, alt INT)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX p_alt_uq ON p (alt)")
+        .unwrap();
+    conn.execute("CREATE TABLE c (code INT REFERENCES p (code), alt INT REFERENCES p (alt))")
+        .unwrap();
+    conn.execute("CREATE TABLE d (code INT, CONSTRAINT zz FOREIGN KEY (code) REFERENCES p (code))")
+        .unwrap();
+
+    let e = exec_err(&conn, "ALTER TABLE p DROP COLUMN code");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop column code of table p because other objects depend on it"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint c_code_fkey on table c depends on column code of table p\n\
+             constraint zz on table d depends on column code of table p"
+        )
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+
+    let e = exec_err(&conn, "DROP INDEX p_alt_uq");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop index p_alt_uq because other objects depend on it"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint c_alt_fkey on table c depends on index p_alt_uq")
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+}
+
+/// A DROP INDEX prepared before a foreign key uses the index compiles again
+/// when it runs. It must refuse, because without the index each later write
+/// to the child table fails with "foreign key mismatch".
+#[test]
+fn index_drop_prepared_before_the_referencing_table_exists_is_rejected() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE p (id INT, code INT)").unwrap();
+    conn.execute("CREATE UNIQUE INDEX p_code_uq ON p (code)")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1, 10)").unwrap();
+    let mut stmt = conn.prepare("DROP INDEX p_code_uq").unwrap();
+    conn.execute("CREATE TABLE c (code INT REFERENCES p (code))")
+        .unwrap();
+
+    let error = stmt.run_ignore_rows().expect_err("DROP INDEX must fail");
+    assert_eq!(error.sqlstate, "2BP01", "{error:?}");
+
+    conn.execute("INSERT INTO c VALUES (10)").unwrap();
+    let e = exec_err(&conn, "INSERT INTO c VALUES (20)");
+    assert_eq!(e.sqlstate, "23503", "{e:?}");
+}
+
+/// tursopg checks a foreign key only with a unique index that has the
+/// referenced columns in the order of the key. DROP INDEX of such an index
+/// succeeds while another one is left, and the key is still checked.
+#[test]
+fn index_drop_keeps_an_index_that_checks_the_foreign_key_in_key_order() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE p (a INT, b INT)").unwrap();
+    conn.execute("CREATE UNIQUE INDEX u1 ON p (b, a)").unwrap();
+    conn.execute("CREATE UNIQUE INDEX u2 ON p (a, b)").unwrap();
+    conn.execute("CREATE UNIQUE INDEX u3 ON p (a, b)").unwrap();
+    conn.execute("CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES p (a, b))")
+        .unwrap();
+
+    conn.execute("DROP INDEX u2").unwrap();
+    let e = exec_err(&conn, "DROP INDEX u3");
+    assert_eq!(e.sqlstate, "0A000", "{e:?}");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint c_x_y_fkey on table c is checked with index u3")
+    );
+
+    conn.execute("INSERT INTO p VALUES (1, 2)").unwrap();
+    conn.execute("INSERT INTO c VALUES (1, 2)").unwrap();
+    let e = exec_err(&conn, "INSERT INTO c VALUES (2, 1)");
+    assert_eq!(e.sqlstate, "23503", "{e:?}");
+}
