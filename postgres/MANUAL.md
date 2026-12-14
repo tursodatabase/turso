@@ -243,6 +243,12 @@ Only the owner of the table or a superuser may drop its policies.
 DROP POLICY own_docs ON docs;
 ```
 
+### `CREATE TYPE` and `CREATE DOMAIN`
+
+Turso derives the OID of each user type from its name. If the OID
+is already in use by another type, the command fails with SQLSTATE
+`0A000`. Choose a different name for the new type.
+
 ### `CREATE FUNCTION` — define a function in SQL
 
 ```sql

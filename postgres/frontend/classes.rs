@@ -1240,6 +1240,19 @@ impl Catalog for PostgresCatalog {
                     crate::attrdefs::emit_dropped_column_defaults(program, ctx.schema, column)?;
                 }
             }
+            CatalogCmd::CreateType(ty) => {
+                // FIXME(pg-catalog): Type names can hash to the same OID.
+                // Remove this check when pg_type stores allocated OIDs for
+                // each type and its array.
+                let oid = crate::catalog::user_type_oid(ty.name);
+                if crate::catalog::custom_type(ctx.schema, oid).is_some() {
+                    return Err(sqlstate_error_with_hint(
+                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        format!("cannot create type because type OID {oid} is already in use"),
+                        "Try creating the enum or domain with a different name.",
+                    ));
+                }
+            }
             CatalogCmd::DropType(ty) => {
                 let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
                     || ty.name.to_string(),
@@ -1252,7 +1265,6 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
             | CatalogCmd::CreateVirtualTable(_)
-            | CatalogCmd::CreateType(_)
             | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
