@@ -3194,6 +3194,95 @@ fn removal_of_referenced_table_reports_postgres_message_detail_and_hint() {
     );
 }
 
+/// A TRUNCATE of several tables changes no schema, so a statement that the
+/// connection prepared before it runs after it without being prepared again.
+#[test]
+fn truncate_of_several_tables_keeps_other_prepared_statements() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id))")
+        .unwrap();
+    let mut count = conn.prepare("SELECT count(*) FROM p").unwrap();
+    count.run_collect_rows().unwrap();
+    count.reset().unwrap();
+
+    conn.execute("TRUNCATE p, c").unwrap();
+
+    let rows = count.run_collect_rows().unwrap();
+    assert_eq!(rows[0][0], Value::from_i64(0));
+    assert_eq!(
+        count.stmt_status(turso_core::StatementStatusCounter::Reprepare),
+        0
+    );
+}
+
+#[test]
+fn truncate_of_several_tables_rolls_back_and_rechecks_when_prepared() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("INSERT INTO c VALUES (1)").unwrap();
+
+    let mut stmt = conn.prepare("TRUNCATE p, c").unwrap();
+    conn.execute("CREATE TABLE extra (pid INT REFERENCES p(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("INSERT INTO extra VALUES (1)").unwrap();
+
+    let e = stmt.run_ignore_rows().unwrap_err();
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(r#"Table "extra" references "p"."#)
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some(r#"Truncate table "extra" at the same time, or use TRUNCATE ... CASCADE."#)
+    );
+
+    for table in ["p", "c", "extra"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(1), "{table} must keep its rows");
+    }
+
+    // Listing all three tables succeeds even with parent first and ON DELETE
+    // CASCADE.
+    conn.execute("TRUNCATE p, c, extra").unwrap();
+
+    for table in ["p", "c", "extra"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(0), "{table} must be empty");
+    }
+
+    for sql in ["TRUNCATE p CASCADE", "TRUNCATE p, c CASCADE"] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "0A000", "{sql}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some("Remove CASCADE, and list the referencing tables in the same TRUNCATE statement."),
+            "{sql}"
+        );
+    }
+
+    assert_eq!(
+        exec_err(&conn, "TRUNCATE p, c RESTART IDENTITY").sqlstate,
+        "0A000"
+    );
+
+    conn.execute("BEGIN TRANSACTION READ ONLY").unwrap();
+    assert_eq!(exec_err(&conn, "TRUNCATE p, c").sqlstate, "25006");
+    conn.execute("ROLLBACK").unwrap();
+}
+
 #[test]
 fn removal_of_tables_in_a_foreign_key_cycle_together_succeeds() {
     let (_io, conn) = pg_connection_with_fk();
@@ -3209,6 +3298,17 @@ fn removal_of_tables_in_a_foreign_key_cycle_together_succeeds() {
         conn.execute("UPDATE a SET bid = 1").unwrap();
     };
     create_cycle(&conn);
+
+    conn.execute("TRUNCATE a, b").unwrap();
+
+    for table in ["a", "b"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows[0][0], Value::from_i64(0), "{table} must be empty");
+    }
 
     conn.execute("DROP TABLE a, b").unwrap();
     create_cycle(&conn);
@@ -3283,6 +3383,7 @@ fn removal_in_a_read_only_transaction_is_refused_before_its_dependents() {
     for sql in [
         "TRUNCATE p",
         "DROP TABLE p",
+        "TRUNCATE p, c",
         "DROP TABLE p, c",
         "TRUNCATE nosuch",
         "DROP TABLE nosuch",

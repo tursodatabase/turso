@@ -380,14 +380,16 @@ impl StorageStatsRead {
 pub enum RemovalScope {
     /// Every object of the namespace, for `DROP SCHEMA ... CASCADE`.
     Namespace(NamespaceId),
-    /// The tables and views of the main database that one `DROP` of several
-    /// relations, or `DROP ... CASCADE`, drops.
+    /// The tables and views of the main database that one `DROP` or
+    /// `TRUNCATE` of several relations, or `DROP ... CASCADE`, drops or
+    /// empties.
     Relations(Arc<[(NamespaceId, Ident)]>),
 }
 
 impl RemovalScope {
     /// Whether the statement removes the table or view `relation` of
-    /// `namespace` with what it owns.
+    /// `namespace`: drops it with what it owns, or for `TRUNCATE` deletes
+    /// all of its rows.
     pub fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
         match self {
             Self::Namespace(removed) => *removed == namespace,
@@ -1914,7 +1916,8 @@ impl Connection {
     /// a caller sets the scope only around the preparing and stepping of the
     /// statements that it removes the objects with, and clears it before the
     /// connection runs any other statement. So no statement prepared with one
-    /// scope runs with another.
+    /// scope runs with another, and a `TRUNCATE` of several tables does not
+    /// make every prepared statement of the connection prepare again.
     pub fn set_removal_scope(&self, scope: Option<RemovalScope>) {
         *self.removal_scope.write() = scope;
     }
