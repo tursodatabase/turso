@@ -338,7 +338,7 @@ fn parse_stored_condition(text: &str) -> Option<(i64, ast::Expr, String)> {
 }
 
 /// `pg_policy.polcmd`: the letter of `command`, as a `"char"` stores it.
-pub(crate) fn command_letter(command: ast::PolicyCommand) -> u8 {
+fn command_letter(command: ast::PolicyCommand) -> u8 {
     match command {
         ast::PolicyCommand::All => b'*',
         ast::PolicyCommand::Select => b'r',
