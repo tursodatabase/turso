@@ -17,7 +17,10 @@ use turso_core::{
     SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
+use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
+
 use crate::catalog_table::Catalog;
+use crate::error::sqlstate_error;
 use crate::oids::{emit_allocate_oid, FIRST_NORMAL_OBJECT_ID};
 
 /// The cursors of one statement's writes to the stored table of a catalog.
@@ -83,6 +86,23 @@ impl CatalogWriter {
             object_oid_column: Some(catalog.object_oid_column()),
             ..writer
         }))
+    }
+
+    /// [`Self::open`] for a statement that needs the table. Fails when the
+    /// database has no such table, which only happens for a database that
+    /// the frontend never opened writable.
+    pub(crate) fn open_existing(
+        program: &mut ProgramBuilder,
+        schema: &Schema,
+        catalog: &Catalog,
+    ) -> Result<Self> {
+        Self::open(program, schema, catalog)?.ok_or_else(|| {
+            sqlstate_error(
+                SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                format!("the database has no {} table", catalog.name()),
+                None,
+            )
+        })
     }
 
     /// Opens the table `table_name` of the frontend in the main database and
