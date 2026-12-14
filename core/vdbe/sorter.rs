@@ -858,7 +858,7 @@ impl SortedChunk {
             None
         });
 
-        let c = Completion::new_read(read_buffer_ref, read_complete);
+        let c = Completion::new_read_boxed(read_buffer_ref, read_complete);
         let offset =
             self.start_offset + self.total_bytes_read.load(atomic::Ordering::SeqCst) as u64;
         let c = start_in_group(group, c, |c| self.file.pread(offset, c))?;
@@ -916,7 +916,7 @@ impl SortedChunk {
             }
         });
 
-        let c = Completion::new_write(write_complete);
+        let c = Completion::new_write_boxed(write_complete);
         let c = self.file.pwrite(self.start_offset, buffer_ref, c)?;
         Ok(c)
     }

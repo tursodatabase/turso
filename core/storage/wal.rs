@@ -7,6 +7,7 @@ use crate::types::IOResultOr;
 use crate::{turso_assert, turso_assert_greater_than, turso_debug_assert};
 use branches::mark_unlikely;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::{smallvec, SmallVec};
 use std::array;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -1401,7 +1402,7 @@ impl WalCoordination for InProcessWalCoordination {
                 frames.push(frame_id);
             }
             None => {
-                frame_cache.insert(page_id, vec![frame_id]);
+                frame_cache.insert(page_id, smallvec![frame_id]);
             }
         }
         shared
@@ -3007,7 +3008,11 @@ pub struct WalSharedRuntime {
     // One difference between SQLite and limbo is that we will never support multi process, meaning
     // we don't need WAL's index file. So we can do stuff like this without shared memory.
     // TODO: this will need refactoring because this is incredible memory inefficient.
-    pub frame_cache: Arc<SpinLock<FxHashMap<u64, Vec<u64>>>>,
+    // Most pages have one frame in the WAL. The list of a page keeps two frames
+    // inline, so such a page needs no allocation for its list. Two frames take
+    // the room of the pointer and the length of a list on the heap, so the
+    // list has the size of a Vec.
+    pub frame_cache: Arc<SpinLock<FxHashMap<u64, SmallVec<[u64; 2]>>>>,
     /// Upper bound on the frame numbers in `frame_cache` for the active WAL
     /// generation. `cache_frame` sets it to the frame that it caches, and
     /// `rollback_cache` lowers it to the rollback target, which can be above
@@ -4016,7 +4021,7 @@ impl Wal for WalFile {
             None
         });
 
-        let c = Completion::new_read(raw_buf, complete);
+        let c = Completion::new_read_boxed(raw_buf, complete);
         start_in_group(group, c, |c| self.coordination.wal_file()?.pread(offset, c))
     }
 
@@ -6375,6 +6380,7 @@ pub mod test {
         Connection, Database, File, IOContext, LimboError, MemoryIO, OpenFlags, PlatformIO, Result,
         SyncMode, WalFileShared, IO,
     };
+    use smallvec::smallvec;
     use std::num::NonZeroUsize;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -7805,9 +7811,9 @@ pub mod test {
             let guard = shared.write();
             guard.runtime.epoch.store(5, Ordering::Release);
             guard.runtime.frame_cache.lock().extend([
-                (1, vec![1, 4, 8]),
-                (2, vec![2, 6]),
-                (3, vec![3]),
+                (1, smallvec![1, 4, 8]),
+                (2, smallvec![2, 6]),
+                (3, smallvec![3]),
             ]);
         }
 
@@ -7855,7 +7861,7 @@ pub mod test {
                 .runtime
                 .frame_cache
                 .lock()
-                .extend([(1, vec![1, 4, 8]), (2, vec![2, 6])]);
+                .extend([(1, smallvec![1, 4, 8]), (2, smallvec![2, 6])]);
         }
 
         coordination.publish_backfill(8);
@@ -7904,7 +7910,7 @@ pub mod test {
         assert_eq!(coordination.iter_latest_frames(0, 5), vec![(7, 2), (9, 4)]);
         assert_eq!(
             shared.read().runtime.frame_cache.lock().get(&7),
-            Some(&vec![2])
+            Some(&smallvec![2])
         );
         assert_eq!(
             shared
@@ -9032,7 +9038,7 @@ pub mod test {
             .load(Ordering::Acquire));
         assert_eq!(
             shared.runtime.frame_cache.lock().get(&7).cloned(),
-            Some(vec![1])
+            Some(smallvec![1])
         );
     }
 
@@ -9123,7 +9129,7 @@ pub mod test {
             .load(Ordering::Acquire));
         assert_eq!(
             shared.runtime.frame_cache.lock().get(&7).cloned(),
-            Some(vec![1])
+            Some(smallvec![1])
         );
     }
 
@@ -9664,7 +9670,7 @@ pub mod test {
             header.salt_2 = 23;
             header.checksum_1 = stale.last_checksum.0;
             header.checksum_2 = stale.last_checksum.1;
-            shared.runtime.frame_cache.lock().insert(7, vec![2]);
+            shared.runtime.frame_cache.lock().insert(7, smallvec![2]);
         }
 
         let (_authority_b, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);
@@ -9734,8 +9740,8 @@ pub mod test {
             header.checksum_1 = authoritative.last_checksum.0;
             header.checksum_2 = authoritative.last_checksum.1;
             let mut frame_cache = shared.runtime.frame_cache.lock();
-            frame_cache.insert(7, vec![2]);
-            frame_cache.insert(9, vec![5]);
+            frame_cache.insert(7, smallvec![2]);
+            frame_cache.insert(9, smallvec![5]);
         }
 
         let (_authority_b, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);
@@ -9813,8 +9819,8 @@ pub mod test {
             header.salt_2 = 23;
             header.checksum_1 = authoritative.last_checksum.0;
             header.checksum_2 = authoritative.last_checksum.1;
-            shared.runtime.frame_cache.lock().insert(7, vec![2]);
-            shared.runtime.frame_cache.lock().insert(9, vec![5]);
+            shared.runtime.frame_cache.lock().insert(7, smallvec![2]);
+            shared.runtime.frame_cache.lock().insert(9, smallvec![5]);
         }
 
         let (authority, coordination_b) = make_test_shm_coordination(&shared_b, &shm_path);

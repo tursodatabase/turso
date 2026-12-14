@@ -78,7 +78,7 @@ fn emit_row_loop_delete(
         let table_ref = plan.table_references.joined_tables().first().unwrap();
         Some(ReturningBufferCtx::open(
             program,
-            &table_ref.table.legacy_name(),
+            &table_ref.table.legacy_name_ref(),
             &plan.result_columns,
             &plan.table_references,
         )?)
@@ -353,7 +353,7 @@ fn emit_clear_btree_delete(
         return Ok(false);
     }
 
-    let table_name = table_ref.table.legacy_name();
+    let table_name = table_ref.table.legacy_name_ref();
     let has_dependent_views = resolver.with_schema(table_ref.namespace.database_id, |schema| {
         !schema
             .get_dependent_materialized_views(table_ref.namespace.id, &table_name)
