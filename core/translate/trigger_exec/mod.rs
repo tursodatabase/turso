@@ -251,6 +251,7 @@ impl TriggerSubprogramContext<'_> {
                 returning,
             } => Box::new(ast::Stmt::Insert {
                 overriding_system_value: false,
+                default_columns: vec![],
                 with: None,
                 // If override_conflict is set (e.g., in UPSERT DO UPDATE context),
                 // use it instead of the command's or_conflict to ensure errors propagate.

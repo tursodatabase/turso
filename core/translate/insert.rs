@@ -255,6 +255,7 @@ pub fn translate_insert(
     on_conflict: Option<ResolveType>,
     tbl_name: QualifiedName,
     columns: Vec<ast::Name>,
+    default_columns: Vec<ast::Name>,
     mut body: InsertBody,
     mut returning: Vec<ResultColumn>,
     with: Option<With>,
@@ -300,7 +301,7 @@ pub fn translate_insert(
         &lowercase_name,
         table.columns(),
         ast::Privilege::Insert,
-        &inserted_columns(&table, &columns, &body),
+        &inserted_columns(&table, &columns, &default_columns, &body),
         &roles::ColumnsRead::default(),
     );
     roles::hide_constraint_values_from_role_without_select(
@@ -2092,14 +2093,22 @@ fn emit_notnulls(
 
 /// The columns of `table` that an INSERT gives a value to, as PostgreSQL
 /// counts them for the INSERT privilege (`insertedCols`): the columns of the
-/// column list `columns`, or else every column that takes a value, in the
-/// order of the table. `INSERT ... DEFAULT VALUES` gives no column a value.
+/// column list, or else every column that takes a value, in the order of the
+/// table. The column list is `columns` and `default_columns`, the columns
+/// that the statement named with the value DEFAULT. `INSERT ... DEFAULT
+/// VALUES` gives no column a value.
 ///
 /// See [written_column] for a name of the column list.
-fn inserted_columns(table: &Table, columns: &[ast::Name], body: &InsertBody) -> Vec<usize> {
-    if !columns.is_empty() {
+fn inserted_columns(
+    table: &Table,
+    columns: &[ast::Name],
+    default_columns: &[ast::Name],
+    body: &InsertBody,
+) -> Vec<usize> {
+    if !columns.is_empty() || !default_columns.is_empty() {
         return columns
             .iter()
+            .chain(default_columns)
             .filter_map(|column| written_column(table, column))
             .collect();
     }

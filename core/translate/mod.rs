@@ -543,6 +543,7 @@ fn translate_statement(
                 body: _body,
                 returning: _returning,
                 overriding_system_value: _overriding_system_value,
+                default_columns: _default_columns,
             } => Some("rows inserted"),
             ast::Stmt::Update(_) => Some("rows updated"),
             ast::Stmt::Delete {
@@ -588,6 +589,7 @@ fn translate_statement(
             body: _body,
             returning: _returning,
             overriding_system_value: _overriding_system_value,
+            default_columns: _default_columns,
         } => translate_insert_statement(stmt, resolver, program, connection, root)?,
         ast::Stmt::Update(_) => {
             translate_update_statement(stmt, resolver, program, connection, root)?
@@ -748,6 +750,7 @@ fn translate_insert_statement(
         body,
         returning,
         overriding_system_value,
+        default_columns,
     } = *stmt
     else {
         unreachable!("translate_insert_statement translates an INSERT")
@@ -757,6 +760,7 @@ fn translate_insert_statement(
         or_conflict,
         tbl_name,
         columns,
+        default_columns,
         body,
         returning,
         with,
@@ -1462,6 +1466,7 @@ mod tests {
             ),
             returning: vec![],
             overriding_system_value: false,
+            default_columns: vec![],
         }
     }
 

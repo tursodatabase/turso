@@ -2509,6 +2509,7 @@ impl PostgreSQLTranslator {
             }
             return Ok(ast::Stmt::Insert {
                 overriding_system_value,
+                default_columns: vec![],
                 with: self.translate_with_clause(&insert.with_clause)?,
                 or_conflict: None,
                 tbl_name,
@@ -2531,6 +2532,7 @@ impl PostgreSQLTranslator {
             }
         };
 
+        let mut default_columns = Vec::new();
         let (body, columns) = if !select_stmt.values_lists.is_empty() {
             if !select_stmt.sort_clause.is_empty()
                 || select_stmt.limit_count.is_some()
@@ -2547,13 +2549,16 @@ impl PostgreSQLTranslator {
             // VALUES clause — compute which columns are DEFAULT in ALL rows.
             let (rows, default_mask) =
                 self.translate_values(&select_stmt.values_lists, has_explicit_columns)?;
-            // Strip columns that use DEFAULT in every row
-            let filtered_columns: Vec<ast::Name> = columns
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| !default_mask.get(*i).copied().unwrap_or(false))
-                .map(|(_, col)| col)
-                .collect();
+            // Strip columns that use DEFAULT in every row. The INSERT still
+            // needs the INSERT privilege on them, as in PostgreSQL.
+            let mut filtered_columns: Vec<ast::Name> = Vec::new();
+            for (i, column) in columns.into_iter().enumerate() {
+                if default_mask.get(i).copied().unwrap_or(false) {
+                    default_columns.push(column);
+                } else {
+                    filtered_columns.push(column);
+                }
+            }
             // If ALL named columns are DEFAULT, use DEFAULT VALUES.
             // But only when the INSERT had explicit column names — an empty
             // column list means "all columns" (positional VALUES), not defaults.
@@ -2594,6 +2599,7 @@ impl PostgreSQLTranslator {
 
         Ok(ast::Stmt::Insert {
             overriding_system_value,
+            default_columns,
             with,
             or_conflict: None,
             tbl_name,

@@ -4446,6 +4446,7 @@ pub mod tests {
             ),
             returning: vec![ast::ResultColumn::Expr(Box::new(id("f")), None)],
             overriding_system_value: false,
+            default_columns: vec![],
         }
     }
 

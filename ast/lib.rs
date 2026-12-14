@@ -364,6 +364,12 @@ pub enum Stmt {
         /// PostgreSQL `OVERRIDING SYSTEM VALUE`: the INSERT may write values to
         /// `GENERATED ALWAYS AS IDENTITY` columns. Not printed in SQL.
         overriding_system_value: bool,
+        /// PostgreSQL: the columns that the statement named and gave the
+        /// value `DEFAULT` in every row. They are not in `columns`, because
+        /// a column that is left out gets its default. As in PostgreSQL, the
+        /// INSERT still needs the INSERT privilege on them. Not printed in
+        /// SQL.
+        default_columns: Vec<Name>,
     },
     /// `PRAGMA`: pragma name, body
     Pragma {
