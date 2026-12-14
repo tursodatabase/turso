@@ -74,6 +74,23 @@ expect @tursopg error {
     DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported
 }
 
+# PostgreSQL drops a foreign key with a column that is among its own
+# columns, also when the key references its own table and the column is in
+# its parent key too. tursopg refuses because of the parent key.
+@compat-gap "syntax:alter-table"
+test fk-drop-column-on-both-sides-of-self-referencing-key {
+    CREATE TABLE s (t int, id int, parent int, PRIMARY KEY (t, id), FOREIGN KEY (t, parent) REFERENCES s (t, id));
+    ALTER TABLE s DROP COLUMN t;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 's'::regclass AND contype IN ('f', 'p');
+}
+expect {
+    0
+}
+@sqlstate 2BP01
+expect @tursopg error {
+    cannot drop column t of table s because other objects depend on it
+}
+
 @compat-gap "syntax:truncate"
 test fk-truncate-referenced-table-cascade {
     CREATE TABLE p (id int PRIMARY KEY);
