@@ -756,6 +756,18 @@ impl ast::TypingContext for BoundNames<'_, '_> {
             Ok(None)
         )
     }
+
+    fn parameter_type(&self, index: std::num::NonZeroU32) -> Option<ast::DialectType> {
+        self.resolver.parameter_types.borrow().get(&index).copied()
+    }
+
+    fn declare_parameter(&self, index: std::num::NonZeroU32, ty: ast::DialectType) {
+        self.resolver
+            .parameter_types
+            .borrow_mut()
+            .entry(index)
+            .or_insert(ty);
+    }
 }
 
 /// What the engine tells the dialect about `tables` while the dialect types or

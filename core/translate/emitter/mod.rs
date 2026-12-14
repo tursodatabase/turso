@@ -156,6 +156,9 @@ pub struct Resolver<'a> {
     pub register_columns: HashMap<usize, RegisterColumn>,
     /// Each planned subquery that gives one row, keyed by its internal ID.
     pub(crate) row_value_subqueries: Rc<SubqueryMap<RowValueSubquery>>,
+    /// The type that the dialect gave to each parameter of the statement, by
+    /// index, at its first typed use.
+    pub(crate) parameter_types: Rc<RefCell<HashMap<std::num::NonZeroU32, crate::ast::DialectType>>>,
     /// The types of the result columns of each planned IN subquery, keyed by its
     /// internal ID.
     pub(crate) in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
@@ -434,6 +437,7 @@ impl<'a> Resolver<'a> {
             query_level: 0,
             register_columns: HashMap::default(),
             row_value_subqueries: Rc::default(),
+            parameter_types: Rc::default(),
             in_subquery_column_types: Rc::default(),
             self_table_scope: RefCell::new(None),
             dqs_dml,
@@ -488,6 +492,7 @@ impl<'a> Resolver<'a> {
             query_level: self.query_level,
             register_columns: HashMap::default(),
             row_value_subqueries: self.row_value_subqueries.fork(),
+            parameter_types: Rc::clone(&self.parameter_types),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
             dqs_dml: self.dqs_dml,
@@ -512,6 +517,7 @@ impl<'a> Resolver<'a> {
             query_level: self.query_level,
             register_columns: self.register_columns.clone(),
             row_value_subqueries: self.row_value_subqueries.fork(),
+            parameter_types: Rc::clone(&self.parameter_types),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
             dqs_dml: self.dqs_dml,

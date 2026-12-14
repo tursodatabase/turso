@@ -158,7 +158,6 @@ expect @tursopg error {
     not supported
 }
 
-@compat-gap "cast:numeric -> money"
 test numeric-casts-to-money {
     CREATE TABLE t (n numeric(10, 2));
     INSERT INTO t VALUES (1.50), (2.25);
@@ -166,10 +165,6 @@ test numeric-casts-to-money {
 }
 expect {
     $1.50
-}
-@sqlstate 0A000
-expect @tursopg error {
-    not supported
 }
 
 @skip-if postgres "median is not a PostgreSQL function"

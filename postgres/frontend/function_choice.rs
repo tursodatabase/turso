@@ -146,6 +146,9 @@ pub(crate) fn choose_function(
     if name == INTERVAL_SUM || name == INTERVAL_AVG {
         return Ok(cast_result("interval"));
     }
+    if let Some(choice) = crate::function_resolution::choose_renamed_aggregate(&name)? {
+        return Ok(choice);
+    }
     let args = args();
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
@@ -156,12 +159,11 @@ pub(crate) fn choose_function(
     if let Some(choice) = crate::function_resolution::choose(&name, &args)? {
         return Ok(choice);
     }
+    if let Some(choice) = crate::function_resolution::choose_aggregate(&name, &args, windowed)? {
+        return Ok(choice);
+    }
     if !procs_named(&name).is_empty() {
         check_arguments_that_never_cast(&name, &args)?;
-    }
-    // `numeric(numeric, int4)` gives a numeric.
-    if name == "numeric" && args.len() == 2 {
-        return Ok(cast_result("numeric"));
     }
     if args.iter().any(|arg| casts_to_text(arg).is_some()) {
         if let Some(choice) = cast_to_text(&name, &args) {

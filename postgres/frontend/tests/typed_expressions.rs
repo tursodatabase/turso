@@ -182,7 +182,7 @@ fn column_and_cast_of_a_type_name_alias_are_typed() {
 #[test]
 fn column_of_a_type_that_tursopg_does_not_have_is_refused() {
     let conn = connect();
-    for ty in ["money", "point", "xml", "bit", "regproc"] {
+    for ty in ["point", "xml", "bit", "regproc"] {
         let error = conn
             .execute(format!("CREATE TABLE u (v {ty})"))
             .unwrap_err()
