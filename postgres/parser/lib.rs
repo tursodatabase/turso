@@ -26,7 +26,7 @@ mod pg_query_error {
     /// An error of pg_query, such as SQL that PostgreSQL's grammar refuses.
     /// It is built only from a `pg_query::Error`, so an error of the
     /// translator cannot take this form and lose its SQLSTATE.
-    #[derive(Debug)]
+    #[derive(Debug, Clone)]
     pub struct PgQueryError(String);
 
     impl From<pg_query::Error> for PgQueryError {
@@ -42,7 +42,7 @@ mod pg_query_error {
     }
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum ParseError {
     /// An error of pg_query, without a SQLSTATE.
     #[error("{0}")]

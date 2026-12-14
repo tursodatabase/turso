@@ -171,3 +171,197 @@ expect error {
 expect @tursopg error {
     LANGUAGE plpgsql is not supported
 }
+
+# PostgreSQL's CREATE FUNCTION checks the body before it looks for an
+# existing function.
+
+test plpgsql-function-with-two-as-items {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$, 'x';
+}
+@sqlstate 42P13
+expect error {
+    only one AS item needed for language "plpgsql"
+}
+
+test plpgsql-function-with-sql-body {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql RETURN 1;
+}
+@sqlstate 42P13
+expect error {
+    inline SQL function body only valid for language SQL
+}
+
+# PostgreSQL looks for an existing function with the same name and argument
+# types before the PL/pgSQL validator checks the function.
+
+test plpgsql-function-with-the-signature-of-an-existing-function {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1 END $$;
+}
+@sqlstate 42723
+expect error {
+    function "f" already exists with same argument types
+}
+
+test replace-function-with-plpgsql-function-of-other-return-type {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN 1 END $$;
+}
+@sqlstate 42P13
+expect error {
+    cannot change return type of existing function
+}
+
+test replace-function-with-plpgsql-function-with-other-parameter-name {
+    CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION f(b int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1 END $$;
+}
+@sqlstate 42P13
+expect error {
+    cannot change name of input parameter "a"
+}
+
+test replace-function-with-plpgsql-function-that-returns-a-set {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION f() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN 1 END $$;
+}
+@sqlstate 42P13
+expect error {
+    cannot change return type of existing function
+}
+
+test replace-function-with-plpgsql-window-function {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1 END $$ WINDOW;
+}
+@sqlstate 42809
+expect error {
+    cannot change routine kind
+}
+
+# PostgreSQL reads a type written with %TYPE before it looks for an existing
+# function. tursopg cannot read one.
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-returning-column-type {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS t.a%TYPE LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+    SELECT f();
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-with-column-type-parameter {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f(x t.a%TYPE) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN x; END $$;
+    SELECT f(1);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# tursopg reads the definition of a function only with input parameters and
+# a result type, so it refuses output parameters before it looks for an
+# existing function.
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-with-out-parameter {
+    CREATE FUNCTION f(OUT a int) LANGUAGE plpgsql AS $$ BEGIN a := 1; END $$;
+    SELECT f();
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-returning-table {
+    CREATE FUNCTION f() RETURNS TABLE (a int) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT 1; END $$;
+    SELECT * FROM f();
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# PostgreSQL looks up the options and checks the parameters when it reads
+# the statement, before it looks for an existing function. tursopg cannot
+# look up these options, check a VARIADIC parameter or compute a default,
+# so it refuses them before it looks.
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-with-unknown-setting-over-an-existing-function {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql SET nosuch_guc = 1 AS $$ BEGIN RETURN 1; END $$;
+}
+@sqlstate 42704
+expect error {
+    unrecognized configuration parameter "nosuch_guc"
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-with-unknown-support-function-over-an-existing-function {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql SUPPORT nosuch_support AS $$ BEGIN RETURN 1; END $$;
+}
+@sqlstate 42883
+expect error {
+    function nosuch_support\(internal\) does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-with-unknown-transform-over-an-existing-function {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql TRANSFORM FOR TYPE int AS $$ BEGIN RETURN 1; END $$;
+}
+@sqlstate 42704
+expect error {
+    transform for type integer language "plpgsql" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test plpgsql-variadic-parameter-that-is-not-an-array-over-an-existing-function {
+    CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f(VARIADIC a int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+test plpgsql-default-with-subquery-over-an-existing-function {
+    CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f(a int DEFAULT (SELECT 1)) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in DEFAULT expression
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function parameter with a DEFAULT is not supported
+}

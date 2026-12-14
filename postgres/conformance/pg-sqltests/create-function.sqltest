@@ -151,6 +151,51 @@ expect @tursopg error {
     a BEGIN ATOMIC function body is not supported
 }
 
+# PostgreSQL analyzes a RETURN or BEGIN ATOMIC body before it looks for an
+# existing function. tursopg cannot analyze such a body, so it refuses it
+# before the look too.
+@compat-gap "syntax:create-function"
+test return-function-body-with-an-unknown-column-over-an-existing-function {
+    CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f(a int) RETURNS int RETURN nosuch;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RETURN function body is not supported
+}
+
+@compat-gap "syntax:create-function"
+test replaced-function-with-a-return-body-of-another-type {
+    CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION f(a int) RETURNS text RETURN nosuch;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RETURN function body is not supported
+}
+
+@compat-gap "syntax:create-function"
+test replaced-function-with-a-begin-atomic-body-and-a-renamed-parameter {
+    CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION f(b int) RETURNS int BEGIN ATOMIC SELECT 1 FROM nosuch; END;
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a BEGIN ATOMIC function body is not supported
+}
+
 test function-without-body {
     CREATE FUNCTION one() RETURNS int LANGUAGE sql;
 }
@@ -1429,6 +1474,110 @@ expect error {
     function "answer" already exists with same argument types
 }
 
+# PostgreSQL's ProcedureCreate looks for an existing function before the
+# validator of the language checks the body.
+test create-function-that-exists-with-a-body-that-errors {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT nosuch';
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+
+test create-function-that-exists-with-a-body-that-does-not-parse {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT FROM WHERE';
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+
+# tursopg refuses these functions after the look, as PostgreSQL's validator
+# would check them.
+test create-function-that-exists-with-two-statements {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1; SELECT 2';
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+
+# PostgreSQL analyzes a RETURN body before it looks for an existing
+# function. tursopg cannot analyze it, so it refuses it before the look,
+# also when the body is valid.
+@compat-gap "syntax:create-function"
+test create-function-that-exists-with-a-return-body {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql RETURN 2;
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RETURN function body is not supported
+}
+
+test create-function-that-exists-with-a-body-with-from {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1 FROM pg_class WHERE false LIMIT 1';
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+
+test create-function-that-exists-with-a-values-body {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'VALUES (2)';
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+
+test create-function-that-exists-with-an-empty-body {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS '';
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+
+test create-function-in-c-that-exists {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE c AS 'nosuchlib', 'nosuchsym';
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+
+test replace-function-with-a-body-that-does-not-parse {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT FROM WHERE';
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "WHERE"
+}
+
+# tursopg cannot read a signature with an OUT parameter, so it does not look
+# for an existing function. It gives the error of the body, as PostgreSQL
+# does when no function has the signature.
+test function-with-an-out-parameter-and-a-body-that-does-not-parse {
+    CREATE FUNCTION f(OUT a int) LANGUAGE sql AS 'SELECT FROM WHERE';
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "WHERE"
+}
+
 test create-or-replace-function-with-another-return-type-errors {
     CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
     CREATE OR REPLACE FUNCTION answer() RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$;
@@ -1436,6 +1585,27 @@ test create-or-replace-function-with-another-return-type-errors {
 @sqlstate 42P13
 expect error {
     cannot change return type of existing function
+}
+
+# tursopg defines no function that returns a set and no window function, so
+# the existing function is neither. PostgreSQL checks the kind of the
+# function before its return type, and both before the body.
+test create-or-replace-function-that-returns-a-set-errors {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION answer() RETURNS SETOF int LANGUAGE sql AS 'SELECT FROM WHERE';
+}
+@sqlstate 42P13
+expect error {
+    cannot change return type of existing function
+}
+
+test create-or-replace-window-function-errors {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION answer() RETURNS SETOF int LANGUAGE sql AS 'SELECT FROM WHERE' WINDOW;
+}
+@sqlstate 42809
+expect error {
+    cannot change routine kind
 }
 
 test create-function-without-language-errors {
@@ -2061,6 +2231,25 @@ expect @tursopg error {
     a dot in the function or schema name of CREATE FUNCTION is not supported
 }
 
+# tursopg defines no function with an uppercase letter or a dot in its name,
+# so the look for an existing function finds none, and the error of the body
+# comes first, as in PostgreSQL.
+test function-name-with-an-uppercase-letter-and-a-body-that-does-not-parse {
+    CREATE FUNCTION "F1"() RETURNS int LANGUAGE sql AS 'selec 1';
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "selec"
+}
+
+test function-name-with-a-dot-and-a-body-that-does-not-parse {
+    CREATE FUNCTION "a.b"() RETURNS int LANGUAGE sql AS 'selec 1';
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "selec"
+}
+
 test call-of-a-name-with-a-dot-does-not-call-a-function-of-a-schema {
     CREATE SCHEMA a;
     CREATE FUNCTION a.b() RETURNS int LANGUAGE sql AS 'SELECT 1';
@@ -2086,6 +2275,14 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     a function with the name and number of parameters of the built-in function hex is not supported
+}
+
+test function-with-the-name-of-a-built-in-function-and-a-body-that-errors {
+    CREATE FUNCTION hex(x int) RETURNS text LANGUAGE sql AS 'SELECT nosuch';
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
 }
 
 test function-with-the-name-and-another-number-of-parameters-of-a-built-in-function {
@@ -3015,6 +3212,24 @@ expect error {
     cannot change name of input parameter "x"
 }
 
+test replace-function-with-another-parameter-name-and-a-body-that-errors {
+    CREATE FUNCTION p(x text) RETURNS text LANGUAGE sql AS 'SELECT x';
+    CREATE OR REPLACE FUNCTION p(y text) RETURNS text LANGUAGE sql AS 'SELECT nosuch';
+}
+@sqlstate 42P13
+expect error {
+    cannot change name of input parameter "x"
+}
+
+test replace-function-with-another-parameter-name-and-a-body-with-from {
+    CREATE FUNCTION p(x text) RETURNS text LANGUAGE sql AS 'SELECT x';
+    CREATE OR REPLACE FUNCTION p(y text) RETURNS text LANGUAGE sql AS 'SELECT y FROM pg_class LIMIT 1';
+}
+@sqlstate 42P13
+expect error {
+    cannot change name of input parameter "x"
+}
+
 test replace-function-can-name-a-parameter-that-had-no-name {
     CREATE FUNCTION p(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
     CREATE OR REPLACE FUNCTION p(y text) RETURNS text LANGUAGE sql AS 'SELECT y';
@@ -3388,6 +3603,18 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     function f already exists with other argument types; two functions of a schema with the same name and number of arguments are not supported
+}
+
+# PostgreSQL accepts a second function with the same name, so it checks the
+# body. tursopg refuses the second function only after the checks of
+# PostgreSQL.
+test function-with-other-argument-types-and-a-body-that-errors {
+    CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION f(a text) RETURNS int LANGUAGE sql AS 'SELECT nosuch';
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
 }
 
 test functions-with-the-same-name-and-another-number-of-parameters {
