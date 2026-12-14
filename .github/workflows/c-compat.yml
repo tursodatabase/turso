@@ -18,6 +18,9 @@ env:
   CARGO_NET_RETRY: 10
   CC_x86_64_pc_windows_msvc: cl.exe
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: ${{ matrix.name }}
