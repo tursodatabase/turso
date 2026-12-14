@@ -434,18 +434,21 @@ fn prepare_first_compound_arm(
     query_destination: &QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Box<SelectPlan>> {
-    prepare_one_select_plan(
-        first_arm,
-        resolver,
-        program,
-        None,
-        vec![],
-        scope,
-        outer_query_refs,
-        query_destination.clone(),
-        connection,
-        false,
-    )
+    // As in PostgreSQL, each arm is a query inside the compound SELECT.
+    resolver.required_permissions.in_query(|| {
+        prepare_one_select_plan(
+            first_arm,
+            resolver,
+            program,
+            None,
+            vec![],
+            scope,
+            outer_query_refs,
+            query_destination.clone(),
+            connection,
+            false,
+        )
+    })
 }
 
 /// Plans a compound SELECT: the plan of its first arm and the compound arms
@@ -475,18 +478,20 @@ fn prepare_compound_select_plan(
     } in compound_arms
     {
         push_compound_arm(&mut left, last, operator);
-        last = prepare_one_select_plan(
-            compound_select,
-            resolver,
-            program,
-            None,
-            vec![],
-            scope,
-            outer_query_refs,
-            query_destination.clone(),
-            connection,
-            false,
-        )?;
+        last = resolver.required_permissions.in_query(|| {
+            prepare_one_select_plan(
+                compound_select,
+                resolver,
+                program,
+                None,
+                vec![],
+                scope,
+                outer_query_refs,
+                query_destination.clone(),
+                connection,
+                false,
+            )
+        })?;
     }
 
     finish_compound_select_plan(

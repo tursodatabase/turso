@@ -165,6 +165,16 @@ pub fn translate(
         )?,
     };
 
+    let required_permissions = resolver.required_permissions.take();
+    if !matches!(query_mode, QueryMode::Normal) {
+        // EXPLAIN does not run the statement, so the statement cannot check
+        // its privileges when it starts. As in PostgreSQL, a role may only
+        // explain a statement that it may run.
+        for relation in &required_permissions {
+            roles::check_relation_permissions(&connection, relation)?;
+        }
+    }
+    program.require_permissions(required_permissions);
     program.epilogue(schema);
 
     build_program(program, &connection, change_cnt_on, input)

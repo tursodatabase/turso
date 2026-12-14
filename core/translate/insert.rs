@@ -5,7 +5,6 @@ use crate::ast::{
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
-use crate::security::permission::Object;
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
@@ -299,14 +298,13 @@ pub fn translate_insert(
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
     let lowercase_name = table.legacy_name_ref();
-    roles::check_write_privileges(
+    roles::require_write_privileges(
         resolver,
-        connection,
         namespace,
         &lowercase_name,
         ast::Privilege::Insert,
         false,
-    )?;
+    );
     roles::hide_constraint_values_from_role_without_select(
         program,
         resolver,
@@ -401,13 +399,7 @@ pub fn translate_insert(
             result_columns.iter().map(|column| &column.expr),
             &returning_subqueries,
         )?;
-    check_upsert_privileges(
-        &table_references,
-        &upsert_actions,
-        reads_columns,
-        resolver,
-        connection,
-    )?;
+    require_upsert_privileges(&table_references, &upsert_actions, reads_columns, resolver);
     let row_checks = row_security::new_row_checks(
         resolver,
         namespace,
@@ -2100,47 +2092,37 @@ fn emit_notnulls(
     Ok(())
 }
 
-/// Checks the privileges an INSERT needs besides INSERT, as in PostgreSQL:
+/// Records the privileges an INSERT needs besides INSERT, as in PostgreSQL:
 /// UPDATE for ON CONFLICT DO UPDATE, and SELECT when `reads_columns` says
 /// that RETURNING reads the table's columns, ON CONFLICT names the columns
 /// that conflict, or DO UPDATE reads the row that conflicts.
-fn check_upsert_privileges(
+fn require_upsert_privileges(
     table_references: &TableReferences,
     upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
     reads_columns: bool,
     resolver: &Resolver,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
+) {
     let updates = upsert_actions
         .iter()
         .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
-    if !updates && !reads_columns {
-        return Ok(());
-    }
     let target = &table_references.joined_tables()[0];
     let name = target.table.legacy_name_ref();
-    let object = || Object::Table(name.to_string());
     if updates {
-        roles::check_privilege(
+        roles::require_privilege_on_target(
             resolver,
-            connection,
             target.namespace,
             &name,
             ast::Privilege::Update,
-            object,
-        )?;
+        );
     }
     if reads_columns {
-        roles::check_privilege(
+        roles::require_privilege_on_target(
             resolver,
-            connection,
             target.namespace,
             &name,
             ast::Privilege::Select,
-            object,
-        )?;
+        );
     }
-    Ok(())
 }
 
 struct BoundInsertResult {
@@ -3744,7 +3726,7 @@ fn translate_virtual_table_insert(
         result_columns.iter().map(|column| &column.expr),
         &returning_subqueries,
     )?;
-    check_upsert_privileges(&table_references, &[], reads_columns, resolver, connection)?;
+    require_upsert_privileges(&table_references, &[], reads_columns, resolver);
 
     let returning_buffer = if result_columns.is_empty() {
         None

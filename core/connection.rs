@@ -3679,7 +3679,8 @@ impl Connection {
     }
 
     /// Statements prepared under the previous role are prepared again, because
-    /// privileges are checked when a statement is prepared.
+    /// a statement is compiled for one role: the checks that run when it is
+    /// prepared, and the row-level security that limits it, are of that role.
     pub fn set_current_role(&self, role: RoleId) {
         *self.current_role.write() = role;
         self.bump_prepare_context_generation();

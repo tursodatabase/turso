@@ -426,6 +426,9 @@ pub struct ProgramBuilder {
     /// `PreparedProgram::has_materialized_views`), so this can't go stale
     /// while the built program runs.
     has_materialized_views: bool,
+    /// The privileges on relations that the statement checks each time it
+    /// starts to run. The epilogue emits an instruction for each of them.
+    required_permissions: Vec<crate::security::permission::RelationPermissions>,
     /// Nesting level of this program: 0 for the program of a statement, and one
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
@@ -1023,6 +1026,7 @@ impl ProgramBuilder {
             next_subquery_eqp_id: 1,
             target_union_type: None,
             has_materialized_views: false,
+            required_permissions: Vec::new(),
             subprogram_depth,
         }
     }
@@ -2640,6 +2644,14 @@ impl ProgramBuilder {
         self.flags.set_rollback(true);
     }
 
+    /// Makes the program check `relations` each time it starts to run.
+    pub(crate) fn require_permissions(
+        &mut self,
+        relations: Vec<crate::security::permission::RelationPermissions>,
+    ) {
+        self.required_permissions = relations;
+    }
+
     /// Clean up and finalize the program, resolving any remaining labels
     /// Note that although these are the final instructions, typically an SQLite
     /// query will jump to the Transaction instruction via init_label.
@@ -2700,6 +2712,15 @@ impl ProgramBuilder {
                         });
                     }
                 }
+            }
+
+            // The checks read the roles and the privileges, so they run
+            // after the transactions start, when the statement sees the
+            // schema that it runs with.
+            for relation in std::mem::take(&mut self.required_permissions) {
+                self.emit_insn(Insn::CheckPermissions {
+                    relation: Box::new(relation),
+                });
             }
 
             if !self.constant_spans.is_empty() {
