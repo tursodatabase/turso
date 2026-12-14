@@ -491,6 +491,12 @@ fn add_aggregate_if_not_exists(
         .iter()
         .all(|a| !exprs_are_equivalent(&a.original_expr, expr))
     {
+        // Most queries have one aggregate, and an Aggregate is large. The
+        // first push to a Vec makes room for 4 entries, so the first
+        // aggregate gets room for itself only, as in SQLite's AggInfo.
+        if aggs.capacity() == 0 {
+            aggs.reserve_exact(1);
+        }
         aggs.push(Aggregate::new(func, args, expr, distinctness, filter_expr));
     }
     Ok(())
