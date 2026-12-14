@@ -647,15 +647,15 @@ pub fn translate_alter_table(
             // Tables always have at least one column.
             turso_assert_ne!(btree.columns().len(), 0);
 
+            let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
+                LimboError::ParseError(format!("no such column: \"{column_name}\""))
+            })?;
+
             if btree.columns().len() == 1 {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": no other columns exist"
                 )));
             }
-
-            let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
-                LimboError::ParseError(format!("no such column: \"{column_name}\""))
-            })?;
 
             // Column cannot be dropped if:
             // The column is a PRIMARY KEY or part of one.
