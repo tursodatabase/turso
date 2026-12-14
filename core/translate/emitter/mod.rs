@@ -161,8 +161,11 @@ pub struct Resolver<'a> {
     /// internal ID.
     pub(crate) in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
     /// Context and metadata for resolving Expr::Column values that use
-    /// [TableInternalId::SELF_TABLE] as a placeholder.
-    self_table_scope: RefCell<Option<SelfTableScope>>,
+    /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
+    /// few expressions set it, for example the keys of expression indexes
+    /// and generated columns, and inline it makes each resolver 120 bytes
+    /// larger.
+    self_table_scope: RefCell<Option<Box<SelfTableScope>>>,
     /// Controls whether unresolved double-quoted identifiers fall back to string
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub dqs_dml: DoubleQuotedDml,
@@ -573,7 +576,7 @@ impl<'a> Resolver<'a> {
 
     /// Runs `f` with `SELF_TABLE` column references referring to `ctx`.
     pub(crate) fn with_self_table<T>(&self, ctx: &SelfTableContext, f: impl FnOnce() -> T) -> T {
-        let scope = SelfTableScope::new(ctx.clone());
+        let scope = Box::new(SelfTableScope::new(ctx.clone()));
         let prev = self.self_table_scope.borrow_mut().replace(scope);
         let result = f();
         *self.self_table_scope.borrow_mut() = prev;
