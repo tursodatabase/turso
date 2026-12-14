@@ -425,27 +425,10 @@ pub(crate) fn check_privilege(
     privilege: ast::Privilege,
     object: impl FnOnce() -> Object,
 ) -> Result<()> {
-    if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
+    if has_privilege(resolver, connection, namespace, name, privilege) {
         return Ok(());
     }
-    let schema = resolver.schema();
-    let role = table_reader(resolver, connection.current_role());
-    if resolver.catalog.dialect.role_is_superuser(schema, role)
-        || resolver
-            .catalog
-            .dialect
-            .role_has_privilege(schema, namespace.id, name, role, privilege)
-    {
-        return Ok(());
-    }
-    let action = match privilege {
-        ast::Privilege::Select => Action::Read,
-        _ => Action::Write,
-    };
-    Err(permission_denied(PermissionDenied::privilege(
-        action,
-        object(),
-    )))
+    Err(privilege_denied(privilege, object()))
 }
 
 /// Checks the privileges that a write to table `name` of `namespace` needs:
@@ -487,18 +470,44 @@ pub(crate) fn hide_constraint_values_from_role_without_select(
     namespace: NamespaceRef,
     name: &str,
 ) {
-    let may_read = check_privilege(
+    if !has_privilege(
         resolver,
         connection,
         namespace,
         name,
         ast::Privilege::Select,
-        || Object::Table(name.to_string()),
-    )
-    .is_ok();
-    if !may_read {
+    ) {
         program.flags.set_hides_constraint_values(true);
     }
+}
+
+/// Whether the role that the statement is compiled for has `privilege` on
+/// relation `name` of `namespace`. Inside a view, the role is the owner of
+/// the view.
+fn has_privilege(
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    namespace: NamespaceRef,
+    name: &str,
+    privilege: ast::Privilege,
+) -> bool {
+    if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
+        return true;
+    }
+    let schema = resolver.schema();
+    let dialect = &resolver.catalog.dialect;
+    let role = table_reader(resolver, connection.current_role());
+    dialect.role_is_superuser(schema, role)
+        || dialect.role_has_privilege(schema, namespace.id, name, role, privilege)
+}
+
+/// The error for a role that lacks `privilege` on `object`.
+fn privilege_denied(privilege: ast::Privilege, object: Object) -> LimboError {
+    let action = match privilege {
+        ast::Privilege::Select => Action::Read,
+        _ => Action::Write,
+    };
+    permission_denied(PermissionDenied::privilege(action, object))
 }
 
 /// Whether any of `exprs` reads a column of table `table`, directly or from
@@ -562,13 +571,18 @@ fn subquery_reads_columns_of(
 /// read, and their rows that row-level security shows its owner. A view
 /// without a known owner is read as `role`.
 pub(crate) fn table_reader(resolver: &Resolver, role: RoleId) -> RoleId {
+    view_owner(resolver).unwrap_or(role)
+}
+
+/// The owner of the view of the main database whose query is being compiled,
+/// when the dialect knows it.
+fn view_owner(resolver: &Resolver) -> Option<RoleId> {
     match resolver.catalog.enclosing_view() {
         Some((view_namespace, view_name)) if view_namespace.database_id == MAIN_DB_ID => resolver
             .catalog
             .dialect
-            .relation_owner(resolver.schema(), view_namespace.id, &view_name)
-            .unwrap_or(role),
-        _ => role,
+            .relation_owner(resolver.schema(), view_namespace.id, &view_name),
+        _ => None,
     }
 }
 
