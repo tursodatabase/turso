@@ -25,6 +25,11 @@ use crate::{
 /// transaction state. Connections are cheaply cloneable; clones share the
 /// same stream. Statements on one connection execute one at a time, in
 /// order (section 4.4 of the protocol specification).
+///
+/// The embedded Rust driver's per-connection byte limits
+/// (`set_sql_limits`) are enforced inside its VM. This driver sends each
+/// statement to a server and has no equivalent server-side setting, so it
+/// does not expose them.
 #[derive(Clone)]
 pub struct Connection {
     session: Arc<Mutex<Session>>,

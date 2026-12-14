@@ -30,6 +30,8 @@ pub enum Error {
     #[error("{0}")]
     Interrupt(String),
     #[error("{0}")]
+    TooBig(String),
+    #[error("{0}")]
     Error(String),
     #[error("{0}")]
     Misuse(String),
@@ -91,6 +93,8 @@ impl From<ProtoError> for Error {
             Error::Busy(e.message)
         } else if code.starts_with("SQLITE_INTERRUPT") {
             Error::Interrupt(e.message)
+        } else if code.starts_with("SQLITE_TOOBIG") {
+            Error::TooBig(e.message)
         } else if code.starts_with("SQLITE_MISUSE") {
             Error::Misuse(e.message)
         } else if code.starts_with("SQLITE_READONLY") {
@@ -140,6 +144,14 @@ mod tests {
         assert!(matches!(
             Error::from(proto_error("SQLITE_CONSTRAINT_UNIQUE")),
             Error::Constraint(_)
+        ));
+    }
+
+    #[test]
+    fn too_big_maps_to_its_own_variant() {
+        assert!(matches!(
+            Error::from(proto_error("SQLITE_TOOBIG")),
+            Error::TooBig(_)
         ));
     }
 

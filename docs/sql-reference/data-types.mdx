@@ -35,6 +35,24 @@ wrote them, Turso reads them as `NULL`, as SQLite does. One NaN bit pattern,
 `0x7ff800545552534f`, is reserved for internal use: do not write it to a
 database file.
 
+## Size limits
+
+The embedded Rust driver lets you set three byte limits on a connection.
+For example, `conn.set_sql_limits(1024, 2048, 8192)?` limits each TEXT or
+BLOB to 1024 bytes, each result row to 2048 bytes, and the packed records
+for one `RETURNING` clause to 8192 bytes. For the row limit, numbers count
+as eight bytes and NULL counts as one byte. The driver returns
+`Error::TooBig` when a limit is exceeded.
+
+Use `usize::MAX` for a limit to restore its default. The engine still
+limits a single string or blob to 1,000,000,000 bytes. These limits do
+not bound the memory used by sorts or the total size of a streamed query.
+
+Turso stores TEXT as UTF-8. A BLOB-to-TEXT conversion replaces each
+invalid UTF-8 byte with U+FFFD, which is three bytes. The limit applies
+to the resulting TEXT, so a BLOB that is below the limit can fail its
+conversion. SQLite keeps the original bytes instead.
+
 ## Type Affinity
 
 When a column is declared with a type name, Turso assigns a **type affinity** to that column. Type affinity is a recommendation for how to store values, not a strict constraint (unless using STRICT tables). Turso uses the same affinity rules as SQLite.

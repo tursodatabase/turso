@@ -99,6 +99,8 @@ pub enum Error {
     #[error("{0}")]
     Interrupt(String),
     #[error("{0}")]
+    TooBig(String),
+    #[error("{0}")]
     Error(String),
     #[error("{0}")]
     Misuse(String),
@@ -149,6 +151,7 @@ impl From<turso_sdk_kit::rsapi::TursoError> for Error {
         match value {
             turso_sdk_kit::rsapi::TursoError::Busy(err) => Error::Busy(err),
             turso_sdk_kit::rsapi::TursoError::BusySnapshot(err) => Error::BusySnapshot(err),
+            turso_sdk_kit::rsapi::TursoError::TooBig(err) => Error::TooBig(err),
             turso_sdk_kit::rsapi::TursoError::Interrupt(err) => Error::Interrupt(err),
             turso_sdk_kit::rsapi::TursoError::Error(err) => Error::Error(err),
             turso_sdk_kit::rsapi::TursoError::Misuse(err) => Error::Misuse(err),
