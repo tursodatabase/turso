@@ -37,6 +37,20 @@ expect error {
     integer overflow
 }
 
+# A filter on an empty prefix would skip the error in the second value.
+test in-key-missing-prefix-with-stats {
+    CREATE TABLE t(a INTEGER, b INTEGER, v TEXT);
+    CREATE INDEX ab ON t(a, b);
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1 VALUES ('t', 'ab', '16000 32 1');
+    ANALYZE sqlite_schema;
+    SELECT count(*) FROM t WHERE a = 0 AND b IN (0, abs(-9223372036854775808));
+}
+expect error {
+    integer overflow
+}
+
 # Arithmetic can produce NULL even when both operands are non-NULL.
 @setup prefix
 test computed-null-prefix {
