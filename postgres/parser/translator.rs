@@ -11881,33 +11881,43 @@ pub fn frontend_stmt(
     Ok(None)
 }
 
-/// A CREATE FUNCTION statement for a function written in SQL.
+/// A CREATE FUNCTION statement for a function in SQL or in PL/pgSQL.
 #[derive(Debug, Clone)]
 pub struct PgCreateFunctionStmt {
     /// The schema the statement names, None when it names none.
     pub schema: Option<String>,
     pub name: String,
     pub or_replace: bool,
-    pub definition: SqlFunctionDefinition,
+    /// Whether the function returns a set (RETURNS SETOF).
+    pub returns_set: bool,
+    /// Whether the function is a window function (WINDOW).
+    pub window: bool,
+    pub definition: FunctionDefinition,
     /// The statement's own text, which is what the frontend stores.
     pub sql: String,
 }
 
-/// What a `CREATE FUNCTION ... LANGUAGE sql` statement defines, apart from
-/// the function's name.
+/// What a CREATE FUNCTION statement defines, apart from the function's
+/// name.
 #[derive(Debug, Clone)]
-pub struct SqlFunctionDefinition {
+pub struct FunctionDefinition {
     pub parameters: Vec<SqlFunctionParameter>,
     /// The return type as PostgreSQL names it, such as `uuid` or `int4`.
     pub return_type: String,
     /// The modifiers written after the return type.
     pub return_type_modifiers: Vec<i64>,
     pub volatility: FunctionVolatility,
-    /// The body as written, PostgreSQL's `pg_proc.prosrc`.
+    /// The body as written, PostgreSQL's `pg_proc.prosrc`. Empty when
+    /// CREATE FUNCTION refuses the function before it reads the body.
     pub source: String,
-    /// The expression that the body selects, cast to the return type. A
-    /// parameter is in it as written: `$1` as a variable, a name as a column.
-    pub body: ast::Expr,
+    /// The expression that the body selects, cast to the return type, or
+    /// the error that comes after PostgreSQL looks for an existing function
+    /// with the same name and argument types: an error of the validator of
+    /// the function's language, or a feature that tursopg does not support.
+    /// Only the CREATE FUNCTION statement of a user has an error. A
+    /// parameter is in the expression as written: `$1` as a variable, a name
+    /// as a column.
+    pub body: Result<ast::Expr, ParseError>,
     pub hints: FunctionPlannerHints,
     /// The name and number of arguments of each call that the body writes
     /// with the schema pg_catalog, as
@@ -11974,10 +11984,13 @@ impl FunctionVolatility {
 }
 
 /// The CREATE FUNCTION statement of `parse_result`, whose text is `sql`, or
-/// None if the statement is another kind. Errors for a function that
-/// tursopg cannot define: only a function in the SQL language, whose body
-/// is one SELECT of one expression without FROM, can be inlined where it is
-/// called.
+/// None if the statement is another kind. Gives the errors that come before
+/// PostgreSQL looks for an existing function with the same name and
+/// argument types. The error that comes after the look is in
+/// [`FunctionDefinition::body`], or is the error of a function whose name
+/// tursopg does not support. tursopg defines only a function in the SQL
+/// language whose body is one SELECT of one expression without FROM, which
+/// it inlines where the function is called.
 pub fn try_extract_create_function(
     sql: &str,
     parse_result: &ParseResult,
@@ -11986,7 +11999,7 @@ pub fn try_extract_create_function(
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
         return Ok(None);
     };
-    crate::create_function::check_create_function(create)?;
+    let refusal = crate::create_function::check_create_function(create)?;
     let (schema, name) = match extract_key_columns(&create.funcname)?.as_slice() {
         [name] => (None, name.clone()),
         [schema, name] => (Some(schema.clone()), name.clone()),
@@ -11998,29 +12011,41 @@ pub fn try_extract_create_function(
     // schema of a function is looked up by its name as written, where the
     // schema of a table is found without regard to case, so a schema name
     // with an uppercase letter would not be found.
-    if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+    let unsupported_name = if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
         || schema
             .as_deref()
             .is_some_and(|schema| schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR))
     {
-        return Err(ParseError::not_supported(
-            "a dot in the function or schema name of CREATE FUNCTION",
-        ));
-    }
-    if schema
+        Some("a dot in the function or schema name of CREATE FUNCTION")
+    } else if schema
         .iter()
         .chain([&name])
         .any(|name| name.bytes().any(|b| b.is_ascii_uppercase()))
     {
-        return Err(ParseError::not_supported(
-            "an uppercase letter in the function or schema name of CREATE FUNCTION",
-        ));
+        Some("an uppercase letter in the function or schema name of CREATE FUNCTION")
+    } else {
+        None
+    };
+    // tursopg defines no function with such a name, so PostgreSQL's look for
+    // an existing function finds none, and the error that comes after the
+    // look comes first.
+    if let Some(feature) = unsupported_name {
+        return Err(refusal.unwrap_or_else(|| ParseError::not_supported(feature)));
     }
-    let definition = sql_function_definition(create)?;
+    let definition = function_definition(create, refusal)?;
+    let window = create.options.iter().any(|option| {
+        matches!(
+            &option.node,
+            Some(pg_query::protobuf::node::Node::DefElem(def))
+                if def.defname == "window" && extract_def_elem_bool(def)
+        )
+    });
     Ok(Some(PgCreateFunctionStmt {
         schema,
         name,
         or_replace: create.replace,
+        returns_set: create.return_type.as_ref().is_some_and(|t| t.setof),
+        window,
         definition,
         sql: sql.trim().trim_end_matches(';').trim_end().to_string(),
     }))
@@ -12030,9 +12055,7 @@ pub fn try_extract_create_function(
 /// defines, without its schema, and what the statement defines. The
 /// frontend stores the statement's text and reads the definition back from
 /// it.
-pub fn parse_sql_function_definition(
-    sql: &str,
-) -> Result<(String, SqlFunctionDefinition), ParseError> {
+pub fn parse_function_definition(sql: &str) -> Result<(String, FunctionDefinition), ParseError> {
     let parse_result = crate::parse(sql)?;
     let nodes = parse_result.protobuf.nodes();
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
@@ -12043,16 +12066,28 @@ pub fn parse_sql_function_definition(
     let name = extract_key_columns(&create.funcname)?
         .pop()
         .ok_or_else(|| ParseError::internal_error("a function without a name"))?;
-    Ok((name, sql_function_definition(create)?))
+    let definition = function_definition(create, None)?;
+    // CREATE FUNCTION stores a function only when its body translates.
+    let body = definition.body?;
+    Ok((
+        name,
+        FunctionDefinition {
+            body: Ok(body),
+            ..definition
+        },
+    ))
 }
 
-/// What `create` defines. Gives an internal error for a part of the
-/// statement that it cannot read. For the statement of a user,
+/// What `create` defines. The body is the error `refusal` if CREATE
+/// FUNCTION refuses the function, or else the translation of the body or
+/// its error. Gives an internal error for a part of the statement that it
+/// cannot read. For the statement of a user,
 /// [`crate::create_function::check_create_function`] reports such a part
-/// first, with the error of PostgreSQL.
-fn sql_function_definition(
+/// first, with the error of PostgreSQL, or gives the refusal.
+fn function_definition(
     create: &pg_query::protobuf::CreateFunctionStmt,
-) -> Result<SqlFunctionDefinition, ParseError> {
+    refusal: Option<ParseError>,
+) -> Result<FunctionDefinition, ParseError> {
     use pg_query::protobuf::node::Node;
 
     let parameters = create
@@ -12077,7 +12112,7 @@ fn sql_function_definition(
         ..return_type.clone()
     };
     let return_type_name = written_type_name(return_type)?;
-    let mut source = None;
+    let mut as_clause = None;
     let mut volatility = FunctionVolatility::Volatile;
     let mut hints = FunctionPlannerHints::default();
     for option in &create.options {
@@ -12085,7 +12120,7 @@ fn sql_function_definition(
             continue;
         };
         match option.defname.as_str() {
-            "as" => source = Some(function_source(option)?),
+            "as" => as_clause = Some(option),
             "volatility" => {
                 volatility = match def_elem_string_val(option).as_deref() {
                     Some("immutable") => FunctionVolatility::Immutable,
@@ -12117,10 +12152,21 @@ fn sql_function_definition(
             _ => {}
         }
     }
-    let source = source.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
     let translator = PostgreSQLTranslator::new();
-    let body = translator.translate_function_body(&source, return_type)?;
-    Ok(SqlFunctionDefinition {
+    let (source, body) = match refusal {
+        Some(error) => (String::new(), Err(error)),
+        None => {
+            let as_clause =
+                as_clause.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
+            let source = function_source(as_clause)?;
+            // PostgreSQL's validator of SQL functions analyzes the body
+            // after ProcedureCreate looks for an existing function, so the
+            // error of the body waits for the look too.
+            let body = translator.translate_function_body(&source, return_type);
+            (source, body)
+        }
+    };
+    Ok(FunctionDefinition {
         parameters,
         return_type: return_type_name,
         return_type_modifiers,

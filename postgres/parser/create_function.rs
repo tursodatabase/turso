@@ -21,14 +21,20 @@ use pg_query::protobuf::{
 use pg_query::NodeEnum;
 use std::collections::HashMap;
 
-/// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
-/// the error for the first feature that tursopg does not support. Ok when
-/// tursopg can define the function of `stmt`.
 /// The largest number of parameters of a function, which PostgreSQL has as
 /// the build constant FUNC_MAX_ARGS.
 const FUNC_MAX_ARGS: usize = 100;
 
-pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), ParseError> {
+/// Raises the errors of PostgreSQL that come before PostgreSQL looks for an
+/// existing function with the same name and argument types, in the order
+/// PostgreSQL raises them. Gives the error that comes after the look: the
+/// error of the validator of the function's language, or else the error for
+/// the first feature that tursopg does not support. The frontend looks for
+/// the function first. Ok(None) when tursopg can define the function of
+/// `stmt`.
+pub(crate) fn check_create_function(
+    stmt: &CreateFunctionStmt,
+) -> Result<Option<ParseError>, ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
     }
@@ -60,7 +66,69 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
             format!("functions cannot have more than {FUNC_MAX_ARGS} arguments"),
         ));
     }
-    let body = function_body(&options, stmt, is_sql)?;
+    let body = function_body(&options, stmt, &language)?;
+    // PostgreSQL looks up these options before it looks for an existing
+    // function, and tursopg cannot look them up.
+    check_lookup_options(&stmt.options)?;
+    if language == "plpgsql" {
+        // PostgreSQL reads the signature before it looks for an existing
+        // function, so tursopg refuses what it cannot read before it looks.
+        check_signature_features(&parameters, &parameter_types, result_type.as_ref())?;
+        // PostgreSQL's ProcedureCreate looks for an existing function before
+        // the validator of the language checks the function.
+        return Ok(Some(ParseError::not_supported("LANGUAGE plpgsql")));
+    }
+    // PostgreSQL parses and analyzes a RETURN or BEGIN ATOMIC body before it
+    // looks for an existing function (interpret_AS_clause). tursopg cannot
+    // analyze such a body, so it refuses it before it looks.
+    match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
+        Some(Node::ReturnStmt(_)) => {
+            return Err(ParseError::not_supported("a RETURN function body"))
+        }
+        Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
+        None => {}
+    }
+    let signature = check_signature_features(&parameters, &parameter_types, result_type.as_ref());
+    // tursopg cannot read a signature with the parts that
+    // check_signature_features refuses, so it cannot look for an existing
+    // function with that signature.
+    let can_look = signature.is_ok();
+    let refusal = check_sql_function(
+        stmt,
+        &options,
+        &language,
+        body,
+        &parameters,
+        &parameter_types,
+        result_type.as_ref(),
+        signature,
+    )
+    .err();
+    match refusal {
+        Some(error) if !can_look => Err(error),
+        // PostgreSQL's validator of SQL functions parses the body after
+        // ProcedureCreate looks for an existing function.
+        refusal => Ok(refusal),
+    }
+}
+
+/// Raises the errors of PostgreSQL's validator of SQL functions for the
+/// function of `stmt`, written in `language` with the AS clause `body`, then
+/// the error for the first feature that tursopg does not support.
+/// `signature` is the result of [`check_signature_features`] for the
+/// function.
+#[expect(clippy::too_many_arguments)]
+fn check_sql_function(
+    stmt: &CreateFunctionStmt,
+    options: &HashMap<&str, &DefElem>,
+    language: &str,
+    body: Option<&str>,
+    parameters: &[&FunctionParameter],
+    parameter_types: &[TypeClass],
+    result_type: Option<&TypeClass>,
+    signature: Result<(), ParseError>,
+) -> Result<(), ParseError> {
+    let is_sql = language == "sql";
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
         _ => None,
@@ -70,26 +138,17 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     if !is_sql {
         return Err(ParseError::not_supported(format!("LANGUAGE {language}")));
     }
-    match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
-        Some(Node::ReturnStmt(_)) => {
-            return Err(ParseError::not_supported("a RETURN function body"))
-        }
-        Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
-        None => {}
-    }
-    if options.contains_key("transform") {
-        return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
-    }
     if options.contains_key("window") {
         return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
     }
     if let Some(statements) = &body_statements {
         check_body_statements(statements)?;
     }
-    for (parameter, class) in parameters.iter().zip(&parameter_types) {
-        check_parameter_features(parameter, class)?;
+    signature?;
+    for class in parameter_types {
+        check_parameter_features(class)?;
     }
-    if let Some(class) = &result_type {
+    if let Some(class) = result_type {
         check_result_features(stmt, class)?;
     }
     check_option_features(&stmt.options, !parameters.is_empty())
@@ -297,11 +356,11 @@ fn is_output(mode: FunctionParameterMode) -> bool {
 }
 
 /// The text of the function body, or PostgreSQL's error for a function
-/// without a body or with two.
+/// without a body or with two, as PostgreSQL's interpret_AS_clause gives it.
 fn function_body<'a>(
     options: &HashMap<&str, &'a DefElem>,
     stmt: &CreateFunctionStmt,
-    is_sql: bool,
+    language: &str,
 ) -> Result<Option<&'a str>, ParseError> {
     let invalid = |message: &str| {
         ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message.to_string())
@@ -309,6 +368,11 @@ fn function_body<'a>(
     let Some(as_item) = options.get("as") else {
         if stmt.sql_body.is_none() {
             return Err(invalid("no function body specified"));
+        }
+        if language != "sql" {
+            return Err(invalid(
+                "inline SQL function body only valid for language SQL",
+            ));
         }
         return Ok(None);
     };
@@ -320,10 +384,15 @@ fn function_body<'a>(
             "AS requires a function body".to_string(),
         ));
     };
+    // A function in C can name the file and the symbol of its code.
     let body = match items.items.as_slice() {
         [item] => item,
-        [item, _] if !is_sql => item,
-        _ => return Err(invalid("only one AS item needed for language \"sql\"")),
+        [item, _] if language == "c" => item,
+        _ => {
+            return Err(invalid(&format!(
+                "only one AS item needed for language \"{language}\""
+            )))
+        }
     };
     match &body.node {
         Some(Node::String(body)) => Ok(Some(&body.sval)),
@@ -416,32 +485,51 @@ fn check_parameter_name(
     Ok(())
 }
 
-fn check_parameter_features(
-    parameter: &FunctionParameter,
-    class: &TypeClass,
+/// Refuses the parts of the signature of a function that tursopg cannot read
+/// as PostgreSQL does before it looks for an existing function: a parameter
+/// that is not an input parameter, a VARIADIC parameter, a DEFAULT, which
+/// PostgreSQL computes, and a type written with %TYPE.
+fn check_signature_features(
+    parameters: &[&FunctionParameter],
+    parameter_types: &[TypeClass],
+    result_type: Option<&TypeClass>,
 ) -> Result<(), ParseError> {
-    match parameter.mode() {
-        FunctionParameterMode::FuncParamOut => {
-            return Err(ParseError::not_supported("an OUT parameter"))
+    for (parameter, class) in parameters.iter().zip(parameter_types) {
+        match parameter.mode() {
+            FunctionParameterMode::FuncParamOut => {
+                return Err(ParseError::not_supported("an OUT parameter"))
+            }
+            FunctionParameterMode::FuncParamInout => {
+                return Err(ParseError::not_supported("an INOUT parameter"))
+            }
+            FunctionParameterMode::FuncParamTable => {
+                return Err(ParseError::not_supported("RETURNS TABLE"))
+            }
+            FunctionParameterMode::FuncParamVariadic => {
+                return Err(ParseError::not_supported("a VARIADIC parameter"))
+            }
+            FunctionParameterMode::FuncParamIn
+            | FunctionParameterMode::FuncParamDefault
+            | FunctionParameterMode::Undefined => {}
         }
-        FunctionParameterMode::FuncParamInout => {
-            return Err(ParseError::not_supported("an INOUT parameter"))
+        if parameter.defexpr.is_some() {
+            return Err(ParseError::not_supported(
+                "a function parameter with a DEFAULT",
+            ));
         }
-        FunctionParameterMode::FuncParamVariadic => {
-            return Err(ParseError::not_supported("a VARIADIC parameter"))
+        if *class == TypeClass::ColumnType {
+            return Err(ParseError::not_supported(
+                "%TYPE in a function parameter type",
+            ));
         }
-        FunctionParameterMode::FuncParamTable => {
-            return Err(ParseError::not_supported("RETURNS TABLE"))
-        }
-        FunctionParameterMode::FuncParamIn
-        | FunctionParameterMode::FuncParamDefault
-        | FunctionParameterMode::Undefined => {}
     }
-    if parameter.defexpr.is_some() {
-        return Err(ParseError::not_supported(
-            "a function parameter with a DEFAULT",
-        ));
+    if result_type == Some(&TypeClass::ColumnType) {
+        return Err(ParseError::not_supported("%TYPE in a function result type"));
     }
+    Ok(())
+}
+
+fn check_parameter_features(class: &TypeClass) -> Result<(), ParseError> {
     match class {
         TypeClass::Base => Ok(()),
         TypeClass::Polymorphic(name) => Err(ParseError::not_supported(format!(
@@ -450,9 +538,7 @@ fn check_parameter_features(
         TypeClass::Array(name) => Err(ParseError::not_supported(format!(
             "a function parameter of array type {name}"
         ))),
-        TypeClass::ColumnType => Err(ParseError::not_supported(
-            "%TYPE in a function parameter type",
-        )),
+        TypeClass::ColumnType => unreachable!("check_signature_features rejects %TYPE"),
         TypeClass::Pseudo(_) | TypeClass::NotBuiltIn { .. } => {
             unreachable!("{class:?} is rejected with the error of PostgreSQL")
         }
@@ -469,7 +555,7 @@ fn check_result_features(stmt: &CreateFunctionStmt, class: &TypeClass) -> Result
         TypeClass::Array(name) => Err(ParseError::not_supported(format!(
             "a function result of array type {name}"
         ))),
-        TypeClass::ColumnType => Err(ParseError::not_supported("%TYPE in a function result type")),
+        TypeClass::ColumnType => unreachable!("check_signature_features rejects %TYPE"),
         // A polymorphic result needs a polymorphic parameter, which is
         // rejected first.
         TypeClass::Polymorphic(_) | TypeClass::NotBuiltIn { .. } => {
@@ -496,16 +582,33 @@ fn check_option_features(
             "security" if bool_value(def) => "SECURITY DEFINER".to_string(),
             "security" => continue,
             "rows" => unreachable!("ROWS needs SETOF, which is rejected first"),
-            "support" => "SUPPORT".to_string(),
+            other => unreachable!("option {other} is rejected before the other options"),
+        };
+        return Err(ParseError::not_supported(format!(
+            "{clause} in CREATE FUNCTION"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses the options that PostgreSQL looks up when it reads the statement,
+/// before it looks for an existing function, because tursopg cannot look
+/// them up: SUPPORT names a function, SET a setting and TRANSFORM a
+/// transform.
+fn check_lookup_options(options: &[pg_query::protobuf::Node]) -> Result<(), ParseError> {
+    for def in def_elems(options)? {
+        let clause = match def.defname.as_str() {
+            "support" => "SUPPORT",
+            "transform" => "TRANSFORM",
             "set" => match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
                 Some(Node::VariableSetStmt(set))
                     if set.kind() == VariableSetKind::VarSetCurrent =>
                 {
-                    "SET FROM CURRENT".to_string()
+                    "SET FROM CURRENT"
                 }
-                _ => "SET".to_string(),
+                _ => "SET",
             },
-            other => unreachable!("option {other} is rejected before the other options"),
+            _ => continue,
         };
         return Err(ParseError::not_supported(format!(
             "{clause} in CREATE FUNCTION"

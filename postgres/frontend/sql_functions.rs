@@ -30,11 +30,12 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
     SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_UNDEFINED_COLUMN,
     SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
-    parse_sql_function_definition, qualified_function_name, split_function_name,
+    parse_function_definition, qualified_function_name, split_function_name, FunctionDefinition,
     FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
-    PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
+    PgFunctionTarget, SqlFunctionParameter,
 };
 
 use crate::error::{not_supported, sqlstate_error};
@@ -460,78 +461,36 @@ pub(crate) fn create_statement(
     stmt: &PgCreateFunctionStmt,
 ) -> turso_core::Result<ast::Stmt> {
     let (schema_name, namespace) = creation_namespace(conn, stmt.schema.as_deref())?;
-    check_catalog_qualified_calls(conn, &stmt.definition.catalog_qualified_calls)?;
-    let definition = Definition::new(stmt.definition.clone())?;
-    check_name_is_not_built_in(conn, &stmt.name, definition.parameters.len())?;
-    definition.check_body_compiles(conn)?;
-
-    let argument_count = definition.parameters.len();
+    let argument_count = stmt.definition.parameters.len();
     let schema = conn.current_schema();
     let existing = schema_state::schema_state(&schema)
         .and_then(|state| state.functions.get(namespace, &stmt.name, argument_count));
-    if let Some(existing) = existing {
-        let existing_definition = existing.definition()?;
-        let same_argument_types = existing_definition
-            .parameters
-            .iter()
-            .map(|parameter| &parameter.type_name)
-            .eq(definition.parameters.iter().map(|p| &p.type_name));
-        if !same_argument_types {
-            return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "function {} already exists with other argument types; \
-                     two functions of a schema with the same name and number of arguments \
-                     are not supported",
-                    stmt.name
-                ),
-                None,
-            ));
-        }
-        if !stmt.or_replace {
-            return Err(sqlstate_error(
-                SQLSTATE_DUPLICATE_FUNCTION,
-                format!(
-                    "function \"{}\" already exists with same argument types",
-                    stmt.name
-                ),
-                None,
-            ));
-        }
-        // As in PostgreSQL's ProcedureCreate, only an owner may replace the
-        // function, and that comes before the checks of the new definition.
-        check_owner(conn, &schema, existing)?;
-        if existing_definition.return_type != definition.return_type {
-            return Err(crate::error::sqlstate_error_with_hint(
-                SQLSTATE_INVALID_FUNCTION_DEFINITION,
-                "cannot change return type of existing function",
-                format!(
-                    "Use DROP FUNCTION {} first.",
-                    existing.signature(conn, &schema)?
-                ),
-            ));
-        }
-        // PostgreSQL's ProcedureCreate refuses to rename a parameter that
-        // has a name, because a call can name the parameter.
-        for (position, old) in existing_definition.parameters.iter().enumerate() {
-            let Some(old_name) = &old.name else {
-                continue;
-            };
-            let new_name = definition
-                .parameters
-                .get(position)
-                .and_then(|parameter| parameter.name.as_ref());
-            if new_name != Some(old_name) {
-                return Err(crate::error::sqlstate_error_with_hint(
-                    SQLSTATE_INVALID_FUNCTION_DEFINITION,
-                    format!("cannot change name of input parameter \"{old_name}\""),
-                    format!(
-                        "Use DROP FUNCTION {} first.",
-                        existing.signature(conn, &schema)?
-                    ),
-                ));
-            }
-        }
+    // PostgreSQL's ProcedureCreate looks for an existing function before the
+    // validator of the language checks the function and its body.
+    let overloads_existing = match existing {
+        Some(existing) => check_existing_function(conn, &schema, stmt, existing)?,
+        None => false,
+    };
+    if let Err(error) = &stmt.definition.body {
+        return Err(crate::session::translation_error(conn, error.clone()));
+    }
+    check_catalog_qualified_calls(conn, &stmt.definition.catalog_qualified_calls)?;
+    let definition = Definition::new(stmt.definition.clone())?;
+    definition.check_body_compiles(conn)?;
+
+    // PostgreSQL accepts the statement from here on.
+    check_name_is_not_built_in(conn, &stmt.name, argument_count)?;
+    if overloads_existing {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "function {} already exists with other argument types; \
+                 two functions of a schema with the same name and number of arguments \
+                 are not supported",
+                stmt.name
+            ),
+            None,
+        ));
     }
     let body = Box::new(definition.body.clone());
     crate::session::session_state(conn)?.keep_created_function(&stmt.sql, definition);
@@ -544,6 +503,84 @@ pub(crate) fn create_statement(
     })
 }
 
+/// Raises the errors of PostgreSQL's ProcedureCreate for `existing`, the
+/// function of `schema` with the name and number of arguments of `stmt`,
+/// when it also has the argument types of `stmt`. Returns whether
+/// `existing` has other argument types. Then PostgreSQL defines a second
+/// function with the same name, which tursopg does not support.
+fn check_existing_function(
+    conn: &Connection,
+    schema: &Schema,
+    stmt: &PgCreateFunctionStmt,
+    existing: &SqlFunction,
+) -> turso_core::Result<bool> {
+    let parameters = &stmt.definition.parameters;
+    let existing_definition = existing.definition()?;
+    let same_argument_types = existing_definition
+        .parameters
+        .iter()
+        .map(|parameter| &parameter.type_name)
+        .eq(parameters.iter().map(|p| &p.type_name));
+    if !same_argument_types {
+        return Ok(true);
+    }
+    if !stmt.or_replace {
+        return Err(sqlstate_error(
+            SQLSTATE_DUPLICATE_FUNCTION,
+            format!(
+                "function \"{}\" already exists with same argument types",
+                stmt.name
+            ),
+            None,
+        ));
+    }
+    // As in PostgreSQL's ProcedureCreate, only an owner may replace the
+    // function, and that comes before the checks of the new definition.
+    check_owner(conn, schema, existing)?;
+    // tursopg defines no window function and no function that returns a
+    // set, so the existing function is a plain function that returns one
+    // value. PostgreSQL checks the kind of the function before its return
+    // type.
+    if stmt.window {
+        return Err(sqlstate_error(
+            SQLSTATE_WRONG_OBJECT_TYPE,
+            "cannot change routine kind",
+            Some(format!("\"{}\" is a function.", stmt.name)),
+        ));
+    }
+    if stmt.returns_set || existing_definition.return_type != stmt.definition.return_type {
+        return Err(crate::error::sqlstate_error_with_hint(
+            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            "cannot change return type of existing function",
+            format!(
+                "Use DROP FUNCTION {} first.",
+                existing.signature(conn, schema)?
+            ),
+        ));
+    }
+    // PostgreSQL's ProcedureCreate refuses to rename a parameter that
+    // has a name, because a call can name the parameter.
+    for (position, old) in existing_definition.parameters.iter().enumerate() {
+        let Some(old_name) = &old.name else {
+            continue;
+        };
+        let new_name = parameters
+            .get(position)
+            .and_then(|parameter| parameter.name.as_ref());
+        if new_name != Some(old_name) {
+            return Err(crate::error::sqlstate_error_with_hint(
+                SQLSTATE_INVALID_FUNCTION_DEFINITION,
+                format!("cannot change name of input parameter \"{old_name}\""),
+                format!(
+                    "Use DROP FUNCTION {} first.",
+                    existing.signature(conn, schema)?
+                ),
+            ));
+        }
+    }
+    Ok(false)
+}
+
 /// What the CREATE FUNCTION statement with the text `sql` defines.
 /// [`create_statement`] kept it when it translated the statement. A
 /// statement that did not come from there is parsed.
@@ -554,7 +591,7 @@ pub(crate) fn created_definition(conn: &Connection, sql: &str) -> turso_core::Re
     {
         return Ok(definition);
     }
-    let (_, parsed) = parse_sql_function_definition(sql)
+    let (_, parsed) = parse_function_definition(sql)
         .map_err(|error| LimboError::ParseError(error.to_string()))?;
     Definition::new(parsed)
 }
@@ -1073,7 +1110,7 @@ impl SqlFunction {
         argument_count: usize,
         sql: &str,
     ) -> Self {
-        let definition = parse_sql_function_definition(sql)
+        let definition = parse_function_definition(sql)
             .map_err(|error| {
                 LimboError::Corrupt(format!(
                     "the stored definition of function {name} cannot be read: {error}"
@@ -1191,17 +1228,22 @@ impl SqlFunction {
 impl Definition {
     /// Checks the definition that a CREATE FUNCTION statement gives and
     /// numbers the parameters that the body reads by name.
-    fn new(parsed: SqlFunctionDefinition) -> turso_core::Result<Self> {
-        let SqlFunctionDefinition {
+    fn new(parsed: FunctionDefinition) -> turso_core::Result<Self> {
+        let FunctionDefinition {
             parameters,
             return_type,
             return_type_modifiers: _,
             volatility,
             source,
-            mut body,
+            body,
             hints,
             catalog_qualified_calls: _,
         } = parsed;
+        let Ok(mut body) = body else {
+            unreachable!(
+                "create_statement gives the error of the body before it defines the function"
+            )
+        };
         // The body reads a parameter as its argument cast to the type of
         // the parameter.
         // FIXME(pg-catalog): The cast is where the body reads the parameter, so an argument for a parameter that the body does not read is not checked against the type of the parameter: `f('abc')` for an int parameter that the body does not read gives no error. An expression tree that carries PostgreSQL types would check each argument against pg_proc.proargtypes, as PostgreSQL does when it analyzes the call.
