@@ -4,7 +4,6 @@
 use sql_gen::ast::{AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint};
 use sql_gen::generate::stmt::{
     PG_MAX_IDENTIFIER_BYTES, generate_alter_table, generate_create_index, generate_create_table,
-    generate_drop_table,
 };
 use sql_gen::generate::typed::pg_type_name;
 use sql_gen::schema::Trigger;
@@ -81,27 +80,6 @@ fn parent_and_child() -> Schema {
             vec!["indexed".to_string()],
         ))
         .build()
-}
-
-#[test]
-fn referenced_tables_are_not_dropped_while_the_gap_is_avoided() {
-    let dropped = |avoided| {
-        let (statements, count) = generate_all(
-            &parent_and_child(),
-            postgres(avoided),
-            KnownGap::TursopgDropsReferencedTable,
-            generate_drop_table,
-        );
-        let parents = statements
-            .iter()
-            .filter(|stmt| matches!(stmt, Stmt::DropTable(drop) if drop.table == "parent"))
-            .count();
-        (parents, count)
-    };
-    let (parents, count) = dropped(AvoidedGaps::all());
-    assert_eq!(parents, 0);
-    assert!(count > 0);
-    assert!(dropped(AvoidedGaps::none()).0 > 0);
 }
 
 fn alter_policy(avoided: AvoidedGaps, add_column: u32, drop_column: u32) -> Policy {
@@ -372,39 +350,6 @@ fn children_hold_every_parent_value_while_the_gap_is_avoided() {
 }
 
 #[test]
-fn numeric_self_references_share_the_parent_type_while_the_gap_is_avoided() {
-    let other_types = |avoided| {
-        let mut policy = postgres_foreign_keys(avoided);
-        policy.foreign_key_config.self_reference_probability = 1.0;
-        policy.create_table_config.unique_probability = 0.8;
-        let (statements, count) = generate_all(
-            &Schema::default(),
-            policy,
-            KnownGap::TursopgSelfReferenceFailsAcrossNumericTypes,
-            generate_create_table,
-        );
-        let other = created_tables(&statements)
-            .flat_map(|create| {
-                create.columns.iter().filter_map(|column| {
-                    let references = column.references.as_ref()?;
-                    let parent = create
-                        .columns
-                        .iter()
-                        .find(|c| references.parent_columns.first() == Some(&c.name))?;
-                    (column.data_type == DataType::Numeric && column.type_name != parent.type_name)
-                        .then_some(())
-                })
-            })
-            .count();
-        (other, count)
-    };
-    let (other, count) = other_types(AvoidedGaps::all());
-    assert_eq!(other, 0);
-    assert!(count > 0);
-    assert!(other_types(AvoidedGaps::none()).0 > 0);
-}
-
-#[test]
 fn no_foreign_key_references_a_same_name_table_while_the_gap_is_avoided() {
     let schema = SchemaBuilder::new()
         .database("auth")
@@ -496,56 +441,6 @@ fn no_restrict_key_follows_an_action_while_the_gap_is_avoided() {
     assert_eq!(late, 0);
     assert!(count > 0);
     assert!(late_restricts(AvoidedGaps::none()).0 > 0);
-}
-
-#[test]
-fn parent_key_indexes_are_not_dropped_while_the_gap_is_avoided() {
-    let schema = SchemaBuilder::new()
-        .table(Table::new(
-            "parent",
-            vec![
-                ColumnDef::new("id", DataType::Integer).primary_key(),
-                ColumnDef::new("k", DataType::Integer),
-                ColumnDef::new("free", DataType::Integer),
-            ],
-        ))
-        .table(
-            Table::new("child", vec![ColumnDef::new("k", DataType::Integer)]).with_foreign_key(
-                ForeignKey {
-                    columns: vec!["k".to_string()],
-                    parent_database: None,
-                    parent_table: "parent".to_string(),
-                    parent_columns: vec!["k".to_string()],
-                    on_delete: FkAction::NoAction,
-                    on_update: FkAction::NoAction,
-                    deferred: false,
-                },
-            ),
-        )
-        .index(Index::new("parent_k", "parent", vec!["k".to_string()]).unique())
-        .index(Index::new(
-            "parent_free",
-            "parent",
-            vec!["free".to_string()],
-        ))
-        .build();
-    let dropped = |avoided| {
-        let (statements, count) = generate_all(
-            &schema,
-            postgres(avoided),
-            KnownGap::TursopgDropsIndexOfForeignKey,
-            sql_gen::generate::stmt::generate_drop_index,
-        );
-        let dropped = statements
-            .iter()
-            .filter(|stmt| matches!(stmt, Stmt::DropIndex(drop) if drop.name == "parent_k"))
-            .count();
-        (dropped, count)
-    };
-    let (dropped_parent_key, count) = dropped(AvoidedGaps::all());
-    assert_eq!(dropped_parent_key, 0);
-    assert!(count > 0);
-    assert!(dropped(AvoidedGaps::none()).0 > 0);
 }
 
 /// The INSERTs into `table` with `clause` (`OR REPLACE`, ...) that the
@@ -797,26 +692,34 @@ fn no_index_drop_leaves_a_permuted_parent_key_while_the_gap_is_avoided() {
         .index(Index::new("p_ba", "p", vec!["b".to_string(), "a".to_string()]).unique())
         .index(Index::new("c_x", "c", vec!["x".to_string()]))
         .build();
-    let dropped = |avoided| {
-        let (statements, count) = generate_all(
-            &schema,
-            Policy {
-                avoided_gaps: avoided,
-                ..Policy::default().with_foreign_keys()
-            },
-            KnownGap::PermutedParentKeyIsMismatch,
-            sql_gen::generate::stmt::generate_drop_index,
-        );
-        let dropped = statements
-            .iter()
-            .filter(|stmt| matches!(stmt, Stmt::DropIndex(drop) if drop.name == "p_ba"))
-            .count();
-        (dropped, count)
-    };
-    let (dropped_permuted_key, count) = dropped(AvoidedGaps::all());
-    assert_eq!(dropped_permuted_key, 0);
-    assert!(count > 0);
-    assert!(dropped(AvoidedGaps::none()).0 > 0);
+    for (dialect, gap) in [
+        (Dialect::Sqlite, KnownGap::PermutedParentKeyIsMismatch),
+        (
+            Dialect::Postgres,
+            KnownGap::TursopgRefusesDropOfLastKeyOrderIndex,
+        ),
+    ] {
+        let dropped = |avoided| {
+            let (statements, count) = generate_all(
+                &schema,
+                Policy {
+                    avoided_gaps: avoided,
+                    ..Policy::default().with_dialect(dialect).with_foreign_keys()
+                },
+                gap,
+                sql_gen::generate::stmt::generate_drop_index,
+            );
+            let dropped = statements
+                .iter()
+                .filter(|stmt| matches!(stmt, Stmt::DropIndex(drop) if drop.name == "p_ba"))
+                .count();
+            (dropped, count)
+        };
+        let (dropped_permuted_key, count) = dropped(AvoidedGaps::all());
+        assert_eq!(dropped_permuted_key, 0, "{gap:?}");
+        assert!(count > 0, "{gap:?}");
+        assert!(dropped(AvoidedGaps::none()).0 > 0, "{gap:?}");
+    }
 }
 
 /// A table `p (a, b)` with the given unique keys, and a child whose

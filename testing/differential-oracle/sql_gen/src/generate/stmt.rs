@@ -1419,28 +1419,34 @@ pub(super) fn pg_format_type(type_name: &str) -> String {
 }
 
 /// Generate a DROP TABLE statement.
+///
+/// PostgreSQL refuses to drop a table that a foreign key of another table
+/// references, and the generator writes no CASCADE, so such a drop keeps
+/// the table. A PostgreSQL run that tried such drops kept a larger schema,
+/// and the checks after each statement, which read every table, made a
+/// seed take about twice as long. So a PostgreSQL drop picks a table that no
+/// other table references, unless every table is referenced (a cycle of
+/// foreign keys).
 pub fn generate_drop_table<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Stmt, GenError> {
     let policy = generator.policy();
     let schema = generator.schema();
-    let all: Vec<&Table> = schema.tables.iter().collect();
-    let mut candidates = all.clone();
-    if policy.avoids(KnownGap::TursopgDropsReferencedTable) {
-        candidates.retain(|table| !is_referenced_by_another_table(schema, table));
-        // Only a cycle of foreign keys leaves no unreferenced table. Then any
-        // table can be dropped, and the DROP can show the gap and stop the
-        // run. Such a schema is rare, so the generator allows this.
-        if candidates.is_empty() {
-            candidates = all;
-        } else if candidates.len() < all.len() {
-            ctx.record_avoided_gap(KnownGap::TursopgDropsReferencedTable);
-        }
+    let unreferenced: Vec<&Table> = match policy.dialect {
+        Dialect::Sqlite => Vec::new(),
+        Dialect::Postgres => schema
+            .tables
+            .iter()
+            .filter(|table| !is_referenced_by_another_table(schema, table))
+            .collect(),
+    };
+    let table = if unreferenced.is_empty() {
+        ctx.choose(&schema.tables)
+    } else {
+        ctx.choose(&unreferenced).copied()
     }
-    let table = ctx
-        .choose(&candidates)
-        .ok_or_else(|| GenError::schema_empty("tables"))?;
+    .ok_or_else(|| GenError::schema_empty("tables"))?;
 
     Ok(Stmt::DropTable(DropTableStmt {
         table: table.qualified_name(),
@@ -1742,20 +1748,20 @@ pub fn generate_drop_index<C: Capabilities>(
     let ident_config = &policy.identifier_config;
 
     let mut indexes: Vec<&Index> = schema.indexes.iter().collect();
-    let mut hold_back = |gap: KnownGap, shows_gap: fn(&Schema, &Index) -> bool| {
+    // A drop that leaves a foreign key only a key in another column order
+    // shows a different gap in each dialect.
+    for gap in [
+        KnownGap::PermutedParentKeyIsMismatch,
+        KnownGap::TursopgRefusesDropOfLastKeyOrderIndex,
+    ] {
         if policy.avoids(gap) {
             let count = indexes.len();
-            indexes.retain(|index| !shows_gap(schema, index));
+            indexes.retain(|index| !leaves_permuted_parent_key(schema, index));
             if indexes.len() < count {
                 ctx.record_avoided_gap(gap);
             }
         }
-    };
-    hold_back(KnownGap::TursopgDropsIndexOfForeignKey, is_parent_key_index);
-    hold_back(
-        KnownGap::PermutedParentKeyIsMismatch,
-        leaves_permuted_parent_key,
-    );
+    }
     // Try to use an existing index, or generate a plausible name
     let index_name = if let Some(index) = ctx.choose(&indexes) {
         index.qualified_name()
@@ -1767,24 +1773,6 @@ pub fn generate_drop_index<C: Capabilities>(
         name: index_name,
         if_exists: ctx.gen_bool_with_prob(drop_index_config.if_exists_probability),
     }))
-}
-
-/// Whether `index` is a unique index on the parent key of a foreign key,
-/// which the foreign key then depends on.
-fn is_parent_key_index(schema: &Schema, index: &Index) -> bool {
-    let same_columns = |columns: &[String]| {
-        columns.len() == index.columns.len() && columns.iter().all(|c| index.columns.contains(c))
-    };
-    index.unique
-        && schema
-            .tables
-            .iter()
-            .flat_map(|table| &table.foreign_keys)
-            .any(|fk| {
-                fk.parent_table == index.table_name
-                    && fk.parent_database == index.database
-                    && same_columns(&fk.parent_columns)
-            })
 }
 
 /// Whether dropping `index` leaves a foreign key whose parent key only
@@ -2612,6 +2600,45 @@ mod tests {
 
         let sql = stmt.unwrap().to_string();
         assert!(sql.starts_with("DROP TRIGGER"));
+    }
+
+    #[test]
+    fn postgres_drops_only_tables_that_no_other_table_references() {
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "parent",
+                vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+            ))
+            .table(
+                Table::new(
+                    "child",
+                    vec![ColumnDef::new("parent_id", DataType::Integer)],
+                )
+                .with_foreign_key(ForeignKey {
+                    columns: vec!["parent_id".to_string()],
+                    parent_database: None,
+                    parent_table: "parent".to_string(),
+                    parent_columns: vec!["id".to_string()],
+                    on_delete: FkAction::NoAction,
+                    on_update: FkAction::NoAction,
+                    deferred: false,
+                }),
+            )
+            .build();
+        let parent_drops = |dialect| {
+            let generator: SqlGen<Full> =
+                SqlGen::new(schema.clone(), Policy::default().with_dialect(dialect));
+            (0..300)
+                .filter(|&seed| {
+                    let mut ctx = Context::new_with_seed(seed);
+                    let stmt = generate_drop_table(&generator, &mut ctx).unwrap();
+                    matches!(stmt, Stmt::DropTable(drop) if drop.table == "parent")
+                })
+                .count()
+        };
+        assert_eq!(parent_drops(Dialect::Postgres), 0);
+        // SQLite drops a referenced table, so its drops pick any table.
+        assert!(parent_drops(Dialect::Sqlite) > 0);
     }
 
     #[test]

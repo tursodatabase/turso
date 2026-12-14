@@ -518,9 +518,7 @@ expect error {
 }
 
 # A key that references its own table, with a numeric type of another
-# precision and scale than the parent key. The differential fuzzer's
-# KnownGap TursopgSelfReferenceFailsAcrossNumericTypes records a failure
-# here, which this test shows is fixed.
+# precision and scale than the parent key.
 test fk-self-reference-across-numeric-typmods-accepts-own-row {
     CREATE TABLE s (id numeric PRIMARY KEY, x numeric(18,4) REFERENCES s (id));
     INSERT INTO s VALUES (10, 10);
@@ -560,8 +558,7 @@ expect error {}
 
 # When one row breaks a unique constraint and a foreign key, PostgreSQL
 # reports the unique constraint, because it inserts the index entries
-# before the foreign key triggers run. The differential fuzzer's KnownGap
-# TursopgChecksForeignKeysBeforeUnique records the opposite order.
+# before the foreign key triggers run.
 test fk-update-reports-unique-violation-before-foreign-key {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p (id));

@@ -32,27 +32,16 @@ pub struct SqlstateGap {
 /// The kinds of statement that a [`SqlstateGap`] covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapStatements {
-    /// DELETE, UPDATE, and INSERT ... ON CONFLICT DO UPDATE: the statements
-    /// that delete or change a parent key.
-    ParentKeyWrites,
-    /// UPDATE and INSERT ... ON CONFLICT DO UPDATE.
-    UpdatesAndUpserts,
     /// DROP INDEX.
     DropIndex,
 }
 
 impl GapStatements {
-    /// Whether `sql` is one of these statements. The PostgreSQL dialect
-    /// generates no WITH clause on a write, so the first keyword names the
-    /// statement.
+    /// Whether `sql` is one of these statements, which its first keyword
+    /// names.
     fn cover(self, sql: &str) -> bool {
         let sql = sql.trim_start();
-        let upsert = sql.starts_with("INSERT ") && sql.contains(" DO UPDATE SET ");
         match self {
-            GapStatements::ParentKeyWrites => {
-                sql.starts_with("DELETE ") || sql.starts_with("UPDATE ") || upsert
-            }
-            GapStatements::UpdatesAndUpserts => sql.starts_with("UPDATE ") || upsert,
             GapStatements::DropIndex => sql.starts_with("DROP INDEX "),
         }
     }
@@ -60,26 +49,12 @@ impl GapStatements {
 
 /// The SQLSTATE differences that the oracle can accept. Remove an entry when
 /// its gap is closed.
-pub const KNOWN_SQLSTATE_GAPS: &[SqlstateGap] = &[
-    SqlstateGap {
-        postgres: "23001",
-        turso: "23503",
-        statements: GapStatements::ParentKeyWrites,
-        gap: KnownGap::TursopgReportsRestrictAsForeignKeyViolation,
-    },
-    SqlstateGap {
-        postgres: "23505",
-        turso: "23503",
-        statements: GapStatements::UpdatesAndUpserts,
-        gap: KnownGap::TursopgChecksForeignKeysBeforeUnique,
-    },
-    SqlstateGap {
-        postgres: "42704",
-        turso: "22000",
-        statements: GapStatements::DropIndex,
-        gap: KnownGap::TursopgReportsMissingIndexAs22000,
-    },
-];
+pub const KNOWN_SQLSTATE_GAPS: &[SqlstateGap] = &[SqlstateGap {
+    postgres: "42704",
+    turso: "22000",
+    statements: GapStatements::DropIndex,
+    gap: KnownGap::TursopgReportsMissingIndexAs22000,
+}];
 
 /// The result of comparing one statement.
 #[derive(Debug, PartialEq, Eq)]
@@ -347,54 +322,67 @@ mod tests {
         ));
     }
 
+    /// Compare the errors of `sql`, with an aborted transaction on both
+    /// engines.
+    fn compare_errors(
+        sql: &str,
+        postgres_code: &str,
+        turso_code: &str,
+        avoided: &AvoidedGaps,
+    ) -> Verdict {
+        compare_steps(
+            sql,
+            &step(error(postgres_code), TxState::Aborted),
+            &step(error(turso_code), TxState::Aborted),
+            false,
+            avoided,
+        )
+    }
+
     #[test]
     fn allow_listed_sqlstates_are_known_gaps() {
-        for (sql, postgres_code, turso_code) in [
-            ("DELETE FROM p WHERE id = 1", "23001", "23503"),
-            ("UPDATE c SET k = 2", "23505", "23503"),
-            (
-                "INSERT INTO c VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET k = 2",
-                "23505",
-                "23503",
-            ),
-            ("DROP INDEX missing_index", "42704", "22000"),
-        ] {
-            let verdict = compare_steps(
-                sql,
-                &step(error(postgres_code), TxState::Aborted),
-                &step(error(turso_code), TxState::Aborted),
-                false,
-                &AvoidedGaps::all(),
-            );
-            let Verdict::KnownGap(gap) = verdict else {
-                panic!(
-                    "{sql}: {postgres_code} vs {turso_code} must be a known gap, got {verdict:?}"
-                );
-            };
-            assert_eq!((gap.postgres, gap.turso), (postgres_code, turso_code));
-        }
+        let verdict = compare_errors(
+            "DROP INDEX missing_index",
+            "42704",
+            "22000",
+            &AvoidedGaps::all(),
+        );
+        let Verdict::KnownGap(gap) = verdict else {
+            panic!("42704 vs 22000 of DROP INDEX must be a known gap, got {verdict:?}");
+        };
+        assert_eq!(gap.gap, KnownGap::TursopgReportsMissingIndexAs22000);
     }
 
     #[test]
     fn allow_listed_sqlstates_of_other_statements_mismatch() {
-        for (sql, postgres_code, turso_code) in [
-            ("INSERT INTO c VALUES (1, 2)", "23505", "23503"),
-            (
-                "INSERT INTO c VALUES (1, 2) ON CONFLICT DO NOTHING",
-                "23505",
-                "23503",
-            ),
-            ("DELETE FROM c WHERE id = 1", "23505", "23503"),
-            ("INSERT INTO c VALUES (1, 2)", "23001", "23503"),
-            ("CREATE TABLE t (a my_type)", "42704", "22000"),
+        for sql in [
+            "CREATE TABLE t (a my_type)",
+            "DROP TABLE missing_table",
+            "SELECT 1 FROM t",
         ] {
-            let verdict = compare_steps(
-                sql,
-                &step(error(postgres_code), TxState::Aborted),
-                &step(error(turso_code), TxState::Aborted),
-                false,
-                &AvoidedGaps::all(),
+            let verdict = compare_errors(sql, "42704", "22000", &AvoidedGaps::all());
+            assert!(
+                matches!(verdict, Verdict::Mismatch(_)),
+                "{sql}: {verdict:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sqlstate_pairs_of_closed_gaps_mismatch() {
+        // tursopg reporting 23503 (foreign_key_violation) where PostgreSQL
+        // reports 23001 (restrict_violation), or 23505 (unique_violation)
+        // for a statement that also violates a foreign key, is not a known
+        // gap.
+        for (sql, postgres_code) in [
+            ("DELETE FROM p WHERE id = 1", "23001"),
+            ("UPDATE c SET k = 2", "23505"),
+            (
+                "INSERT INTO c VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET k = 2",
+                "23505",
+            ),
+        ] {
+            let verdict = compare_errors(sql, postgres_code, "23503", &AvoidedGaps::all());
             assert!(
                 matches!(verdict, Verdict::Mismatch(_)),
                 "{sql}: {verdict:?}"
@@ -404,25 +392,23 @@ mod tests {
 
     #[test]
     fn sqlstate_pairs_of_gaps_not_avoided_mismatch() {
-        let verdict = compare_steps(
-            "DELETE FROM p WHERE id = 1",
-            &step(error("23001"), TxState::Aborted),
-            &step(error("23503"), TxState::Aborted),
-            false,
-            &AvoidedGaps::none(),
-        );
-        assert!(matches!(verdict, Verdict::Mismatch(_)), "{verdict:?}");
+        let mut all_but_missing_index = AvoidedGaps::all();
+        all_but_missing_index.remove(KnownGap::TursopgReportsMissingIndexAs22000);
+        for avoided in [all_but_missing_index, AvoidedGaps::none()] {
+            let verdict = compare_errors("DROP INDEX missing_index", "42704", "22000", &avoided);
+            assert!(matches!(verdict, Verdict::Mismatch(_)), "{verdict:?}");
+        }
     }
 
     #[test]
     fn the_allow_list_is_one_way() {
-        // tursopg reporting 23001 (restrict_violation) where PostgreSQL
-        // reports 23503 (foreign_key_violation) is not a known gap: it would
-        // mean that tursopg applies RESTRICT wrongly.
-        let verdict = compare(
-            &step(error("23503"), TxState::Idle),
-            &step(error("23001"), TxState::Idle),
-            false,
+        // tursopg reporting 42704 (undefined_object) where PostgreSQL
+        // reports 22000 (data_exception) is not the known gap.
+        let verdict = compare_errors(
+            "DROP INDEX missing_index",
+            "22000",
+            "42704",
+            &AvoidedGaps::all(),
         );
         assert!(matches!(verdict, Verdict::Mismatch(_)), "{verdict:?}");
     }
@@ -481,10 +467,12 @@ mod tests {
         );
         assert!(matches!(verdict, Verdict::Mismatch(_)), "{verdict:?}");
         // A known SQLSTATE gap does not hide a transaction state difference.
-        let verdict = compare(
-            &step(error("23001"), TxState::Aborted),
-            &step(error("23503"), TxState::Idle),
+        let verdict = compare_steps(
+            "DROP INDEX missing_index",
+            &step(error("42704"), TxState::Aborted),
+            &step(error("22000"), TxState::Idle),
             false,
+            &AvoidedGaps::all(),
         );
         assert!(matches!(verdict, Verdict::Mismatch(_)), "{verdict:?}");
     }

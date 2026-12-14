@@ -170,35 +170,20 @@ pub fn choose_stored_pg_literal(
 }
 
 /// The type name of a child column of a foreign key of type family
-/// `data_type`: `drawn`, unless the policy avoids a gap that it would hit.
-/// `parent` is the declared type of the parent column, `None` when it is
-/// unknown, and `self_reference` tells that the parent is the child's own
-/// table.
-///
-/// - [`KnownGap::TursopgSelfReferenceFailsAcrossNumericTypes`]: a numeric
-///   child of its own table gets the parent's type.
-/// - [`KnownGap::TursopgChecksValuesOnlyWhenWriting`]: a child whose type
-///   does not hold every value of the parent's type gets the parent's
-///   type, or the widest type of the family when the parent's is unknown.
-///   A foreign key copies parent values into the child, and a wider child
-///   keeps keys of different widths.
+/// `data_type`: `drawn`, unless the policy avoids
+/// [`KnownGap::TursopgChecksValuesOnlyWhenWriting`] and `drawn` does not
+/// hold every value of the parent's type `parent` (`None` when it is
+/// unknown). Then the child gets the parent's type, or the widest type of
+/// the family when the parent's is unknown. A foreign key copies parent
+/// values into the child, and a wider child keeps keys of different
+/// widths.
 pub fn foreign_key_child_type_name(
     ctx: &mut Context,
     policy: &Policy,
     data_type: DataType,
     drawn: Option<&'static str>,
     parent: Option<&'static str>,
-    self_reference: bool,
 ) -> Option<&'static str> {
-    let numeric_gap = KnownGap::TursopgSelfReferenceFailsAcrossNumericTypes;
-    if self_reference
-        && data_type == DataType::Numeric
-        && drawn != parent
-        && policy.avoids(numeric_gap)
-    {
-        ctx.record_avoided_gap(numeric_gap);
-        return parent.or_else(|| pg_type_name(data_type));
-    }
     let gap = KnownGap::TursopgChecksValuesOnlyWhenWriting;
     if !policy.avoids(gap) || holds_every_value(PgValueLimit::of(drawn), PgValueLimit::of(parent)) {
         return drawn;

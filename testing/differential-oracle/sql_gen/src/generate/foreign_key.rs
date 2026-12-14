@@ -363,16 +363,9 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
                 Dialect::Sqlite => None,
                 Dialect::Postgres => {
                     let drawn = choose_pg_type_name(ctx, data_type, policy);
-                    let (parent_type_name, self_reference) =
+                    let parent_type_name =
                         parent_type_name(ctx, policy, parent, parent_column, table);
-                    foreign_key_child_type_name(
-                        ctx,
-                        policy,
-                        data_type,
-                        drawn,
-                        parent_type_name,
-                        self_reference,
-                    )
+                    foreign_key_child_type_name(ctx, policy, data_type, drawn, parent_type_name)
                 }
             };
             (data_type, type_name)
@@ -538,28 +531,24 @@ fn choose_deferral(
 }
 
 /// The declared type name of `column` of the parent key `parent`, as one of
-/// the names that the dialect writes, and whether the parent is the new
-/// table `table` itself.
+/// the names that the dialect writes.
 fn parent_type_name(
     ctx: &Context,
     policy: &Policy,
     parent: &ParentKey,
     column: &str,
     table: &NewTable,
-) -> (Option<&'static str>, bool) {
+) -> Option<&'static str> {
     if table.owns(parent) {
-        let type_name = table
+        return table
             .columns
             .iter()
             .find(|c| c.name == column)
             .and_then(|c| c.type_name);
-        return (type_name, true);
     }
     let parent_table = table_literal_key(policy, parent.database.as_deref(), &parent.table);
-    let type_name = ctx
-        .column_type_name(&parent_table, column)
-        .and_then(known_pg_type_name);
-    (type_name, false)
+    ctx.column_type_name(&parent_table, column)
+        .and_then(known_pg_type_name)
 }
 
 /// Every key that a new foreign key of `table` can reference: the keys of
@@ -848,8 +837,7 @@ fn cross_child_type<C: Capabilities>(
         Dialect::Postgres => {
             let parent_declared =
                 parent_declared_type(generator.schema(), table, parent, parent_column);
-            let (parent_name, self_reference) =
-                parent_type_name(ctx, policy, parent, parent_column, table);
+            let parent_name = parent_type_name(ctx, policy, parent, parent_column, table);
             let others: Vec<&'static str> = pg_type_names(parent_type)
                 .filter(|name| Some(pg_format_type(name)) != parent_declared)
                 .filter(|name| child_type_holds_parent(policy, Some(name), parent_name))
@@ -858,14 +846,8 @@ fn cross_child_type<C: Capabilities>(
                 Some(name) => Some(*name),
                 None => choose_pg_type_name(ctx, parent_type, policy),
             };
-            let type_name = foreign_key_child_type_name(
-                ctx,
-                policy,
-                parent_type,
-                drawn,
-                parent_name,
-                self_reference,
-            );
+            let type_name =
+                foreign_key_child_type_name(ctx, policy, parent_type, drawn, parent_name);
             (parent_type, type_name)
         }
     }

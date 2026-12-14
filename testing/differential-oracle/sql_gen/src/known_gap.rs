@@ -28,11 +28,6 @@ pub enum KnownGap {
     /// and an immediate foreign key, so the generator gives all foreign keys
     /// of one table the same deferral mode.
     FailedStatementKeepsDeferredViolations,
-    /// PR #13473: tursopg drops a table that a foreign key of another table
-    /// references, where PostgreSQL refuses with 2BP01
-    /// (dependent_objects_still_exist). Avoided by not dropping such
-    /// tables.
-    TursopgDropsReferencedTable,
     /// No issue yet: tursopg refuses `ALTER TABLE ... ADD COLUMN ... NOT
     /// NULL` without a default even on an empty table, where PostgreSQL
     /// fails only when the table has rows. Avoided by adding nullable
@@ -58,13 +53,6 @@ pub enum KnownGap {
     /// parent's primary key columns. Avoided by reading the parent's
     /// primary key when `confkey` is empty.
     TursopgLeavesConfkeyEmpty,
-    /// Gap D-51 of the PostgreSQL frontend (see
-    /// `postgres/tests/integration/postgres/cross_schema_foreign_keys/`), no
-    /// issue yet: tursopg reports a RESTRICT violation as an ordinary
-    /// foreign key violation, 23503 (foreign_key_violation) where PostgreSQL
-    /// reports 23001 (restrict_violation). Avoided by accepting that
-    /// SQLSTATE pair.
-    TursopgReportsRestrictAsForeignKeyViolation,
     /// Gaps D-53 and D-54 of the PostgreSQL frontend (see
     /// `postgres/tests/integration/postgres/cross_schema_foreign_keys/`),
     /// documented in PR #13021 and not fixed by it: tursopg checks an ON
@@ -72,7 +60,7 @@ pub enum KnownGap {
     /// parent row. PostgreSQL checks it after the statement's own changes to
     /// the parent table and after the actions of the keys created before it,
     /// in the order of the CREATE TABLE text. So PostgreSQL passes and
-    /// tursopg fails with 23503 when an earlier CASCADE, SET NULL or SET
+    /// tursopg fails with 23001 when an earlier CASCADE, SET NULL or SET
     /// DEFAULT key of the same child and parent tables removes the child row
     /// from the key. This also happens with a separate parent table, and for
     /// ON UPDATE. Example: `CREATE TABLE t (id bigint PRIMARY KEY, a bigint
@@ -88,12 +76,6 @@ pub enum KnownGap {
     /// action for the same event (DELETE or UPDATE), and no RESTRICT key
     /// that references its own table.
     TursopgChecksRestrictFirst,
-    /// No issue yet: when one UPDATE or upsert violates both a unique
-    /// constraint and a foreign key, tursopg checks the foreign key first
-    /// and PostgreSQL the unique constraint, so tursopg reports 23503 where
-    /// PostgreSQL reports 23505 (unique_violation). Avoided by accepting
-    /// that SQLSTATE pair for UPDATE and INSERT ... ON CONFLICT DO UPDATE.
-    TursopgChecksForeignKeysBeforeUnique,
     /// No issue yet: tursopg does not have the functions `initcap`, `md5`,
     /// `left` and `right`, nor the aggregates `bool_and` and `bool_or`, so a
     /// call fails with 42883 (undefined_function) on tursopg only. Avoided
@@ -110,31 +92,29 @@ pub enum KnownGap {
     /// child column narrower than its parent gets parent values. Avoided by
     /// declaring every child column at least as wide as its parent column.
     TursopgChecksValuesOnlyWhenWriting,
-    /// No issue yet, found by this fuzzer: a row that references itself
-    /// fails the foreign key check when the child and parent columns are
-    /// numerics of different types, such as numeric(18,4) and numeric:
-    /// `CREATE TABLE s (id numeric PRIMARY KEY, x numeric(18,4) REFERENCES
-    /// s(id)); INSERT INTO s VALUES (10, 10);` fails with 23503. Avoided by
-    /// giving a numeric child of its own table the parent's type.
-    TursopgSelfReferenceFailsAcrossNumericTypes,
     /// No issue yet (see `FIXME(pg-collation)` in
     /// `postgres/parser/translator.rs`): tursopg reports the collation
     /// en_US.UTF-8 but compares text byte by byte, so `'SEhsj' >= 'ow18'` is
     /// false on tursopg and true on PostgreSQL. Avoided by creating the
     /// PostgreSQL database with the C collation.
     TursopgComparesTextAsBytes,
-    /// No issue yet, found by this fuzzer: tursopg drops a unique index that
-    /// the parent key of a foreign key uses, where PostgreSQL refuses with
-    /// 2BP01 (dependent_objects_still_exist). Avoided by not dropping such
-    /// indexes.
-    TursopgDropsIndexOfForeignKey,
     /// No issue yet, found by this fuzzer: DROP INDEX of an index that does
     /// not exist fails with 22000 (data_exception) on tursopg, where
     /// PostgreSQL reports 42704 (undefined_object). The generator names a
-    /// made-up index when the avoidance of
-    /// [`KnownGap::TursopgDropsIndexOfForeignKey`] leaves no index to drop.
-    /// Accepted as a SQLSTATE pair.
+    /// made-up index when the schema has no index, or when the avoidance of
+    /// [`KnownGap::TursopgRefusesDropOfLastKeyOrderIndex`] leaves no index
+    /// to drop. Accepted as a SQLSTATE pair.
     TursopgReportsMissingIndexAs22000,
+    /// No issue yet: tursopg checks a foreign key only with a unique index
+    /// that has the referenced columns in the order of the key. So it
+    /// refuses with 0A000 (feature_not_supported) a DROP INDEX of the last
+    /// such index, where PostgreSQL drops it when the key depends on a unique
+    /// index with the same columns in another order. The gap test
+    /// `fk-drop-last-unique-index-on-key-columns-in-key-order` in
+    /// `postgres/conformance/pg-sqltests/gaps/foreign-keys.sqltest` records
+    /// this. Avoided by not dropping an index when only keys in another
+    /// column order would remain for a foreign key.
+    TursopgRefusesDropOfLastKeyOrderIndex,
     /// No issue yet, found by this fuzzer: a join of two tables of the same
     /// name in different schemas fails with XX000 (internal_error) "index
     /// column N is not a column of table" when the joined table has an
@@ -253,21 +233,17 @@ impl KnownGap {
             | KnownGap::StrictTypeCheckBeforeRowidConflict
             | KnownGap::OrRollbackRollsBackOnTypeError
             | KnownGap::MvccAssignsOtherRowids => dialect == Dialect::Sqlite,
-            KnownGap::TursopgDropsReferencedTable
-            | KnownGap::TursopgRefusesAddColumnNotNull
+            KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
             | KnownGap::TursopgKeepsLongIdentifiers
             | KnownGap::TursopgPrintsDefaultsDifferently
             | KnownGap::TursopgLeavesConfkeyEmpty
-            | KnownGap::TursopgReportsRestrictAsForeignKeyViolation
             | KnownGap::TursopgChecksRestrictFirst
-            | KnownGap::TursopgChecksForeignKeysBeforeUnique
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
-            | KnownGap::TursopgSelfReferenceFailsAcrossNumericTypes
             | KnownGap::TursopgComparesTextAsBytes
-            | KnownGap::TursopgDropsIndexOfForeignKey
             | KnownGap::TursopgReportsMissingIndexAs22000
+            | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex
             | KnownGap::TursopgConfusesSameNameTablesInJoin => dialect == Dialect::Postgres,
         }
     }
@@ -277,21 +253,17 @@ impl KnownGap {
         match self {
             KnownGap::MvccAssignsOtherRowids => true,
             KnownGap::FailedStatementKeepsDeferredViolations
-            | KnownGap::TursopgDropsReferencedTable
             | KnownGap::TursopgRefusesAddColumnNotNull
             | KnownGap::TursopgRefusesDropConstrainedColumn
             | KnownGap::TursopgKeepsLongIdentifiers
             | KnownGap::TursopgPrintsDefaultsDifferently
             | KnownGap::TursopgLeavesConfkeyEmpty
-            | KnownGap::TursopgReportsRestrictAsForeignKeyViolation
             | KnownGap::TursopgChecksRestrictFirst
-            | KnownGap::TursopgChecksForeignKeysBeforeUnique
             | KnownGap::TursopgMissingFunctions
             | KnownGap::TursopgChecksValuesOnlyWhenWriting
-            | KnownGap::TursopgSelfReferenceFailsAcrossNumericTypes
             | KnownGap::TursopgComparesTextAsBytes
-            | KnownGap::TursopgDropsIndexOfForeignKey
             | KnownGap::TursopgReportsMissingIndexAs22000
+            | KnownGap::TursopgRefusesDropOfLastKeyOrderIndex
             | KnownGap::TursopgConfusesSameNameTablesInJoin
             | KnownGap::ReplaceOrUpsertSkipsCheckInSqlite
             | KnownGap::RepeatedParentColumnChecksOneChildColumnInSqlite
