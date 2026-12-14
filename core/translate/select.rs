@@ -2753,6 +2753,9 @@ pub fn emit_simple_count(
         .aggregates
         .first()
         .expect("simple count requires exactly one aggregate");
+    // An entry of the register cache is large, and the first push to a Vec
+    // makes room for 4 entries, so make room for this one only.
+    t_ctx.resolver.expr_to_reg_cache.reserve_exact(1);
     t_ctx
         .resolver
         .cache_aggregate_reg(Cow::Owned(agg.original_expr.clone()), target_reg);

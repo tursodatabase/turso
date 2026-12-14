@@ -1101,7 +1101,13 @@ pub fn group_by_emit_row_phase<'a>(
 
     // Resolve the label for the start of the group by output row subroutine
     program.preassign_label_to_next_insn(labels.label_agg_final);
-    // Finalize aggregate values for output
+    // Finalize aggregate values for output. An entry of the register cache is
+    // large, and the first push to a Vec makes room for 4 entries, so make
+    // room for the aggregates first.
+    t_ctx
+        .resolver
+        .expr_to_reg_cache
+        .reserve_exact(plan.aggregates.len());
     for (i, agg) in plan.aggregates.iter().enumerate() {
         let agg_start_reg = t_ctx
             .reg_agg_start
