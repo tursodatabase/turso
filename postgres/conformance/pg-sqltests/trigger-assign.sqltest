@@ -764,6 +764,22 @@ expect {
 expect @tursopg error {
 }
 
+# A column can become generated after CREATE TRIGGER. The trigger then
+# sets it, and the statement computes the column after its BEFORE triggers,
+# so the assignment has no effect, as in PostgreSQL.
+@setup test_assign
+test trigger-sets-column-that-became-generated {
+    CREATE TABLE t (a int, b int);
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', 'new.a * 10');
+    ALTER TABLE t DROP COLUMN b;
+    ALTER TABLE t ADD COLUMN b int GENERATED ALWAYS AS (a * 2) STORED;
+    INSERT INTO t (a) VALUES (3);
+    SELECT a, b FROM t;
+}
+expect {
+    3|6
+}
+
 # RENAME COLUMN looks for the table of a trigger by a name that has the
 # prefix of its schema, and does not find it.
 @setup test_assign

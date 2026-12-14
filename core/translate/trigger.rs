@@ -5,7 +5,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::Table;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
-use crate::translate::trigger_exec::{assigned_column, trigger_assignment};
+use crate::translate::trigger_exec::{new_row_column, trigger_assignment};
 use crate::translate::ProgramBuilder;
 use crate::translate::ProgramBuilderOpts;
 use crate::util::{escape_sql_string_literal, normalize_ident};
@@ -310,25 +310,16 @@ fn validate_trigger_assignments(
         let Some((column, _)) = trigger_assignment(command, dialect) else {
             continue;
         };
-        let is_before = matches!(time, None | Some(ast::TriggerTime::Before));
-        let has_new = matches!(
-            event,
-            ast::TriggerEvent::Insert | ast::TriggerEvent::Update | ast::TriggerEvent::UpdateOf(_)
-        );
-        if !is_before || !has_new {
-            bail_parse_error!(
-                "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
-                column.as_str()
-            );
-        }
         let table = table.btree().expect(
             "CREATE TRIGGER refuses a view and a virtual table before it checks the commands",
         );
-        let (_, table_column) = assigned_column(&table, &column)?;
-        if table_column.is_rowid_alias() {
-            bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
-        }
-        if table_column.is_generated() {
+        let is_before = matches!(time, None | Some(ast::TriggerTime::Before));
+        let index = new_row_column(is_before, event, &table, &column)?;
+        // Only CREATE TRIGGER refuses an assignment to a generated column. The
+        // column can become generated after CREATE TRIGGER, so the body
+        // accepts the assignment. It then has no effect, because the statement
+        // computes the column after its BEFORE triggers.
+        if table.columns()[index].is_generated() {
             bail_parse_error!(
                 "a trigger cannot set the generated column NEW.{}",
                 column.as_str()
