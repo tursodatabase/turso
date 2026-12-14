@@ -55,6 +55,9 @@ env:
   ANTITHESIS_DOCKER_REPO: ${{ secrets.ANTITHESIS_DOCKER_REPO }}
   ANTITHESIS_REGISTRY_KEY: ${{ secrets.ANTITHESIS_REGISTRY_KEY }}
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: blacksmith
