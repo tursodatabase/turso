@@ -944,10 +944,11 @@ impl Catalog for PostgresCatalog {
                             namespace: index.namespace,
                             name: index.written_name.as_str(),
                             engine_name: Some(index.name),
-                            kind: RelationKind::Index,
-                            table: Some(index.table),
-                            indexed_table: IndexedTable::Oid(table_oid),
-                            index: Some(new_index_of_statement(index)),
+                            kind: NewRelationKind::Index {
+                                table: index.table,
+                                indexed_table: IndexedTable::Oid(table_oid),
+                                row: new_index_of_statement(index),
+                            },
                         },
                     )?;
                 }
@@ -964,7 +965,7 @@ impl Catalog for PostgresCatalog {
                         NewRelation::of_relation(
                             sequence.namespace,
                             sequence.name,
-                            RelationKind::Sequence,
+                            NewRelationKind::Sequence,
                         ),
                     )?;
                     if let Some(oid_reg) = oid_reg {
@@ -1008,7 +1009,7 @@ impl Catalog for PostgresCatalog {
                             ..NewRelation::of_relation(
                                 view.namespace,
                                 view.name,
-                                RelationKind::View,
+                                NewRelationKind::View,
                             )
                         },
                     )?;
@@ -1023,7 +1024,7 @@ impl Catalog for PostgresCatalog {
                             ..NewRelation::of_relation(
                                 view.namespace,
                                 view.name,
-                                RelationKind::MaterializedView,
+                                NewRelationKind::MaterializedView,
                             )
                         },
                     )?;
@@ -1090,10 +1091,11 @@ impl Catalog for PostgresCatalog {
                                 namespace: constraint.namespace,
                                 name,
                                 engine_name: Some(&index.name),
-                                kind: RelationKind::Index,
-                                table: Some(constraint.name),
-                                indexed_table: IndexedTable::Oid(table_oid),
-                                index: Some(new_index_of_unique_set(constraint.table, set)),
+                                kind: NewRelationKind::Index {
+                                    table: constraint.name,
+                                    indexed_table: IndexedTable::Oid(table_oid),
+                                    row: new_index_of_unique_set(constraint.table, set),
+                                },
                             },
                         )?;
                     }
@@ -1316,27 +1318,47 @@ struct NewRelation<'a> {
     name: &'a str,
     /// The name of the object in the schema, None when there is none.
     engine_name: Option<&'a str>,
-    kind: RelationKind,
-    /// The table whose owner owns the relation, for an index.
-    table: Option<&'a str>,
-    indexed_table: IndexedTable,
-    /// What the row of an index in `pg_index` says. None for a relation
-    /// that is not an index.
-    index: Option<NewIndex>,
+    kind: NewRelationKind<'a>,
 }
 
 impl<'a> NewRelation<'a> {
     /// A relation that is not an index, named the same in PostgreSQL and in
     /// the schema.
-    fn of_relation(namespace: NamespaceId, name: &'a str, kind: RelationKind) -> Self {
+    fn of_relation(namespace: NamespaceId, name: &'a str, kind: NewRelationKind<'a>) -> Self {
         Self {
             namespace,
             name,
             engine_name: Some(name),
             kind,
-            table: None,
-            indexed_table: IndexedTable::None,
-            index: None,
+        }
+    }
+}
+
+/// The kind of a new relation, with the data that only an index has.
+enum NewRelationKind<'a> {
+    Table,
+    View,
+    MaterializedView,
+    Sequence,
+    Index {
+        /// The table of the index, in the same namespace. Its owner owns
+        /// the index.
+        table: &'a str,
+        indexed_table: IndexedTable,
+        /// What the row of the index in `pg_index` says.
+        row: NewIndex,
+    },
+}
+
+impl NewRelationKind<'_> {
+    /// The kind that the class row of the relation has.
+    fn relation_kind(&self) -> RelationKind {
+        match self {
+            Self::Table => RelationKind::Table,
+            Self::View => RelationKind::View,
+            Self::MaterializedView => RelationKind::MaterializedView,
+            Self::Sequence => RelationKind::Sequence,
+            Self::Index { .. } => RelationKind::Index,
         }
     }
 }
@@ -1344,8 +1366,6 @@ impl<'a> NewRelation<'a> {
 /// Where the oid of an index's table comes from.
 #[derive(Clone, Copy)]
 enum IndexedTable {
-    /// The relation is not an index.
-    None,
     Oid(i64),
     /// The register of a table that the same statement creates.
     Register(usize),
@@ -1364,7 +1384,7 @@ fn emit_new_table_rows(
         program,
         NewRelation {
             name: table.written_name.as_str(),
-            ..NewRelation::of_relation(table.namespace, table.name, RelationKind::Table)
+            ..NewRelation::of_relation(table.namespace, table.name, NewRelationKind::Table)
         },
     )?
     else {
@@ -1386,10 +1406,11 @@ fn emit_new_table_rows(
                 namespace: table.namespace,
                 name: &name,
                 engine_name,
-                kind: RelationKind::Index,
-                table: Some(table.name),
-                indexed_table: IndexedTable::Register(table_oid_reg),
-                index: Some(index),
+                kind: NewRelationKind::Index {
+                    table: table.name,
+                    indexed_table: IndexedTable::Register(table_oid_reg),
+                    row: index,
+                },
             },
         )?;
         Ok(())
@@ -1701,16 +1722,16 @@ impl<'a> ClassRowWriter<'a> {
     /// returns the register that holds its oid, or None for an engine
     /// relation, which has no row. `name` is the relation's PostgreSQL name
     /// and `engine_name` the name its object has in the schema.
-    /// `table` is the table of an index, in the same namespace: its owner
-    /// owns the index. Anything else is owned by the current role, which is
-    /// what PostgreSQL's `GetUserId()` gives after `SET ROLE`.
+    /// The owner of the table of an index owns the index. Anything else is
+    /// owned by the current role, which is what PostgreSQL's `GetUserId()`
+    /// gives after `SET ROLE`.
     fn new_relation(
         &self,
         program: &mut ProgramBuilder,
         new: NewRelation<'_>,
     ) -> turso_core::Result<Option<usize>> {
         // Relation names are unique per schema across kinds.
-        if is_user_relation_name(new.kind, new.name)
+        if is_user_relation_name(new.kind.relation_kind(), new.name)
             && class_catalog(self.schema)
                 .is_some_and(|catalog| catalog.name_is_taken(new.namespace, new.name))
         {
@@ -1720,10 +1741,13 @@ impl<'a> ClassRowWriter<'a> {
                 None,
             ));
         }
-        let owner = new
-            .table
-            .and_then(|table| relation_owner(self.schema, new.namespace, table))
-            .unwrap_or_else(|| self.connection.current_role());
+        let owner = match &new.kind {
+            NewRelationKind::Index { table, .. } => {
+                relation_owner(self.schema, new.namespace, table)
+            }
+            _ => None,
+        }
+        .unwrap_or_else(|| self.connection.current_role());
         emit_class_row_insert(program, self.ctx, &self.cursors, new, owner)
     }
 
@@ -2323,7 +2347,8 @@ fn emit_class_row_insert(
     new: NewRelation<'_>,
     owner: RoleId,
 ) -> turso_core::Result<Option<usize>> {
-    if !is_user_relation_name(new.kind, new.engine_name.unwrap_or(new.name)) {
+    let kind = new.kind.relation_kind();
+    if !is_user_relation_name(kind, new.engine_name.unwrap_or(new.name)) {
         return Ok(None);
     }
     let row = cursors.writer.alloc_row_with_oid(program, ctx)?;
@@ -2333,26 +2358,29 @@ fn emit_class_row_insert(
     }
     cursors.writer.insert(program, &row);
 
-    let indexed_table_reg = match new.indexed_table {
-        IndexedTable::Register(register) => register,
-        IndexedTable::None | IndexedTable::Oid(_) => {
-            let register = program.alloc_register();
-            let oid = match new.indexed_table {
-                IndexedTable::Oid(oid) => oid,
-                _ => 0,
+    // The oid of the table of an index, 0 for a relation that is not an
+    // index. An index, and only an index, has a row in pg_index.
+    let indexed_table_reg = match &new.kind {
+        NewRelationKind::Index {
+            indexed_table, row, ..
+        } => {
+            let register = match *indexed_table {
+                IndexedTable::Register(register) => register,
+                IndexedTable::Oid(oid) => {
+                    let register = program.alloc_register();
+                    program.emit_int(oid, register);
+                    register
+                }
             };
-            program.emit_int(oid, register);
+            crate::indexes::emit_new_index(program, ctx.schema, oid_reg, register, row)?;
+            register
+        }
+        _ => {
+            let register = program.alloc_register();
+            program.emit_int(0, register);
             register
         }
     };
-    assert_eq!(
-        new.index.is_some(),
-        new.kind == RelationKind::Index,
-        "an index, and only an index, has a row in pg_index"
-    );
-    if let Some(index) = &new.index {
-        crate::indexes::emit_new_index(program, ctx.schema, oid_reg, indexed_table_reg, index)?;
-    }
 
     let engine_owner_reg = program.alloc_register();
     program.emit_insn(Insn::Integer {
@@ -2363,7 +2391,7 @@ fn emit_class_row_insert(
         namespace: new.namespace,
         name: new.name.to_string(),
         engine_name: new.engine_name.map(str::to_string),
-        kind: new.kind,
+        kind,
     }
     .emit(program, oid_reg, engine_owner_reg, indexed_table_reg);
     Ok(Some(oid_reg))
@@ -2392,7 +2420,7 @@ fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
     );
     set(
         "relkind",
-        ClassValue::Text(relkind_letter(new.kind).to_string()),
+        ClassValue::Text(relkind_letter(new.kind.relation_kind()).to_string()),
     );
     set("relowner", ClassValue::Int(role_oid(owner)));
     set("relownedby", ClassValue::Int(0));
