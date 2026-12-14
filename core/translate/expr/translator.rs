@@ -1125,7 +1125,7 @@ pub(crate) fn apply_dialect_cast(
     let Some(type_name) = type_name else {
         return Ok(CastDecision::EngineRules);
     };
-    use super::expr_type::{cast_source_of, type_ref_of_name, written_type_params};
+    use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
     let source = || {
         cast_source_of(
             operand,
@@ -1133,15 +1133,18 @@ pub(crate) fn apply_dialect_cast(
             resolver.schema(),
         )
     };
-    let target = type_ref_of_name(
-        &crate::util::dequote(&type_name.name),
-        type_name.array_dimensions,
-        written_type_params(type_name)
-            .into_iter()
-            .map(|param| *param)
-            .collect(),
+    let target = cast_target_of(
+        type_ref_of_name(
+            &crate::util::dequote(&type_name.name),
+            type_name.array_dimensions,
+            written_type_params(type_name)
+                .into_iter()
+                .map(|param| *param)
+                .collect(),
+            resolver.schema(),
+        ),
         resolver.schema(),
-    );
+    )?;
     resolver
         .catalog
         .dialect
