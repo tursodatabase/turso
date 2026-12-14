@@ -638,10 +638,13 @@ impl Value {
             if pattern.is_empty() {
                 return Value::from_i64(1);
             }
-            let result = reg
-                .windows(pattern.len())
-                .position(|window| window == *pattern)
-                .map_or(0, |i| i + 1);
+            let result = if reg.len() <= SHORT_TEXT_BYTES {
+                reg.windows(pattern.len())
+                    .position(|window| window == *pattern)
+                    .map_or(0, |i| i + 1)
+            } else {
+                memchr::memmem::find(reg, pattern).map_or(0, |i| i + 1)
+            };
             return Value::from_i64(result as i64);
         }
 
@@ -1395,6 +1398,13 @@ impl Value {
             && crate::types::is_ascii(pattern.as_bytes())
             && crate::types::is_ascii(text.as_bytes())
         {
+            if text.len() >= SHORT_TEXT_BYTES {
+                if let Some(matched) =
+                    contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
+                {
+                    return Ok(matched);
+                }
+            }
             return Ok(like_ascii(pattern.as_bytes(), text.as_bytes()));
         }
 
@@ -1454,6 +1464,16 @@ impl Value {
             // Fall through to pattern_compare if boundary check fails (multi-byte UTF-8)
         }
 
+        // 4. Fast Path: '%a%b%...' (contains). The segments are valid UTF-8
+        // and cannot match inside a character, as in `find_ascii_case_insensitive`.
+        if !has_escape && text.len() >= SHORT_TEXT_BYTES && no_noncharacter() {
+            if let Some(matched) =
+                contains_segments::<b'%', true>(pattern.as_bytes(), text.as_bytes())
+            {
+                return Ok(matched);
+            }
+        }
+
         // For valid UTF-8, SqliteUtf8Chars gives the characters of str::chars,
         // except that it reads U+FFFE and U+FFFF as U+FFFD, as SQLite does.
         Ok(pattern_compare(
@@ -1509,6 +1529,13 @@ impl Value {
             && crate::types::is_ascii(pattern.as_bytes())
             && crate::types::is_ascii(text.as_bytes())
         {
+            if text.len() >= SHORT_TEXT_BYTES {
+                if let Some(matched) =
+                    contains_segments::<b'*', false>(pattern.as_bytes(), text.as_bytes())
+                {
+                    return Ok(matched);
+                }
+            }
             return Ok(glob_ascii(pattern.as_bytes(), text.as_bytes()));
         }
 
@@ -1541,6 +1568,15 @@ impl Value {
                 return Ok(&text[start..] == suffix);
             }
             // Fall through to pattern_compare if boundary check fails (multi-byte UTF-8)
+        }
+
+        // 4. Fast Path: '*a*b*...' (contains), as in exec_like.
+        if text.len() >= SHORT_TEXT_BYTES && no_noncharacter() {
+            if let Some(matched) =
+                contains_segments::<b'*', false>(pattern.as_bytes(), text.as_bytes())
+            {
+                return Ok(matched);
+            }
         }
 
         // See the end of exec_like.
@@ -1995,6 +2031,77 @@ fn like_ascii_escaped(pattern: &[u8], text: &[u8], escape: u8) -> bool {
 /// `GLOB_INFO` for every ASCII input (see the tests).
 fn glob_ascii(pattern: &[u8], text: &[u8]) -> bool {
     wildcard_ascii::<b'*', b'?', false, false>(pattern, text, 0)
+}
+
+/// The offset of `needle` in `haystack`, with ASCII letters compared
+/// without case, as LIKE compares them. Both case variants of the needle's
+/// first byte are searched at once; the bytes of a multi-byte UTF-8
+/// character are all at least 0x80, so a match cannot start inside one.
+fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.len() == 1 {
+        return memchr::memchr2(
+            needle[0].to_ascii_lowercase(),
+            needle[0].to_ascii_uppercase(),
+            haystack,
+        );
+    }
+    let (first_lower, first_upper) = (
+        needle[0].to_ascii_lowercase(),
+        needle[0].to_ascii_uppercase(),
+    );
+    let mut start = 0;
+    while let Some(found) = memchr::memchr2(first_lower, first_upper, &haystack[start..]) {
+        let candidate = start + found;
+        if candidate + needle.len() <= haystack.len()
+            && haystack[candidate..candidate + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(candidate);
+        }
+        start = candidate + 1;
+    }
+    None
+}
+
+/// `Some(matched)` when `pattern` has the shape `ANY a ANY b ANY ... ANY`
+/// over literal segments and `text` contains the segments in order, `None`
+/// when the pattern has another shape. `ANY` is `%` for LIKE and `*` for
+/// GLOB. With `NO_CASE`, letters compare without case as LIKE compares them
+/// and `_` is not a literal; without it, `?` and `[` are not literals.
+/// Taking each segment at its leftmost match cannot rule out a later match,
+/// so the greedy scan gives the same answer as `pattern_compare` for this
+/// shape. Out of line so that building the search does not slow the short
+/// patterns that never reach it.
+#[inline(never)]
+fn contains_segments<const ANY: u8, const NO_CASE: bool>(
+    pattern: &[u8],
+    text: &[u8],
+) -> Option<bool> {
+    if pattern.len() < 2 || pattern[0] != ANY || pattern[pattern.len() - 1] != ANY {
+        return None;
+    }
+    let mut pos = 0;
+    for segment in pattern[1..pattern.len() - 1].split(|&b| b == ANY) {
+        if segment.is_empty() {
+            continue;
+        }
+        if NO_CASE {
+            if segment.contains(&b'_') {
+                return None;
+            }
+        } else if segment.contains(&b'?') || segment.contains(&b'[') {
+            return None;
+        }
+        let found = if NO_CASE {
+            find_ascii_case_insensitive(&text[pos..], segment)
+        } else {
+            memchr::memmem::find(&text[pos..], segment)
+        };
+        match found {
+            Some(found) => pos += found + segment.len(),
+            None => return Some(false),
+        }
+    }
+    Some(true)
 }
 
 /// Match ASCII bytes with a pattern in which `ANY` matches any run of bytes
@@ -3687,6 +3794,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn like_glob_contains_agrees_with_pattern_compare_on_long_text() {
+        // Long enough to take the segment search paths, which short texts
+        // in the tests above do not reach.
+        let long_text = "aB".repeat(60) + "xYz" + &"ab".repeat(60);
+        let patterns = [
+            "%ab%", "%AB%", "%aB%", "%ab%ab%", "%ba%ab%", "%zz%", "%%ab%%", "%", "%%", "%a_b%",
+            "%ab", "ab%", "%é%",
+        ];
+        for pattern in patterns {
+            let expected = super::pattern_compare(
+                pattern.chars().map(u32::from),
+                long_text.chars().map(u32::from),
+                &super::LIKE_INFO,
+                None,
+            ) == super::CompareResult::Match;
+            assert_eq!(
+                Value::exec_like(pattern, &long_text, None).unwrap(),
+                expected,
+                "like {pattern:?}"
+            );
+            assert_eq!(
+                Value::exec_like(pattern, &long_text, Some('\\')).unwrap(),
+                expected,
+                "like with escape {pattern:?}"
+            );
+        }
+        assert!(!Value::exec_like("%É%", &"é".repeat(100), None).unwrap());
+        assert!(Value::exec_like("%é%", &"é".repeat(100), None).unwrap());
+        assert!(Value::exec_like("%aé%", &("é".repeat(40) + "aé"), None).unwrap());
+        // An escape in the pattern turns the next '%' into a literal, so
+        // the contains search must not take the pattern.
+        let escaped_text = "x".repeat(100) + "a%b" + &"y".repeat(100);
+        let expected = super::pattern_compare(
+            "%a\\%b%".chars().map(u32::from),
+            escaped_text.chars().map(u32::from),
+            &super::LIKE_INFO,
+            Some(u32::from('\\')),
+        ) == super::CompareResult::Match;
+        assert_eq!(
+            Value::exec_like("%a\\%b%", &escaped_text, Some('\\')).unwrap(),
+            expected
+        );
+        assert!(Value::exec_like("%a\\%b%", &escaped_text, Some('\\')).unwrap());
+
+        let glob_patterns = [
+            "*ab*", "*AB*", "*ab*ab*", "*ba*ab*", "*zz*", "**", "*a?b*", "*",
+        ];
+        for pattern in glob_patterns {
+            let expected = super::pattern_compare(
+                pattern.chars().map(u32::from),
+                long_text.chars().map(u32::from),
+                &super::GLOB_INFO,
+                None,
+            ) == super::CompareResult::Match;
+            assert_eq!(
+                Value::exec_glob(pattern, &long_text).unwrap(),
+                expected,
+                "glob {pattern:?}"
+            );
+        }
+        // A set in the pattern is not a literal segment, on long text either.
+        let set_text = "é".repeat(60) + "ab";
+        let expected = super::pattern_compare(
+            "*é[ab]*".chars().map(u32::from),
+            set_text.chars().map(u32::from),
+            &super::GLOB_INFO,
+            None,
+        ) == super::CompareResult::Match;
+        assert_eq!(Value::exec_glob("*é[ab]*", &set_text).unwrap(), expected);
+        assert!(Value::exec_glob("*é[ab]*", &set_text).unwrap());
+    }
+
+    #[test]
+    fn instr_blob_long_search_agrees_with_windows() {
+        let mut haystack = crate::alloc::vec![b'x'; 5000];
+        haystack[4990..4996].copy_from_slice(b"needle");
+        let value = Value::from_blob(haystack);
+        assert_eq!(
+            value.exec_instr(&Value::from_blob(crate::alloc::vec![
+                b'n', b'e', b'e', b'd', b'l', b'e'
+            ])),
+            Value::from_i64(4991)
+        );
+        assert_eq!(
+            value.exec_instr(&Value::from_blob(crate::alloc::vec![
+                b'a', b'b', b's', b'e', b'n', b't', b'!'
+            ])),
+            Value::from_i64(0)
+        );
+        assert_eq!(
+            value.exec_instr(&Value::from_blob(crate::alloc::vec![b'x'])),
+            Value::from_i64(1)
+        );
     }
 
     /// All words of at most `max_len` bytes of `alphabet`, with the empty word.

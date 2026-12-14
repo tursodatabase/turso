@@ -55,6 +55,11 @@ This project depends on libm, distributed by the rust-lang project:
 * License: licenses/extensions/libm-mit-license.md (MIT License)
 * Homepage: https://github.com/rust-lang/libm
 
+This project depends on memchr, distributed by Andrew Gallant:
+
+* License: licenses/core/memchr-mit-license.md (MIT License)
+* Homepage: https://github.com/BurntSushi/memchr
+
 This project includes a vendored copy of crossbeam-skiplist (in `core/skiplist`), distributed by the Crossbeam project developers:
 
 * License: licenses/core/crossbeam-skiplist-apache-license.md (Apache License v2.0)
