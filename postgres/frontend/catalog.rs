@@ -2094,6 +2094,126 @@ impl SnapshotRows for InformationSchemaTablesTable {
     }
 }
 
+/// FIXME(pg-information-schema): This ports the `column_privileges` view of PostgreSQL's
+/// `information_schema.sql` as Rust, because tursopg cannot run that file. It lists the
+/// columns of the tables of users only, and it hand-codes the `pg_has_role` filter of the
+/// view. The FIXME on `InformationSchemaColumnsTable` says what removes it.
+///
+/// Virtual table implementation for information_schema.column_privileges
+#[derive(Debug)]
+struct InformationSchemaColumnPrivilegesTable;
+
+impl SnapshotRows for InformationSchemaColumnPrivilegesTable {
+    const SCHEMA: &'static str = "CREATE TABLE pg_information_schema_column_privileges (
+            grantor TEXT,
+            grantee TEXT,
+            table_catalog TEXT,
+            table_schema TEXT,
+            table_name TEXT,
+            column_name TEXT,
+            privilege_type TEXT,
+            is_grantable TEXT
+        )";
+    const TABLE_OID: Option<i64> = None;
+    const ESTIMATED_COST: f64 = 1000.0;
+    const ESTIMATED_ROWS: u32 = 1000;
+
+    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+        use crate::acl::{Acl, Privileges, PUBLIC_OID};
+        /// The privileges that a column can have, with the names the view gives them.
+        const COLUMN_PRIVILEGES: [(Privileges, &str); 4] = [
+            (Privileges::INSERT, "INSERT"),
+            (Privileges::SELECT, "SELECT"),
+            (Privileges::UPDATE, "UPDATE"),
+            (Privileges::REFERENCES, "REFERENCES"),
+        ];
+        let schema = conn.current_schema();
+        let roles = schema_roles(&schema);
+        let catalog = db_name_from_path(conn.db_file_path());
+        let current = conn.current_role();
+        // As in the view, a role sees the privileges that it gave or has, and
+        // those of PUBLIC. A role has the privileges of the roles it inherits.
+        let is_current = |oid: i64| {
+            roles.is_superuser(current)
+                || role_id_from_oid(oid).is_some_and(|role| roles.has_privileges_of(current, role))
+        };
+        let role_name = |oid: i64| role_name_by_oid(roles, oid).unwrap_or_else(|| oid.to_string());
+
+        // The view is a UNION, so a privilege that both the list of the table
+        // and the list of a column give has one row.
+        let mut rows = std::collections::BTreeSet::new();
+        for (namespace, name, table) in user_tables_sorted(&schema) {
+            let Some(class) = crate::classes::class_catalog(&schema)
+                .and_then(|classes| classes.get_by_name(namespace, &name))
+            else {
+                continue;
+            };
+            let owner = role_oid(class.relowner);
+            let table_acl = class
+                .relacl
+                .clone()
+                .unwrap_or_else(|| Acl::default_for(class.relkind, owner));
+            for column in table.columns() {
+                let column_name = &column.name;
+                let column_acl = class.attacls.get(column_name);
+                let entries = table_acl
+                    .entries()
+                    .chain(column_acl.into_iter().flat_map(Acl::entries));
+                for (grantee, privileges, grantor) in entries {
+                    if grantee != PUBLIC_OID && !is_current(grantee) && !is_current(grantor) {
+                        continue;
+                    }
+                    // The owner of the table can always grant its privileges.
+                    let is_grantable = role_id_from_oid(grantee)
+                        .filter(|_| grantee != PUBLIC_OID)
+                        .is_some_and(|grantee| roles.has_privileges_of(grantee, class.relowner));
+                    for (privilege, privilege_name) in COLUMN_PRIVILEGES {
+                        if privileges.contains(privilege) {
+                            rows.insert((
+                                schema_name_of(&schema, namespace).to_string(),
+                                class.relname.clone(),
+                                column_name.clone(),
+                                grantor,
+                                grantee,
+                                privilege_name,
+                                is_grantable,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        rows.into_iter()
+            .map(
+                |(
+                    table_schema,
+                    table_name,
+                    column_name,
+                    grantor,
+                    grantee,
+                    privilege,
+                    grantable,
+                )| {
+                    vec![
+                        Value::build_text(role_name(grantor)),
+                        Value::build_text(if grantee == PUBLIC_OID {
+                            "PUBLIC".to_string()
+                        } else {
+                            role_name(grantee)
+                        }),
+                        Value::build_text(catalog.clone()),
+                        Value::build_text(table_schema),
+                        Value::build_text(table_name),
+                        Value::build_text(column_name),
+                        Value::build_text(privilege),
+                        Value::build_text(if grantable { "YES" } else { "NO" }),
+                    ]
+                },
+            )
+            .collect()
+    }
+}
+
 /// The columns of information_schema.columns that depend on the type of the
 /// column and its modifier.
 #[derive(Default)]
@@ -4291,6 +4411,11 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         "pg_information_schema_columns",
         VTabKind::TableValuedFunction,
         SnapshotCatalog::<InformationSchemaColumnsTable>::new(),
+    );
+    options = options.native_module(
+        "pg_information_schema_column_privileges",
+        VTabKind::TableValuedFunction,
+        SnapshotCatalog::<InformationSchemaColumnPrivilegesTable>::new(),
     );
     options = options.native_module(
         "pg_get_tabledef",

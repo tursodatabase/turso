@@ -254,6 +254,66 @@ expect {
     1|2
 }
 
+# information_schema.column_privileges
+
+test column-privileges-lists-the-privileges-of-the-table-and-of-its-columns {
+    CREATE ROLE cp_listed;
+    CREATE ROLE cp_listed_all;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_listed;
+    GRANT SELECT ON t TO cp_listed_all;
+    GRANT INSERT (s) ON t TO PUBLIC;
+    SELECT grantor, grantee, table_schema, table_name, column_name, privilege_type, is_grantable
+    FROM information_schema.column_privileges
+    WHERE table_name = 't' ORDER BY column_name, grantee, privilege_type;
+}
+expect {
+    postgres|cp_listed|public|t|id|SELECT|NO
+    postgres|cp_listed_all|public|t|id|SELECT|NO
+    postgres|postgres|public|t|id|INSERT|YES
+    postgres|postgres|public|t|id|REFERENCES|YES
+    postgres|postgres|public|t|id|SELECT|YES
+    postgres|postgres|public|t|id|UPDATE|YES
+    postgres|PUBLIC|public|t|s|INSERT|NO
+    postgres|cp_listed|public|t|s|UPDATE|NO
+    postgres|cp_listed_all|public|t|s|SELECT|NO
+    postgres|postgres|public|t|s|INSERT|YES
+    postgres|postgres|public|t|s|REFERENCES|YES
+    postgres|postgres|public|t|s|SELECT|YES
+    postgres|postgres|public|t|s|UPDATE|YES
+}
+
+# A role sees the privileges that it has or gave, and those of PUBLIC.
+test column-privileges-shows-a-role-its-own-rows {
+    CREATE ROLE cp_seen;
+    CREATE ROLE cp_unseen;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id) ON t TO cp_seen;
+    GRANT SELECT (s) ON t TO cp_unseen;
+    GRANT UPDATE (s) ON t TO PUBLIC;
+    SET ROLE cp_seen;
+    SELECT grantor, grantee, column_name, privilege_type, is_grantable
+    FROM information_schema.column_privileges
+    WHERE table_name = 't' ORDER BY column_name, grantee, privilege_type;
+}
+expect {
+    postgres|cp_seen|id|SELECT|NO
+    postgres|PUBLIC|s|UPDATE|NO
+}
+
+test column-privileges-shows-one-row-for-a-privilege-given-twice {
+    CREATE ROLE cp_twice;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT ON t TO cp_twice;
+    GRANT SELECT (id) ON t TO cp_twice;
+    SELECT column_name, privilege_type FROM information_schema.column_privileges
+    WHERE table_name = 't' AND grantee = 'cp_twice' ORDER BY column_name;
+}
+expect {
+    id|SELECT
+    s|SELECT
+}
+
 # Statements that GRANT and REVOKE refuse
 
 test grant-of-delete-on-a-column-fails {

@@ -675,7 +675,9 @@ and not before it.
 columns of a table. The privileges that a column can have are `SELECT`,
 `INSERT`, `UPDATE` and `REFERENCES`; another one fails with `invalid
 privilege type ... for column` (SQLSTATE 0LP01). The privileges of a column
-are stored in a list of the column, which `pg_attribute.attacl` shows. As in PostgreSQL, a statement may use a column when
+are stored in a list of the column, which `pg_attribute.attacl` shows, and
+`information_schema.column_privileges` lists them together with the
+privileges on the table. As in PostgreSQL, a statement may use a column when
 its role has the privilege on the table or on that column:
 
 - `SELECT`, `COPY`, `WHERE` and `RETURNING` need `SELECT` on each column

@@ -368,6 +368,13 @@ impl Acl {
         })
     }
 
+    /// The grantee, the privileges and the grantor of each entry.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (i64, Privileges, i64)> + '_ {
+        self.items
+            .iter()
+            .map(|item| (item.grantee, item.privileges, item.grantor))
+    }
+
     /// Whether role `oid` is a grantee or a grantor of an entry.
     pub(crate) fn names_role(&self, oid: i64) -> bool {
         self.items

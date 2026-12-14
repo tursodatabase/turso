@@ -123,7 +123,8 @@ SQLSTATE 0A000, where PostgreSQL drops the schema.
 
 `GRANT` and `REVOKE` take a column list for `SELECT`, `INSERT`, `UPDATE` and
 `REFERENCES` on a table, such as `GRANT UPDATE (title, content) ON posts TO
-authenticated`. `pg_attribute.attacl` shows the privileges. As in PostgreSQL, a statement may use a column when its role
+authenticated`. `pg_attribute.attacl` and `information_schema.column_privileges`
+show the privileges. As in PostgreSQL, a statement may use a column when its role
 has the privilege on the table or on that column: `SELECT`, `COPY`, `WHERE` and
 `RETURNING` need `SELECT` on each column that they read, `INSERT` and `UPDATE`
 need the privilege on each column that they give a value to, and a foreign key

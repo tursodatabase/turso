@@ -8086,7 +8086,10 @@ pub fn is_catalog_table_name(name: &str) -> bool {
 /// tursopg implements. A lookup of the name in pg_class, in the
 /// information_schema namespace, would replace it.
 pub fn is_information_schema_view(name: &str) -> bool {
-    matches!(name, "schemata" | "tables" | "columns")
+    matches!(
+        name,
+        "schemata" | "tables" | "columns" | "column_privileges"
+    )
 }
 
 /// Whether `name` is a table or view of pg_catalog: a catalog table name
