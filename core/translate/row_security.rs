@@ -569,7 +569,7 @@ fn columns_of_table(expr: &ast::Expr, internal_id: ast::TableInternalId) -> Resu
 
 /// A condition that no row passes.
 fn no_rows() -> ast::Expr {
-    ast::Expr::Literal(ast::Literal::Numeric("0".to_string()))
+    ast::Expr::Literal(ast::Literal::False)
 }
 
 /// ALTER TABLE ... ENABLE ROW LEVEL SECURITY, or DISABLE when `enabled` is
@@ -1046,14 +1046,14 @@ mod tests {
             row_policy("r", false, Some(equals("r", 1)), None),
         ];
 
-        assert_eq!(
-            texts(&conditions_of(&policies, using_condition)),
-            vec![(None, "0".to_string())]
-        );
-        assert_eq!(
-            texts(&conditions_of(&[], with_check_condition)),
-            vec![(None, "0".to_string())]
-        );
+        for conditions in [
+            conditions_of(&policies, using_condition),
+            conditions_of(&[], with_check_condition),
+        ] {
+            assert_eq!(conditions.len(), 1);
+            assert_eq!(conditions[0].policy, None);
+            assert_eq!(conditions[0].expr, ast::Expr::Literal(ast::Literal::False));
+        }
     }
 
     fn row_policy(
