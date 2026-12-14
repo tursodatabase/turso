@@ -243,3 +243,244 @@ expect error {
 expect @tursopg error {
     Column zz not found in table t
 }
+
+# Foreign key options and statements that tursopg refuses with 0A000. Each
+# test gives the PostgreSQL result, so the tursopg run reports "gap fixed"
+# when tursopg gives it. Where an option can be wrong in two directions,
+# one test checks that it accepts and another that it refuses.
+
+@compat-gap "syntax:foreign-key"
+test fk-deferrable-initially-deferred-accepts-parent-inserted-later {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO c VALUES (1);
+    INSERT INTO p VALUES (1);
+    COMMIT;
+    SELECT pid FROM c;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a DEFERRABLE / INITIALLY DEFERRED constraint is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-deferrable-initially-deferred-rejects-orphan-at-commit {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED);
+    BEGIN;
+    INSERT INTO c VALUES (1);
+    COMMIT;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a DEFERRABLE / INITIALLY DEFERRED constraint is not supported
+}
+
+@compat-gap "syntax:set-constraints"
+test fk-set-constraints-deferred-defers-an-immediate-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) DEFERRABLE INITIALLY IMMEDIATE);
+    BEGIN;
+    SET CONSTRAINTS c_pid_fkey DEFERRED;
+    INSERT INTO c VALUES (1);
+    INSERT INTO p VALUES (1);
+    COMMIT;
+    SELECT pid FROM c;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a DEFERRABLE / INITIALLY DEFERRED constraint is not supported
+}
+
+# SET CONSTRAINTS ALL in a transaction without deferrable keys changes
+# nothing in PostgreSQL. Test frameworks such as Django's send it.
+@compat-gap "syntax:set-constraints"
+test fk-set-constraints-all-without-deferrable-keys {
+    BEGIN;
+    SET CONSTRAINTS ALL DEFERRED;
+    COMMIT;
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CONSTRAINTS SET is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test fk-drop-constraint-stops-checking-the-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    ALTER TABLE c DROP CONSTRAINT c_pid_fkey;
+    INSERT INTO c VALUES (99);
+    SELECT pid, (SELECT count(*) FROM pg_constraint WHERE contype = 'f') FROM c;
+}
+expect {
+    99|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ALTER TABLE DROP CONSTRAINT is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-match-full-rejects-partly-null-key {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b) MATCH FULL);
+    INSERT INTO c VALUES (1, NULL);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_a_b_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a MATCH FULL / MATCH PARTIAL foreign key is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-match-full-accepts-all-null-key {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (a int, b int, FOREIGN KEY (a, b) REFERENCES p (a, b) MATCH FULL);
+    INSERT INTO c VALUES (NULL, NULL);
+    SELECT count(*) FROM c;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a MATCH FULL / MATCH PARTIAL foreign key is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-not-valid-accepts-existing-orphan {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int);
+    INSERT INTO c VALUES (99);
+    ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;
+    SELECT conname, convalidated FROM pg_constraint WHERE contype = 'f';
+}
+expect {
+    c_pid_fkey|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a NOT VALID constraint is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-not-valid-rejects-new-orphan {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int);
+    INSERT INTO c VALUES (99);
+    ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;
+    INSERT INTO c VALUES (98);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a NOT VALID constraint is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test fk-validate-constraint-rejects-existing-orphan {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int);
+    INSERT INTO c VALUES (99);
+    ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;
+    ALTER TABLE c VALIDATE CONSTRAINT c_pid_fkey;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_pid_fkey"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a NOT VALID constraint is not supported
+}
+
+@compat-gap "syntax:alter-table"
+test fk-validate-constraint-marks-key-valid {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id) NOT VALID;
+    ALTER TABLE c VALIDATE CONSTRAINT c_pid_fkey;
+    SELECT convalidated FROM pg_constraint WHERE conname = 'c_pid_fkey';
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a NOT VALID constraint is not supported
+}
+
+# VALIDATE CONSTRAINT of a key that is valid already changes nothing in
+# PostgreSQL.
+@compat-gap "syntax:alter-table"
+test fk-validate-constraint-of-a-valid-key {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    ALTER TABLE c VALIDATE CONSTRAINT c_pid_fkey;
+    SELECT convalidated FROM pg_constraint WHERE conname = 'c_pid_fkey';
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    VALIDATE CONSTRAINT is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-on-delete-set-null-column-list-clears-only-listed-columns {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (id int PRIMARY KEY, tenant int, pid int, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET NULL (pid));
+    INSERT INTO p VALUES (1, 10);
+    INSERT INTO c VALUES (1, 1, 10);
+    DELETE FROM p;
+    SELECT id, tenant, pid IS NULL FROM c;
+}
+expect {
+    1|1|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ON DELETE SET NULL / SET DEFAULT with a column list is not supported
+}
+
+@compat-gap "syntax:foreign-key"
+test fk-on-delete-set-default-column-list-resets-only-listed-columns {
+    CREATE TABLE p (tenant int, id int, PRIMARY KEY (tenant, id));
+    CREATE TABLE c (id int PRIMARY KEY, tenant int, pid int DEFAULT 0, FOREIGN KEY (tenant, pid) REFERENCES p (tenant, id) ON DELETE SET DEFAULT (pid));
+    INSERT INTO p VALUES (1, 0), (1, 10);
+    INSERT INTO c VALUES (1, 1, 10);
+    DELETE FROM p WHERE id = 10;
+    SELECT id, tenant, pid FROM c;
+}
+expect {
+    1|1|0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ON DELETE SET NULL / SET DEFAULT with a column list is not supported
+}
