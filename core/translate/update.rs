@@ -376,29 +376,32 @@ fn prepare_update_plan(
         check_update_from_column_ambiguity(from_tables.joined_tables(), connection.as_ref())?;
     }
 
-    let target_identifier = body.tbl_name.alias.as_ref().map_or_else(
-        || normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str()),
-        |alias| normalize_ident(resolver.schema().ident_rules(), alias.as_str()),
-    );
-    let target_table_name =
-        normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str());
     // The subqueries of RETURNING, and for a plain UPDATE also those of SET
     // and WHERE.
     let mut non_from_clause_subqueries = vec![];
     // The subqueries of the SELECT of UPDATE ... FROM: those of the ON
     // clauses, SET and WHERE.
     let mut select_subqueries = vec![];
-    // Reject fairly specific cases like UPDATE t SET x=5 FROM t.
-    let illegal_target_reference = from_tables.joined_tables().iter().any(|joined| {
-        joined.namespace == namespace
-            && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
-                == target_identifier
-            && crate::schema::ident::same(
-                resolver.schema().ident_rules(),
-                joined.table.name(),
-                &target_table_name,
-            )
-    });
+    // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
+    // UPDATE ... FROM has FROM tables, so the names are made only for it.
+    let illegal_target_reference = !from_tables.joined_tables().is_empty() && {
+        let target_identifier = body.tbl_name.alias.as_ref().map_or_else(
+            || normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str()),
+            |alias| normalize_ident(resolver.schema().ident_rules(), alias.as_str()),
+        );
+        let target_table_name =
+            normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str());
+        from_tables.joined_tables().iter().any(|joined| {
+            joined.namespace == namespace
+                && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
+                    == target_identifier
+                && crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    joined.table.name(),
+                    &target_table_name,
+                )
+        })
+    };
     if illegal_target_reference {
         bail_parse_error!(
             "target object/alias may not appear in FROM clause: {}",
