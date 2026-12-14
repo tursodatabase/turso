@@ -460,11 +460,14 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// The objects that depend on the table or view `name` of `namespace`,
     /// directly or through other objects, which DROP without CASCADE refuses
-    /// to leave without it. Each object comes before the objects that it
-    /// depends on, so they can be dropped in this order.
+    /// to leave without it: views and the foreign keys of other tables. Each
+    /// object comes before the objects that it depends on, so they can be
+    /// dropped in this order.
     ///
-    /// SQLite records no dependencies: it drops the relation, and a view
-    /// that reads it fails when it is read.
+    /// SQLite records no dependencies: it drops the relation, a view that
+    /// reads it fails when it is read, and its foreign keys are handled as
+    /// for a `DELETE` of every row
+    /// ([Dialect::table_removal_runs_foreign_key_actions]).
     fn relation_dependents(
         &self,
         schema: &Schema,
@@ -605,6 +608,27 @@ pub trait Dialect: Send + Sync + 'static {
     /// runs after the row is deleted or updated, and fails only if a child
     /// row still references the old key at its turn.
     fn checks_restrict_before_actions(&self) -> bool;
+
+    /// Whether `DROP TABLE` and `TRUNCATE` run the foreign key actions on the
+    /// rows that they remove, as a `DELETE` does: `CASCADE`, `SET NULL` and
+    /// `SET DEFAULT` change the child rows, and `RESTRICT` and `NO ACTION`
+    /// fail when a child row references a removed row.
+    ///
+    /// SQLite runs them: when foreign keys are on and a key references the
+    /// table, or the table has a deferred key, `DROP TABLE` first deletes
+    /// every row of the table (`sqlite3FkDropTable`). PostgreSQL runs none.
+    /// A dialect can return false only if [Dialect::relation_dependents]
+    /// lists the foreign keys of other tables that reference the table, so
+    /// that DROP TABLE refuses them, and [DialectChecks::check_truncate]
+    /// refuses them for TRUNCATE, unless the statement removes their tables.
+    /// Then the statement, with the other statements of the same removal,
+    /// removes every row that references a removed row, so no immediate
+    /// violation remains. The removal does not count rows for deferred keys:
+    /// with [crate::Connection::set_defer_foreign_keys] on, a violation that
+    /// the transaction counted for a removed row stays counted, and COMMIT
+    /// fails. PostgreSQL refuses such a removal earlier, with 55006, because
+    /// the table has pending trigger events.
+    fn table_removal_runs_foreign_key_actions(&self) -> bool;
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.

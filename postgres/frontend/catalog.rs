@@ -29,7 +29,7 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr, walk_expr_mut, Connection, Dialect, DialectChecks,
+    text_array_literal, walk_expr, walk_expr_mut, Connection, Dialect, DialectChecks, DialectError,
     DialectTyping, Func, IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register,
     Result, ScalarFunc, Statement, Value, WalkControl, MAIN_DB_ID,
 };
@@ -620,6 +620,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        false
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }
@@ -1098,6 +1102,41 @@ impl DialectChecks for PostgresDialect {
             format!("data type {shown} has no default operator class for access method \"btree\""),
             None,
         ))
+    }
+
+    fn check_truncate(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+        dependents: &[Dependent],
+    ) -> Result<()> {
+        // PostgreSQL names the first referencing table, in the order of
+        // `relation_dependents`.
+        let Some((child_namespace, child_table)) =
+            dependents
+                .iter()
+                .find_map(|dependent| match &dependent.object {
+                    DependentObject::ForeignKey {
+                        namespace, table, ..
+                    } => Some((*namespace, table.as_str())),
+                    DependentObject::View { .. } => None,
+                })
+        else {
+            return Ok(());
+        };
+
+        let child = declared_relation_name(schema, child_namespace, child_table);
+        let target = declared_relation_name(schema, namespace, table);
+
+        Err(LimboError::Dialect(Box::new(DialectError {
+            code: SQLSTATE_FEATURE_NOT_SUPPORTED,
+            message: "cannot truncate a table referenced in a foreign key constraint".into(),
+            detail: Some(format!("Table \"{child}\" references \"{target}\".")),
+            hint: Some(format!(
+                "Truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE."
+            )),
+        })))
     }
 }
 
@@ -4706,7 +4745,7 @@ fn view_rule_dependencies(schema: &Schema) -> Vec<Dependency> {
 
 /// The views that depend on the table or view `name` of `namespace` in
 /// pg_depend, directly or through other views, each before the relations it
-/// reads.
+/// reads, and then the foreign keys of other tables that reference it.
 pub(crate) fn relation_dependents(
     schema: &Schema,
     namespace: NamespaceId,
@@ -4771,7 +4810,83 @@ pub(crate) fn relation_dependents(
         &mut seen,
         &mut dependents,
     );
+    // A foreign key depends on the relation alone. The keys come last, the
+    // latest table first, so that DROP, which reports the list from its end,
+    // names them in the order of their tables.
+    dependents.extend(
+        foreign_keys_referencing(schema, classes, namespace, name)
+            .into_iter()
+            .rev()
+            .map(|object| Dependent {
+                object,
+                depends_on: (relation.relnamespace, relation.relname.clone()),
+            }),
+    );
+
     dependents
+}
+
+/// The foreign keys of tables other than table `table` of `namespace` that
+/// reference it, in the order of their tables in pg_class and then of the
+/// keys in each table.
+// FIXME(pg-depend): This finds the keys by reading every table. The
+// pg_depend rows of `table` replace this scan.
+fn foreign_keys_referencing(
+    schema: &Schema,
+    classes: &crate::classes::ClassCatalog,
+    namespace: NamespaceId,
+    table: &str,
+) -> Vec<DependentObject> {
+    let mut keys = Vec::new();
+
+    for child_namespace in schema.namespace_ids() {
+        for child in schema.tables(child_namespace) {
+            let Table::BTree(btree) = child.as_ref() else {
+                continue;
+            };
+
+            if child_namespace == namespace && btree.name.is(table) {
+                continue;
+            }
+
+            keys.extend(
+                btree
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk.parent_namespace == namespace && fk.parent_table.is(table))
+                    .map(|fk| (child_namespace, btree.as_ref(), fk.as_ref())),
+            );
+        }
+    }
+
+    let class_oid = |namespace: NamespaceId, name: &str| {
+        classes.get_by_name(namespace, name).map(|class| class.oid)
+    };
+    keys.sort_by(|(a_ns, a_table, a_fk), (b_ns, b_table, b_fk)| {
+        class_oid(*a_ns, a_table.name.as_str())
+            .cmp(&class_oid(*b_ns, b_table.name.as_str()))
+            .then_with(|| a_ns.cmp(b_ns))
+            .then_with(|| a_table.name.as_str().cmp(b_table.name.as_str()))
+            .then_with(|| a_fk.decl_order.cmp(&b_fk.decl_order))
+    });
+
+    keys.into_iter()
+        .map(|(child_namespace, child, fk)| {
+            let child_name = child.name.as_str();
+            let constraint = fk.constraint_name.clone().unwrap_or_else(|| {
+                crate::error::default_fk_constraint_name(
+                    &declared_relation_name(schema, child_namespace, child_name),
+                    &fk.child_columns,
+                )
+            });
+
+            DependentObject::ForeignKey {
+                namespace: child_namespace,
+                table: child_name.to_string(),
+                constraint,
+            }
+        })
+        .collect()
 }
 
 /// Fixed PostgreSQL OID of pg_rewrite, which has the rewrite rules of views.
@@ -5941,13 +6056,11 @@ pub(crate) fn relation_name(
     if let Some(class) = class {
         return class_name(conn, schema, class);
     }
-    let declared_name = schema
-        .get_btree_table(namespace, name)
-        .map_or_else(|| name.to_string(), |table| table.name.as_str().to_string());
+
     format!(
         "{}.{}",
         quote_identifier(schema_name_of(schema, namespace)),
-        quote_identifier(&declared_name)
+        quote_identifier(&declared_relation_name(schema, namespace, name))
     )
 }
 
@@ -5968,6 +6081,19 @@ pub(crate) fn class_name(
         quote_identifier(schema_name_of(schema, class.relnamespace)),
         quote_identifier(&class.relname)
     )
+}
+
+/// The bare name of relation `name` of `namespace`, as it was declared.
+fn declared_relation_name(schema: &Schema, namespace: NamespaceId, name: &str) -> String {
+    crate::classes::class_catalog(schema)
+        .and_then(|catalog| catalog.get_by_name(namespace, name))
+        .map(|class| class.relname.clone())
+        .or_else(|| {
+            schema
+                .get_btree_table(namespace, name)
+                .map(|table| table.name.as_str().to_string())
+        })
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// The oid of the relation that the name `name`, written without a schema,

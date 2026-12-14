@@ -143,6 +143,7 @@ pub fn plan_delete(
         &scope,
         connection,
         namespace,
+        command,
     )?;
 
     // A DELETE with a subquery in WHERE reads its rowids with a SELECT first.
@@ -161,6 +162,24 @@ pub fn plan_delete(
             privilege,
             reads_target_columns,
         )?;
+
+        if truncate {
+            let dependents = crate::translate::view::dependents_outside_removal(
+                resolver,
+                connection,
+                target.namespace,
+                &lowercase_name,
+            );
+            resolver.with_schema(target.namespace.database_id, |schema| {
+                connection.dialect().checks().check_truncate(
+                    schema,
+                    target.namespace.id,
+                    &lowercase_name,
+                    &dependents,
+                )
+            })?;
+        }
+
         roles::hide_constraint_values_from_role_without_select(
             program,
             resolver,
@@ -181,15 +200,19 @@ pub fn plan_delete(
     let Plan::Delete(ref delete) = delete_plan else {
         panic!("delete_plan is not a DeletePlan");
     };
-    super::stmt_journal::set_delete_stmt_journal_flags(program, delete, resolver, connection)?;
+
+    super::stmt_journal::set_delete_stmt_journal_flags(program, delete, resolver)?;
     let opts = ProgramBuilderOpts::new(1, estimate_num_instructions(delete), 0);
     program.extend(&opts);
     Ok(delete_plan)
 }
 
 /// Emits the DELETE of every row of `table` that DROP TABLE runs when foreign
-/// keys are on, as SQLite's `sqlite3FkDropTable` does. The statement fails if
-/// an immediate violation remains, before DROP TABLE changes the schema.
+/// keys are on, as SQLite's `sqlite3FkDropTable` does. A dialect that runs no
+/// foreign key actions on table removal gets no DELETE
+/// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+/// statement fails if an immediate violation remains, before DROP TABLE
+/// changes the schema.
 ///
 /// The DELETE needs no privilege on the table and no row-level security
 /// policy limits it, because the rows go away with the table.
@@ -201,7 +224,11 @@ pub fn emit_delete_of_dropped_table(
     table: &Arc<Table>,
     namespace: NamespaceRef,
 ) -> Result<()> {
-    if !connection.foreign_keys_enabled() {
+    if !connection.foreign_keys_enabled()
+        || !connection
+            .dialect()
+            .table_removal_runs_foreign_key_actions()
+    {
         return Ok(());
     }
 
@@ -269,6 +296,7 @@ pub fn emit_delete_of_dropped_table(
             &BindScope::default(),
             connection,
             namespace,
+            Command::Delete,
         )?;
         optimize_delete_plan(program, &mut plan, resolver, connection)?;
         emit_program(connection, resolver, program, plan)
@@ -412,6 +440,7 @@ pub fn prepare_delete_plan(
     scope: &BindScope,
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
+    command: Command,
 ) -> Result<Plan> {
     let btree_table_for_triggers = table.btree();
     let table = if let Some(table) = table.virtual_table() {
@@ -501,9 +530,18 @@ pub fn prepare_delete_plan(
         .as_ref()
         .is_some_and(|bt| delete_fires_triggers(program, resolver, namespace, bt, connection));
 
-    let checks_fks = btree_table_for_triggers
-        .as_ref()
-        .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
+    // A TRUNCATE of a dialect that runs no foreign key actions on table
+    // removal does no foreign key work for the rows it deletes.
+    let runs_fk_actions = match command {
+        Command::Truncate => connection
+            .dialect()
+            .table_removal_runs_foreign_key_actions(),
+        Command::Select | Command::Insert | Command::Update | Command::Delete => true,
+    };
+    let checks_fks = runs_fk_actions
+        && btree_table_for_triggers
+            .as_ref()
+            .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
     // SQLite erases the whole table with OP_Clear in this case. It does not
     // call sqlite3WhereBegin() then, so it never checks whether it can use
     // the INDEXED BY index.

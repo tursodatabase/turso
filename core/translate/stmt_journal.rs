@@ -376,7 +376,6 @@ pub(crate) fn set_delete_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &DeletePlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
 ) -> Result<()> {
     let Some(target_table) = plan.table_references.joined_tables().first() else {
         crate::bail_parse_error!("DELETE should have one target table");
@@ -385,12 +384,7 @@ pub(crate) fn set_delete_stmt_journal_flags(
         return Ok(()); // Virtual table — keep conservative defaults.
     };
     let has_triggers = plan.safety.reasons.contains(&DmlSafetyReason::Trigger);
-    let has_fks = table_has_fks(
-        connection,
-        resolver,
-        target_table.namespace,
-        &btree_table.name.key(),
-    );
+    let has_fks = plan.checks_fks;
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a
     // Scan, so affects_max_1_row correctly returns false — no false optimization.
