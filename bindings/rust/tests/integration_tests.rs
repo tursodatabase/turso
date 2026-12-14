@@ -1106,6 +1106,69 @@ async fn test_clone_retries_while_dropped_commit_waits_for_io() -> turso::Result
     Ok(())
 }
 
+#[cfg(feature = "io_memory_yield")]
+#[tokio::test]
+async fn test_cancelled_dropped_commit_reports_once() -> turso::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let db = Builder::new_local("cancelled-commit.db")
+        .with_io("memory_yield")
+        .build()
+        .await?;
+    let conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute("CREATE TABLE t(x INTEGER)", ()).await?;
+    let mut tx = conn.unchecked_transaction().await?;
+    tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+    tx.set_drop_behavior(turso::transaction::DropBehavior::Commit);
+    drop(tx);
+
+    // This poll suspends in the deferred COMMIT; then the caller cancels it.
+    {
+        let mut cleanup = std::pin::pin!(conn.execute("SELECT 1", ()));
+        assert!(cleanup
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+    // The engine rolled the transaction back, so the commit cannot finish.
+    // The next statement reports that once instead of continuing silently.
+    let error = other.execute("SELECT 1", ()).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Error(msg) if msg.contains("commit was interrupted")),
+        "{error}"
+    );
+    assert_eq!(other.execute("INSERT INTO t VALUES (2)", ()).await?, 1);
+    let count = db
+        .connect()?
+        .prepare("SELECT count(*) FROM t")
+        .await?
+        .query_row(())
+        .await?;
+    assert_eq!(count.get::<i64>(0)?, 1);
+
+    // A batch reports the interrupted commit too.
+    let mut tx = conn.unchecked_transaction().await?;
+    tx.execute("INSERT INTO t VALUES (3)", ()).await?;
+    tx.set_drop_behavior(turso::transaction::DropBehavior::Commit);
+    drop(tx);
+    {
+        let mut cleanup = std::pin::pin!(conn.execute("SELECT 1", ()));
+        assert!(cleanup
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+    }
+    let error = other.execute_batch("SELECT 1").await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Error(msg) if msg.contains("commit was interrupted")),
+        "{error}"
+    );
+    assert_eq!(other.execute("INSERT INTO t VALUES (4)", ()).await?, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;

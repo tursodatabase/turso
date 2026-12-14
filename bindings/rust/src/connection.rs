@@ -96,6 +96,7 @@ impl Connection {
     }
 
     pub(crate) async fn start_statement(&self) -> Result<ConnectionOperationGuard> {
+        self.check_interrupted_commit()?;
         if self.has_dangling_tx() {
             let _operation = self.operation_gate.acquire(Operation::TransactionCleanup)?;
             self.maybe_handle_dangling_tx_without_operation_guard()
@@ -104,11 +105,43 @@ impl Connection {
         self.operation_gate.acquire(Operation::Statement)
     }
 
+    /// Report a deferred commit that ended before it finished, once.
+    fn check_interrupted_commit(&self) -> Result<()> {
+        if self.take_interrupted_commit() {
+            return Err(Error::Error(
+                "the dropped transaction's commit was interrupted; check whether it was committed"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn has_dangling_tx(&self) -> bool {
         self.inner
             .as_ref()
             .is_some_and(|conn| !conn.get_auto_commit())
             && self.transaction_state.lock().unwrap().pending.is_some()
+    }
+
+    /// Report and clear a deferred commit whose transaction ended before the
+    /// commit finished. A caller can cancel the call that runs the commit
+    /// while it waits for I/O, and the commit then may or may not have reached
+    /// the disk. Returning an error once stops later statements from
+    /// continuing as if the commit had finished. A cleanup that is still
+    /// running holds the cleanup bit, so its commit is not reported.
+    fn take_interrupted_commit(&self) -> bool {
+        let Some(inner) = self.inner.as_ref() else {
+            return false;
+        };
+        if !inner.get_auto_commit() || self.operation_gate.cleanup_active() {
+            return false;
+        }
+        let mut state = self.transaction_state.lock().unwrap();
+        if matches!(state.pending, Some((_, DropBehavior::Commit))) {
+            state.pending = None;
+            return true;
+        }
+        false
     }
 
     /// Record that a `Transaction` handle started a transaction and return the
@@ -208,6 +241,7 @@ impl Connection {
 
     /// Execute a batch of SQL statements on the database.
     pub async fn execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {
+        self.check_interrupted_commit()?;
         let _operation = self.acquire_exclusive_operation()?;
         self.maybe_handle_dangling_tx_without_operation_guard()
             .await?;
@@ -318,6 +352,7 @@ impl Connection {
         if stmts.is_empty() {
             return Ok(Vec::new());
         }
+        self.check_interrupted_commit()?;
         for (index, stmt) in stmts.iter().enumerate() {
             stmt.validate_params()
                 .map_err(|error| Error::BatchStatementFailed {
@@ -499,7 +534,18 @@ impl Connection {
                     current.pending = Some((generation, behavior));
                     commit_error = Some(error);
                 }
-                Err(error) => return Err(commit_error.unwrap_or(error)),
+                Err(error) => {
+                    // The engine ended the transaction, so the stored action
+                    // cannot run. Report the error once instead of on every
+                    // later call.
+                    if conn.get_auto_commit() {
+                        let mut current = self.transaction_state.lock().unwrap();
+                        if current.pending == Some((generation, behavior)) {
+                            current.pending = None;
+                        }
+                    }
+                    return Err(commit_error.unwrap_or(error));
+                }
             }
         }
         let mut current = self.transaction_state.lock().unwrap();
@@ -658,6 +704,11 @@ impl ConnectionOperationGate {
         Self {
             state: AtomicUsize::new(0),
         }
+    }
+
+    /// Whether a deferred cleanup holds the gate.
+    fn cleanup_active(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CLEANUP_BIT != 0
     }
 
     fn acquire(self: &Arc<Self>, operation: Operation) -> Result<ConnectionOperationGuard> {
