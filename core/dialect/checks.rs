@@ -150,11 +150,11 @@ pub trait DialectChecks {
     /// Refuses `DROP INDEX` of `index` in `namespace` when a foreign key
     /// needs the index.
     ///
-    /// PostgreSQL refuses with 2BP01 the index that a foreign key depends on
-    /// (`pg_constraint.conindid`). The PostgreSQL frontend also refuses with
-    /// 0A000 the last index with which Turso can check a foreign key. SQLite
-    /// drops the index, and each later statement that checks the foreign key
-    /// fails with "foreign key mismatch".
+    /// PostgreSQL refuses with 2BP01 to drop the index that a foreign key
+    /// depends on (`pg_constraint.conindid`). The PostgreSQL frontend also
+    /// refuses with 0A000 to drop the last index with which Turso can check a
+    /// foreign key. SQLite drops the index, and each later statement that
+    /// checks the foreign key fails with "foreign key mismatch".
     fn check_index_removal(
         &self,
         connection: &Connection,

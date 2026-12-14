@@ -1281,8 +1281,8 @@ fn is_only_index_checking_key(
 ) -> Result<bool> {
     let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child) {
         Ok(Some((resolved, _))) if !resolved.parent_uses_rowid => resolved,
-        // Turso checks a key on the rowid, or a key whose parent key no index
-        // can check, with no index.
+        // No index checks a key on the rowid, or a key whose parent key has
+        // no index in key order, so dropping an index cannot break such a key.
         Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
         Err(err) => return Err(err),
     };

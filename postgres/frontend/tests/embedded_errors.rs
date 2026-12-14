@@ -3404,7 +3404,7 @@ fn refused_drop_message_counts_the_names_that_find_a_relation() {
 
 /// A read-only transaction refuses DROP TABLE, TRUNCATE, DROP INDEX and
 /// ALTER TABLE ... DROP COLUMN with 25006 before it looks up the relation or
-/// at the foreign key that depends on it, as PostgreSQL refuses the command
+/// the foreign keys that depend on it, as PostgreSQL refuses the command
 /// when it starts.
 #[test]
 fn removal_in_a_read_only_transaction_is_refused_before_its_dependents() {
