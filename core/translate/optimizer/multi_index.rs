@@ -374,11 +374,11 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             {
                 continue;
             }
-            constraint.constraining_expr = Some(constraint.get_constraining_expr(
+            constraint.constraining_expr = Some(Box::new(constraint.get_constraining_expr(
                 &synthetic_where_terms,
                 Some(table_references),
                 None,
-            ));
+            )));
         }
         Ok((synthetic_where_terms, table_constraints))
     }

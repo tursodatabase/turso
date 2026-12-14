@@ -67,12 +67,14 @@ pub struct Constraint {
     /// None for expression-index constraints.
     pub table_col_pos: Option<usize>,
     /// The expression constrained by this constraint, if it is not a simple column reference.
-    pub expr: Option<ast::Expr>,
+    /// Boxed, because few constraints have it and the planner makes a
+    /// constraint for each side of each WHERE term that a table can use.
+    pub expr: Option<Box<ast::Expr>>,
     /// For multi-index scan branches: the constraining expression and its affinity.
     /// When set, `get_constraining_expr` uses this instead of looking up in where_clause.
     /// This is needed because multi-index branches come from sub-expressions of an OR/AND,
-    /// not directly from a top-level WHERE term.
-    pub constraining_expr: Option<(ast::Operator, ast::Expr, Affinity)>,
+    /// not directly from a top-level WHERE term. Boxed for the same reason as `expr`.
+    pub(super) constraining_expr: Option<Box<(ast::Operator, ast::Expr, Affinity)>>,
     /// A bitmask representing the set of tables that appear on the *constraining* side
     /// of the comparison expression. For example, in SELECT * FROM t1,t2,t3 WHERE t1.x = t2.x + t3.x,
     /// the lhs_mask contains t2 and t3. Thus, this constraint can only be used if t2 and t3
@@ -174,7 +176,7 @@ impl Constraint {
     ) -> (ast::Operator, ast::Expr, Affinity) {
         // For multi-index branches, use the pre-computed constraining expression
         if let Some(constraining) = &self.constraining_expr {
-            return constraining.clone();
+            return constraining.as_ref().clone();
         }
 
         let (idx, side) = self.where_clause_pos;
@@ -1002,7 +1004,7 @@ pub fn table_constraints_from_where_clause(
                         subqueries,
                     ) =>
                     {
-                        (None, Some(constrained.clone()), false, None, None)
+                        (None, Some(Box::new(constrained.clone())), false, None, None)
                     }
                     _ => continue,
                 };
@@ -2506,7 +2508,7 @@ impl AccessMethodSearch<'_, '_> {
         // Store the pre-computed constraining expression for multi-index branches
         let stored_constraining_expr = operator
             .as_ast_operator()
-            .map(|ast_op| (ast_op, constraining_expr.clone(), affinity));
+            .map(|ast_op| Box::new((ast_op, constraining_expr.clone(), affinity)));
 
         let constraint = Constraint {
             where_clause_pos: (where_term_idx, side),
