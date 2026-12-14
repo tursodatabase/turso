@@ -1247,10 +1247,31 @@ pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
     predicate: Expr,
     out_predicates: &mut Vec<T>,
 ) {
+    // A part can be large, for example a WhereTerm is 160 bytes, and the
+    // first push to a Vec makes room for 4 parts, also for one part. Thus a
+    // split into an empty list first makes room for its parts only.
+    if out_predicates.capacity() == 0 {
+        out_predicates.reserve_exact(count_and_parts(&predicate));
+    }
+    push_and_parts(predicate, out_predicates);
+}
+
+/// The number of parts that [push_and_parts] makes of `predicate`.
+fn count_and_parts(predicate: &Expr) -> usize {
     match predicate {
         Expr::Binary(left, ast::Operator::And, right) => {
-            break_predicate_at_and_boundaries(*left, out_predicates);
-            break_predicate_at_and_boundaries(*right, out_predicates);
+            count_and_parts(left) + count_and_parts(right)
+        }
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => count_and_parts(&exprs[0]),
+        _ => 1,
+    }
+}
+
+fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
+    match predicate {
+        Expr::Binary(left, ast::Operator::And, right) => {
+            push_and_parts(*left, out_predicates);
+            push_and_parts(*right, out_predicates);
         }
         // Unwrap single-element parenthesized expressions recursively: ((expr)) -> expr.
         // This is semantically equivalent since single-element Parenthesized is purely
@@ -1258,7 +1279,7 @@ pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
         // left as-is.
         Expr::Parenthesized(mut exprs) if exprs.len() == 1 => {
             let inner = exprs.pop().expect("one expression in the parentheses");
-            break_predicate_at_and_boundaries(*inner, out_predicates);
+            push_and_parts(*inner, out_predicates);
         }
         predicate => {
             out_predicates.push(predicate.into());
