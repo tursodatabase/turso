@@ -3882,8 +3882,9 @@ pub(super) fn validate_custom_type_function_call(
     args: &[Box<ast::Expr>],
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let normalized = crate::util::normalize_ident(resolver.schema().ident_rules(), name);
-    match normalized.as_str() {
+    // The key borrows the name when the name is already in its key form.
+    let normalized = resolver.schema().ident_rules().key(name);
+    match normalized.as_ref() {
         // Arrays
         "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"
         | "array_append" | "array_prepend" | "array_cat" | "array_remove" | "array_contains"
