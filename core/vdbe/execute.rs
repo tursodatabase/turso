@@ -6281,13 +6281,18 @@ pub(super) fn op_program(
     loop {
         match std::mem::take(state.active_op_state.program()) {
             OpProgramState::Start => {
+                // As in SQLite, the check of a running trigger comes before
+                // the check of the depth.
+                if calls_running_trigger(&subprogram, connection) {
+                    state.active_op_state.clear();
+                    state.pc += 1;
+                    return Ok(InsnFunctionStepResult::Step);
+                }
                 // The compiler stops at the same depth. But a foreign key action
                 // that cascades to its own table executes one program for each
                 // level of the cascade, with no compilation.
                 if state.subprogram_depth >= crate::vdbe::MAX_TRIGGER_DEPTH {
-                    return Err(
-                        LimboError::SqlError(crate::vdbe::TRIGGER_DEPTH_ERROR.to_string()).into(),
-                    );
+                    return trigger_depth_error();
                 }
                 // Try to reuse a cached statement for this PC, otherwise create a new one.
                 // When we have triggers or fk-actions with multi-row inserts, we can re-use
@@ -6441,6 +6446,30 @@ pub(super) fn op_program(
             }
         }
     }
+}
+
+/// Whether `subprogram` is the body of a trigger that runs. A trigger does
+/// not fire while it runs: its call does nothing, as in SQLite without
+/// PRAGMA recursive_triggers (OP_Program with P5).
+///
+/// This function is not inlined, so that its values are not in the stack
+/// frame of [op_program], which is on the recursive path of nested programs.
+#[inline(never)]
+fn calls_running_trigger(subprogram: &super::PreparedProgram, connection: &Connection) -> bool {
+    subprogram
+        .trigger
+        .as_ref()
+        .is_some_and(|trigger| connection.executing_triggers.contains(trigger))
+}
+
+/// The error of a call past the trigger depth limit.
+///
+/// This function is not inlined, so that the error is not in the stack frame
+/// of [op_program], which is on the recursive path of nested programs.
+#[cold]
+#[inline(never)]
+fn trigger_depth_error() -> InsnResult {
+    Err(LimboError::SqlError(crate::vdbe::TRIGGER_DEPTH_ERROR.to_string()).into())
 }
 
 /// Makes the statement of a nested trigger or foreign key action program in
