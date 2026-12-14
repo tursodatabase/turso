@@ -35,12 +35,10 @@ use turso_core::{
 };
 use turso_parser::parser::Parser;
 use turso_pg_catalog::{CatalogTable, PgPolicy};
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog::{role_id_from_oid, role_oid};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
-use crate::error::sqlstate_error;
 
 const NAME_COLUMN: usize = 1;
 const TABLE_COLUMN: usize = 2;
@@ -182,7 +180,7 @@ pub(crate) fn emit_create_policy(
     using_sql: Option<&str>,
     check_sql: Option<&str>,
 ) -> Result<usize> {
-    let writer = open_writer(program, ctx.schema)?;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgPolicy>())?;
     let row = writer.alloc_row_with_oid(program, ctx)?;
     program.emit_insn(Insn::String8 {
         value: policy.name.clone(),
@@ -234,7 +232,7 @@ pub(crate) fn emit_drop_policy(
     schema: &Schema,
     oid: i64,
 ) -> Result<()> {
-    let writer = open_writer(program, schema)?;
+    let writer = CatalogWriter::open_existing(program, schema, catalog::<PgPolicy>())?;
     let oid_reg = program.alloc_register();
     program.emit_int(oid, oid_reg);
     let row = writer.seek_row(
@@ -244,17 +242,6 @@ pub(crate) fn emit_drop_policy(
     );
     writer.delete(program, &row);
     Ok(())
-}
-
-/// Opens the stored table of `pg_policy` for writing.
-fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
-    CatalogWriter::open(program, schema, catalog::<PgPolicy>())?.ok_or_else(|| {
-        sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-            format!("the database has no {} table", PgPolicy::NAME),
-            None,
-        )
-    })
 }
 
 /// PostgreSQL's text of the condition that `stored` holds, the value of
