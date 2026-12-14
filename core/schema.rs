@@ -5279,7 +5279,12 @@ impl Schema {
                 })?;
                 continue;
             };
-            let child_pos = resolved.columns.iter().map(|c| c.child_pos).try_collect()?;
+            let child_pos = resolved
+                .columns
+                .iter()
+                .map(|c| c.child_pos)
+                .try_collect::<Vec<_>>()?
+                .into_boxed_slice();
             let parent = match resolved.parent_unique_index {
                 Some(index) => FkCheckParent::Index {
                     parent_tbl: resolved.parent_table,
