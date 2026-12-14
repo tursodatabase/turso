@@ -24,8 +24,8 @@ use turso_core::{
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, IndexColumn, Schema, Sequence,
-        Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, Index, IndexColumn, Schema,
+        Sequence, Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -1163,6 +1163,155 @@ impl DialectChecks for PostgresDialect {
             )),
         })))
     }
+
+    fn check_index_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        index: &Index,
+    ) -> Result<()> {
+        let referencing = foreign_keys_referencing(schema, namespace, &index.table_name);
+        if referencing.is_empty() {
+            return Ok(());
+        }
+        let parent = schema
+            .get_btree_table(namespace, &index.table_name)
+            .expect("an index belongs to a B-tree table");
+        let parent_oid =
+            stored_relation_oid(schema, namespace, parent.name.as_str()).unwrap_or(PG_INVALID_OID);
+        let parent_indexes = catalog_indexes_of(schema, namespace, &parent, parent_oid);
+        let index_oid = stored_relation_oid(schema, namespace, index.name.as_str());
+        let (depending, others): (Vec<_>, Vec<_>) = referencing.into_iter().partition(|key| {
+            foreign_key_index(&parent_indexes, parent_oid, key.fk, &parent)
+                .is_some_and(|used| Some(used.oid) == index_oid)
+        });
+        let target = format!(
+            "index {}",
+            relation_name(connection, schema, namespace, index.name.as_str())
+        );
+        if !depending.is_empty() {
+            let dependents = foreign_key_detail_lines(
+                connection,
+                schema,
+                &depending,
+                &format!("depends on {target}"),
+            );
+            return Err(LimboError::dependent_objects(target, dependents));
+        }
+        let mut needing = Vec::new();
+        for key in others {
+            if is_only_index_checking_key(schema, index, &key)? {
+                needing.push(key);
+            }
+        }
+        if needing.is_empty() {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported",
+            Some(
+                foreign_key_detail_lines(
+                    connection,
+                    schema,
+                    &needing,
+                    &format!("is checked with {target}"),
+                )
+                .join("\n"),
+            ),
+        ))
+    }
+
+    fn check_column_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        column: usize,
+    ) -> Result<()> {
+        let mut referencing = foreign_keys_referencing(schema, namespace, table.name.as_str());
+        referencing.retain(|key| {
+            referenced_columns(key.fk, Some(table))
+                .into_iter()
+                .any(|name| table.get_column(name).is_some_and(|(pos, _)| pos == column))
+        });
+        if referencing.is_empty() {
+            return Ok(());
+        }
+        let column_name = table.columns()[column]
+            .name
+            .as_deref()
+            .expect("a column that DROP COLUMN names has a name");
+        let target = format!(
+            "column {column_name} of table {}",
+            relation_name(connection, schema, namespace, table.name.as_str())
+        );
+        let dependents = foreign_key_detail_lines(
+            connection,
+            schema,
+            &referencing,
+            &format!("depends on {target}"),
+        );
+        Err(LimboError::dependent_objects(target, dependents))
+    }
+}
+
+/// Whether `index` is the only index of the parent table with which Turso can
+/// check the foreign key `key`.
+///
+/// Turso checks a foreign key only with a unique index that has the
+/// referenced columns in the order of the key (`Schema::resolve_fk`), where
+/// PostgreSQL takes any order. Without such an index, each later write to
+/// the child table fails with "foreign key mismatch".
+fn is_only_index_checking_key(
+    schema: &Schema,
+    index: &Index,
+    key: &ReferencingKey,
+) -> Result<bool> {
+    let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child) {
+        Ok(Some((resolved, _))) if !resolved.parent_uses_rowid => resolved,
+        // Turso checks a key on the rowid, or a key whose parent key no index
+        // can check, with no index.
+        Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let checks_key = |candidate: &Index| {
+        schema.index_enforces_parent_key(
+            candidate,
+            &resolved.parent_cols,
+            &resolved.parent_collations,
+        )
+    };
+    Ok(checks_key(index)
+        && !schema
+            .get_indices(key.fk.parent_namespace, &index.table_name)
+            .any(|other| other.name.as_str() != index.name.as_str() && checks_key(other)))
+}
+
+/// The DETAIL lines that name the foreign keys `keys`, each followed by
+/// `relation`, such as `depends on index p_uq`.
+fn foreign_key_detail_lines(
+    connection: &Connection,
+    schema: &Schema,
+    keys: &[ReferencingKey],
+    relation: &str,
+) -> Vec<String> {
+    keys.iter()
+        .map(|key| {
+            let child = relation_name(
+                connection,
+                schema,
+                key.child_namespace,
+                key.child.name.as_str(),
+            );
+            format!(
+                "constraint {} on table {child} {relation}",
+                key.constraint_name(schema)
+            )
+        })
+        .collect()
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
@@ -4791,15 +4940,21 @@ pub(crate) fn relation_dependents(
         &mut seen,
         &mut dependents,
     );
-    // A foreign key depends on the relation alone. The keys come last, the
+    // A foreign key depends on the relation alone, and a key of a table on
+    // itself does not stop a DROP of the table. The keys come last, the
     // latest table first, so that DROP, which reports the list from its end,
     // names them in the order of their tables.
     dependents.extend(
-        foreign_keys_referencing(schema, classes, namespace, name)
+        foreign_keys_referencing(schema, namespace, name)
             .into_iter()
+            .filter(|key| !(key.child_namespace == namespace && key.child.name.is(name)))
             .rev()
-            .map(|object| Dependent {
-                object,
+            .map(|key| Dependent {
+                object: DependentObject::ForeignKey {
+                    namespace: key.child_namespace,
+                    table: key.child.name.as_str().to_string(),
+                    constraint: key.constraint_name(schema),
+                },
                 depends_on: (relation.relnamespace, relation.relname.clone()),
             }),
     );
@@ -4807,17 +4962,35 @@ pub(crate) fn relation_dependents(
     dependents
 }
 
-/// The foreign keys of tables other than table `table` of `namespace` that
-/// reference it, in the order of their tables in pg_class and then of the
-/// keys in each table.
+/// A foreign key that references a table, with the table that declares it.
+struct ReferencingKey<'a> {
+    child_namespace: NamespaceId,
+    child: &'a Arc<BTreeTable>,
+    fk: &'a Arc<ForeignKey>,
+}
+
+impl ReferencingKey<'_> {
+    /// The name of the key as PostgreSQL shows it.
+    fn constraint_name(&self, schema: &Schema) -> String {
+        self.fk.constraint_name.clone().unwrap_or_else(|| {
+            crate::error::default_fk_constraint_name(
+                &declared_relation_name(schema, self.child_namespace, self.child.name.as_str()),
+                &self.fk.child_columns,
+            )
+        })
+    }
+}
+
+/// The foreign keys that reference table `table` of `namespace`, also those
+/// of the table on itself, in the order of their tables in pg_class and then
+/// of the keys in each table.
 // FIXME(pg-depend): This finds the keys by reading every table. The
 // pg_depend rows of `table` replace this scan.
-fn foreign_keys_referencing(
-    schema: &Schema,
-    classes: &crate::classes::ClassCatalog,
+fn foreign_keys_referencing<'a>(
+    schema: &'a Schema,
     namespace: NamespaceId,
     table: &str,
-) -> Vec<DependentObject> {
+) -> Vec<ReferencingKey<'a>> {
     let mut keys = Vec::new();
 
     for child_namespace in schema.namespace_ids() {
@@ -4826,48 +4999,38 @@ fn foreign_keys_referencing(
                 continue;
             };
 
-            if child_namespace == namespace && btree.name.is(table) {
-                continue;
-            }
-
             keys.extend(
                 btree
                     .foreign_keys
                     .iter()
                     .filter(|fk| fk.parent_namespace == namespace && fk.parent_table.is(table))
-                    .map(|fk| (child_namespace, btree.as_ref(), fk.as_ref())),
+                    .map(|fk| ReferencingKey {
+                        child_namespace,
+                        child: btree,
+                        fk,
+                    }),
             );
         }
     }
 
-    let class_oid = |namespace: NamespaceId, name: &str| {
-        classes.get_by_name(namespace, name).map(|class| class.oid)
-    };
-    keys.sort_by(|(a_ns, a_table, a_fk), (b_ns, b_table, b_fk)| {
-        class_oid(*a_ns, a_table.name.as_str())
-            .cmp(&class_oid(*b_ns, b_table.name.as_str()))
-            .then_with(|| a_ns.cmp(b_ns))
-            .then_with(|| a_table.name.as_str().cmp(b_table.name.as_str()))
-            .then_with(|| a_fk.decl_order.cmp(&b_fk.decl_order))
+    // FIXME(pg-constraint): PostgreSQL reports the keys in the order in which
+    // it made them (the oids of their pg_constraint rows). That order is
+    // different for a key that ALTER TABLE ADD CONSTRAINT adds to an older
+    // table, and for a REFERENCES column constraint that comes after a
+    // FOREIGN KEY table constraint, because Turso numbers the column
+    // constraints first. A pg_constraint oid stored with each key would
+    // replace this sort.
+    let class_oid =
+        |namespace: NamespaceId, name: &str| stored_relation_oid(schema, namespace, name);
+    keys.sort_by(|a, b| {
+        class_oid(a.child_namespace, a.child.name.as_str())
+            .cmp(&class_oid(b.child_namespace, b.child.name.as_str()))
+            .then_with(|| a.child_namespace.cmp(&b.child_namespace))
+            .then_with(|| a.child.name.as_str().cmp(b.child.name.as_str()))
+            .then_with(|| a.fk.decl_order.cmp(&b.fk.decl_order))
     });
 
-    keys.into_iter()
-        .map(|(child_namespace, child, fk)| {
-            let child_name = child.name.as_str();
-            let constraint = fk.constraint_name.clone().unwrap_or_else(|| {
-                crate::error::default_fk_constraint_name(
-                    &declared_relation_name(schema, child_namespace, child_name),
-                    &fk.child_columns,
-                )
-            });
-
-            DependentObject::ForeignKey {
-                namespace: child_namespace,
-                table: child_name.to_string(),
-                constraint,
-            }
-        })
-        .collect()
+    keys
 }
 
 /// Fixed PostgreSQL OID of pg_rewrite, which has the rewrite rules of views.
