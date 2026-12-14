@@ -653,6 +653,10 @@ impl Dialect for PostgresDialect {
         crate::foreign_keys::foreign_key_comparison
     }
 
+    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
+        turso_core::dialect::UnchangedChildKeyCheck::RowsOfThisTransaction
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }

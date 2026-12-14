@@ -17,7 +17,7 @@ use crate::translate::expr::{
 use crate::translate::plan::ColumnMask;
 use crate::turso_assert;
 use crate::{
-    dialect::ForeignKeyComparison,
+    dialect::{ForeignKeyComparison, UnchangedChildKeyCheck},
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
     schema::{
         BTreeTable, ColumnLayout, ForeignKey, ForeignKeyColumn, Index, ParentKeyColumn,
@@ -101,6 +101,19 @@ impl FkActionCompileStack {
             stack: self.clone(),
             slot,
         }
+    }
+
+    /// Whether the innermost action program being compiled is the SET
+    /// DEFAULT action of `foreign_key`.
+    fn compiles_set_default_of(&self, foreign_key: &Arc<ForeignKey>) -> bool {
+        self.0.borrow().last().is_some_and(|entry| {
+            let action = match entry.parent_change {
+                FkActionParentChange::Delete => foreign_key.on_delete,
+                FkActionParentChange::Update => foreign_key.on_update,
+            };
+
+            Arc::ptr_eq(&entry.foreign_key, foreign_key) && action == RefAct::SetDefault
+        })
     }
 }
 
@@ -656,7 +669,10 @@ pub fn emit_fk_update_checks(
             new_start_reg,
             new_rowid_reg,
             layout,
-            ChildRowWrite::Update,
+            ChildRowWrite::Update {
+                cursor_id,
+                old_rowid_reg,
+            },
             database_id,
             resolver,
         )?;
@@ -1185,7 +1201,11 @@ pub(crate) enum ChildRowWrite {
     /// info of the halt.
     Insert { parent_may_come_later: bool },
     /// An UPDATE or an UPSERT DO UPDATE. A missing parent counts a violation.
-    Update,
+    /// `cursor_id` is at the OLD row, whose rowid is in `old_rowid_reg`.
+    Update {
+        cursor_id: usize,
+        old_rowid_reg: usize,
+    },
 }
 
 /// Emits the check that the NEW child key of `fk_ref` in a row that the
@@ -1230,7 +1250,39 @@ pub(crate) fn emit_fk_child_new_key_check(
         });
     }
 
+    // PostgreSQL's SET DEFAULT action looks for the parent key again after it
+    // writes the default (ri_set), because a default that equals the removed
+    // key leaves the child key unchanged. So that check does not depend on the
+    // transaction that inserted the row, and a missing parent fails with 23503.
+    let unchanged_key_check = if resolver
+        .fk_action_compile_stack
+        .compiles_set_default_of(&fk_ref.fk)
+    {
+        UnchangedChildKeyCheck::Always
+    } else {
+        resolver.catalog.dialect.unchanged_child_key_check()
+    };
     let emit_missing_parent = |p: &mut ProgramBuilder| -> Result<()> {
+        if let ChildRowWrite::Update {
+            cursor_id,
+            old_rowid_reg,
+        } = write
+        {
+            match unchanged_key_check {
+                UnchangedChildKeyCheck::Always => {}
+                UnchangedChildKeyCheck::RowsOfThisTransaction => {
+                    emit_unchanged_child_key_failure(
+                        p,
+                        resolver,
+                        child_tbl,
+                        fk_ref,
+                        cursor_id,
+                        old_rowid_reg,
+                        &new_reg,
+                    )?;
+                }
+            }
+        }
         if is_deferred {
             return emit_fk_violation(p, true, None);
         }
@@ -1249,7 +1301,7 @@ pub(crate) fn emit_fk_child_new_key_check(
             ChildRowWrite::Insert {
                 parent_may_come_later: true,
             }
-            | ChildRowWrite::Update => emit_fk_violation(p, false, Some(constraint_info)),
+            | ChildRowWrite::Update { .. } => emit_fk_violation(p, false, Some(constraint_info)),
         }
     };
 
@@ -1300,9 +1352,8 @@ pub(crate) fn emit_fk_child_new_key_check(
                 target_pc: self_mismatch,
                 flags: CmpInsFlags::default().jump_if_null(),
                 collation: match (write, &column.parent.collation) {
-                    (_, collation @ CollationSeq::Type(_)) | (ChildRowWrite::Update, collation) => {
-                        collation.clone()
-                    }
+                    (_, collation @ CollationSeq::Type(_))
+                    | (ChildRowWrite::Update { .. }, collation) => collation.clone(),
                     (ChildRowWrite::Insert { .. }, CollationSeq::Text(_)) => {
                         CollationSeq::for_internal_values()
                     }
@@ -1413,6 +1464,59 @@ pub(crate) fn emit_fk_child_new_key_check(
     }
 
     program.preassign_label_to_next_insn(fk_ok);
+    Ok(())
+}
+
+/// Fails the statement with NotSupported when the UPDATE keeps the child key
+/// of `fk_ref`: the key of the OLD row at `cursor_id` and the NEW key, whose
+/// column at position `pos` is in register `new_reg(pos)`, compare equal, as
+/// a search of child rows compares them. The caller has found no parent row
+/// for the NEW key.
+///
+/// FIXME(pg-xmin): PostgreSQL checks an unchanged child key only in a row
+/// that the current transaction inserted (RI_FKey_fk_upd_check_required), so
+/// it keeps an older row whose key has no parent row. Turso does not record
+/// which transaction inserted a row, so it cannot tell whether PostgreSQL
+/// refuses the row. The transaction that inserted each row (PostgreSQL's
+/// xmin) replaces this.
+fn emit_unchanged_child_key_failure(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child_tbl: &BTreeTable,
+    fk_ref: &ResolvedFkRef,
+    cursor_id: usize,
+    old_rowid_reg: usize,
+    new_reg: &dyn Fn(usize) -> usize,
+) -> Result<()> {
+    let changed = program.allocate_label();
+    let old_row = emit_columns_and_dependencies(
+        program,
+        child_tbl,
+        cursor_id,
+        old_rowid_reg,
+        fk_ref.columns.iter().map(|column| column.child_pos),
+        resolver,
+    )?;
+    for column in fk_ref.columns.iter() {
+        let old_reg = old_row.to_column_reg(column.child_pos);
+        let old = emit_child_value_in_search_form(program, resolver, child_tbl, column, old_reg)?;
+        let new_reg = new_reg(column.child_pos);
+        let new = emit_child_value_in_search_form(program, resolver, child_tbl, column, new_reg)?;
+        program.emit_insn(Insn::Ne {
+            lhs: old,
+            rhs: new,
+            target_pc: changed,
+            flags: CmpInsFlags::default().jump_if_null(),
+            collation: column.child_search_collation().clone(),
+        });
+    }
+    program.emit_insn(Insn::NotSupported {
+        message: format!(
+            "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
+            fk_ref.fk.child_columns.join(", "),
+        ),
+    });
+    program.preassign_label_to_next_insn(changed);
     Ok(())
 }
 

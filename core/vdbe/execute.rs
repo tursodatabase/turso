@@ -4523,6 +4523,17 @@ pub fn op_check_permissions(
     Ok(InsnFunctionStepResult::Step)
 }
 
+pub fn op_not_supported(
+    _program: &Program,
+    _state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(NotSupported { message }, insn);
+    Err(LimboError::NotSupported(message.clone()).into())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum OpTransactionState {
     Start,

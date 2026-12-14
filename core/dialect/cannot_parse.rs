@@ -48,6 +48,10 @@ impl Dialect for DialectThatCannotParse {
         |_, _| super::ForeignKeyComparison::StoredValues
     }
 
+    fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
+        super::UnchangedChildKeyCheck::Always
+    }
+
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
     }

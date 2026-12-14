@@ -12,6 +12,10 @@
 //! parameter has the type of its key value, so that the action reads a
 //! stored date, time, timestamp or float8 key as a value of its type.
 //!
+//! PostgreSQL checks a child key that an UPDATE keeps only in a row that the
+//! current transaction inserted. tursopg cannot tell which rows those are,
+//! so it refuses such an UPDATE with 0A000 when the key has no parent row.
+//!
 //! A PostgreSQL session of tursopg does not check foreign keys yet. That is
 //! gap D-01 in `conformance/pg-sqltests/gaps/errors.sqltest`. Each test here
 //! turns the checks on with `connect_with_foreign_keys`, and turns them off
@@ -1131,4 +1135,97 @@ fn timestamp_parent_row_after_midnight_has_no_date_child_rows(db: TempDatabase) 
     // the child row.
     assert_eq!(texts(&conn, "SELECT count(*) FROM p1"), ["0"]);
     assert_eq!(texts(&conn, "SELECT d::text FROM c2"), ["2024-01-02"]);
+}
+
+#[turso_macros::test]
+fn cascade_that_keeps_a_date_child_key_without_a_parent_is_not_supported(db: TempDatabase) {
+    // GIVEN: a date child row that cascades from its timestamp parent row at
+    // midnight.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (ts timestamp PRIMARY KEY);
+         CREATE TABLE c (d date REFERENCES p (ts) ON UPDATE CASCADE);
+         INSERT INTO p VALUES ('2024-01-01 00:00:00');
+         INSERT INTO c VALUES ('2024-01-01');",
+    )
+    .unwrap();
+
+    // WHEN: the parent key moves to noon of the same day. The cascade sets
+    // the child key to that day, which it already has, and no parent key is
+    // at its midnight now.
+    let error = conn
+        .execute("UPDATE p SET ts = '2024-01-01 12:00:00'")
+        .unwrap_err();
+
+    // THEN: the update is refused with 0A000, and nothing changes.
+    // PostgreSQL does not check the kept child key of a row that an earlier
+    // transaction inserted, and refuses the update with 23503 when the
+    // current transaction inserted the row. tursopg cannot tell which.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(
+        texts(&conn, "SELECT ts::text FROM p"),
+        ["2024-01-01 00:00:00"]
+    );
+    assert_eq!(texts(&conn, "SELECT d::text FROM c"), ["2024-01-01"]);
+}
+
+#[turso_macros::test]
+fn update_that_keeps_a_child_key_without_a_parent_is_not_supported(db: TempDatabase) {
+    // GIVEN: a child row whose key has no parent row, inserted while the
+    // checks are off.
+    let setup = connect_without_foreign_keys(&db);
+    setup
+        .execute(
+            "CREATE TABLE p (k int PRIMARY KEY);
+             CREATE TABLE c (id int, k int REFERENCES p (k));
+             INSERT INTO p VALUES (1);
+             INSERT INTO c VALUES (1, 5);",
+        )
+        .unwrap();
+    let conn = connect_with_foreign_keys(&db);
+
+    // WHEN: the row is updated without assigning its key, then assigning its
+    // own key, then a key without a parent, then a key with a parent.
+    conn.execute("UPDATE c SET id = 2").unwrap();
+    let kept_error = conn.execute("UPDATE c SET k = k").unwrap_err();
+    let missing_error = conn.execute("UPDATE c SET k = 6").unwrap_err();
+    conn.execute("UPDATE c SET k = 1").unwrap();
+
+    // THEN: an update that does not assign the key needs no check, and the
+    // update that keeps the key is refused with 0A000: PostgreSQL keeps the
+    // row when an earlier transaction inserted it, and refuses it with 23503
+    // when the current transaction did. A new key without a parent is
+    // refused, and a new key with a parent is stored.
+    assert_eq!(kept_error.sqlstate, "0A000");
+    assert_eq!(missing_error.sqlstate, "23503");
+    assert_eq!(texts(&conn, "SELECT id || ':' || k FROM c"), ["2:1"]);
+}
+
+#[turso_macros::test]
+fn set_default_to_the_removed_parent_key_violates_the_key(db: TempDatabase) {
+    // GIVEN: a child row whose key is the DEFAULT of its column, with SET
+    // DEFAULT actions, and a parent row with that key.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k int PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k int DEFAULT 0 REFERENCES p (k) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT);
+         INSERT INTO p VALUES (0), (5);
+         INSERT INTO c VALUES (1, 0), (2, 5);",
+    )
+    .unwrap();
+
+    // WHEN: the parent key 0 is deleted, and then updated. Each action sets
+    // the child key 0 to the DEFAULT 0, which it already has.
+    let delete_error = conn.execute("DELETE FROM p WHERE k = 0").unwrap_err();
+    let update_error = conn.execute("UPDATE p SET k = 9 WHERE k = 0").unwrap_err();
+
+    // THEN: as in PostgreSQL, whose SET DEFAULT action looks for the parent
+    // key again, both fail with 23503, and nothing changes.
+    assert_eq!(delete_error.sqlstate, "23503");
+    assert_eq!(update_error.sqlstate, "23503");
+    assert_eq!(texts(&conn, "SELECT k FROM p ORDER BY k"), ["0", "5"]);
+    assert_eq!(
+        texts(&conn, "SELECT id || ':' || k FROM c ORDER BY id"),
+        ["1:0", "2:5"]
+    );
 }

@@ -651,6 +651,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// compares the stored values of every key.
     fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup;
 
+    /// Which UPDATE checks a child key that it assigns without changing it
+    /// (see [UnchangedChildKeyCheck]).
+    fn unchanged_child_key_check(&self) -> UnchangedChildKeyCheck;
+
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
     ///
@@ -1275,6 +1279,21 @@ pub enum ForeignKeyOrder {
     NewestFirst,
     /// The oldest key comes first, as in PostgreSQL.
     OldestFirst,
+}
+
+/// Which UPDATE of a child row checks the foreign key of the row when the
+/// UPDATE assigns the child key columns, and the new child key is equal to
+/// the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnchangedChildKeyCheck {
+    /// Every such UPDATE checks the key, as SQLite does.
+    Always,
+    /// Only an UPDATE of a row that the current transaction inserted checks
+    /// the key, as PostgreSQL does (RI_FKey_fk_upd_check_required). Turso
+    /// does not record which transaction inserted a row, so a check of an
+    /// unchanged key that finds no parent row fails with
+    /// [crate::LimboError::NotSupported].
+    RowsOfThisTransaction,
 }
 
 /// Decides how a foreign key compares a value of a child key column with a
