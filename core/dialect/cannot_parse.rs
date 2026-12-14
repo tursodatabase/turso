@@ -44,6 +44,10 @@ impl Dialect for DialectThatCannotParse {
         None
     }
 
+    fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
+        |_, _| super::ForeignKeyComparison::StoredValues
+    }
+
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
     }

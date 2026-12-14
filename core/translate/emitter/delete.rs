@@ -19,7 +19,8 @@ use crate::{
             ReturningBufferCtx,
         },
         fkeys::{
-            build_index_affinity_string, emit_guarded_fk_decrement, open_read_index,
+            build_index_affinity_string, emit_child_key_in_parent_form,
+            emit_child_value_in_parent_form, emit_guarded_fk_decrement, open_read_index,
             open_read_table, ForeignKeyActions,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
@@ -543,23 +544,25 @@ pub fn emit_fk_child_decrement_for_key(
     };
     if fk_ref.parent_uses_rowid {
         // Probe parent table by rowid
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-            })
-            .expect("parent btree");
-        let pcur = open_read_table(program, &parent_tbl, database_id);
+        let parent_tbl = &fk_ref.parent_table;
+        let pcur = open_read_table(program, parent_tbl, database_id);
 
-        let tmpi = program.alloc_register();
-        program.emit_insn(Insn::Copy {
-            src_reg: child_key.to_column_reg(child_positions[0]),
-            dst_reg: tmpi,
-            extra_amount: 0,
-        });
         // A key that is not an integer cannot match a parent rowid, so the
         // parent is missing, and NotExists jumps there too
         let missing = program.allocate_label();
         let done = program.allocate_label();
+        let child_value = emit_child_value_in_parent_form(
+            program,
+            &fk_ref.columns[0],
+            child_key.to_column_reg(child_positions[0]),
+            missing,
+        );
+        let tmpi = program.alloc_register();
+        program.emit_insn(Insn::Copy {
+            src_reg: child_value,
+            dst_reg: tmpi,
+            extra_amount: 0,
+        });
         program.emit_insn(Insn::MustBeInt {
             reg: tmpi,
             target_pc: Some(missing),
@@ -582,15 +585,13 @@ pub fn emit_fk_child_decrement_for_key(
         program.preassign_label_to_next_insn(done);
     } else {
         // Probe parent unique index
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-            })
-            .expect("parent btree");
+        let parent_tbl = &fk_ref.parent_table;
         let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
         let icur = open_read_index(program, idx, database_id);
 
-        // Build probe from current child row
+        // Build probe from current child row, in the stored form of the
+        // parent columns, with the affinities of the parent index.
+        let missing = program.allocate_label();
         let n = fk_ref.fk.child_columns.len();
         let probe = program.alloc_registers(n);
         for (i, &pos) in child_positions.iter().enumerate() {
@@ -600,10 +601,11 @@ pub fn emit_fk_child_decrement_for_key(
                 extra_amount: 0,
             });
         }
+        emit_child_key_in_parent_form(program, &fk_ref.columns, probe, missing);
         program.emit_insn(Insn::Affinity {
             start_reg: probe,
             count: std::num::NonZeroUsize::new(n).unwrap(),
-            affinities: build_index_affinity_string(idx, &parent_tbl),
+            affinities: build_index_affinity_string(idx, parent_tbl),
         });
 
         let ok = program.allocate_label();
@@ -613,6 +615,7 @@ pub fn emit_fk_child_decrement_for_key(
             record_reg: probe,
             num_regs: n,
         });
+        program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: icur });
         emit_guarded_fk_decrement(program, ok, is_deferred);
         program.preassign_label_to_next_insn(ok);

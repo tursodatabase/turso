@@ -4536,7 +4536,7 @@ fn build_parent_key_image_for_insert(
     let start = program.alloc_registers(ncols);
     // Copy from the would-be parent insertion
     for (i, pname) in parent_cols.iter().enumerate() {
-        let src = if pref.parent_is_rowid[i] {
+        let src = if pref.columns[i].parent.is_rowid {
             insertion.key_register()
         } else {
             insertion

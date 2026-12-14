@@ -188,6 +188,7 @@ impl dyn Dialect {
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
             .foreign_key_order(self.foreign_key_order())
+            .foreign_key_comparison_lookup(self.foreign_key_comparison_lookup())
             .build())
     }
 }
@@ -642,6 +643,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// fails. PostgreSQL refuses such a removal earlier, with 55006, because
     /// the table has pending trigger events.
     fn table_removal_runs_foreign_key_actions(&self) -> bool;
+
+    /// How a foreign key compares a value of a child key column with a value
+    /// of the parent key column that it references, when the two columns
+    /// have different types (see [ForeignKeyComparisonLookup]). The schema
+    /// keeps the lookup and calls it when it resolves a foreign key. SQLite
+    /// compares the stored values of every key.
+    fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup;
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
@@ -1268,6 +1276,60 @@ pub enum ForeignKeyOrder {
     /// The oldest key comes first, as in PostgreSQL.
     OldestFirst,
 }
+
+/// Decides how a foreign key compares a value of a child key column with a
+/// value of the parent key column that it references, from the types of the
+/// two columns. The schema calls it when it resolves a foreign key, for two
+/// columns of STRICT tables whose declared types differ.
+pub type ForeignKeyComparisonLookup =
+    fn(child: &KeyColumnTypes, parent: &KeyColumnTypes) -> ForeignKeyComparison;
+
+/// The types of a key column of a foreign key (see [column_type_refs]).
+#[derive(Debug)]
+pub struct KeyColumnTypes {
+    /// The declared type, which can be a domain.
+    pub declared: TypeRef,
+    /// The type of the values: the declared type without its domains.
+    pub without_domains: TypeRef,
+}
+
+/// How a foreign key compares a value of a child key column with a value of
+/// the parent key column that it references (see
+/// [ForeignKeyComparisonLookup]). The two values compare with the collation
+/// of the parent column, unless the variant says otherwise.
+#[derive(Debug, Clone)]
+pub enum ForeignKeyComparison {
+    /// The stored values compare as they are. Every key of SQLite compares so.
+    StoredValues,
+    /// The two types store equal values differently. A search converts the
+    /// key value to the stored form of the column whose rows it searches,
+    /// so it can seek an index of that column. A search of child rows
+    /// compares with the collation of the child column.
+    Converted(ForeignKeyConversion),
+}
+
+/// The scalar functions that convert a key value of a foreign key between the
+/// stored forms of the types of its child and parent key columns (see
+/// [ForeignKeyComparison::Converted]). Each function takes one stored value of
+/// one type and gives the stored value of the other type that is equal to it,
+/// or NULL when no value of the other type is equal to it. NULL gives NULL,
+/// because NULL is equal to no value. A function fails when its argument is
+/// not a stored value of its type. A dialect gives the functions themselves,
+/// so SQL cannot call them by name.
+///
+/// Both types must read their stored values unchanged (see
+/// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because an
+/// ON DELETE or ON UPDATE action gets the stored key values as parameters of
+/// these types. An action fails with an error when a type of one of its
+/// parameters does not.
+#[derive(Debug, Clone)]
+pub struct ForeignKeyConversion {
+    /// From the type of the child key column to that of the parent key column.
+    pub to_parent: crate::function::Func,
+    /// From the type of the parent key column to that of the child key column.
+    pub to_child: crate::function::Func,
+}
+
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
 /// constraint that names the dropped column. A `REFERENCES` clause in the
 /// definition of the column always goes away with the column.

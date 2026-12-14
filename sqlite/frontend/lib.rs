@@ -53,6 +53,10 @@ impl Dialect for SqliteDialect {
         None
     }
 
+    fn foreign_key_comparison_lookup(&self) -> turso_core::dialect::ForeignKeyComparisonLookup {
+        |_, _| turso_core::dialect::ForeignKeyComparison::StoredValues
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
