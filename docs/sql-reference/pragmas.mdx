@@ -722,6 +722,7 @@ PRAGMA mvcc_checkpoint_threshold = 1000;
 ### mvcc_gc_threshold
 
 Sets the threshold that controls how aggressively Turso garbage-collects obsolete MVCC row versions.
+The value -1 turns off garbage collection at commit, so only a checkpoint removes obsolete versions.
 
 ```sql
 PRAGMA mvcc_gc_threshold = 1000;
