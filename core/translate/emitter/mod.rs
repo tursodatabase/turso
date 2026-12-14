@@ -56,6 +56,7 @@ use crate::{
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -1088,7 +1089,10 @@ pub struct HashCtx {
 /// generation process.
 pub struct TranslateCtx<'a> {
     // A typical query plan is a nested loop. Each loop has its own LoopLabels (see the definition of LoopLabels for more details)
-    pub labels_main_loop: Vec<LoopLabels>,
+    // The lists with an entry for each table of the loop keep one entry
+    // inline, because most statements read one table: then these lists
+    // allocate nothing.
+    pub(super) labels_main_loop: SmallVec<[LoopLabels; 1]>,
     // label for the instruction that jumps to the next phase of the query after the main loop
     // we don't know ahead of time what that is (GROUP BY, ORDER BY, etc.)
     pub label_main_loop_end: Option<BranchOffset>,
@@ -1118,11 +1122,11 @@ pub struct TranslateCtx<'a> {
     ///
     /// Left-row and right-row match state are separate because a FULL JOIN needs both.
     /// This matches SQLite's `WhereLevel.iLeftJoin` and `WhereLevel.pRJ` fields.
-    pub meta_left_joins: Vec<Option<LeftJoinMetadata>>,
+    pub(super) meta_left_joins: SmallVec<[Option<LeftJoinMetadata>; 1]>,
     /// Match state for each JOIN that keeps unmatched right rows.
-    pub meta_right_joins: Vec<Option<RightJoinMetadata>>,
+    pub(super) meta_right_joins: SmallVec<[Option<RightJoinMetadata>; 1]>,
     /// mapping between table loop index and associated metadata (for semi/anti joins)
-    pub meta_semi_anti_joins: Vec<Option<SemiAntiJoinMetadata>>,
+    pub(super) meta_semi_anti_joins: SmallVec<[Option<SemiAntiJoinMetadata>; 1]>,
     pub resolver: Resolver<'a>,
     /// Hash table contexts for hash joins, keyed by build table index.
     pub hash_table_contexts: HashMap<usize, HashCtx>,
@@ -1153,7 +1157,7 @@ pub struct TranslateCtx<'a> {
     /// and each `TranslateCtx` that a statement makes would hold its 392 bytes.
     pub meta_window: Option<Box<WindowMetadata<'a>>>,
     /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
-    pub meta_in_seeks: Vec<Option<InSeekMetadata>>,
+    pub(super) meta_in_seeks: SmallVec<[Option<InSeekMetadata>; 1]>,
     pub unsafe_testing: bool,
 }
 
