@@ -28,6 +28,10 @@ pub struct CursorWork {
     /// MvStore point lookups: a search of the skiplist for one key, to find the chain of
     /// a B-tree row. A seek that walks hidden B-tree rows can do one for each row.
     pub mvcc_point_lookups: u64,
+    /// Row versions that a read looked at in the version chain of one MvStore entry, to
+    /// find the version that the transaction sees. A visibility check counts the entry
+    /// once, however long its chain is.
+    pub mvcc_versions_examined: u64,
 }
 
 impl CursorWork {
@@ -44,6 +48,9 @@ impl CursorWork {
         self.mvcc_point_lookups = self
             .mvcc_point_lookups
             .wrapping_add(other.mvcc_point_lookups);
+        self.mvcc_versions_examined = self
+            .mvcc_versions_examined
+            .wrapping_add(other.mvcc_versions_examined);
     }
 
     /// The raw entries of both sources that cursors looked at.
@@ -81,6 +88,8 @@ pub struct CursorWorkCounters {
     visibility_checks: AtomicU64,
     #[cfg(debug_assertions)]
     mvcc_point_lookups: AtomicU64,
+    #[cfg(debug_assertions)]
+    mvcc_versions_examined: AtomicU64,
 }
 
 /// The handle to the [`CursorWorkCounters`] of a statement that the statement and its
@@ -203,6 +212,12 @@ impl<'a> CursorWorkRef<'a> {
         Self::bump(&self.counters.mvcc_point_lookups);
     }
 
+    #[inline(always)]
+    pub(crate) fn mvcc_version_examined(self) {
+        #[cfg(debug_assertions)]
+        Self::bump(&self.counters.mvcc_versions_examined);
+    }
+
     /// The counts. All zero in release builds.
     pub(crate) fn get(self) -> CursorWork {
         #[cfg(debug_assertions)]
@@ -215,6 +230,7 @@ impl<'a> CursorWorkRef<'a> {
                 btree_seeks: c.btree_seeks.load(Ordering::Relaxed),
                 visibility_checks: c.visibility_checks.load(Ordering::Relaxed),
                 mvcc_point_lookups: c.mvcc_point_lookups.load(Ordering::Relaxed),
+                mvcc_versions_examined: c.mvcc_versions_examined.load(Ordering::Relaxed),
             }
         }
         #[cfg(not(debug_assertions))]
@@ -236,6 +252,7 @@ impl<'a> CursorWorkRef<'a> {
             &self.counters.btree_seeks,
             &self.counters.visibility_checks,
             &self.counters.mvcc_point_lookups,
+            &self.counters.mvcc_versions_examined,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
