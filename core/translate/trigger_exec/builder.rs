@@ -210,6 +210,11 @@ impl<'a> TriggerBodyBuilder<'a> {
     /// of its caller, through which the compilation of nested triggers
     /// recurses (see [translate_inner]).
     #[inline(never)]
+    #[turso_macros::funnel(
+        id = "new-row-write",
+        bans = ["Insn::SetParam { $$$ }"],
+        scope = ["core/translate/**/*.rs"],
+    )]
     pub(super) fn append_new_row_assignment(
         &mut self,
         column: &ast::Name,
