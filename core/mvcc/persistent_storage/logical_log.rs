@@ -236,19 +236,17 @@
 //! Frame-level atomicity only: torn tails are discarded; partially written frames are not salvaged.
 
 use crate::io::{FileSyncType, SharedBufferData};
-use crate::sync::atomic::{AtomicUsize, Ordering};
 use crate::sync::Arc;
 use crate::turso_assert;
 use crate::types::IOResultOr;
 use crate::{
     alloc::ConcurrentAllocator,
-    io::{start_in_group, CompletionGroup, ReadComplete},
-    io_yield_one,
+    io::{drive_decoder, start_in_group, CompletionGroup, InFlightRead},
     mvcc::database::{LogRecord, MVTableId, Row, RowID, RowKey, RowVersion, SortableIndexKey},
     storage::sqlite3_ondisk::{
         read_varint, read_varint_partial, varint_len, write_varint, DatabaseHeader,
     },
-    types::{IOCompletions, IOResult, IndexInfo},
+    types::IndexInfo,
     util::IOExt as _,
     Buffer, Completion, CompletionError, LimboError, Result,
 };
@@ -261,7 +259,7 @@ mod decoder;
 #[cfg(feature = "conn_raw_api")]
 pub mod frame_codec;
 mod serializer;
-use decoder::{Decode, DecodeResult, LogDecoder};
+use decoder::{DecodeResult, LogDecoder};
 use serializer::EncryptedPayload;
 #[cfg(feature = "conn_raw_api")]
 use serializer::{
@@ -1628,16 +1626,6 @@ pub enum HeaderReadResult {
     Invalid,
 }
 
-/// A read that the decoder asked for and that is not complete. The reader
-/// yields on its completion and does not issue the read again.
-struct InFlightRead {
-    completion: Completion,
-    buf: Arc<Buffer>,
-    /// The number of bytes that the read put into `buf`. The callback of
-    /// the read sets it, because a completion does not keep the count.
-    bytes_read: Arc<AtomicUsize>,
-}
-
 /// Reads a logical log from a file. This type does only the IO: it issues
 /// the reads and yields on their completions. [`LogDecoder`] has the rules
 /// of the format and gets the bytes from this type.
@@ -1779,47 +1767,15 @@ impl StreamingLogicalLogReader {
     /// The next call with the same `call` continues from that read.
     fn drive_decoder<T>(
         &mut self,
-        mut call: impl FnMut(&mut LogDecoder) -> DecodeResult<T>,
+        call: impl FnMut(&mut LogDecoder) -> DecodeResult<T>,
     ) -> IOResultOr<T> {
-        loop {
-            if let Some(read) = &self.in_flight_read {
-                if let Some(err) = read.completion.get_error() {
-                    // Forget the failed read, so that the next call issues
-                    // it again and does not wait on this completion.
-                    self.in_flight_read = None;
-                    return Err(LimboError::from(err).into());
-                }
-                if !read.completion.succeeded() {
-                    let c = read.completion.clone();
-                    io_yield_one!(c);
-                }
-                let read = self.in_flight_read.take().expect("a read is in flight");
-                let bytes_read = read.bytes_read.load(Ordering::Acquire);
-                self.decoder.feed(&read.buf.as_slice()[..bytes_read])?;
-            }
-
-            let request = match call(&mut self.decoder)? {
-                Decode::Done(value) => return Ok(IOResult::Done(value)),
-                Decode::NeedData(request) => request,
-            };
-            let buf = Arc::new(Buffer::new_temporary(request.len));
-            let bytes_read = Arc::new(AtomicUsize::new(0));
-            let bytes_read_in_callback = bytes_read.clone();
-            let completion: Box<ReadComplete> = Box::new(move |res| match res {
-                Ok((_, n)) => {
-                    bytes_read_in_callback.store(n.max(0) as usize, Ordering::Release);
-                    None
-                }
-                Err(err) => Some(err),
-            });
-            let completion = Completion::new_read(buf.clone(), completion);
-            let completion = self.file.pread(request.offset, completion)?;
-            self.in_flight_read = Some(InFlightRead {
-                completion,
-                buf,
-                bytes_read,
-            });
-        }
+        drive_decoder(
+            self.file.as_ref(),
+            &mut self.in_flight_read,
+            &mut self.decoder,
+            LogDecoder::feed,
+            call,
+        )
     }
 
     pub(crate) fn parsed_op_to_streaming_in<A: ConcurrentAllocator>(
@@ -2014,7 +1970,8 @@ pub(crate) enum IndexOpKind {
 
 #[cfg(test)]
 mod tests {
-    use super::decoder::{Decode, LogDecoder, ReadRequest};
+    use super::decoder::LogDecoder;
+    use crate::io::{Decode, ReadRequest};
     use crate::types::IOResult;
     use crate::util::IOExt as _;
     use std::cell::RefCell;
