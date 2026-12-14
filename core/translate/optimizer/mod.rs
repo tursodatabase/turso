@@ -3606,21 +3606,25 @@ fn apply_table_access_plan(
         .filter(|table_idx| !hash_join_probe_tables.get(*table_idx))
         .try_collect()?;
 
-    let best_join_order: Vec<JoinOrderMember> = best_table_numbers
-        .iter()
-        .filter(|table_number| {
-            !hash_join_build_tables.get(**table_number)
-                || hash_join_probe_tables.get(**table_number)
-        })
-        .map(|&table_number| JoinOrderMember {
-            table_id: table_references.joined_tables_mut()[table_number].internal_id,
-            original_idx: table_number,
-            is_outer: table_references.joined_tables_mut()[table_number]
-                .join_info
-                .as_ref()
-                .is_some_and(|join_info| join_info.is_outer()),
-        })
-        .collect();
+    // A collect of a filter does not know the number of tables, so its list
+    // starts with room for 4 entries, also for one table.
+    let mut best_join_order: Vec<JoinOrderMember> = Vec::with_capacity(best_table_numbers.len());
+    best_join_order.extend(
+        best_table_numbers
+            .iter()
+            .filter(|table_number| {
+                !hash_join_build_tables.get(**table_number)
+                    || hash_join_probe_tables.get(**table_number)
+            })
+            .map(|&table_number| JoinOrderMember {
+                table_id: table_references.joined_tables_mut()[table_number].internal_id,
+                original_idx: table_number,
+                is_outer: table_references.joined_tables_mut()[table_number]
+                    .join_info
+                    .as_ref()
+                    .is_some_and(|join_info| join_info.is_outer()),
+            }),
+    );
 
     // Mutate the Operations in `joined_tables` to use the selected access methods.
     // We iterate over ALL tables (including hash join build tables) to set their operations,
