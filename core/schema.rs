@@ -1027,7 +1027,7 @@ pub enum MakeFromBtreePhase {
     /// After the sqlite_schema scan completes we walk each sequence's
     /// backing table to reconstruct its descriptor (start / inc / min /
     /// max / cycle). These two phases drive that scan via the
-    /// `sequence_cursor` field on the state, yielding `IOResult::IO` on
+    /// `cursor` field on the state, yielding `IOResult::IO` on
     /// each cursor I/O — the previous implementation called the
     /// synchronous `populate_sequences(pager)` helper at the EOF of
     /// `FetchingRecord`, which blocked the pager inside an async state
@@ -1049,15 +1049,18 @@ pub enum MakeFromBtreePhase {
 /// State machine for async schema loading - passed by caller, not stored on Schema
 pub struct MakeFromBtreeState {
     phase: MakeFromBtreePhase,
+    /// The cursor of the table that the current phase scans: sqlite_schema,
+    /// then the backing table of each sequence (the back of
+    /// `sequence_sources`), then the types table. A phase drops its cursor
+    /// before the next phase opens one, so one cursor is enough. A b-tree
+    /// cursor is about 1.5 KiB, and the open state of a database keeps this
+    /// state.
     cursor: Option<BTreeCursor>,
     unbuilt: Option<UnbuiltViewsAndIndexes>,
     read_tx_active: bool,
     /// Backing tables left to walk during the
     /// `PopulatingSequencesRewind`/`PopulatingSequencesFetch` phases.
     sequence_sources: Vec<SequenceBackingTableSource>,
-    /// Cursor for the source currently being scanned (the back of
-    /// `sequence_sources` is popped onto this when entering Rewind).
-    sequence_cursor: Option<BTreeCursor>,
     /// CREATE TYPE statements read from the types table.
     type_sqls: Vec<String>,
 }
@@ -1076,7 +1079,6 @@ impl MakeFromBtreeState {
             unbuilt: None,
             read_tx_active: false,
             sequence_sources: vec![],
-            sequence_cursor: None,
             type_sqls: vec![],
         }
     }
@@ -3606,14 +3608,14 @@ impl Schema {
                     // Either no sources left → load the types, or pop the
                     // next source and rewind its cursor.
                     if state.sequence_sources.is_empty() {
-                        state.sequence_cursor = None;
+                        state.cursor = None;
                         state.phase = MakeFromBtreePhase::LoadingTypesStart;
                         continue;
                     }
                     // Drop any cursor from a previous source before opening
                     // the new one (Drop logic on the BTreeCursor releases
                     // its page pins).
-                    state.sequence_cursor = None;
+                    state.cursor = None;
                     let source = state
                         .sequence_sources
                         .last()
@@ -3629,15 +3631,15 @@ impl Schema {
                     }
                     let cursor =
                         BTreeCursor::new_table(pager.clone(), source.root_page, source.num_columns);
-                    state.sequence_cursor = Some(cursor);
-                    let cursor = state.sequence_cursor.as_mut().expect("just set");
+                    state.cursor = Some(cursor);
+                    let cursor = state.cursor.as_mut().expect("just set");
                     return_if_io!(cursor.rewind());
                     state.phase = MakeFromBtreePhase::PopulatingSequencesFetch;
                 }
 
                 MakeFromBtreePhase::PopulatingSequencesFetch => {
                     let cursor = state
-                        .sequence_cursor
+                        .cursor
                         .as_mut()
                         .expect("cursor must be initialized in PopulatingSequencesRewind");
                     let record = return_if_io!(cursor.record());
@@ -3661,7 +3663,7 @@ impl Schema {
                     // Drop the cursor before transitioning back so we
                     // release its page pins before the next source's
                     // rewind starts.
-                    state.sequence_cursor = None;
+                    state.cursor = None;
                     state.phase = MakeFromBtreePhase::PopulatingSequencesRewind;
                 }
 
