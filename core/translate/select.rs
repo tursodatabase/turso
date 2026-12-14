@@ -2649,7 +2649,13 @@ fn estimate_num_instructions_for_simple_select(select: &SelectPlan) -> usize {
         })
         .sum();
 
-    20 + table_instructions
+    // The instructions that each SELECT has: Transaction, Goto, Halt and the
+    // ResultRow of its loop. The program has its Init before the estimate.
+    // `SELECT 1` has 5 instructions.
+    let select_instructions = 4;
+
+    select_instructions
+        + table_instructions
         + group_by_instructions
         + order_by_instructions
         + condition_instructions
