@@ -5,7 +5,7 @@ mod candidates;
 pub mod catalog;
 mod coerce;
 mod error;
-mod function;
+pub(crate) mod function;
 pub(crate) mod generic;
 
 pub use candidates::FunctionName;

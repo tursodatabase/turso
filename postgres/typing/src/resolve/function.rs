@@ -171,6 +171,16 @@ pub fn func_get_detail(
     funcname: FunctionName<'_>,
     argtypes: &[i64],
 ) -> Result<FuncDetail, Reason> {
+    let candidates = funcname_get_candidates(catalog, funcname, argtypes.len())?;
+    choose_candidate(catalog, funcname, argtypes, candidates)
+}
+
+pub(crate) fn choose_candidate(
+    catalog: &dyn Catalog,
+    funcname: FunctionName<'_>,
+    argtypes: &[i64],
+    raw_candidates: Vec<FuncCandidate>,
+) -> Result<FuncDetail, Reason> {
     let nargs = argtypes.len();
     let without_function = |code| FuncDetail {
         code,
@@ -179,8 +189,6 @@ pub fn func_get_detail(
         true_typeids: Vec::new(),
         nvargs: 0,
     };
-
-    let raw_candidates = funcname_get_candidates(catalog, funcname, nargs)?;
 
     let mut best_candidate = raw_candidates
         .iter()
