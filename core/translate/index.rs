@@ -1467,8 +1467,6 @@ pub fn translate_drop_index(
                     .to_string(),
             ));
         }
-    }
-    if let Some(idx) = &maybe_index {
         resolver.with_schema(database_id, |schema| {
             connection
                 .dialect()

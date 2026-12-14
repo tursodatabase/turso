@@ -1171,6 +1171,11 @@ impl DialectChecks for PostgresDialect {
         namespace: NamespaceId,
         index: &Index,
     ) -> Result<()> {
+        // Neither PostgreSQL nor Turso uses a non-unique or partial index for
+        // a foreign key.
+        if !index.unique || index.where_clause.is_some() {
+            return Ok(());
+        }
         let referencing = foreign_keys_referencing(schema, namespace, &index.table_name);
         if referencing.is_empty() {
             return Ok(());
@@ -1229,18 +1234,22 @@ impl DialectChecks for PostgresDialect {
         schema: &Schema,
         namespace: NamespaceId,
         table: &BTreeTable,
-        column: usize,
+        column_index: usize,
     ) -> Result<()> {
         let mut referencing = foreign_keys_referencing(schema, namespace, table.name.as_str());
         referencing.retain(|key| {
             referenced_columns(key.fk, Some(table))
                 .into_iter()
-                .any(|name| table.get_column(name).is_some_and(|(pos, _)| pos == column))
+                .any(|name| {
+                    table
+                        .get_column(name)
+                        .is_some_and(|(pos, _)| pos == column_index)
+                })
         });
         if referencing.is_empty() {
             return Ok(());
         }
-        let column_name = table.columns()[column]
+        let column_name = table.columns()[column_index]
             .name
             .as_deref()
             .expect("a column that DROP COLUMN names has a name");
@@ -1291,12 +1300,12 @@ fn is_only_index_checking_key(
 }
 
 /// The DETAIL lines that name the foreign keys `keys`, each followed by
-/// `relation`, such as `depends on index p_uq`.
+/// `dependency`, such as `depends on index p_uq`.
 fn foreign_key_detail_lines(
     connection: &Connection,
     schema: &Schema,
     keys: &[ReferencingKey],
-    relation: &str,
+    dependency: &str,
 ) -> Vec<String> {
     keys.iter()
         .map(|key| {
@@ -1307,7 +1316,7 @@ fn foreign_key_detail_lines(
                 key.child.name.as_str(),
             );
             format!(
-                "constraint {} on table {child} {relation}",
+                "constraint {} on table {child} {dependency}",
                 key.constraint_name(schema)
             )
         })
@@ -5020,14 +5029,14 @@ fn foreign_keys_referencing<'a>(
     // FOREIGN KEY table constraint, because Turso numbers the column
     // constraints first. A pg_constraint oid stored with each key would
     // replace this sort.
-    let class_oid =
-        |namespace: NamespaceId, name: &str| stored_relation_oid(schema, namespace, name);
-    keys.sort_by(|a, b| {
-        class_oid(a.child_namespace, a.child.name.as_str())
-            .cmp(&class_oid(b.child_namespace, b.child.name.as_str()))
-            .then_with(|| a.child_namespace.cmp(&b.child_namespace))
-            .then_with(|| a.child.name.as_str().cmp(b.child.name.as_str()))
-            .then_with(|| a.fk.decl_order.cmp(&b.fk.decl_order))
+    keys.sort_by_cached_key(|key| {
+        let child = key.child;
+        (
+            stored_relation_oid(schema, key.child_namespace, child.name.as_str()),
+            key.child_namespace,
+            child.name.as_str(),
+            key.fk.decl_order,
+        )
     });
 
     keys

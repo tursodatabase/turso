@@ -164,8 +164,8 @@ pub trait DialectChecks {
     ) -> Result<()>;
 
     /// Refuses `ALTER TABLE ... DROP COLUMN` of the column at position
-    /// `column` of `table` in `namespace` when the parent key of a foreign
-    /// key includes the column.
+    /// `column_index` of `table` in `namespace` when the parent key of a
+    /// foreign key includes the column.
     ///
     /// PostgreSQL refuses it with 2BP01. SQLite does not look at the foreign
     /// keys that reference the table.
@@ -175,6 +175,6 @@ pub trait DialectChecks {
         schema: &Schema,
         namespace: NamespaceId,
         table: &BTreeTable,
-        column: usize,
+        column_index: usize,
     ) -> Result<()>;
 }

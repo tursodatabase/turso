@@ -617,7 +617,7 @@ impl DialectChecks for DialectThatCannotParse {
         _schema: &Schema,
         _namespace: NamespaceId,
         _table: &BTreeTable,
-        _column: usize,
+        _column_index: usize,
     ) -> Result<()> {
         Ok(())
     }
