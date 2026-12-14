@@ -1176,7 +1176,7 @@ fn plan_bound_select(
                     .filter(|having| !having.is_empty()),
                     None => None,
                 };
-                plan.group_by = Some(GroupBy {
+                plan.group_by = Some(Box::new(GroupBy {
                     sort_order: Vec::new(),
                     nulls_order: Vec::new(),
                     exprs,
@@ -1184,10 +1184,10 @@ fn plan_bound_select(
                     having,
                     columns_read_by_group_subqueries: Vec::new(),
                     synthesized: false,
-                });
+                }));
             } else {
                 // HAVING without GROUP BY: treat as ungrouped aggregation with filter
-                plan.group_by = Some(GroupBy {
+                plan.group_by = Some(Box::new(GroupBy {
                     sort_order: Vec::new(),
                     nulls_order: Vec::new(),
                     sort_elided: false,
@@ -1195,7 +1195,7 @@ fn plan_bound_select(
                     having: having_predicates,
                     columns_read_by_group_subqueries: Vec::new(),
                     synthesized: false,
-                });
+                }));
             }
         }
     }

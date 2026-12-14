@@ -1185,8 +1185,9 @@ pub struct SelectPlan {
     /// where clause split into a vec at 'AND' boundaries. all join conditions also get shoved in here,
     /// and we keep track of which join they came from (mainly for OUTER JOIN processing)
     pub where_clause: Vec<WhereTerm>,
-    /// group by clause
-    pub group_by: Option<GroupBy>,
+    /// The GROUP BY clause. It is boxed because most queries have none, and
+    /// inline it makes each plan 120 bytes larger.
+    pub(crate) group_by: Option<Box<GroupBy>>,
     /// order by clause
     pub order_by: Vec<(Box<ast::Expr>, SortOrder, Option<ast::NullsOrder>)>,
     /// all the aggregates collected from the result columns, order by, and (TODO) having clauses

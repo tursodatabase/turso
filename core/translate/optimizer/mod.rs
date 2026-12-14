@@ -589,7 +589,7 @@ fn collect_index_method_candidates(
     available_indexes: &AvailableIndexes,
     where_clause: &[WhereTerm],
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
-    group_by: &Option<GroupBy>,
+    group_by: &Option<Box<GroupBy>>,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
     base_table_rows: &[RowCountEstimate],
@@ -2191,7 +2191,7 @@ fn optimize_table_access_with_custom_modules(
     subqueries: &[NonFromClauseSubquery],
     where_query: &mut [WhereTerm],
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     limit: &mut Option<Box<Expr>>,
     offset: &mut Option<Box<Expr>>,
     rows_pass_through: bool,
@@ -2761,7 +2761,7 @@ fn optimize_table_access(
     available_indexes: &AvailableIndexes,
     where_clause: &mut Vec<WhereTerm>,
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     simple_aggregate: Option<&SimpleAggregate>,
     subqueries: &[NonFromClauseSubquery],
     limit: &mut Option<Box<Expr>>,
@@ -2811,7 +2811,7 @@ fn find_table_access_plan(
     available_indexes: &AvailableIndexes,
     where_clause: &mut Vec<WhereTerm>,
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     simple_aggregate: Option<&SimpleAggregate>,
     subqueries: &[NonFromClauseSubquery],
     limit: &mut Option<Box<Expr>>,
@@ -2938,7 +2938,7 @@ fn find_table_access_plan(
             table_references,
             result_columns,
             order_by.as_slice(),
-            group_by.as_ref(),
+            group_by.as_deref(),
             where_clause,
             available_indexes,
         )?;
@@ -3003,7 +3003,12 @@ fn find_table_access_plan(
     };
     let maybe_order_target = match simple_aggregate_target {
         Some(target) => Some(target),
-        None => compute_order_target(order_by, group_by.as_mut(), table_references, resolver)?,
+        None => compute_order_target(
+            order_by,
+            group_by.as_deref_mut(),
+            table_references,
+            resolver,
+        )?,
     };
 
     add_implied_column_equalities(where_clause, table_references, resolver)?;
@@ -3460,7 +3465,7 @@ fn apply_table_access_plan(
     table_references: &mut TableReferences,
     where_clause: &mut [WhereTerm],
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     plan: TableAccessPlan,
 ) -> Result<Vec<JoinOrderMember>> {
     let TableAccessPlan {

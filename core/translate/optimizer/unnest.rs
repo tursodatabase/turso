@@ -605,7 +605,7 @@ fn try_rewrite_single_value_aggregate(
         });
     }
     let column_count = group_columns.len();
-    inner_plan.group_by = Some(GroupBy {
+    inner_plan.group_by = Some(Box::new(GroupBy {
         exprs: group_columns,
         sort_order: vec![SortOrder::Asc; column_count],
         nulls_order: vec![None; column_count],
@@ -613,7 +613,7 @@ fn try_rewrite_single_value_aggregate(
         having: None,
         columns_read_by_group_subqueries: Vec::new(),
         synthesized: true,
-    });
+    }));
 
     let mut grouped_table = JoinedTable::new_subquery(
         format!("scalar_subquery_{subquery_id}"),
@@ -801,7 +801,7 @@ fn rewrite_aggregate_as_join_then_group(
     }
     plan.aggregates.extend(inner_plan.aggregates);
     plan.where_clause.remove(where_index);
-    plan.group_by = Some(GroupBy {
+    plan.group_by = Some(Box::new(GroupBy {
         exprs: vec![Expr::RowId {
             database: None,
             table: outer_table_id,
@@ -812,7 +812,7 @@ fn rewrite_aggregate_as_join_then_group(
         having: Some(vec![having]),
         columns_read_by_group_subqueries: Vec::new(),
         synthesized: true,
-    });
+    }));
     plan.non_from_clause_subqueries.remove(subquery_index);
     Ok(Some(AggregateRewrite::Joined))
 }
