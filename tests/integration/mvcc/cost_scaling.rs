@@ -2951,6 +2951,27 @@ fn test_serializable_cap_widens_to_whole_table() {
     run(&conn, "COMMIT");
 }
 
+/// A statement that ran to its end gives its ranges to the transaction, also when the
+/// caller does not reset it. Until a cursor gives its ranges, the COMMIT check counts it
+/// as open and checks its whole table.
+#[test]
+fn test_finished_statement_gives_its_ranges_without_reset() {
+    let (db, conn) = read_range_db(34);
+    run(&conn, "BEGIN CONCURRENT");
+    run(&conn, "PRAGMA transaction_isolation = 'serializable'");
+    let mut stmt = conn.prepare("SELECT k FROM t WHERE id = 5").unwrap();
+    stmt.run_with_row_callback(|_| Ok(())).unwrap();
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
+    // A run after the reset records the same point, which joins the first, and the drop
+    // of the statement adds nothing.
+    stmt.reset().unwrap();
+    stmt.run_with_row_callback(|_| Ok(())).unwrap();
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
+    drop(stmt);
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
+    run(&conn, "COMMIT");
+}
+
 /// Equal ranges join before a table passes the cap of its ranges, so that the checks of
 /// many child rows of one parent do not make COMMIT check the whole parent table.
 #[test]

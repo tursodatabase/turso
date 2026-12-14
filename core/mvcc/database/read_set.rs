@@ -118,6 +118,9 @@ pub(crate) struct CursorReadRanges {
     pub(in crate::mvcc) ranges: Vec<KeyRange>,
     /// The range that the cursor reads now. The position of the cursor ends it.
     pub(crate) open: Option<OpenRange>,
+    /// The transaction counts the cursor in its open cursors. A cursor whose statement
+    /// ended gave its ranges to the transaction and is not counted until it reads again.
+    pub(in crate::mvcc) counted: bool,
 }
 
 /// A range that a cursor reads now.
@@ -130,11 +133,13 @@ pub(crate) struct OpenRange {
 }
 
 impl CursorReadRanges {
+    /// The ranges of a cursor that the transaction counts in its open cursors.
     pub(crate) fn new(check: RangeCheck) -> Self {
         Self {
             check,
             ranges: Vec::new(),
             open: None,
+            counted: true,
         }
     }
 
@@ -338,7 +343,8 @@ impl TxReadSet {
             .open_cursors += 1;
     }
 
-    /// Takes the ranges of a cursor that closes.
+    /// Takes the ranges of a cursor that closes, or of a cursor whose statement ended.
+    #[turso_macros::spec(requires: cursor.counted)]
     pub(in crate::mvcc) fn cursor_closed(&mut self, table_id: MVTableId, cursor: CursorReadRanges) {
         let table = self
             .tables

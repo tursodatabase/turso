@@ -3949,6 +3949,13 @@ pub fn halt(
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
+    // The statement reads no more. A cursor that stays open until the statement is reset
+    // would make the COMMIT check read its whole table.
+    for cursor in state.cursors.iter_mut().flatten() {
+        if let Cursor::Dyn(cursor, _) = cursor {
+            cursor.end_statement_reads();
+        }
+    }
     let mv_store = state.mv_store(connection).cloned();
     let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
     // halt() runs while the statement is still stepping, so it is always

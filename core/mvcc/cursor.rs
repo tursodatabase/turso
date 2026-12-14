@@ -2014,6 +2014,28 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         self.step(IterationDirection::Backwards)
     }
 
+    /// Gives the ranges of the cursor to its transaction, which then does not count the
+    /// cursor as open. A later read counts the cursor again.
+    fn end_statement_reads(&mut self) {
+        self.close_read_range();
+        let Some(ranges) = self.read_ranges.as_deref_mut() else {
+            return;
+        };
+        if !ranges.counted {
+            return;
+        }
+        let mut ended = CursorReadRanges::new(ranges.check);
+        ended.counted = false;
+        let ended = std::mem::replace(ranges, ended);
+        // A step from the current row must start a new range, so it must not continue
+        // from the heads.
+        self.heads_dir = None;
+        self.tx_shared
+            .read_set
+            .lock()
+            .cursor_closed(self.table_id, ended);
+    }
+
     fn rowid(&mut self) -> IOResultOr<Option<i64>> {
         if self.get_null_flag() {
             return Ok(IOResult::Done(None));
@@ -2786,6 +2808,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     #[spec(requires: self.read_ranges.as_deref().is_none_or(|ranges| ranges.open.is_none()))]
     fn open_read_range(&mut self, start: Bound<RowKey>, dir: IterationDirection) {
         if let Some(ranges) = self.read_ranges.as_deref_mut() {
+            count_read_ranges(&self.tx_shared, self.table_id, ranges);
             ranges.open = Some(OpenRange { start, dir });
             cursor_work(&self.work).read_range();
         }
@@ -2802,6 +2825,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         let Some(ranges) = self.read_ranges.as_deref_mut() else {
             return;
         };
+        count_read_ranges(&self.tx_shared, self.table_id, ranges);
         if !ranges.push(start, end, dir) {
             let ranges = self
                 .read_ranges
@@ -2817,10 +2841,17 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     fn flush_read_ranges(&mut self) {
         self.close_read_range();
         if let Some(ranges) = self.read_ranges.take() {
-            self.tx_shared
-                .read_set
-                .lock()
-                .cursor_closed(self.table_id, *ranges);
+            if ranges.counted {
+                self.tx_shared
+                    .read_set
+                    .lock()
+                    .cursor_closed(self.table_id, *ranges);
+            } else {
+                turso_assert!(
+                    ranges.ranges.is_empty(),
+                    "a cursor that is not counted has no ranges"
+                );
+            }
         }
     }
 
@@ -2887,6 +2918,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for MvccLazyCursor<Clock
             .field("reusable_immutable_record", &self.reusable_immutable_record)
             .field("btree_cursor", &())
             .finish()
+    }
+}
+
+/// Counts the cursor of `table_id` with `ranges` in the open cursors of its transaction
+/// again, before it reads after its statement ended.
+fn count_read_ranges(
+    tx_shared: &TxSharedState,
+    table_id: MVTableId,
+    ranges: &mut CursorReadRanges,
+) {
+    if !ranges.counted {
+        tx_shared
+            .read_set
+            .lock()
+            .cursor_opened(table_id, ranges.check);
+        ranges.counted = true;
     }
 }
 

@@ -728,6 +728,10 @@ pub trait CursorTrait: Any + Send + Sync {
     fn next(&mut self) -> IOResultOr<()>;
     /// Move cursor to previous entry.
     fn prev(&mut self) -> IOResultOr<()>;
+    /// The statement of the cursor ended. A cursor that records the key ranges that it
+    /// read gives them to its transaction, so that the COMMIT check does not count the
+    /// cursor as open.
+    fn end_statement_reads(&mut self) {}
     /// The `Next` opcode in one virtual call: clears the null-row flag and,
     /// unless it was set, moves to the next entry. Returns whether the cursor
     /// points at a row afterwards. A NullRow cursor does not advance, like
