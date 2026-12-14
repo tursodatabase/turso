@@ -312,13 +312,13 @@ expect @tursopg error {
 @compat-gap "syntax:plpgsql-sql-statement"
 test audit-log {
     CREATE TABLE accounts (id int PRIMARY KEY, balance int);
-    CREATE TABLE audit_log (table_name text, operation text, row_id int);
+    CREATE TABLE audit_log (id serial, table_name text, operation text, row_id int);
     CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
         IF TG_OP = 'DELETE' THEN
-            INSERT INTO audit_log VALUES (TG_TABLE_NAME, TG_OP, OLD.id);
+            INSERT INTO audit_log (table_name, operation, row_id) VALUES (TG_TABLE_NAME, TG_OP, OLD.id);
         ELSE
-            INSERT INTO audit_log VALUES (TG_TABLE_NAME, TG_OP, NEW.id);
+            INSERT INTO audit_log (table_name, operation, row_id) VALUES (TG_TABLE_NAME, TG_OP, NEW.id);
         END IF;
         RETURN NULL;
     END $$;
@@ -328,13 +328,13 @@ test audit-log {
     INSERT INTO accounts VALUES (1, 100), (2, 50);
     UPDATE accounts SET balance = balance - 10 WHERE id = 1;
     DELETE FROM accounts WHERE id = 2;
-    SELECT table_name, operation, row_id FROM audit_log ORDER BY row_id, operation;
+    SELECT table_name, operation, row_id FROM audit_log ORDER BY id;
 }
 expect {
     accounts|INSERT|1
+    accounts|INSERT|2
     accounts|UPDATE|1
     accounts|DELETE|2
-    accounts|INSERT|2
 }
 @sqlstate 0A000
 expect @tursopg error {

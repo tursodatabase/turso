@@ -1,6 +1,8 @@
 # Row triggers that execute a PL/pgSQL function: CREATE and DROP TRIGGER,
 # what the value that the function returns does to the row, UPDATE OF, WHEN,
-# AFTER triggers, and what other DDL does to a trigger.
+# AFTER triggers, the order in which triggers run, the triggers that ON
+# CONFLICT and ON DELETE CASCADE run, transactions, and what other DDL does to
+# a trigger.
 #
 # tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
 # default `expect` block is the answer of PostgreSQL 18, and its
@@ -524,7 +526,8 @@ expect @tursopg error {
 }
 
 # An error in an AFTER trigger fails the statement. The runner stops at the
-# first error, so this test cannot show that the rows stay.
+# first error, so this test cannot show that the rows stay. The tests of
+# ROLLBACK in this file show that a transaction undoes the writes of a trigger.
 @compat-gap "syntax:trigger-after-row"
 test error-in-after-trigger-fails-the-statement {
     CREATE TABLE t (a int);
@@ -555,6 +558,211 @@ test after-update-trigger-reads-old-and-new {
 expect {
     1->5
     5->4
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# The order in which triggers run. Each function writes to a log with a serial
+# key, and the SELECT orders the log by that key.
+
+# PostgreSQL runs the BEFORE triggers of each row when it changes the row, and
+# the AFTER triggers when the statement has changed all of its rows.
+@compat-gap "syntax:trigger-after-row"
+test before-and-after-triggers-of-several-rows {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (id serial, entry text);
+    CREATE FUNCTION log_before() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES ('before ' || NEW.a); RETURN NEW; END $$;
+    CREATE FUNCTION log_after() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES ('after ' || NEW.a); RETURN NULL; END $$;
+    CREATE TRIGGER t_after AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_after();
+    CREATE TRIGGER t_before BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_before();
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT entry FROM log ORDER BY id;
+}
+expect {
+    before 1
+    before 2
+    before 3
+    after 1
+    after 2
+    after 3
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# For each row, the AFTER triggers run in the order of their names, not in the
+# order of their creation.
+@compat-gap "syntax:trigger-after-row"
+test after-triggers-run-in-name-order {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (id serial, entry text);
+    CREATE FUNCTION log_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES ('b ' || NEW.a); RETURN NULL; END $$;
+    CREATE FUNCTION log_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES ('a ' || NEW.a); RETURN NULL; END $$;
+    CREATE TRIGGER t_b AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_b();
+    CREATE TRIGGER t_a AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_a();
+    INSERT INTO t VALUES (1), (2);
+    SELECT entry FROM log ORDER BY id;
+}
+expect {
+    a 1
+    b 1
+    a 2
+    b 2
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# When a BEFORE trigger returns NULL, the triggers after it do not run for that
+# row: not the BEFORE triggers with later names, and not the AFTER triggers.
+@compat-gap "syntax:plpgsql-return"
+test before-trigger-that-returns-null-stops-later-triggers {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (id serial, entry text);
+    CREATE FUNCTION log_and_skip_1() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO log (entry) VALUES ('t_a ' || NEW.a);
+        IF NEW.a = 1 THEN
+            RETURN NULL;
+        END IF;
+        RETURN NEW;
+    END $$;
+    CREATE FUNCTION log_before() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES ('t_b ' || NEW.a); RETURN NEW; END $$;
+    CREATE FUNCTION log_after() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES ('t_c ' || NEW.a); RETURN NULL; END $$;
+    CREATE TRIGGER t_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_and_skip_1();
+    CREATE TRIGGER t_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_before();
+    CREATE TRIGGER t_c AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_after();
+    INSERT INTO t VALUES (1), (2);
+    SELECT entry FROM log ORDER BY id;
+}
+expect {
+    t_a 1
+    t_a 2
+    t_b 2
+    t_c 2
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# Triggers that other statements run
+
+# INSERT ON CONFLICT DO UPDATE runs the BEFORE INSERT trigger for each row. For
+# a row that conflicts, it then runs the UPDATE triggers, and not the AFTER
+# INSERT trigger.
+@compat-gap "syntax:on-conflict"
+test on-conflict-do-update-runs-update-triggers {
+    CREATE TABLE t (id int PRIMARY KEY, v text);
+    CREATE TABLE log (id serial, entry text);
+    CREATE FUNCTION log_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES (TG_NAME || ' ' || NEW.v); RETURN NEW; END $$;
+    CREATE TRIGGER t_after_insert AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    CREATE TRIGGER t_after_update AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    CREATE TRIGGER t_before_insert BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    CREATE TRIGGER t_before_update BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    INSERT INTO t VALUES (1, 'x');
+    INSERT INTO t VALUES (1, 'y'), (2, 'z') ON CONFLICT (id) DO UPDATE SET v = 'u';
+    SELECT entry FROM log ORDER BY id;
+}
+expect {
+    t_before_insert x
+    t_after_insert x
+    t_before_insert y
+    t_before_update u
+    t_before_insert z
+    t_after_update u
+    t_after_insert z
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# INSERT ON CONFLICT DO NOTHING runs the BEFORE INSERT trigger also for a row
+# that it does not insert.
+@compat-gap "syntax:on-conflict"
+test on-conflict-do-nothing-runs-before-insert-trigger {
+    CREATE TABLE t (id int PRIMARY KEY, v text);
+    CREATE TABLE log (id serial, entry text);
+    CREATE FUNCTION log_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES (TG_NAME || ' ' || NEW.v); RETURN NEW; END $$;
+    CREATE TRIGGER t_after_insert AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    CREATE TRIGGER t_before_insert BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    INSERT INTO t VALUES (1, 'x');
+    INSERT INTO t VALUES (1, 'y') ON CONFLICT DO NOTHING;
+    SELECT entry FROM log ORDER BY id;
+}
+expect {
+    t_before_insert x
+    t_after_insert x
+    t_before_insert y
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# ON DELETE CASCADE runs the DELETE triggers of the child table.
+@compat-gap "syntax:foreign-key"
+test on-delete-cascade-runs-triggers-of-child-table {
+    CREATE TABLE parents (id int PRIMARY KEY);
+    CREATE TABLE children (id int PRIMARY KEY, parent_id int REFERENCES parents (id) ON DELETE CASCADE);
+    CREATE TABLE log (id serial, entry text);
+    INSERT INTO parents VALUES (1), (2);
+    INSERT INTO children VALUES (10, 1), (11, 1), (20, 2);
+    CREATE FUNCTION log_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (entry) VALUES (TG_NAME || ' ' || OLD.id); RETURN OLD; END $$;
+    CREATE TRIGGER children_before_delete BEFORE DELETE ON children FOR EACH ROW EXECUTE FUNCTION log_delete();
+    CREATE TRIGGER children_after_delete AFTER DELETE ON children FOR EACH ROW EXECUTE FUNCTION log_delete();
+    DELETE FROM parents WHERE id = 1;
+    SELECT entry FROM log ORDER BY id;
+}
+expect {
+    children_before_delete 10
+    children_before_delete 11
+    children_after_delete 10
+    children_after_delete 11
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# Transactions. The writes of a trigger are part of the transaction of the
+# statement that runs it.
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test rollback-undoes-writes-of-trigger {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (a int);
+    CREATE FUNCTION log_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (NEW.a); RETURN NULL; END $$;
+    CREATE TRIGGER t_log AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    BEGIN;
+    INSERT INTO t VALUES (1);
+    ROLLBACK;
+    INSERT INTO t VALUES (2);
+    SELECT a FROM log;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test rollback-to-savepoint-undoes-writes-of-trigger {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (a int);
+    CREATE FUNCTION log_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (NEW.a); RETURN NULL; END $$;
+    CREATE TRIGGER t_log AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    BEGIN;
+    INSERT INTO t VALUES (1);
+    SAVEPOINT s;
+    INSERT INTO t VALUES (2);
+    ROLLBACK TO SAVEPOINT s;
+    INSERT INTO t VALUES (3);
+    COMMIT;
+    SELECT a FROM log ORDER BY a;
+}
+expect {
+    1
+    3
 }
 @sqlstate 0A000
 expect @tursopg error {
