@@ -20,6 +20,9 @@ env:
   # debug info, which makes the Rust cache entries smaller.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
+permissions:
+  contents: read
+
 jobs:
   run-fuzz-tests:
     name: run-fuzz-tests (part ${{ matrix.partition }}/2)
