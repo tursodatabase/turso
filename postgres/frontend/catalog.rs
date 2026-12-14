@@ -761,27 +761,25 @@ impl Dialect for PostgresDialect {
 
     fn role_has_column_privilege(
         &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _name: &str,
-        _column: &str,
-        _role: RoleId,
-        _privilege: ast::Privilege,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        column: &str,
+        role: RoleId,
+        privilege: ast::Privilege,
     ) -> bool {
-        // GRANT does not store privileges on single columns yet.
-        false
+        crate::classes::role_has_column_privilege(schema, namespace, name, column, role, privilege)
     }
 
     fn role_has_any_column_privilege(
         &self,
-        _schema: &Schema,
-        _namespace: NamespaceId,
-        _name: &str,
-        _role: RoleId,
-        _privilege: ast::Privilege,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        role: RoleId,
+        privilege: ast::Privilege,
     ) -> bool {
-        // GRANT does not store privileges on single columns yet.
-        false
+        crate::classes::role_has_any_column_privilege(schema, namespace, name, role, privilege)
     }
 
     fn role_has_namespace_privilege(
@@ -2512,10 +2510,22 @@ impl SnapshotRows for PgAttributeTable {
         let schema = conn.current_schema();
         let mut rows = Vec::new();
 
-        for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
+        let roles = schema_roles(&schema);
+        for (namespace, name, table, table_oid) in user_tables_with_oids(&schema) {
             let columns = table.columns();
+            let column_acls = crate::classes::class_catalog(&schema)
+                .and_then(|catalog| catalog.get_by_name(namespace, &name))
+                .map(|class| &class.attacls);
             for (i, col) in columns.iter().enumerate() {
                 let col_name = col.name.clone();
+                let acl =
+                    column_acls
+                        .and_then(|acls| acls.get(&col_name))
+                        .map_or(Value::Null, |acl| {
+                            Value::build_text(acl.display_text(&|oid| {
+                                role_name_by_oid(roles, oid).unwrap_or_else(|| oid.to_string())
+                            }))
+                        });
                 let type_oid = attribute_type_oid(&schema, col, table.is_strict());
                 let storage = if col.is_array() {
                     "x"
@@ -2557,7 +2567,7 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(1),            // attislocal
                     Value::from_i64(0),            // attinhcount
                     Value::from_i64(0),            // attcollation
-                    Value::Null,                   // attacl
+                    acl,                           // attacl
                     Value::Null,                   // attoptions
                     Value::Null,                   // attfdwoptions
                     Value::Null,                   // attmissingval

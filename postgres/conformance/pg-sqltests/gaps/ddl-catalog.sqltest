@@ -1135,14 +1135,11 @@ expect {
 
 # E-96: GRANT column privileges
 @setup t_id_s_with_rows
-@compat-gap "syntax:grant"
 test grant-column-privileges {
     GRANT SELECT (id) ON t TO PUBLIC;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-97: CREATE TABLE in pg_catalog
 @compat-gap "syntax:create-table"

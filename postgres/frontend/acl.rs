@@ -4,6 +4,7 @@
 //! `pg_class.relacl` shows it with role names, in PostgreSQL's text form:
 //! `{owner=arwdDxtm/owner,reader=r/owner}`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use turso_core::ast;
@@ -75,6 +76,13 @@ impl Privileges {
     /// The privileges a schema's owner has by default: PostgreSQL's
     /// `ACL_ALL_RIGHTS_SCHEMA`.
     pub(crate) const SCHEMA: Self = Self::USAGE.union(Self::CREATE);
+
+    /// The privileges that a column can have: PostgreSQL's
+    /// `ACL_ALL_RIGHTS_COLUMN`.
+    pub(crate) const COLUMN: Self = Self::SELECT
+        .union(Self::INSERT)
+        .union(Self::UPDATE)
+        .union(Self::REFERENCES);
 
     /// Every privilege that a relation of `kind` has.
     fn all_on(kind: RelationKind) -> Self {
@@ -351,6 +359,15 @@ impl Acl {
         })
     }
 
+    /// Whether the list gives any of `roles`, by oid or through `PUBLIC`,
+    /// one of `privileges`.
+    pub(crate) fn gives_any_of(&self, roles: &[i64], privileges: Privileges) -> bool {
+        self.items.iter().any(|item| {
+            (roles.contains(&item.grantee) || item.grantee == PUBLIC_OID)
+                && item.privileges.intersects(privileges)
+        })
+    }
+
     /// Whether role `oid` is a grantee or a grantor of an entry.
     pub(crate) fn names_role(&self, oid: i64) -> bool {
         self.items
@@ -381,6 +398,121 @@ impl Acl {
             }
         }
         self.items = merged;
+    }
+}
+
+/// The access control lists of the columns of a relation, by column name:
+/// PostgreSQL's `pg_attribute.attacl` of each column. A column that no
+/// `GRANT` gave a privilege on has no list, and neither has a column whose
+/// privileges were all revoked, as in PostgreSQL. The owner's privileges are
+/// in the list of the relation, so a column has no default list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColumnAcls {
+    by_column: BTreeMap<String, Acl>,
+}
+
+impl ColumnAcls {
+    /// Reads the stored form, which [`ColumnAcls::stored_text`] writes.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let elements = parse_text_array_of_texts(text)?;
+        let mut by_column = BTreeMap::new();
+        for pair in elements.chunks(2) {
+            let [Value::Text(column), Value::Text(acl)] = pair else {
+                return None;
+            };
+            let acl = Acl::parse(acl.as_str())?;
+            if acl.items.is_empty() || by_column.insert(column.as_str().to_string(), acl).is_some()
+            {
+                return None;
+            }
+        }
+        Some(Self { by_column })
+    }
+
+    /// The lists as the relation catalog stores them: a text array of each
+    /// column name followed by the stored text of its list.
+    pub(crate) fn stored_text(&self) -> String {
+        let texts: Vec<String> = self
+            .by_column
+            .iter()
+            .flat_map(|(column, acl)| [column.clone(), acl.stored_text()])
+            .collect();
+        text_array_literal(texts.iter().map(String::as_str))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_column.is_empty()
+    }
+
+    /// The list of column `column`, None when it has none.
+    pub(crate) fn get(&self, column: &str) -> Option<&Acl> {
+        self.by_column.get(column)
+    }
+
+    /// The columns that have a list, with their lists, in the order of the
+    /// column names.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Acl)> {
+        self.by_column
+            .iter()
+            .map(|(column, acl)| (column.as_str(), acl))
+    }
+
+    /// Adds `granted` from `grantor` for `grantee` on column `column`.
+    pub(crate) fn grant(&mut self, column: &str, grantee: i64, granted: Privileges, grantor: i64) {
+        if granted.is_empty() {
+            return;
+        }
+        self.by_column
+            .entry(column.to_string())
+            .or_default()
+            .grant(grantee, granted, grantor);
+    }
+
+    /// Takes `revoked` away from what `grantor` gave `grantee` on column
+    /// `column`.
+    pub(crate) fn revoke(&mut self, column: &str, grantee: i64, revoked: Privileges, grantor: i64) {
+        let Some(acl) = self.by_column.get_mut(column) else {
+            return;
+        };
+        acl.revoke(grantee, revoked, grantor);
+        if acl.items.is_empty() {
+            self.by_column.remove(column);
+        }
+    }
+
+    /// Takes `revoked` away from what `grantor` gave `grantee` on every
+    /// column, as a `REVOKE` on the whole relation does in PostgreSQL.
+    pub(crate) fn revoke_on_all_columns(
+        &mut self,
+        grantee: i64,
+        revoked: Privileges,
+        grantor: i64,
+    ) {
+        self.by_column.retain(|_, acl| {
+            acl.revoke(grantee, revoked, grantor);
+            !acl.items.is_empty()
+        });
+    }
+
+    /// Gives the list of column `old_name` to `new_name`, the new name of
+    /// the column.
+    pub(crate) fn rename_column(&mut self, old_name: &str, new_name: &str) {
+        if let Some(acl) = self.by_column.remove(old_name) {
+            self.by_column.insert(new_name.to_string(), acl);
+        }
+    }
+
+    /// Removes the list of column `column`, which the relation no longer
+    /// has.
+    pub(crate) fn drop_column(&mut self, column: &str) {
+        self.by_column.remove(column);
+    }
+
+    /// [`Acl::change_owner`] for the list of each column.
+    pub(crate) fn change_owner(&mut self, old_owner: i64, new_owner: i64) {
+        for acl in self.by_column.values_mut() {
+            acl.change_owner(old_owner, new_owner);
+        }
     }
 }
 
@@ -425,6 +557,50 @@ mod tests {
             acl.display_text(&names),
             "{postgres=arwdDxtm/postgres,reader=r/postgres,=r/postgres}"
         );
+    }
+
+    #[test]
+    fn column_lists_read_back_from_their_stored_text() {
+        let mut acls = ColumnAcls::default();
+        acls.grant("id", READER, Privileges::SELECT, OWNER);
+        acls.grant("a,b", READER, Privileges::UPDATE, OWNER);
+        acls.grant("a,b", PUBLIC_OID, Privileges::SELECT, OWNER);
+
+        let text = acls.stored_text();
+
+        assert_eq!(text, r#"{"a,b","{16385=w/10,=r/10}",id,"{16385=r/10}"}"#);
+        assert_eq!(ColumnAcls::parse(&text), Some(acls));
+        assert_eq!(ColumnAcls::parse("{}"), Some(ColumnAcls::default()));
+        assert_eq!(ColumnAcls::parse("{id}"), None);
+        assert_eq!(ColumnAcls::parse("{id,{}}"), None);
+    }
+
+    #[test]
+    fn a_column_whose_privileges_are_all_revoked_has_no_list() {
+        let mut acls = ColumnAcls::default();
+        acls.grant("id", READER, Privileges::SELECT | Privileges::UPDATE, OWNER);
+        acls.grant("s", READER, Privileges::SELECT, OWNER);
+
+        acls.revoke("id", READER, Privileges::UPDATE, OWNER);
+        assert!(acls
+            .get("id")
+            .is_some_and(|acl| acl.grants(&[READER], Privileges::SELECT)));
+
+        acls.revoke_on_all_columns(READER, Privileges::SELECT, OWNER);
+        assert!(acls.is_empty());
+    }
+
+    #[test]
+    fn column_lists_follow_a_renamed_and_a_dropped_column() {
+        let mut acls = ColumnAcls::default();
+        acls.grant("id", READER, Privileges::SELECT, OWNER);
+        acls.grant("s", READER, Privileges::SELECT, OWNER);
+
+        acls.rename_column("id", "key");
+        acls.drop_column("s");
+
+        let columns: Vec<&str> = acls.iter().map(|(column, _)| column).collect();
+        assert_eq!(columns, vec!["key"]);
     }
 
     #[test]

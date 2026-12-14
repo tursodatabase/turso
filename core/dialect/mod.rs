@@ -34,8 +34,8 @@ pub use catalog::{
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
     CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
     DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
-    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TableText, TempTriggerOfRenamedTable,
+    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};

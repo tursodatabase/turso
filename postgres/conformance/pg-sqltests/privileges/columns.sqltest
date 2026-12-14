@@ -1,0 +1,1586 @@
+# Privileges on single columns through the PostgreSQL frontend:
+# GRANT and REVOKE with a column list, and the checks of SELECT, INSERT,
+# UPDATE, DELETE and REFERENCES against them.
+# PostgreSQL roles belong to the whole server, not to one database, so every
+# test uses its own role names.
+#
+# The privileges of a column are stored in a list of their own, which
+# pg_attribute.attacl shows. A statement may use a column when its role has
+# the privilege on the table or on that column.
+
+@database :memory:
+
+# The catalogs
+
+test grant-on-columns-shows-in-pg-attribute {
+    CREATE ROLE cp_shown;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), UPDATE (s, u) ON t TO cp_shown;
+    GRANT INSERT (id) ON t TO PUBLIC;
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|{cp_shown=r/postgres,=a/postgres}
+    s|{cp_shown=w/postgres}
+    u|{cp_shown=w/postgres}
+}
+
+test grant-on-columns-leaves-the-list-of-the-table {
+    CREATE ROLE cp_table_list;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id) ON t TO cp_table_list;
+    SELECT relacl IS NULL FROM pg_class WHERE relname = 't';
+}
+expect {
+    t
+}
+
+test grant-on-a-table-and-on-columns-in-one-statement {
+    CREATE ROLE cp_mixed;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id), INSERT, UPDATE (s) ON t TO cp_mixed;
+    SELECT relacl FROM pg_class WHERE relname = 't';
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    {postgres=arwdDxtm/postgres,cp_mixed=a/postgres}
+    id|{cp_mixed=r/postgres}
+    s|{cp_mixed=w/postgres}
+}
+
+test grant-all-on-a-column-gives-the-four-column-privileges {
+    CREATE ROLE cp_all;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT ALL (s) ON t TO cp_all;
+    GRANT ALL PRIVILEGES (id) ON t TO cp_all;
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|{cp_all=arwx/postgres}
+    s|{cp_all=arwx/postgres}
+}
+
+test grant-on-a-quoted-column {
+    CREATE ROLE cp_quoted;
+    CREATE TABLE t (id int PRIMARY KEY, "Mixed Case" text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT ("Mixed Case") ON t TO cp_quoted;
+    SET ROLE cp_quoted;
+    SELECT "Mixed Case" FROM t;
+}
+expect {
+    a
+}
+
+test revoke-on-a-column-takes-the-privilege-away {
+    CREATE ROLE cp_revoked;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id, s), UPDATE (s) ON t TO cp_revoked;
+    REVOKE SELECT (s) ON t FROM cp_revoked;
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|{cp_revoked=r/postgres}
+    s|{cp_revoked=w/postgres}
+}
+
+test revoke-of-the-last-privilege-of-a-column-leaves-no-list {
+    CREATE ROLE cp_emptied;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT ALL (s) ON t TO cp_emptied;
+    REVOKE ALL (s) ON t FROM cp_emptied;
+    SELECT attname, attacl IS NULL FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|t
+    s|t
+}
+
+test revoke-on-a-column-that-has-no-privilege-changes-nothing {
+    CREATE ROLE cp_nothing;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    REVOKE SELECT (s) ON t FROM cp_nothing;
+    SELECT attname, attacl IS NULL FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|t
+    s|t
+}
+
+# As in PostgreSQL, a REVOKE on the table takes the same privileges away from
+# each column too.
+test revoke-on-the-table-takes-the-privilege-from-its-columns {
+    CREATE ROLE cp_cascade;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id), INSERT (id), UPDATE (s), INSERT (s) ON t TO cp_cascade;
+    REVOKE SELECT, UPDATE ON t FROM cp_cascade;
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|{cp_cascade=a/postgres}
+    s|{cp_cascade=a/postgres}
+}
+
+test revoke-on-the-table-then-read-of-the-column-fails {
+    CREATE ROLE cp_cascade_read;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id) ON t TO cp_cascade_read;
+    REVOKE SELECT ON t FROM cp_cascade_read;
+    SET ROLE cp_cascade_read;
+    SELECT id FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# A REVOKE on a column does not take away the privilege on the table.
+test revoke-on-a-column-leaves-the-privilege-on-the-table {
+    CREATE ROLE cp_table_stays;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT ON t TO cp_table_stays;
+    REVOKE SELECT (s) ON t FROM cp_table_stays;
+    SET ROLE cp_table_stays;
+    SELECT id, s FROM t;
+}
+expect {
+    1|a
+}
+
+test rename-of-a-column-keeps-its-privileges {
+    CREATE ROLE cp_renamed;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT (s) ON t TO cp_renamed;
+    ALTER TABLE t RENAME COLUMN s TO s2;
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum;
+    SET ROLE cp_renamed;
+    SELECT s2 FROM t;
+}
+expect {
+    id|
+    s2|{cp_renamed=r/postgres}
+    a
+}
+
+test drop-of-a-column-drops-its-privileges {
+    CREATE ROLE cp_dropped;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (s) ON t TO cp_dropped;
+    ALTER TABLE t DROP COLUMN s;
+    ALTER TABLE t ADD COLUMN s text;
+    SELECT attname, attacl IS NULL FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum;
+    SET ROLE cp_dropped;
+    SELECT s FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test rename-of-the-table-keeps-the-privileges-of-its-columns {
+    CREATE ROLE cp_table_renamed;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT (s) ON t TO cp_table_renamed;
+    ALTER TABLE t RENAME TO t_new;
+    SET ROLE cp_table_renamed;
+    SELECT s FROM t_new;
+}
+expect {
+    a
+}
+
+test new-owner-of-the-table-is-the-grantor-of-its-column-privileges {
+    CREATE ROLE cp_reader_of_owned;
+    CREATE ROLE cp_new_owner;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (s) ON t TO cp_reader_of_owned;
+    ALTER TABLE t OWNER TO cp_new_owner;
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|
+    s|{cp_reader_of_owned=r/cp_new_owner}
+}
+
+test drop-role-fails-while-a-column-gives-it-a-privilege {
+    CREATE ROLE cp_needed;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (s) ON t TO cp_needed;
+    DROP ROLE cp_needed;
+}
+@sqlstate 2BP01
+expect error {
+    role "cp_needed" cannot be dropped because some objects depend on it
+}
+
+test drop-role-works-after-the-revoke-on-the-column {
+    CREATE ROLE cp_not_needed;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (s) ON t TO cp_not_needed;
+    REVOKE SELECT (s) ON t FROM cp_not_needed;
+    DROP ROLE cp_not_needed;
+    SELECT count(*) FROM pg_roles WHERE rolname = 'cp_not_needed';
+}
+expect {
+    0
+}
+
+test grant-on-columns-of-all-tables-in-a-schema {
+    CREATE ROLE cp_all_tables;
+    CREATE SCHEMA cp_s;
+    CREATE TABLE cp_s.a (id int, x text);
+    CREATE TABLE cp_s.b (id int, y text);
+    INSERT INTO cp_s.a VALUES (1, 'x');
+    INSERT INTO cp_s.b VALUES (2, 'y');
+    GRANT USAGE ON SCHEMA cp_s TO cp_all_tables;
+    GRANT SELECT (id) ON ALL TABLES IN SCHEMA cp_s TO cp_all_tables;
+    SET ROLE cp_all_tables;
+    SELECT a.id, b.id FROM cp_s.a a, cp_s.b b;
+}
+expect {
+    1|2
+}
+
+# Statements that GRANT and REVOKE refuse
+
+test grant-of-delete-on-a-column-fails {
+    CREATE ROLE cp_delete;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT DELETE (id) ON t TO cp_delete;
+}
+@sqlstate 0LP01
+expect error {
+    invalid privilege type DELETE for column
+}
+
+test grant-of-usage-on-a-column-fails {
+    CREATE ROLE cp_usage;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT USAGE (id) ON t TO cp_usage;
+}
+@sqlstate 0LP01
+expect error {
+    invalid privilege type USAGE for column
+}
+
+test grant-on-a-column-that-does-not-exist-fails {
+    CREATE ROLE cp_missing;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (nosuch) ON t TO cp_missing;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+
+test revoke-on-a-column-that-does-not-exist-fails {
+    CREATE ROLE cp_missing_revoke;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    REVOKE SELECT (nosuch) ON t FROM cp_missing_revoke;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" of relation "t" does not exist
+}
+
+test grant-on-a-column-of-a-table-that-does-not-exist-fails {
+    CREATE ROLE cp_no_table;
+    GRANT SELECT (id) ON cp_nosuch TO cp_no_table;
+}
+@sqlstate 42P01
+expect error {
+    relation "cp_nosuch" does not exist
+}
+
+test grant-on-columns-with-the-sequence-keyword-fails {
+    CREATE ROLE cp_sequence_keyword;
+    CREATE SEQUENCE sq;
+    GRANT SELECT (last_value) ON SEQUENCE sq TO cp_sequence_keyword;
+}
+@sqlstate 0LP01
+expect error {
+    column privileges are only valid for relations
+}
+
+test grant-on-columns-of-all-tables-fails-for-a-table-without-the-column {
+    CREATE ROLE cp_not_everywhere;
+    CREATE SCHEMA cp_n;
+    CREATE TABLE cp_n.a (id int);
+    CREATE TABLE cp_n.b (other int);
+    GRANT SELECT (id) ON ALL TABLES IN SCHEMA cp_n TO cp_not_everywhere;
+}
+@sqlstate 42703
+expect error {
+    column "id" of relation "b" does not exist
+}
+
+# PostgreSQL has column privileges on sequences. tursopg checks them for
+# tables only, so it refuses the GRANT.
+@compat-gap "syntax:grant"
+test grant-on-a-column-of-a-sequence {
+    CREATE ROLE cp_sequence;
+    CREATE SEQUENCE sq;
+    GRANT SELECT (last_value) ON sq TO cp_sequence;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test grant-on-a-column-by-a-role-with-nothing-on-it-fails {
+    CREATE ROLE cp_stranger;
+    CREATE ROLE cp_stranger_reader;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    SET ROLE cp_stranger;
+    GRANT SELECT (s) ON t TO cp_stranger_reader;
+}
+@sqlstate 42501
+expect error {
+    permission denied for column "s" of relation "t"
+}
+
+# A privilege that a column cannot have, such as DELETE, does not count.
+test grant-on-a-column-by-a-role-with-delete-on-the-table-fails {
+    CREATE ROLE cp_deleter;
+    CREATE ROLE cp_deleter_reader;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT DELETE ON t TO cp_deleter;
+    SET ROLE cp_deleter;
+    GRANT SELECT (s) ON t TO cp_deleter_reader;
+}
+@sqlstate 42501
+expect error {
+    permission denied for column "s" of relation "t"
+}
+
+# PostgreSQL warns that no privileges were granted and changes nothing.
+test grant-on-a-column-by-a-role-without-grant-option-changes-nothing {
+    CREATE ROLE cp_no_option;
+    CREATE ROLE cp_no_option_reader;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (s) ON t TO cp_no_option;
+    SET ROLE cp_no_option;
+    GRANT SELECT (s) ON t TO cp_no_option_reader;
+    RESET ROLE;
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|
+    s|{cp_no_option=r/postgres}
+}
+
+test grant-on-a-column-by-a-member-of-the-owner {
+    CREATE ROLE cp_owner;
+    CREATE ROLE cp_owner_member;
+    CREATE ROLE cp_owner_reader;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    ALTER TABLE t OWNER TO cp_owner;
+    GRANT cp_owner TO cp_owner_member;
+    SET ROLE cp_owner_member;
+    GRANT SELECT (s) ON t TO cp_owner_reader;
+    RESET ROLE;
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    id|
+    s|{cp_owner_reader=r/cp_owner}
+}
+
+# SELECT
+
+test select-of-a-granted-column {
+    CREATE ROLE cp_sel;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y');
+    GRANT SELECT (id, s) ON t TO cp_sel;
+    SET ROLE cp_sel;
+    SELECT id, s FROM t WHERE s <> 'zz' ORDER BY id;
+}
+expect {
+    1|a
+    2|b
+}
+
+test select-of-another-column-fails {
+    CREATE ROLE cp_sel_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_sel_other;
+    SET ROLE cp_sel_other;
+    SELECT u FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-star-fails-when-one-column-is-not-granted {
+    CREATE ROLE cp_sel_star;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_sel_star;
+    SET ROLE cp_sel_star;
+    SELECT * FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-qualified-star-fails-when-one-column-is-not-granted {
+    CREATE ROLE cp_sel_qstar;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_sel_qstar;
+    SET ROLE cp_sel_qstar;
+    SELECT x.* FROM t AS x;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-star-works-when-every-column-is-granted {
+    CREATE ROLE cp_sel_every;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT (id, s) ON t TO cp_sel_every;
+    SET ROLE cp_sel_every;
+    SELECT * FROM t;
+}
+expect {
+    1|a
+}
+
+# SELECT on one column is enough to read the table without its columns.
+test select-count-star-needs-one-granted-column {
+    CREATE ROLE cp_sel_count;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    GRANT SELECT (s) ON t TO cp_sel_count;
+    SET ROLE cp_sel_count;
+    SELECT count(*) FROM t;
+    SELECT 7 FROM t LIMIT 1;
+}
+expect {
+    2
+    7
+}
+
+test select-count-star-fails-with-only-another-column-privilege {
+    CREATE ROLE cp_sel_count_update;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT UPDATE (s) ON t TO cp_sel_count_update;
+    SET ROLE cp_sel_count_update;
+    SELECT count(*) FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-where-on-another-column-fails {
+    CREATE ROLE cp_sel_where;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id) ON t TO cp_sel_where;
+    SET ROLE cp_sel_where;
+    SELECT id FROM t WHERE u = 'x';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-order-by-another-column-fails {
+    CREATE ROLE cp_sel_order;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id) ON t TO cp_sel_order;
+    SET ROLE cp_sel_order;
+    SELECT id FROM t ORDER BY u;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-group-by-and-having-on-another-column-fail {
+    CREATE ROLE cp_sel_group;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id) ON t TO cp_sel_group;
+    SET ROLE cp_sel_group;
+    SELECT id FROM t GROUP BY id HAVING max(u) > '';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-aggregate-of-another-column-fails {
+    CREATE ROLE cp_sel_aggregate;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id) ON t TO cp_sel_aggregate;
+    SET ROLE cp_sel_aggregate;
+    SELECT count(u) FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-join-on-a-granted-column {
+    CREATE ROLE cp_sel_join;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y');
+    INSERT INTO o VALUES (1, 'x1'), (3, 'x3');
+    GRANT SELECT (id, s) ON t TO cp_sel_join;
+    GRANT SELECT ON o TO cp_sel_join;
+    SET ROLE cp_sel_join;
+    SELECT t.s, o.x FROM t JOIN o USING (id);
+    SELECT t.s, o.x FROM t JOIN o ON t.id = o.id;
+}
+expect {
+    a|x1
+    a|x1
+}
+
+test select-join-using-another-column-fails {
+    CREATE ROLE cp_sel_using;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (u text, x text);
+    GRANT SELECT (id) ON t TO cp_sel_using;
+    GRANT SELECT ON o TO cp_sel_using;
+    SET ROLE cp_sel_using;
+    SELECT t.id FROM t JOIN o USING (u);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-join-on-another-column-fails {
+    CREATE ROLE cp_sel_on;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (u text, x text);
+    GRANT SELECT (id) ON t TO cp_sel_on;
+    GRANT SELECT ON o TO cp_sel_on;
+    SET ROLE cp_sel_on;
+    SELECT t.id FROM o LEFT JOIN t ON t.u = o.u;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-subquery-reads-a-granted-column-of-the-outer-table {
+    CREATE ROLE cp_sel_outer;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y');
+    INSERT INTO o VALUES (1, 'x1'), (3, 'x3');
+    GRANT SELECT (id) ON t TO cp_sel_outer;
+    GRANT SELECT ON o TO cp_sel_outer;
+    SET ROLE cp_sel_outer;
+    SELECT id, (SELECT x FROM o WHERE o.id = t.id) FROM t ORDER BY id;
+    SELECT id FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.id = t.id);
+}
+expect {
+    1|x1
+    2|
+    1
+}
+
+test select-subquery-that-reads-another-column-of-the-outer-table-fails {
+    CREATE ROLE cp_sel_outer_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    GRANT SELECT (id) ON t TO cp_sel_outer_other;
+    GRANT SELECT ON o TO cp_sel_outer_other;
+    SET ROLE cp_sel_outer_other;
+    SELECT id FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.x = t.u);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-nested-subquery-that-reads-another-column-of-the-outer-table-fails {
+    CREATE ROLE cp_sel_nested;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    GRANT SELECT (id) ON t TO cp_sel_nested;
+    GRANT SELECT ON o TO cp_sel_nested;
+    SET ROLE cp_sel_nested;
+    SELECT id FROM t
+    WHERE EXISTS (SELECT 1 FROM o WHERE EXISTS (SELECT 1 FROM o o2 WHERE o2.x = t.u));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-of-another-column-in-a-subquery-fails {
+    CREATE ROLE cp_sel_inner;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    GRANT SELECT (id) ON t TO cp_sel_inner;
+    GRANT SELECT ON o TO cp_sel_inner;
+    SET ROLE cp_sel_inner;
+    SELECT id FROM o WHERE x IN (SELECT u FROM t);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-star-in-a-derived-table-fails {
+    CREATE ROLE cp_sel_derived;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id) ON t TO cp_sel_derived;
+    SET ROLE cp_sel_derived;
+    SELECT q.id FROM (SELECT * FROM t) q;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-of-granted-columns-in-a-derived-table-and-a-cte {
+    CREATE ROLE cp_sel_cte;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT SELECT (id, s) ON t TO cp_sel_cte;
+    SET ROLE cp_sel_cte;
+    SELECT * FROM (SELECT id, s FROM t) q;
+    WITH c AS (SELECT id, s FROM t) SELECT * FROM c;
+}
+expect {
+    1|a
+    1|a
+}
+
+test select-of-another-column-in-a-compound-select-fails {
+    CREATE ROLE cp_sel_union;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_sel_union;
+    SET ROLE cp_sel_union;
+    SELECT s FROM t UNION ALL SELECT u FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-of-another-column-in-an-expression-fails {
+    CREATE ROLE cp_sel_expression;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_sel_expression;
+    SET ROLE cp_sel_expression;
+    SELECT CASE WHEN id = 1 THEN s ELSE coalesce(u, '') END FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-of-another-column-in-a-window-fails {
+    CREATE ROLE cp_sel_window;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_sel_window;
+    SET ROLE cp_sel_window;
+    SELECT id, row_number() OVER (PARTITION BY u ORDER BY id) FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-self-join-checks-each-reference {
+    CREATE ROLE cp_sel_self;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_sel_self;
+    SET ROLE cp_sel_self;
+    SELECT a.id FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.s = a.u);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test select-through-a-column-grant-to-public {
+    CREATE ROLE cp_sel_public;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT (s) ON t TO PUBLIC;
+    SET ROLE cp_sel_public;
+    SELECT s FROM t;
+}
+expect {
+    a
+}
+
+# A role has the column privileges of the roles that it is a member of, and
+# the privileges of several lists add up.
+test select-through-a-column-grant-to-a-role-that-the-role-is-a-member-of {
+    CREATE ROLE cp_sel_group_role;
+    CREATE ROLE cp_sel_member;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT cp_sel_group_role TO cp_sel_member;
+    GRANT SELECT (s) ON t TO cp_sel_group_role;
+    GRANT SELECT (id) ON t TO PUBLIC;
+    GRANT SELECT (u) ON t TO cp_sel_member;
+    SET ROLE cp_sel_member;
+    SELECT * FROM t;
+}
+expect {
+    1|a|x
+}
+
+# A policy of row-level security may read a column that the role may not.
+test select-with-a-policy-on-a-column-that-is-not-granted {
+    CREATE ROLE cp_sel_policy;
+    CREATE TABLE t (id int PRIMARY KEY, s text, owner text);
+    INSERT INTO t VALUES (1, 'a', 'cp_sel_policy'), (2, 'b', 'someone');
+    GRANT SELECT (id) ON t TO cp_sel_policy;
+    ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON t USING (owner = current_user);
+    SET ROLE cp_sel_policy;
+    SELECT id FROM t;
+}
+expect {
+    1
+}
+
+# COPY
+
+test copy-of-granted-columns {
+    CREATE ROLE cp_copy;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT SELECT (id, s) ON t TO cp_copy;
+    SET ROLE cp_copy;
+    COPY t (id, s) TO STDOUT;
+}
+expect {
+    1|a
+}
+
+test copy-of-another-column-fails {
+    CREATE ROLE cp_copy_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_copy_other;
+    SET ROLE cp_copy_other;
+    COPY t (id, u) TO STDOUT;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test copy-of-the-table-fails-when-one-column-is-not-granted {
+    CREATE ROLE cp_copy_all;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s) ON t TO cp_copy_all;
+    SET ROLE cp_copy_all;
+    COPY t TO STDOUT;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# UPDATE
+
+# The example of the Supabase guide on column level security.
+test update-of-granted-columns-after-revoke-on-the-table {
+    CREATE ROLE cp_authenticated;
+    CREATE TABLE posts (id int PRIMARY KEY, title text, content text, user_id int);
+    INSERT INTO posts VALUES (1, 't', 'c', 7);
+    GRANT SELECT, INSERT, UPDATE, DELETE ON posts TO cp_authenticated;
+    REVOKE UPDATE ON TABLE posts FROM cp_authenticated;
+    GRANT UPDATE (title, content) ON TABLE posts TO cp_authenticated;
+    SET ROLE cp_authenticated;
+    UPDATE posts SET title = 't2', content = 'c2' WHERE id = 1;
+    SELECT * FROM posts;
+}
+expect {
+    1|t2|c2|7
+}
+
+test update-of-another-column-after-revoke-on-the-table-fails {
+    CREATE ROLE cp_authenticated_other;
+    CREATE TABLE posts (id int PRIMARY KEY, title text, content text, user_id int);
+    GRANT SELECT, INSERT, UPDATE, DELETE ON posts TO cp_authenticated_other;
+    REVOKE UPDATE ON TABLE posts FROM cp_authenticated_other;
+    GRANT UPDATE (title, content) ON TABLE posts TO cp_authenticated_other;
+    SET ROLE cp_authenticated_other;
+    UPDATE posts SET user_id = 8 WHERE id = 1;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table posts
+}
+
+test update-of-a-granted-and-another-column-fails {
+    CREATE ROLE cp_upd_mixed;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT UPDATE (s) ON t TO cp_upd_mixed;
+    SET ROLE cp_upd_mixed;
+    UPDATE t SET s = 'x', u = 'y';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# An UPDATE that reads no column needs no SELECT.
+test update-without-select-of-a-granted-column {
+    CREATE ROLE cp_upd_blind;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT UPDATE (s) ON t TO cp_upd_blind;
+    SET ROLE cp_upd_blind;
+    UPDATE t SET s = 'z';
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|z|x
+}
+
+test update-where-on-a-granted-column {
+    CREATE ROLE cp_upd_where;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y');
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_upd_where;
+    SET ROLE cp_upd_where;
+    UPDATE t SET s = 'z' WHERE id = 2;
+    RESET ROLE;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|a|x
+    2|z|y
+}
+
+test update-where-on-another-column-fails {
+    CREATE ROLE cp_upd_where_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_upd_where_other;
+    SET ROLE cp_upd_where_other;
+    UPDATE t SET s = 'z' WHERE u = 'x';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test update-where-on-the-updated-column-needs-select-on-it {
+    CREATE ROLE cp_upd_where_same;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_upd_where_same;
+    SET ROLE cp_upd_where_same;
+    UPDATE t SET s = 'z' WHERE s = 'a';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test update-set-from-another-column-fails {
+    CREATE ROLE cp_upd_set;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_upd_set;
+    SET ROLE cp_upd_set;
+    UPDATE t SET s = u;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test update-set-from-a-granted-column {
+    CREATE ROLE cp_upd_set_ok;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT SELECT (id, s), UPDATE (s) ON t TO cp_upd_set_ok;
+    SET ROLE cp_upd_set_ok;
+    UPDATE t SET s = s || id::text;
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|a1|x
+}
+
+test update-returning-a-granted-column {
+    CREATE ROLE cp_upd_returning;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_upd_returning;
+    SET ROLE cp_upd_returning;
+    UPDATE t SET s = 'z' RETURNING id;
+}
+expect {
+    1
+}
+
+test update-returning-another-column-fails {
+    CREATE ROLE cp_upd_returning_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_upd_returning_other;
+    SET ROLE cp_upd_returning_other;
+    UPDATE t SET s = 'z' RETURNING s;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test update-returning-star-fails-when-one-column-is-not-granted {
+    CREATE ROLE cp_upd_returning_star;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id, s), UPDATE (s) ON t TO cp_upd_returning_star;
+    SET ROLE cp_upd_returning_star;
+    UPDATE t SET s = 'z' RETURNING *;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test update-with-a-subquery-that-reads-another-column-of-the-target-fails {
+    CREATE ROLE cp_upd_subquery;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_upd_subquery;
+    GRANT SELECT ON o TO cp_upd_subquery;
+    SET ROLE cp_upd_subquery;
+    UPDATE t SET s = 'z'
+    WHERE EXISTS (SELECT 1 FROM o WHERE EXISTS (SELECT 1 FROM o o2 WHERE o2.x = t.u));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test update-with-a-subquery-that-reads-a-granted-column-of-the-target {
+    CREATE ROLE cp_upd_subquery_ok;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y');
+    INSERT INTO o VALUES (1, 'x1');
+    GRANT SELECT (id), UPDATE (s) ON t TO cp_upd_subquery_ok;
+    GRANT SELECT ON o TO cp_upd_subquery_ok;
+    SET ROLE cp_upd_subquery_ok;
+    UPDATE t SET s = (SELECT x FROM o WHERE o.id = t.id) WHERE id IN (SELECT id FROM o);
+    RESET ROLE;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|x1|x
+    2|b|y
+}
+
+test update-from-a-table-with-a-granted-column {
+    CREATE ROLE cp_upd_from;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    INSERT INTO o VALUES (1, 'x1');
+    GRANT SELECT (id, s) ON t TO cp_upd_from;
+    GRANT UPDATE ON o TO cp_upd_from;
+    GRANT SELECT (id) ON o TO cp_upd_from;
+    SET ROLE cp_upd_from;
+    UPDATE o SET x = t.s FROM t WHERE t.id = o.id;
+    RESET ROLE;
+    SELECT * FROM o;
+}
+expect {
+    1|a
+}
+
+test update-from-a-table-reading-another-column-fails {
+    CREATE ROLE cp_upd_from_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    GRANT SELECT (id, s) ON t TO cp_upd_from_other;
+    GRANT SELECT, UPDATE ON o TO cp_upd_from_other;
+    SET ROLE cp_upd_from_other;
+    UPDATE o SET x = t.u FROM t WHERE t.id = o.id;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# INSERT
+
+test insert-into-granted-columns {
+    CREATE ROLE cp_ins;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text DEFAULT 'd');
+    GRANT INSERT (id, s) ON t TO cp_ins;
+    SET ROLE cp_ins;
+    INSERT INTO t (id, s) VALUES (1, 'a');
+    INSERT INTO t (s, id) VALUES ('b', 2);
+    INSERT INTO t (id) VALUES (3);
+    RESET ROLE;
+    SELECT * FROM t ORDER BY id;
+}
+expect {
+    1|a|d
+    2|b|d
+    3||d
+}
+
+test insert-into-another-column-fails {
+    CREATE ROLE cp_ins_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT INSERT (id, s) ON t TO cp_ins_other;
+    SET ROLE cp_ins_other;
+    INSERT INTO t (id, u) VALUES (1, 'x');
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test insert-without-a-column-list-into-every-column-fails {
+    CREATE ROLE cp_ins_every;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT INSERT (id, s) ON t TO cp_ins_every;
+    SET ROLE cp_ins_every;
+    INSERT INTO t VALUES (1, 'a', 'x');
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test insert-without-a-column-list-when-every-column-is-granted {
+    CREATE ROLE cp_ins_all;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT INSERT (id, s) ON t TO cp_ins_all;
+    SET ROLE cp_ins_all;
+    INSERT INTO t VALUES (1, 'a');
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|a
+}
+
+# INSERT on one column is enough for an INSERT that gives no column a value.
+test insert-default-values-needs-one-granted-column {
+    CREATE ROLE cp_ins_default;
+    CREATE TABLE t (id int DEFAULT 4, s text DEFAULT 'd');
+    GRANT INSERT (s) ON t TO cp_ins_default;
+    SET ROLE cp_ins_default;
+    INSERT INTO t DEFAULT VALUES;
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    4|d
+}
+
+test insert-default-values-fails-with-only-another-column-privilege {
+    CREATE ROLE cp_ins_default_select;
+    CREATE TABLE t (id int DEFAULT 4, s text DEFAULT 'd');
+    GRANT SELECT (s) ON t TO cp_ins_default_select;
+    SET ROLE cp_ins_default_select;
+    INSERT INTO t DEFAULT VALUES;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test insert-from-a-query-into-granted-columns {
+    CREATE ROLE cp_ins_query;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text, y text);
+    INSERT INTO o VALUES (1, 'x1', 'y1');
+    GRANT INSERT (id, s) ON t TO cp_ins_query;
+    GRANT SELECT (id, x) ON o TO cp_ins_query;
+    SET ROLE cp_ins_query;
+    INSERT INTO t (id, s) SELECT id, x FROM o;
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|x1|
+}
+
+test insert-from-a-query-that-reads-another-column-fails {
+    CREATE ROLE cp_ins_query_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text, y text);
+    GRANT INSERT (id, s) ON t TO cp_ins_query_other;
+    GRANT SELECT (id, x) ON o TO cp_ins_query_other;
+    SET ROLE cp_ins_query_other;
+    INSERT INTO t (id, s) SELECT id, y FROM o;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table o
+}
+
+test insert-returning-a-granted-column {
+    CREATE ROLE cp_ins_returning;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT INSERT (id, s), SELECT (id) ON t TO cp_ins_returning;
+    SET ROLE cp_ins_returning;
+    INSERT INTO t (id, s) VALUES (1, 'a') RETURNING id;
+}
+expect {
+    1
+}
+
+test insert-returning-another-column-fails {
+    CREATE ROLE cp_ins_returning_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT INSERT (id, s), SELECT (id) ON t TO cp_ins_returning_other;
+    SET ROLE cp_ins_returning_other;
+    INSERT INTO t (id, s) VALUES (1, 'a') RETURNING s;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# ON CONFLICT DO UPDATE needs UPDATE on the columns that it sets.
+test insert-on-conflict-updates-a-granted-column {
+    CREATE ROLE cp_upsert;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT SELECT, INSERT ON t TO cp_upsert;
+    GRANT UPDATE (s) ON t TO cp_upsert;
+    SET ROLE cp_upsert;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET s = excluded.s;
+    SELECT * FROM t;
+}
+expect {
+    1|n|x
+}
+
+test insert-on-conflict-that-updates-another-column-fails {
+    CREATE ROLE cp_upsert_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT, INSERT ON t TO cp_upsert_other;
+    GRANT UPDATE (s) ON t TO cp_upsert_other;
+    SET ROLE cp_upsert_other;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET u = 'y';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test insert-on-conflict-do-nothing-without-a-target-reads-no-column {
+    CREATE ROLE cp_upsert_nothing;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT INSERT (id, s) ON t TO cp_upsert_nothing;
+    SET ROLE cp_upsert_nothing;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT DO NOTHING;
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|a|x
+}
+
+# ON CONFLICT needs SELECT only on the columns that its conflict target names
+# and that DO UPDATE reads.
+test insert-on-conflict-by-a-role-with-select-on-some-columns {
+    CREATE ROLE cp_upsert_columns;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT SELECT (id), INSERT (id, s), UPDATE (s) ON t TO cp_upsert_columns;
+    SET ROLE cp_upsert_columns;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET s = 'm';
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|m|x
+}
+
+test insert-on-conflict-names-a-column-that-is-not-granted {
+    CREATE ROLE cp_upsert_target;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (s), INSERT (id, s), UPDATE (s) ON t TO cp_upsert_target;
+    SET ROLE cp_upsert_target;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET s = 'm';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test insert-on-conflict-do-nothing-names-a-column-that-is-not-granted {
+    CREATE ROLE cp_upsert_nothing_target;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT INSERT (id, s) ON t TO cp_upsert_nothing_target;
+    SET ROLE cp_upsert_nothing_target;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT (id) DO NOTHING;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# Without a conflict target, DO NOTHING reads no column.
+test insert-on-conflict-do-nothing-without-a-target-needs-no-select {
+    CREATE ROLE cp_upsert_no_target;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT INSERT (id, s) ON t TO cp_upsert_no_target;
+    SET ROLE cp_upsert_no_target;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT DO NOTHING;
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|a|x
+}
+
+test insert-on-conflict-do-update-reads-a-granted-column {
+    CREATE ROLE cp_upsert_reads;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT SELECT (id, s), INSERT (id, s), UPDATE (s) ON t TO cp_upsert_reads;
+    SET ROLE cp_upsert_reads;
+    INSERT INTO t (id, s) VALUES (1, 'n')
+        ON CONFLICT (id) DO UPDATE SET s = t.s || excluded.s WHERE t.s = 'a';
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|an|x
+}
+
+test insert-on-conflict-do-update-reads-a-column-that-is-not-granted {
+    CREATE ROLE cp_upsert_reads_denied;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), INSERT (id, s), UPDATE (s) ON t TO cp_upsert_reads_denied;
+    SET ROLE cp_upsert_reads_denied;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET s = t.u;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test insert-on-conflict-do-update-where-reads-a-column-that-is-not-granted {
+    CREATE ROLE cp_upsert_where_denied;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), INSERT (id, s), UPDATE (s) ON t TO cp_upsert_where_denied;
+    SET ROLE cp_upsert_where_denied;
+    INSERT INTO t (id, s) VALUES (1, 'n')
+        ON CONFLICT (id) DO UPDATE SET s = 'm' WHERE t.u = 'x';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# A read of a column of `excluded` needs SELECT on that column of the table.
+test insert-on-conflict-do-update-reads-excluded-column-that-is-not-granted {
+    CREATE ROLE cp_upsert_excluded_denied;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), INSERT (id, s), UPDATE (s) ON t TO cp_upsert_excluded_denied;
+    SET ROLE cp_upsert_excluded_denied;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET s = excluded.s;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test insert-on-conflict-do-update-sets-a-column-that-is-not-granted {
+    CREATE ROLE cp_upsert_set_denied;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT SELECT (id), INSERT (id, s), UPDATE (s) ON t TO cp_upsert_set_denied;
+    SET ROLE cp_upsert_set_denied;
+    INSERT INTO t (id, s) VALUES (1, 'n') ON CONFLICT (id) DO UPDATE SET u = 'm';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# Without a column list, an INSERT from a query gives a value to each column.
+test insert-from-a-query-without-a-column-list-by-a-role-with-insert-on-columns {
+    CREATE ROLE cp_ins_query_no_list;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT INSERT (id, s) ON t TO cp_ins_query_no_list;
+    SET ROLE cp_ins_query_no_list;
+    INSERT INTO t SELECT 1, 'a';
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|a
+}
+
+test insert-from-a-query-without-a-column-list-into-a-column-that-is-not-granted {
+    CREATE ROLE cp_ins_query_no_list_denied;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT INSERT (id) ON t TO cp_ins_query_no_list_denied;
+    SET ROLE cp_ins_query_no_list_denied;
+    INSERT INTO t SELECT 1, 'a';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# An INSERT needs INSERT on a column that it names, also when the value is
+# DEFAULT.
+test insert-of-default-into-a-named-column-that-is-not-granted {
+    CREATE ROLE cp_ins_default_keyword;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT INSERT (id) ON t TO cp_ins_default_keyword;
+    SET ROLE cp_ins_default_keyword;
+    INSERT INTO t (id, s) VALUES (1, DEFAULT);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test insert-of-default-into-a-named-column-that-is-granted {
+    CREATE ROLE cp_ins_default_granted;
+    CREATE TABLE t (id int PRIMARY KEY, s text DEFAULT 'd', u text);
+    GRANT INSERT (id, s) ON t TO cp_ins_default_granted;
+    SET ROLE cp_ins_default_granted;
+    INSERT INTO t (id, s) VALUES (1, DEFAULT);
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    1|d|
+}
+
+test insert-of-only-defaults-into-a-named-column-that-is-not-granted {
+    CREATE ROLE cp_ins_all_defaults;
+    CREATE TABLE t (id int DEFAULT 4, s text DEFAULT 'd');
+    GRANT INSERT (id) ON t TO cp_ins_all_defaults;
+    SET ROLE cp_ins_all_defaults;
+    INSERT INTO t (id, s) VALUES (DEFAULT, DEFAULT);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# DELETE
+
+# DELETE has no privilege on columns, but it needs SELECT on the columns
+# that it reads.
+test delete-where-on-a-granted-column {
+    CREATE ROLE cp_del;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y');
+    GRANT DELETE ON t TO cp_del;
+    GRANT SELECT (id) ON t TO cp_del;
+    SET ROLE cp_del;
+    DELETE FROM t WHERE id = 1;
+    RESET ROLE;
+    SELECT * FROM t;
+}
+expect {
+    2|b|y
+}
+
+test delete-where-on-another-column-fails {
+    CREATE ROLE cp_del_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT DELETE ON t TO cp_del_other;
+    GRANT SELECT (id) ON t TO cp_del_other;
+    SET ROLE cp_del_other;
+    DELETE FROM t WHERE u = 'x';
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test delete-returning-a-granted-column {
+    CREATE ROLE cp_del_returning;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    INSERT INTO t VALUES (1, 'a', 'x');
+    GRANT DELETE ON t TO cp_del_returning;
+    GRANT SELECT (id) ON t TO cp_del_returning;
+    SET ROLE cp_del_returning;
+    DELETE FROM t RETURNING id;
+}
+expect {
+    1
+}
+
+test delete-returning-another-column-fails {
+    CREATE ROLE cp_del_returning_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT DELETE ON t TO cp_del_returning_other;
+    GRANT SELECT (id) ON t TO cp_del_returning_other;
+    SET ROLE cp_del_returning_other;
+    DELETE FROM t RETURNING s;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test delete-with-a-subquery-that-reads-another-column-of-the-target-fails {
+    CREATE ROLE cp_del_subquery;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    CREATE TABLE o (id int PRIMARY KEY, x text);
+    GRANT DELETE ON t TO cp_del_subquery;
+    GRANT SELECT (id) ON t TO cp_del_subquery;
+    GRANT SELECT ON o TO cp_del_subquery;
+    SET ROLE cp_del_subquery;
+    DELETE FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.x = t.u);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test delete-without-the-privilege-on-the-table-fails {
+    CREATE ROLE cp_del_columns_only;
+    CREATE TABLE t (id int PRIMARY KEY, s text, u text);
+    GRANT ALL (id, s, u) ON t TO cp_del_columns_only;
+    SET ROLE cp_del_columns_only;
+    DELETE FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# REFERENCES
+
+test foreign-key-to-a-column-with-references {
+    CREATE ROLE cp_ref;
+    CREATE TABLE t (id int PRIMARY KEY, s text UNIQUE);
+    GRANT REFERENCES (id) ON t TO cp_ref;
+    GRANT CREATE ON SCHEMA public TO cp_ref;
+    SET ROLE cp_ref;
+    CREATE TABLE cp_ref_child (x int REFERENCES t (id));
+    CREATE TABLE cp_ref_child2 (x int REFERENCES t);
+    SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND confrelid = 't'::regclass;
+}
+expect {
+    2
+}
+
+test foreign-key-to-a-column-without-references-fails {
+    CREATE ROLE cp_ref_other;
+    CREATE TABLE t (id int PRIMARY KEY, s text UNIQUE);
+    GRANT REFERENCES (id) ON t TO cp_ref_other;
+    GRANT CREATE ON SCHEMA public TO cp_ref_other;
+    SET ROLE cp_ref_other;
+    CREATE TABLE cp_ref_other_child (x text REFERENCES t (s));
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+# When the columns are checked
+
+# As in PostgreSQL, a statement checks the privileges on columns each time it
+# starts to run. So another error of the statement comes first, and a role
+# without the privileges can prepare the statement.
+
+test missing-column-comes-before-the-column-that-is-not-granted {
+    CREATE ROLE cp_time_missing;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id) ON t TO cp_time_missing;
+    SET ROLE cp_time_missing;
+    SELECT s, cp_nosuch FROM t;
+}
+@sqlstate 42703
+expect error {
+    column "cp_nosuch" does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: cp_nosuch
+}
+
+test role-cannot-run-the-read-of-a-column-that-it-prepared-without-the-privilege {
+    CREATE ROLE cp_time_prepare;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id) ON t TO cp_time_prepare;
+    SET ROLE cp_time_prepare;
+    PREPARE cp_time_prepare_read AS SELECT s FROM t;
+    EXECUTE cp_time_prepare_read;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test read-of-a-column-prepared-without-the-privilege-runs-after-a-grant {
+    CREATE ROLE cp_time_late;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    INSERT INTO t VALUES (1, 'a');
+    GRANT SELECT (id) ON t TO cp_time_late;
+    SET ROLE cp_time_late;
+    PREPARE cp_time_late_read AS SELECT s FROM t;
+    PREPARE cp_time_late_write AS UPDATE t SET s = 'b' WHERE id = 1;
+    RESET ROLE;
+    GRANT SELECT (s), UPDATE (s) ON t TO cp_time_late;
+    SET ROLE cp_time_late;
+    EXECUTE cp_time_late_write;
+    EXECUTE cp_time_late_read;
+}
+expect {
+    b
+}
+
+test read-of-a-column-prepared-with-the-privilege-does-not-run-after-a-revoke {
+    CREATE ROLE cp_time_revoked;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id, s) ON t TO cp_time_revoked;
+    SET ROLE cp_time_revoked;
+    PREPARE cp_time_revoked_read AS SELECT s FROM t;
+    EXECUTE cp_time_revoked_read;
+    RESET ROLE;
+    REVOKE SELECT (s) ON t FROM cp_time_revoked;
+    SET ROLE cp_time_revoked;
+    EXECUTE cp_time_revoked_read;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}
+
+test explain-needs-the-privileges-on-the-columns-of-the-statement {
+    CREATE ROLE cp_time_explain;
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT (id) ON t TO cp_time_explain;
+    SET ROLE cp_time_explain;
+    EXPLAIN SELECT s FROM t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table t
+}

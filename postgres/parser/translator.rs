@@ -10927,7 +10927,9 @@ pub fn is_drop_matview(parse_result: &ParseResult) -> bool {
 pub struct PgGrantStmt {
     /// `REVOKE ... FROM roles` rather than `GRANT ... TO roles`.
     pub revoke: bool,
-    pub privileges: Vec<ast::Privilege>,
+    /// The privileges, each with the columns that it is on, such as
+    /// `SELECT (a, b)`. Only a privilege on tables can have columns.
+    pub privileges: Vec<ast::AccessPrivilege>,
     /// `ON SEQUENCE` or `ON ALL SEQUENCES IN SCHEMA` rather than tables.
     pub on_sequences: bool,
     pub tables: PgGrantTables,
@@ -10973,9 +10975,9 @@ impl PgGrantee {
 }
 
 /// Extracts a GRANT or REVOKE statement on tables, sequences or schemas.
-/// Only privileges on whole relations and on schemas are stored, so column
-/// privileges, other objects, grant options and `GRANTED BY` are rejected
-/// rather than reported as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
+/// Only privileges on relations, on their columns and on schemas are stored,
+/// so other objects, grant options and `GRANTED BY` are rejected rather than
+/// reported as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
 /// privilege depends on another, so both revoke the same.
 pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStmt>, ParseError> {
     use pg_query::protobuf::node::Node;
@@ -10997,37 +10999,55 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
             "{statement} on objects other than tables, sequences and schemas"
         )));
     };
+    // As in PostgreSQL, only a statement on tables can have privileges on
+    // columns.
+    let columns_allowed = !on_schemas && !on_sequences;
+    let mut privileges: Vec<ast::AccessPrivilege> = Vec::new();
     // pg_query gives `ALL [PRIVILEGES]` as no privileges.
-    let privileges = if grant.privileges.is_empty() {
-        vec![ast::Privilege::All]
-    } else {
-        grant
-            .privileges
+    if grant.privileges.is_empty() {
+        privileges.push(ast::Privilege::All.into());
+    }
+    for privilege in &grant.privileges {
+        let Some(Node::AccessPriv(privilege)) = &privilege.node else {
+            return Err(ParseError::internal_error(format!(
+                "{statement}: unexpected privilege node"
+            )));
+        };
+        if privilege.cols.is_empty() {
+            let privilege = if on_schemas {
+                schema_privilege(&privilege.priv_name)?
+            } else {
+                relation_privilege(&privilege.priv_name, on_sequences)?
+            };
+            privileges.push(privilege.into());
+            continue;
+        }
+        if !columns_allowed {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_INVALID_GRANT_OPERATION,
+                "column privileges are only valid for relations",
+            ));
+        }
+        let columns = privilege
+            .cols
             .iter()
-            .map(|privilege| {
-                let Some(Node::AccessPriv(privilege)) = &privilege.node else {
-                    return Err(ParseError::internal_error(format!(
-                        "{statement}: unexpected privilege node"
-                    )));
-                };
-                if on_schemas {
-                    if !privilege.cols.is_empty() {
-                        return Err(ParseError::sqlstate(
-                            SQLSTATE_INVALID_GRANT_OPERATION,
-                            "column privileges are only valid for relations",
-                        ));
-                    }
-                    return schema_privilege(&privilege.priv_name);
-                }
-                if !privilege.cols.is_empty() {
-                    return Err(ParseError::not_supported(format!(
-                        "{statement} of column privileges"
-                    )));
-                }
-                relation_privilege(&privilege.priv_name, on_sequences)
+            .map(|column| match &column.node {
+                Some(Node::String(column)) => Ok(ast::Name::exact(column.sval.clone())),
+                _ => Err(ParseError::internal_error(format!(
+                    "{statement}: unexpected column node"
+                ))),
             })
-            .collect::<Result<_, _>>()?
-    };
+            .collect::<Result<_, _>>()?;
+        privileges.push(ast::AccessPrivilege {
+            // pg_query gives `ALL [PRIVILEGES] (columns)` as no name.
+            privilege: if privilege.priv_name.is_empty() {
+                ast::Privilege::All
+            } else {
+                relation_privilege(&privilege.priv_name, false)?
+            },
+            columns,
+        });
+    }
     if grant.grant_option {
         return Err(ParseError::not_supported(if grant.is_grant {
             "GRANT ... WITH GRANT OPTION"
@@ -17689,7 +17709,7 @@ mod tests {
             .unwrap(),
             Some(PgGrantStmt {
                 revoke: false,
-                privileges: vec![ast::Privilege::Select],
+                privileges: vec![ast::Privilege::Select.into()],
                 on_sequences: false,
                 tables: PgGrantTables::Named(vec![
                     ast::QualifiedName::single(exact_name("t")),
@@ -17708,14 +17728,25 @@ mod tests {
             grant("GRANT SELECT ON ALL TABLES IN SCHEMA public, app TO anon").unwrap(),
             Some(PgGrantStmt {
                 revoke: false,
-                privileges: vec![ast::Privilege::Select],
+                privileges: vec![ast::Privilege::Select.into()],
                 on_sequences: false,
                 tables: PgGrantTables::AllInSchemas(vec!["public".to_string(), "app".to_string()]),
                 roles: vec![PgGrantee::Role("anon".to_string())],
             })
         );
         assert_eq!(grant("SELECT 1").unwrap(), None);
-        let privileges = |sql: &str| grant(sql).unwrap().unwrap().privileges;
+        let privileges = |sql: &str| -> Vec<ast::Privilege> {
+            grant(sql)
+                .unwrap()
+                .unwrap()
+                .privileges
+                .into_iter()
+                .map(|privilege| {
+                    assert!(privilege.columns.is_empty());
+                    privilege.privilege
+                })
+                .collect()
+        };
         assert_eq!(
             privileges("GRANT INSERT, update, DELETE, TRUNCATE ON t TO alice"),
             vec![
@@ -17771,7 +17802,7 @@ mod tests {
             ),
             Some(PgGrantStmt {
                 revoke: true,
-                privileges: vec![ast::Privilege::Select, ast::Privilege::Insert],
+                privileges: vec![ast::Privilege::Select.into(), ast::Privilege::Insert.into()],
                 on_sequences: false,
                 tables: PgGrantTables::Named(vec![
                     ast::QualifiedName::single(exact_name("t")),
@@ -17789,7 +17820,7 @@ mod tests {
             revoke("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon"),
             Some(PgGrantStmt {
                 revoke: true,
-                privileges: vec![ast::Privilege::All],
+                privileges: vec![ast::Privilege::All.into()],
                 on_sequences: true,
                 tables: PgGrantTables::AllInSchemas(vec!["public".to_string()]),
                 roles: vec![PgGrantee::Role("anon".to_string())],
@@ -17815,7 +17846,7 @@ mod tests {
             grant("GRANT USAGE, CREATE ON SCHEMA auth, \"App\" TO PUBLIC, alice"),
             Some(PgGrantStmt {
                 revoke: false,
-                privileges: vec![ast::Privilege::Usage, ast::Privilege::Create],
+                privileges: vec![ast::Privilege::Usage.into(), ast::Privilege::Create.into()],
                 on_sequences: false,
                 tables: PgGrantTables::Schemas(vec!["auth".to_string(), "App".to_string()]),
                 roles: vec![PgGrantee::Public, PgGrantee::Role("alice".to_string())],
@@ -17825,7 +17856,7 @@ mod tests {
             grant("REVOKE ALL PRIVILEGES ON SCHEMA auth FROM alice CASCADE"),
             Some(PgGrantStmt {
                 revoke: true,
-                privileges: vec![ast::Privilege::All],
+                privileges: vec![ast::Privilege::All.into()],
                 on_sequences: false,
                 tables: PgGrantTables::Schemas(vec!["auth".to_string()]),
                 roles: vec![PgGrantee::Role("alice".to_string())],
@@ -17859,15 +17890,52 @@ mod tests {
     }
 
     #[test]
-    fn grant_other_than_on_whole_tables_is_not_supported() {
+    fn grant_names_its_column_privileges() {
+        let grant = |sql: &str| {
+            try_extract_grant(&crate::parse(sql).unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        let on_columns = |privilege, columns: &[&str]| ast::AccessPrivilege {
+            privilege,
+            columns: columns.iter().map(|column| exact_name(*column)).collect(),
+        };
+
+        let mixed = grant("GRANT SELECT (a, \"B\"), INSERT, UPDATE (c) ON t TO alice");
+        assert!(!mixed.revoke);
+        assert_eq!(
+            mixed.privileges,
+            vec![
+                on_columns(ast::Privilege::Select, &["a", "B"]),
+                ast::Privilege::Insert.into(),
+                on_columns(ast::Privilege::Update, &["c"]),
+            ]
+        );
+
+        let all = grant("REVOKE ALL (a) ON t FROM alice");
+        assert!(all.revoke);
+        assert_eq!(
+            all.privileges,
+            vec![on_columns(ast::Privilege::All, &["a"])]
+        );
+
+        // The frontend refuses a privilege that a column cannot have.
+        assert_eq!(
+            grant("GRANT DELETE (a) ON t TO alice").privileges,
+            vec![on_columns(ast::Privilege::Delete, &["a"])]
+        );
+    }
+
+    #[test]
+    fn grant_other_than_on_tables_columns_and_schemas_is_not_supported() {
         for (sql, message) in [
             (
-                "GRANT SELECT (a) ON t TO alice",
-                "GRANT of column privileges is not supported",
+                "GRANT SELECT (a) ON SEQUENCE s TO alice",
+                "column privileges are only valid for relations",
             ),
             (
-                "GRANT SELECT, UPDATE (a) ON t TO alice",
-                "GRANT of column privileges is not supported",
+                "GRANT SELECT (a) ON ALL SEQUENCES IN SCHEMA public TO alice",
+                "column privileges are only valid for relations",
             ),
             (
                 "GRANT INSERT ON SEQUENCE s TO alice",
@@ -17912,10 +17980,6 @@ mod tests {
             (
                 "REVOKE SELECT ON t FROM alice GRANTED BY postgres",
                 "REVOKE ... GRANTED BY is not supported",
-            ),
-            (
-                "REVOKE SELECT (a) ON t FROM alice",
-                "REVOKE of column privileges is not supported",
             ),
             (
                 "REVOKE EXECUTE ON FUNCTION f() FROM alice",

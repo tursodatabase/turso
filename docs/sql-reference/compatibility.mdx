@@ -121,6 +121,28 @@ SQLSTATE 42P06. `DROP SCHEMA pg_catalog` and `DROP SCHEMA pg_toast` fail with
 SQLSTATE 2BP01, as in PostgreSQL. `DROP SCHEMA information_schema` fails with
 SQLSTATE 0A000, where PostgreSQL drops the schema.
 
+`GRANT` and `REVOKE` take a column list for `SELECT`, `INSERT`, `UPDATE` and
+`REFERENCES` on a table, such as `GRANT UPDATE (title, content) ON posts TO
+authenticated`. `pg_attribute.attacl` shows the privileges. As in PostgreSQL, a statement may use a column when its role
+has the privilege on the table or on that column: `SELECT`, `COPY`, `WHERE` and
+`RETURNING` need `SELECT` on each column that they read, `INSERT` and `UPDATE`
+need the privilege on each column that they give a value to, and a foreign key
+needs `REFERENCES` on each column that it refers to. `SELECT *` fails when one
+column is not allowed, and `SELECT count(*)` needs the privilege on one column.
+`REVOKE` on the table also takes the privilege away from each column.
+`INSERT ... ON CONFLICT` needs `SELECT` on each column that its conflict target
+names and that `DO UPDATE` reads, and `UPDATE` on each column that `DO UPDATE`
+sets. A statement checks these privileges each time it starts to run, like the
+privileges on tables.
+
+Two things differ from PostgreSQL:
+
+- `GRANT` or `REVOKE` of a privilege on a column of a sequence fails with
+  SQLSTATE 0A000.
+- When a write breaks a constraint, the error shows the values of the row or
+  the key only to a role with `SELECT` on the table. PostgreSQL also shows the
+  values of the columns that the role has `SELECT` on.
+
 ## See Also
 
 - [Experimental Features](/docs/sql-reference/experimental-features) for how to enable experimental features

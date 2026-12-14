@@ -29,7 +29,10 @@ use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::plan::{ColumnUsedMask, NonFromClauseSubquery, SubqueryState};
 use crate::translate::row_security::translate_access_statement;
 use crate::vdbe::builder::ProgramBuilder;
-use crate::{bail_parse_error, AccessStatement, LimboError, RelationName, Result, MAIN_DB_ID};
+use crate::{
+    bail_parse_error, AccessStatement, GrantedPrivilege, LimboError, RelationName, Result,
+    MAIN_DB_ID,
+};
 
 const MAIN_SCHEMA_NAME: &str = "main";
 
@@ -1108,10 +1111,23 @@ pub fn translate_grant(
             name: normalized_name,
         });
     }
+    let privileges: Vec<GrantedPrivilege> = privileges
+        .iter()
+        .map(|privilege| GrantedPrivilege {
+            privilege: privilege.privilege,
+            columns: privilege
+                .columns
+                .iter()
+                .map(|column| {
+                    crate::util::normalize_ident(resolver.schema().ident_rules(), column.as_str())
+                })
+                .collect(),
+        })
+        .collect();
     let statement = AccessStatement::Grant {
         revoke: grant.revoke,
         relations: &main_database_relations,
-        privileges,
+        privileges: &privileges,
         grantees: &grant.grantees,
     };
     translate_access_statement(&statement, resolver, program, connection)
