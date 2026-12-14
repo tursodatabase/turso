@@ -48,7 +48,7 @@ use turso_pg_parser::translator::{
     unnamed_index_name, unqualified_create_table_name_location, unsupported_alter_enum,
     FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
     PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
-    PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
+    PgShowStmt, PgTruncateStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -1023,6 +1023,10 @@ enum CommandContext {
     DropSeveral {
         scope: RemovalScope,
     },
+    /// One statement of a TRUNCATE of several tables.
+    TruncateSeveral {
+        scope: RemovalScope,
+    },
 }
 
 enum DeferredWork {
@@ -1160,17 +1164,21 @@ impl DeferredExecution {
                 self.run_in_removal_scope(inner, scope)
                     .map_err(crate::error::several_dropped_objects_have_dependents)
             }
+            CommandContext::TruncateSeveral { scope } => {
+                let scope = scope.clone();
+                self.run_in_removal_scope(inner, scope)
+            }
         }
     }
 
-    /// Runs one statement of a DROP that removes the objects of `scope`
-    /// together. As in PostgreSQL, a dependent object in `scope` does not
-    /// stop the removal, even in a cycle: the checks that refuse a removal
-    /// skip the objects of the connection's removal scope, and DROP TABLE
-    /// runs no foreign key actions (`table_removal_runs_foreign_key_actions`).
-    /// A dependent object outside `scope` still stops the statement, and the
-    /// savepoint around the statements undoes the ones that ran before the
-    /// refusal.
+    /// Runs one statement of a DROP or TRUNCATE that removes the objects of
+    /// `scope` together. As in PostgreSQL, a dependent object in `scope`
+    /// does not stop the removal, even in a cycle: the checks that refuse a
+    /// removal skip the objects of the connection's removal scope, and DROP
+    /// TABLE and TRUNCATE run no foreign key actions
+    /// (`table_removal_runs_foreign_key_actions`). A dependent object
+    /// outside `scope` still stops the statement, and the savepoint around
+    /// the statements undoes the ones that ran before the refusal.
     fn run_in_removal_scope(
         &mut self,
         inner: &mut Statement,
@@ -1562,6 +1570,13 @@ impl DeferredOperation {
                             .map(ast_statement)
                             .into_iter()
                             .collect()
+                    }
+                    FrontendStmt::Truncate(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+
+                        truncate_commands(conn, stmt)?
                     }
                     FrontendStmt::CopyFrom(stmt) => {
                         *active = Some(crate::Statement::new(prepare_copy_columns(
@@ -2476,6 +2491,7 @@ fn try_prepare_special(
         | FrontendStmt::DropRelations(_)
         | FrontendStmt::CreateFunction(_)
         | FrontendStmt::DropFunction(_)
+        | FrontendStmt::Truncate(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
@@ -2593,8 +2609,9 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::Grant(_) => return Ok(()),
         // Who may comment on an object is decided when the object is found.
         FrontendStmt::CommentOn(_) => return Ok(()),
-        // Core checks each DROP statement that the frontend runs for it.
-        FrontendStmt::DropRelations(_) => return Ok(()),
+        // Core checks each DROP or TRUNCATE statement that the frontend runs
+        // for it.
+        FrontendStmt::DropRelations(_) | FrontendStmt::Truncate(_) => return Ok(()),
         FrontendStmt::CreateSchema(_) => PermissionDenied::privilege(
             Action::Create,
             Object::Database(catalog::db_name_from_path(conn.db_file_path())),
@@ -3182,22 +3199,12 @@ fn drop_relations_commands(
 ) -> Result<Vec<DeferredStatement>> {
     let schema = conn.current_schema();
     let if_exists = if stmt.if_exists { "IF EXISTS " } else { "" };
-    let mut statements = Vec::new();
-    let mut targets: Vec<(Relation, String)> = Vec::new();
-    for name in &stmt.names {
-        let quoted: Vec<String> = name
-            .iter()
-            .map(|part| turso_pg_parser::quote_identifier(part))
-            .collect();
-        let sql = format!("DROP {} {if_exists}{}", stmt.kind, quoted.join("."));
-        match find_relation(conn, name) {
-            Some(relation) if targets.iter().any(|(target, _)| *target == relation) => {}
-            Some(relation) => targets.push((relation, sql)),
-            // The statement reports the missing relation, or does nothing
-            // with IF EXISTS.
-            None => statements.push(sql),
-        }
-    }
+    let RelationTargets {
+        missing: mut statements,
+        found: targets,
+    } = resolve_removal_targets(conn, &stmt.names, |quoted| {
+        format!("DROP {} {if_exists}{quoted}", stmt.kind)
+    });
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
     let dropped = in_drop_order(&schema, &relations, stmt.cascade);
 
@@ -3228,6 +3235,30 @@ fn drop_relations_commands(
         .collect())
 }
 
+/// The TRUNCATE statements that `stmt` runs, one for each table.
+fn truncate_commands(
+    conn: &Arc<Connection>,
+    stmt: &PgTruncateStmt,
+) -> Result<Vec<DeferredStatement>> {
+    let RelationTargets {
+        missing: mut statements,
+        found: targets,
+    } = resolve_removal_targets(conn, &stmt.names, |quoted| format!("TRUNCATE {quoted}"));
+    let (relations, target_statements): (Vec<Relation>, Vec<String>) = targets.into_iter().unzip();
+    statements.extend(target_statements);
+    let scope = removal_scope_of(relations);
+
+    Ok(statements
+        .into_iter()
+        .map(|sql| DeferredStatement {
+            command: DeferredCommand::Postgres(sql),
+            context: CommandContext::TruncateSeveral {
+                scope: scope.clone(),
+            },
+        })
+        .collect())
+}
+
 /// The removal scope of a statement that removes `relations` together.
 fn removal_scope_of(relations: Vec<Relation>) -> RemovalScope {
     RemovalScope::Relations(
@@ -3241,6 +3272,41 @@ fn removal_scope_of(relations: Vec<Relation>) -> RemovalScope {
             })
             .collect(),
     )
+}
+
+/// The relations that the names of a DROP or TRUNCATE find.
+struct RelationTargets {
+    /// The SQL for each name that finds no relation, which runs first to
+    /// report the error, or to do nothing with IF EXISTS.
+    missing: Vec<String>,
+    /// Each relation found, once, with its SQL, in the order written.
+    found: Vec<(Relation, String)>,
+}
+
+/// Resolves the names of a DROP or TRUNCATE, in the order written.
+fn resolve_removal_targets(
+    conn: &Arc<Connection>,
+    names: &[Vec<String>],
+    sql_for: impl Fn(&str) -> String,
+) -> RelationTargets {
+    let mut missing = Vec::new();
+    let mut found: Vec<(Relation, String)> = Vec::new();
+
+    for name in names {
+        let quoted: Vec<String> = name
+            .iter()
+            .map(|part| turso_pg_parser::quote_identifier(part))
+            .collect();
+        let sql = sql_for(&quoted.join("."));
+
+        match find_relation(conn, name) {
+            Some(relation) if found.iter().any(|(target, _)| *target == relation) => {}
+            Some(relation) => found.push((relation, sql)),
+            None => missing.push(sql),
+        }
+    }
+
+    RelationTargets { missing, found }
 }
 
 /// A table or view: its namespace and its name.
