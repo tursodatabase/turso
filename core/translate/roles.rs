@@ -427,16 +427,8 @@ pub(crate) fn require_privilege(
     privilege: ast::Privilege,
     object: impl FnOnce() -> Object,
 ) {
-    if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
-        return;
-    }
-    resolver.required_permissions.require(
-        namespace.id,
-        name,
-        object,
-        view_owner(resolver),
-        privilege,
-    );
+    let is_target = false;
+    require(resolver, namespace, name, privilege, object, is_target);
 }
 
 /// Records the privileges that a write to table `name` of `namespace` needs:
@@ -449,11 +441,49 @@ pub(crate) fn require_write_privileges(
     privilege: ast::Privilege,
     reads_columns: bool,
 ) {
-    let object = || Object::Table(name.to_string());
-    require_privilege(resolver, namespace, name, privilege, object);
+    require_privilege_on_target(resolver, namespace, name, privilege);
     if reads_columns {
-        require_privilege(resolver, namespace, name, ast::Privilege::Select, object);
+        require_privilege_on_target(resolver, namespace, name, ast::Privilege::Select);
     }
+}
+
+/// Records a privilege that the statement needs on table `name` of
+/// `namespace`, the table that it writes. See [require_privilege]. As in
+/// PostgreSQL, the statement checks this table before the relations that it
+/// reads.
+pub(crate) fn require_privilege_on_target(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    privilege: ast::Privilege,
+) {
+    let is_target = true;
+    let object = || Object::Table(name.to_string());
+    require(resolver, namespace, name, privilege, object, is_target);
+}
+
+/// Records the privilege of [require_privilege] or of
+/// [require_privilege_on_target]. A statement that is compiled for a superuser
+/// needs no privilege, and a relation outside the main database has none.
+fn require(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    privilege: ast::Privilege,
+    object: impl FnOnce() -> Object,
+    is_target: bool,
+) {
+    if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
+        return;
+    }
+    resolver.required_permissions.require(
+        namespace.id,
+        name,
+        object,
+        view_owner(resolver),
+        privilege,
+        is_target,
+    );
 }
 
 /// Fails if the role that runs a statement does not have every privilege

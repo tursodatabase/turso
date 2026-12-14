@@ -5,7 +5,6 @@ use crate::ast::{
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
-use crate::security::permission::Object;
 use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
@@ -2108,23 +2107,20 @@ fn require_upsert_privileges(
         .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
     let target = &table_references.joined_tables()[0];
     let name = target.table.legacy_name_ref();
-    let object = || Object::Table(name.to_string());
     if updates {
-        roles::require_privilege(
+        roles::require_privilege_on_target(
             resolver,
             target.namespace,
             &name,
             ast::Privilege::Update,
-            object,
         );
     }
     if reads_columns {
-        roles::require_privilege(
+        roles::require_privilege_on_target(
             resolver,
             target.namespace,
             &name,
             ast::Privilege::Select,
-            object,
         );
     }
 }

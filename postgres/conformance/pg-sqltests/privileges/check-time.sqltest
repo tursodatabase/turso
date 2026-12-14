@@ -1,4 +1,5 @@
-# When a statement checks the privileges on the tables it uses.
+# When a statement checks the privileges on the tables it uses, and which
+# table the error names when a role lacks privileges on several.
 # As in PostgreSQL, a statement checks them each time it starts to run, after
 # the statement is analyzed. So another error of the statement comes first,
 # and a role without the privileges can prepare the statement.
@@ -101,4 +102,67 @@ test explain-needs-the-privileges-of-the-statement {
 @sqlstate 42501
 expect error {
     permission denied for table ct_explain_t
+}
+
+# Which table the error names. PostgreSQL checks the table that the statement
+# writes first.
+
+test update-names-the-table-it-writes-before-a-table-it-reads {
+    CREATE ROLE ct_update;
+    CREATE TABLE ct_update_a (id int, x text);
+    CREATE TABLE ct_update_b (id int, x text);
+    SET ROLE ct_update;
+    UPDATE ct_update_a SET x = b.x FROM ct_update_b b WHERE ct_update_a.id = b.id;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_update_a
+}
+
+test update-names-the-table-it-writes-before-the-table-of-a-subquery {
+    CREATE ROLE ct_update_sub;
+    CREATE TABLE ct_update_sub_a (id int, x text);
+    CREATE TABLE ct_update_sub_b (id int, x text);
+    SET ROLE ct_update_sub;
+    UPDATE ct_update_sub_a SET x = (SELECT x FROM ct_update_sub_b);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_update_sub_a
+}
+
+test delete-names-the-table-it-writes-before-the-table-of-a-subquery {
+    CREATE ROLE ct_delete;
+    CREATE TABLE ct_delete_a (id int);
+    CREATE TABLE ct_delete_b (id int);
+    SET ROLE ct_delete;
+    DELETE FROM ct_delete_a WHERE id IN (SELECT id FROM ct_delete_b);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_delete_a
+}
+
+test insert-names-the-table-it-writes-before-the-table-it-selects-from {
+    CREATE ROLE ct_insert;
+    CREATE TABLE ct_insert_a (id int);
+    CREATE TABLE ct_insert_b (id int);
+    SET ROLE ct_insert;
+    INSERT INTO ct_insert_a SELECT id FROM ct_insert_b;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_insert_a
+}
+
+test write-with-a-cte-names-the-table-it-writes-first {
+    CREATE ROLE ct_cte_write;
+    CREATE TABLE ct_cte_write_a (id int);
+    CREATE TABLE ct_cte_write_b (id int);
+    SET ROLE ct_cte_write;
+    WITH w AS (SELECT id FROM ct_cte_write_b) INSERT INTO ct_cte_write_a SELECT id FROM w;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_cte_write_a
 }

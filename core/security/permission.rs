@@ -241,19 +241,30 @@ pub struct RelationPermissions {
     pub required: Vec<Privilege>,
 }
 
-/// The [`RelationPermissions`] of the statement that is being translated, one
-/// for each relation and role, in the order that the statement first used
-/// them.
+/// The [`RelationPermissions`] of the statement that is being translated.
+///
+/// The statement checks the table that it writes first, as PostgreSQL does,
+/// so that a role that lacks privileges on several relations is told of the
+/// same one. The other relations follow in the order that the statement
+/// first used them.
 ///
 /// PostgreSQL keeps one record for each reference to a relation. One record
 /// for each relation gives the same answer, because a statement needs every
 /// privilege of every record.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RequiredPermissions(Rc<RefCell<Vec<RelationPermissions>>>);
+pub(crate) struct RequiredPermissions(Rc<RefCell<Vec<RecordedRelation>>>);
+
+#[derive(Debug)]
+struct RecordedRelation {
+    /// The relation is the table that the statement writes.
+    is_target: bool,
+    permissions: RelationPermissions,
+}
 
 impl RequiredPermissions {
     /// Records that the statement needs `privilege` on relation `name` of
-    /// `namespace` for the role that `check_as_user` says.
+    /// `namespace` for the role that `check_as_user` says. `is_target` says
+    /// that the relation is the table that the statement writes.
     pub(crate) fn require(
         &self,
         namespace: NamespaceId,
@@ -261,32 +272,45 @@ impl RequiredPermissions {
         object: impl FnOnce() -> Object,
         check_as_user: Option<RoleId>,
         privilege: Privilege,
+        is_target: bool,
     ) {
         let mut relations = self.0.borrow_mut();
         let known = relations.iter_mut().find(|relation| {
-            relation.namespace == namespace
-                && relation.name == name
-                && relation.check_as_user == check_as_user
+            relation.is_target == is_target
+                && relation.permissions.namespace == namespace
+                && relation.permissions.name == name
+                && relation.permissions.check_as_user == check_as_user
         });
         match known {
             Some(relation) => {
-                if !relation.required.contains(&privilege) {
-                    relation.required.push(privilege);
+                if !relation.permissions.required.contains(&privilege) {
+                    relation.permissions.required.push(privilege);
                 }
             }
-            None => relations.push(RelationPermissions {
-                namespace,
-                name: name.to_string(),
-                object: object(),
-                check_as_user,
-                required: vec![privilege],
+            None => relations.push(RecordedRelation {
+                is_target,
+                permissions: RelationPermissions {
+                    namespace,
+                    name: name.to_string(),
+                    object: object(),
+                    check_as_user,
+                    required: vec![privilege],
+                },
             }),
         }
     }
 
-    /// Takes the records out, for the program that checks them.
+    /// Takes the records out, in the order that the statement checks them.
+    ///
+    /// PostgreSQL checks the relations in the order of its range table, and
+    /// the table that the statement writes is the first entry.
     pub(crate) fn take(&self) -> Vec<RelationPermissions> {
-        std::mem::take(&mut self.0.borrow_mut())
+        let mut relations = std::mem::take(&mut *self.0.borrow_mut());
+        relations.sort_by_key(|relation| !relation.is_target);
+        relations
+            .into_iter()
+            .map(|relation| relation.permissions)
+            .collect()
     }
 }
 
@@ -304,5 +328,46 @@ mod tests {
             drop.to_string(),
             "permission denied: drop on view v needs its owner"
         );
+    }
+
+    fn require(permissions: &RequiredPermissions, name: &str, privilege: Privilege) {
+        let is_target = false;
+        permissions.require(
+            NamespaceId::ROOT,
+            name,
+            || Object::Table(name.to_string()),
+            None,
+            privilege,
+            is_target,
+        );
+    }
+
+    #[test]
+    fn table_that_the_statement_writes_comes_first_with_all_its_privileges() {
+        let permissions = RequiredPermissions::default();
+        let target = |privilege| {
+            let is_target = true;
+            permissions.require(
+                NamespaceId::ROOT,
+                "t",
+                || Object::Table("t".to_string()),
+                None,
+                privilege,
+                is_target,
+            );
+        };
+        require(&permissions, "source", Privilege::Select);
+        target(Privilege::Update);
+        target(Privilege::Select);
+        target(Privilege::Update);
+
+        let relations = permissions.take();
+        assert_eq!(relations.len(), 2);
+        assert_eq!(relations[0].name, "t");
+        assert_eq!(
+            relations[0].required,
+            [Privilege::Update, Privilege::Select]
+        );
+        assert_eq!(relations[1].name, "source");
     }
 }
