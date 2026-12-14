@@ -1485,7 +1485,14 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // a few searches of 6 tables. Reserve them at once: each time the arena
     // doubles, all of its access methods are copied. The reserved memory that
     // the search does not use is never written.
-    access_methods_arena.reserve(4 << num_tables);
+    //
+    // The search of one table keeps only the naive plan, which adds one
+    // access method. `reserve` would make room for at least 4.
+    if num_tables == 1 {
+        access_methods_arena.reserve_exact(1);
+    } else {
+        access_methods_arena.reserve(4 << num_tables);
+    }
 
     // The member of each table in a join order does not depend on where the
     // table is in the order. The search builds many join orders, so it copies
