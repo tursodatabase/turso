@@ -1144,15 +1144,9 @@ impl DeferredExecution {
             CommandContext::DropSchema { schema, scope } => {
                 let schema = schema.clone();
                 let scope = scope.clone();
-                let foreign_keys_enabled = conn.foreign_keys_enabled();
-                if foreign_keys_enabled {
-                    conn.set_foreign_keys_enabled(false);
-                }
-                let result = self.run_in_removal_scope(inner, scope);
-                if foreign_keys_enabled {
-                    conn.set_foreign_keys_enabled(true);
-                }
-                result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
             CommandContext::Cascade { scope } => {
                 let scope = scope.clone();
@@ -1171,10 +1165,12 @@ impl DeferredExecution {
 
     /// Runs one statement of a DROP that removes the objects of `scope`
     /// together. As in PostgreSQL, a dependent object in `scope` does not
-    /// stop the removal: the checks that refuse a removal skip the objects of
-    /// the connection's removal scope. A dependent object outside `scope`
-    /// still stops the statement, and the savepoint around the statements
-    /// undoes the ones that ran before the refusal.
+    /// stop the removal, even in a cycle: the checks that refuse a removal
+    /// skip the objects of the connection's removal scope, and DROP TABLE
+    /// runs no foreign key actions (`table_removal_runs_foreign_key_actions`).
+    /// A dependent object outside `scope` still stops the statement, and the
+    /// savepoint around the statements undoes the ones that ran before the
+    /// refusal.
     fn run_in_removal_scope(
         &mut self,
         inner: &mut Statement,
@@ -3204,19 +3200,6 @@ fn drop_relations_commands(
     }
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
     let dropped = in_drop_order(&schema, &relations, stmt.cascade);
-    if stmt.cascade {
-        if let Some((table, referenced)) = foreign_key_from_outside(&schema, &dropped) {
-            return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "DROP ... CASCADE is not supported when a foreign key of a table that is \
-                     not dropped references a dropped table: table {table} references table \
-                     {referenced}"
-                ),
-                None,
-            ));
-        }
-    }
 
     for relation in &dropped {
         let target_sql = targets
@@ -3296,31 +3279,6 @@ fn namespace_with_relation(
         })
 }
 
-/// The names of a table that is not among `dropped` and of a table among
-/// `dropped` that a foreign key of the first one references. PostgreSQL
-/// drops such a foreign key with CASCADE, which is not supported.
-fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(String, String)> {
-    let is_dropped = |namespace: NamespaceId, name: &str| {
-        dropped
-            .iter()
-            .any(|relation| relation.0 == namespace && relation.1 == name)
-    };
-    schema.namespace_ids().find_map(|namespace| {
-        schema
-            .tables(namespace)
-            .filter(|table| !is_dropped(namespace, table.name()))
-            .find_map(|table| {
-                let foreign_key = table
-                    .btree()?
-                    .foreign_keys
-                    .iter()
-                    .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?
-                    .clone();
-                Some((table.legacy_name(), foreign_key.parent_table.key()))
-            })
-    })
-}
-
 /// `relations` in an order in which they can be dropped: each one after the
 /// views that depend on it in pg_depend. With `with_dependents` those views
 /// are all in the result; otherwise only the ones among `relations` are.
@@ -3328,8 +3286,14 @@ fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool)
     let mut order: Vec<Relation> = Vec::new();
     for relation in relations {
         for dependent in crate::catalog::relation_dependents(schema, relation.0, &relation.1) {
-            let DependentObject::View { namespace, name } = dependent.object;
-            let view = (namespace, name);
+            let view = match dependent.object {
+                DependentObject::View { namespace, name } => (namespace, name),
+                // A foreign key that references a dropped table is not
+                // dropped. It refuses the DROP of that table, also with
+                // CASCADE.
+                DependentObject::ForeignKey { .. } => continue,
+            };
+
             if (with_dependents || relations.contains(&view)) && !order.contains(&view) {
                 order.push(view);
             }

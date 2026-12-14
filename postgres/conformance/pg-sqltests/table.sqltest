@@ -1628,7 +1628,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    DROP ... CASCADE is not supported when a foreign key of a table that is not dropped references a dropped table
+    DROP ... CASCADE is not supported when an object that is not a view depends on what it drops: constraint dc_fk_child_pid_fkey on table dc_fk_child depends on table dc_fk_parent
 }
 
 test drop-table-cascade-of-a-table-and-the-table-whose-foreign-key-references-it {

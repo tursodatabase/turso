@@ -3031,3 +3031,265 @@ fn create_table_if_not_exists_of_existing_table_refuses_read_only() {
         assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
     }
 }
+
+/// A statement prepared before a referencing table exists compiles again when
+/// it runs, and must refuse to remove the parent instead of running the new
+/// table's ON DELETE CASCADE.
+#[test]
+fn removal_prepared_before_the_referencing_table_exists_is_rejected() {
+    for in_tx in [false, true] {
+        for (sql, sqlstate) in [("DROP TABLE p", "2BP01"), ("TRUNCATE p", "0A000")] {
+            let (_io, conn) = pg_connection_with_fk();
+            conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+            conn.execute("INSERT INTO p VALUES (1)").unwrap();
+            let mut stmt = conn.prepare(sql).unwrap();
+
+            if in_tx {
+                conn.execute("BEGIN").unwrap();
+            }
+
+            conn.execute("CREATE TABLE c (pid INT REFERENCES p (id) ON DELETE CASCADE)")
+                .unwrap();
+            conn.execute("INSERT INTO c VALUES (1)").unwrap();
+
+            let error = stmt
+                .run_ignore_rows()
+                .expect_err(&format!("{sql} (in_tx={in_tx}) must fail"));
+            assert_eq!(error.sqlstate, sqlstate, "{sql} (in_tx={in_tx}): {error:?}");
+
+            if in_tx {
+                conn.execute("ROLLBACK").unwrap();
+            } else {
+                let rows = conn
+                    .prepare("SELECT count(*) FROM c")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(rows[0][0], Value::from_i64(1), "{sql}");
+            }
+
+            let rows = conn
+                .prepare("SELECT count(*) FROM p")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(rows[0][0], Value::from_i64(1), "{sql} (in_tx={in_tx})");
+        }
+    }
+}
+
+#[test]
+fn removal_of_referenced_table_reports_postgres_message_detail_and_hint() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE parent (id INT PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE child (pid INT REFERENCES parent(id))")
+        .unwrap();
+    conn.execute("CREATE TABLE other (id INT)").unwrap();
+
+    let e = exec_err(&conn, "DROP TABLE parent");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop table parent because other objects depend on it"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint child_pid_fkey on table child depends on table parent")
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+
+    let e = exec_err(&conn, "DROP TABLE other, parent");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop desired object(s) because other objects depend on them"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint child_pid_fkey on table child depends on table parent")
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+
+    let e = exec_err(&conn, "TRUNCATE parent");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.message,
+        "cannot truncate a table referenced in a foreign key constraint"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("Table \"child\" references \"parent\".")
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Truncate table \"child\" at the same time, or use TRUNCATE ... CASCADE.")
+    );
+
+    // Named constraint and quoted identifiers across schemas.
+    conn.execute(r#"CREATE SCHEMA "my schema""#).unwrap();
+    conn.execute(r#"CREATE TABLE "my schema"."My Tbl" (id INT PRIMARY KEY)"#)
+        .unwrap();
+    conn.execute(
+        r#"CREATE TABLE "my schema"."My Ref" (
+            pid INT CONSTRAINT "My FK" REFERENCES "my schema"."My Tbl"(id)
+        )"#,
+    )
+    .unwrap();
+    let e = exec_err(&conn, r#"DROP TABLE "my schema"."My Tbl""#);
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        r#"cannot drop table "my schema"."My Tbl" because other objects depend on it"#
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            r#"constraint My FK on table "my schema"."My Ref" depends on table "my schema"."My Tbl""#
+        )
+    );
+    let e = exec_err(&conn, r#"TRUNCATE "my schema"."My Tbl""#);
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(r#"Table "My Ref" references "My Tbl"."#)
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some(r#"Truncate table "My Ref" at the same time, or use TRUNCATE ... CASCADE."#)
+    );
+
+    // Multiple referencing tables are reported in creation order
+    // (pg_class.oid), not alphabetical order.
+    conn.execute("CREATE TABLE order_parent (id INT PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE zchild (pid INT REFERENCES order_parent(id))")
+        .unwrap();
+    conn.execute("CREATE TABLE achild (pid INT REFERENCES order_parent(id))")
+        .unwrap();
+    let e = exec_err(&conn, "DROP TABLE order_parent");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint zchild_pid_fkey on table zchild depends on table order_parent\n\
+             constraint achild_pid_fkey on table achild depends on table order_parent"
+        )
+    );
+    let e = exec_err(&conn, "TRUNCATE order_parent");
+    assert_eq!(e.sqlstate, "0A000");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(r#"Table "zchild" references "order_parent"."#)
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some(r#"Truncate table "zchild" at the same time, or use TRUNCATE ... CASCADE."#)
+    );
+}
+
+#[test]
+fn removal_of_tables_in_a_foreign_key_cycle_together_succeeds() {
+    let (_io, conn) = pg_connection_with_fk();
+    let create_cycle = |conn: &Connection| {
+        conn.execute("CREATE TABLE a (id INT PRIMARY KEY, bid INT)")
+            .unwrap();
+        conn.execute("CREATE TABLE b (id INT PRIMARY KEY, aid INT REFERENCES a(id))")
+            .unwrap();
+        conn.execute("ALTER TABLE a ADD CONSTRAINT a_bid_fkey FOREIGN KEY (bid) REFERENCES b(id)")
+            .unwrap();
+        conn.execute("INSERT INTO a VALUES (1, NULL)").unwrap();
+        conn.execute("INSERT INTO b VALUES (1, 1)").unwrap();
+        conn.execute("UPDATE a SET bid = 1").unwrap();
+    };
+    create_cycle(&conn);
+
+    conn.execute("DROP TABLE a, b").unwrap();
+    create_cycle(&conn);
+    conn.execute("DROP TABLE b, a").unwrap();
+    let rows = conn
+        .prepare("SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b')")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows[0][0], Value::from_i64(0));
+}
+
+/// A dependent that the same DROP removes does not stop the DROP, so the
+/// DETAIL lists only the dependents outside the dropped tables.
+#[test]
+fn removal_of_several_tables_reports_only_dependents_that_stay() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE p (id SERIAL PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE q (n INT DEFAULT nextval('p_id_seq'))")
+        .unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id))")
+        .unwrap();
+
+    let e = exec_err(&conn, "DROP TABLE p, q");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop desired object(s) because other objects depend on them"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint c_pid_fkey on table c depends on table p")
+    );
+}
+
+/// A refused DROP of several tables keeps all of them, also the ones that it
+/// dropped before the refusal. The next statement does not skip the
+/// dependents that the refused DROP skipped.
+#[test]
+fn refused_removal_of_several_tables_keeps_them_all() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE p (id SERIAL PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE q (n INT DEFAULT nextval('p_id_seq'))")
+        .unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id))")
+        .unwrap();
+
+    assert_eq!(exec_err(&conn, "DROP TABLE q, p").sqlstate, "2BP01");
+    conn.execute("INSERT INTO q DEFAULT VALUES").unwrap();
+
+    conn.execute("DROP TABLE c").unwrap();
+    let e = exec_err(&conn, "DROP TABLE p");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("the default of column n in table q depends on sequence p_id_seq")
+    );
+}
+
+/// A read-only transaction refuses DROP TABLE and TRUNCATE with 25006
+/// before it looks up the table or at the foreign key that references it,
+/// as PostgreSQL refuses the command when it starts.
+#[test]
+fn removal_in_a_read_only_transaction_is_refused_before_its_dependents() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id))")
+        .unwrap();
+
+    for sql in [
+        "TRUNCATE p",
+        "DROP TABLE p",
+        "DROP TABLE p, c",
+        "TRUNCATE nosuch",
+        "DROP TABLE nosuch",
+        "DROP TABLE IF EXISTS nosuch",
+    ] {
+        conn.execute("BEGIN TRANSACTION READ ONLY").unwrap();
+        assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
+        conn.execute("ROLLBACK").unwrap();
+    }
+}
