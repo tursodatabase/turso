@@ -2445,30 +2445,31 @@ fn build_where_term_info(
     subqueries: &[NonFromClauseSubquery],
     resolver: &Resolver,
 ) -> Result<Vec<WhereTermInfo>> {
-    where_clause
-        .iter()
-        .map(|term| {
-            let equal_tables = if term.consumed {
-                None
-            } else {
-                tables_in_hashable_equal_test(&term.expr, table_references, subqueries, resolver)?
-            };
-            Ok(WhereTermInfo {
-                table_mask: table_mask_from_expr(&term.expr, table_references, subqueries)?,
-                // FIXME: The row cost also includes one simple condition. Give row work
-                // and condition work separate costs so this does not need to subtract one.
-                extra_steps: where_expr_steps(&term.expr).saturating_sub(1),
-                equal_tables: equal_tables.map(|(left, right)| {
-                    (
-                        left,
-                        right,
-                        term.origin.join_origin().and_then(JoinOrigin::outer_table),
-                    )
-                }),
-                reads_an_outer_query: Cell::new(None),
-            })
-        })
-        .collect()
+    // A collect into a `Result` does not know the number of terms, so its
+    // list starts with room for 4 entries, also for one term.
+    let mut terms = Vec::with_capacity(where_clause.len());
+    for term in where_clause {
+        let equal_tables = if term.consumed {
+            None
+        } else {
+            tables_in_hashable_equal_test(&term.expr, table_references, subqueries, resolver)?
+        };
+        terms.push(WhereTermInfo {
+            table_mask: table_mask_from_expr(&term.expr, table_references, subqueries)?,
+            // FIXME: The row cost also includes one simple condition. Give row work
+            // and condition work separate costs so this does not need to subtract one.
+            extra_steps: where_expr_steps(&term.expr).saturating_sub(1),
+            equal_tables: equal_tables.map(|(left, right)| {
+                (
+                    left,
+                    right,
+                    term.origin.join_origin().and_then(JoinOrigin::outer_table),
+                )
+            }),
+            reads_an_outer_query: Cell::new(None),
+        });
+    }
+    Ok(terms)
 }
 
 /// The terms that [ready_where_work] gives when the table `rhs_table_number`
