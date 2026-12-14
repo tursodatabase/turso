@@ -19,6 +19,9 @@ env:
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
+permissions:
+  contents: read
+
 jobs:
   sqltest-check:
     name: Check .sqltest syntax
