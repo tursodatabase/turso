@@ -1864,7 +1864,7 @@ pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
             crate::translate::expr::expr_type::ExprType::Custom { .. }
         );
         plan.result_columns[column].values_type =
-            (is_condition || is_registered || ty.is_array()).then_some(ty);
+            (is_condition || is_registered || ty.is_array()).then(|| Box::new(ty));
     }
 }
 

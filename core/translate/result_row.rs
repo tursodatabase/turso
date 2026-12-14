@@ -588,7 +588,8 @@ pub(crate) fn array_decode_for_results(
             let rc = columns.get(column)?;
             let ty = rc
                 .values_type
-                .clone()
+                .as_deref()
+                .cloned()
                 .unwrap_or_else(|| type_of(&rc.expr, &env));
             ty.is_array().then(|| ty.element_output(resolver.schema()))
         })

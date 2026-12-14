@@ -143,8 +143,9 @@ pub struct ResultSetColumn {
     pub contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
     /// for conditions, a registered type or an array. `expr` is only a
-    /// placeholder in a VALUES list.
-    pub(crate) values_type: Option<ExprType>,
+    /// placeholder in a VALUES list. It is boxed because few columns have
+    /// it, and a prepared program keeps its result columns.
+    pub(crate) values_type: Option<Box<ExprType>>,
 }
 
 impl ResultSetColumn {
