@@ -1422,7 +1422,7 @@ test fk-truncate-several-fails-when-one-table-is-missing {
 @sqlstate 42P01
 expect error {}
 
-test fk-drop-unique-index-that-no-fk-uses {
+test fk-drop-index-fk-depends-on-after-duplicate-is-dropped {
     CREATE TABLE p (id int, code int);
     CREATE UNIQUE INDEX p_code_uq ON p (code);
     CREATE UNIQUE INDEX p_code_uq2 ON p (code);
@@ -1435,7 +1435,7 @@ expect error {
     cannot drop index p_code_uq because other objects depend on it
 }
 
-test fk-drop-partial-unique-index-that-fk-cannot-use {
+test fk-drop-index-fk-depends-on-after-partial-index-is-dropped {
     CREATE TABLE p (a int);
     CREATE UNIQUE INDEX p_a_partial ON p (a) WHERE a > 0;
     CREATE UNIQUE INDEX p_a_uq ON p (a);
@@ -1534,14 +1534,23 @@ expect error {
     cannot drop column id of table s because other objects depend on it
 }
 
-test fk-drop-unreferenced-column-of-parent {
-    CREATE TABLE p (id int PRIMARY KEY, x int);
-    CREATE TABLE c (pid int REFERENCES p (id));
-    ALTER TABLE p DROP COLUMN x;
-    INSERT INTO p VALUES (1);
-    INSERT INTO c VALUES (1);
-    SELECT pid FROM c;
+test fk-drop-second-column-of-referenced-composite-key {
+    CREATE TABLE p (a int, b int, UNIQUE (a, b));
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    ALTER TABLE p DROP COLUMN b;
 }
-expect {
-    1
+@sqlstate 2BP01
+expect error {
+    cannot drop column b of table p because other objects depend on it
+}
+
+test fk-drop-unique-index-of-self-referencing-key {
+    CREATE TABLE s (id int, code int, parent int);
+    CREATE UNIQUE INDEX s_code_uq ON s (code);
+    ALTER TABLE s ADD FOREIGN KEY (parent) REFERENCES s (code);
+    DROP INDEX s_code_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index s_code_uq because other objects depend on it
 }
