@@ -790,14 +790,14 @@ fn rewrite_aggregate_as_join_then_group(
         table: inner_table_id,
     }));
     for aggregate in &mut inner_plan.aggregates {
-        aggregate.filter_expr = Some(match aggregate.filter_expr.take() {
+        aggregate.filter_expr = Some(Box::new(match aggregate.filter_expr.take() {
             Some(filter) => Expr::Binary(
                 Box::new(inner_row_exists.clone()),
                 ast::Operator::And,
-                Box::new(filter),
+                filter,
             ),
             None => inner_row_exists.clone(),
-        });
+        }));
     }
     plan.aggregates.extend(inner_plan.aggregates);
     plan.where_clause.remove(where_index);

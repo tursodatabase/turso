@@ -4367,7 +4367,9 @@ pub struct Aggregate {
     pub args: Vec<ast::Expr>,
     pub original_expr: ast::Expr,
     pub distinctness: Distinctness,
-    pub filter_expr: Option<ast::Expr>,
+    /// The FILTER clause. Few aggregates have one, so the expression is
+    /// boxed: inline, it makes each aggregate 120 bytes larger.
+    pub(crate) filter_expr: Option<Box<ast::Expr>>,
     /// For `percentile_cont`/`percentile_disc`: register holding the fraction
     /// after it has been evaluated and range-checked once per invocation,
     /// before the aggregate row loop. Populated by `InitLoop::emit`.
@@ -4380,7 +4382,7 @@ impl Aggregate {
         args: &[Box<Expr>],
         expr: &Expr,
         distinctness: Distinctness,
-        filter_expr: Option<ast::Expr>,
+        filter_expr: Option<Box<ast::Expr>>,
     ) -> Self {
         Aggregate {
             order_cursor: None,
@@ -4421,7 +4423,7 @@ impl Aggregate {
     pub fn input_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
         self.args
             .iter()
-            .chain(self.filter_expr.iter())
+            .chain(self.filter_expr.as_deref())
             .chain(self.order_by().iter().map(|term| term.expr.as_ref()))
     }
 

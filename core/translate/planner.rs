@@ -64,7 +64,7 @@ pub(crate) fn add_aggregate(
         } => (name, &[][..], None, filter_over, &[][..], &[][..]),
         _ => unreachable!("an aggregate call is a function call"),
     };
-    let filter_expr = filter_over.filter_clause.as_deref().cloned();
+    let filter_expr = filter_over.filter_clause.clone();
     if !within_group.is_empty() {
         let ordered_set = build_ordered_set_aggregate(
             name,
@@ -482,7 +482,7 @@ fn add_aggregate_if_not_exists(
     args: &[Box<Expr>],
     distinctness: Distinctness,
     func: AggFunc,
-    filter_expr: Option<ast::Expr>,
+    filter_expr: Option<Box<ast::Expr>>,
 ) -> Result<()> {
     if distinctness.is_distinct() && args.len() != 1 {
         crate::bail_parse_error!("DISTINCT aggregate functions must have exactly one argument");

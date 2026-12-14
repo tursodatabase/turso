@@ -277,7 +277,7 @@ pub fn plan_subqueries_from_select_plan(
         .chain(aggregates.iter_mut().flat_map(|a| {
             a.args
                 .iter_mut()
-                .chain(a.filter_expr.iter_mut())
+                .chain(a.filter_expr.as_deref_mut())
                 .chain(std::iter::once(&mut a.original_expr))
         }));
     plan_bound_subqueries(
