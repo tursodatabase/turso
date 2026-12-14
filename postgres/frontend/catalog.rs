@@ -3659,16 +3659,9 @@ pub(crate) fn pg_type_name(oid: i64) -> Option<&'static str> {
 /// pg_type row has.
 pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
     let schema = conn.current_schema();
-    let (element_oid, suffix) = if (60000..70000).contains(&oid) {
-        (oid - 10000, "[]")
-    } else {
-        (oid, "")
-    };
-    let ty = schema.type_registry().values().find(|ty| {
-        !ty.is_builtin
-            && user_type_oid(ty.stored_name()) == element_oid
-            && (suffix.is_empty() || ty.enum_values().is_some())
-    })?;
+    let entry = custom_type(&schema, oid)?;
+    let suffix = if entry.array_oid == oid { "[]" } else { "" };
+    let ty = entry.def;
     let name = quote_identifier(ty.display_name());
     Some(if type_is_visible(conn, ty) {
         format!("{name}{suffix}")
@@ -3679,6 +3672,42 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
             quote_identifier(schema_name_of(&schema, namespace))
         )
     })
+}
+
+pub(crate) struct UserType<'a> {
+    pub def: &'a Arc<TypeDef>,
+    pub oid: i64,
+    pub array_oid: i64,
+}
+
+pub(crate) fn custom_type(schema: &Schema, oid: i64) -> Option<UserType<'_>> {
+    user_types(schema).find(|ty| ty.oid == oid || (oid != 0 && ty.array_oid == oid))
+}
+
+pub(crate) fn user_types(schema: &Schema) -> impl Iterator<Item = UserType<'_>> {
+    schema.type_registry().user_types().map(|(_, def)| {
+        let (oid, array_oid) = user_type_oids(def);
+        UserType {
+            def,
+            oid,
+            array_oid,
+        }
+    })
+}
+
+fn user_type_oids(def: &TypeDef) -> (i64, i64) {
+    let oid = user_type_oid(def.stored_name());
+    let array_oid = if def.enum_values().is_some() {
+        enum_array_type_oid(oid)
+    } else {
+        0
+    };
+    (oid, array_oid)
+}
+
+fn stored_user_type_oid(schema: &Schema, name: &str) -> Option<i64> {
+    let td = schema.get_type_def_unchecked(name)?;
+    (!td.is_builtin).then(|| user_type_oids(td).0)
 }
 
 /// Whether the search path reaches `type_def` before any other type of its name.
@@ -3733,10 +3762,8 @@ impl SnapshotRows for PgTypeTable {
         }
 
         let schema = conn.current_schema();
-        for td in schema.type_registry().values() {
-            if td.is_builtin {
-                continue;
-            }
+        for ty in user_types(&schema) {
+            let td = ty.def;
             let is_enum = td.enum_values().is_some();
             // FIXME(pg-catalog): the oids of enum_in, enum_out, enum_recv and enum_send that
             // pg_proc lists replace these numbers.
@@ -3748,10 +3775,8 @@ impl SnapshotRows for PgTypeTable {
                 }
             };
             let (typtype, typcategory, typbasetype) = if td.is_domain {
-                let base_oid = match schema.get_type_def_unchecked(td.base()) {
-                    Some(base) if !base.is_builtin => user_type_oid(base.stored_name()),
-                    _ => sqlite_type_to_pg_oid(td.base()),
-                };
+                let base_oid = stored_user_type_oid(&schema, td.base())
+                    .unwrap_or_else(|| sqlite_type_to_pg_oid(td.base()));
                 let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
                 ("d", base_category, base_oid)
             } else if td.enum_values().is_some() {
@@ -3759,7 +3784,7 @@ impl SnapshotRows for PgTypeTable {
             } else {
                 ("b", "U", 0)
             };
-            let oid = user_type_oid(td.stored_name());
+            let oid = ty.oid;
             let storage = type_storage(&schema, td.stored_name());
             let not_null = i64::from(td.is_domain && td.not_null);
             rows.push(vec![
