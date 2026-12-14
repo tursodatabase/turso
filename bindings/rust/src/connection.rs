@@ -21,10 +21,19 @@ pub type Result<T> = std::result::Result<T, Error>;
 // A batch reserves the entire word, so it requires an idle connection.
 const CLEANUP_BIT: usize = 1 << (usize::BITS - 1);
 
+/// A caller's operation on the connection.
 #[derive(Clone, Copy)]
 enum Operation {
     Statement,
-    TransactionCleanup,
+    Batch,
+}
+
+/// What a guard holds in the gate. A caller does not hold a cleanup
+/// reservation directly: the connection takes it around deferred cleanup.
+#[derive(Clone, Copy)]
+enum Reservation {
+    Statement,
+    Cleanup,
     Batch,
 }
 
@@ -34,7 +43,7 @@ struct ConnectionOperationGate {
 
 pub(crate) struct ConnectionOperationGuard {
     gate: Arc<ConnectionOperationGate>,
-    operation: Operation,
+    reservation: Reservation,
 }
 
 /// The transaction state that the clones of one connection share.
@@ -113,14 +122,11 @@ impl Connection {
             }
             Operation::Statement => {
                 if self.has_dangling_tx() {
-                    let _cleanup = self.operation_gate.acquire(Operation::TransactionCleanup)?;
+                    let _cleanup = self.operation_gate.acquire_cleanup()?;
                     self.maybe_handle_dangling_tx_without_operation_guard()
                         .await?;
                 }
                 self.operation_gate.acquire(Operation::Statement)
-            }
-            Operation::TransactionCleanup => {
-                unreachable!("a caller does not request the cleanup operation")
             }
         }
     }
@@ -722,33 +728,42 @@ impl ConnectionOperationGate {
     }
 
     fn acquire(self: &Arc<Self>, operation: Operation) -> Result<ConnectionOperationGuard> {
+        self.reserve(match operation {
+            Operation::Statement => Reservation::Statement,
+            Operation::Batch => Reservation::Batch,
+        })
+    }
+
+    fn acquire_cleanup(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
+        self.reserve(Reservation::Cleanup)
+    }
+
+    fn reserve(self: &Arc<Self>, reservation: Reservation) -> Result<ConnectionOperationGuard> {
         self.state
             .fetch_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
-                |state| match operation {
-                    Operation::Batch if state == 0 => Some(usize::MAX),
-                    Operation::TransactionCleanup if state < CLEANUP_BIT - 1 => {
-                        Some(state | CLEANUP_BIT)
-                    }
-                    Operation::Statement if state < CLEANUP_BIT - 1 => Some(state + 1),
+                |state| match reservation {
+                    Reservation::Batch if state == 0 => Some(usize::MAX),
+                    Reservation::Cleanup if state < CLEANUP_BIT - 1 => Some(state | CLEANUP_BIT),
+                    Reservation::Statement if state < CLEANUP_BIT - 1 => Some(state + 1),
                     _ => None,
                 },
             )
             .map_err(|_| Error::Misuse("connection is busy with another operation".to_string()))?;
         Ok(ConnectionOperationGuard {
             gate: self.clone(),
-            operation,
+            reservation,
         })
     }
 }
 
 impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
-        let reservation = match self.operation {
-            Operation::Statement => 1,
-            Operation::TransactionCleanup => CLEANUP_BIT,
-            Operation::Batch => usize::MAX,
+        let reservation = match self.reservation {
+            Reservation::Statement => 1,
+            Reservation::Cleanup => CLEANUP_BIT,
+            Reservation::Batch => usize::MAX,
         };
         let previous = self.gate.state.fetch_sub(reservation, Ordering::Release);
         debug_assert!(previous >= reservation);
@@ -764,8 +779,8 @@ mod tests {
     fn one_cleanup_can_run_with_existing_statements() {
         let gate = Arc::new(ConnectionOperationGate::new());
         let reader = gate.acquire(Operation::Statement).unwrap();
-        let cleanup = gate.acquire(Operation::TransactionCleanup).unwrap();
-        assert!(gate.acquire(Operation::TransactionCleanup).is_err());
+        let cleanup = gate.acquire_cleanup().unwrap();
+        assert!(gate.acquire_cleanup().is_err());
         assert!(gate.acquire(Operation::Statement).is_err());
         drop(reader);
         assert!(gate.acquire(Operation::Batch).is_err());
