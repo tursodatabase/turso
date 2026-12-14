@@ -553,10 +553,12 @@ pub fn emit_fk_child_decrement_for_key(
         let done = program.allocate_label();
         let child_value = emit_child_value_in_parent_form(
             program,
+            resolver,
+            child_tbl,
             &fk_ref.columns[0],
             child_key.to_column_reg(child_positions[0]),
             missing,
-        );
+        )?;
         let tmpi = program.alloc_register();
         program.emit_insn(Insn::Copy {
             src_reg: child_value,
@@ -601,7 +603,14 @@ pub fn emit_fk_child_decrement_for_key(
                 extra_amount: 0,
             });
         }
-        emit_child_key_in_parent_form(program, &fk_ref.columns, probe, missing);
+        emit_child_key_in_parent_form(
+            program,
+            resolver,
+            child_tbl,
+            &fk_ref.columns,
+            probe,
+            missing,
+        )?;
         program.emit_insn(Insn::Affinity {
             start_reg: probe,
             count: std::num::NonZeroUsize::new(n).unwrap(),

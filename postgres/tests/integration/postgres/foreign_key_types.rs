@@ -4,6 +4,10 @@
 //! of the date, so a date child key finds the parent row at that midnight,
 //! and a timestamp child key finds a date parent row only at midnight.
 //!
+//! When the operator class of the parent key has no `=` for the child type,
+//! PostgreSQL casts the child key to the type of the class: a char(n) key to
+//! text, which removes the spaces at its end, and a numeric key to float8.
+//!
 //! An ON DELETE or ON UPDATE action gets the parent key as parameters. Each
 //! parameter has the type of its key value, so that the action reads a
 //! stored date, time, timestamp or float8 key as a value of its type.
@@ -530,6 +534,467 @@ fn actions_on_a_key_with_a_converted_and_an_unconverted_column(db: TempDatabase)
         texts(&conn, "SELECT d::text || '|' || d2::text FROM c"),
         ["2024-02-02|2024-02-02"]
     );
+}
+
+#[turso_macros::test]
+fn delete_cascade_from_a_char_parent_row_reaches_its_text_child_rows(db: TempDatabase) {
+    // GIVEN: text child rows of the char(5) key 'ab', one with a space at
+    // the end, which PostgreSQL compares as a bpchar.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the parent row 'ab' is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'ab'").unwrap();
+
+    // THEN: both of its child rows are gone.
+    assert_eq!(texts(&conn, "SELECT id FROM c"), ["3"]);
+}
+
+#[turso_macros::test]
+fn update_cascade_from_a_char_parent_row_gives_its_text_child_rows_the_new_text(db: TempDatabase) {
+    // GIVEN: text child rows of the char(5) key 'ab'.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON UPDATE CASCADE);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the parent key 'ab' moves to 'xy'.
+    conn.execute("UPDATE p SET k = 'xy' WHERE k = 'ab'")
+        .unwrap();
+
+    // THEN: both child rows get 'xy' without the spaces of the char(5)
+    // value, as the cast of a bpchar to text removes them.
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT id || ' [' || k || ']' || octet_length(k) FROM c ORDER BY id"
+        ),
+        ["1 [xy]2", "2 [xy]2", "3 [cd]2"]
+    );
+}
+
+#[turso_macros::test]
+fn delete_cascade_from_a_char_parent_row_keeps_a_longer_text_child_row(db: TempDatabase) {
+    // GIVEN: a char(5) parent key 'abcde', its text child row, and a text
+    // child row 'abcdefg' that references no parent row. The rows are
+    // inserted while the checks are off.
+    let conn = connect_without_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+         INSERT INTO p VALUES ('abcde');
+         INSERT INTO c VALUES (1, 'abcde'), (2, 'abcdefg');",
+    )
+    .unwrap();
+    conn.inner().set_foreign_keys_enabled(true);
+
+    // WHEN: the parent row is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'abcde'").unwrap();
+
+    // THEN: only the child row of 'abcde' is gone, as in PostgreSQL, which
+    // compares 'abcdefg'::bpchar and does not cut it to five characters.
+    assert_eq!(texts(&conn, "SELECT id FROM c"), ["2"]);
+}
+
+#[turso_macros::test]
+fn delete_cascade_from_a_domain_parent_row_keeps_child_rows_that_the_domain_refuses(
+    db: TempDatabase,
+) {
+    // GIVEN: parent keys of domains over bpchar and numeric, a child row of
+    // each, and child rows 'abcdef' and 1000 that reference no parent row and
+    // fail the checks of the domains. The rows are inserted while the checks
+    // are off.
+    let conn = connect_without_foreign_keys(&db);
+    conn.execute(
+        "CREATE DOMAIN short_code AS bpchar CHECK (length(VALUE) <= 3);
+         CREATE TABLE p1 (k short_code PRIMARY KEY);
+         CREATE TABLE c1 (id int PRIMARY KEY, k text REFERENCES p1 (k) ON DELETE CASCADE);
+         INSERT INTO p1 VALUES ('ab');
+         INSERT INTO c1 VALUES (1, 'ab'), (2, 'abcdef');
+         CREATE DOMAIN small_number AS numeric CHECK (VALUE < 100);
+         CREATE TABLE p2 (k small_number PRIMARY KEY);
+         CREATE TABLE c2 (id int PRIMARY KEY, k int REFERENCES p2 (k) ON DELETE CASCADE);
+         INSERT INTO p2 VALUES (1);
+         INSERT INTO c2 VALUES (1, 1), (2, 1000);",
+    )
+    .unwrap();
+    conn.inner().set_foreign_keys_enabled(true);
+
+    // WHEN: the parent rows are deleted.
+    conn.execute("DELETE FROM p1").unwrap();
+    conn.execute("DELETE FROM p2").unwrap();
+
+    // THEN: only the child rows of the parent keys are gone. As in
+    // PostgreSQL, the action casts a child key to the type that the domain is
+    // based on, so the checks of the domain do not run on child keys.
+    assert_eq!(texts(&conn, "SELECT id FROM c1"), ["2"]);
+    assert_eq!(texts(&conn, "SELECT id FROM c2"), ["2"]);
+}
+
+#[turso_macros::test]
+fn row_that_references_its_own_key_matches_it_in_the_order_of_the_key_type(db: TempDatabase) {
+    // GIVEN: a char(5) key with a text reference in its own table, and a
+    // numeric key with an int reference in its own table.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE t1 (k char(5) PRIMARY KEY, r text REFERENCES t1 (k));
+         CREATE TABLE t2 (k numeric PRIMARY KEY, r int REFERENCES t2 (k));",
+    )
+    .unwrap();
+
+    // WHEN: rows that reference themselves are inserted, and a row whose
+    // reference is not its own key.
+    conn.execute("INSERT INTO t1 VALUES ('ab', 'ab')").unwrap();
+    conn.execute("INSERT INTO t2 VALUES (1, 1)").unwrap();
+    let error = conn
+        .execute("INSERT INTO t1 VALUES ('cd', 'zz')")
+        .unwrap_err();
+
+    // THEN: as in PostgreSQL, a reference that is equal to the key of its
+    // row in the order of the key type finds it. The other row is refused.
+    assert_eq!(texts(&conn, "SELECT r FROM t1"), ["ab"]);
+    assert_eq!(texts(&conn, "SELECT r FROM t2"), ["1"]);
+    assert_eq!(error.sqlstate, "23503");
+}
+
+#[turso_macros::test]
+fn char_child_row_finds_its_text_parent_row(db: TempDatabase) {
+    // GIVEN: text parent keys, and a char(5) child key that stores the
+    // spaces it is padded with.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k text PRIMARY KEY);
+         CREATE TABLE c (k char(5) REFERENCES p (k));
+         INSERT INTO p VALUES ('ab'), ('');",
+    )
+    .unwrap();
+
+    // WHEN: child rows with and without a parent are inserted, and a row is
+    // updated to a key without a parent.
+    conn.execute("INSERT INTO c VALUES ('ab'), ('')").unwrap();
+    let insert_error = conn.execute("INSERT INTO c VALUES ('zz')").unwrap_err();
+    let update_error = conn
+        .execute("UPDATE c SET k = 'zz' WHERE k = 'ab'")
+        .unwrap_err();
+
+    // THEN: the rows with a parent are stored with their spaces, and the
+    // others are refused.
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT '[' || k::text || ']' || octet_length(k) FROM c ORDER BY k"
+        ),
+        ["[]5", "[ab]5"]
+    );
+    assert_eq!(insert_error.sqlstate, "23503");
+    assert_eq!(
+        insert_error.detail.as_deref(),
+        Some(r#"Key (k)=(zz   ) is not present in table "p"."#)
+    );
+    assert_eq!(update_error.sqlstate, "23503");
+}
+
+#[turso_macros::test]
+fn char_child_row_finds_its_varchar_parent_row(db: TempDatabase) {
+    // GIVEN: a varchar parent key.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k varchar(5) PRIMARY KEY);
+         CREATE TABLE c (k char(5) REFERENCES p (k));
+         INSERT INTO p VALUES ('ab');",
+    )
+    .unwrap();
+
+    // WHEN: a char(5) child row of that key is inserted.
+    conn.execute("INSERT INTO c VALUES ('ab')").unwrap();
+
+    // THEN: the row is stored.
+    assert_eq!(texts(&conn, "SELECT k::text FROM c"), ["ab"]);
+}
+
+#[turso_macros::test]
+fn text_parent_row_that_a_char_child_row_references_is_kept(db: TempDatabase) {
+    // GIVEN: a char(5) child row of the text key 'ab', and a text key 'ab '
+    // that no char(5) value is equal to.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k text PRIMARY KEY);
+         CREATE TABLE c (k char(5) REFERENCES p (k));
+         INSERT INTO p VALUES ('ab'), ('ab ');
+         INSERT INTO c VALUES ('ab');",
+    )
+    .unwrap();
+
+    // WHEN: the parent rows are deleted.
+    let error = conn.execute("DELETE FROM p WHERE k = 'ab'").unwrap_err();
+    conn.execute("DELETE FROM p WHERE k = 'ab '").unwrap();
+
+    // THEN: the referenced row stays, and the other row goes.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (k)=(ab) is still referenced from table "c"."#)
+    );
+    assert_eq!(texts(&conn, "SELECT '[' || k || ']' FROM p"), ["[ab]"]);
+}
+
+#[turso_macros::test]
+fn text_parent_row_that_an_indexed_char_child_key_references_is_kept(db: TempDatabase) {
+    // GIVEN: an index on a char(5) child key, and a child row of the text key
+    // 'ab'. The index is in the order of bpchar, which is not the order of
+    // the text that the child key is cast to, so the parent-side check must
+    // not seek it.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k text PRIMARY KEY);
+         CREATE TABLE c (k char(5) REFERENCES p (k));
+         CREATE INDEX c_k ON c (k);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES ('ab');",
+    )
+    .unwrap();
+
+    // WHEN: the parent rows are deleted.
+    let error = conn.execute("DELETE FROM p WHERE k = 'ab'").unwrap_err();
+    conn.execute("DELETE FROM p WHERE k = 'cd'").unwrap();
+
+    // THEN: the referenced row stays, and the other row goes.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(texts(&conn, "SELECT k FROM p"), ["ab"]);
+}
+
+#[turso_macros::test]
+fn cascade_from_a_text_parent_row_reaches_its_char_child_rows(db: TempDatabase) {
+    // GIVEN: char(5) child rows that cascade from their text parent rows, and
+    // a text key 'ab ' that no char(5) value is equal to.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k text PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY,
+                         k char(5) REFERENCES p (k) ON DELETE CASCADE ON UPDATE CASCADE);
+         INSERT INTO p VALUES ('ab'), ('ab '), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the key 'ab ' is deleted, a parent key moves to a longer key and
+    // to a key that is too long for char(5), and the key 'cd' is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'ab '").unwrap();
+    conn.execute("UPDATE p SET k = 'xyz' WHERE k = 'ab'")
+        .unwrap();
+    let error = conn
+        .execute("UPDATE p SET k = 'toolong' WHERE k = 'xyz'")
+        .unwrap_err();
+    conn.execute("DELETE FROM p WHERE k = 'cd'").unwrap();
+
+    // THEN: the child row of the moved key has the new key padded to five
+    // characters, the key that is too long is refused, and the child row
+    // of the deleted key is gone.
+    assert_eq!(error.sqlstate, "22001");
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT id || ' [' || k::text || ']' || octet_length(k) FROM c"
+        ),
+        ["1 [xyz]5"]
+    );
+}
+
+#[turso_macros::test]
+fn bpchar_child_key_without_a_length_keeps_its_spaces_and_finds_its_parent(db: TempDatabase) {
+    // GIVEN: a bpchar child key without a length, which is not padded and
+    // keeps the spaces that it is written with.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k text PRIMARY KEY);
+         CREATE TABLE c (k bpchar REFERENCES p (k));
+         INSERT INTO p VALUES ('ab'), ('ab ');",
+    )
+    .unwrap();
+
+    // WHEN: child rows of 'ab' with spaces at the end are inserted, and then
+    // the parent keys are deleted.
+    conn.execute("INSERT INTO c VALUES ('ab '), ('ab  ')")
+        .unwrap();
+    conn.execute("DELETE FROM p WHERE k = 'ab '").unwrap();
+    let error = conn.execute("DELETE FROM p WHERE k = 'ab'").unwrap_err();
+
+    // THEN: the rows keep their spaces, both reference 'ab', and none
+    // references 'ab '.
+    assert_eq!(
+        texts(&conn, "SELECT octet_length(k) FROM c ORDER BY 1"),
+        ["3", "4"]
+    );
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(texts(&conn, "SELECT k FROM p"), ["ab"]);
+}
+
+#[turso_macros::test]
+fn char_column_of_a_composite_key_finds_its_text_parent_column(db: TempDatabase) {
+    // GIVEN: a two-column key whose char(5) column comes after an int column,
+    // in a child table whose key does not start at its first column.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (id int, k text, PRIMARY KEY (id, k));
+         CREATE TABLE c (x int, id int, k char(5),
+                         FOREIGN KEY (id, k) REFERENCES p (id, k));
+         INSERT INTO p VALUES (1, 'ab'), (1, 'ab '), (2, 'ab ');
+         INSERT INTO c VALUES (0, 1, 'ab');",
+    )
+    .unwrap();
+
+    // WHEN: a child row without a parent is inserted, the referenced parent
+    // key is updated, and the parent rows are deleted.
+    let insert_error = conn
+        .execute("INSERT INTO c VALUES (0, 2, 'ab')")
+        .unwrap_err();
+    let update_error = conn
+        .execute("UPDATE p SET k = 'cd' WHERE id = 1 AND k = 'ab'")
+        .unwrap_err();
+    conn.execute("DELETE FROM p WHERE k = 'ab '").unwrap();
+    let delete_error = conn.execute("DELETE FROM p").unwrap_err();
+
+    // THEN: the child row is refused, the referenced parent row stays as it
+    // was, and the other rows go.
+    assert_eq!(insert_error.sqlstate, "23503");
+    assert_eq!(
+        insert_error.detail.as_deref(),
+        Some(r#"Key (id, k)=(2, ab   ) is not present in table "p"."#)
+    );
+    assert_eq!(update_error.sqlstate, "23503");
+    assert_eq!(delete_error.sqlstate, "23503");
+    assert_eq!(
+        texts(&conn, "SELECT id || ' [' || k || ']' FROM p"),
+        ["1 [ab]"]
+    );
+}
+
+#[turso_macros::test]
+fn added_foreign_key_from_char_to_text_checks_rows_without_their_spaces(db: TempDatabase) {
+    // GIVEN: two char(5) child tables without a foreign key. The row 'ab' of
+    // `c1` matches the parent key 'ab'. The row 'cd' of `c2` matches no parent
+    // key: `p` has only 'cd ', with a space at the end.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k text PRIMARY KEY);
+         CREATE TABLE c1 (k char(5));
+         CREATE TABLE c2 (k char(5));
+         INSERT INTO p VALUES ('ab'), ('cd ');
+         INSERT INTO c1 VALUES ('ab');
+         INSERT INTO c2 VALUES ('cd');",
+    )
+    .unwrap();
+
+    // WHEN: a foreign key to `p` is added to each table.
+    conn.execute("ALTER TABLE c1 ADD FOREIGN KEY (k) REFERENCES p (k)")
+        .unwrap();
+    let error = conn
+        .execute("ALTER TABLE c2 ADD FOREIGN KEY (k) REFERENCES p (k)")
+        .unwrap_err();
+
+    // THEN: the key of `c1` is added, and the key of `c2` is refused.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (k)=(cd   ) is not present in table "p"."#)
+    );
+}
+
+#[turso_macros::test]
+fn char_key_of_a_row_that_references_its_own_text_key(db: TempDatabase) {
+    // GIVEN: a table whose char(5) key references its own text key.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute("CREATE TABLE t (k text PRIMARY KEY, r char(5) REFERENCES t (k));")
+        .unwrap();
+
+    // WHEN: the row ('ab', 'ab'), which references itself, is inserted. Then
+    // the row ('cd ', 'cd') is inserted: its char(5) key 'cd' is not equal to
+    // its text key 'cd ', which has a space at the end.
+    conn.execute("INSERT INTO t VALUES ('ab', 'ab')").unwrap();
+    let error = conn
+        .execute("INSERT INTO t VALUES ('cd ', 'cd')")
+        .unwrap_err();
+
+    // THEN: the first row is stored, and the second is refused.
+    assert_eq!(texts(&conn, "SELECT k FROM t"), ["ab"]);
+    assert_eq!(error.sqlstate, "23503");
+}
+
+#[turso_macros::test]
+fn numeric_child_row_finds_its_float8_parent_row_as_a_float8(db: TempDatabase) {
+    // GIVEN: float8 parent keys 1.5 and 0.1, and a numeric child key that
+    // cascades from them.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k float8 PRIMARY KEY);
+         CREATE TABLE c (id int, k numeric REFERENCES p (k) ON DELETE CASCADE);
+         INSERT INTO p VALUES (1.5), (0.1);",
+    )
+    .unwrap();
+
+    // WHEN: child rows are inserted: two whose keys are 0.1 as a float8, and
+    // one without a parent. Then the parent key 0.1 is deleted.
+    conn.execute("INSERT INTO c VALUES (1, 1.5), (2, 0.1), (3, 0.10000000000000001)")
+        .unwrap();
+    let error = conn.execute("INSERT INTO c VALUES (4, 0.2)").unwrap_err();
+    conn.execute("DELETE FROM p WHERE k = 0.1").unwrap();
+
+    // THEN: as in PostgreSQL, which casts the numeric key to float8, both
+    // rows of 0.1 find their parent and go with it, and the row without a
+    // parent is refused.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(texts(&conn, "SELECT id || ':' || k FROM c"), ["1:1.5"]);
+}
+
+#[turso_macros::test]
+fn float8_parent_row_that_a_numeric_child_row_references_is_kept(db: TempDatabase) {
+    // GIVEN: a numeric child row that is equal to its float8 parent key only
+    // as a float8.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k float8 PRIMARY KEY);
+         CREATE TABLE c (k numeric REFERENCES p (k));
+         INSERT INTO p VALUES (0.1);
+         INSERT INTO c VALUES (0.10000000000000001);",
+    )
+    .unwrap();
+
+    // WHEN: the parent row is deleted.
+    let error = conn.execute("DELETE FROM p").unwrap_err();
+
+    // THEN: the delete is refused, and the parent row stays.
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(texts(&conn, "SELECT count(*) FROM p"), ["1"]);
+}
+
+#[turso_macros::test]
+fn bigint_child_row_finds_its_float8_parent_row_as_a_float8(db: TempDatabase) {
+    // GIVEN: the float8 parent key 2^53.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k float8 PRIMARY KEY);
+         CREATE TABLE c (k bigint REFERENCES p (k));
+         INSERT INTO p VALUES (9007199254740992);",
+    )
+    .unwrap();
+
+    // WHEN: the bigint 2^53 + 1, which is 2^53 as a float8, is inserted.
+    conn.execute("INSERT INTO c VALUES (9007199254740993)")
+        .unwrap();
+
+    // THEN: as in PostgreSQL, which casts the bigint to float8, the row finds
+    // its parent and keeps its own value.
+    assert_eq!(texts(&conn, "SELECT k::text FROM c"), ["9007199254740993"]);
 }
 
 #[turso_macros::test]

@@ -55,7 +55,7 @@ impl ForeignKeyColumn {
     pub fn key_to_child_form(&self) -> Option<&Func> {
         match &self.comparison {
             ForeignKeyComparison::Converted(conversion) => Some(&conversion.to_child),
-            ForeignKeyComparison::StoredValues => None,
+            ForeignKeyComparison::StoredValues | ForeignKeyComparison::CastChild { .. } => None,
         }
     }
 
@@ -67,7 +67,9 @@ impl ForeignKeyColumn {
     pub fn child_search_collation(&self) -> &CollationSeq {
         match &self.comparison {
             ForeignKeyComparison::Converted(_) => &self.child_collation,
-            ForeignKeyComparison::StoredValues => &self.parent.collation,
+            ForeignKeyComparison::StoredValues | ForeignKeyComparison::CastChild { .. } => {
+                &self.parent.collation
+            }
         }
     }
 }

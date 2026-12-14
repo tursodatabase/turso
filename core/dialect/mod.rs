@@ -1306,6 +1306,11 @@ pub enum ForeignKeyComparison {
     /// so it can seek an index of that column. A search of child rows
     /// compares with the collation of the child column.
     Converted(ForeignKeyConversion),
+    /// The child value is cast to the type named `to`, without type
+    /// modifiers, before it compares with a parent value. A search of child
+    /// rows casts the value of each row, so it cannot seek an index of the
+    /// child key.
+    CastChild { to: &'static str },
 }
 
 /// The scalar functions that convert a key value of a foreign key between the

@@ -11,7 +11,7 @@ use crate::resolve::{can_coerce_type, PgCatalog, ANYARRAYOID, ANYENUMOID};
 use turso_core::dialect::{column_type_refs, ForeignKeyComparison, KeyColumnTypes, TypeRef};
 use turso_core::schema::{BTreeTable, ForeignKey, Schema};
 use turso_core::Result;
-use turso_pg_catalog::PG_AMOP;
+use turso_pg_catalog::{PgType, PG_AMOP};
 use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
 use turso_pg_typing::Coercion;
 
@@ -112,7 +112,9 @@ pub(crate) fn foreign_key_comparison(
 ///   two values with that operator.
 /// - Both columns cast implicitly to the input type of the class. PostgreSQL
 ///   casts the referencing value to that type, and compares with the `=` of
-///   the class. tursopg compares the stored values.
+///   the class. A cast that changes no value, to the input type of the class
+///   of the referencing type itself, compares the stored values: varchar
+///   with text.
 ///
 /// FIXME(pg-opclass): This code assumes that the index of the referenced
 /// column has the default btree operator class of the column type. An index
@@ -164,7 +166,23 @@ fn key_comparison(referencing: &KeyType, referenced: &KeyType) -> Option<Foreign
             },
         );
     }
-    casts_implicitly(referenced, referencing, input).then_some(ForeignKeyComparison::StoredValues)
+    if !casts_implicitly(referenced, referencing, input) {
+        return None;
+    }
+    let referencing_class = default_btree_class(referencing.base, referencing.base_is_enum);
+    if referencing_class.is_some_and(|referencing_class| referencing_class.oid == class.oid) {
+        return Some(ForeignKeyComparison::StoredValues);
+    }
+    // anyenum and anyarray cast only a value of the same type, whose class
+    // is the class of the referenced column.
+    turso_core::turso_assert!(
+        input != ANYENUMOID && input != ANYARRAYOID,
+        "a value cast to a pseudo-type has the class of the referenced column"
+    );
+    let to = PgType::by_oid(class.opcintype)
+        .expect("the input type of an operator class has a pg_type row")
+        .typname;
+    Some(ForeignKeyComparison::CastChild { to })
 }
 
 /// The type of a key column, as the rules of PostgreSQL read it. For an
