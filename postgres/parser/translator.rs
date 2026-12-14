@@ -4851,8 +4851,7 @@ impl PostgreSQLTranslator {
                     Ok(ast::Expr::Literal(ast::Literal::String(quoted)))
                 }
                 pg_query::protobuf::a_const::Val::Fval(f) => {
-                    let text =
-                        non_decimal_literal_as_decimal(&f.fval).unwrap_or_else(|| f.fval.clone());
+                    let text = decimal_literal(&f.fval);
                     if text.parse::<i64>().is_ok() {
                         return Ok(ast::Expr::Literal(ast::Literal::Numeric(text)));
                     }
@@ -9309,8 +9308,8 @@ fn is_decimal_number(text: &str) -> bool {
 /// Writes a hex (`0x`), octal (`0o`) or binary (`0b`) integer literal in
 /// decimal digits. Turso's numeric literal parser reads only decimal and hex
 /// text, and reads hex the SQLite way, so a value above i64 wraps around.
-/// Returns `None` for a decimal literal.
-fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
+/// Strip digit separators before deciding whether a value fits in an integer.
+fn decimal_literal(literal: &str) -> String {
     let literal = literal.replace('_', "");
     let (sign, unsigned) = match literal.strip_prefix('-') {
         Some(rest) => ("-", rest),
@@ -9320,13 +9319,13 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
         Some("0x" | "0X") => 16,
         Some("0o" | "0O") => 8,
         Some("0b" | "0B") => 2,
-        _ => return None,
+        _ => return literal,
     };
     // Decimal digits, least significant first. A literal can be longer than
     // any integer type, so the digits are converted one at a time.
     let mut decimal = vec![0u32];
     for c in unsigned[2..].chars() {
-        let mut carry = c.to_digit(radix)?;
+        let mut carry = c.to_digit(radix).expect("the parser checked each digit");
         for digit in decimal.iter_mut() {
             let value = *digit * radix + carry;
             *digit = value % 10;
@@ -9342,7 +9341,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
         .rev()
         .map(|d| char::from_digit(*d, 10).unwrap())
         .collect();
-    Some(format!("{sign}{digits}"))
+    format!("{sign}{digits}")
 }
 
 /// Extract an integer value from a DefElem's arg node.
@@ -9350,10 +9349,7 @@ fn extract_def_elem_int(elem: &pg_query::protobuf::DefElem) -> Option<i64> {
     use pg_query::protobuf::node::Node;
     match elem.arg.as_ref().and_then(|n| n.node.as_ref()) {
         Some(Node::Integer(i)) => Some(i.ival as i64),
-        Some(Node::Float(f)) => non_decimal_literal_as_decimal(&f.fval)
-            .unwrap_or_else(|| f.fval.clone())
-            .parse::<i64>()
-            .ok(),
+        Some(Node::Float(f)) => decimal_literal(&f.fval).parse::<i64>().ok(),
         _ => None,
     }
 }
