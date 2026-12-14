@@ -22,6 +22,10 @@
 //! of the engine that read that table, and its unique indexes, thus see only
 //! rows that exist.
 //!
+//! A catalog without a unique index on integer columns, such as
+//! `pg_depend`, has no key. A statement cannot delete or replace a built-in
+//! row of such a catalog, and every query reads all its rows.
+//!
 //! Only some rows can be written (see [`Catalog::is_writable`]): a row of a
 //! pinned object cannot, and neither can a built-in row whose oid is that of
 //! another object in another release of PostgreSQL. A tombstone therefore
@@ -29,6 +33,10 @@
 //!
 //! [`CATALOG_TABLES`] lists the catalogs. To serve a catalog this way, add
 //! its line there.
+//!
+//! A catalog can also have derived rows (see [`Catalog::with_derived_rows`]):
+//! rows that no statement stores yet, which the overlay computes from the
+//! schema for each query and returns after the stored rows.
 //!
 //! A lookup by the key of a catalog, which is its `oid` or the columns of a
 //! unique index of PostgreSQL, reads only the matching rows of each source:
@@ -54,8 +62,8 @@ use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum, PgIndex,
-    PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDepend, PgDescription, PgEnum,
+    PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject, RowSink,
 };
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
@@ -82,7 +90,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 7]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 8]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -104,6 +112,11 @@ static CATALOG_TABLES: LazyLock<[Catalog; 7]> = LazyLock::new(|| {
         // CREATE POLICY, DROP POLICY and the statements that drop a table
         // with policies write it, and the load of the schema state reads it.
         Catalog::of::<PgPolicy>(),
+        // The statements that give a sequence to a column, drop an owned
+        // sequence or drop a column write it, and the load of the schema
+        // state reads the owner of each sequence. The other dependencies of
+        // the objects of the user are derived rows.
+        Catalog::of::<PgDepend>().with_derived_rows(crate::catalog::derived_dependency_rows),
     ]
 });
 
@@ -183,7 +196,15 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
+    /// The function that gives the derived rows, None for a catalog that
+    /// has none.
+    derived: Option<DerivedRows>,
 }
+
+/// A function that computes the derived rows of a catalog from the schema
+/// of the connection. A row has one value for each column, in the form that
+/// the stored table holds.
+type DerivedRows = fn(&Connection) -> Vec<Vec<Value>>;
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
@@ -202,7 +223,7 @@ impl Catalog {
         let readers = table.columns().iter().map(BuiltinReader::of).collect();
         let key = C::ROWS.key_columns();
         assert!(
-            (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
+            key.len() <= TOMBSTONE_KEY_COLUMNS,
             "a tombstone holds the key of a row of {}",
             C::NAME
         );
@@ -213,7 +234,7 @@ impl Catalog {
             ObjectCatalog::Column(column) => vec![object.oid_column, column],
         };
         assert!(
-            object_columns.iter().all(|column| key.contains(column)),
+            key.is_empty() || object_columns.iter().all(|column| key.contains(column)),
             "the key of {} has the columns of the object of a row",
             C::NAME
         );
@@ -245,8 +266,12 @@ impl Catalog {
             deletable: Vec::new(),
             create_sql,
             select_sql,
+            derived: None,
         };
-        catalog.deletable = (0..C::ROWS.len())
+        // A tombstone names a built-in row by its key, so a catalog without
+        // a key has none.
+        let deletable = if key.is_empty() { 0 } else { C::ROWS.len() };
+        catalog.deletable = (0..deletable)
             .filter(|&index| {
                 let mut row = Vec::new();
                 C::ROWS.row(index, &mut ValueRow(&mut row));
@@ -256,6 +281,15 @@ impl Catalog {
             })
             .collect();
         catalog
+    }
+
+    /// The catalog with the derived rows that `derived` computes. Use it
+    /// for the rows of a catalog that no statement stores yet.
+    fn with_derived_rows(self, derived: DerivedRows) -> Self {
+        Self {
+            derived: Some(derived),
+            ..self
+        }
     }
 
     /// The name of the catalog, such as `pg_description`, which is also the
@@ -298,7 +332,7 @@ impl Catalog {
 
     /// Whether a statement can write the row with the key `key`: insert it,
     /// delete it or replace it. The object that the row belongs to decides,
-    /// as [`is_writable_object`] says.
+    /// as [`is_writable_object`] says. Only for a catalog that has a key.
     pub(crate) fn is_writable(&self, key: &[i64]) -> bool {
         assert_eq!(key.len(), self.key().len(), "a key of {}", self.name());
         // The oid in the key column that is the column `column` of a row.
@@ -610,6 +644,7 @@ impl VirtualTable for CatalogVTab {
             tombstones: None,
             statements: (0..self.0.select_sql.len()).map(|_| None).collect(),
             active: None,
+            derived: Vec::new().into_iter(),
             filter: Filter::Idle,
             current: Current::Done,
             row: Vec::new(),
@@ -687,6 +722,8 @@ enum Current {
     Builtin(usize),
     /// The stored row with this rowid.
     Stored(i64),
+    /// The derived row with this index in the derived rows of the filter.
+    Derived(usize),
     /// After the last row.
     Done,
 }
@@ -717,8 +754,8 @@ impl RowSink for ValueRow<'_> {
 }
 
 /// A cursor over the rows of a catalog: first the matching built-in rows
-/// without a tombstone, then the matching stored rows. It reads one row at a
-/// time.
+/// without a tombstone, then the matching stored rows, then the matching
+/// derived rows. It reads one row at a time.
 pub(crate) struct CatalogCursor {
     conn: Arc<Connection>,
     catalog: &'static Catalog,
@@ -738,6 +775,9 @@ pub(crate) struct CatalogCursor {
     /// The position in `statements` of the statement of the filter, while
     /// the cursor reads the stored rows.
     active: Option<usize>,
+    /// The derived rows of the filter that the cursor did not read yet,
+    /// each with its index in the derived rows of the catalog.
+    derived: std::vec::IntoIter<(usize, Vec<Value>)>,
     /// The step of `filter` that continues when VDBE calls it again after
     /// it returned IO.
     filter: Filter,
@@ -797,7 +837,8 @@ impl VirtualTableCursor for CatalogCursor {
     /// The rowid of the current row. For a catalog whose key is `oid`, it
     /// is the oid. For another catalog, it is the index of a built-in row
     /// in the built-in rows plus 1, and minus the rowid of a stored row, so that
-    /// no two rows have the same rowid.
+    /// no two rows have the same rowid. A derived row has the lowest rowid
+    /// plus its index, which no stored row has in practice.
     fn rowid(&self) -> i64 {
         match self.current {
             Current::Builtin(_) | Current::Stored(_) if self.catalog.key_is_rowid() => {
@@ -810,6 +851,7 @@ impl VirtualTableCursor for CatalogCursor {
             }
             Current::Builtin(index) => index as i64 + 1,
             Current::Stored(rowid) => -rowid,
+            Current::Derived(index) => i64::MIN + index as i64,
             Current::Done => 0,
         }
     }
@@ -831,6 +873,7 @@ impl CatalogCursor {
     fn start(&mut self, prefix: &[i64]) -> Result<Filter> {
         self.builtin = self.catalog.rows.key_range(prefix);
         self.active = None;
+        self.derived = self.derived_rows(prefix)?.into_iter();
         self.deleted.clear();
         // Most filters return no built-in row that a statement can delete,
         // and those do not read the tombstones. A database that the
@@ -879,6 +922,27 @@ impl CatalogCursor {
         })
     }
 
+    /// The derived rows of the catalog whose key starts with `prefix`, each
+    /// with its index in the derived rows.
+    fn derived_rows(&self, prefix: &[i64]) -> Result<Vec<(usize, Vec<Value>)>> {
+        let Some(derived) = self.catalog.derived else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for (index, row) in derived(&self.conn).into_iter().enumerate() {
+            assert_eq!(
+                row.len(),
+                self.catalog.column_count(),
+                "a derived row of {}",
+                self.catalog.name()
+            );
+            if self.catalog.key_values(&row)?.starts_with(prefix) {
+                rows.push((index, row));
+            }
+        }
+        Ok(rows)
+    }
+
     /// Reads the tombstones of the catalog, and records the built-in rows
     /// that have one. Calling it again after it returned I/O continues the
     /// read.
@@ -912,8 +976,9 @@ impl CatalogCursor {
     }
 
     /// Moves to the next row: the next built-in row without a tombstone,
-    /// and after the last one the next stored row. Calling it again after
-    /// it returned I/O continues the read of the stored row.
+    /// after the last one the next stored row, and after the last one of
+    /// those the next derived row. Calling it again after it returned I/O
+    /// continues the read of the stored row.
     fn advance(&mut self) -> IOResultOr<bool> {
         let deleted = &self.deleted;
         if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
@@ -924,9 +989,7 @@ impl CatalogCursor {
             return Ok(IOResult::Done(true));
         }
         let Some(position) = self.active else {
-            self.current = Current::Done;
-            self.row.clear();
-            return Ok(IOResult::Done(false));
+            return Ok(IOResult::Done(self.advance_derived()));
         };
         let statement = self.statements[position]
             .as_mut()
@@ -950,11 +1013,26 @@ impl CatalogCursor {
             }
             StepResult::Done => {
                 self.active = None;
-                self.current = Current::Done;
-                self.row.clear();
-                Ok(IOResult::Done(false))
+                Ok(IOResult::Done(self.advance_derived()))
             }
             waiting => Ok(IOResult::IO(completions_of(statement, waiting)?)),
+        }
+    }
+
+    /// Moves to the next derived row. Returns false after the last one,
+    /// which is the last row of the cursor.
+    fn advance_derived(&mut self) -> bool {
+        match self.derived.next() {
+            Some((index, row)) => {
+                self.row = row;
+                self.current = Current::Derived(index);
+                true
+            }
+            None => {
+                self.current = Current::Done;
+                self.row.clear();
+                false
+            }
         }
     }
 }

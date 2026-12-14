@@ -152,6 +152,20 @@ lists. Dropping a relation, a
 column, a function or a schema deletes its comments. The public schema reports
 `pg_database_owner` as its owner, with CREATE and USAGE for that role and USAGE
 for PUBLIC. These are catalog defaults; role management is not implemented.
+`pg_depend` is a stored table. It has one stored row for each sequence that
+a column owns: the sequence of a serial column, the sequence of an identity
+column, and a sequence that `ALTER SEQUENCE ... OWNED BY` gave to a column.
+The row has `deptype` `i` for the sequence of an identity column and `a` for
+the others, as in PostgreSQL. `refobjsubid` is the number of the column.
+`ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
+`pg_attribute`, and `refobjsubid` follows them. `pg_depend` also shows the
+rows of the objects of PostgreSQL itself, which come from the running binary.
+The other dependencies of user objects are not stored: tursopg computes the
+rows of tables (on their schema and access method), indexes, constraints,
+column defaults and view rules from the schema for each query. PostgreSQL has
+more rows than these, such as the row of the row type of a table and the row
+of a sequence on its schema, and has no row for the access method `heap`,
+which is pinned.
 `pg_depend` has the rows of each view's `_RETURN` rule: the rule is part of
 the view, and depends on each table and view that the view reads, as whole
 relations and not column by column. The rule is in `pg_rewrite` and the

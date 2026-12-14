@@ -36,7 +36,8 @@ use turso_core::{
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{
-    CatalogTable, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
+    CatalogTable, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy,
+    PgSequence,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -46,6 +47,7 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 
+use crate::depends::DependencyKind;
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 
 use turso_pg_parser::translator::BOOTSTRAP_SUPERUSER_NAME;
@@ -1426,9 +1428,10 @@ macro_rules! builtin_catalogs {
 
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
-            // catalog_table registers the virtual tables for pg_description,
-            // pg_enum, pg_index, pg_init_privs, pg_namespace, pg_policy and
-            // pg_sequence.
+            // catalog_table registers the virtual tables for pg_depend,
+            // pg_description, pg_enum, pg_index, pg_init_privs, pg_namespace,
+            // pg_policy and pg_sequence.
+            (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgIndex::OID as i64, PgIndex::NAME, RelationKind::Table, false),
@@ -1456,7 +1459,6 @@ builtin_catalogs! {
     (PG_CLASS_OID, "pg_class", PgClassTable, Table, false),
     (2606, "pg_constraint", PgConstraintTable, Table, false),
     (1262, "pg_database", PgDatabaseTable, Table, true),
-    (2608, "pg_depend", PgDependTable, Table, false),
     (12043, "pg_indexes", PgIndexesTable, View, false),
     (2612, "pg_language", PgLanguageTable, Table, false),
     (2617, "pg_operator", PgOperatorTable, Table, false),
@@ -4437,16 +4439,6 @@ impl SnapshotRows for PgSettingsTable {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-enum DependencyKind {
-    #[strum(serialize = "n")]
-    Normal,
-    #[strum(serialize = "a")]
-    Auto,
-    #[strum(serialize = "i")]
-    Internal,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ObjectAddress {
     catalog_oid: i64,
@@ -4480,173 +4472,137 @@ struct IndexRow {
     column_numbers: Vec<i64>,
 }
 
-#[derive(Debug)]
-struct PgDependTable;
+/// The rows of `pg_depend` that no statement stores: the dependencies of
+/// the tables, indexes, constraints, column defaults and views of the
+/// schema of `conn`. Each row has the values that the stored table of
+/// `pg_depend` holds.
+// FIXME(pg-depend): These rows are computed for each query from the other
+// catalogs, where PostgreSQL stores a row when a statement makes the
+// dependency. The constraints and the column defaults have oids that are
+// positions, which a stored row cannot name. Once pg_constraint and
+// pg_attrdef are stored catalogs, the statements store these rows.
+pub(crate) fn derived_dependency_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    let constraint_rows = PgConstraintTable::load_rows(conn);
+    let constraints = constraint_rows
+        .iter()
+        .map(Vec::as_slice)
+        .map(ConstraintRow::from_row);
+    let index_rows = catalog_indexes(&conn.current_schema());
+    let indexes = index_rows.iter().map(IndexRow::of);
+    let relation_rows = PgClassTable::load_rows(conn);
+    let relations = relation_rows
+        .iter()
+        .map(Vec::as_slice)
+        .map(RelationRow::from_row);
 
-impl SnapshotRows for PgDependTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_depend (
-        classid INTEGER, objid INTEGER, objsubid INTEGER,
-        refclassid INTEGER, refobjid INTEGER, refobjsubid INTEGER, deptype \"char\",
-        tableoid INTEGER HIDDEN
-    )";
-    /// Fixed PostgreSQL OID of pg_depend, which records dependencies between objects.
-    /// Must match PostgreSQL for tableoid and pg_depend references used by pg_dump.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 1000.0;
-    const ESTIMATED_ROWS: u32 = 100;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let mut rows = Vec::new();
-        let constraint_rows = PgConstraintTable::load_rows(conn);
-        let constraints = constraint_rows
-            .iter()
-            .map(Vec::as_slice)
-            .map(ConstraintRow::from_row);
-        let index_rows = catalog_indexes(&conn.current_schema());
-        let indexes = index_rows.iter().map(IndexRow::of);
-        let relation_rows = PgClassTable::load_rows(conn);
-        let relations = relation_rows
-            .iter()
-            .map(Vec::as_slice)
-            .map(RelationRow::from_row);
-
-        // Report each table's normal dependencies on its schema and access method.
-        for relation in relations.clone() {
-            if !matches!(relation.kind, RelationKind::Table) {
-                continue;
-            }
+    // Report each table's normal dependencies on its schema and access method.
+    for relation in relations.clone() {
+        if !matches!(relation.kind, RelationKind::Table) {
+            continue;
+        }
+        rows.push(dependency_row(
+            ObjectAddress::whole::<PgClassTable>(relation.oid),
+            ObjectAddress {
+                catalog_oid: PG_NAMESPACE_OID,
+                object_oid: relation.namespace_oid,
+                column_number: WHOLE_OBJECT_COLUMN_NUMBER,
+            },
+            DependencyKind::Normal,
+        ));
+        if relation.access_method_oid != PG_INVALID_OID {
             rows.push(dependency_row(
                 ObjectAddress::whole::<PgClassTable>(relation.oid),
-                ObjectAddress {
-                    catalog_oid: PG_NAMESPACE_OID,
-                    object_oid: relation.namespace_oid,
-                    column_number: WHOLE_OBJECT_COLUMN_NUMBER,
-                },
+                ObjectAddress::whole::<PgAmTable>(relation.access_method_oid),
                 DependencyKind::Normal,
             ));
-            if relation.access_method_oid != PG_INVALID_OID {
-                rows.push(dependency_row(
-                    ObjectAddress::whole::<PgClassTable>(relation.oid),
-                    ObjectAddress::whole::<PgAmTable>(relation.access_method_oid),
-                    DependencyKind::Normal,
-                ));
-            }
         }
+    }
 
-        // Match indexes to their owning PK/UNIQUE constraints for internal dependencies.
-        // Other indexes have automatic dependencies on their indexed columns.
-        for index in indexes.clone() {
-            let columns = object_column_numbers(index.column_numbers.clone());
-            let constraint = constraints.clone().find(|constraint| {
-                matches!(
-                    constraint.kind,
-                    ConstraintKind::PrimaryKey | ConstraintKind::Unique
-                ) && constraint.index_oid == index.oid
-            });
-            if let Some(constraint) = constraint {
+    // Match indexes to their owning PK/UNIQUE constraints for internal dependencies.
+    // Other indexes have automatic dependencies on their indexed columns.
+    for index in indexes.clone() {
+        let columns = object_column_numbers(index.column_numbers.clone());
+        let constraint = constraints.clone().find(|constraint| {
+            matches!(
+                constraint.kind,
+                ConstraintKind::PrimaryKey | ConstraintKind::Unique
+            ) && constraint.index_oid == index.oid
+        });
+        if let Some(constraint) = constraint {
+            rows.push(dependency_row(
+                ObjectAddress::whole::<PgClassTable>(index.oid),
+                ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
+                DependencyKind::Internal,
+            ));
+        } else {
+            // Emit one automatic dependency row per indexed column.
+            for column_number in columns {
                 rows.push(dependency_row(
                     ObjectAddress::whole::<PgClassTable>(index.oid),
-                    ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
-                    DependencyKind::Internal,
-                ));
-            } else {
-                // Emit one automatic dependency row per indexed column.
-                for column_number in columns {
-                    rows.push(dependency_row(
-                        ObjectAddress::whole::<PgClassTable>(index.oid),
-                        ObjectAddress::column(index.table_oid, column_number),
-                        DependencyKind::Auto,
-                    ));
-                }
-            }
-        }
-
-        // Report constraints' dependencies on local columns and foreign-key references.
-        for constraint in constraints {
-            // Use automatic dependencies for local columns, or the whole table if none are listed.
-            for column_number in catalog_column_numbers(constraint.column_numbers) {
-                rows.push(dependency_row(
-                    ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
-                    ObjectAddress::column(constraint.table_oid, column_number),
+                    ObjectAddress::column(index.table_oid, column_number),
                     DependencyKind::Auto,
                 ));
             }
-            if constraint.referenced_table_oid != PG_INVALID_OID {
-                // Foreign keys have normal dependencies on their referenced columns.
-                for column_number in catalog_column_numbers(constraint.referenced_column_numbers) {
-                    rows.push(dependency_row(
-                        ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
-                        ObjectAddress::column(constraint.referenced_table_oid, column_number),
-                        DependencyKind::Normal,
-                    ));
-                }
-                // A foreign key has a normal dependency on the index of its
-                // referenced key, which pg_constraint gives in conindid.
-                if constraint.index_oid != PG_INVALID_OID {
-                    rows.push(dependency_row(
-                        ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
-                        ObjectAddress::whole::<PgClassTable>(constraint.index_oid),
-                        DependencyKind::Normal,
-                    ));
-                }
-            }
         }
+    }
 
-        for default in attrdef_entries(conn) {
-            // Default expressions automatically depend on the column that owns them.
+    // Report constraints' dependencies on local columns and foreign-key references.
+    for constraint in constraints {
+        // Use automatic dependencies for local columns, or the whole table if none are listed.
+        for column_number in catalog_column_numbers(constraint.column_numbers) {
             rows.push(dependency_row(
-                ObjectAddress::whole::<PgAttrdefTable>(default.oid),
-                ObjectAddress::column(default.table_oid, default.column_number),
+                ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
+                ObjectAddress::column(constraint.table_oid, column_number),
                 DependencyKind::Auto,
             ));
-            for relation_oid in crate::deparse::relations_referenced(conn, &default.default) {
+        }
+        if constraint.referenced_table_oid != PG_INVALID_OID {
+            // Foreign keys have normal dependencies on their referenced columns.
+            for column_number in catalog_column_numbers(constraint.referenced_column_numbers) {
                 rows.push(dependency_row(
-                    ObjectAddress::whole::<PgAttrdefTable>(default.oid),
-                    ObjectAddress::whole::<PgClassTable>(relation_oid),
+                    ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
+                    ObjectAddress::column(constraint.referenced_table_oid, column_number),
+                    DependencyKind::Normal,
+                ));
+            }
+            // A foreign key has a normal dependency on the index of its
+            // referenced key, which pg_constraint gives in conindid.
+            if constraint.index_oid != PG_INVALID_OID {
+                rows.push(dependency_row(
+                    ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
+                    ObjectAddress::whole::<PgClassTable>(constraint.index_oid),
                     DependencyKind::Normal,
                 ));
             }
         }
-
-        // A sequence owned by a column depends on it: internally for identity columns, automatically otherwise.
-        let schema = conn.current_schema();
-        rows.extend(
-            view_rule_dependencies(&schema)
-                .into_iter()
-                .map(|dependency| {
-                    dependency_row(dependency.dependent, dependency.referenced, dependency.kind)
-                }),
-        );
-        for (namespace, table_name, table, table_oid) in user_tables_with_oids(&schema) {
-            for (index, column) in table.columns().iter().enumerate() {
-                let Some(column_name) = column.name.as_deref() else {
-                    continue;
-                };
-                for sequence_name in crate::classes::owned_sequences(
-                    &schema,
-                    namespace,
-                    &table_name,
-                    Some(column_name),
-                ) {
-                    let Some(sequence_oid) =
-                        stored_relation_oid(&schema, namespace, &sequence_name)
-                    else {
-                        continue;
-                    };
-                    rows.push(dependency_row(
-                        ObjectAddress::whole::<PgClassTable>(sequence_oid),
-                        ObjectAddress::column(table_oid, index as i64 + 1),
-                        if column.identity.is_some() {
-                            DependencyKind::Internal
-                        } else {
-                            DependencyKind::Auto
-                        },
-                    ));
-                }
-            }
-        }
-        rows
     }
+
+    for default in attrdef_entries(conn) {
+        // Default expressions automatically depend on the column that owns them.
+        rows.push(dependency_row(
+            ObjectAddress::whole::<PgAttrdefTable>(default.oid),
+            ObjectAddress::column(default.table_oid, default.column_number),
+            DependencyKind::Auto,
+        ));
+        for relation_oid in crate::deparse::relations_referenced(conn, &default.default) {
+            rows.push(dependency_row(
+                ObjectAddress::whole::<PgAttrdefTable>(default.oid),
+                ObjectAddress::whole::<PgClassTable>(relation_oid),
+                DependencyKind::Normal,
+            ));
+        }
+    }
+
+    let schema = conn.current_schema();
+    rows.extend(
+        view_rule_dependencies(&schema)
+            .into_iter()
+            .map(|dependency| {
+                dependency_row(dependency.dependent, dependency.referenced, dependency.kind)
+            }),
+    );
+    rows
 }
 
 /// One row of pg_depend: `dependent` depends on `referenced`.
@@ -4848,7 +4804,6 @@ fn dependency_row(
     referenced: ObjectAddress,
     kind: DependencyKind,
 ) -> Vec<Value> {
-    let kind: &'static str = kind.into();
     vec![
         Value::from_i64(dependent.catalog_oid),
         Value::from_i64(dependent.object_oid),
@@ -4856,7 +4811,7 @@ fn dependency_row(
         Value::from_i64(referenced.catalog_oid),
         Value::from_i64(referenced.object_oid),
         Value::from_i64(referenced.column_number),
-        Value::build_text(kind),
+        Value::from_i64(kind.stored()),
     ]
 }
 

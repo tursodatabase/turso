@@ -1,7 +1,8 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
 //! relation catalog of [`crate::classes`] with the policies of
-//! [`crate::policies`], the roles of [`crate::roles`]
+//! [`crate::policies`] and the owners of the sequences of
+//! [`crate::depends`], the roles of [`crate::roles`]
 //! with their memberships of [`crate::auth_members`], the functions of
 //! [`crate::function_catalog`] and the privileges on schemas of
 //! [`crate::namespace::acl`], each loaded from its own table.
@@ -16,6 +17,7 @@ use turso_core::{
 
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
+use crate::depends;
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes;
 use crate::namespace::{self, acl::NamespaceAcls};
@@ -74,6 +76,8 @@ enum Table {
     Indexes,
     /// `pg_policy`, for the policies of each table.
     Policies,
+    /// `pg_depend`, for the column that owns each sequence.
+    Depends,
     Roles,
     Memberships,
     Functions,
@@ -81,10 +85,11 @@ enum Table {
 }
 
 impl Table {
-    const ALL: [Table; 7] = [
+    const ALL: [Table; 8] = [
         Table::Classes,
         Table::Indexes,
         Table::Policies,
+        Table::Depends,
         Table::Roles,
         Table::Memberships,
         Table::Functions,
@@ -98,6 +103,7 @@ impl Table {
             Table::Classes => classes::schema_state_query(schema)?,
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
+            Table::Depends => depends::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
@@ -141,6 +147,7 @@ impl LoadStep for SchemaStateRows {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
             Table::Indexes => self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
+            Table::Depends => self.classes.set_sequence_owners(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,

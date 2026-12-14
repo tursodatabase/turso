@@ -10,6 +10,7 @@ mod catalog_writer;
 mod classes;
 mod copy;
 mod deparse;
+mod depends;
 mod descriptions;
 mod enum_labels;
 mod error;
