@@ -1735,11 +1735,13 @@ fn optimize_update_plan(
         &mut None,
         1.0,
     )?;
-    plan.target_table = target_tables
-        .joined_tables()
-        .first()
-        .expect("UPDATE must optimize exactly one target table")
-        .clone();
+    let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
+    // The plan takes the optimized table back. `target_tables` has no
+    // other use, so the table moves and is not copied.
+    plan.target_table = std::mem::take(target_tables.joined_tables_mut())
+        .into_iter()
+        .next()
+        .expect("UPDATE must optimize exactly one target table");
 
     if let Some(reason) = update_write_set_reason(plan, resolver, connection)? {
         plan.safety.require(reason);
@@ -1748,8 +1750,6 @@ fn optimize_update_plan(
     if !plan.safety.requires_stable_write_set() {
         return Ok(());
     }
-
-    let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
 
     build_update_write_set_plan(program, plan)?;
     plan.write_set_plan
