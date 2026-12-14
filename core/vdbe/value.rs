@@ -198,6 +198,39 @@ pub(crate) fn first_nul(bytes: &[u8]) -> Option<usize> {
         .map(|i| base + i)
 }
 
+/// A mask with 0x80 in each byte of `word` that is zero, and no other bits.
+/// Adding 0x7F to each 7-bit field cannot carry into the next byte, so each
+/// byte is decided on its own: a zero byte gives 0x7F there, and any other
+/// byte gives a value with the high bit set, from its low bits or its own
+/// high bit.
+fn zero_byte_mask(word: u64) -> u64 {
+    !(((word & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F)) | word)
+        & 0x8080_8080_8080_8080
+}
+
+/// The number of characters in `s`. `s` is valid UTF-8, so each character
+/// starts at a byte that is not a continuation byte (top two bits 10), and
+/// ASCII text has one character per byte.
+fn sqlite_char_count(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    if crate::types::is_ascii(bytes) {
+        return bytes.len();
+    }
+    let mut count = 0usize;
+    let mut chunks = bytes.chunks_exact(size_of::<u64>());
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let continuation = (word & 0xC0C0_C0C0_C0C0_C0C0) ^ 0x8080_8080_8080_8080;
+        count += 8 - zero_byte_mask(continuation).count_ones() as usize;
+    }
+    for &b in chunks.remainder() {
+        if b & 0xC0 != 0x80 {
+            count += 1;
+        }
+    }
+    count
+}
+
 enum TrimType {
     All,
     Left,
@@ -216,7 +249,7 @@ impl Value {
     pub fn exec_length(&self) -> Self {
         match self {
             Value::Text(t) => {
-                Value::from_i64(sqlite_text_prefix(t.as_str()).chars().count() as i64)
+                Value::from_i64(sqlite_char_count(sqlite_text_prefix(t.as_str())) as i64)
             }
             // The text of a number is ASCII, so it has one character for each byte.
             Value::Numeric(Numeric::Integer(i)) => {
@@ -397,7 +430,7 @@ impl Value {
             Value::Text(s) => {
                 // The text ends at the first NUL, and each quote is doubled.
                 let text = sqlite_text_prefix(s.as_str());
-                let quotes = text.bytes().filter(|&b| b == b'\'').count();
+                let quotes = memchr::arch::all::memchr::One::new(b'\'').count(text.as_bytes());
                 let mut quoted = String::with_capacity(text.len() + quotes + 2);
                 quoted.push('\'');
                 if quotes == 0 {
@@ -598,7 +631,7 @@ impl Value {
                 if let Some(text) = value.cast_text_ref() {
                     let s = sqlite_text_prefix(&text);
                     // Use character count to accurately resolve negative offsets in UTF-8 strings
-                    let char_count = s.chars().count();
+                    let char_count = sqlite_char_count(s);
                     let (mut start, mut end) =
                         calculate_postions(start, char_count, length_value.as_ref());
                     if char_count == s.len() {
@@ -654,7 +687,7 @@ impl Value {
         match find_text(&reg, &pattern) {
             Some(byte_pos) => {
                 // Convert byte position to character position (1-indexed)
-                let char_pos = reg[..byte_pos].chars().count() + 1;
+                let char_pos = sqlite_char_count(&reg[..byte_pos]) + 1;
                 Value::from_i64(char_pos as i64)
             }
             None => Value::from_i64(0),
@@ -1753,10 +1786,21 @@ impl Value {
 /// the loop inlined into `exec_quote` made the quote of other text slower.
 #[inline(never)]
 fn push_doubling_quotes(out: &mut String, text: &str) {
+    // On long text, jump from quote to quote. A quote is ASCII, so each
+    // part ends on a character boundary.
+    if text.len() > SHORT_TEXT_BYTES {
+        let mut start = 0;
+        for i in memchr::memchr_iter(b'\'', text.as_bytes()) {
+            out.push_str(&text[start..=i]);
+            out.push('\'');
+            start = i + 1;
+        }
+        out.push_str(&text[start..]);
+        return;
+    }
     // Each part ends with a quote, and the push after it adds the second
-    // quote. A quote is ASCII, so each part ends on a character boundary. On
-    // short text, this loop costs less than `split('\'')`, which searches
-    // for a char.
+    // quote. On short text, this loop costs less than `split('\'')`, which
+    // searches for a char.
     let mut start = 0;
     for (i, byte) in text.bytes().enumerate() {
         if byte == b'\'' {
@@ -1778,32 +1822,20 @@ fn hex_upper(bytes: &[u8]) -> String {
 
 /// Appends the upper-case hex digits of `bytes` to `out`.
 pub fn push_hex_upper(out: &mut String, bytes: &[u8]) {
-    for &byte in bytes {
-        // One `push_str` copies both digits. A `push` of each digit as a
-        // `char` tests the length of its UTF-8 form each time.
-        let start = usize::from(byte) * 2;
-        out.push_str(&HEX_PAIRS_UPPER[start..start + 2]);
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    out.reserve(bytes.len() * 2);
+    let start = out.len();
+    // SAFETY: only ASCII hex digits are written, so `out` stays valid UTF-8.
+    let out_bytes = unsafe { out.as_mut_vec() };
+    // The reserve above fits two digits per byte in the spare capacity.
+    let spare = &mut out_bytes.spare_capacity_mut()[..bytes.len() * 2];
+    for (pair, &byte) in spare.chunks_exact_mut(2).zip(bytes.iter()) {
+        pair[0].write(HEX_DIGITS[usize::from(byte >> 4)]);
+        pair[1].write(HEX_DIGITS[usize::from(byte & 0x0F)]);
     }
+    // SAFETY: every byte of the spare capacity above was written.
+    unsafe { out_bytes.set_len(start + bytes.len() * 2) };
 }
-
-/// The upper-case hex digits of the 256 byte values, two for each value.
-const HEX_PAIRS_UPPER: &str = "\
-    000102030405060708090A0B0C0D0E0F\
-    101112131415161718191A1B1C1D1E1F\
-    202122232425262728292A2B2C2D2E2F\
-    303132333435363738393A3B3C3D3E3F\
-    404142434445464748494A4B4C4D4E4F\
-    505152535455565758595A5B5C5D5E5F\
-    606162636465666768696A6B6C6D6E6F\
-    707172737475767778797A7B7C7D7E7F\
-    808182838485868788898A8B8C8D8E8F\
-    909192939495969798999A9B9C9D9E9F\
-    A0A1A2A3A4A5A6A7A8A9AAABACADAEAF\
-    B0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF\
-    C0C1C2C3C4C5C6C7C8C9CACBCCCDCECF\
-    D0D1D2D3D4D5D6D7D8D9DADBDCDDDEDF\
-    E0E1E2E3E4E5E6E7E8E9EAEBECEDEEEF\
-    F0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF";
 
 /// `text` without the spaces at its start when `left` is true and at its end
 /// when `right` is true, as `trim_start_matches(' ')` and
@@ -3793,6 +3825,33 @@ mod tests {
                     "exec_glob: pattern {pattern_str:?}, text {text_str:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn sqlite_char_count_agrees_with_chars_count() {
+        let texts = [
+            String::new(),
+            "a".to_string(),
+            "é".to_string(),
+            "é🙂hello".to_string(),
+            "日本語テスト日本語".to_string(),
+            "𝄞𝄞𝄞abc".to_string(),
+            "é".repeat(100),
+            "aé🙂".repeat(37),
+            "x".repeat(1000),
+        ];
+        for text in &texts {
+            assert_eq!(
+                super::sqlite_char_count(text),
+                text.chars().count(),
+                "text {text:?}"
+            );
+            assert_eq!(
+                Value::exec_length(&Value::build_text(text.clone())),
+                Value::from_i64(text.chars().count() as i64),
+                "length of {text:?}"
+            );
         }
     }
 
