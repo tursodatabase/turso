@@ -3815,11 +3815,14 @@ pub fn op_result_row(
         }
     }
     let limit = connection.max_row_bytes.load(Ordering::Relaxed);
-    if limit != u64::MAX || connection.value_limit() < Value::MAX_BLOB_LENGTH as usize {
+    let check_values = connection.has_value_limit();
+    if limit != u64::MAX || check_values {
         let mut bytes = 0u64;
         for index in *start_reg..*start_reg + *count {
             let value = state.registers[index].get_value();
-            value.check_length_limit()?;
+            if check_values {
+                value.check_length_limit()?;
+            }
             bytes += match value {
                 Value::Numeric(_) => 8,
                 Value::Null => 1,
@@ -17107,7 +17110,7 @@ pub fn op_cast(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Cast { reg, affinity }, insn);
@@ -17115,17 +17118,25 @@ pub fn op_cast(
     // `exec_cast` reads the value through a reference, so the value needs no
     // clone.
     let value = state.registers[*reg].get_value();
+    // CAST historically accepts BLOBs whose lossy UTF-8 representation
+    // exceeds the generator ceiling. Only a configured value limit applies
+    // to that temporary text.
+    let limited = connection.has_value_limit();
     let result = match affinity {
         Affinity::Blob | Affinity::None => value.exec_cast("BLOB"),
         Affinity::Text => {
-            value.check_text_cast()?;
+            if limited {
+                value.check_text_cast()?;
+            }
             value.exec_cast("TEXT")
         }
         Affinity::Numeric => value.exec_cast("NUMERIC"),
         Affinity::Integer => value.exec_cast("INTEGER"),
         Affinity::Real => value.exec_cast("REAL"),
     }?;
-    result.check_length_limit()?;
+    if limited {
+        result.check_length_limit()?;
+    }
     state.registers.set_value(*reg, result);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

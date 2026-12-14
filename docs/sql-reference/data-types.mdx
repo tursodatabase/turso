@@ -44,14 +44,16 @@ for one `RETURNING` clause to 8192 bytes. For the row limit, numbers count
 as eight bytes and NULL counts as one byte. The driver returns
 `Error::TooBig` when a limit is exceeded.
 
-Use `usize::MAX` for a limit to restore its default. The engine still
-limits a single string or blob to 1,000,000,000 bytes. These limits do
-not bound the memory used by sorts or the total size of a streamed query.
+Use `usize::MAX` to restore a default. The engine still limits generated
+blobs to 1,000,000,000 bytes. These limits do not bound the memory used
+by sorts or the total size of a streamed query.
 
-Turso stores TEXT as UTF-8. A BLOB-to-TEXT conversion replaces each
-invalid UTF-8 byte with U+FFFD, which is three bytes. The limit applies
-to the resulting TEXT, so a BLOB that is below the limit can fail its
-conversion. SQLite keeps the original bytes instead.
+Turso stores TEXT as UTF-8. When a BLOB contains invalid UTF-8, a cast
+to TEXT replaces each invalid sequence with U+FFFD. For example, 40
+bytes of `0xFF` become 40 characters that take 120 bytes. A configured
+value limit of 100 bytes rejects this cast. Without a configured value
+limit, the cast keeps its previous behavior even if the resulting TEXT
+exceeds 1,000,000,000 bytes. SQLite keeps the original bytes instead.
 
 ## Type Affinity
 

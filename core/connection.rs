@@ -862,7 +862,7 @@ impl Connection {
             busy_handler: RwLock::new(BusyHandler::None),
             progress_handler: ProgressHandler::new(),
             query_timeout_ms: AtomicU64::new(0),
-            max_value_bytes: AtomicU64::new(crate::Value::MAX_BLOB_LENGTH as u64),
+            max_value_bytes: AtomicU64::new(u64::MAX),
             max_row_bytes: AtomicU64::new(u64::MAX),
             max_returning_bytes: AtomicU64::new(u64::MAX),
             interrupt_requested: AtomicBool::new(false),
@@ -4838,32 +4838,27 @@ impl Connection {
     /// RETURNING records of a statement. Set each to usize::MAX to restore
     /// the defaults. The engine's maximum value size still applies.
     pub fn set_sql_limits(&self, value: usize, row: usize, returning: usize) {
-        self.max_value_bytes.store(
-            value.min(crate::Value::MAX_BLOB_LENGTH as usize) as u64,
-            Ordering::Relaxed,
-        );
-        // usize::MAX means "no limit". Map it to the u64 default so that a
-        // 32-bit target does not turn the default into a 4 GiB limit.
-        let row = if row == usize::MAX {
-            u64::MAX
-        } else {
-            row as u64
-        };
-        let returning = if returning == usize::MAX {
-            u64::MAX
-        } else {
-            returning as u64
-        };
-        self.max_row_bytes.store(row, Ordering::Relaxed);
-        self.max_returning_bytes.store(returning, Ordering::Relaxed);
+        // Keep the unset sentinel distinct from an explicit limit equal to
+        // the engine ceiling, including on 32-bit targets.
+        let bytes = |n: usize| if n == usize::MAX { u64::MAX } else { n as u64 };
+        self.max_value_bytes.store(bytes(value), Ordering::Relaxed);
+        self.max_row_bytes.store(bytes(row), Ordering::Relaxed);
+        self.max_returning_bytes
+            .store(bytes(returning), Ordering::Relaxed);
     }
 
     pub(crate) fn value_limit(&self) -> usize {
-        self.max_value_bytes.load(Ordering::Relaxed) as usize
+        self.max_value_bytes
+            .load(Ordering::Relaxed)
+            .min(crate::Value::MAX_BLOB_LENGTH as u64) as usize
+    }
+
+    pub(crate) fn has_value_limit(&self) -> bool {
+        self.max_value_bytes.load(Ordering::Relaxed) != u64::MAX
     }
 
     pub(crate) fn has_sql_limits(&self) -> bool {
-        self.value_limit() < crate::Value::MAX_BLOB_LENGTH as usize
+        self.has_value_limit()
             || self.max_row_bytes.load(Ordering::Relaxed) != u64::MAX
             || self.max_returning_bytes.load(Ordering::Relaxed) != u64::MAX
     }

@@ -94,3 +94,40 @@ async fn a_size_error_rolls_back_only_the_failing_statement() -> turso::Result<(
     assert!(rows.next().await?.is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn text_cast_counts_utf8_bytes_and_restores_the_default() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let sql = "SELECT length(CAST(?1 AS TEXT)), octet_length(CAST(?1 AS TEXT))";
+    for limit in [usize::MAX, 100, 119, 120, usize::MAX] {
+        conn.set_sql_limits(limit, usize::MAX, usize::MAX)?;
+        let mut rows = conn.query(sql, [vec![0xffu8; 40]]).await?;
+        if limit < 120 {
+            assert!(matches!(rows.next().await, Err(Error::TooBig(_))));
+        } else {
+            let row = rows.next().await?.unwrap();
+            assert_eq!(row.get::<i64>(0)?, 40);
+            assert_eq!(row.get::<i64>(1)?, 120);
+        }
+    }
+    Ok(())
+}
+
+// The smallest such BLOB needs more than 333 million invalid bytes.
+#[cfg(target_pointer_width = "64")]
+#[tokio::test]
+#[ignore = "materializes more than 1 GB of text"]
+async fn default_cast_preserves_text_larger_than_the_blob_ceiling() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let sql = "SELECT length(CAST(? AS TEXT))";
+    conn.set_sql_limits(1_000_000_000, usize::MAX, usize::MAX)?;
+    let mut rows = conn.query(sql, [vec![0xffu8; 340_000_000]]).await?;
+    assert!(matches!(rows.next().await, Err(Error::TooBig(_))));
+    drop(rows);
+    conn.set_sql_limits(usize::MAX, usize::MAX, usize::MAX)?;
+    let mut rows = conn.query(sql, [vec![0xffu8; 340_000_000]]).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 340_000_000);
+    Ok(())
+}
