@@ -10,7 +10,9 @@ the B-tree.
 GC is driven by:
 
 - **LWM (low-water mark)**: `min(tx.begin_ts)` across Active/Preparing
-  transactions, or `u64::MAX` if none.
+  transactions and transactions with open cursors, or `u64::MAX` if none. A
+  `SELECT` can continue to read after the `COMMIT` or `ROLLBACK` of its own
+  connection, so a transaction counts until its last cursor closes.
 - **ckpt_max** (`durable_txid_max`): highest commit timestamp whose data was
   written through a finished pager commit for that checkpoint.
 - **materialized_at**: WAL position stamped on a version only after the pager
@@ -58,7 +60,8 @@ recheck sees it. A reader that begins later reads the chain only after GC
 releases the lock. The recheck does not take the clock (see Lock order).
 
 Truncate Finalize still reclaims last currents: the blocking write lock waits
-out open MVCC txs, so LWM is `MAX` for that pass.
+out open MVCC txs, so LWM is `MAX` for that pass, unless a cursor of an ended
+transaction is still open.
 
 ## Materialization stamps
 

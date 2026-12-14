@@ -1563,6 +1563,17 @@ impl ProgramState {
         }
     }
 
+    /// Lets GC remove the row versions that the cursors of a failed statement see. A step
+    /// after the error runs the failed instruction again, so a statement that fails again
+    /// reads no more rows. The cursors stay open, because a step with a closed cursor panics.
+    fn stop_counting_dyn_cursors(&mut self) {
+        for cursor in self.cursors.iter_mut().flatten() {
+            if let Cursor::Dyn(cursor, ..) = cursor {
+                cursor.stop_counting_as_open();
+            }
+        }
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -3002,9 +3013,12 @@ impl Program {
                 state.sync_step_counts();
             }
             ProgramStep::Interrupt => {
+                // A step after the interrupt continues the scan, so the cursors keep the
+                // row versions that they see.
                 state.execution_state = ProgramExecutionState::Interrupted;
             }
             ProgramStep::Error(_) => {
+                state.stop_counting_dyn_cursors();
                 state.execution_state = ProgramExecutionState::Failed;
             }
             _ => {}

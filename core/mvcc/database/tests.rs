@@ -1378,7 +1378,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(begin_ts)),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -1799,7 +1799,7 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
         .btree_row_is_valid(
             &store,
             table_id,
-            reader_id,
+            store.read_snapshot(reader_id).unwrap(),
             &idx_key(10),
             crate::vdbe::metrics::CursorWorkRef::new(
                 &crate::vdbe::metrics::new_cursor_work_handle()
@@ -1812,7 +1812,7 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
         .btree_row_is_valid(
             &store,
             table_id,
-            reader_id,
+            store.read_snapshot(reader_id).unwrap(),
             &idx_key(30),
             crate::vdbe::metrics::CursorWorkRef::new(
                 &crate::vdbe::metrics::new_cursor_work_handle()
@@ -2543,7 +2543,7 @@ fn transaction_display() {
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(begin_ts)),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,

@@ -1335,14 +1335,24 @@ pub(crate) struct TxSharedState {
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
     pub(crate) abort_now: AtomicBool,
+    begin_ts: u64,
+    /// The number of open cursors of this transaction. A statement can continue to read
+    /// after its transaction ended.
+    pub(super) open_cursors: AtomicUsize,
 }
 
 impl TxSharedState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(begin_ts: u64) -> Self {
         Self {
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
+            begin_ts,
+            open_cursors: AtomicUsize::new(0),
         }
+    }
+
+    fn has_open_cursors(&self) -> bool {
+        self.open_cursors.load(Ordering::Acquire) > 0
     }
 }
 
@@ -1369,7 +1379,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
-            shared: Arc::new(TxSharedState::new()),
+            shared: Arc::new(TxSharedState::new(begin_ts)),
             created_table_ids: Mutex::new(Vec::new()),
         }
     }
@@ -4932,6 +4942,9 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// versions that a skipped pass leaves behind are still collected by the
     /// checkpoint's full sweep.
     gc_last_lwm: AtomicU64,
+    /// The state of the ended transactions whose snapshot an open cursor can still read. The
+    /// list can also have transactions whose last cursor is closed.
+    ended_txs_with_cursors: Mutex<Vec<Arc<TxSharedState>>>,
     experimental_mvcc_passive_checkpoint: bool,
 }
 
@@ -5061,6 +5074,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             gc_index_cursor: Mutex::new(None),
             gc_in_progress: AtomicBool::new(false),
             gc_last_lwm: AtomicU64::new(u64::MAX),
+            ended_txs_with_cursors: Mutex::new(Vec::new()),
             experimental_mvcc_passive_checkpoint,
         })
     }
@@ -5278,6 +5292,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.txs.is_empty(),
             "MVCC vacuum gate acquired while transactions are still active"
         );
+        // A `SELECT` that continues to read after its transaction ended needs the versions
+        // that VACUUM removes.
+        if self.compute_lwm() != u64::MAX {
+            self.blocking_checkpoint_lock.unlock();
+            return Err(LimboError::Busy);
+        }
         Ok(())
     }
 
@@ -6367,38 +6387,28 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// skiplist position co-advanced with the B-tree and calls this on the
     /// chain that position already points at, replacing one `index_rows.get()`
     /// (O(log N)) per scanned row with an amortized-O(1) merge step.
-    pub(crate) fn index_chain_invalidates_btree(
+    pub(super) fn index_chain_invalidates_btree(
         &self,
         versions: &RwLock<RowVersionChain<A>>,
         index_id: MVTableId,
-        tx_id: TxID,
+        snapshot: MvccReadSnapshot,
     ) -> Result<bool> {
-        let tx = self
-            .txs
-            .get(&tx_id)
-            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
-        let tx = tx.value();
         let versions = versions.read();
         if versions.is_empty() {
             return Ok(false);
         }
-        if self.btree_covers_chain_for_tx(tx, index_id, &versions) {
-            return Ok(false);
-        }
-        Ok(versions.iter().rev().any(|version| {
-            version.is_btree_invalidating_version(tx, &self.txs, &self.finalized_tx_states)
-        }))
+        Ok(!self.chain_leaves_btree_row_valid(snapshot, index_id, &versions)?)
     }
 
     /// Check if the B-tree version of a row should be shown to the given transaction.
     ///
     /// Returns true if the B-tree version is valid (should be shown).
     /// Returns false if the B-tree version is shadowed or deleted by MVCC.
-    pub fn query_btree_version_is_valid(
+    pub(super) fn query_btree_version_is_valid(
         &self,
         table_id: MVTableId,
         row_id: &RowKey,
-        tx_id: TxID,
+        snapshot: MvccReadSnapshot,
     ) -> Result<bool> {
         match row_id {
             RowKey::Int(_) => {
@@ -6411,7 +6421,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     return Ok(true);
                 };
                 let versions = versions.value().read();
-                self.chain_leaves_btree_row_valid(tx_id, table_id, &versions)
+                self.chain_leaves_btree_row_valid(snapshot, table_id, &versions)
             }
             RowKey::Record(record) => {
                 // Dont allocate new SkipList here to avoid introducing concerns around error handling
@@ -6424,25 +6434,37 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     return Ok(true);
                 };
                 let versions = versions.value().read();
-                self.chain_leaves_btree_row_valid(tx_id, table_id, &versions)
+                self.chain_leaves_btree_row_valid(snapshot, table_id, &versions)
             }
         }
     }
 
-    pub(crate) fn chain_leaves_btree_row_valid(
+    pub(super) fn chain_leaves_btree_row_valid(
         &self,
-        tx_id: TxID,
+        snapshot: MvccReadSnapshot,
         table_id: MVTableId,
         versions: &[RowVersion],
     ) -> Result<bool> {
-        let tx = self
-            .txs
-            .get(&tx_id)
-            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
-        let tx = tx.value();
-        if self.btree_covers_chain_for_tx(tx, table_id, versions) {
+        if self.btree_covers_chain_for_snapshot(snapshot, table_id, versions) {
             return Ok(true);
         }
+        // A cursor can read after its transaction ended (see `compute_lwm`). Versions with
+        // timestamps decide without the transaction, so such a cursor can check them.
+        match versions
+            .iter()
+            .rev()
+            .map(|version| version.invalidates_btree_at(snapshot.begin_ts))
+            .find(|invalidates| *invalidates != Some(false))
+        {
+            None => return Ok(true),
+            Some(Some(_)) => return Ok(false),
+            Some(None) => {}
+        }
+        let tx = self
+            .txs
+            .get(&snapshot.tx_id)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(snapshot.tx_id.to_string()))?;
+        let tx = tx.value();
 
         // Check if any version invalidates the B-tree row
         let btree_is_invalid = versions.iter().rev().any(|version| {
@@ -7087,6 +7109,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "committed writer must be visible in finalized_tx_states before leaving txs",
                 { "tx_id": tx_id }
             );
+            if tx.shared.has_open_cursors() {
+                let mut ended_txs = self.ended_txs_with_cursors.lock();
+                ended_txs.retain(|tx| tx.has_open_cursors());
+                ended_txs.push(tx.shared.clone());
+            }
             self.txs.remove(&tx_id);
             // The epoch collector of `txs` frees the removed transaction later,
             // often many transactions later. The write set holds a reference to
@@ -8267,20 +8294,32 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Compute the low-water mark: the minimum begin_ts of all active or
-    /// preparing transactions. Returns u64::MAX if no transactions are active.
+    /// preparing transactions, and of all transactions with open cursors. A `SELECT` can
+    /// continue to read after its transaction ended. Returns u64::MAX if there are none.
     /// Used by GC to determine which row versions are safe to reclaim.
     pub fn compute_lwm(&self) -> u64 {
-        self.txs
+        let in_txs = self
+            .txs
             .iter()
-            .filter_map(|entry| {
+            .filter(|entry| {
                 let tx = entry.value();
-                match tx.state.load() {
-                    TransactionState::Active | TransactionState::Preparing(_) => Some(tx.begin_ts),
-                    _ => None,
-                }
+                matches!(
+                    tx.state.load(),
+                    TransactionState::Active | TransactionState::Preparing(_)
+                ) || tx.shared.has_open_cursors()
             })
-            .min()
-            .unwrap_or(u64::MAX)
+            .map(|entry| entry.value().begin_ts)
+            .min();
+        // `remove_tx` adds a transaction here before it removes it from `txs`, so a
+        // transaction that the scan above missed is here.
+        let ended = self
+            .ended_txs_with_cursors
+            .lock()
+            .iter()
+            .filter(|tx| tx.has_open_cursors())
+            .map(|tx| tx.begin_ts)
+            .min();
+        in_txs.into_iter().chain(ended).min().unwrap_or(u64::MAX)
     }
 
     /// Default `mvcc_gc_threshold`: run an incremental GC pass roughly every
@@ -11352,6 +11391,19 @@ impl RowVersion {
             Some(TxTimestampOrID::Timestamp(version_end_ts)) => Some(begin_ts < version_end_ts),
             Some(TxTimestampOrID::TxID(_)) => None,
             None => Some(true),
+        }
+    }
+
+    /// [`Self::is_btree_invalidating_version`] for a snapshot that began at `begin_ts`. None
+    /// when the version has a transaction id, which only the transaction can resolve.
+    fn invalidates_btree_at(&self, begin_ts: u64) -> Option<bool> {
+        if self.is_visible_at(begin_ts)? {
+            return Some(true);
+        }
+        match self.end() {
+            Some(TxTimestampOrID::Timestamp(end_ts)) => Some(begin_ts > end_ts),
+            Some(TxTimestampOrID::TxID(_)) => None,
+            None => Some(false),
         }
     }
 

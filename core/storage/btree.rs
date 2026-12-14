@@ -870,6 +870,9 @@ pub trait CursorTrait: Any + Send + Sync {
     /// allocation in the pager's pool for the next cursor; the default is a
     /// plain drop.
     fn recycle(self: Box<Self>) {}
+    /// The statement of the cursor failed. An MVCC cursor then stops
+    /// keeping the row versions of its snapshot, as a closed cursor does.
+    fn stop_counting_as_open(&mut self) {}
     /// Mirror of SQLite's BTCF_Multiple flag; toggled by Pager when a bucket
     /// crosses the 1↔2 threshold.
     fn set_has_peers_for_external_writes(&self, _has_peers: bool) {}
