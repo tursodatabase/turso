@@ -333,6 +333,7 @@ fn prepare_update_plan(
         indexed,
         plan_estimate: None,
         row_filter: None,
+        permissions: None,
     };
     let mut from_tables = TableReferences::new_empty();
     let mut where_clause = vec![];
@@ -599,17 +600,20 @@ fn prepare_update_plan(
             &result_columns,
             &select_subqueries,
         )?;
+        let written: Vec<usize> = set_clauses.iter().map(|set| set.column_index).collect();
         roles::require_write_privileges(
             resolver,
             namespace,
             &table_name,
+            columns,
             ast::Privilege::Update,
-            reads_target_columns,
+            &written,
+            &reads_target_columns,
         );
         row_checks = apply_update_policies(
             &mut read_scope_tables,
             &mut where_clause,
-            reads_target_columns,
+            reads_target_columns.any(),
             resolver,
             program,
         )?;
@@ -678,18 +682,18 @@ fn prepare_update_plan(
     })
 }
 
-/// Whether SET, WHERE or RETURNING reads the columns of the target table,
-/// which makes the UPDATE need SELECT on it and its SELECT policies apply,
-/// as in PostgreSQL. Subqueries must be planned first, so that only a
-/// subquery that refers to the target table counts as reading it.
+/// The columns of the target table that SET, WHERE or RETURNING reads. A read
+/// makes the UPDATE need SELECT on them and makes the SELECT policies of the
+/// table apply, as in PostgreSQL. Subqueries must be planned first, so that
+/// only a subquery that refers to the target table counts as reading it.
 fn update_reads_target_columns(
     target: ast::TableInternalId,
     where_clause: &[WhereTerm],
     set_clauses: &[UpdateSetClause],
     returning: &[ResultSetColumn],
     subqueries: &[NonFromClauseSubquery],
-) -> crate::Result<bool> {
-    roles::reads_columns_of(
+) -> crate::Result<roles::ColumnsRead> {
+    roles::columns_read_of(
         target,
         where_clause
             .iter()

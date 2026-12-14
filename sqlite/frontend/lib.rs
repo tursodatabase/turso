@@ -321,6 +321,29 @@ impl Dialect for SqliteDialect {
         true
     }
 
+    fn role_has_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _column: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
+    }
+
+    fn role_has_any_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
+    }
+
     fn table_rls_enabled(&self, _schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {
         false
     }

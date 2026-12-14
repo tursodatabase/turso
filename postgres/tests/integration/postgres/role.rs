@@ -377,6 +377,40 @@ fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
     }
 }
 
+/// PostgreSQL has no rowid. tursopg lets a statement name the rowid of a
+/// table, and a role with the privilege on the table can give it a value.
+#[test]
+fn role_with_privileges_on_the_table_can_write_the_rowid() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE t (k text UNIQUE, a int)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('x', 1)").unwrap();
+    conn.execute("GRANT SELECT, INSERT, UPDATE ON t TO alice")
+        .unwrap();
+
+    conn.execute("SET ROLE alice").unwrap();
+    conn.execute("UPDATE t SET rowid = 50").unwrap();
+    conn.execute("INSERT INTO t (rowid, k, a) VALUES (100, 'y', 2)")
+        .unwrap();
+    conn.execute("INSERT INTO t (k, a) VALUES ('y', 3) ON CONFLICT (k) DO UPDATE SET rowid = 60")
+        .unwrap();
+
+    conn.execute("RESET ROLE").unwrap();
+    let mut rowids = conn
+        .query("SELECT rowid FROM t ORDER BY 1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rowids.run_collect_rows().unwrap(),
+        vec![
+            vec![turso_core::Value::from_i64(50)],
+            vec![turso_core::Value::from_i64(60)]
+        ]
+    );
+}
+
 /// Foreign-key checks and actions need no privileges on the other table, as
 /// in PostgreSQL.
 #[test]

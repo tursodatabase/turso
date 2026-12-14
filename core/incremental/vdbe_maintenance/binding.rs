@@ -42,6 +42,7 @@ pub(super) fn make_joined_table(
         indexed: None,
         plan_estimate: None,
         row_filter: None,
+        permissions: None,
     }
 }
 

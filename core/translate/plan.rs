@@ -3,6 +3,7 @@ use crate::ast::{
 };
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::{IdentRules, SqliteIdentRules};
+use crate::security::permission::{ColumnUse, RecordedPermissions};
 use crate::{
     alloc::{self, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt},
     function::{AccumulatorFunc, AggFunc},
@@ -1994,6 +1995,13 @@ pub struct JoinedTable {
     /// condition, so no expression of the query sees a row it fails.
     /// Boxed because only tables with row-level security have this condition.
     pub row_filter: Option<Box<ast::Expr>>,
+    /// The record of the privileges that the statement needs on the table,
+    /// for a table that the statement reads with privileges. A read of a
+    /// column by an expression of the statement adds the column to the
+    /// record, see [`TableReferences::mark_column_used`]. None for the table
+    /// that a statement writes: the statement gives the record the columns
+    /// that it reads from that table after it is planned.
+    pub(crate) permissions: Option<RecordedPermissions>,
 }
 
 /// Cost and row estimates for one table in a selected join plan.
@@ -2053,6 +2061,9 @@ pub struct OuterQueryReference {
     /// bound with, but it is not bound again, so these depths are not read.
     /// Code after binding finds a table by its `internal_id`.
     pub scope_depth: usize,
+    /// The record of the privileges that the statement needs on the table,
+    /// as [`JoinedTable::permissions`] has it.
+    pub(super) permissions: Option<RecordedPermissions>,
 }
 
 impl OuterQueryReference {
@@ -2500,17 +2511,49 @@ impl TableReferences {
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
+    ///
+    /// This is how an expression of the statement reads a column, so the
+    /// statement then needs SELECT on the column, as PostgreSQL's
+    /// `markVarForSelectPriv` records. Code that reads a column for the
+    /// engine, as a row filter of row-level security does, marks the column
+    /// on the table itself.
     pub fn mark_column_used(&mut self, internal_id: TableInternalId, column_index: usize) {
         if let Some(joined_table) = self.find_joined_table_by_internal_id_mut(internal_id) {
             joined_table.mark_column_used(column_index);
+            select_column(
+                joined_table.permissions.as_ref(),
+                &joined_table.table,
+                Some(column_index),
+            );
         } else if let Some(outer_query_ref) =
             self.find_outer_query_ref_by_internal_id_mut(internal_id)
         {
             outer_query_ref
                 .mark_column_used(column_index)
                 .expect("TODO: alloc error");
+            select_column(
+                outer_query_ref.permissions.as_ref(),
+                &outer_query_ref.table,
+                Some(column_index),
+            );
         } else {
             panic!("table with internal id {internal_id} not found in table references");
+        }
+    }
+
+    /// Records that an expression of the statement reads the rowid of a
+    /// table by name. No privilege on a column lets a role read the rowid,
+    /// so the statement then needs SELECT on the table.
+    pub(super) fn select_rowid(&self, internal_id: TableInternalId) {
+        if let Some(joined_table) = self.find_joined_table_by_internal_id(internal_id) {
+            select_column(joined_table.permissions.as_ref(), &joined_table.table, None);
+        } else if let Some(outer_query_ref) = self.find_outer_query_ref_by_internal_id(internal_id)
+        {
+            select_column(
+                outer_query_ref.permissions.as_ref(),
+                &outer_query_ref.table,
+                None,
+            );
         }
     }
 
@@ -2568,6 +2611,16 @@ impl TableReferences {
             join_condition_hidden_tables,
         );
     }
+}
+
+/// Records in `permissions` that the statement reads the column at `column`
+/// of `table`, or its rowid when `column` is None.
+fn select_column(permissions: Option<&RecordedPermissions>, table: &Table, column: Option<usize>) {
+    let Some(permissions) = permissions else {
+        return;
+    };
+    let name = column.map(|column| table.columns()[column].name.as_str());
+    permissions.use_column(ColumnUse::Select, name);
 }
 
 fn any_right_or_full_join(tables: &[JoinedTable]) -> bool {
@@ -3656,6 +3709,7 @@ impl JoinedTable {
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         })
     }
 
@@ -3731,6 +3785,7 @@ impl JoinedTable {
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }
     }
 
@@ -3776,6 +3831,7 @@ impl JoinedTable {
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         })
     }
 

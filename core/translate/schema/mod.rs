@@ -30,7 +30,6 @@ use crate::schema::{
     RelationKind, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
     SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
-use crate::security::permission::Object;
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::catalog::CatalogContext;
@@ -869,8 +868,9 @@ fn check_foreign_key_targets(
 }
 
 /// Fails when the role lacks the REFERENCES privilege on the parent table of
-/// `fk`, as in PostgreSQL: the checks of the foreign key read the parent
-/// table. A parent that the schema does not have yet is the new table itself.
+/// `fk` and on a column that `fk` refers to, as in PostgreSQL: the checks of
+/// the foreign key read these columns of the parent table. A parent that the
+/// schema does not have yet is the new table itself.
 pub(crate) fn check_references_privilege(
     fk: &ForeignKey,
     database_id: usize,
@@ -883,7 +883,25 @@ pub(crate) fn check_references_privilege(
     let Some(parent) = parent else {
         return Ok(());
     };
-    roles::check_privilege(
+    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
+        parent
+            .primary_key_columns
+            .iter()
+            .map(|(column, _)| column.as_str())
+            .collect()
+    } else {
+        fk.parent_columns.iter().map(String::as_str).collect()
+    };
+    // A key that names a column that the parent does not have is an error of
+    // its own. Only the privilege on the table lets the statement get there.
+    let referenced: Option<Vec<&str>> = parent_columns
+        .iter()
+        .map(|column| {
+            let (_, column) = parent.get_column(column)?;
+            Some(column.name.as_str())
+        })
+        .collect();
+    roles::check_privilege_on_columns(
         resolver,
         connection,
         NamespaceRef {
@@ -892,7 +910,7 @@ pub(crate) fn check_references_privilege(
         },
         parent.name.as_str(),
         ast::Privilege::References,
-        || Object::Table(parent.name.as_str().to_string()),
+        &referenced.unwrap_or_default(),
     )
 }
 

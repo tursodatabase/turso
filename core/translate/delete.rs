@@ -158,8 +158,10 @@ pub fn plan_delete(
             resolver,
             target.namespace,
             &lowercase_name,
+            target.table.columns(),
             privilege,
-            reads_target_columns,
+            &[],
+            &reads_target_columns,
         );
 
         if truncate {
@@ -179,6 +181,7 @@ pub fn plan_delete(
             })?;
         }
 
+        let reads_target_columns = reads_target_columns.any();
         roles::hide_constraint_values_from_role_without_select(
             program,
             resolver,
@@ -367,30 +370,30 @@ fn dropped_table_indexes(
     })
 }
 
-/// Whether WHERE or RETURNING reads the columns of the target table, which
-/// makes the DELETE need SELECT on it and its SELECT policies apply, as in
-/// PostgreSQL. Subqueries must be planned first, so that only a subquery
-/// that refers to the target table counts as reading it.
-fn delete_reads_target_columns(plan: &DeletePlan) -> Result<bool> {
+/// The columns of the target table that WHERE or RETURNING reads. A read
+/// makes the DELETE need SELECT on them and makes the SELECT policies of the
+/// table apply, as in PostgreSQL. Subqueries must be planned first, so that
+/// only a subquery that refers to the target table counts as reading it.
+fn delete_reads_target_columns(plan: &DeletePlan) -> Result<roles::ColumnsRead> {
     let target = &plan.table_references.joined_tables()[0];
-    let reads_in_where = match &plan.rowset_plan {
-        Some(rowset_plan) => roles::reads_columns_of(
+    let mut read = match &plan.rowset_plan {
+        Some(rowset_plan) => roles::columns_read_of(
             target.internal_id,
             rowset_plan.where_clause.iter().map(|term| &term.expr),
             &rowset_plan.non_from_clause_subqueries,
         )?,
-        None => roles::reads_columns_of(
+        None => roles::columns_read_of(
             target.internal_id,
             plan.where_clause.iter().map(|term| &term.expr),
             &plan.non_from_clause_subqueries,
         )?,
     };
-    let reads_in_returning = roles::reads_columns_of(
+    read.add(&roles::columns_read_of(
         target.internal_id,
         plan.result_columns.iter().map(|column| &column.expr),
         &plan.non_from_clause_subqueries,
-    )?;
-    Ok(reads_in_where || reads_in_returning)
+    )?)?;
+    Ok(read)
 }
 
 /// Limits the rows that `command`, DELETE or TRUNCATE, removes to those
@@ -470,6 +473,7 @@ pub fn prepare_delete_plan(
         indexed,
         plan_estimate: None,
         row_filter: None,
+        permissions: None,
     }];
     let mut table_references = TableReferences::new(joined_tables, vec![]);
 

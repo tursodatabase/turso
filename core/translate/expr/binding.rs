@@ -314,6 +314,7 @@ impl BindScope<'_> {
                 rowid_referenced: false,
                 outer_join_may_null_extend: tables.outer_join_may_null_extend(t.internal_id),
                 scope_depth: 0,
+                permissions: t.permissions.clone(),
             });
         let queries_named = self.queries_named();
         let outer = tables
@@ -559,6 +560,7 @@ fn bind_self_reference_of(
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }],
         vec![],
     );
@@ -1584,6 +1586,7 @@ fn bind_id(
                     if !btree.has_rowid {
                         crate::bail_parse_error!("no such column: {}", id.as_str());
                     }
+                    referenced_tables.select_rowid(joined_tables[0].internal_id);
                     *expr = row_id_expr;
                     return Ok(WalkControl::Continue);
                 }
@@ -1593,6 +1596,7 @@ fn bind_id(
                         joined_tables.len() != 1
                     })?
                 {
+                    referenced_tables.select_rowid(joined_tables[0].internal_id);
                     *expr = row_id_expr;
                     return Ok(WalkControl::Continue);
                 }
@@ -3566,6 +3570,7 @@ fn bind_qualified_name(
             };
             tracing::debug!("rewritten to rowid");
             table_references.mark_rowid_referenced(table_id);
+            table_references.select_rowid(table_id);
         }
     }
 }
