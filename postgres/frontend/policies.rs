@@ -310,12 +310,10 @@ fn stored_roles(roles: &[RoleId]) -> turso_core::ValueBlob {
 /// query for the array that [`stored_roles`] wrote. None when it is not
 /// valid.
 fn parse_roles(text: &str) -> Option<Vec<RoleId>> {
-    let oids = text.strip_prefix('{')?.strip_suffix('}')?;
-    if oids.is_empty() {
-        return Some(Vec::new());
-    }
-    oids.split(',')
-        .map(|oid| role_id_from_oid(oid.parse().ok()?))
+    turso_core::parse_text_array_value(text)?
+        .elements
+        .iter()
+        .map(|oid| role_id_from_oid(oid.as_int()?))
         .collect()
 }
 
