@@ -2899,9 +2899,8 @@ fn test_serializable_records_one_range_per_seek() {
         assert_eq!(result.len(), rows, "`{sql}`");
         assert_eq!(work.read_ranges, ranges, "`{sql}`: {work:?}");
     }
-    // The point seeks of the IN list join into one range, so the four statements keep
-    // four ranges.
-    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 4);
+    // The ranges of `t` join into the range of the scan, and the index keeps its range.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 2);
     run(&conn, "COMMIT");
 }
 
@@ -2952,6 +2951,33 @@ fn test_serializable_cap_widens_to_whole_table() {
     run(&conn, "COMMIT");
 }
 
+/// Equal ranges join before a table passes the cap of its ranges, so that the checks of
+/// many child rows of one parent do not make COMMIT check the whole parent table.
+#[test]
+fn test_equal_ranges_join_before_the_table_cap() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(&conn, "PRAGMA foreign_keys = ON");
+    run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY)");
+    run(
+        &conn,
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))",
+    );
+    run(&conn, "INSERT INTO p VALUES (1), (3)");
+    run(&conn, "BEGIN CONCURRENT");
+    // Each child row probes parent 1 with a cursor of its own: 1,100 equal ranges, more
+    // than the cap of 1,024 for one table.
+    run(
+        &conn,
+        "INSERT INTO c SELECT value, 1 FROM generate_series(1, 1100)",
+    );
+    run(&conn, "INSERT INTO c VALUES (2000, 3)");
+    // The ranges of parents 1 and 3. The whole table would count as one.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 2);
+    run(&conn, "COMMIT");
+}
+
 /// A SNAPSHOT transaction records the reads of its foreign key checks: one point
 /// for each probe of the parent key, and nothing for the write of the child row.
 #[test]
@@ -2975,9 +3001,9 @@ fn test_fk_check_records_at_snapshot() {
         let (_, work) = run_measured(&conn, sql, &[]);
         assert_eq!(work.read_ranges, ranges, "`{sql}`: {work:?}");
     }
-    // The check of each row opens and closes its own parent cursor, so each probe is a
-    // range of its own.
-    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 3);
+    // The check of each row opens and closes its own parent cursor. The transaction
+    // joins the equal points of the three probes.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 1);
     assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 0);
     run(&conn, "COMMIT");
 
@@ -3016,11 +3042,11 @@ fn test_fk_action_records_reads_not_write_positioning() {
     // (1). The IdxDelete seeks are at the row where the scan of the action is, so they
     // record nothing and the scan continues its range.
     assert_eq!(work.read_ranges, 8, "{work:?}");
-    // The ranges of each cursor join. The probes of keys check only whether the keys
-    // exist: one range for each scan of `c_pid`, and one for each of the 3 parent cursors,
-    // which each child opens and closes. The table cursor of the action reads the rows of
-    // `c`, so it checks their versions.
-    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 5);
+    // The probes of keys check only whether the keys exist. The equal ranges join: the
+    // two scans of `c_pid`, and the probes of the 3 parent cursors, which each child opens
+    // and closes. The table cursor of the action reads the rows of `c`, so it checks
+    // their versions.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 2);
     assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
     run(&conn, "COMMIT");
     let rows: Vec<Vec<Value>> = run_measured(&conn, "SELECT id FROM c", &[]).0;
@@ -3036,11 +3062,12 @@ fn test_fk_action_records_reads_not_write_positioning() {
 #[test]
 fn test_fk_child_scan_records_versions_and_probe_records_existence() {
     // An action scans the child table twice: the check before the delete, and the action.
+    // The two scans are equal ranges, so they join.
     for (on_delete, child_index, sql, versions, existence) in [
         ("NO ACTION", false, "DELETE FROM p WHERE id = 1", 1, 0),
         ("NO ACTION", true, "DELETE FROM p WHERE id = 1", 0, 1),
-        ("CASCADE", false, "DELETE FROM p WHERE id = 1", 2, 0),
-        ("SET NULL", false, "DELETE FROM p WHERE id = 1", 2, 0),
+        ("CASCADE", false, "DELETE FROM p WHERE id = 1", 1, 0),
+        ("SET NULL", false, "DELETE FROM p WHERE id = 1", 1, 0),
         ("NO ACTION", false, "PRAGMA foreign_key_check", 0, 0),
     ] {
         let db = MvccTestDbNoConn::new_with_random_db();
