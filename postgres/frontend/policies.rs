@@ -295,7 +295,7 @@ pub(crate) fn policy_roles(roles: Vec<RoleId>) -> Vec<RoleId> {
 }
 
 /// `pg_policy.polroles`: the oids of `roles` as core stores an array.
-fn stored_roles(roles: &[RoleId]) -> Vec<u8> {
+fn stored_roles(roles: &[RoleId]) -> turso_core::ValueBlob {
     let oids = roles
         .iter()
         .map(|role| Value::from_i64(role_oid(*role)))
