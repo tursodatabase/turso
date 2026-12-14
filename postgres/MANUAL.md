@@ -349,7 +349,9 @@ SQLSTATE `42809`, as in PostgreSQL, because the function is not an
 aggregate or window function.
 
 The body is checked when the function is created: a function, table or
-column that it names has to exist. The value that the body selects is cast
+column that it names has to exist. This is also so when
+`check_function_bodies` is off, where PostgreSQL does not check the body.
+The value that the body selects is cast
 to the return type, also where PostgreSQL would report that the types do
 not match. A length or scale in the return type or in the type of a
 parameter, as in `varchar(2)` or `numeric(5,1)`, has no effect, as in
