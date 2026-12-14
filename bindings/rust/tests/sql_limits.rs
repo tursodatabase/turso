@@ -193,3 +193,24 @@ async fn streaming_rows_share_one_execution_timeout() -> turso::Result<()> {
     }
     panic!("a new timeout for each row let the whole scan finish");
 }
+
+#[tokio::test]
+async fn an_interrupt_during_a_row_wait_cancels_the_scan() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.set_query_timeout(std::time::Duration::from_secs(60))?;
+    let mut rows = conn
+        .query(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+         SELECT 1 UNION ALL SELECT sum(i) FROM n",
+            (),
+        )
+        .await?;
+    rows.pause_timeout_between_rows()?;
+    assert!(rows.next().await?.is_some());
+    conn.interrupt()?;
+    assert!(matches!(rows.next().await, Err(Error::Interrupt(_))));
+    drop(rows);
+    assert!(conn.query("SELECT 1", ()).await?.next().await?.is_some());
+    Ok(())
+}
