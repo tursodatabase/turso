@@ -7,6 +7,8 @@ use turso_pg_tz::FoundZone;
 use crate::time_zone::{checked_setting, DEFAULT_TIME_ZONE};
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
+use crate::functions::parse_bool;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
     Session,
@@ -532,9 +534,10 @@ impl FixedParameter {
         let valid = match self.validation {
             FixedValidation::Exact => value_trimmed.eq_ignore_ascii_case(self.value),
             FixedValidation::Identifier => value == self.value,
-            FixedValidation::Bool(expected) => {
-                crate::functions::parse_pg_bool(value_trimmed) == Some(expected)
-            }
+            FixedValidation::Bool(expected) => match parse_bool(value) {
+                Some(parsed) => parsed == expected,
+                None => return Err(requires_boolean_error(self.name)),
+            },
             FixedValidation::DateStyle => {
                 let parts: Vec<_> = value_trimmed.split(',').map(str::trim).collect();
                 matches!(parts.as_slice(), [style] if style.eq_ignore_ascii_case("iso") || style.eq_ignore_ascii_case("mdy"))
@@ -560,6 +563,16 @@ impl FixedParameter {
             ))
         }
     }
+}
+
+/// PostgreSQL's error for a value of the Boolean setting `name` that
+/// [`parse_bool`] does not read.
+fn requires_boolean_error(name: &str) -> turso_core::LimboError {
+    crate::error::sqlstate_error(
+        turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("parameter \"{name}\" requires a Boolean value"),
+        None,
+    )
 }
 
 // These fixed settings are mainly compatibility stubs for pg_dump, including

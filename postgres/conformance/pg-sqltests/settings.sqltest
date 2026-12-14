@@ -310,6 +310,41 @@ expect {
     content
 }
 
+# A Boolean setting takes a prefix of true, false, yes or no, a prefix of on
+# or off with two letters or more, 1 or 0, in any case. Unlike the input of
+# the type boolean, it takes no spaces. The fixed Boolean settings read their
+# value in this way.
+test synchronize-seqscans-takes-a-prefix {
+    SELECT set_config('synchronize_seqscans', 'Of', false);
+}
+expect {
+    off
+}
+
+test synchronize-seqscans-refuses-a-space {
+    SET synchronize_seqscans = ' off';
+}
+@sqlstate 22023
+expect error {
+    parameter "synchronize_seqscans" requires a Boolean value
+}
+
+test standard-conforming-strings-refuses-a-space {
+    SET standard_conforming_strings = ' on';
+}
+@sqlstate 22023
+expect error {
+    parameter "standard_conforming_strings" requires a Boolean value
+}
+
+test row-security-refuses-a-space {
+    SELECT set_config('row_security', 'off ', false);
+}
+@sqlstate 22023
+expect error {
+    parameter "row_security" requires a Boolean value
+}
+
 test builtin-invalid-datestyle-function {
     SELECT set_config('datestyle', 'bogus', true);
 }
