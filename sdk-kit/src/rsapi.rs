@@ -1587,17 +1587,6 @@ pub struct TursoExecutionResult {
 }
 
 impl TursoStatement {
-    /// Exclude the time the caller holds each result row from this execution's timeout.
-    pub fn pause_timeout_between_rows(&mut self) -> Result<(), TursoError> {
-        let _guard = self.concurrent_guard.try_use()?;
-        let mut handle = self.handle.lock().unwrap();
-        let stmt = handle
-            .as_mut()
-            .ok_or_else(|| TursoError::Misuse(FINALIZED_ERR.to_string()))?;
-        stmt.pause_timeout_between_rows();
-        Ok(())
-    }
-
     /// return amount of row modifications (insert/delete operations) made by the most recent executed statement
     pub fn n_change(&self) -> i64 {
         let handle = self.handle.lock().unwrap();

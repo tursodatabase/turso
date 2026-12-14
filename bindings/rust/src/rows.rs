@@ -43,19 +43,6 @@ impl Rows {
         self.inner.columns()
     }
 
-    /// Exclude time spent consuming rows from the query timeout.
-    ///
-    /// Call this before the first `next()`. Each fetch uses the time left
-    /// from the same statement timeout. A wait for database I/O still counts.
-    pub fn pause_timeout_between_rows(&mut self) -> Result<()> {
-        self.inner
-            .inner
-            .lock()
-            .unwrap()
-            .pause_timeout_between_rows()?;
-        Ok(())
-    }
-
     /// Fetch the next row of this result set.
     pub async fn next(&mut self) -> Result<Option<Row>> {
         struct Next {
