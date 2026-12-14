@@ -96,13 +96,33 @@ impl Connection {
     }
 
     pub(crate) async fn start_statement(&self) -> Result<ConnectionOperationGuard> {
+        self.begin_operation(Operation::Statement).await
+    }
+
+    /// Report an interrupted deferred commit, apply any deferred cleanup of a
+    /// dropped `Transaction`, and take the guard for `operation`. Every SQL
+    /// entry point starts here, so a new one cannot skip a step.
+    async fn begin_operation(&self, operation: Operation) -> Result<ConnectionOperationGuard> {
         self.check_interrupted_commit()?;
-        if self.has_dangling_tx() {
-            let _operation = self.operation_gate.acquire(Operation::TransactionCleanup)?;
-            self.maybe_handle_dangling_tx_without_operation_guard()
-                .await?;
+        match operation {
+            Operation::Batch => {
+                let guard = self.operation_gate.acquire(Operation::Batch)?;
+                self.maybe_handle_dangling_tx_without_operation_guard()
+                    .await?;
+                Ok(guard)
+            }
+            Operation::Statement => {
+                if self.has_dangling_tx() {
+                    let _cleanup = self.operation_gate.acquire(Operation::TransactionCleanup)?;
+                    self.maybe_handle_dangling_tx_without_operation_guard()
+                        .await?;
+                }
+                self.operation_gate.acquire(Operation::Statement)
+            }
+            Operation::TransactionCleanup => {
+                unreachable!("a caller does not request the cleanup operation")
+            }
         }
-        self.operation_gate.acquire(Operation::Statement)
     }
 
     /// Report a deferred commit that ended before it finished, once.
@@ -241,10 +261,7 @@ impl Connection {
 
     /// Execute a batch of SQL statements on the database.
     pub async fn execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {
-        self.check_interrupted_commit()?;
-        let _operation = self.acquire_exclusive_operation()?;
-        self.maybe_handle_dangling_tx_without_operation_guard()
-            .await?;
+        let _operation = self.begin_operation(Operation::Batch).await?;
         self.prepare_execute_batch(sql).await?;
         Ok(())
     }
@@ -352,7 +369,6 @@ impl Connection {
         if stmts.is_empty() {
             return Ok(Vec::new());
         }
-        self.check_interrupted_commit()?;
         for (index, stmt) in stmts.iter().enumerate() {
             stmt.validate_params()
                 .map_err(|error| Error::BatchStatementFailed {
@@ -361,9 +377,7 @@ impl Connection {
                     results: Vec::new(),
                 })?;
         }
-        let _operation = self.acquire_exclusive_operation()?;
-        self.maybe_handle_dangling_tx_without_operation_guard()
-            .await?;
+        let _operation = self.begin_operation(Operation::Batch).await?;
         // With a transaction already open on the connection, another BEGIN
         // would fail; the statements join the open transaction instead
         // (matching the serverless driver).
@@ -497,10 +511,6 @@ impl Connection {
                 rollback_error: Box::new(rollback_error),
             }),
         }
-    }
-
-    fn acquire_exclusive_operation(&self) -> Result<ConnectionOperationGuard> {
-        self.operation_gate.acquire(Operation::Batch)
     }
 
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
