@@ -2613,7 +2613,9 @@ fn init_source_emission<'a>(
     };
     ctx.num_values = num_values;
     ctx.cursor_id = cursor_id;
-    if ctx.yield_reg_opt.is_none() {
+    // Only the conversion of the values of a STRICT table reads their sources
+    // (see `insert_value_sources`).
+    if ctx.yield_reg_opt.is_none() && ctx.table.is_strict {
         let env = crate::translate::expr::expr_type::TypeEnv::new(None, resolver);
         ctx.value_sources = values
             .iter()
