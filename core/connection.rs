@@ -3697,6 +3697,32 @@ impl Connection {
         translate::create_table_if_not_exists_is_noop(self, tbl_name)
     }
 
+    /// Fails as DROP TABLE or DROP VIEW of relation `name` of `namespace`
+    /// fails when the current role may not act as its owner. `object` names
+    /// the relation in the refusal. Outside a transaction, this sees role
+    /// changes that other connections committed.
+    pub fn check_drop_privilege(
+        self: &Arc<Self>,
+        namespace: NamespaceRef,
+        name: &str,
+        object: crate::security::permission::Object,
+    ) -> Result<()> {
+        self.maybe_update_schema();
+        translate::check_drop_privilege(self, namespace, name, object)
+    }
+
+    /// Fails as TRUNCATE of table `name` of `namespace` fails when the
+    /// current role has no TRUNCATE privilege on it. Outside a transaction,
+    /// this sees role changes that other connections committed.
+    pub fn check_truncate_privilege(
+        self: &Arc<Self>,
+        namespace: NamespaceRef,
+        name: &str,
+    ) -> Result<()> {
+        self.maybe_update_schema();
+        translate::check_truncate_privilege(self, namespace, name)
+    }
+
     /// Whether the current role may read the value of `sequence` of
     /// `namespace`, which needs SELECT or USAGE on it, as in PostgreSQL.
     pub fn may_read_sequence(&self, namespace: NamespaceRef, sequence: &str) -> bool {

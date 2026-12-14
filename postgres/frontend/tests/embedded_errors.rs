@@ -3370,6 +3370,38 @@ fn refused_removal_of_several_tables_keeps_them_all() {
     );
 }
 
+/// A refused DROP of several names uses the message of a DROP of one table
+/// when one name finds a relation, because IF EXISTS skips the others, and
+/// the message of a DROP of several objects when a table is named twice, as
+/// PostgreSQL does.
+#[test]
+fn refused_drop_message_counts_the_names_that_find_a_relation() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id))")
+        .unwrap();
+
+    let e = exec_err(&conn, "DROP TABLE IF EXISTS nosuch, p");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop table p because other objects depend on it"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint c_pid_fkey on table c depends on table p")
+    );
+
+    for sql in ["DROP TABLE p, p", "DROP TABLE p, public.p"] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "2BP01", "{sql}");
+        assert_eq!(
+            e.message, "cannot drop desired object(s) because other objects depend on them",
+            "{sql}"
+        );
+    }
+}
+
 /// A read-only transaction refuses DROP TABLE and TRUNCATE with 25006
 /// before it looks up the table or at the foreign key that references it,
 /// as PostgreSQL refuses the command when it starts.

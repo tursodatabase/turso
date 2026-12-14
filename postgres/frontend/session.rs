@@ -30,7 +30,7 @@ use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
-use turso_core::{DependentObject, NamespaceId};
+use turso_core::{DependentObject, NamespaceId, NamespaceRef};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
@@ -3199,12 +3199,28 @@ fn drop_relations_commands(
 ) -> Result<Vec<DeferredStatement>> {
     let schema = conn.current_schema();
     let if_exists = if stmt.if_exists { "IF EXISTS " } else { "" };
+    // Core drops tables with DropTable and views and materialized views with
+    // DropView, and names the relation the same way in its refusal.
+    let object = if stmt.kind == "TABLE" {
+        Object::Table
+    } else {
+        Object::View
+    };
     let RelationTargets {
         missing: mut statements,
         found: targets,
-    } = resolve_removal_targets(conn, &stmt.names, |quoted| {
-        format!("DROP {} {if_exists}{quoted}", stmt.kind)
-    });
+        names_found,
+    } = resolve_removal_targets(
+        conn,
+        &stmt.names,
+        |quoted| format!("DROP {} {if_exists}{quoted}", stmt.kind),
+        RemovalPrivilege::Owner(object),
+        if stmt.if_exists {
+            MissingName::Skipped
+        } else {
+            MissingName::Fails
+        },
+    )?;
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
     let dropped = in_drop_order(&schema, &relations, stmt.cascade);
 
@@ -3216,6 +3232,10 @@ fn drop_relations_commands(
         statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
 
+    // PostgreSQL names the relation in its refusal when one name finds a
+    // relation, as when IF EXISTS skips the other names, so that DROP runs as
+    // a DROP of one relation. A relation named twice counts twice.
+    let removes_one = names_found == 1;
     let scope = removal_scope_of(dropped);
 
     Ok(statements
@@ -3226,6 +3246,8 @@ fn drop_relations_commands(
                 CommandContext::Cascade {
                     scope: scope.clone(),
                 }
+            } else if removes_one {
+                CommandContext::Default
             } else {
                 CommandContext::DropSeveral {
                     scope: scope.clone(),
@@ -3243,7 +3265,14 @@ fn truncate_commands(
     let RelationTargets {
         missing: mut statements,
         found: targets,
-    } = resolve_removal_targets(conn, &stmt.names, |quoted| format!("TRUNCATE {quoted}"));
+        ..
+    } = resolve_removal_targets(
+        conn,
+        &stmt.names,
+        |quoted| format!("TRUNCATE {quoted}"),
+        RemovalPrivilege::Truncate,
+        MissingName::Fails,
+    )?;
     let (relations, target_statements): (Vec<Relation>, Vec<String>) = targets.into_iter().unzip();
     statements.extend(target_statements);
     let scope = removal_scope_of(relations);
@@ -3257,6 +3286,25 @@ fn truncate_commands(
             },
         })
         .collect())
+}
+
+/// What a DROP or TRUNCATE needs on each relation that it names.
+#[derive(Clone, Copy)]
+enum RemovalPrivilege {
+    /// The privileges of the owner, for DROP. The constructor names the
+    /// relation in the refusal.
+    Owner(fn(String) -> Object),
+    /// The TRUNCATE privilege.
+    Truncate,
+}
+
+/// What a DROP or TRUNCATE does at a name that finds no relation.
+#[derive(Clone, Copy)]
+enum MissingName {
+    /// The statement fails there.
+    Fails,
+    /// The statement skips the name, as with IF EXISTS.
+    Skipped,
 }
 
 /// The removal scope of a statement that removes `relations` together.
@@ -3281,16 +3329,30 @@ struct RelationTargets {
     missing: Vec<String>,
     /// Each relation found, once, with its SQL, in the order written.
     found: Vec<(Relation, String)>,
+    /// How many names find a relation, counting a relation each time a name
+    /// finds it.
+    names_found: usize,
 }
 
-/// Resolves the names of a DROP or TRUNCATE, in the order written.
+/// Resolves the names of a DROP or TRUNCATE, and checks the privileges as
+/// PostgreSQL checks them while it resolves the names, in the order
+/// written: USAGE on a schema that a name writes, then `needed` on the
+/// relation that the name finds, with core's own check of it. So a missing
+/// privilege on a later relation wins over a dependent of an earlier one,
+/// which the statements of the relations report. A name that finds nothing
+/// ends the checks, because its statement runs first and fails, unless the
+/// statement skips such names.
 fn resolve_removal_targets(
     conn: &Arc<Connection>,
     names: &[Vec<String>],
     sql_for: impl Fn(&str) -> String,
-) -> RelationTargets {
+    needed: RemovalPrivilege,
+    missing_name: MissingName,
+) -> Result<RelationTargets> {
+    let mut checks = !conn.current_role_is_superuser();
     let mut missing = Vec::new();
     let mut found: Vec<(Relation, String)> = Vec::new();
+    let mut names_found = 0;
 
     for name in names {
         let quoted: Vec<String> = name
@@ -3299,14 +3361,52 @@ fn resolve_removal_targets(
             .collect();
         let sql = sql_for(&quoted.join("."));
 
+        if let (true, [schema_name, _]) = (checks, name.as_slice()) {
+            check_schema_usage(conn, schema_name)?;
+        }
+
         match find_relation(conn, name) {
-            Some(relation) if found.iter().any(|(target, _)| *target == relation) => {}
-            Some(relation) => found.push((relation, sql)),
-            None => missing.push(sql),
+            Some(relation) => {
+                names_found += 1;
+
+                if checks {
+                    let namespace = NamespaceRef {
+                        database_id: turso_core::MAIN_DB_ID,
+                        id: relation.0,
+                    };
+
+                    match needed {
+                        RemovalPrivilege::Owner(object) => conn.check_drop_privilege(
+                            namespace,
+                            &relation.1,
+                            object(relation.1.clone()),
+                        )?,
+                        RemovalPrivilege::Truncate => {
+                            conn.check_truncate_privilege(namespace, &relation.1)?
+                        }
+                    }
+                }
+
+                if !found.iter().any(|(target, _)| *target == relation) {
+                    found.push((relation, sql));
+                }
+            }
+            None => {
+                match missing_name {
+                    MissingName::Fails => checks = false,
+                    MissingName::Skipped => {}
+                }
+
+                missing.push(sql);
+            }
         }
     }
 
-    RelationTargets { missing, found }
+    Ok(RelationTargets {
+        missing,
+        found,
+        names_found,
+    })
 }
 
 /// A table or view: its namespace and its name.
