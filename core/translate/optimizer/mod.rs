@@ -3768,7 +3768,7 @@ fn apply_table_access_plan(
                 table_references.joined_tables_mut()[table_idx].op =
                     Operation::Search(Search::Seek {
                         index: Some(index.clone()),
-                        seek_def,
+                        seek_def: Box::new(seek_def),
                     });
             }
             AccessMethodParams::HashJoin {
@@ -4035,14 +4035,14 @@ fn btree_search_operation(
     if index.is_some() {
         return Ok(Operation::Search(Search::Seek {
             index,
-            seek_def: build_seek_def_from_constraints(
+            seek_def: Box::new(build_seek_def_from_constraints(
                 constraints,
                 constraint_refs,
                 iter_dir,
                 where_clause,
                 Some(table_references),
                 Some(resolver),
-            )?,
+            )?),
         }));
     }
     turso_assert_eq!(
@@ -4060,14 +4060,14 @@ fn btree_search_operation(
     }
     Ok(Operation::Search(Search::Seek {
         index: None,
-        seek_def: build_seek_def_from_constraints(
+        seek_def: Box::new(build_seek_def_from_constraints(
             constraints,
             constraint_refs,
             iter_dir,
             where_clause,
             Some(table_references),
             Some(resolver),
-        )?,
+        )?),
     }))
 }
 

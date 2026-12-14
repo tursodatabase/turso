@@ -4324,7 +4324,10 @@ pub enum Search {
     /// A search on a table btree (via `rowid`) or a secondary index search. Uses bytecode instructions like SeekGE, SeekGT etc.
     Seek {
         index: Option<Arc<Index>>,
-        seek_def: SeekDef,
+        /// Boxed, because a seek definition is large and most tables are
+        /// scanned or found by rowid. Inline, it made the operation of each
+        /// table of a plan more than twice as large.
+        seek_def: Box<SeekDef>,
     },
     /// An IN-driven index seek. Iterates an ephemeral B-tree of IN values and
     /// for each value seeks into the real index (or table, if seek by rowid).
