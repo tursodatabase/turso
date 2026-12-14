@@ -88,6 +88,7 @@ later one begins after it.
 1. **At commit** (`gc_chain_at_commit`): each chain that the commit wrote and that
    has at least four versions. Not with passive checkpoints, and not when
    `mvcc_gc_threshold` is -1.
+   A chain is tried again only when its length doubles.
 2. **Incremental** (`gc_incremental` on commit): bounded table + index sweeps.
 3. **Checkpoint write-set** (`gc_checkpointed_*`): stamp then GC keys this
    checkpoint wrote.
