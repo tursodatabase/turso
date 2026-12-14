@@ -1873,15 +1873,19 @@ fn emit_update_insns<'a>(
         }
 
         // Rows that row-level security does not let the role write fail
-        // before the CHECK constraints, as in PostgreSQL.
-        crate::translate::row_security::emit_row_checks(
-            program,
-            &mut t_ctx.resolver,
-            row_checks,
-            &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
-            effective_rowid_reg,
-            layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
-        )?;
+        // before the CHECK constraints, as in PostgreSQL. Most UPDATEs have
+        // no row checks, so the copy of the target table that the checks
+        // read is made only when there are checks.
+        if !row_checks.is_empty() {
+            crate::translate::row_security::emit_row_checks(
+                program,
+                &mut t_ctx.resolver,
+                row_checks,
+                &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
+                effective_rowid_reg,
+                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
+            )?;
+        }
 
         if !btree_table.check_constraints.is_empty() {
             // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
