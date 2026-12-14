@@ -27,6 +27,7 @@ use crate::turso_assert;
 use crate::util::{
     normalize_ident, rewrite_from_clause_expressions, rewrite_select_expressions, single_value_of,
 };
+use crate::vdbe::builder::AbortBehavior;
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, Dialect, QueryMode, Result};
@@ -545,21 +546,11 @@ fn execute_trigger_commands(
     // `resolver` as a parameter rather than capturing the outer binding -
     // see `Resolver::with_database_scope_mut`.
     subprogram_builder.prologue();
-    // Whether any command of the trigger body may raise an ABORT. SQLite
-    // codes a trigger body with the firing statement as its top-level parse,
-    // so the sqlite3MayAbort() calls made for the body set the firing
-    // statement's mayAbort flag (trigger.c codeRowTrigger). A trigger whose
-    // body cannot abort does not make the firing statement use a statement
-    // journal.
-    let mut body_may_abort = false;
     resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
         for command in trigger.commands.iter() {
             if let Some((column, value)) =
                 trigger_assignment(command, resolver.catalog.dialect.as_ref())
             {
-                // As for a SELECT, the builder records the function calls and
-                // RAISE(ABORT) expressions of the value that may abort.
-                subprogram_builder.set_may_abort(false);
                 emit_trigger_assignment(
                     &column,
                     value,
@@ -568,15 +559,9 @@ fn execute_trigger_commands(
                     &mut subprogram_builder,
                     connection,
                 )?;
-                body_may_abort |= subprogram_builder.may_abort();
                 continue;
             }
             let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
-            // The translation of an INSERT, UPDATE or DELETE sets the flag from
-            // its own analysis, or keeps this conservative value. A SELECT
-            // does not set it: it may abort only through the function calls
-            // and RAISE(ABORT) expressions that the builder records itself.
-            subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
             translate_inner(
                 stmt,
                 resolver,
@@ -585,7 +570,6 @@ fn execute_trigger_commands(
                 "trigger subprogram",
                 &BindScope::default(),
             )?;
-            body_may_abort |= subprogram_builder.may_abort();
             if matches!(
                 command,
                 ast::TriggerCmd::Insert { .. }
@@ -598,9 +582,7 @@ fn execute_trigger_commands(
         Ok(())
     })?;
     subprogram_builder.epilogue(resolver.schema());
-    if body_may_abort {
-        program.mark_may_abort();
-    }
+    let abort = subprogram_builder.abort_behavior();
     let built_subprogram =
         build_program(subprogram_builder, connection, true, "trigger subprogram")?;
     emit_trigger_program_call(
@@ -608,6 +590,7 @@ fn execute_trigger_commands(
         resolver,
         &subprogram_ctx,
         built_subprogram,
+        abort,
         ignore_jump_target,
     )?;
     Ok(true)
@@ -755,8 +738,9 @@ pub(crate) fn assigned_column<'a>(
 
 /// Emits the Program instruction that runs a built trigger program, for
 /// [execute_trigger_commands]. It also starts the transactions that the
-/// trigger program needs, and gives the program the registers of the NEW and
-/// OLD columns that it reads.
+/// trigger program needs, gives the program the registers of the NEW and
+/// OLD columns that it reads, and records `abort`, the [AbortBehavior] of the
+/// trigger program, in `program`.
 ///
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [execute_trigger_commands], which is on the recursive path of nested
@@ -767,9 +751,20 @@ fn emit_trigger_program_call(
     resolver: &Resolver,
     subprogram_ctx: &TriggerSubprogramContext,
     built_subprogram: crate::Program,
+    abort: AbortBehavior,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
     let subprogram_prepared = built_subprogram.prepared();
+
+    // SQLite codes a trigger body with the firing statement as its top-level
+    // parse, so the sqlite3MayAbort() calls made for the body set the mayAbort
+    // flag of the firing statement (trigger.c codeRowTrigger). A trigger whose
+    // body cannot abort does not make the firing statement use a statement
+    // journal.
+    match abort {
+        AbortBehavior::CanAbort => program.mark_may_abort(),
+        AbortBehavior::CannotAbort => {}
+    }
 
     // Trigger subprograms do not emit Transaction opcodes, so the parent statement
     // must acquire any attached/temp database transactions the trigger body needs

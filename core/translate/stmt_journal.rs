@@ -20,10 +20,12 @@
 //!   analysis here covers the statement's own constraints; the program
 //!   builder adds function calls, halts that raise an ABORT error (such as
 //!   RAISE(ABORT) or a window frame offset check) and trigger bodies that
-//!   may abort as it emits them (`ProgramBuilder::may_abort`).
+//!   may abort as it emits them (`ProgramBuilder::abort_behavior`).
 //!
-//! Both flags default to `true` (conservative). Each DML translate path calls
-//! into this module to set them to `false` when safe.
+//! `is_multi_write` defaults to `true` (conservative). Each DML translate
+//! path calls into this module to set it to `false` when safe. `may_abort`
+//! starts `false`, and only reports raise it: the analysis here reports each
+//! case that can abort with `ProgramBuilder::mark_may_abort`.
 
 use crate::ast::{ResolveType, TriggerEvent};
 use crate::namespace::NamespaceRef;
@@ -145,7 +147,7 @@ pub(crate) fn constraint_may_abort(
     pk_aborts || idx_aborts || default_aborts
 }
 
-/// Set multi_write / may_abort for INSERT statements.
+/// Set multi_write for INSERT statements, and report may_abort.
 ///
 /// Constraint analysis (any_replace, constraint_may_abort) is computed internally
 /// from the table schema and resolver. The caller provides INSERT-specific flags
@@ -237,10 +239,12 @@ pub(crate) fn set_insert_stmt_journal_flags(
     {
         program.set_multi_write(false);
     }
-    program.set_may_abort(may_abort);
+    if may_abort {
+        program.mark_may_abort();
+    }
 }
 
-/// Set multi_write / may_abort for UPDATE statements.
+/// Set multi_write for UPDATE statements, and report may_abort.
 pub(crate) fn set_update_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &UpdatePlan,
@@ -250,7 +254,10 @@ pub(crate) fn set_update_stmt_journal_flags(
     use crate::alloc::*;
     let target_table = &plan.target_table;
     let Some(btree_table) = target_table.btree() else {
-        return Ok(()); // Virtual table — keep conservative defaults.
+        // The module of a virtual table can fail on each row, as SQLite's
+        // updateVirtualTable() expects when it calls sqlite3MayAbort().
+        program.mark_may_abort();
+        return Ok(());
     };
     let namespace = target_table.namespace;
 
@@ -333,7 +340,9 @@ pub(crate) fn set_update_stmt_journal_flags(
             has_check,
             has_unique,
         );
-    program.set_may_abort(may_abort);
+    if may_abort {
+        program.mark_may_abort();
+    }
     Ok(())
 }
 
@@ -366,7 +375,7 @@ pub(crate) fn update_checks_fks(
     Ok(!parent_fks.is_empty())
 }
 
-/// Set multi_write / may_abort for DELETE statements.
+/// Set multi_write for DELETE statements, and report may_abort.
 pub(super) fn set_delete_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &DeletePlan,
@@ -376,7 +385,10 @@ pub(super) fn set_delete_stmt_journal_flags(
         crate::bail_parse_error!("DELETE should have one target table");
     };
     let Some(btree_table) = target_table.btree() else {
-        return Ok(()); // Virtual table — keep conservative defaults.
+        // The module of a virtual table can fail on each row, as SQLite's
+        // sqlite3DeleteFrom() expects when it calls sqlite3MayAbort().
+        program.mark_may_abort();
+        return Ok(());
     };
     let has_triggers = plan.safety.reasons.contains(&DmlSafetyReason::Trigger);
     let has_fks = plan.checks_fks;
@@ -402,8 +414,8 @@ pub(super) fn set_delete_stmt_journal_flags(
     // only FK violations, a RETURNING expression, or materialized-view
     // maintenance (both evaluated after the row is deleted) can abort. A
     // trigger body that may abort marks the builder itself.
-    if !has_returning && !has_materialized_views && !has_index_method && !has_fks {
-        program.set_may_abort(false);
+    if has_returning || has_materialized_views || has_index_method || has_fks {
+        program.mark_may_abort();
     }
     Ok(())
 }

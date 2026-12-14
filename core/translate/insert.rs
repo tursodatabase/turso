@@ -312,6 +312,9 @@ pub fn translate_insert(
     let fk_enabled = connection.foreign_keys_enabled();
     if let Some(virtual_table) = &table.virtual_table() {
         program.begin_write_on_database(database_id, resolver)?;
+        // The module of a virtual table can fail on each row, as SQLite's
+        // sqlite3Insert() expects when it calls sqlite3MayAbort().
+        program.mark_may_abort();
         translate_virtual_table_insert(
             program,
             resolver,

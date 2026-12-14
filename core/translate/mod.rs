@@ -165,6 +165,9 @@ pub fn translate(
     match stmt {
         // There can be no nesting with pragma, so lift it up here
         ast::Stmt::Pragma { name, body } => {
+            // No analysis finds whether a PRAGMA can abort, so it reports
+            // that it can. A PRAGMA that writes then uses a statement journal.
+            program.mark_may_abort();
             pragma::translate_pragma(
                 &resolver,
                 &name,
@@ -841,6 +844,10 @@ fn translate_other_statement(
     input: &str,
     stored_names: StoredNames,
 ) -> Result<()> {
+    // No analysis finds whether these statements can abort, so each one
+    // reports that it can. A statement that writes then uses a statement
+    // journal.
+    program.mark_may_abort();
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
             translate_alter_table(alter, resolver, program, connection, input)?;

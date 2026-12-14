@@ -385,12 +385,11 @@ pub struct ProgramBuilder {
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
-    /// True once any `Insn::Function` or `Insn::TypeConversion` has been
-    /// emitted. See [`Self::may_abort`].
-    emitted_function_call: bool,
-    /// True once code that may raise an ABORT was emitted. See
-    /// [`Self::mark_may_abort`].
-    emitted_abort: bool,
+    /// True once code of this program reported that it can raise an error
+    /// that undoes the statement (ABORT). Only [Self::emit_insn] and
+    /// [Self::mark_may_abort] set it, and nothing clears it. See
+    /// [Self::abort_behavior].
+    may_abort: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -444,7 +443,6 @@ pub struct ProgramBuilderFlags(u16);
 impl ProgramBuilderFlags {
     const ROLLBACK: u16 = 1 << 0;
     const IS_MULTI_WRITE: u16 = 1 << 1;
-    const MAY_ABORT: u16 = 1 << 2;
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
     const HAS_STATEMENT_CONFLICT: u16 = 1 << 5;
@@ -461,11 +459,8 @@ impl ProgramBuilderFlags {
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
         new.set_is_multi_write(true);
-        new.set_may_abort(true);
         new.set_readonly(true);
         new.set_is_subprogram(is_subprogram);
-        new.set_is_multi_write(true);
-        new.set_may_abort(true);
         new
     }
 
@@ -504,18 +499,6 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_is_multi_write(&mut self, v: bool) {
         self.set(Self::IS_MULTI_WRITE, v)
-    }
-
-    #[inline]
-    /// Mirrors SQLite's mayAbort: true if the statement may throw an ABORT exception.
-    /// This flag is used in combination with is_multi_write to determine if statement subjournaling is required.
-    /// Defaults to true for safety; specific translate paths (e.g., INSERT with no constraints) set false.
-    pub const fn may_abort(self) -> bool {
-        self.get(Self::MAY_ABORT)
-    }
-    #[inline]
-    pub const fn set_may_abort(&mut self, v: bool) {
-        self.set(Self::MAY_ABORT, v)
     }
 
     #[inline]
@@ -661,6 +644,16 @@ impl ProgramBuilderFlags {
     pub const fn set_skip_expression_index_values(&mut self, value: bool) {
         self.set(Self::SKIP_EXPRESSION_INDEX_VALUES, value)
     }
+}
+
+/// Whether compiled code can raise an error that undoes its statement (ABORT).
+#[must_use]
+pub(crate) enum AbortBehavior {
+    /// No instruction of the code can raise ABORT.
+    CannotAbort,
+    /// An instruction of the code can raise ABORT. A statement that writes
+    /// more than one row then needs a statement journal.
+    CanAbort,
 }
 
 /// Whether a program can read the indexes of a table while the DELETE that
@@ -1012,8 +1005,7 @@ impl ProgramBuilder {
             mode: BuilderQueryMode::new(query_mode),
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
-            emitted_function_call: false,
-            emitted_abort: false,
+            may_abort: false,
             trigger,
             resolve_type: ResolveType::Abort,
             trigger_conflict_override: None,
@@ -1217,31 +1209,26 @@ impl ProgramBuilder {
         self.flags.set_is_multi_write(is_multi_write);
     }
 
-    /// Mark that this statement may throw an ABORT exception (mirrors SQLite's sqlite3MayAbort).
-    pub const fn set_may_abort(&mut self, may_abort: bool) {
-        self.flags.set_may_abort(may_abort);
+    /// Whether code of this program can raise ABORT, as the code reported
+    /// it so far. A subprogram gives it at its end, and the call that runs
+    /// the subprogram records it in the calling program.
+    pub(crate) const fn abort_behavior(&self) -> AbortBehavior {
+        if self.may_abort {
+            AbortBehavior::CanAbort
+        } else {
+            AbortBehavior::CannotAbort
+        }
     }
 
-    /// True if this statement may throw an ABORT exception. Combines the
-    /// translate paths' constraint analysis with emission taint: any emitted
-    /// function call can raise at runtime, like SQLite's
-    /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(), and so can the code
-    /// that [`Self::mark_may_abort`] records. The taint is a separate
-    /// monotonic bit (not folded into the flag) because the analysis assigns
-    /// the flag mid-translation and would clobber it.
-    pub const fn may_abort(&self) -> bool {
-        self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
-    }
-
-    /// Record that code emitted into this program may raise an ABORT: a call
-    /// to a trigger subprogram whose body may abort, or a function such as
-    /// `nextval()` that compiles to custom bytecode instead of `Insn::Function`.
-    /// `emit_insn` records the halts that raise an error by itself (see
-    /// [`Self::halt_may_abort`]). Mirrors the sqlite3MayAbort() calls that
-    /// SQLite makes while it codes these, which set the flag on the top-level
-    /// statement.
+    /// Records that code in this program can raise ABORT, for code that is
+    /// not one instruction that records it itself in [Self::emit_insn]: a
+    /// case that the analysis of a statement finds, a statement that has no
+    /// such analysis, a function such as `nextval()` that compiles to its own
+    /// instructions instead of `Insn::Function`, or a call to a subprogram
+    /// that can abort. Nothing can undo it. Mirrors SQLite's sqlite3MayAbort(),
+    /// which sets the flag on the top-level statement.
     pub const fn mark_may_abort(&mut self) {
-        self.emitted_abort = true;
+        self.may_abort = true;
     }
 
     pub const fn capture_data_changes_info(&self) -> &Option<CaptureDataChangesInfo> {
@@ -1673,10 +1660,11 @@ impl ProgramBuilder {
             .set_readonly(self.flags.readonly() & insn.is_readonly());
         self.flags
             .set_reads_database_file(self.flags.reads_database_file() | insn.reads_database_file());
-        // Any function can raise at runtime, and so can the conversion of a
-        // type; see Self::may_abort.
+        // Any function can raise an error at runtime, and so can the
+        // conversion of a type, like SQLite's sqlite3VdbeAddFunctionCall(),
+        // which calls sqlite3MayAbort().
         if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
-            self.emitted_function_call = true;
+            self.may_abort = true;
         }
         if let Insn::Halt {
             err_code, on_error, ..
@@ -1686,10 +1674,10 @@ impl ProgramBuilder {
         } = &insn
         {
             if self.halt_may_abort(*err_code, *on_error) {
-                self.emitted_abort = true;
+                self.may_abort = true;
             }
         } else if matches!(insn, Insn::FkRestrict { .. }) {
-            self.emitted_abort = true;
+            self.may_abort = true;
         }
         if let Insn::Column {
             cursor_id,
@@ -2998,11 +2986,12 @@ impl ProgramBuilder {
         // Mirrors SQLite's: usesStmtJournal = isMultiWrite && mayAbort
         // Statement journals are only needed when a statement writes multiple rows AND could
         // abort midway (e.g. constraint violation). Single-row writes are atomic and don't
-        // need statement-level rollback. Both flags default to true; specific translate paths
-        // (e.g., single-row INSERT) set is_multi_write=false to opt out.
+        // need statement-level rollback. is_multi_write defaults to true; specific translate
+        // paths (e.g., single-row INSERT) set it to false to opt out. may_abort starts false;
+        // the code that can abort reports it (see Self::mark_may_abort).
         let needs_stmt_subtransactions = matches!(self.txn_mode, TransactionMode::Write)
             && self.flags.is_multi_write()
-            && self.may_abort();
+            && self.may_abort;
 
         let prepared = PreparedProgram {
             max_registers: self.next_free_register,
