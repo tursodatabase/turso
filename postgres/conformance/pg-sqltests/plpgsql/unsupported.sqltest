@@ -7,6 +7,10 @@
 # answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
 # fails with "gap fixed". Then delete only `@compat-gap` and the
 # `expect @tursopg` block, and keep the test.
+#
+# The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
+# the message. A change that adds part of PL/pgSQL must refuse the other parts
+# with 0A000. Then the gap tests of the other parts stay known gaps.
 
 @database :memory:
 
@@ -31,7 +35,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-loop"
@@ -54,7 +57,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-loop"
@@ -80,7 +82,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Other PL/pgSQL statements
@@ -106,7 +107,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-execute"
@@ -127,7 +127,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-cursor"
@@ -158,7 +157,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-get-diagnostics"
@@ -183,7 +181,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-assert"
@@ -203,7 +200,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # tursopg refuses the levels below EXCEPTION until its server can send
@@ -225,7 +221,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-raise"
@@ -245,7 +240,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Kinds of triggers
@@ -268,7 +262,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Without FOR EACH, a trigger fires once for each statement.
@@ -290,7 +283,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-transition-table"
@@ -311,7 +303,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-truncate"
@@ -332,7 +323,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-events"
@@ -353,7 +343,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # A trigger name is unique for each table in PostgreSQL. tursopg keeps the
@@ -378,7 +367,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-instead-of"
@@ -399,7 +387,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    CREATE VIEW is not supported
 }
 
 # An AFTER trigger that inserts into its own table fires again for the new row.
@@ -424,7 +411,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-constraint-trigger"
@@ -446,7 +432,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Statements that change a trigger
@@ -469,7 +454,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:alter-table"
@@ -489,5 +473,4 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }

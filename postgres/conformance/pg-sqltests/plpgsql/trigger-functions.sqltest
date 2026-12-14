@@ -6,6 +6,10 @@
 # `expect @tursopg` block is the current answer of tursopg. When tursopg gives
 # the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
 # only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+#
+# The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
+# the message. A change that adds part of PL/pgSQL must refuse the other parts
+# with 0A000. Then the gap tests of the other parts stay known gaps.
 
 @database :memory:
 
@@ -19,7 +23,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -32,7 +35,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -46,7 +48,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -60,7 +61,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -74,7 +74,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # A function cannot be replaced by one of another return type.
@@ -89,7 +88,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Compile errors. PostgreSQL compiles the body when CREATE FUNCTION runs.
@@ -104,7 +102,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -117,7 +114,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -130,7 +126,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -143,7 +138,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -156,13 +150,13 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # PostgreSQL runs a trigger function only as a trigger, so the call fails.
 # tursopg refuses CREATE FUNCTION before the call, with the same SQLSTATE.
 # The gap lints compare only the SQLSTATE of an error, so this test has no
-# `@compat-gap`.
+# `@compat-gap`. Its `expect @tursopg` block keeps the message, so the change
+# that adds CREATE FUNCTION must update this test.
 test call-trigger-function {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     SELECT f();

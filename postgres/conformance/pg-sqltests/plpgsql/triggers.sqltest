@@ -7,6 +7,10 @@
 # `expect @tursopg` block is the current answer of tursopg. When tursopg gives
 # the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
 # only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+#
+# The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
+# the message. A change that adds part of PL/pgSQL must refuse the other parts
+# with 0A000. Then the gap tests of the other parts stay known gaps.
 
 @database :memory:
 
@@ -26,7 +30,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-return"
@@ -42,7 +45,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-return"
@@ -59,7 +61,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-return"
@@ -76,7 +77,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # The update writes the row that the function returns: here, the old row.
@@ -95,7 +95,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-return"
@@ -112,7 +111,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:plpgsql-return"
@@ -130,7 +128,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # PostgreSQL finds the missing RETURN when the function runs, not when
@@ -148,7 +145,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # A statement that changes no row does not run the function.
@@ -165,7 +161,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # CREATE TRIGGER
@@ -183,7 +178,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-trigger"
@@ -202,7 +196,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-trigger"
@@ -219,7 +212,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-trigger"
@@ -234,7 +226,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    CREATE TRIGGER is not supported
 }
 
 @compat-gap "syntax:create-trigger"
@@ -248,7 +239,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-trigger"
@@ -264,7 +254,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-trigger"
@@ -280,7 +269,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    CREATE VIEW is not supported
 }
 
 @compat-gap "syntax:create-trigger"
@@ -298,7 +286,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # DROP TRIGGER
@@ -317,7 +304,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:drop-trigger"
@@ -334,7 +320,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:drop-trigger"
@@ -348,7 +333,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    DROP TRIGGER is not supported
 }
 
 # UPDATE OF
@@ -369,7 +353,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-update-of"
@@ -384,7 +367,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # WHEN
@@ -403,7 +385,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-when"
@@ -422,7 +403,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-when"
@@ -437,7 +417,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-when"
@@ -452,7 +431,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-when"
@@ -467,7 +445,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-when"
@@ -482,12 +459,13 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # PostgreSQL refuses a subquery in the WHEN condition. tursopg refuses CREATE
 # FUNCTION before it, with the same SQLSTATE. The gap lints compare only the
-# SQLSTATE of an error, so this test has no `@compat-gap`.
+# SQLSTATE of an error, so this test has no `@compat-gap`. Its
+# `expect @tursopg` block keeps the message, so the change that adds CREATE
+# FUNCTION must update this test.
 test when-condition-with-subquery {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -518,7 +496,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-after-row"
@@ -541,7 +518,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # An error in an AFTER trigger undoes the whole statement.
@@ -559,7 +535,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:trigger-after-row"
@@ -584,7 +559,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Other DDL and triggers
@@ -602,7 +576,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:drop-function"
@@ -619,7 +592,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -637,7 +609,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:drop-table"
@@ -657,7 +628,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:alter-table"
@@ -674,7 +644,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:alter-table"
@@ -693,7 +662,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:alter-table"
@@ -709,7 +677,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 @compat-gap "syntax:alter-table"
@@ -725,5 +692,4 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }

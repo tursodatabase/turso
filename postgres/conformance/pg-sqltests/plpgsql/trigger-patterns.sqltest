@@ -6,6 +6,10 @@
 # `expect @tursopg` block is the current answer of tursopg. When tursopg gives
 # the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
 # only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+#
+# The `expect @tursopg` block of a gap test gives only the SQLSTATE 0A000, not
+# the message. A change that adds part of PL/pgSQL must refuse the other parts
+# with 0A000. Then the gap tests of the other parts stay known gaps.
 
 @database :memory:
 
@@ -32,7 +36,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Keep the time of the last change of each row.
@@ -54,7 +57,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Change updated_at only when an UPDATE changes a value. The second UPDATE
@@ -80,7 +82,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Store each email address in lowercase, so that a search for the lowercase
@@ -102,7 +103,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Keep the creation time when an UPDATE tries to change it.
@@ -124,7 +124,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Refuse to delete rows that other records must keep.
@@ -145,7 +144,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Refuse a row that breaks a rule, with the SQLSTATE of a CHECK constraint.
@@ -169,7 +167,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # One function sets the timestamps for INSERT and for UPDATE. Schemas often
@@ -199,7 +196,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Record each change of status in a history table. The WHEN condition skips
@@ -227,7 +223,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Copy the price of the product into the order item. A later change of the
@@ -253,7 +248,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Refuse an order with more than 10 items. The AFTER triggers run after the
@@ -278,7 +272,6 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Write a row to an audit log for each change. Schemas often use one AFTER
@@ -313,7 +306,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Keep the number of comments in the row of each post.
@@ -343,7 +335,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Make a profile row for each new user.
@@ -366,7 +357,6 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
 
 # Mark a row as deleted, and keep it.
@@ -389,5 +379,4 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
 }
