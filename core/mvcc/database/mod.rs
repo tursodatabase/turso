@@ -7094,6 +7094,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // lookup finds the transaction after the remove above, and only the
             // connection of the transaction reads its write set.
             drop(tx.write_set.lock().take());
+            // For the same reason, free the room of the savepoint stack now. Each
+            // savepoint keeps a copy of the database header, so the room for the
+            // savepoints of a statement is about 1 KiB.
+            drop(std::mem::take(&mut *tx.savepoint_stack.write()));
             if held_checkpoint_read {
                 self.blocking_checkpoint_lock.unlock();
             }
