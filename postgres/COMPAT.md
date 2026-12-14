@@ -127,6 +127,23 @@ and the predicate in a form that only tursopg reads, and
 `pg_get_expr(indexprs, indrelid)` and `pg_get_expr(indpred, indrelid)` print
 them. `ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
 `pg_attribute`, and `indkey` follows them.
+`pg_attribute` is a stored table with one row for each column of each table,
+index and sequence. The statement that creates, changes or drops a relation
+writes the rows in its transaction. The table also shows the 3,161 rows of
+the columns of PostgreSQL 18's system catalogs, their indexes and the system
+views, which come from the running binary. These rows include the system
+columns such as `ctid` and `xmin`, with negative numbers, which no relation of
+tursopg has. `pg_constraint`, `pg_database` and `pg_proc` do not have all the
+columns that their rows in `pg_attribute` list. `attlen`, `attbyval`,
+`attalign` and `attcollation` of a column of a user relation hold -1, true,
+`i` and 0 for each type. `ALTER TABLE ... DROP COLUMN` deletes the row of the
+column and gives the later columns new numbers, where PostgreSQL keeps the row
+and sets `attisdropped`. An index with the same column in two keys names the
+second attribute `a1`, as PostgreSQL does. When a database is opened, the
+columns of each table are compared with its rows, and a difference is reported
+as corruption. `ALTER TABLE ... ALTER COLUMN` in the syntax of the engine, on a
+connection that does not use the PostgreSQL dialect, fails with SQLSTATE 0A000
+for a table with a row in `pg_class`.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
 comments that `COMMENT ON` stored. The built-in comments come from the running
 binary and are not stored in the database file, so a newer binary shows its own

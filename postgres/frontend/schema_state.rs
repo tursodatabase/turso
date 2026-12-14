@@ -13,6 +13,7 @@ use turso_core::{
     MAIN_DB_ID,
 };
 
+use crate::attributes;
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
 use crate::function_catalog::{self, FunctionCatalog};
@@ -53,6 +54,9 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
+    /// The rows of `pg_attribute`, None when the database has no such
+    /// table.
+    attributes: Option<Vec<Vec<Value>>>,
     roles: RoleCatalog,
     functions: FunctionCatalog,
     namespace_acls: NamespaceAcls,
@@ -70,6 +74,8 @@ enum Table {
     Classes,
     /// `pg_index`, for the table of each index.
     Indexes,
+    /// `pg_attribute`, for the check of the columns of each table.
+    Attributes,
     Roles,
     Memberships,
     Functions,
@@ -77,9 +83,10 @@ enum Table {
 }
 
 impl Table {
-    const ALL: [Table; 6] = [
+    const ALL: [Table; 7] = [
         Table::Classes,
         Table::Indexes,
+        Table::Attributes,
         Table::Roles,
         Table::Memberships,
         Table::Functions,
@@ -92,6 +99,7 @@ impl Table {
         Ok(match self {
             Table::Classes => classes::schema_state_query(schema)?,
             Table::Indexes => indexes::schema_state_query(schema),
+            Table::Attributes => attributes::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
@@ -134,6 +142,7 @@ impl LoadStep for SchemaStateRows {
         match table {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
             Table::Indexes => self.classes.set_index_tables(rows)?,
+            Table::Attributes => self.attributes = Some(rows.clone()),
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,
@@ -148,6 +157,10 @@ impl LoadStep for SchemaStateRows {
 impl SchemaStateRows {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
         let classes = std::mem::take(&mut self.classes).complete(load.schema())?;
+        // A database without the stored table has no rows to check.
+        if let Some(rows) = self.attributes.take() {
+            attributes::check_table_columns(load.schema(), &classes, &rows)?;
+        }
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(classes),
             roles: Arc::new(std::mem::take(&mut self.roles)),
