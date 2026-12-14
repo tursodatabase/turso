@@ -235,7 +235,7 @@ impl EmitGroupBy {
             return_reg: reg_subrtn_acc_clear_return_offset,
         });
 
-        t_ctx.meta_group_by = Some(GroupByMetadata {
+        t_ctx.meta_group_by = Some(Box::new(GroupByMetadata {
             row_source,
             labels: GroupByLabels {
                 label_subrtn_acc_output,
@@ -257,7 +257,7 @@ impl EmitGroupBy {
                 reg_subrtn_acc_clear_return_offset,
                 reg_group_by_source_cols_start,
             },
-        });
+        }));
         Ok(())
     }
 }
@@ -702,7 +702,7 @@ pub fn group_by_process_single_group(
         ..
     } = t_ctx
         .meta_group_by
-        .as_ref()
+        .as_deref()
         .expect("group by metadata not found");
     program.preassign_label_to_next_insn(labels.label_sort_loop_start);
     let groups_start_reg = match &row_source {
@@ -1019,7 +1019,7 @@ pub fn group_by_agg_phase(
 ) -> Result<()> {
     let GroupByMetadata {
         labels, row_source, ..
-    } = t_ctx.meta_group_by.as_mut().unwrap();
+    } = t_ctx.meta_group_by.as_deref_mut().unwrap();
     let group_by = plan.group_by.as_ref().unwrap();
 
     let label_sort_loop_start = labels.label_sort_loop_start;
@@ -1056,7 +1056,7 @@ pub fn group_by_emit_row_phase<'a>(
         labels, registers, ..
     } = t_ctx
         .meta_group_by
-        .as_ref()
+        .as_deref()
         .expect("group by metadata not found");
     program.add_comment(program.offset(), "emit row for final group");
     program.emit_insn(Insn::Gosub {

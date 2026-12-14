@@ -1114,8 +1114,9 @@ pub struct TranslateCtx<'a> {
     pub reg_offset: Option<usize>,
     // The register holding the limit+offset value, if any.
     pub reg_limit_offset_sum: Option<usize>,
-    // metadata for the group by operator
-    pub meta_group_by: Option<GroupByMetadata>,
+    // metadata for the group by operator. It is boxed because most queries
+    // have no GROUP BY, and inline it makes each context 168 bytes larger.
+    pub(super) meta_group_by: Option<Box<GroupByMetadata>>,
     // metadata for the order by operator
     pub meta_sort: Option<SortMetadata>,
     /// Match state for each JOIN that keeps unmatched left rows.
