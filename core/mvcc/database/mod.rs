@@ -55,6 +55,7 @@ use crate::{turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
+use smallvec::SmallVec;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap as StdHashMap};
 use std::fmt::Debug;
@@ -157,7 +158,6 @@ impl<A: ConcurrentAllocator> RowVersionAllocator for A {
 pub type RowVersionChain<A = TursoAllocator> = <A as RowVersionAllocator>::RowVersionChain;
 pub type RowVersions<A = TursoAllocator> = Arc<RwLock<RowVersionChain<A>>>;
 type TableRowEntry<'a, A = TursoAllocator> = Entry<'a, RowID, RowVersions<A>, BasicComparator, A>;
-type TxEntry<'a, A = TursoAllocator> = Entry<'a, TxID, Transaction<A>, BasicComparator, A>;
 type IndexRowEntry<'a, A = TursoAllocator> =
     Entry<'a, Arc<SortableIndexKey>, RowVersions<A>, BasicComparator, A>;
 type IndexRowsEntry<'a, A = TursoAllocator> =
@@ -1305,7 +1305,7 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     commit_dep_set: Mutex<HashSet<TxID>>,
     /// True when this transaction holds `blocking_checkpoint_lock` in read mode
     /// (truncate / flag-off path only). Passive `begin_tx` does not pin the lock.
-    holds_blocking_checkpoint_read: AtomicBool,
+    holds_blocking_checkpoint_read: bool,
     /// This transaction's frozen WAL read mark `(checkpoint_seq, max_frame)`, captured when it
     /// pinned its read transaction at begin. A checkpoint-materialized B-tree is physically
     /// reachable by this transaction only if `materialized_at <= read_mark` — i.e. the
@@ -1318,12 +1318,12 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The portable logical-change setting of the connection when this transaction
     /// began.
     portable_logical_changes: bool,
-    /// The write counter and the abort flag. The cursors of the transaction keep a clone.
-    shared: Arc<TxSharedState>,
+    pub(crate) shared: TxSharedState,
+    /// True after the transaction left `MvStore::txs`.
+    removed: AtomicBool,
 }
 
-/// The state of a transaction that its cursors read. It is in one `Arc`, so that a cursor
-/// keeps it and reads it without a lookup of the transaction.
+/// The state of a transaction that its cursors read.
 #[derive(Debug)]
 pub(crate) struct TxSharedState {
     /// Incremented after each write of this transaction to a version chain, and after
@@ -1353,6 +1353,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         header: DatabaseHeader,
         read_mark: WalPos,
         portable_logical_changes: bool,
+        holds_blocking_checkpoint_read: bool,
     ) -> Transaction<A> {
         Transaction {
             state: TransactionState::Active.into(),
@@ -1368,9 +1369,18 @@ impl<A: RowVersionAllocator> Transaction<A> {
             log_appended: AtomicBool::new(false),
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
-            holds_blocking_checkpoint_read: AtomicBool::new(false),
-            shared: Arc::new(TxSharedState::new()),
+            holds_blocking_checkpoint_read,
+            shared: TxSharedState::new(),
             created_table_ids: Mutex::new(Vec::new()),
+            removed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn read_snapshot(&self) -> MvccReadSnapshot {
+        MvccReadSnapshot {
+            tx_id: self.tx_id,
+            begin_ts: self.begin_ts,
+            read_mark: self.read_mark,
         }
     }
 
@@ -1968,11 +1978,9 @@ pub struct CommitStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = Turs
     yield_instance_id: u64,
     did_commit_schema_change: bool,
     tx_id: TxID,
-    /// This transaction's entry in `mvcc_store.txs`, taken once in `new` so the
-    /// commit states read the transaction without searching the map. The
-    /// `'static` lifetime is not real; see the SAFETY comment in `new`. Keep
-    /// this field before `mvcc_store`, and never change it after `new`.
-    tx_entry: Option<TxEntry<'static, A>>,
+    /// This transaction, taken once from `mvcc_store.txs` in `new` so that the commit
+    /// states read it without a search of the map.
+    tx: Option<Arc<Transaction<A>>>,
     mvcc_store: Arc<MvStore<Clock, A>>,
     connection: Arc<Connection>,
     /// Database index this commit is for (`MAIN_DB_ID` or an attached-db id).
@@ -2082,23 +2090,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 schema_did_change: true
             }
         );
-        // SAFETY: only the lifetime changes. The entry really borrows
-        // `mvcc_store.txs`, and the compiler no longer checks that. It stays
-        // valid because:
-        // - `self.mvcc_store` keeps the store alive, and `tx_entry` is declared
-        //   before it, so it is dropped first. The order matters: dropping the
-        //   last reference to a node reads `txs` to free it. `txs` is private
-        //   and set only when the store is built, so it is never replaced.
-        // - The entry holds a reference count on the node, so `value()` stays
-        //   readable after the commit removes the transaction from `txs`.
-        // - `tx_entry` never changes after this point. `committing_tx` depends
-        //   on that, because its references are tied to the step's store
-        //   borrow, not to `self`. Dropping or replacing `tx_entry` while such
-        //   a reference is alive, or cloning the entry into something that
-        //   outlives `self`, is a use-after-free the compiler will not catch.
-        let tx_entry = mvcc_store.txs.get(&tx_id).map(|entry| unsafe {
-            std::mem::transmute::<TxEntry<'_, A>, TxEntry<'static, A>>(entry)
-        });
+        let tx = mvcc_store.txs.get(&tx_id).map(|entry| entry.0);
         connection
             .n_active_mvcc_commits
             .fetch_add(1, Ordering::SeqCst);
@@ -2111,7 +2103,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 yield_instance_id: connection.next_yield_instance_id(),
                 did_commit_schema_change: schema_did_change_from_tx,
                 tx_id,
-                tx_entry,
+                tx,
                 mvcc_store,
                 connection,
                 db_id,
@@ -2127,18 +2119,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         ))
     }
 
-    /// The committing transaction, or `None` if it is not (or no longer) in
-    /// `txs`. The reference is tied to `mvcc_store`, not `self`, so a step can
-    /// assign `self.state` while holding it. That is sound only because
-    /// `tx_entry` never changes after `new`.
-    fn committing_tx<'m>(
-        &self,
-        _mvcc_store: &'m Arc<MvStore<Clock, A>>,
-    ) -> Option<&'m Transaction<A>> {
-        self.tx_entry
+    /// The committing transaction, or `None` if it is not (or no longer) in `txs`.
+    fn committing_tx(&self) -> Option<Arc<Transaction<A>>> {
+        self.tx
             .as_ref()
-            .filter(|entry| !entry.is_removed())
-            .map(|entry| entry.value())
+            .filter(|tx| !tx.removed.load(Ordering::Acquire))
+            .cloned()
     }
 
     fn release_group_claim(&mut self) {
@@ -2268,7 +2254,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             }
         }
         if owner_tx == self.tx_id {
-            if let Some(tx) = self.committing_tx(mvcc_store) {
+            if let Some(tx) = self.committing_tx() {
                 tx.log_appended.store(true, Ordering::Release);
             }
         } else if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
@@ -2677,7 +2663,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
 
         let tx_id = self.tx_id;
-        let tx = self.committing_tx(mvcc_store).ok_or_else(|| {
+        let tx = self.committing_tx().ok_or_else(|| {
             LimboError::NoSuchTransactionID(format!(
                 "tx id {tx_id} not found in step_build_logical_record"
             ))
@@ -3357,17 +3343,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
     /// references resolve via `txs[tx_id]` for visibility/conflict checks.
     #[spec(
         ensures: |out| !matches!(out, Ok(TransitionResult::Continue))
-            || !mvcc_store.store_has_txid_ref(
+            || !self.mvcc_store.store_has_txid_ref(
                 self.tx_id,
-                &mvcc_store.spec_write_set_chains(self.tx_id),
+                &self.mvcc_store.spec_write_set_chains(self.tx_id),
             ),
     )]
-    fn step_rewrite_live_versions(
-        &mut self,
-        mvcc_store: &Arc<MvStore<Clock, A>>,
-    ) -> Result<TransitionResult<()>> {
+    fn step_rewrite_live_versions(&mut self) -> Result<TransitionResult<()>> {
         let tx_id = self.tx_id;
-        let tx = self.committing_tx(mvcc_store).ok_or_else(|| {
+        let tx = self.committing_tx().ok_or_else(|| {
             LimboError::NoSuchTransactionID(format!(
                 "tx id {tx_id} not found in step_build_logical_record"
             ))
@@ -3429,9 +3412,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
         tracing::trace!("step(state={:?})", self.state);
         match &self.state {
             CommitState::Initial => {
-                let tx = self
-                    .committing_tx(mvcc_store)
-                    .ok_or(LimboError::TxTerminated)?;
+                let tx = self.committing_tx().ok_or(LimboError::TxTerminated)?;
                 match tx.state.load() {
                     TransactionState::Terminated => {
                         return Err(LimboError::TxTerminated);
@@ -3643,7 +3624,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     if mvcc_store.is_exclusive_tx(&self.tx_id) {
                         mvcc_store.release_exclusive_tx(&self.tx_id);
                     }
-                    mvcc_store.unlock_commit_lock_if_held(tx);
+                    mvcc_store.unlock_commit_lock_if_held(&tx);
                     mvcc_store.finish_committed_tx(self.tx_id, &self.connection, self.db_id);
                     inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
                     self.finalize(mvcc_store)?;
@@ -3656,15 +3637,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
             CommitState::Commit { end_ts } => {
                 // Check for rowid conflicts before committing (pure optimistic, first-committer-wins)
                 // Ref: Hekaton paper Section 3.2 - validation uses end_ts comparison
-                let tx = self
-                    .committing_tx(mvcc_store)
-                    .ok_or(LimboError::TxTerminated)?;
+                let tx = self.committing_tx().ok_or(LimboError::TxTerminated)?;
 
                 for (id, _chain) in tx.write_set.lock().iter() {
                     if id.row_id.is_int_key() {
-                        self.check_rowid_for_conflicts(id, *end_ts, tx, mvcc_store)?;
+                        self.check_rowid_for_conflicts(id, *end_ts, &tx, mvcc_store)?;
                     } else {
-                        self.check_index_for_conflicts(id, *end_ts, tx, mvcc_store)?;
+                        self.check_index_for_conflicts(id, *end_ts, &tx, mvcc_store)?;
                     }
                 }
 
@@ -3678,9 +3657,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
             }
             CommitState::WaitForDependencies { end_ts } => {
                 let end_ts = *end_ts;
-                let tx = self
-                    .committing_tx(mvcc_store)
-                    .ok_or(LimboError::TxTerminated)?;
+                let tx = self.committing_tx().ok_or(LimboError::TxTerminated)?;
 
                 // Eagarly check for abort_now
                 if tx.shared.abort_now.load(Ordering::Acquire) {
@@ -3768,7 +3745,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 if !is_exclusive {
                     // logical log needs to be serialized.
                     let tx = self
-                        .committing_tx(mvcc_store)
+                        .committing_tx()
                         .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
                     let locked = self.commit_coordinator.pager_commit_lock.write();
                     if !locked {
@@ -3918,8 +3895,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
             CommitState::GroupPrefixSynced { end_ts, ticket } => {
                 self.commit_coordinator
                     .mark_durable(self.commit_coordinator.written_through());
-                if let Some(tx) = self.committing_tx(mvcc_store) {
-                    mvcc_store.unlock_commit_lock_if_held(tx);
+                if let Some(tx) = self.committing_tx() {
+                    mvcc_store.unlock_commit_lock_if_held(&tx);
                 } else {
                     self.commit_coordinator.unlock_pager_commit_lock();
                 }
@@ -3931,7 +3908,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
             }
             CommitState::EndCommitLogicalLog { end_ts } => {
                 let tx_unlocked = self
-                    .committing_tx(mvcc_store)
+                    .committing_tx()
                     .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
                 if self.group_batch.take().is_some() {
                     self.commit_coordinator
@@ -3986,7 +3963,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // publish the transaction's effects to readers before its fate is
                 // decided, which breaks rollback of abandoned commits.
                 let tx_unlocked = self
-                    .committing_tx(mvcc_store)
+                    .committing_tx()
                     .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
                 tx_unlocked
                     .state
@@ -4003,24 +3980,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
             }
             // Chunked: yields every MVCC_COMMIT_BATCH_SIZE rowids. Same
             // helper-dispatch reason as BuildLogRecord above.
-            CommitState::RewriteLiveVersions(_) => self.step_rewrite_live_versions(mvcc_store),
+            CommitState::RewriteLiveVersions(_) => self.step_rewrite_live_versions(),
             CommitState::FinalizeCommit { end_ts } => {
                 let tx_unlocked = self
-                    .committing_tx(mvcc_store)
+                    .committing_tx()
                     .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
 
                 // Hekaton Section 3.3: "The transaction then processes all outgoing
                 // commit dependencies listed in its CommitDepSet. If it committed, it
                 // decrements the target transaction's CommitDepCounter."
                 // IOW since this txn committed, let's signal waiting transactions.
-                mvcc_store.notify_committed_dependents(tx_unlocked);
+                mvcc_store.notify_committed_dependents(&tx_unlocked);
 
                 let appended_to_log = self.wrote_logical_log;
-                mvcc_store.unlock_commit_lock_if_held(tx_unlocked);
+                mvcc_store.unlock_commit_lock_if_held(&tx_unlocked);
 
                 inject_transition_yield!(self, CommitYieldPoint::BeforeGlobalHeaderUpdate);
 
-                mvcc_store.publish_committed_tx(tx_unlocked, *end_ts);
+                mvcc_store.publish_committed_tx(&tx_unlocked, *end_ts);
                 if self.did_commit_schema_change {
                     mvcc_store
                         .last_committed_schema_change_ts
@@ -4740,6 +4717,156 @@ pub struct GcDebugSnapshot {
     pub backfill_floor: WalPos,
 }
 
+/// The number of shards of a map that has transaction ids as keys. The ids come from a
+/// counter, so their low bits spread the transactions evenly.
+const TX_SHARDS: usize = 64;
+
+fn tx_shard_index(tx_id: TxID) -> usize {
+    tx_id as usize % TX_SHARDS
+}
+
+type ActiveTxShard<A> = SmallVec<[Arc<Transaction<A>>; 2]>;
+
+/// The transactions that began and did not end yet, by id.
+#[derive(Debug)]
+pub(crate) struct ActiveTxs<A: RowVersionAllocator = TursoAllocator> {
+    shards: [RwLock<ActiveTxShard<A>>; TX_SHARDS],
+    /// Bit `i` is set while `shards[i]` has a transaction, so that a scan locks only those
+    /// shards. A bit changes only under the write lock of its shard.
+    non_empty_shards: AtomicU64,
+}
+
+/// A transaction found in [`ActiveTxs`]. It stays readable after it leaves the map.
+pub(crate) struct TxEntry<A: RowVersionAllocator = TursoAllocator>(Arc<Transaction<A>>);
+
+impl<A: RowVersionAllocator> TxEntry<A> {
+    pub(crate) fn value(&self) -> &Transaction<A> {
+        &self.0
+    }
+}
+
+impl<A: RowVersionAllocator> ActiveTxs<A> {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(SmallVec::new())),
+            non_empty_shards: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn get(&self, tx_id: &TxID) -> Option<TxEntry<A>> {
+        self.shards[tx_shard_index(*tx_id)]
+            .read()
+            .iter()
+            .find(|tx| tx.tx_id == *tx_id)
+            .cloned()
+            .map(TxEntry)
+    }
+
+    pub(crate) fn insert(&self, tx: Transaction<A>) {
+        let tx = Arc::new(tx);
+        let tx_id = tx.tx_id;
+        let index = tx_shard_index(tx_id);
+        let mut shard = self.shards[index].write();
+        turso_assert!(
+            !shard.iter().any(|other| other.tx_id == tx_id),
+            "transaction id {tx_id} is already in use"
+        );
+        shard.push(tx);
+        if shard.len() == 1 {
+            self.non_empty_shards.fetch_or(1 << index, Ordering::AcqRel);
+        }
+    }
+
+    fn remove(&self, tx_id: &TxID) {
+        let index = tx_shard_index(*tx_id);
+        let mut shard = self.shards[index].write();
+        let Some(position) = shard.iter().position(|tx| tx.tx_id == *tx_id) else {
+            return;
+        };
+        let tx = shard.swap_remove(position);
+        tx.removed.store(true, Ordering::Release);
+        if shard.is_empty() {
+            self.non_empty_shards
+                .fetch_and(!(1 << index), Ordering::AcqRel);
+        }
+    }
+
+    /// Calls `f` for each transaction that stays in the map during the whole scan. The scan
+    /// can miss a transaction that begins or ends during the scan.
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&Transaction<A>)) {
+        let mut shards_left = self.non_empty_shards.load(Ordering::Acquire);
+        while shards_left != 0 {
+            let index = shards_left.trailing_zeros() as usize;
+            shards_left &= shards_left - 1;
+            for tx in self.shards[index].read().iter() {
+                f(tx);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.non_empty_shards.load(Ordering::Acquire) == 0
+    }
+
+    fn len(&self) -> usize {
+        let mut len = 0;
+        self.for_each(|_| len += 1);
+        len
+    }
+}
+
+/// The final states of transactions that left `MvStore::txs`, by id.
+#[derive(Debug)]
+pub(crate) struct FinalizedTxStates {
+    shards: [RwLock<HashMap<TxID, TransactionState>>; TX_SHARDS],
+}
+
+impl FinalizedTxStates {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::default())),
+        }
+    }
+
+    pub(crate) fn get(&self, tx_id: &TxID) -> Option<TransactionState> {
+        self.shards[tx_shard_index(*tx_id)]
+            .read()
+            .get(tx_id)
+            .copied()
+    }
+
+    pub(crate) fn try_insert(
+        &self,
+        tx_id: TxID,
+        state: TransactionState,
+    ) -> Result<(), TryReserveError> {
+        let mut shard = self.shards[tx_shard_index(tx_id)].write();
+        shard.try_reserve(1)?;
+        shard.insert(tx_id, state);
+        Ok(())
+    }
+
+    /// Removes the states of the transactions that `keep` refuses. Returns their number.
+    fn retain(&self, keep: impl Fn(TxID) -> bool) -> usize {
+        let mut removed = 0;
+        for shard in &self.shards {
+            let mut shard = shard.write();
+            let before = shard.len();
+            shard.retain(|tx_id, _| keep(*tx_id));
+            removed += before - shard.len();
+            if shard.len() < shard.capacity() / 4 {
+                let capacity = shard.capacity() / 4;
+                shard.shrink_to(capacity);
+            }
+        }
+        removed
+    }
+
+    fn len(&self) -> usize {
+        self.shards.iter().map(|shard| shard.read().len()).sum()
+    }
+}
+
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
@@ -4774,10 +4901,10 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// their next MVCC row again on a mismatch, like index cursors do with
     /// [`Self::index_rows_epoch`].
     table_rows_epoch: AtomicU64,
-    txs: SkipMap<TxID, Transaction<A>, BasicComparator, A>,
+    txs: ActiveTxs<A>,
     /// Final state for removed transactions. Readers may still race with stale TxID
     /// references in row versions after a transaction is removed from `txs`.
-    finalized_tx_states: SkipMap<TxID, TransactionState, BasicComparator, A>,
+    finalized_tx_states: FinalizedTxStates,
     /// Allocator backing every skiplist in this store, including lazily
     /// created per-index maps in `index_rows`.
     alloc: A,
@@ -4865,6 +4992,9 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// database live in one process. Multi-process MVCC will need a shared
     /// coordination mechanism before sync can rely on this watermark.
     sequence_allocations: Mutex<HashMap<String, StdHashMap<TxID, i64>>>,
+    /// The number of sequences in `sequence_allocations`. It changes under that lock, so
+    /// that a transaction that ends can skip the lock when the count is zero.
+    sequences_with_allocations: AtomicUsize,
 
     /// Approximate count of live row versions across `rows` + `index_rows`.
     /// Incremented on every inserted version, decremented when versions are
@@ -5009,8 +5139,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             index_rows: SkipMap::new_in(alloc.clone()),
             index_rows_epoch: AtomicU64::new(0),
             table_rows_epoch: AtomicU64::new(0),
-            txs: SkipMap::new_in(alloc.clone()),
-            finalized_tx_states: SkipMap::new_in(alloc.clone()),
+            txs: ActiveTxs::new(),
+            finalized_tx_states: FinalizedTxStates::new(),
             checkpoint_dirty_table_keys: SkipMap::new_in(alloc.clone()),
             checkpoint_dirty_index_keys: SkipMap::new_in(alloc.clone()),
             alloc,
@@ -5037,6 +5167,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             table_id_to_last_rowid: RwLock::new(HashMap::default()),
             sequence_watermarks: Mutex::new(HashMap::default()),
             sequence_allocations: Mutex::new(HashMap::default()),
+            sequences_with_allocations: AtomicUsize::new(0),
             live_version_count_approx: AtomicUsize::new(0),
             live_versions_at_last_gc: AtomicUsize::new(0),
             gc_version_threshold: AtomicI64::new(Self::DEFAULT_GC_VERSION_THRESHOLD),
@@ -5115,18 +5246,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .unwrap_or(u64::MAX)
     }
 
-    pub(crate) fn read_snapshot(&self, tx_id: TxID) -> Result<MvccReadSnapshot> {
-        let tx = self
+    /// The transaction `tx_id`, for a cursor that reads its state until the cursor closes.
+    pub(crate) fn active_tx(&self, tx_id: TxID) -> Result<Arc<Transaction<A>>> {
+        let TxEntry(tx) = self
             .txs
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
-        let tx = tx.value();
         turso_assert_eq!(tx.state, TransactionState::Active);
-        Ok(MvccReadSnapshot {
-            tx_id,
-            begin_ts: tx.begin_ts,
-            read_mark: tx.read_mark,
-        })
+        Ok(tx)
     }
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
@@ -5322,7 +5449,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             "MVCC VACUUM reset requires checkpointed index versions to be cleared"
         );
         turso_assert!(
-            self.finalized_tx_states.is_empty(),
+            self.finalized_tx_states.len() == 0,
             "MVCC VACUUM reset requires finalized transaction cache to be cleared"
         );
         // Drop empty buckets left by checkpoint GC: their table_ids reference
@@ -6754,21 +6881,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     .global_header
                     .read()
                     .expect("global_header initialized above");
-                self.insert_new_tx(tx_id, ts, || {
-                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
-                });
+                self.txs.insert(Transaction::new(
+                    tx_id,
+                    ts,
+                    header,
+                    read_mark,
+                    portable_logical_changes,
+                    acquires_checkpoint_guard,
+                ));
             });
             if schema_stale {
                 unlock_checkpoint_guard();
                 return Err(LimboError::SchemaUpdated);
-            }
-            if acquires_checkpoint_guard {
-                if let Some(entry) = self.txs.get(&tx_id) {
-                    entry
-                        .value()
-                        .holds_blocking_checkpoint_read
-                        .store(true, Ordering::Release);
-                }
             }
             begin_ts
         };
@@ -6993,9 +7117,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 schema_change_unpublished = true;
                 return;
             }
-            self.insert_new_tx(tx_id, ts, || {
-                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
-            });
+            self.txs.insert(Transaction::new(
+                tx_id,
+                ts,
+                header,
+                read_mark,
+                portable_logical_changes,
+                !passive,
+            ));
         });
         if schema_stale || schema_change_unpublished {
             if !passive {
@@ -7006,37 +7135,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             return Err(LimboError::SchemaUpdated);
         }
-        if !passive {
-            if let Some(entry) = self.txs.get(&tx_id) {
-                entry
-                    .value()
-                    .holds_blocking_checkpoint_read
-                    .store(true, Ordering::Release);
-            }
-        }
         tracing::trace!("begin_tx(tx_id={}, begin_ts={})", tx_id, begin_ts);
 
         Ok(tx_id)
-    }
-
-    /// Inserts the new transaction `tx_id` that began at `begin_ts`. The map runs `new_tx`
-    /// during the insert, so the large `Transaction` is not moved several times, as a value
-    /// given to `SkipMap::insert` is.
-    fn insert_new_tx(&self, tx_id: TxID, begin_ts: u64, new_tx: impl FnOnce() -> Transaction<A>) {
-        let entry = self.txs.get_or_insert_with(tx_id, new_tx);
-        // Unlike `insert`, `get_or_insert_with` keeps a transaction that has the same id.
-        // The ids come from a counter, so no transaction has the id of a new one.
-        turso_assert!(
-            entry.value().begin_ts == begin_ts,
-            "transaction id {tx_id} is already in use"
-        );
     }
 
     pub fn remove_tx(&self, tx_id: TxID) {
         self.remove_sequence_allocations(tx_id);
         if let Some(entry) = self.txs.get(&tx_id) {
             let tx = entry.value();
-            let held_checkpoint_read = tx.holds_blocking_checkpoint_read.load(Ordering::Acquire);
+            let held_checkpoint_read = tx.holds_blocking_checkpoint_read;
             if let TransactionState::Committed(commit_ts) = tx.state.load() {
                 // Read-only transactions cannot leave row versions with stale TxID
                 // references, so they do not need finalized-state caching.
@@ -7071,12 +7179,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 { "tx_id": tx_id }
             );
             self.txs.remove(&tx_id);
-            // The epoch collector of `txs` frees the removed transaction later,
-            // often many transactions later. The write set holds a reference to
-            // each version chain that the transaction wrote, so free it now. No
-            // lookup finds the transaction after the remove above, and only the
-            // connection of the transaction reads its write set.
+            // Other references can keep the removed transaction alive. The write set
+            // holds a reference to each version chain that the transaction wrote, so
+            // free it now. No lookup finds the transaction after the remove above, and
+            // only the connection of the transaction reads its write set.
             drop(tx.write_set.lock().take());
+            // An open cursor can keep the transaction, and nothing rolls back to a
+            // savepoint now.
+            tx.savepoint_stack.write().clear();
             if held_checkpoint_read {
                 self.blocking_checkpoint_lock.unlock();
             }
@@ -7121,6 +7231,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .entry(tx_id)
             .and_modify(|value| *value = (*value).min(sequence_value))
             .or_insert(sequence_value);
+        self.sequences_with_allocations
+            .store(allocations.len(), Ordering::Release);
         Ok(())
     }
 
@@ -7170,6 +7282,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         };
         if remove_allocations {
             allocations.remove(&sequence_name);
+            self.sequences_with_allocations
+                .store(allocations.len(), Ordering::Release);
         }
         let current_watermark = self.sequence_watermarks.lock().get(&sequence_name).copied();
         match (current_watermark, active_watermark) {
@@ -7180,11 +7294,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn remove_sequence_allocations(&self, tx_id: TxID) {
+        if self.sequences_with_allocations.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut allocations = self.sequence_allocations.lock();
         allocations.retain(|_, tx_allocations| {
             tx_allocations.remove(&tx_id);
             !tx_allocations.is_empty()
         });
+        self.sequences_with_allocations
+            .store(allocations.len(), Ordering::Release);
     }
 
     /// Atomically retire a committed tx: clear the connection's mv_tx_id cache
@@ -7205,7 +7324,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn get_new_transaction_database_header(&self, pager: &Arc<Pager>) -> DatabaseHeader {
-        if self.global_header.read().is_none() {
+        // The copy ends the read lock, because the code below takes the write lock.
+        let global_header = *self.global_header.read();
+        let Some(header) = global_header else {
             pager
                 .io
                 .block(|| pager.maybe_allocate_page1())
@@ -7220,20 +7341,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "get_transaction_database_header create: header={:?}",
                 header
             );
-            header
-        } else {
-            let header = self
-                .global_header
-                .read()
-                .expect("global_header should be initialized");
-            // The header could be stored, but not persisted yet
-            pager
-                .io
-                .block(|| pager.maybe_allocate_page1())
-                .expect("failed to allocate page1");
-            tracing::debug!("get_transaction_database_header read: header={:?}", header);
-            header
-        }
+            return header;
+        };
+        // The header could be stored, but not persisted yet
+        pager
+            .io
+            .block(|| pager.maybe_allocate_page1())
+            .expect("failed to allocate page1");
+        tracing::debug!("get_transaction_database_header read: header={:?}", header);
+        header
     }
 
     pub fn get_transaction_database_header(&self, tx_id: &TxID) -> DatabaseHeader {
@@ -7972,16 +8088,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// raised `last_committed_tx_ts` yet.
     fn has_committing_tx_other_than(&self, tx_id: TxID) -> bool {
         let begin_ts = self.txs.get(&tx_id).map(|tx| tx.value().begin_ts);
-        self.txs.iter().any(|entry| {
-            *entry.key() != tx_id
-                && match entry.value().state.load() {
+        let mut found = false;
+        self.txs.for_each(|tx| {
+            found |= tx.tx_id != tx_id
+                && match tx.state.load() {
                     TransactionState::Preparing(_) => true,
                     TransactionState::Committed(end_ts) => {
                         begin_ts.is_some_and(|begin_ts| end_ts > begin_ts)
                     }
                     _ => false,
-                }
-        })
+                };
+        });
+        found
     }
 
     /// Acquires the exclusive transaction lock to the given transaction ID.
@@ -8082,12 +8200,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Generates next unique transaction id
     pub fn get_tx_id(&self) -> u64 {
-        self.tx_ids.fetch_add(1, Ordering::SeqCst)
+        self.tx_ids.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Generates next unique version ID for RowVersion tracking.
     pub fn get_version_id(&self) -> u64 {
-        self.version_id_counter.fetch_add(1, Ordering::SeqCst)
+        self.version_id_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Generate a commit timestamp and call `f` with it while the clock
@@ -8114,15 +8232,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let mut snapshot_ts = 0;
         self.clock.get_timestamp(|_now| {
             let last_committed = self.last_committed_tx_ts.load(Ordering::Acquire);
-            let inflight_floor = self
-                .txs
-                .iter()
-                .filter_map(|entry| match entry.value().state.load() {
-                    TransactionState::Preparing(ts) => Some(ts),
-                    _ => None,
-                })
-                .min()
-                .unwrap_or(u64::MAX);
+            let mut inflight_floor = u64::MAX;
+            self.txs.for_each(|tx| {
+                if let TransactionState::Preparing(ts) = tx.state.load() {
+                    inflight_floor = inflight_floor.min(ts);
+                }
+            });
             snapshot_ts = last_committed.min(inflight_floor.saturating_sub(1));
         });
         snapshot_ts
@@ -8248,18 +8363,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Compute the low-water mark: the minimum begin_ts of all active or
     /// preparing transactions. Returns u64::MAX if no transactions are active.
     /// Used by GC to determine which row versions are safe to reclaim.
+    /// It can miss a transaction that begins meanwhile, unless the caller holds the
+    /// clock lock. See [`Self::sample_gc_lwm`] and [`Self::gc_chain_now`].
     pub fn compute_lwm(&self) -> u64 {
-        self.txs
-            .iter()
-            .filter_map(|entry| {
-                let tx = entry.value();
-                match tx.state.load() {
-                    TransactionState::Active | TransactionState::Preparing(_) => Some(tx.begin_ts),
-                    _ => None,
-                }
-            })
-            .min()
-            .unwrap_or(u64::MAX)
+        let mut lwm = u64::MAX;
+        self.txs.for_each(|tx| {
+            if matches!(
+                tx.state.load(),
+                TransactionState::Active | TransactionState::Preparing(_)
+            ) {
+                lwm = lwm.min(tx.begin_ts);
+            }
+        });
+        lwm
     }
 
     /// Default `mvcc_gc_threshold`: run an incremental GC pass roughly every
@@ -8470,7 +8586,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// `lwm` via [`Self::sample_gc_lwm`] (or an equivalent clock-ordered read)
     /// without holding that lock. An `lwm` of `u64::MAX` is checked again
     /// against the open transactions, because a reader may have begun after
-    /// the sample.
+    /// the sample. The check can miss a transaction that begins during the
+    /// check, but that transaction did not read this chain yet, because the
+    /// caller holds the lock of the chain.
     #[spec(requires: lwm == u64::MAX || lwm <= self.compute_lwm())]
     pub(crate) fn gc_chain_now(
         &self,
@@ -8830,25 +8948,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn prune_finalized_tx_states(&self, referenced_tx_ids: &HashSet<TxID>) -> usize {
-        if self.finalized_tx_states.is_empty() {
-            return 0;
-        }
-
-        let to_remove: Vec<TxID> = self
-            .finalized_tx_states
-            .iter()
-            .filter_map(|entry| {
-                let tx_id = *entry.key();
-                let still_retiring = self.txs.contains_key(&tx_id);
-                (!referenced_tx_ids.contains(&tx_id) && !still_retiring).then_some(tx_id)
-            })
-            .collect();
-
-        for tx_id in &to_remove {
-            self.finalized_tx_states.remove(tx_id);
-        }
-
-        to_remove.len()
+        self.finalized_tx_states
+            .retain(|tx_id| referenced_tx_ids.contains(&tx_id) || self.txs.get(&tx_id).is_some())
     }
 
     /// Apply GC rules to a single version chain. Returns the number removed.
@@ -9113,14 +9214,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.index_rows_epoch.fetch_add(1, Ordering::SeqCst);
         #[cfg(shuttle)]
         crate::thread::yield_now();
-    }
-
-    /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
-    pub(crate) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
-        self.txs
-            .get(&tx_id)
-            .map(|tx| tx.value().shared.clone())
-            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
     }
 
     /// Current epoch of table version changes; see the field docs.
@@ -10768,12 +10861,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Spec helper: true when a transaction is active or preparing.
     #[cfg(anodized_panic)]
     fn has_open_transaction(&self) -> bool {
-        self.txs.iter().any(|entry| {
-            matches!(
-                entry.value().state.load(),
+        let mut found = false;
+        self.txs.for_each(|tx| {
+            found |= matches!(
+                tx.state.load(),
                 TransactionState::Active | TransactionState::Preparing(_)
-            )
-        })
+            );
+        });
+        found
     }
 
     /// Spec helper: true when the committed lifetimes of each version chain
@@ -10910,18 +11005,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// ([`WalPos::STAGED`] if none). A freshly-materialized object's version-store rows may be GC'd
     /// only once `materialized_at <= this`, i.e. every live reader can now physically reach it —
     /// otherwise a reader whose read mark predates the materialization would lose the rows.
+    /// It can miss a transaction that begins meanwhile, so GC also bounds the mark by
+    /// `backfill_floor`.
     pub fn compute_min_reader_mark(&self) -> WalPos {
-        self.txs
-            .iter()
-            .filter_map(|entry| {
-                let tx = entry.value();
-                match tx.state.load() {
-                    TransactionState::Active | TransactionState::Preparing(_) => Some(tx.read_mark),
-                    _ => None,
-                }
-            })
-            .min()
-            .unwrap_or(WalPos::STAGED)
+        let mut min_reader_mark = WalPos::STAGED;
+        self.txs.for_each(|tx| {
+            if matches!(
+                tx.state.load(),
+                TransactionState::Active | TransactionState::Preparing(_)
+            ) {
+                min_reader_mark = min_reader_mark.min(tx.read_mark);
+            }
+        });
+        min_reader_mark
     }
 
     /// GC floor for a freshly *created* btree: while a reader's read mark predates the binding's
@@ -11141,8 +11237,8 @@ pub fn create_seek_range<K>(
 /// Ref: https://www.cs.cmu.edu/~15721-f24/papers/Hekaton.pdf , page 301,
 /// 2.6. Updating a Version.
 fn is_write_write_conflict<A: ConcurrentAllocator>(
-    txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    txs: &ActiveTxs<A>,
+    finalized_tx_states: &FinalizedTxStates,
     tx: &Transaction<A>,
     rv: &RowVersion,
 ) -> bool {
@@ -11299,8 +11395,8 @@ impl RowVersion {
     fn is_visible_to<A: ConcurrentAllocator>(
         &self,
         tx: &Transaction<A>,
-        txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-        finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+        txs: &ActiveTxs<A>,
+        finalized_tx_states: &FinalizedTxStates,
     ) -> bool {
         is_begin_visible(txs, finalized_tx_states, tx, self)
             && is_end_visible(txs, finalized_tx_states, tx, self)
@@ -11339,8 +11435,8 @@ impl RowVersion {
     fn is_btree_invalidating_version<A: ConcurrentAllocator>(
         &self,
         tx: &Transaction<A>,
-        txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-        finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+        txs: &ActiveTxs<A>,
+        finalized_tx_states: &FinalizedTxStates,
     ) -> bool {
         // If the version is fully visible, it invalidates the B-tree
         if self.is_visible_to(tx, txs, finalized_tx_states) {
@@ -11401,7 +11497,7 @@ impl RowVersion {
 /// The lock on `commit_dep_set` serializes with the drain in commit/abort
 /// resolution, preventing the race where we push an entry after the drain.
 fn register_commit_dependency<A: ConcurrentAllocator>(
-    txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
+    txs: &ActiveTxs<A>,
     dependent_tx: &Transaction<A>,
     depended_on_tx_id: TxID,
 ) {
@@ -11459,21 +11555,20 @@ fn register_commit_dependency<A: ConcurrentAllocator>(
 }
 
 fn lookup_tx_state<A: ConcurrentAllocator>(
-    txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    txs: &ActiveTxs<A>,
+    finalized_tx_states: &FinalizedTxStates,
     tx_id: TxID,
 ) -> Option<TransactionState> {
     txs.get(&tx_id)
         .map(|entry| entry.value().state.load())
-        .or_else(|| finalized_tx_states.get(&tx_id).map(|entry| *entry.value()))
+        .or_else(|| finalized_tx_states.get(&tx_id))
 }
 
-fn lookup_finalized_tx_state<A: ConcurrentAllocator>(
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+fn lookup_finalized_tx_state(
+    finalized_tx_states: &FinalizedTxStates,
     tx_id: TxID,
 ) -> Option<TransactionState> {
-    finalized_tx_states.get(&tx_id).map(|entry| {
-        let state = *entry.value();
+    finalized_tx_states.get(&tx_id).inspect(|state| {
         turso_assert!(
             !matches!(
                 state,
@@ -11481,13 +11576,12 @@ fn lookup_finalized_tx_state<A: ConcurrentAllocator>(
             ),
             "finalized_tx_states contains non-final state for tx {tx_id}: {state:?}"
         );
-        state
     })
 }
 
 fn is_begin_visible<A: ConcurrentAllocator>(
-    txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    txs: &ActiveTxs<A>,
+    finalized_tx_states: &FinalizedTxStates,
     tx: &Transaction<A>,
     rv: &RowVersion,
 ) -> bool {
@@ -11498,6 +11592,11 @@ fn is_begin_visible<A: ConcurrentAllocator>(
                 "begin_ts and committed rv_begin_ts cannot be equal: txn timestamps are strictly monotonic"
             );
             tx.begin_ts > rv_begin_ts
+        }
+        Some(TxTimestampOrID::TxID(rv_begin))
+            if rv_begin == tx.tx_id && tx.state == TransactionState::Active =>
+        {
+            rv.end().is_none()
         }
         Some(TxTimestampOrID::TxID(rv_begin)) => {
             let visible = match txs.get(&rv_begin) {
@@ -11577,13 +11676,18 @@ fn is_begin_visible<A: ConcurrentAllocator>(
 }
 
 fn is_end_visible<A: ConcurrentAllocator>(
-    txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    txs: &ActiveTxs<A>,
+    finalized_tx_states: &FinalizedTxStates,
     current_tx: &Transaction<A>,
     row_version: &RowVersion,
 ) -> bool {
     match row_version.end() {
         Some(TxTimestampOrID::Timestamp(rv_end_ts)) => current_tx.begin_ts < rv_end_ts,
+        Some(TxTimestampOrID::TxID(rv_end))
+            if rv_end == current_tx.tx_id && current_tx.state == TransactionState::Active =>
+        {
+            false
+        }
         Some(TxTimestampOrID::TxID(rv_end)) => {
             let visible = match txs.get(&rv_end) {
                 Some(other_tx_entry) => {
