@@ -3408,10 +3408,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         while ctx.cursor < write_set_len && iterations < MVCC_COMMIT_BATCH_SIZE {
             let (_id, row_versions) = &write_set.entries[ctx.cursor];
             let mut row_versions = row_versions.write();
+            let mut added = 0;
             for row_version in row_versions.iter_mut() {
+                added += usize::from(row_version.begin() == Some(TxTimestampOrID::TxID(tx_id)));
                 row_version.rewrite_txid_to_timestamp(tx_id, end_ts);
             }
-            reclaimed += mvcc_store.gc_chain_at_commit(&mut row_versions, &lwm);
+            reclaimed += mvcc_store.gc_chain_at_commit(&mut row_versions, added, &lwm);
             ctx.cursor += 1;
             iterations += 1;
         }
@@ -8557,16 +8559,26 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Removes the dead versions of a chain that a commit wrote, if the chain is not short.
     /// Returns the number removed.
     ///
+    /// It tries only when the `added` versions of the commit take the length of the chain to
+    /// a power of two or past one.
+    ///
     /// The transaction must hold the blocking checkpoint lock for reads, so that no checkpoint
     /// reads the chain.
     fn gc_chain_at_commit(
         &self,
         versions: &mut RowVersionChain<A>,
+        added: usize,
         lwm: &LazyCell<u64, impl FnOnce() -> u64>,
     ) -> usize {
+        // A reader can keep every version of a chain, and then each try walks the chain and
+        // removes nothing. A try each time the length doubles costs O(1) per commit on average.
+        // A skipped try only keeps versions longer, so no reader depends on it.
+        let reached_power_of_two =
+            versions.len().checked_ilog2() != (versions.len() - added).checked_ilog2();
         // A passive checkpoint does not exclude commits, and its rules keep the dead versions
         // of a row until a checkpoint writes the row.
         if versions.len() < Self::COMMIT_GC_MIN_CHAIN_LEN
+            || !reached_power_of_two
             || self.gc_threshold() < 0
             || self.uses_passive_checkpoint()
         {

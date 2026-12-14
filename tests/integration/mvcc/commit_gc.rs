@@ -114,6 +114,38 @@ fn open_reader_keeps_the_versions_that_it_can_see() {
     assert!(table_version_count(&db.get_mvcc_store()) < 4);
 }
 
+/// The old reader keeps every version, so the commits find nothing to remove for a while.
+#[test]
+fn old_reader_keeps_its_version_while_many_commits_update_the_row() {
+    let (db, conn) = database_with_one_row();
+    let reader = db.connect();
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        get_rows(&reader, "SELECT v FROM t"),
+        vec![vec![Value::from_i64(0)]]
+    );
+
+    for v in 1..=300 {
+        update_row(&conn, v..=v);
+        if v % 50 == 0 {
+            assert_eq!(
+                get_rows(&reader, "SELECT v FROM t"),
+                vec![vec![Value::from_i64(0)]]
+            );
+        }
+    }
+    assert_eq!(table_version_count(&db.get_mvcc_store()), 301);
+
+    reader.execute("COMMIT").unwrap();
+    // The chain has 301 versions, so the next try is when it reaches 512.
+    update_row(&conn, 301..=520);
+    assert!(table_version_count(&db.get_mvcc_store()) < 4);
+    assert_eq!(
+        get_rows(&conn, "SELECT v FROM t"),
+        vec![vec![Value::from_i64(520)]]
+    );
+}
+
 /// A `SELECT` continues to read after the `COMMIT` or `ROLLBACK` of its own connection.
 #[test]
 fn select_open_across_end_of_transaction_keeps_its_rows() {
