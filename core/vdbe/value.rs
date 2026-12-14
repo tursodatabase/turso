@@ -14,6 +14,89 @@ use std::fmt::Write as _;
 
 use super::execute::extract_int_value;
 
+crate::thread::thread_local! {
+    static VALUE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(Value::MAX_BLOB_LENGTH as usize) };
+}
+
+// A VM step is synchronous. The guard restores the previous limit when the
+// step returns, including on an error or an I/O yield, so another connection
+// on this thread cannot inherit the limit.
+#[must_use]
+pub(crate) struct ValueLimit(usize);
+
+impl ValueLimit {
+    pub(crate) fn enter(bytes: usize) -> Self {
+        Self(VALUE_LIMIT.with(|limit| limit.replace(bytes)))
+    }
+}
+
+impl Drop for ValueLimit {
+    fn drop(&mut self) {
+        VALUE_LIMIT.with(|limit| limit.set(self.0));
+    }
+}
+
+#[inline]
+fn current_value_limit() -> usize {
+    VALUE_LIMIT.with(std::cell::Cell::get)
+}
+
+#[inline]
+pub(crate) fn check_length(bytes: usize) -> Result<()> {
+    if bytes > current_value_limit() {
+        return Err(LimboError::TooBig);
+    }
+    Ok(())
+}
+
+impl Value {
+    pub(crate) fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Text(t) => t.as_str().len(),
+            Self::Blob(b) => b.len(),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn check_text_cast(&self) -> Result<()> {
+        if let Self::Blob(b) = self {
+            if b.len().saturating_mul(3) <= current_value_limit() {
+                return Ok(());
+            }
+            let mut bytes = 0;
+            for chunk in b.utf8_chunks() {
+                bytes += chunk.valid().len() + 3 * usize::from(!chunk.invalid().is_empty());
+                check_length(bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_quote(&self, unistr: bool) -> Result<()> {
+        match self {
+            Self::Blob(b) => check_length(3 + 2 * b.len()),
+            Self::Text(t) => {
+                if t.as_str().len().saturating_mul(6).saturating_add(10) <= current_value_limit() {
+                    return Ok(());
+                }
+                let s = t.as_str().split('\0').next().unwrap();
+                let escape = unistr && s.bytes().any(|b| b < 32);
+                let mut len = if escape { "unistr('')".len() } else { 2 };
+                for b in s.bytes() {
+                    len = len.saturating_add(match b {
+                        1..=31 if escape => 6,
+                        b'\\' if escape => 2,
+                        b'\'' => 2,
+                        _ => 1,
+                    });
+                }
+                check_length(len)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 // we use math functions from Rust stdlib in order to be as portable as possible for the production version of the tursodb
 #[cfg(not(test))]
 mod cmath {
@@ -351,15 +434,7 @@ impl Value {
     pub const MAX_BLOB_LENGTH: i64 = 1_000_000_000;
 
     pub fn check_length_limit(&self) -> Result<()> {
-        let len = match self {
-            Value::Text(text) => text.as_str().len(),
-            Value::Blob(blob) => blob.len(),
-            _ => 0,
-        };
-        if len > Self::MAX_BLOB_LENGTH as usize {
-            return Err(LimboError::TooBig);
-        }
-        Ok(())
+        check_length(self.payload_bytes())
     }
 
     pub fn exec_randomblob<F>(&self, fill_bytes: F) -> Result<Value>
@@ -368,7 +443,7 @@ impl Value {
     {
         let length = extract_int_value(self).max(1);
 
-        if length > Self::MAX_BLOB_LENGTH {
+        if length > current_value_limit() as i64 {
             return Err(LimboError::TooBig);
         }
 
@@ -965,7 +1040,7 @@ impl Value {
     pub fn exec_zeroblob(&self) -> Result<Value> {
         let length = extract_int_value(self).max(0);
 
-        if length > Self::MAX_BLOB_LENGTH {
+        if length > current_value_limit() as i64 {
             return Err(LimboError::TooBig);
         }
 
@@ -1069,11 +1144,7 @@ impl Value {
         })
     }
 
-    pub fn exec_replace(
-        source: &Value,
-        pattern: &Value,
-        replacement: &Value,
-    ) -> std::result::Result<Value, crate::alloc::TryReserveError> {
+    pub fn exec_replace(source: &Value, pattern: &Value, replacement: &Value) -> Result<Value> {
         // The replace(X,Y,Z) function returns a string formed by substituting string Z for every occurrence of
         // string Y in string X. The BINARY collating sequence is used for comparisons. If Y is an empty string
         // then return X unchanged. If Z is not initially a string, it is cast to a UTF-8 string prior to processing.
@@ -1086,6 +1157,9 @@ impl Value {
 
         let source = source.cast_text_ref().expect("a NULL value returns above");
         let pattern = pattern.cast_text_ref().expect("a NULL value returns above");
+        // A lossy BLOB-to-TEXT conversion can be up to three times the
+        // payload, so check the text that replace() reads and returns.
+        check_length(source.len())?;
         if pattern.is_empty() || pattern.starts_with('\0') {
             return Ok(Value::build_text(source.into_owned()));
         }
@@ -1096,6 +1170,13 @@ impl Value {
         let replacement = replacement
             .cast_text_ref()
             .expect("a NULL value returns above");
+        if replacement.len() > pattern.len()
+            && source.len().saturating_mul(replacement.len()) > current_value_limit()
+        {
+            let growth = (replacement.len() - pattern.len())
+                .saturating_mul(source.matches(pattern.as_ref()).count());
+            check_length(source.len().saturating_add(growth))?;
+        }
         Ok(Value::build_text(replace_all(
             &source,
             &pattern,
@@ -1295,7 +1376,7 @@ impl Value {
     #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::Concat)]
     pub fn exec_concat(&self, rhs: &Value) -> Result<Value> {
         if let (Value::Blob(lhs), Value::Blob(rhs)) = (self, rhs) {
-            if lhs.len() + rhs.len() > Self::MAX_BLOB_LENGTH as usize {
+            if lhs.len() + rhs.len() > current_value_limit() {
                 return Err(LimboError::TooBig);
             }
             let mut blob =
@@ -1592,10 +1673,7 @@ impl Value {
 
     /// Fallibly concatenate another value onto this Text value, converting it to a string.
     /// Panics if self is not a Text value.
-    pub fn exec_group_concat(
-        &mut self,
-        other: &Value,
-    ) -> std::result::Result<(), crate::alloc::TryReserveError> {
+    pub fn exec_group_concat(&mut self, other: &Value) -> Result<()> {
         let Value::Text(text) = self else {
             panic!("group_concat accumulator must be a Text value");
         };
@@ -1614,11 +1692,13 @@ impl Value {
         };
         match other {
             Value::Text(text) => {
+                check_length(acc.len() + text.as_str().len())?;
                 acc.try_reserve(text.as_str().len())?;
                 acc.push_str(text.as_str());
             }
             other => {
                 let rendered = other.to_string();
+                check_length(acc.len() + rendered.len())?;
                 acc.try_reserve(rendered.len())?;
                 acc.push_str(&rendered);
             }
@@ -1626,10 +1706,12 @@ impl Value {
         Ok(())
     }
 
-    pub fn exec_concat_strings<'a, T: Iterator<Item = &'a Self> + Clone>(registers: T) -> Self {
+    pub fn exec_concat_strings<'a, T: Iterator<Item = &'a Self> + Clone>(
+        registers: T,
+    ) -> Result<Self> {
         // Reserve the length of the result first, so that the `String` does not
         // grow while the parts are appended. A number has at most 22 characters.
-        let capacity = registers
+        let capacity: usize = registers
             .clone()
             .map(|val| match val {
                 Value::Null => 0,
@@ -1638,24 +1720,39 @@ impl Value {
                 Value::Numeric(_) => 22,
             })
             .sum();
-        let mut result = String::with_capacity(capacity);
+        let mut result = String::with_capacity(capacity.min(current_value_limit()));
         for val in registers {
             match val {
                 Value::Null => continue,
-                Value::Text(s) => result.push_str(s.as_str()),
-                Value::Blob(b) => result.push_str(&String::from_utf8_lossy(b)),
-                Value::Numeric(Numeric::Integer(i)) => {
-                    result.push_str(IntegerText::new(*i).as_str())
+                Value::Text(text) => {
+                    check_length(result.len() + text.as_str().len())?;
+                    result.push_str(text.as_str());
                 }
-                Value::Numeric(Numeric::Float(f)) => result.push_str(&format_float(f64::from(*f))),
+                Value::Blob(blob) => {
+                    let text = String::from_utf8_lossy(blob);
+                    check_length(result.len() + text.len())?;
+                    result.push_str(&text);
+                }
+                Value::Numeric(Numeric::Integer(i)) => {
+                    let text = IntegerText::new(*i);
+                    check_length(result.len() + text.as_str().len())?;
+                    result.push_str(text.as_str());
+                }
+                Value::Numeric(Numeric::Float(f)) => {
+                    let text = format_float(f64::from(*f));
+                    check_length(result.len() + text.len())?;
+                    result.push_str(&text);
+                }
             }
         }
-        Value::build_text(result)
+        Ok(Value::build_text(result))
     }
 
-    pub fn exec_concat_ws<'a, T: ExactSizeIterator<Item = &'a Self>>(mut registers: T) -> Self {
+    pub fn exec_concat_ws<'a, T: ExactSizeIterator<Item = &'a Self>>(
+        mut registers: T,
+    ) -> Result<Self> {
         if registers.len() == 0 {
-            return Value::Null;
+            return Ok(Value::Null);
         }
 
         let Some(separator) = registers
@@ -1663,7 +1760,7 @@ impl Value {
             .expect("registers should have at least one element after length check")
             .cast_text_ref()
         else {
-            return Value::Null;
+            return Ok(Value::Null);
         };
 
         // SQLite inserts the separator only after at least one byte of an
@@ -1678,7 +1775,16 @@ impl Value {
             .iter()
             .position(|part| !part.is_empty())
             .unwrap_or(parts.len());
-        Value::build_text(parts[first_non_empty..].join(&separator))
+        let parts = &parts[first_non_empty..];
+        let separators = separator
+            .len()
+            .saturating_mul(parts.len().saturating_sub(1));
+        check_length(
+            parts
+                .iter()
+                .fold(separators, |n, part| n.saturating_add(part.len())),
+        )?;
+        Ok(Value::build_text(parts.join(&separator)))
     }
 
     pub fn exec_char<'a, T: Iterator<Item = &'a Self>>(values: T) -> Self {
@@ -1882,10 +1988,7 @@ fn join_text(lhs: &str, rhs: &str) -> Result<Value> {
 /// length limit of a value.
 #[inline(always)]
 fn check_concat_length(lhs: &str, rhs: &str) -> Result<()> {
-    if lhs.len() + rhs.len() > Value::MAX_BLOB_LENGTH as usize {
-        return Err(LimboError::TooBig);
-    }
-    Ok(())
+    check_length(lhs.len() + rhs.len())
 }
 
 /// The text of `value` as `cast_text_ref` gives it, but the text of an
@@ -2335,7 +2438,7 @@ mod tests {
         Ok(crate::translate::collate::CollationSeq::BINARY.compare(lhs.as_ref(), rhs.as_ref()))
     }
 
-    fn allocated(result: std::result::Result<Value, crate::alloc::TryReserveError>) -> Value {
+    fn allocated(result: std::result::Result<Value, impl std::fmt::Debug>) -> Value {
         result.expect(crate::alloc::ALLOC_ERR_MSG)
     }
 
@@ -3761,6 +3864,15 @@ mod tests {
             }
             _ => panic!("exec_random did not return an Integer variant"),
         }
+    }
+
+    #[test]
+    fn size_limit_precedes_random_fill() {
+        let _guard = super::ValueLimit::enter(64);
+        assert!(matches!(
+            Value::from_i64(65).exec_randomblob(|_| panic!("oversized allocation")),
+            Err(crate::LimboError::TooBig)
+        ));
     }
 
     #[test]

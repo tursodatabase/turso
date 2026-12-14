@@ -30,10 +30,8 @@ pub fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
         return Ok(Value::build_text(String::new()));
     }
     // Check before allocating: the allocator aborts the process on failure.
-    let total = (s.len() as i64).checked_mul(n);
-    if total.is_none_or(|bytes| bytes > Value::MAX_BLOB_LENGTH) {
-        return Err(LimboError::TooBig);
-    }
+    let total = (s.len() as i64).checked_mul(n).ok_or(LimboError::TooBig)?;
+    crate::vdbe::value::check_length(usize::try_from(total).map_err(|_| LimboError::TooBig)?)?;
     Ok(Value::build_text(s.repeat(n as usize)))
 }
 
@@ -114,9 +112,7 @@ fn pad(input: &Value, length: &Value, fill: Option<&Value>, on_left: bool) -> Re
     let (Some(whole_fill_bytes), Some(result_bytes)) = (whole_fill_bytes, result_bytes) else {
         return Err(LimboError::TooBig);
     };
-    if result_bytes > Value::MAX_BLOB_LENGTH as usize {
-        return Err(LimboError::TooBig);
-    }
+    crate::vdbe::value::check_length(result_bytes)?;
     let mut result = String::with_capacity(result_bytes);
     if !on_left {
         result.push_str(&s);

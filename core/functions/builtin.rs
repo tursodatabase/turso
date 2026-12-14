@@ -460,12 +460,8 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::Changes => Ok(Value::from_i64(connection.changes.load(Ordering::SeqCst))),
         ScalarFunc::Char => Ok(Value::exec_char(args.iter().map(|reg| reg.get_value()))),
-        ScalarFunc::Concat => Ok(Value::exec_concat_strings(
-            args.iter().map(|reg| reg.get_value()),
-        )),
-        ScalarFunc::ConcatWs => Ok(Value::exec_concat_ws(
-            args.iter().map(|reg| reg.get_value()),
-        )),
+        ScalarFunc::Concat => Value::exec_concat_strings(args.iter().map(|reg| reg.get_value())),
+        ScalarFunc::ConcatWs => Value::exec_concat_ws(args.iter().map(|reg| reg.get_value())),
         ScalarFunc::Glob => {
             if args.len() != 2 {
                 mark_unlikely();
@@ -613,8 +609,14 @@ pub fn call_builtin_scalar(
                 ScalarFunc::Typeof => Some(reg_value.exec_typeof()),
                 ScalarFunc::Unicode => Some(reg_value.exec_unicode()),
                 ScalarFunc::Unistr => Some(reg_value.exec_unistr()?),
-                ScalarFunc::Quote => Some(reg_value.exec_quote()),
-                ScalarFunc::UnistrQuote => Some(reg_value.exec_unistr_quote()),
+                ScalarFunc::Quote => {
+                    reg_value.check_quote(false)?;
+                    Some(reg_value.exec_quote())
+                }
+                ScalarFunc::UnistrQuote => {
+                    reg_value.check_quote(true)?;
+                    Some(reg_value.exec_unistr_quote())
+                }
                 ScalarFunc::RandomBlob => {
                     Some(reg_value.exec_randomblob(|dest| context.io.fill_bytes(dest))?)
                 }
@@ -627,7 +629,11 @@ pub fn call_builtin_scalar(
                 None => Value::Null,
             })
         }
-        ScalarFunc::Hex => Ok(args[0].get_value().exec_hex()),
+        ScalarFunc::Hex => {
+            let value = args[0].get_value();
+            crate::vdbe::value::check_length(value.payload_bytes() * 2)?;
+            Ok(value.exec_hex())
+        }
         ScalarFunc::Unhex => {
             let ignored_chars = if args.len() == 2 { args.get(1) } else { None };
             Ok(args[0]
@@ -730,11 +736,11 @@ pub fn call_builtin_scalar(
         ))),
         ScalarFunc::Replace => {
             assert_eq!(args.len(), 3);
-            Ok(Value::exec_replace(
+            Value::exec_replace(
                 args[0].get_value(),
                 args[1].get_value(),
                 args[2].get_value(),
-            )?)
+            )
         }
         ScalarFunc::Printf => exec_printf(args),
         ScalarFunc::TableColumnsJsonArray => {

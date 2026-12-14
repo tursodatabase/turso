@@ -1005,6 +1005,12 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
         // Parse the full format specifier
         let spec = parse_format_spec(&mut chars, args, &mut args_index);
 
+        if !matches!(spec.spec_type, 'n' | '\0') {
+            crate::vdbe::value::check_length(result.len() + spec.width.unwrap_or(0))?;
+        }
+        if matches!(spec.spec_type, 'c' | 'd' | 'i' | 'u' | 'x' | 'X' | 'o') {
+            crate::vdbe::value::check_length(result.len() + spec.precision.unwrap_or(0))?;
+        }
         // Get the argument value (or use NULL if missing)
         let needs_arg = !matches!(spec.spec_type, 'n' | '\0');
         let null_val = Value::Null;
@@ -1046,6 +1052,7 @@ pub fn exec_printf_values(format: &Value, args: &[&Value]) -> crate::Result<Valu
                 break;
             }
         }
+        crate::vdbe::value::check_length(result.len())?;
         touched = true;
     }
 

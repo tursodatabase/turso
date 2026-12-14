@@ -3814,6 +3814,22 @@ pub fn op_result_row(
             decode_array_register(state, *start_reg + column, element_output, connection)?;
         }
     }
+    let limit = connection.max_row_bytes.load(Ordering::Relaxed);
+    if limit != u64::MAX || connection.value_limit() < Value::MAX_BLOB_LENGTH as usize {
+        let mut bytes = 0u64;
+        for index in *start_reg..*start_reg + *count {
+            let value = state.registers[index].get_value();
+            value.check_length_limit()?;
+            bytes += match value {
+                Value::Numeric(_) => 8,
+                Value::Null => 1,
+                _ => value.payload_bytes() as u64,
+            };
+        }
+        if bytes > limit {
+            return Err(LimboError::TooBig.into());
+        }
+    }
     let row = Row {
         values: &state.registers[*start_reg] as *const Register,
         count: *count,
@@ -5359,7 +5375,13 @@ pub fn op_transaction_inner(
                 *state.active_op_state.transaction() = OpTransactionState::BeginStatement;
             }
             OpTransactionState::BeginStatement => {
-                let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed);
+                // A size limit can abort a write after it has changed the
+                // table. Open a statement journal so the abort rolls back only
+                // this statement and keeps the writes of earlier statements.
+                let needs_stmt_journal = program.needs_stmt_subtransactions.load(Ordering::Relaxed)
+                    || (statement_writes_db
+                        && !connection.is_nested_stmt()
+                        && connection.has_sql_limits());
                 let auto_commit = connection.auto_commit.load(Ordering::SeqCst);
                 let in_explicit_txn = !auto_commit;
                 if needs_stmt_journal {
@@ -6513,6 +6535,7 @@ pub fn op_string8(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(String8 { value, dest }, insn);
+    super::value::check_length(value.len())?;
     // A register that holds text keeps its buffer: copy the string into it,
     // without first copying the string into a String that is then freed.
     match &mut *state.registers.write(*dest) {
@@ -6531,6 +6554,7 @@ pub fn op_blob(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Blob { value, dest }, insn);
+    super::value::check_length(value.len())?;
     state.registers.set_blob(*dest, value.clone())?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -8054,7 +8078,8 @@ fn update_agg_payload(
                 // Like jsonObjectStep in SQLite, the label is the text of the
                 // value up to its first NUL, while json_object() keeps the NUL.
                 jsonb::append_string_literal(vec, sqlite_text_prefix(&label))?;
-                append_dbtype_as_jsonb(vec, value.as_value_ref(), Conv::NotStrict)
+                append_dbtype_as_jsonb(vec, value.as_value_ref(), Conv::NotStrict)?;
+                super::value::check_length(vec.len())
             })();
             if appended.is_err() {
                 vec.truncate(len);
@@ -8110,7 +8135,8 @@ fn update_agg_payload(
                     vec.try_reserve(1)?;
                     vec.push(11); // bits for array header
                 }
-                append_dbtype_as_jsonb(vec, arg.as_value_ref(), Conv::NotStrict)
+                append_dbtype_as_jsonb(vec, arg.as_value_ref(), Conv::NotStrict)?;
+                super::value::check_length(vec.len())
             })();
             if appended.is_err() {
                 vec.truncate(len);
@@ -12276,6 +12302,22 @@ pub fn op_insert(
     loop {
         match state.active_op_state.insert().sub_state {
             OpInsertSubState::MaybeCaptureRecord => {
+                if flag.has(InsertFlags::RETURNING) {
+                    let Register::Record(record) = &state.registers[*record_reg] else {
+                        unreachable!("RETURNING buffers a packed record");
+                    };
+                    state.returning_bytes = state
+                        .returning_bytes
+                        .saturating_add(record.get_payload().len() as u64);
+                    if state.returning_bytes
+                        > connection
+                            .max_returning_bytes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(LimboError::TooBig.into());
+                    }
+                }
+
                 let route = if program.prepared().has_materialized_views {
                     change_log_route(program, state, connection, *cursor_id)?
                 } else {
@@ -17075,11 +17117,15 @@ pub fn op_cast(
     let value = state.registers[*reg].get_value();
     let result = match affinity {
         Affinity::Blob | Affinity::None => value.exec_cast("BLOB"),
-        Affinity::Text => value.exec_cast("TEXT"),
+        Affinity::Text => {
+            value.check_text_cast()?;
+            value.exec_cast("TEXT")
+        }
         Affinity::Numeric => value.exec_cast("NUMERIC"),
         Affinity::Integer => value.exec_cast("INTEGER"),
         Affinity::Real => value.exec_cast("REAL"),
     }?;
+    result.check_length_limit()?;
     state.registers.set_value(*reg, result);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
