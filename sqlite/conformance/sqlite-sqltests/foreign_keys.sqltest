@@ -7700,3 +7700,29 @@ test fk-self-reference-update-or-replace-deletes-row-missing-its-parent {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+# The DELETE that the ON DELETE CASCADE action runs on c can find the rows
+# through the index c_pid alone, because c_pid holds pid and the rowid. That
+# DELETE collects the rowids first, and only then opens c and the other index
+# c_v for writing. Both indexes must lose the entries of the deleted rows.
+@cross-check-integrity
+test fk-cascade-delete-through-covering-index-updates-other-index {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE CASCADE, v TEXT);
+    CREATE INDEX c_pid ON c(pid);
+    CREATE INDEX c_v ON c(v);
+    INSERT INTO p VALUES (1), (2), (3);
+    INSERT INTO c VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 1, 'c'), (4, 3, 'd'), (5, 2, 'e');
+    DELETE FROM p WHERE id < 3;
+    SELECT id, pid, v FROM c;
+    SELECT v FROM c INDEXED BY c_v WHERE v > '';
+    SELECT id FROM c INDEXED BY c_pid WHERE pid > 0;
+    PRAGMA integrity_check;
+}
+expect {
+    4|3|d
+    d
+    4
+    ok
+}

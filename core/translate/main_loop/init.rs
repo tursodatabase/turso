@@ -48,10 +48,9 @@ impl InitLoop {
             "meta_right_joins length must match tables length"
         );
 
-        if matches!(
-            &mode,
-            OperationMode::INSERT | OperationMode::UPDATE { .. } | OperationMode::DELETE
-        ) {
+        // A DELETE prepares its own CDC cursor in emit_row_loop_delete, because a
+        // RowSet DELETE can skip InitLoop.
+        if matches!(&mode, OperationMode::INSERT | OperationMode::UPDATE { .. }) {
             turso_assert_eq!(tables.joined_tables().len(), 1);
             let changed_table = match mode {
                 OperationMode::UPDATE(UpdateRowSource::PrebuiltEphemeralTable {

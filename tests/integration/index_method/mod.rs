@@ -6807,6 +6807,13 @@ fn fts_store_without_control_row_refuses_writes_and_reads_empty() {
             limbo_exec_rows(&conn, "SELECT id FROM docs WHERE fts_match(body, 'beta')").is_empty(),
             "the refused write must leave the store readable (mvcc={mvcc})"
         );
+        // The store must also refuse a DELETE that finds its rows through the
+        // index, although that DELETE reads the store before it writes it.
+        let refused = conn.execute("DELETE FROM docs WHERE fts_match(body, 'alpha')");
+        assert!(
+            matches!(refused, Err(turso_core::LimboError::Corrupt(_))),
+            "a DELETE through a control-less store must be refused, got: {refused:?} (mvcc={mvcc})"
+        );
 
         // The rebuild the error message asks for works.
         conn.execute("DROP INDEX docs_fts").unwrap();
@@ -6817,6 +6824,53 @@ fn fts_store_without_control_row_refuses_writes_and_reads_empty() {
             limbo_exec_rows(&conn, "SELECT id FROM docs WHERE fts_match(body, 'beta')"),
             vec![vec![rusqlite::types::Value::Integer(2)]],
             "the rebuilt index is writable and searchable (mvcc={mvcc})"
+        );
+    }
+}
+
+/// With foreign keys on, DROP TABLE of a referenced table deletes its rows
+/// before it removes the table and its FTS index. The deletion does not open
+/// or write the FTS index. So when the foreign key is in another table, as
+/// here, the statement succeeds even when the FTS store has no control row
+/// and refuses writes.
+#[cfg(all(feature = "fts", feature = "test_helper", not(target_family = "wasm")))]
+#[test]
+fn drop_referenced_table_with_fts_store_without_control_row() {
+    for mvcc in [false, true] {
+        let tmp_db = TempDatabase::builder()
+            .with_opts(turso_core::DatabaseOpts::new().with_index_method(true))
+            .with_mvcc(mvcc)
+            .build();
+        let conn = tmp_db.connect_limbo();
+        conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+            .unwrap();
+        conn.execute("INSERT INTO docs VALUES (1, 'alpha')")
+            .unwrap();
+        conn.execute("CREATE TABLE kids(doc_id INTEGER REFERENCES docs(id) ON DELETE CASCADE)")
+            .unwrap();
+        conn.execute("INSERT INTO kids VALUES (1)").unwrap();
+        conn.execute("CREATE TABLE touch(x)").unwrap();
+
+        // Under MVCC, BEGIN starts the transaction lazily; the wiper needs a
+        // live write transaction, so touch an unrelated table first.
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO touch VALUES (1)").unwrap();
+        let mut wiper =
+            turso_core::index_method::fts::FtsBackingRowWiper::new(&conn, MAIN_DB_ID, "docs_fts")
+                .unwrap();
+        run(&tmp_db, || wiper.step()).unwrap();
+        drop(wiper);
+        conn.execute("COMMIT").unwrap();
+
+        conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        if let Err(err) = conn.execute("DROP TABLE docs") {
+            panic!("DROP TABLE must not open the FTS store, got: {err} (mvcc={mvcc})");
+        }
+        assert!(
+            limbo_exec_rows(&conn, "SELECT doc_id FROM kids").is_empty(),
+            "the ON DELETE CASCADE deletes the child row (mvcc={mvcc})"
         );
     }
 }
