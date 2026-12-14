@@ -3402,14 +3402,18 @@ fn refused_drop_message_counts_the_names_that_find_a_relation() {
     }
 }
 
-/// A read-only transaction refuses DROP TABLE and TRUNCATE with 25006
-/// before it looks up the table or at the foreign key that references it,
-/// as PostgreSQL refuses the command when it starts.
+/// A read-only transaction refuses DROP TABLE, TRUNCATE, DROP INDEX and
+/// ALTER TABLE ... DROP COLUMN with 25006 before it looks up the relation or
+/// at the foreign key that depends on it, as PostgreSQL refuses the command
+/// when it starts.
 #[test]
 fn removal_in_a_read_only_transaction_is_refused_before_its_dependents() {
     let (_io, conn) = pg_connection();
-    conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
-    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id))")
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY, code INT)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX p_code_uq ON p (code)")
+        .unwrap();
+    conn.execute("CREATE TABLE c (pid INT REFERENCES p(id), code INT REFERENCES p(code))")
         .unwrap();
 
     for sql in [
@@ -3420,6 +3424,10 @@ fn removal_in_a_read_only_transaction_is_refused_before_its_dependents() {
         "TRUNCATE nosuch",
         "DROP TABLE nosuch",
         "DROP TABLE IF EXISTS nosuch",
+        "DROP INDEX p_code_uq",
+        "DROP INDEX nosuch",
+        "ALTER TABLE p DROP COLUMN code",
+        "ALTER TABLE p DROP COLUMN nosuch",
     ] {
         conn.execute("BEGIN TRANSACTION READ ONLY").unwrap();
         assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
