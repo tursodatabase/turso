@@ -50,9 +50,14 @@ different window in a `SELECT`, because each of these adds one level of
 subquery to the plan. Sibling subqueries do not add to the depth.
 
 The levels of triggers count the trigger programs and the foreign key action
-programs that execute one inside the other, for example a chain of triggers or
-an `ON DELETE CASCADE` through a chain of rows. As in SQLite, the error occurs
-only when a statement gets to level 1001, and the statement rolls back.
+programs that execute one inside the other. A statement fails when Turso
+prepares it if the statement has a chain of these programs with more than 1000
+levels. The statement fails also when no row gets to level 1001 at run time,
+where SQLite fails only when a row gets to that level. A foreign key action
+that cascades to its own table runs the same program at each level of the
+cascade, for example an `ON DELETE CASCADE` through a chain of rows of one
+table. For such a cascade, the error occurs only when the statement gets to
+level 1001, as in SQLite, and the statement rolls back.
 
 The limits on compound terms and on nested queries also apply when Turso reads
 the views and triggers that a database stores. SQLite and older versions of

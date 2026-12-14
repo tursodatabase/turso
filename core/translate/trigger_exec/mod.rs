@@ -136,9 +136,7 @@ fn execute_trigger_commands(
         tracing::debug!("Trigger is already compiling: {}", trigger.name);
         return Ok(false);
     }
-    let Some(depth) = program.nested_subprogram_depth() else {
-        return Ok(true);
-    };
+    let depth = crate::vdbe::nested_program_depth(program.subprogram_depth())?;
     connection.compiling_triggers.push(trigger.clone());
     let _trigger_compilation_guard = TriggerCompilationGuard {
         connection: connection.clone(),

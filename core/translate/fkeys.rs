@@ -1856,9 +1856,7 @@ fn emit_fk_action_subprogram(
         );
         Subprogram::Pending(slot)
     } else {
-        let Some(depth) = program.nested_subprogram_depth() else {
-            return Ok(());
-        };
+        let depth = crate::vdbe::nested_program_depth(program.subprogram_depth())?;
         // new_program_builder makes the large builder in its own stack frame,
         // and not in this frame, which is on the recursive path of nested
         // programs (see translate_inner).
