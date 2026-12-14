@@ -2859,6 +2859,12 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
                     conn, stored, relation,
                 ));
             }
+            // A condition of a policy is stored in a form that only the
+            // frontend reads, as a pg_node_tree is. The form names the
+            // table of the policy, so the relation argument is not used.
+            if let Some(text) = crate::policies::stored_condition_text(conn, expression.as_str()) {
+                return Ok(Some(text));
+            }
 
             // TursoPG stores adbin and conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
             Ok(Some(expression.as_str().to_string()))
