@@ -48,6 +48,7 @@ use crate::{
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
         trigger_exec::{
             fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
+            UpdatedColumns,
         },
         ProgramBuilder,
     },
@@ -1232,16 +1233,13 @@ fn emit_update_insns<'a>(
     // BEFORE triggers set.
     let mut changed_columns = updated_column_indices;
     changed_columns.union_with(columns_modified_by_triggers)?;
-    let updated_column_names: Vec<_> = set_clauses
-        .iter()
-        .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-        .try_collect()?;
+    let updated_column_names = UpdatedColumns::SetClauses(set_clauses);
     let has_any_update_triggers = if let Some(btree_table) = target_table.table.btree() {
         has_triggers_including_temp(
             &t_ctx.resolver,
             update_namespace,
             TriggerEvent::Update,
-            Some(&updated_column_names),
+            Some(updated_column_names),
             &btree_table,
             connection,
         )
@@ -1361,7 +1359,7 @@ fn emit_update_insns<'a>(
             update_namespace,
             TriggerEvent::Update,
             TriggerTime::Before,
-            Some(&updated_column_names),
+            Some(updated_column_names),
             &btree_table,
             connection,
         ),
@@ -1426,7 +1424,7 @@ fn emit_update_insns<'a>(
                 &t_ctx.resolver,
                 update_namespace,
                 TriggerEvent::Update,
-                Some(&updated_column_names),
+                Some(updated_column_names),
                 &btree_table,
                 connection,
             );
@@ -2271,7 +2269,7 @@ fn emit_update_insns<'a>(
                     update_namespace,
                     TriggerEvent::Update,
                     TriggerTime::After,
-                    Some(&updated_column_names),
+                    Some(updated_column_names),
                     &btree_table,
                     connection,
                 );

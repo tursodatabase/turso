@@ -34,7 +34,7 @@ use crate::translate::plan::ColumnMask;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
     columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
-    has_triggers_including_temp, TriggerContext,
+    has_triggers_including_temp, TriggerContext, UpdatedColumns,
 };
 use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
@@ -619,7 +619,7 @@ pub fn emit_upsert(
             upsert_namespace,
             TriggerEvent::Update,
             TriggerTime::Before,
-            Some(set_column_names),
+            Some(UpdatedColumns::Names(set_column_names)),
             btree_table,
             connection,
         ),
@@ -845,7 +845,7 @@ pub fn emit_upsert(
                 resolver,
                 upsert_namespace,
                 TriggerEvent::Update,
-                Some(set_column_names),
+                Some(UpdatedColumns::Names(set_column_names)),
                 btree_table,
                 connection,
             );
@@ -873,7 +873,7 @@ pub fn emit_upsert(
                 resolver,
                 upsert_namespace,
                 TriggerEvent::Update,
-                Some(set_column_names),
+                Some(UpdatedColumns::Names(set_column_names)),
                 btree_table,
                 connection,
             );
@@ -1565,7 +1565,7 @@ pub fn emit_upsert(
             upsert_namespace,
             TriggerEvent::Update,
             TriggerTime::After,
-            Some(set_column_names),
+            Some(UpdatedColumns::Names(set_column_names)),
             &btree_table,
             connection,
         );

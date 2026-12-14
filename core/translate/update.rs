@@ -11,7 +11,9 @@ use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindCont
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
-use crate::translate::trigger_exec::{columns_modified_by_triggers, get_triggers_including_temp};
+use crate::translate::trigger_exec::{
+    columns_modified_by_triggers, get_triggers_including_temp, UpdatedColumns,
+};
 use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
@@ -543,16 +545,12 @@ fn prepare_update_plan(
 
     let columns_modified_by_triggers = match table.btree() {
         Some(btree) => {
-            let set_column_names: Vec<ast::Name> = set_clauses
-                .iter()
-                .flat_map(|set| set.column_names.iter().cloned())
-                .collect();
             let before_triggers = get_triggers_including_temp(
                 resolver,
                 namespace,
                 TriggerEvent::Update,
                 TriggerTime::Before,
-                Some(&set_column_names),
+                Some(UpdatedColumns::SetClauses(&set_clauses)),
                 &btree,
                 connection,
             );

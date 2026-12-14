@@ -48,7 +48,7 @@ use crate::{
             NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
             SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
-        trigger_exec::has_triggers_including_temp,
+        trigger_exec::{has_triggers_including_temp, UpdatedColumns},
     },
     types::SeekOp,
     util::{
@@ -1797,16 +1797,11 @@ fn update_write_set_reason(
             .iter()
             .map(|set_clause| set_clause.column_index)
             .try_collect()?;
-        let updated_col_names: Vec<_> = plan
-            .set_clauses
-            .iter()
-            .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-            .try_collect()?;
         if has_triggers_including_temp(
             resolver,
             table_ref.namespace,
             TriggerEvent::Update,
-            Some(&updated_col_names),
+            Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
             btree_table,
             connection,
         ) {
