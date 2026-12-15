@@ -48,6 +48,7 @@ use crate::{
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
         trigger_exec::{
             fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
+            UpdatedColumns,
         },
         ProgramBuilder,
     },
@@ -505,7 +506,7 @@ fn prepare_update_write_phase(
     let returning_buffer = match plan.returning.as_deref() {
         Some(returning) if !returning.is_empty() => Some(ReturningBufferCtx::open(
             program,
-            &plan.target_table.table.legacy_name(),
+            &plan.target_table.table.legacy_name_ref(),
             returning,
             &target_tables,
         )?),
@@ -1232,16 +1233,13 @@ fn emit_update_insns<'a>(
     // BEFORE triggers set.
     let mut changed_columns = updated_column_indices;
     changed_columns.union_with(columns_modified_by_triggers)?;
-    let updated_column_names: Vec<_> = set_clauses
-        .iter()
-        .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-        .try_collect()?;
+    let updated_column_names = UpdatedColumns::SetClauses(set_clauses);
     let has_any_update_triggers = if let Some(btree_table) = target_table.table.btree() {
         has_triggers_including_temp(
             &t_ctx.resolver,
             update_namespace,
             TriggerEvent::Update,
-            Some(&updated_column_names),
+            Some(updated_column_names),
             &btree_table,
             connection,
         )
@@ -1315,7 +1313,7 @@ fn emit_update_insns<'a>(
         } else {
             None
         };
-    let table_name = target_table.table.legacy_name();
+    let table_name = target_table.table.legacy_name_ref();
     let start = if is_virtual_table { beg + 2 } else { beg + 1 };
     let target_btree = target_table.table.btree();
     let affected_columns = match target_btree.as_deref() {
@@ -1361,7 +1359,7 @@ fn emit_update_insns<'a>(
             update_namespace,
             TriggerEvent::Update,
             TriggerTime::Before,
-            Some(&updated_column_names),
+            Some(updated_column_names),
             &btree_table,
             connection,
         ),
@@ -1426,7 +1424,7 @@ fn emit_update_insns<'a>(
                 &t_ctx.resolver,
                 update_namespace,
                 TriggerEvent::Update,
-                Some(&updated_column_names),
+                Some(updated_column_names),
                 &btree_table,
                 connection,
             );
@@ -1873,15 +1871,19 @@ fn emit_update_insns<'a>(
         }
 
         // Rows that row-level security does not let the role write fail
-        // before the CHECK constraints, as in PostgreSQL.
-        crate::translate::row_security::emit_row_checks(
-            program,
-            &mut t_ctx.resolver,
-            row_checks,
-            &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
-            effective_rowid_reg,
-            layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
-        )?;
+        // before the CHECK constraints, as in PostgreSQL. Most UPDATEs have
+        // no row checks, so the copy of the target table that the checks
+        // read is made only when there are checks.
+        if !row_checks.is_empty() {
+            crate::translate::row_security::emit_row_checks(
+                program,
+                &mut t_ctx.resolver,
+                row_checks,
+                &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
+                effective_rowid_reg,
+                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
+            )?;
+        }
 
         if !btree_table.check_constraints.is_empty() {
             // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
@@ -2267,7 +2269,7 @@ fn emit_update_insns<'a>(
                     update_namespace,
                     TriggerEvent::Update,
                     TriggerTime::After,
-                    Some(&updated_column_names),
+                    Some(updated_column_names),
                     &btree_table,
                     connection,
                 );

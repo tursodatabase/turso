@@ -6,6 +6,9 @@
 //! only changes the error message. The test may move to another file. A change
 //! that deletes a gap test, renames it, or edits its SQL, setups or PostgreSQL
 //! answer while it removes the gap loses the record that the gap was fixed.
+//! A setup that ran only on PostgreSQL may run on every backend: PostgreSQL
+//! still runs the same SQL, and the fix can be that tursopg now runs the
+//! setup too.
 //! This check compares the gap tests of a base tree with a head tree and
 //! reports each one that the head tree does not keep.
 
@@ -144,7 +147,13 @@ fn conversion_problem(
     if base_test.sql.trim() != head_test.sql.trim() {
         return Err("its SQL changed");
     }
-    if setups(base_file, base_test) != setups(head_file, head_test) {
+    let (base_setups, head_setups) = (setups(base_file, base_test), setups(head_file, head_test));
+    if base_setups.len() != head_setups.len()
+        || base_setups
+            .iter()
+            .zip(&head_setups)
+            .any(|(base, head)| !keeps_setup(base, head))
+    {
         return Err("its setups changed");
     }
     // The parser already removes the indentation of each row, except in
@@ -170,8 +179,12 @@ fn conversion_problem(
     Ok(())
 }
 
-/// The setups a test uses, in order, as (name, trimmed SQL, backend).
-fn setups<'a>(file: &'a TestFile, test: &'a TestCase) -> Vec<(&'a str, Option<&'a str>, String)> {
+/// A setup that a test uses: its name, its trimmed SQL, and the one backend
+/// that runs it, or `None` when every backend runs it.
+type SetupUse<'a> = (&'a str, Option<&'a str>, Option<Backend>);
+
+/// The setups a test uses, in order.
+fn setups<'a>(file: &'a TestFile, test: &'a TestCase) -> Vec<SetupUse<'a>> {
     test.modifiers
         .setups
         .iter()
@@ -180,10 +193,24 @@ fn setups<'a>(file: &'a TestFile, test: &'a TestCase) -> Vec<(&'a str, Option<&'
             (
                 setup_ref.name.as_str(),
                 setup.map(|s| s.sql.trim()),
-                format!("{:?}", setup.and_then(|s| s.backend)),
+                setup.and_then(|s| s.backend),
             )
         })
         .collect()
+}
+
+/// Returns true when `head` is the setup `base` with the same name and SQL,
+/// on the same backend, or on every backend when `base` ran only on
+/// PostgreSQL. PostgreSQL then runs the same setups as before, so the
+/// PostgreSQL answer still checks the same test. A setup that ran only on
+/// another backend must not start to run on PostgreSQL.
+fn keeps_setup(base: &SetupUse<'_>, head: &SetupUse<'_>) -> bool {
+    let (base_name, base_sql, base_backend) = base;
+    let (head_name, head_sql, head_backend) = head;
+    base_name == head_name
+        && base_sql == head_sql
+        && (head_backend == base_backend
+            || (head_backend.is_none() && *base_backend == Some(Backend::Postgres)))
 }
 
 #[cfg(test)]
@@ -297,6 +324,47 @@ expect @tursopg {
     #[test]
     fn a_converted_test_with_another_setup_fails() {
         let head = converted().replace("CREATE TABLE t (x int);", "CREATE TABLE t (x text);");
+        let errors = check(&head);
+        assert!(errors[0].ends_with("(its setups changed)"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_converted_test_whose_setup_now_runs_on_every_backend_passes() {
+        let base = BASE.replace("setup numbers {", "@backend postgres\nsetup numbers {");
+        assert!(removed_gaps(&tree(&base), &tree(&converted())).is_empty());
+    }
+
+    #[test]
+    fn a_converted_test_whose_setup_runs_on_other_backends_fails() {
+        for (base_backend, head_backend) in [
+            ("", "@backend postgres\n"),
+            ("@backend postgres\n", "@backend tursopg\n"),
+            // PostgreSQL would run a setup that it did not run before.
+            ("@backend tursopg\n", ""),
+        ] {
+            let base = BASE.replace(
+                "setup numbers {",
+                &format!("{base_backend}setup numbers {{"),
+            );
+            let head = converted().replace(
+                "setup numbers {",
+                &format!("{head_backend}setup numbers {{"),
+            );
+            let errors = removed_gaps(&tree(&base), &tree(&head));
+            assert!(
+                errors[0].ends_with("(its setups changed)"),
+                "{base_backend:?} -> {head_backend:?}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_converted_test_with_an_added_or_removed_setup_fails() {
+        let extra = "setup more {\n    CREATE TABLE u (y int);\n}\n\n@setup numbers\n@setup more\n";
+        let head = converted().replacen("@setup numbers\n", extra, 1);
+        let errors = check(&head);
+        assert!(errors[0].ends_with("(its setups changed)"), "{errors:?}");
+        let head = converted().replace("@setup numbers\n", "");
         let errors = check(&head);
         assert!(errors[0].ends_with("(its setups changed)"), "{errors:?}");
     }

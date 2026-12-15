@@ -513,8 +513,13 @@ pub(crate) fn emit_materialized_build_inputs(
             let prefix_has_other_tables = included_tables
                 .iter()
                 .any(|table_idx| table_idx != hash_join_op.build_table_idx);
-            let build_read_is_in_seek =
-                matches!(build_table.op, Operation::Search(Search::InSeek { .. }));
+            let build_read_is_in_seek = match &build_table.op {
+                Operation::Search(Search::InSeek { .. }) => true,
+                Operation::Search(Search::Seek { seek_def, .. }) => {
+                    seek_def.in_key_component().is_some()
+                }
+                _ => false,
+            };
 
             if build_table_was_prior_probe
                 || prefix_has_other_tables

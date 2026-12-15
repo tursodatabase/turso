@@ -2,15 +2,14 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    Dialect, DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    Dialect, DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
-use crate::security::permission::Object;
 use crate::sync::Arc;
-use crate::translate::{roles, row_security};
+use crate::translate::row_security;
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 
@@ -45,7 +44,10 @@ use crate::{
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
-    util::{normalize_ident, parse_numeric_literal, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
+    util::{
+        normalize_ident, parse_negated_numeric_literal, parse_numeric_literal,
+        PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    },
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
@@ -194,7 +196,7 @@ pub(crate) fn eval_constant_default_value(expr: &ast::Expr) -> Result<Value> {
                 (op, inner.as_ref())
             {
                 if !text.starts_with("0x") && !text.starts_with("0X") {
-                    return parse_numeric_literal(&format!("-{text}"));
+                    return parse_negated_numeric_literal(text);
                 }
             }
             let value = eval_constant_default_value(inner)?;
@@ -1077,28 +1079,20 @@ pub fn translate_alter_table(
                 )?;
             }
 
-            // Add foreign key constraints and CHECK constraints to the btree table
+            btree.replace_column_foreign_keys(
+                &new_column_name,
+                &constraints,
+                resolver.catalog.dialect.supports_namespaces(),
+            )?;
+
             for constraint in &constraints {
-                match &constraint.constraint {
-                    ast::ColumnConstraint::ForeignKey { .. } => {
-                        add_column_foreign_key(
-                            &mut btree,
-                            &new_column_name,
-                            constraint,
-                            resolver.catalog.dialect.supports_namespaces(),
-                        )?;
-                    }
-                    ast::ColumnConstraint::Check { expr, source } => {
-                        btree.check_constraints.push(CheckConstraint::new(
-                            constraint.name.as_ref(),
-                            expr,
-                            source.as_deref(),
-                            Some(&new_column_name),
-                        ));
-                    }
-                    _ => {
-                        // Other constraints (PRIMARY KEY, NOT NULL, etc.) are handled elsewhere
-                    }
+                if let ast::ColumnConstraint::Check { expr, source } = &constraint.constraint {
+                    btree.check_constraints.push(CheckConstraint::new(
+                        constraint.name.as_ref(),
+                        expr,
+                        source.as_deref(),
+                        Some(&new_column_name),
+                    ));
                 }
             }
             let new_column = btree
@@ -1615,21 +1609,14 @@ pub fn translate_alter_table(
                     table.rename_column_in_keys(old_name, new_name);
                 }
                 table.columns_mut()[column_index] = replacement_column.clone();
-                // An inline REFERENCES in the new definition is a new FOREIGN KEY
-                // of the table, so the key checks below see it.
-                for constraint in &definition.constraints {
-                    if matches!(
-                        constraint.constraint,
-                        ast::ColumnConstraint::ForeignKey { .. }
-                    ) {
-                        add_column_foreign_key(
-                            &mut table,
-                            col_name,
-                            constraint,
-                            resolver.catalog.dialect.supports_namespaces(),
-                        )?;
-                    }
-                }
+                // The REFERENCES clauses of the new definition replace those
+                // of the old one, so `is_key_column` below sees the keys that
+                // the stored SQL has.
+                table.replace_column_foreign_keys(
+                    col_name,
+                    &definition.constraints,
+                    resolver.catalog.dialect.supports_namespaces(),
+                )?;
                 let column = &table.columns()[column_index];
                 let ty = column_type(column, table.is_strict, resolver.schema());
                 key_collation(column.text_collation(), &ty, resolver.schema())?;
@@ -1988,6 +1975,9 @@ fn translate_add_constraint(
     let database_id = namespace.database_id;
     let mut automatic_index = None;
     let mut automatic_index_data = None;
+    // The position in `btree.unique_sets` of the set of a new UNIQUE
+    // constraint.
+    let mut new_set_position = None;
     match &constraint.constraint {
         ast::TableConstraint::Unique { .. } => {
             let set = UniqueSet::from_table_constraint(&constraint)?;
@@ -1999,6 +1989,7 @@ fn translate_add_constraint(
                 &set,
                 table_indexes,
             )?;
+            new_set_position = Some(btree.unique_sets.len());
             btree.unique_sets.push(set);
             automatic_index_data = Some((index, automatic.root_reg));
             automatic_index = Some(automatic);
@@ -2019,24 +2010,17 @@ fn translate_add_constraint(
             dialect.checks().check_foreign_key_target(&|| {
                 schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
             })?;
-            // The check of the rows reads the parent table, so the role needs
-            // the REFERENCES privilege on it, as in PostgreSQL.
-            let parent = resolver.with_schema(database_id, |s| {
-                s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-            });
-            if let Some(parent) = parent {
-                roles::check_privilege(
-                    resolver,
-                    connection,
-                    NamespaceRef {
-                        database_id,
-                        id: fk.parent_namespace,
-                    },
-                    parent.name.as_str(),
-                    ast::Privilege::References,
-                    || Object::Table(parent.name.as_str().to_string()),
-                )?;
-            }
+            schema::check_references_privilege(&fk, database_id, resolver, connection)?;
+            // PostgreSQL checks the privilege before the types.
+            resolver.with_schema(database_id, |s| {
+                let Some(parent) = s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+                else {
+                    return Ok(());
+                };
+                dialect
+                    .checks()
+                    .check_foreign_key_column_types(s, &fk, &btree, &parent)
+            })?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row
@@ -2148,6 +2132,7 @@ fn translate_add_constraint(
             table: &btree,
             constraint_name: constraint.name.as_ref().map(|name| name.as_str()),
             automatic_index: automatic_index.as_ref(),
+            unique_set: new_set_position.map(|position| &btree.unique_sets[position]),
             statement: input,
         }),
     )?;
@@ -2564,49 +2549,6 @@ pub(crate) fn owned_relation(
             schema.relation_kind(namespace.id, normalized_name)
         })
         .map(|kind| (namespace, kind))
-}
-
-/// Adds the FOREIGN KEY of an inline `REFERENCES` clause on column
-/// `column_name` to `table`. `constraint` must be a
-/// [ast::ColumnConstraint::ForeignKey].
-///
-/// The key comes after the keys of the other columns and before the
-/// `FOREIGN KEY` table constraints, where it is when the schema is read from
-/// the stored SQL again: ADD COLUMN puts the new column before the table
-/// constraints, as SQLite does.
-fn add_column_foreign_key(
-    table: &mut BTreeTable,
-    column_name: &str,
-    constraint: &ast::NamedColumnConstraint,
-    supports_namespaces: bool,
-) -> Result<()> {
-    let decl_order = table
-        .foreign_keys
-        .iter()
-        .filter(|fk| fk.placement == ConstraintPlacement::Column)
-        .map(|fk| fk.decl_order)
-        .max()
-        .map_or(0, |order| order + 1);
-
-    for fk in &mut table.foreign_keys {
-        if fk.decl_order >= decl_order {
-            let mut later = ForeignKey::clone(fk);
-            later.decl_order += 1;
-            *fk = Arc::new(later);
-        }
-    }
-
-    let fk = ForeignKey::from_column_constraint(
-        column_name,
-        constraint,
-        decl_order,
-        supports_namespaces,
-        table.name.rules(),
-        // ALTER TABLE does not check the referenced table and columns.
-        ForeignKeyColumnCountCheck::WhenParsed,
-    )?;
-    table.foreign_keys.push(Arc::new(fk));
-    Ok(())
 }
 
 /// The declaration order of the foreign key that ALTER TABLE ADD CONSTRAINT

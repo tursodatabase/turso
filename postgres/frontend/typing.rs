@@ -319,7 +319,11 @@ fn pg_proc_type(name: &str, args: &[&ast::Expr], typer: &ExprTyper) -> Option<Ex
         .iter()
         .map(|arg| pg_proc_argument_type(arg, typer))
         .collect::<Option<Vec<_>>>()?;
-    match resolve_call_result(&PgCatalog, &name.to_ascii_lowercase(), &types)? {
+    match resolve_call_result(
+        &PgCatalog,
+        crate::resolve::FunctionName::built_in(name.to_ascii_lowercase().as_str()),
+        &types,
+    )? {
         CallResult::Argument(index) => Some(argument_without_domain(args[index], typer)),
         CallResult::Type(result) => {
             let row = turso_pg_catalog::PgType::by_oid(u32::try_from(result).ok()?)?;

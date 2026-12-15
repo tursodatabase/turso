@@ -126,9 +126,14 @@ pub fn normalize_ident(rules: &dyn crate::schema::ident::IdentRules, identifier:
 
 /// The name of a function, module, collation or pragma without the case of
 /// its ASCII letters. These names are not names of schema objects, so the
-/// rules of the dialect do not apply to them.
-pub fn fold_ascii_case(name: &str) -> String {
-    name.to_ascii_lowercase()
+/// rules of the dialect do not apply to them. A name without an uppercase
+/// ASCII letter is returned as it is, without a copy.
+pub fn fold_ascii_case(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
 }
 
 /// Escape a SQL string literal payload for safe interpolation inside single quotes.
@@ -1465,7 +1470,15 @@ pub fn cast_real_to_integer(float: f64) -> std::result::Result<i64, ()> {
     Ok(int_val)
 }
 
-// we don't need to verify the numeric literal here, as it is already verified by the parser
+/// The value of the negation of a numeric literal, whose text may already carry a sign.
+pub fn parse_negated_numeric_literal(text: &str) -> Result<Value> {
+    match text.strip_prefix('-') {
+        Some(unsigned) => parse_numeric_literal(unsigned),
+        None => parse_numeric_literal(&format!("-{text}")),
+    }
+}
+
+/// The value of a decimal or hex numeric literal. Text that is neither is an error.
 pub fn parse_numeric_literal(text: &str) -> Result<Value> {
     if let Some(value) = parse_short_decimal_integer(text) {
         return Ok(Value::from_i64(value));
@@ -1497,9 +1510,11 @@ pub fn parse_numeric_literal(text: &str) -> Result<Value> {
     }
 
     let Some(StrToF64::Fractional(float) | StrToF64::Decimal(float)) =
-        crate::numeric::str_to_f64(text)
+        crate::numeric::str_to_f64(&text)
     else {
-        unreachable!();
+        return Err(LimboError::ParseError(format!(
+            "malformed numeric literal: {text}"
+        )));
     };
     Ok(Value::Numeric(crate::numeric::Numeric::Float(float)))
 }
@@ -1562,10 +1577,10 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
         }
     } else if let Expr::Name(name) = expr {
         let ident = fold_ascii_case(name.as_str());
-        if TRUE_VALUES.contains(&ident.as_str()) {
+        if TRUE_VALUES.contains(&ident.as_ref()) {
             return Ok(true);
         }
-        if FALSE_VALUES.contains(&ident.as_str()) {
+        if FALSE_VALUES.contains(&ident.as_ref()) {
             return Ok(false);
         }
     }
@@ -3821,6 +3836,25 @@ pub mod tests {
             .unwrap_err()
             .to_string()
             .contains("hex literal too big: -0x8000000000000000"));
+    }
+
+    #[test]
+    fn test_parse_numeric_literal_malformed_is_an_error() {
+        for text in ["0o17", "0b101", "0x", "abc", "1e", "--1"] {
+            assert!(parse_numeric_literal(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_parse_negated_numeric_literal_of_a_signed_text() {
+        assert_eq!(
+            parse_negated_numeric_literal("-1").unwrap(),
+            Value::from_i64(1)
+        );
+        assert_eq!(
+            parse_negated_numeric_literal("1").unwrap(),
+            Value::from_i64(-1)
+        );
     }
 
     #[test]

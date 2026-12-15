@@ -1793,8 +1793,8 @@ pub struct Pager {
     /// `cache_insert` has not yet succeeded because the cache was full and we
     /// yielded waiting for a spill to complete. The next call to
     /// `read_page_nonblock(idx)` reuses the stored `(page, disk_read)` pair
-    /// instead of issuing a duplicate disk read. Each read from disk adds and
-    /// removes an entry, so the map hashes with FxHash, not SipHash.
+    /// instead of issuing a duplicate disk read. Only a read that yields for a
+    /// spill adds an entry, so the map of most pagers never allocates.
     pending_reads: RwLock<rustc_hash::FxHashMap<i64, PendingRead>>,
     /// True while `pending_reads` may hold an entry. Set before an entry is
     /// added and cleared after the last one is removed, both under the write
@@ -1804,7 +1804,7 @@ pub struct Pager {
     #[cfg(any(test, feature = "test_helper"))]
     spill_yield: SpillYieldHook,
     /// Dirty pages as a bitmap, naturally sorted by page number.
-    dirty_pages: Arc<RwLock<RoaringBitmap>>,
+    dirty_pages: RwLock<RoaringBitmap>,
     /// Counts every `add_dirty` call, monotonically: the dirty-page set
     /// itself cannot tell whether a page was dirtied in a time window,
     /// because spills shrink it.
@@ -2062,7 +2062,7 @@ impl Pager {
             has_pending_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
-            dirty_pages: Arc::new(RwLock::new(RoaringBitmap::new())),
+            dirty_pages: RwLock::new(RoaringBitmap::new()),
             pages_dirtied_count: AtomicU64::new(0),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
@@ -2292,7 +2292,7 @@ impl Pager {
                     .fetch_add(page_size as u64 + 4, Ordering::SeqCst);
             })
         };
-        let c = Completion::new_write(write_complete);
+        let c = Completion::new_write_boxed(write_complete);
 
         let subjournal = self.subjournal.read();
         let subjournal = subjournal.as_ref().unwrap();
@@ -3772,6 +3772,7 @@ impl Pager {
         } else {
             None
         };
+        let is_pending = pending.is_some();
         let (page, c_disk) = if let Some(pending) = pending {
             // Re-entry: previous call yielded on spill before completing
             // `cache_insert`. Reuse the same PageRef and in-flight disk read
@@ -3809,25 +3810,30 @@ impl Pager {
 
             tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
             let (page, c) = self.read_page_no_cache(page_idx, None, false, group)?;
-            self.insert_pending_read(
-                page_idx,
-                PendingRead {
-                    page: page.clone(),
-                    disk_read: Some(c.clone()),
-                },
-            );
             (page, Some(c))
         };
 
         match self.cache_insert(page_idx as usize, page.clone())? {
             IOResult::Done(()) => {
-                self.remove_pending_read(page_idx);
+                if is_pending {
+                    self.remove_pending_read(page_idx);
+                }
                 Ok(IOResult::Done((page, c_disk)))
             }
             IOResult::IO(IOCompletions(spill_c)) => {
-                // Leave the pending entry in place; the next call to
-                // `read_page_nonblock(page_idx)` will recover it and retry
+                // Only a re-entry needs the pending entry, so a read whose
+                // `cache_insert` is done at once makes none. The next call to
+                // `read_page_nonblock(page_idx)` recovers the entry and retries
                 // `cache_insert` without re-issuing the disk read.
+                if !is_pending {
+                    self.insert_pending_read(
+                        page_idx,
+                        PendingRead {
+                            page,
+                            disk_read: c_disk,
+                        },
+                    );
+                }
                 io_yield_one!(spill_c);
             }
         }

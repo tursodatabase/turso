@@ -225,11 +225,12 @@ impl Dialect for TestDialect {
         _scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<SqlFunction>> {
+        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+    ) -> Result<SqlFunctionLookup> {
         use turso_core::ast::{Literal, Name, Operator, Parameter};
 
         if argument_count != 1 {
-            return Ok(None);
+            return Ok(SqlFunctionLookup::None);
         }
         let parameter = || {
             Box::new(Expr::Parameter(Parameter::indexed(
@@ -306,9 +307,9 @@ impl Dialect for TestDialect {
                 Operator::Add,
                 Box::new(call_again("test_fork")),
             ),
-            _ => return Ok(None),
+            _ => return Ok(SqlFunctionLookup::None),
         };
-        Ok(Some(SqlFunction {
+        Ok(SqlFunctionLookup::Found(SqlFunction {
             qualified_name: name.to_string(),
             return_type: turso_core::ast::Type {
                 name: "INTEGER".to_string(),
@@ -3121,5 +3122,57 @@ impl Type for Loud {
 
     fn order(&self) -> Order {
         Order::Stored
+    }
+}
+
+/// A declared parameter names its type in the type registry. A name that is
+/// not in it is an error when the statement is compiled.
+#[test]
+fn a_declared_parameter_of_an_unregistered_type_is_refused() {
+    use turso_core::ast;
+
+    let db = Database::open_file(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    for name in ["no_such_type", "integer"] {
+        let mut parser = turso_parser::parser::Parser::new(b"SELECT ?1 + 1");
+        let Some(ast::Cmd::Stmt(ast::Stmt::Select(mut select))) = parser.next_cmd().unwrap() else {
+            panic!("a SELECT parses to a SELECT");
+        };
+        let ast::OneSelect::Select { columns, .. } = &mut select.body.select else {
+            panic!("a plain SELECT");
+        };
+        let ast::ResultColumn::Expr(expr, _) = &mut columns[0] else {
+            panic!("an expression column");
+        };
+        let ast::Expr::Binary(parameter, ..) = expr.as_mut() else {
+            panic!("a sum");
+        };
+        **parameter = ast::Expr::Parameter(ast::Parameter::declared(
+            std::num::NonZeroU32::new(1).unwrap(),
+            ast::Type {
+                name: name.to_string(),
+                size: None,
+                array_dimensions: 0,
+            },
+        ));
+
+        let err = conn
+            .prepare_ast_stmt(ast::Stmt::Select(select))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "the type {name} of parameter $1 is not a registered type"
+            )),
+            "{err}"
+        );
     }
 }

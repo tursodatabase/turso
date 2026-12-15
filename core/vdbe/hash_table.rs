@@ -641,7 +641,7 @@ impl SpilledPartition {
         let read_buffer = Arc::new(Buffer::new_temporary(chunk.size_bytes));
         file.pread(
             chunk.file_offset,
-            Completion::new_read(read_buffer, read_complete),
+            Completion::new_read_boxed(read_buffer, read_complete),
         )
     }
 }
@@ -955,7 +955,7 @@ impl SpillState {
                 }
             }
         });
-        let completion = Completion::new_write(write_complete);
+        let completion = Completion::new_write_boxed(write_complete);
         let completion = self.temp_file.file.pwrite(
             base_file_offset,
             Arc::new(Buffer::new(data)),
@@ -1575,7 +1575,7 @@ impl HashTable {
                     },
                 );
                 let completion =
-                    Completion::new_read(Arc::new(Buffer::new_temporary(len)), read_complete);
+                    Completion::new_read_boxed(Arc::new(Buffer::new_temporary(len)), read_complete);
                 let c = spill_state.temp_file.file.pread(offset, completion)?;
                 if !c.finished() {
                     spill_state.distinct_key_read = Some(read);

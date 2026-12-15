@@ -1,6 +1,8 @@
 //! The time zone abbreviations of PostgreSQL's default set (`tznames/Default`)
 //! that a date or timestamp text may use.
 
+use turso_pg_tz::Zone;
+
 #[derive(Clone, Copy)]
 pub(super) enum Abbreviation {
     /// A fixed offset in seconds east of UTC.
@@ -15,6 +17,40 @@ pub(super) fn abbreviation(word: &str) -> Option<Abbreviation> {
         .binary_search_by(|(name, _)| (*name).cmp(word))
         .ok()
         .map(|index| ABBREVIATIONS[index].1)
+}
+
+/// An abbreviation that PostgreSQL resolves with the rules of a zone, such as `MSK`.
+pub(crate) struct AbbreviationZone {
+    zone: &'static Zone,
+    abbreviation: String,
+}
+
+impl AbbreviationZone {
+    pub(super) fn new(zone_name: &str, abbreviation: &str) -> Self {
+        AbbreviationZone {
+            zone: turso_pg_tz::zone(zone_name)
+                .expect("the database has the zone of every abbreviation")
+                .zone,
+            abbreviation: abbreviation.to_ascii_uppercase(),
+        }
+    }
+
+    /// The seconds east of UTC that the abbreviation has in its zone at the UTC time `utc`, in Unix seconds: what the zone has then if the abbreviation is not one of its own, as `DetermineTimeZoneAbbrevOffsetTS` does.
+    pub(super) fn offset_at_instant(&self, utc: i64) -> i32 {
+        self.zone
+            .offset_of_abbreviation(&self.abbreviation, utc)
+            .unwrap_or_else(|| self.zone.offset_at(utc))
+            .utc_offset
+    }
+
+    /// As `offset_at_instant`, for the local time `local`, in Unix seconds as if it were UTC: `DetermineTimeZoneAbbrevOffset`.
+    pub(super) fn offset_at_local(&self, local: i64) -> i32 {
+        let resolved = self.zone.resolve_local(local);
+        self.zone
+            .offset_of_abbreviation(&self.abbreviation, resolved.utc)
+            .unwrap_or(resolved.offset)
+            .utc_offset
+    }
 }
 
 const ABBREVIATIONS: &[(&str, Abbreviation)] = &[
@@ -1084,3 +1120,23 @@ const ABBREVIATIONS: &[(&str, Abbreviation)] = &[
         },
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_abbreviation_of_a_zone_names_a_zone_of_the_database() {
+        let zones: Vec<&str> = ABBREVIATIONS
+            .iter()
+            .filter_map(|(_, abbreviation)| match abbreviation {
+                Abbreviation::Zone(name) => Some(*name),
+                Abbreviation::Fixed { .. } => None,
+            })
+            .collect();
+        assert!(!zones.is_empty());
+        for name in zones {
+            assert!(turso_pg_tz::zone(name).is_some(), "{name}");
+        }
+    }
+}

@@ -72,6 +72,10 @@ impl Privileges {
     /// `ACL_ALL_RIGHTS_SEQUENCE`.
     pub(crate) const SEQUENCE: Self = Self::SELECT.union(Self::UPDATE).union(Self::USAGE);
 
+    /// The privileges a schema's owner has by default: PostgreSQL's
+    /// `ACL_ALL_RIGHTS_SCHEMA`.
+    pub(crate) const SCHEMA: Self = Self::USAGE.union(Self::CREATE);
+
     /// Every privilege that a relation of `kind` has.
     fn all_on(kind: RelationKind) -> Self {
         match kind {
@@ -88,7 +92,12 @@ impl Privileges {
     /// privilege of the kind, and a privilege the kind does not have, such
     /// as INSERT on a sequence, is left out.
     pub(crate) fn named_on(kind: RelationKind, privileges: &[ast::Privilege]) -> Self {
-        let all = Self::all_on(kind);
+        Self::named_of(Self::all_on(kind), privileges)
+    }
+
+    /// The privileges of `privileges` that are among `all`, the privileges
+    /// that the kind of object has. `ALL` is all of them.
+    pub(crate) fn named_of(all: Self, privileges: &[ast::Privilege]) -> Self {
         let named = privileges.iter().fold(Self::empty(), |named, privilege| {
             named
                 | match privilege {
@@ -101,6 +110,7 @@ impl Privileges {
                     ast::Privilege::Trigger => Self::TRIGGER,
                     ast::Privilege::Maintain => Self::MAINTAIN,
                     ast::Privilege::Usage => Self::USAGE,
+                    ast::Privilege::Create => Self::CREATE,
                     ast::Privilege::All => all,
                 }
         });
@@ -153,19 +163,56 @@ impl AclItem {
         format!("{grantee}={}/{}", self.privileges, role_name(self.grantor))
     }
 
-    fn parse(text: &str) -> Option<Self> {
-        let (grantee, rest) = text.split_once('=')?;
+    /// Reads `grantee=privileges/grantor`, with the roles as `role_oid`
+    /// reads them. An empty grantee is PUBLIC.
+    fn parse(text: &str, role_oid: &dyn Fn(&str) -> Option<i64>) -> Option<Self> {
+        let (grantee, rest) = split_role_name(text, Some('='))?;
         let (letters, grantor) = rest.split_once('/')?;
+        let (grantor, _) = split_role_name(grantor, None)?;
         Some(Self {
             grantee: if grantee.is_empty() {
                 PUBLIC_OID
             } else {
-                grantee.parse().ok()?
+                role_oid(&grantee)?
             },
             privileges: Privileges::from_letters(letters)?,
-            grantor: grantor.parse().ok()?,
+            grantor: role_oid(&grantor)?,
         })
     }
+}
+
+/// Reads the role name at the start of `text`, as PostgreSQL's `getid`
+/// does: bare up to `end`, or between double quotes with `""` for a quote.
+/// Returns the name and the text after `end`. With `end` None, the name is
+/// the rest of the text.
+fn split_role_name(text: &str, end: Option<char>) -> Option<(String, &str)> {
+    let Some(quoted) = text.strip_prefix('"') else {
+        return match end {
+            Some(end) => text
+                .split_once(end)
+                .map(|(name, rest)| (name.to_string(), rest)),
+            None => Some((text.to_string(), "")),
+        };
+    };
+    let mut name = String::new();
+    let mut chars = quoted.char_indices();
+    while let Some((position, c)) = chars.next() {
+        if c != '"' {
+            name.push(c);
+            continue;
+        }
+        let rest = &quoted[position + 1..];
+        if rest.starts_with('"') {
+            name.push('"');
+            chars.next();
+            continue;
+        }
+        return match end {
+            Some(end) => rest.strip_prefix(end).map(|rest| (name, rest)),
+            None => rest.is_empty().then_some((name, "")),
+        };
+    }
+    None
 }
 
 /// Writes a role name as PostgreSQL's `putid` does: quoted when it has a
@@ -187,10 +234,17 @@ impl Acl {
     /// The list a relation has before any `GRANT`, which PostgreSQL's
     /// `acldefault` gives: the owner holds every privilege of the kind.
     pub(crate) fn default_for(kind: RelationKind, owner: i64) -> Self {
+        Self::default_for_owner(owner, Privileges::all_on(kind))
+    }
+
+    /// The list of an object that `owner` owns and that has not been
+    /// granted on: the owner holds `privileges`, every privilege of the kind
+    /// of object, as PostgreSQL's `acldefault` gives it.
+    pub(crate) fn default_for_owner(owner: i64, privileges: Privileges) -> Self {
         Self {
             items: vec![AclItem {
                 grantee: owner,
-                privileges: Privileges::all_on(kind),
+                privileges,
                 grantor: owner,
             }],
         }
@@ -198,10 +252,23 @@ impl Acl {
 
     /// Reads the stored form, which [`Acl::stored_text`] writes.
     pub(crate) fn parse(text: &str) -> Option<Self> {
+        Self::parse_items(text, &|item| AclItem::parse(item, &|oid| oid.parse().ok()))
+    }
+
+    /// Reads the form that [`Acl::display_text`] writes, with role names,
+    /// which `role_oid` turns into oids.
+    pub(crate) fn parse_display(
+        text: &str,
+        role_oid: &dyn Fn(&str) -> Option<i64>,
+    ) -> Option<Self> {
+        Self::parse_items(text, &|item| AclItem::parse(item, role_oid))
+    }
+
+    fn parse_items(text: &str, parse_item: &dyn Fn(&str) -> Option<AclItem>) -> Option<Self> {
         let items = parse_text_array_of_texts(text)?
             .iter()
             .map(|element| match element {
-                Value::Text(item) => AclItem::parse(item.as_str()),
+                Value::Text(item) => parse_item(item.as_str()),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
@@ -505,6 +572,51 @@ mod tests {
         ] {
             assert!(Acl::parse(text).is_none(), "{text} parses");
         }
+    }
+
+    #[test]
+    fn the_shown_form_reads_back_with_role_names() {
+        let oid_of = |name: &str| match name {
+            "postgres" => Some(OWNER),
+            "reader" => Some(READER),
+            "my role" => Some(STRANGER),
+            _ => None,
+        };
+        let mut acl = Acl::default_for_owner(OWNER, Privileges::SCHEMA);
+        acl.grant(READER, Privileges::USAGE, OWNER);
+        acl.grant(STRANGER, Privileges::CREATE, OWNER);
+        acl.grant(PUBLIC_OID, Privileges::USAGE, OWNER);
+        let text = acl.display_text(&names);
+        assert_eq!(
+            text,
+            "{postgres=UC/postgres,reader=U/postgres,\"\\\"my role\\\"=C/postgres\",=U/postgres}"
+        );
+        assert_eq!(Acl::parse_display(&text, &oid_of), Some(acl));
+        for text in [
+            "{nobody=U/postgres}",
+            "{postgres=U/nobody}",
+            "{\"\\\"my role=U/postgres\"}",
+            "{\"\\\"my role\\\"x=U/postgres\"}",
+        ] {
+            assert!(Acl::parse_display(text, &oid_of).is_none(), "{text} parses");
+        }
+    }
+
+    #[test]
+    fn a_statement_names_the_privileges_that_a_schema_has() {
+        let letters = |privileges: &[ast::Privilege]| {
+            Privileges::named_of(Privileges::SCHEMA, privileges).to_string()
+        };
+        assert_eq!(letters(&[ast::Privilege::All]), "UC");
+        assert_eq!(letters(&[ast::Privilege::Create]), "C");
+        assert_eq!(
+            letters(&[ast::Privilege::Usage, ast::Privilege::Select]),
+            "U"
+        );
+        assert_eq!(
+            Privileges::named_on(RelationKind::Table, &[ast::Privilege::Create]).to_string(),
+            ""
+        );
     }
 
     #[test]

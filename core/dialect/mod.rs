@@ -64,6 +64,10 @@ pub struct FunctionScope<'a> {
     /// The namespaces that a function name without a qualifier is looked up
     /// in, in order.
     pub search_order: &'a [NamespaceRef],
+    /// The role that needs USAGE on the namespace that qualifies the name,
+    /// or None when the call needs no privilege: a definition that is stored
+    /// makes the call, or the role is a superuser.
+    pub usage_role: Option<RoleId>,
 }
 
 /// A function that a user defined with an SQL expression, as a dialect
@@ -89,6 +93,17 @@ pub struct SqlFunction {
     /// compute the subquery by the rules of the statement that has the
     /// call, not as a query of the function.
     pub body: Expr,
+}
+
+/// What a dialect finds for a call of an SQL function.
+pub enum SqlFunctionLookup {
+    /// The call is of no SQL function.
+    None,
+    Found(SqlFunction),
+    /// Several SQL functions take that number of arguments, and the types of
+    /// the arguments choose between them. The error refuses a call whose
+    /// argument types are not known.
+    NeedsArgumentTypes(crate::LimboError),
 }
 
 /// What a scalar function may read besides its arguments.
@@ -359,16 +374,18 @@ pub trait Dialect: Send + Sync + 'static {
     fn exec_scalar_function(&self, conn: &Connection, name: &str, args: &[Value]) -> Result<Value>;
 
     /// The SQL function that a call of `name` with `argument_count`
-    /// arguments calls, or None when the dialect has no such function. A
-    /// dialect uses it for functions that users define with an SQL
-    /// expression. Consulted for a name that [`Dialect::resolve_function`]
-    /// does not resolve, before extension functions.
+    /// arguments calls. A dialect uses it for functions that users define
+    /// with an SQL expression. Consulted for a name that
+    /// [`Dialect::resolve_function`] does not resolve, before extension
+    /// functions. `argument_types` gives the types of the arguments once
+    /// they are bound, and is None before that.
     fn resolve_sql_function(
         &self,
         scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<SqlFunction>>;
+        argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
+    ) -> Result<SqlFunctionLookup>;
 
     /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
@@ -546,6 +563,17 @@ pub trait Dialect: Send + Sync + 'static {
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege`, USAGE or CREATE, on `namespace` of the
+    /// main database, from the privileges the dialect stores. A dialect
+    /// without privileges on namespaces gives every role both.
+    fn role_has_namespace_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
         role: RoleId,
         privilege: Privilege,
     ) -> bool;
@@ -991,14 +1019,19 @@ pub struct OperatorFunction {
 
 pub use crate::translate::alter::literal_default_value;
 pub use crate::translate::expr::expr_type::{
-    array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
-    same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
+    array_valued_type, cast_type, column_type_refs, field_type, first_and_third_arguments,
+    iif_values, is_domain, same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
 };
 
 /// What a dialect decided for the call of a function.
 #[derive(Debug, Clone)]
 pub enum FunctionChoice {
     /// The engine's own rules run the call. SQLite always gives this.
+    ///
+    /// FIXME(pg-proc-only): The PostgreSQL frontend must not give this. It runs
+    /// a SQLite function on the stored form of the arguments. Every call of the
+    /// PostgreSQL frontend is resolved through pg_proc and runs the function of
+    /// the `prosrc` of its row. It is to be removed from that frontend.
     LeftToTheEngine,
     /// The call runs with the changes of the choice.
     Chosen(ChosenFunction),
@@ -1133,6 +1166,21 @@ impl TypeRef {
         match &self.identity {
             TypeIdentity::Registered(type_def) => type_def.stored_name(),
             TypeIdentity::Name(name) => name,
+        }
+    }
+
+    /// The enum type that this type names. None for any other type, and for
+    /// an array of an enum.
+    pub fn enum_type(&self) -> Option<&TypeDef> {
+        match &self.identity {
+            TypeIdentity::Registered(type_def)
+                if self.array_dimensions == 0
+                    && !type_def.is_builtin
+                    && type_def.enum_values().is_some() =>
+            {
+                Some(type_def)
+            }
+            _ => None,
         }
     }
 }

@@ -1,0 +1,346 @@
+# A function whose row of pg_proc has proretset is a set-returning function.
+
+@database :memory:
+
+test set-returning-function-has-a-row-in-pg-proc {
+    SELECT proname, proretset, prorettype::regtype, proargtypes[0]::regtype, prosrc
+    FROM pg_proc WHERE proname = 'pg_partition_ancestors';
+}
+expect {
+    pg_partition_ancestors|t|regclass|regclass|pg_partition_ancestors
+}
+
+test partition-ancestors-of-a-table-that-is-not-a-partition {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM pg_partition_ancestors('t');
+    SELECT count(*) FROM pg_catalog.pg_partition_ancestors('t'::regclass);
+    SELECT count(*) FROM pg_partition_ancestors('t'::regclass::oid);
+    SELECT count(*) FROM pg_partition_ancestors(1);
+    SELECT count(*) FROM pg_partition_ancestors(NULL);
+    SELECT count(*) FROM t, pg_partition_ancestors('t');
+    SELECT count(*) FROM t LEFT JOIN pg_partition_ancestors('t') ON true;
+}
+expect {
+    0
+    0
+    0
+    0
+    0
+    0
+    1
+}
+
+test set-returning-function-names-its-column-as-its-out-parameter {
+    CREATE TABLE t (a int);
+    SELECT count(relid) FROM pg_partition_ancestors('t');
+    SELECT count(x.relid) FROM pg_partition_ancestors('t') AS x;
+    SELECT count(r) FROM pg_partition_ancestors('t') AS x(r);
+    SELECT count(ordinality) FROM pg_partition_ancestors('t') WITH ORDINALITY;
+    SELECT count(r), count(n) FROM pg_partition_ancestors('t') WITH ORDINALITY AS x(r, n);
+}
+expect {
+    0
+    0
+    0
+    0
+    0|0
+}
+
+test set-returning-function-reads-a-column-of-an-earlier-table {
+    CREATE TABLE t (a int, o oid);
+    INSERT INTO t VALUES (1, 1);
+    SELECT count(*) FROM t, pg_partition_ancestors(a);
+    SELECT count(*) FROM t, pg_partition_ancestors(o);
+}
+expect {
+    0
+    0
+}
+
+test set-returning-function-reads-its-argument-as-the-declared-type {
+    SELECT * FROM pg_partition_ancestors('no_such_table');
+}
+@sqlstate 42P01
+expect error {
+}
+
+# A user can define a function with the name of a set-returning function
+# and another number of arguments, and tursopg cannot call a function of a
+# user in FROM.
+@compat-gap "function:pg_partition_ancestors"
+test set-returning-function-with-no-arguments {
+    SELECT * FROM pg_partition_ancestors();
+}
+@sqlstate 42883
+expect error {
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "function:pg_partition_ancestors"
+test set-returning-function-with-too-many-arguments {
+    SELECT * FROM pg_partition_ancestors('pg_class', 1);
+}
+@sqlstate 42883
+expect error {
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "function:pg_partition_ancestors"
+test function-of-a-user-with-the-name-of-a-set-returning-function-in-from {
+    CREATE FUNCTION pg_partition_ancestors(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y';
+    SELECT * FROM pg_partition_ancestors(1, 2);
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+test function-of-a-user-with-the-name-of-a-set-returning-function {
+    CREATE FUNCTION pg_partition_ancestors(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y';
+    SELECT pg_partition_ancestors(1, 2) + 1;
+    SELECT pg_partition_ancestors(1, 2) FROM (VALUES (1), (2)) v(a);
+    SELECT public.pg_partition_ancestors(1, 2);
+    SELECT count(*) FROM pg_partition_ancestors('pg_class');
+}
+expect {
+    4
+    3
+    3
+    3
+    0
+}
+
+test catalog-qualified-call-of-a-set-returning-function-with-too-many-arguments {
+    CREATE FUNCTION pg_partition_ancestors(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y';
+    SELECT pg_catalog.pg_partition_ancestors(1, 2);
+}
+@sqlstate 42883
+expect error {
+}
+
+test set-returning-function-with-more-column-aliases-than-columns {
+    SELECT * FROM pg_partition_ancestors('pg_class') AS x(a, b);
+}
+@sqlstate 42P10
+expect error {
+}
+
+# PostgreSQL has no implicit cast from name to regclass and fails with 42883.
+@compat-gap "function:pg_partition_ancestors"
+test set-returning-function-with-an-argument-that-has-no-implicit-cast {
+    CREATE TABLE t (n name);
+    SELECT count(*) FROM t, pg_partition_ancestors(n);
+}
+@sqlstate 42883
+expect error {
+}
+expect @tursopg {
+    0
+}
+
+test set-returning-function-in-a-select-list {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    SELECT count(*) FROM (SELECT pg_partition_ancestors('t')) AS s;
+    SELECT count(*) FROM (SELECT a, pg_partition_ancestors('t') FROM t) AS s;
+    SELECT count(*) FROM (SELECT a, pg_partition_ancestors(a) FROM t ORDER BY a LIMIT 1) AS s;
+    SELECT count(*) FROM (SELECT DISTINCT pg_catalog.pg_partition_ancestors('t') FROM t) AS s;
+    SELECT count(pg_partition_ancestors) FROM (SELECT pg_partition_ancestors('t')) AS s;
+    SELECT count(x) FROM (SELECT pg_partition_ancestors('t') AS x) AS s;
+}
+expect {
+    0
+    0
+    0
+    0
+    0
+    0
+}
+
+test set-returning-function-in-a-select-list-of-a-set-operation {
+    CREATE TABLE t (a int);
+    SELECT pg_partition_ancestors('t') UNION ALL VALUES ('t'::regclass);
+    VALUES ('t'::regclass) UNION ALL SELECT pg_partition_ancestors('t');
+}
+expect {
+    t
+    t
+}
+
+test foreign-keys-that-refer-to-a-table-or-to-its-partition-ancestors {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (parent_id int REFERENCES parent (id));
+    SELECT conname, conrelid::pg_catalog.regclass AS ontable
+    FROM pg_catalog.pg_constraint c
+    WHERE confrelid IN (SELECT pg_catalog.pg_partition_ancestors('parent'::regclass)
+                        UNION ALL VALUES ('parent'::pg_catalog.regclass))
+      AND contype = 'f' AND conparentid = 0
+    ORDER BY conname;
+}
+expect {
+    child_parent_id_fkey|child
+}
+
+test set-returning-function-in-a-subquery {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    SELECT (SELECT pg_partition_ancestors('t')) IS NULL;
+    SELECT EXISTS (SELECT pg_partition_ancestors('t'));
+    SELECT a FROM t WHERE a::oid NOT IN (SELECT pg_partition_ancestors('t'));
+}
+expect {
+    t
+    f
+    1
+}
+
+test set-returning-function-in-a-select-list-reads-its-argument-as-the-declared-type {
+    SELECT pg_partition_ancestors('no_such_table');
+}
+@sqlstate 42P01
+expect error {
+}
+
+test set-returning-function-in-a-select-list-with-no-arguments {
+    SELECT pg_partition_ancestors();
+}
+@sqlstate 42883
+expect error {
+}
+
+test set-returning-function-in-where {
+    CREATE TABLE t (a int);
+    SELECT a FROM t WHERE pg_partition_ancestors('t') IS NULL;
+}
+@sqlstate 0A000
+expect error {
+}
+
+# PostgreSQL computes the rows of the function after the aggregate.
+@compat-gap "function:pg_partition_ancestors"
+test set-returning-function-next-to-an-aggregate {
+    SELECT count(*) FROM (SELECT count(*), pg_partition_ancestors('pg_class')) AS s;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL reads the two functions in step.
+@compat-gap "function:pg_partition_ancestors"
+test two-set-returning-functions-in-a-select-list {
+    SELECT count(*) FROM (SELECT pg_partition_ancestors('pg_class'), pg_partition_ancestors('pg_class')) AS s;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:pg_partition_ancestors"
+test set-returning-function-inside-an-expression {
+    SELECT count(*) FROM (SELECT pg_partition_ancestors('pg_class')::oid) AS s;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:pg_partition_ancestors"
+test set-returning-function-in-order-by {
+    CREATE TABLE t (a int);
+    SELECT count(*) FROM (SELECT a FROM t ORDER BY pg_partition_ancestors('t')) AS s;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:pg_partition_ancestors"
+test set-returning-function-next-to-a-star {
+    CREATE TABLE t (a int);
+    SELECT count(*) FROM (SELECT *, pg_partition_ancestors('t') FROM t) AS s;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test set-returning-function-next-to-a-table-or-a-column-with-its-name {
+    CREATE TABLE pg_partition_ancestors (a int);
+    CREATE TABLE t (pg_partition_ancestors int);
+    INSERT INTO t VALUES (1);
+    SELECT count(*) FROM (SELECT pg_partition_ancestors('pg_class') FROM pg_partition_ancestors) AS s;
+    SELECT count(*) FROM (SELECT pg_partition_ancestors('t') FROM t WHERE pg_partition_ancestors = 1) AS s;
+    SELECT count(*) FROM (SELECT pg_partition_ancestors('t') FROM t AS pg_partition_ancestors) AS s;
+    SELECT count(*) FROM (SELECT pg_partition_ancestors('t') FROM pg_partition_ancestors('t')) AS s;
+    SELECT pg_partition_ancestors FROM t ORDER BY pg_partition_ancestors;
+}
+expect {
+    0
+    0
+    0
+    0
+    1
+}
+
+@compat-gap "function:pg_partition_ancestors"
+test set-returning-function-next-to-distinct-on {
+    CREATE TABLE t (a int);
+    SELECT count(*) FROM (SELECT DISTINCT ON (a) a, pg_partition_ancestors('t') FROM t ORDER BY a) AS s;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# generate_series and unnest are not rows of pg_proc in tursopg, so they are
+# not set-returning functions of a select list.
+@compat-gap "function:generate_series"
+test generate-series-in-a-select-list {
+    SELECT generate_series(1, 3);
+}
+expect {
+    1
+    2
+    3
+}
+@sqlstate 42883
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test generate-series-in-a-select-list-for-each-row {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2);
+    SELECT a, generate_series(1, a) FROM t ORDER BY 1, 2;
+}
+expect {
+    1|1
+    2|1
+    2|2
+}
+@sqlstate 42883
+expect @tursopg error {}
+
+@compat-gap "function:unnest"
+test unnest-in-a-select-list {
+    SELECT unnest(ARRAY[1, 2]);
+}
+expect {
+    1
+    2
+}
+@sqlstate 42883
+expect @tursopg error {}

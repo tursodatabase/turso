@@ -16,6 +16,7 @@ use crate::sync::{
     },
     Arc, Mutex, RwLock,
 };
+use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
 use crate::types::IOResult;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::types::{WalFrameInfo, WalState};
@@ -3610,10 +3611,23 @@ impl Connection {
 
     /// The namespaces that a name without a namespace is looked up in, in
     /// order. The first one is where CREATE puts an object whose name has
-    /// no namespace.
+    /// no namespace. As for a statement, a namespace of the main database
+    /// that the current role has no USAGE on is left out.
     pub fn search_order(&self) -> Vec<Qualifier> {
-        self.current_qualifiers()
-            .search_order(self.search_path.read().as_deref())
+        let mut order = self
+            .current_qualifiers()
+            .search_order(self.search_path.read().as_deref());
+        let role = self.current_role();
+        let dialect = self.db.dialect();
+        self.with_schema(MAIN_DB_ID, |schema| {
+            if dialect.role_is_superuser(schema, role) {
+                return;
+            }
+            order.retain(|namespace| {
+                role_may_use_namespace(&*dialect, schema, namespace.target, role)
+            });
+        });
+        order
     }
 
     pub fn session_role(&self) -> RoleId {
@@ -3665,7 +3679,8 @@ impl Connection {
     }
 
     /// Statements prepared under the previous role are prepared again, because
-    /// privileges are checked when a statement is prepared.
+    /// a statement is compiled for one role: the checks that run when it is
+    /// prepared, and the row-level security that limits it, are of that role.
     pub fn set_current_role(&self, role: RoleId) {
         *self.current_role.write() = role;
         self.bump_prepare_context_generation();
@@ -3992,6 +4007,33 @@ impl Connection {
             .into_iter()
             .find_map(|namespace| get(namespace, &seq_name))
             .ok_or_else(|| not_found(&seq_name))
+    }
+
+    /// Fails with `permission denied for schema` when `name`, the text of a
+    /// sequence name that a statement computed when it ran, gives a
+    /// namespace that the current role has no USAGE on. PostgreSQL reads
+    /// such a text as a regclass when the statement runs, and that lookup
+    /// needs USAGE before it looks for the sequence.
+    pub(crate) fn check_usage_of_sequence_name(&self, name: &str) -> Result<()> {
+        let rules = self.ident_rules();
+        let names = rules.names_in_text(name);
+        let Some([qualifier, _]) = names.as_deref() else {
+            return Ok(());
+        };
+        let qualifier = crate::util::normalize_ident(rules, qualifier);
+        let Some(namespace) = self.current_qualifiers().get(&qualifier) else {
+            return Ok(());
+        };
+        let role = self.current_role();
+        let dialect = self.db.dialect();
+        let may_use = self.with_schema(MAIN_DB_ID, |schema| {
+            dialect.role_is_superuser(schema, role)
+                || role_may_use_namespace(&*dialect, schema, namespace.target, role)
+        });
+        if may_use {
+            return Ok(());
+        }
+        Err(namespace_usage_denied(&qualifier))
     }
 
     /// Record that this connection has seen a value from the named sequence (for currval).
@@ -4677,7 +4719,7 @@ impl Connection {
         callback: crate::ContextCollationFunction,
         context_destructor: Option<crate::ContextDestructor>,
     ) {
-        let normalized_name = crate::util::fold_ascii_case(&name);
+        let normalized_name = crate::util::fold_ascii_case(&name).into_owned();
         Arc::make_mut(&mut self.syms.write().collations).insert(
             normalized_name.clone(),
             function::ExternalCollation::new(
@@ -4692,7 +4734,7 @@ impl Connection {
 
     pub fn unregister_external_collation(&self, name: &str) {
         if Arc::make_mut(&mut self.syms.write().collations)
-            .remove(&crate::util::fold_ascii_case(name))
+            .remove(crate::util::fold_ascii_case(name).as_ref())
             .is_some()
         {
             self.bump_prepare_context_generation();
@@ -5549,14 +5591,15 @@ impl SymbolTable {
     /// The function with the name `name`, whatever number of arguments it
     /// takes.
     pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
-        self.functions
-            .get(name)
-            .or_else(|| self.functions.get(&crate::util::fold_ascii_case(name)))
+        self.functions.get(name).or_else(|| {
+            self.functions
+                .get(crate::util::fold_ascii_case(name).as_ref())
+        })
     }
 
     pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
         self.collations
-            .get(&crate::util::fold_ascii_case(name))
+            .get(crate::util::fold_ascii_case(name).as_ref())
             .map(|external| external.collation)
     }
 

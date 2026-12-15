@@ -11,7 +11,9 @@ use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindCont
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
-use crate::translate::trigger_exec::{columns_modified_by_triggers, get_triggers_including_temp};
+use crate::translate::trigger_exec::{
+    columns_modified_by_triggers, get_triggers_including_temp, UpdatedColumns,
+};
 use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
@@ -101,26 +103,27 @@ pub fn plan_update(
 /// After planning, the right-hand side (SELECT x, y FROM s) becomes a
 /// SubqueryResult with 2 columns, and this is split into 2 1-column SubqueryResult expressions
 /// i.e. one per each SET assignment.
-pub(crate) fn split_update_set_values(
-    mut expr: Expr,
+///
+/// Each value keeps the box of its parsed expression, so that a value is not
+/// moved out of its box and boxed again.
+#[allow(clippy::vec_box)]
+pub(super) fn split_update_set_values(
+    mut expr: Box<Expr>,
     target_count: usize,
-) -> crate::Result<Vec<Expr>> {
-    while let Expr::Parenthesized(mut exprs) = expr {
-        match exprs.len() {
-            1 => expr = *exprs.pop().expect("single parenthesized expr"),
-            _ => {
-                expr = Expr::Parenthesized(exprs);
-                break;
-            }
+) -> crate::Result<Vec<Box<Expr>>> {
+    while let Expr::Parenthesized(exprs) = expr.as_mut() {
+        if exprs.len() != 1 {
+            break;
         }
+        expr = exprs.pop().expect("single parenthesized expr");
     }
 
-    match expr {
+    match *expr {
         Expr::Parenthesized(vals) => {
             if vals.len() != target_count {
                 bail_parse_error!("{} columns assigned {} values", target_count, vals.len());
             }
-            Ok(vals.into_iter().map(|expr| *expr).collect())
+            Ok(vals)
         }
         Expr::SubqueryResult {
             subquery_id,
@@ -138,23 +141,25 @@ pub(crate) fn split_update_set_values(
                 bail_parse_error!("{} columns assigned {} values", target_count, num_regs);
             }
             Ok((0..num_regs)
-                .map(|offset| Expr::SubqueryResult {
-                    subquery_id,
-                    lhs: lhs.clone(),
-                    not_in,
-                    query_type: ast::SubqueryType::RowValue {
-                        result_reg_start,
-                        num_regs: 1,
-                        column: column + offset,
-                        row_count_reg,
-                    },
+                .map(|offset| {
+                    Box::new(Expr::SubqueryResult {
+                        subquery_id,
+                        lhs: lhs.clone(),
+                        not_in,
+                        query_type: ast::SubqueryType::RowValue {
+                            result_reg_start,
+                            num_regs: 1,
+                            column: column + offset,
+                            row_count_reg,
+                        },
+                    })
                 })
                 .collect())
         }
         Expr::Subquery(_) => Err(crate::LimboError::InternalError(
             "UPDATE set clause subquery should be planned before normalization".to_string(),
         )),
-        expr => {
+        _ => {
             if target_count != 1 {
                 bail_parse_error!("{} columns assigned 1 values", target_count);
             }
@@ -311,7 +316,7 @@ fn prepare_update_plan(
     let or_conflict = body.or_conflict.take();
     let indexed = body.indexed.take();
 
-    let table_name = table.legacy_name();
+    let table_name = table.legacy_name_ref();
 
     let target_table = JoinedTable {
         table: table.as_ref().clone(),
@@ -374,29 +379,32 @@ fn prepare_update_plan(
         check_update_from_column_ambiguity(from_tables.joined_tables(), connection.as_ref())?;
     }
 
-    let target_identifier = body.tbl_name.alias.as_ref().map_or_else(
-        || normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str()),
-        |alias| normalize_ident(resolver.schema().ident_rules(), alias.as_str()),
-    );
-    let target_table_name =
-        normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str());
     // The subqueries of RETURNING, and for a plain UPDATE also those of SET
     // and WHERE.
     let mut non_from_clause_subqueries = vec![];
     // The subqueries of the SELECT of UPDATE ... FROM: those of the ON
     // clauses, SET and WHERE.
     let mut select_subqueries = vec![];
-    // Reject fairly specific cases like UPDATE t SET x=5 FROM t.
-    let illegal_target_reference = from_tables.joined_tables().iter().any(|joined| {
-        joined.namespace == namespace
-            && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
-                == target_identifier
-            && crate::schema::ident::same(
-                resolver.schema().ident_rules(),
-                joined.table.name(),
-                &target_table_name,
-            )
-    });
+    // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
+    // UPDATE ... FROM has FROM tables, so the names are made only for it.
+    let illegal_target_reference = !from_tables.joined_tables().is_empty() && {
+        let target_identifier = body.tbl_name.alias.as_ref().map_or_else(
+            || normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str()),
+            |alias| normalize_ident(resolver.schema().ident_rules(), alias.as_str()),
+        );
+        let target_table_name =
+            normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str());
+        from_tables.joined_tables().iter().any(|joined| {
+            joined.namespace == namespace
+                && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
+                    == target_identifier
+                && crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    joined.table.name(),
+                    &target_table_name,
+                )
+        })
+    };
     if illegal_target_reference {
         bail_parse_error!(
             "target object/alias may not appear in FROM clause: {}",
@@ -543,16 +551,12 @@ fn prepare_update_plan(
 
     let columns_modified_by_triggers = match table.btree() {
         Some(btree) => {
-            let set_column_names: Vec<ast::Name> = set_clauses
-                .iter()
-                .flat_map(|set| set.column_names.iter().cloned())
-                .collect();
             let before_triggers = get_triggers_including_temp(
                 resolver,
                 namespace,
                 TriggerEvent::Update,
                 TriggerTime::Before,
-                Some(&set_column_names),
+                Some(UpdatedColumns::SetClauses(&set_clauses)),
                 &btree,
                 connection,
             );
@@ -590,14 +594,13 @@ fn prepare_update_plan(
             &result_columns,
             &select_subqueries,
         )?;
-        roles::check_write_privileges(
+        roles::require_write_privileges(
             resolver,
-            connection,
             namespace,
             &table_name,
             ast::Privilege::Update,
             reads_target_columns,
-        )?;
+        );
         row_checks = apply_update_policies(
             &mut read_scope_tables,
             &mut where_clause,
@@ -713,7 +716,7 @@ fn apply_update_policies(
     let row_checks = row_security::new_row_checks(
         resolver,
         target_table.namespace,
-        &target_table.table.legacy_name(),
+        &target_table.table.legacy_name_ref(),
         Command::Update,
         reads_target_columns,
     );
@@ -848,10 +851,9 @@ fn collect_update_set_clauses(
 
     for set in sets {
         let expr = std::mem::replace(&mut set.expr, Box::new(Expr::Literal(ast::Literal::Null)));
-        let values = split_update_set_values(*expr, set.col_names.len())?;
+        let values = split_update_set_values(expr, set.col_names.len())?;
 
-        for (col_name, expr) in set.col_names.iter().zip(values.into_iter()) {
-            let mut expr = Box::new(expr);
+        for (col_name, mut expr) in set.col_names.iter().zip(values) {
             let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
 
             let col_index = match column_lookup.get(&ident) {

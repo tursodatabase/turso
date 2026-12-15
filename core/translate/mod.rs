@@ -165,6 +165,16 @@ pub fn translate(
         )?,
     };
 
+    let required_permissions = resolver.required_permissions.take();
+    if !matches!(query_mode, QueryMode::Normal) {
+        // EXPLAIN does not run the statement, so the statement cannot check
+        // its privileges when it starts. As in PostgreSQL, a role may only
+        // explain a statement that it may run.
+        for relation in &required_permissions {
+            roles::check_relation_permissions(&connection, relation)?;
+        }
+    }
+    program.require_permissions(required_permissions);
     program.epilogue(schema);
 
     build_program(program, &connection, change_cnt_on, input)
@@ -256,6 +266,19 @@ fn new_resolver<'a>(
         row_security_role,
         origin,
     );
+    // As in PostgreSQL, a role that is not a superuser looks names up only
+    // in the namespaces it has USAGE on. The engine's statements look names
+    // up in every namespace.
+    if matches!(origin, crate::statement::StatementOrigin::Root)
+        && !resolver
+            .catalog
+            .dialect
+            .role_is_superuser(schema, connection.current_role())
+    {
+        resolver
+            .catalog
+            .limit_to_usable_namespaces(connection.current_role());
+    }
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
     #[cfg(feature = "simulator")]
@@ -999,6 +1022,7 @@ fn translate_other_statement(
             min_value,
             max_value,
             cycle,
+            data_type,
         } => {
             sequence::translate_create_sequence(
                 &seq_name,
@@ -1008,6 +1032,7 @@ fn translate_other_statement(
                 &min_value,
                 &max_value,
                 cycle,
+                data_type.as_ref(),
                 resolver,
                 connection,
                 program,

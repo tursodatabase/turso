@@ -44,10 +44,12 @@
 //!
 //! # Where checks happen
 //!
-//! Privileges and policies are checked when a statement is prepared, not
-//! when it runs. Changing the current role with
-//! [`crate::Connection::set_current_role`] therefore prepares statements
-//! again.
+//! A statement that reads or writes rows records the privileges it needs on
+//! each relation when it is prepared, as [`permission::RelationPermissions`],
+//! and checks them each time it starts to run, as PostgreSQL does. The other
+//! privileges and the policies are checked when a statement is prepared.
+//! Changing the current role with [`crate::Connection::set_current_role`]
+//! therefore prepares statements again.
 //!
 //! A superuser passes every privilege check, and row-level security does not
 //! limit superusers or the owner of a table.
