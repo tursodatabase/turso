@@ -229,7 +229,7 @@ mod tests {
     /// Builds a Float8 vector from the 100 quantized bytes, alpha and shift
     /// that `ArbitraryVector<100>` prints.
     fn f8_vector(data: &[u8; 108]) -> Vector<'static> {
-        let mut quantized = crate::alloc::Vec::new();
+        let mut quantized = crate::alloc::vec![];
         quantized.extend_from_slice(&data[..100]);
         let alpha = f32::from_le_bytes(data[100..104].try_into().unwrap());
         let shift = f32::from_le_bytes(data[104..108].try_into().unwrap());
