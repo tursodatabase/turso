@@ -3504,19 +3504,14 @@ fn apply_table_access_plan(
         }
     }
 
-    let (best_access_methods, best_table_numbers) = (
-        best_plan.best_access_methods().collect::<Vec<_>>(),
-        best_plan.table_numbers().collect::<Vec<_>>(),
-    );
-
     for table in table_references.joined_tables_mut() {
         table.plan_estimate = None;
     }
     let mut input_rows = initial_input_rows;
     let mut total_cost = 0.0;
-    for (position, (&table_idx, &access_method_idx)) in best_table_numbers
-        .iter()
-        .zip(&best_access_methods)
+    for (position, (table_idx, access_method_idx)) in best_plan
+        .table_numbers()
+        .zip(best_plan.best_access_methods())
         .enumerate()
     {
         let access_method = &access_methods_arena[access_method_idx];
@@ -3539,36 +3534,35 @@ fn apply_table_access_plan(
     // Collect hash join build/probe table indices. Build tables are excluded from the main
     // join order because they are consumed during hash build. A table may appear as both
     // probe and build (probe->build chaining) only when the build input is materialized.
-    let (hash_join_build_tables, hash_join_probe_tables): (TableMask, TableMask) =
-        best_access_methods
-            .iter()
-            .filter_map(|&am_idx| {
-                let arena = &access_methods_arena;
-                arena.get(am_idx).and_then(|am| {
-                    if let AccessMethodParams::HashJoin {
-                        build_table_idx,
-                        probe_table_idx,
-                        ..
-                    } = &am.params
-                    {
-                        Some((*build_table_idx, *probe_table_idx))
-                    } else {
-                        None
-                    }
-                })
+    let (hash_join_build_tables, hash_join_probe_tables): (TableMask, TableMask) = best_plan
+        .best_access_methods()
+        .filter_map(|am_idx| {
+            let arena = &access_methods_arena;
+            arena.get(am_idx).and_then(|am| {
+                if let AccessMethodParams::HashJoin {
+                    build_table_idx,
+                    probe_table_idx,
+                    ..
+                } = &am.params
+                {
+                    Some((*build_table_idx, *probe_table_idx))
+                } else {
+                    None
+                }
             })
-            .try_unzip()?;
+        })
+        .try_unzip()?;
     #[cfg(debug_assertions)]
     {
         let mut probe_tables: TableMask = TableMask::default();
         let mut build_tables: HashMap<usize, bool> = HashMap::default();
         let mut pos_by_table: Vec<Option<usize>> =
             vec![None; table_references.joined_tables().len()];
-        for (pos, table_idx) in best_table_numbers.iter().enumerate() {
-            pos_by_table[*table_idx] = Some(pos);
+        for (pos, table_idx) in best_plan.table_numbers().enumerate() {
+            pos_by_table[table_idx] = Some(pos);
         }
 
-        for &am_idx in best_access_methods.iter() {
+        for am_idx in best_plan.best_access_methods() {
             let arena = &access_methods_arena;
             let Some(am) = arena.get(am_idx) else {
                 continue;
@@ -3610,15 +3604,15 @@ fn apply_table_access_plan(
 
     // A collect of a filter does not know the number of tables, so its list
     // starts with room for 4 entries, also for one table.
-    let mut best_join_order: Vec<JoinOrderMember> = Vec::with_capacity(best_table_numbers.len());
+    let mut best_join_order: Vec<JoinOrderMember> = Vec::with_capacity(best_plan.data.len());
     best_join_order.extend(
-        best_table_numbers
-            .iter()
+        best_plan
+            .table_numbers()
             .filter(|table_number| {
-                !hash_join_build_tables.get(**table_number)
-                    || hash_join_probe_tables.get(**table_number)
+                !hash_join_build_tables.get(*table_number)
+                    || hash_join_probe_tables.get(*table_number)
             })
-            .map(|&table_number| JoinOrderMember {
+            .map(|table_number| JoinOrderMember {
                 table_id: table_references.joined_tables_mut()[table_number].internal_id,
                 original_idx: table_number,
                 is_outer: table_references.joined_tables_mut()[table_number]
@@ -3631,7 +3625,11 @@ fn apply_table_access_plan(
     // Mutate the Operations in `joined_tables` to use the selected access methods.
     // We iterate over ALL tables (including hash join build tables) to set their operations,
     // even though build tables are not in best_join_order.
-    for (i, &table_idx) in best_table_numbers.iter().enumerate() {
+    for (i, (table_idx, access_method_idx)) in best_plan
+        .table_numbers()
+        .zip(best_plan.best_access_methods())
+        .enumerate()
+    {
         // Skip tables that already have an IndexMethodQuery operation set.
         // This happens when the first table was optimized with a custom index (e.g., FTS)
         // and we're continuing to optimize remaining tables in a multi-table query.
@@ -3641,7 +3639,7 @@ fn apply_table_access_plan(
         ) {
             continue;
         }
-        let access_method = &mut access_methods_arena[best_access_methods[i]];
+        let access_method = &mut access_methods_arena[access_method_idx];
         match &mut access_method.params {
             AccessMethodParams::BTreeTable {
                 iter_dir,
@@ -3652,7 +3650,7 @@ fn apply_table_access_plan(
                 if *build_index {
                     turso_assert!(index.is_none(), "a new temporary index must not exist yet");
                     let prior_tables: TableMask =
-                        best_table_numbers.iter().take(i).copied().try_collect()?;
+                        best_plan.table_numbers().take(i).try_collect()?;
                     *constraint_refs = constraints::usable_constraints_for_lhs_mask(
                         &constraints_per_table[table_idx].constraints,
                         &constraints_per_table[table_idx].temporary_index_terms,
