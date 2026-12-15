@@ -1,6 +1,6 @@
 //! Tests for invalid PostgreSQL SQL that should fail to parse
 
-use turso_pg_parser::parse;
+use turso_pg_parser::{parse, ParseError};
 
 #[test]
 fn test_invalid_syntax() {
@@ -271,5 +271,58 @@ fn test_invalid_operators() {
             parse(sql).is_err(),
             "Should fail to parse invalid operator: {sql}"
         );
+    }
+}
+
+/// The errors of the grammar and the scanner that PostgreSQL does not give
+/// as plain syntax errors, or that have a hint, get the SQLSTATE and the hint
+/// of PostgreSQL.
+#[test]
+fn test_grammar_errors_have_the_sqlstate_and_the_hint_of_postgresql() {
+    let limit_hint = Some("Use separate LIMIT and OFFSET clauses.");
+    let cases = [
+        (
+            "SELECT count(*) OVER (ROWS UNBOUNDED FOLLOWING) FROM t",
+            "42P20",
+            None,
+        ),
+        ("SELECT 1 LIMIT 1, 2", "42601", limit_hint),
+        ("SELECT 1 WHERE UNIQUE (SELECT 1)", "0A000", None),
+        ("CREATE ROLE none", "42939", None),
+        // The scanner refuses a bad escape in E'...', and the parser one in
+        // U&'...', with the same message.
+        (
+            r"SELECT E'\u00zz'",
+            "22025",
+            Some(r"Unicode escapes must be \uXXXX or \UXXXXXXXX."),
+        ),
+        (
+            r"SELECT U&'\00zz'",
+            "42601",
+            Some(r"Unicode escapes must be \XXXX or \+XXXXXX."),
+        ),
+        // The parser refuses the escape in U&'...' before the scanner gets
+        // to the one in E'...'.
+        (
+            r"SELECT U&'\00zz', E'\u00zz'",
+            "42601",
+            Some(r"Unicode escapes must be \XXXX or \+XXXXXX."),
+        ),
+    ];
+    for (sql, expected_sqlstate, expected_hint) in cases {
+        match parse(sql) {
+            Err(ParseError::Sqlstate { sqlstate, hint, .. }) => assert_eq!(
+                (sqlstate, hint.as_deref()),
+                (expected_sqlstate, expected_hint),
+                "{sql}"
+            ),
+            other => panic!("{sql}: expected an error with a SQLSTATE, got {other:?}"),
+        }
+    }
+    match turso_pg_parser::split_statements("SELECT 1; SELECT 1 LIMIT 1, 2") {
+        Err(ParseError::Sqlstate { sqlstate, hint, .. }) => {
+            assert_eq!((sqlstate, hint.as_deref()), ("42601", limit_hint))
+        }
+        other => panic!("expected an error with a SQLSTATE, got {other:?}"),
     }
 }
