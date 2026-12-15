@@ -177,11 +177,11 @@ fn test_pg_set_config_validates_arguments(db: TempDatabase) {
         ),
         (
             "SELECT set_config('search_path', 5, false)",
-            "set_config requires a text value",
+            "function set_config(unknown, integer, boolean) does not exist",
         ),
         (
             "SELECT set_config('search_path', '', 2)",
-            "set_config requires a boolean",
+            "function set_config(unknown, unknown, integer) does not exist",
         ),
         (
             "SELECT set_config('search_path', 'public,', false)",
@@ -641,10 +641,10 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     let conn = db.connect_limbo();
     for (sql, expected) in [
         ("SELECT quote_ident('Foo')", Value::build_text("\"Foo\"")),
-        ("SELECT booleq(1, 0)", Value::from_i64(0)),
-        ("SELECT boolne(1, 0)", Value::from_i64(1)),
+        ("SELECT booleq(true, false)", Value::from_i64(0)),
+        ("SELECT boolne(true, false)", Value::from_i64(1)),
         (
-            "SELECT format_type(1043)",
+            "SELECT format_type(1043, NULL)",
             Value::build_text("character varying"),
         ),
         (
@@ -653,10 +653,10 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
         ),
         ("SELECT pg_get_expr('x + 7', 1)", Value::build_text("x + 7")),
         (
-            "SELECT pg_get_expr('x + 7', 1, 1)",
+            "SELECT pg_get_expr('x + 7', 1, true)",
             Value::build_text("x + 7"),
         ),
-        ("SELECT pg_get_expr('x + 7', NULL, 1)", Value::Null),
+        ("SELECT pg_get_expr('x + 7', NULL, true)", Value::Null),
     ] {
         assert_eq!(
             conn.prepare(sql).unwrap().run_collect_rows().unwrap(),
@@ -852,7 +852,6 @@ fn test_pg_builtin_settings_validate_all_entry_points(db: TempDatabase) {
         ("transaction_timeout", "0", "0", "1"),
         ("row_security", "false", "off", "on"),
         ("quote_all_identifiers", "false", "off", "on"),
-        ("check_function_bodies", "false", "off", "on"),
         ("synchronize_seqscans", "false", "off", "on"),
         ("default_tablespace", "", "", "other"),
         ("default_tablespace", "", "", "   "),

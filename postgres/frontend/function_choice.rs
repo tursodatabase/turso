@@ -13,7 +13,7 @@ use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
 use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
-use crate::procs::PROCS;
+use crate::procs::procs_named;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
@@ -135,7 +135,11 @@ pub(crate) fn choose_function(
     windowed: bool,
     args: &dyn Fn() -> Vec<OperandType>,
 ) -> Result<FunctionChoice> {
-    let name = name.to_ascii_lowercase();
+    let name = match name {
+        turso_pg_parser::functions::GREATEST_FUNCTION => "greatest".to_string(),
+        turso_pg_parser::functions::LEAST_FUNCTION => "least".to_string(),
+        other => other.to_ascii_lowercase(),
+    };
     if name == NUMERIC_SUM || name == NUMERIC_AVG {
         return Ok(cast_result("numeric"));
     }
@@ -152,7 +156,7 @@ pub(crate) fn choose_function(
     if let Some(choice) = crate::function_resolution::choose(&name, &args)? {
         return Ok(choice);
     }
-    if PROCS.iter().any(|row| row.name == name) {
+    if !procs_named(&name).is_empty() {
         check_arguments_that_never_cast(&name, &args)?;
     }
     // `numeric(numeric, int4)` gives a numeric.
@@ -245,8 +249,6 @@ pub(crate) fn choose_function(
             FunctionChoice::LeftToTheEngine => aggregate_of_floats(args, Some("float8")),
             chosen => chosen,
         },
-        // The translator writes `greatest` and `least` as the `max` and `min` of several
-        // arguments.
         // The translator writes ARRAY[...] as a call of `array`.
         "array" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" if args.len() > 1 => common_type_choice(&name, args)?,
@@ -423,9 +425,10 @@ fn check_arguments_that_never_cast(name: &str, args: &[OperandType]) -> Result<(
     if oids.iter().all(Option::is_none) {
         return Ok(());
     }
-    let mut same_arity = PROCS
+    let mut same_arity = procs_named(name)
         .iter()
-        .filter(|row| row.name == name && row.arg_types.len() == args.len())
+        .copied()
+        .filter(|row| row.arg_types.len() == args.len())
         .peekable();
     if same_arity.peek().is_none() {
         return Ok(());

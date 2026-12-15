@@ -1037,7 +1037,7 @@ pub enum MakeFromBtreePhase {
     /// After the sqlite_schema scan completes we walk each sequence's
     /// backing table to reconstruct its descriptor (start / inc / min /
     /// max / cycle). These two phases drive that scan via the
-    /// `sequence_cursor` field on the state, yielding `IOResult::IO` on
+    /// `cursor` field on the state, yielding `IOResult::IO` on
     /// each cursor I/O — the previous implementation called the
     /// synchronous `populate_sequences(pager)` helper at the EOF of
     /// `FetchingRecord`, which blocked the pager inside an async state
@@ -1059,15 +1059,18 @@ pub enum MakeFromBtreePhase {
 /// State machine for async schema loading - passed by caller, not stored on Schema
 pub struct MakeFromBtreeState {
     phase: MakeFromBtreePhase,
+    /// The cursor of the table that the current phase scans: sqlite_schema,
+    /// then the backing table of each sequence (the back of
+    /// `sequence_sources`), then the types table. A phase drops its cursor
+    /// before the next phase opens one, so one cursor is enough. A b-tree
+    /// cursor is about 1.5 KiB, and the open state of a database keeps this
+    /// state.
     cursor: Option<BTreeCursor>,
     unbuilt: Option<UnbuiltViewsAndIndexes>,
     read_tx_active: bool,
     /// Backing tables left to walk during the
     /// `PopulatingSequencesRewind`/`PopulatingSequencesFetch` phases.
     sequence_sources: Vec<SequenceBackingTableSource>,
-    /// Cursor for the source currently being scanned (the back of
-    /// `sequence_sources` is popped onto this when entering Rewind).
-    sequence_cursor: Option<BTreeCursor>,
     /// CREATE TYPE statements read from the types table.
     type_sqls: Vec<String>,
 }
@@ -1086,7 +1089,6 @@ impl MakeFromBtreeState {
             unbuilt: None,
             read_tx_active: false,
             sequence_sources: vec![],
-            sequence_cursor: None,
             type_sqls: vec![],
         }
     }
@@ -1523,6 +1525,16 @@ impl SchemaBuilder {
         self.schema
             .type_registry
             .insert_builtin(name.to_lowercase(), type_def);
+        self
+    }
+
+    /// Makes room for `additional` more tables in the root namespace, so that
+    /// the map of its tables does not grow again for each of them.
+    pub(crate) fn reserve_tables(mut self, additional: usize) -> Self {
+        self.schema
+            .namespace_mut(NamespaceId::ROOT)
+            .tables
+            .reserve(additional);
         self
     }
 
@@ -3606,14 +3618,14 @@ impl Schema {
                     // Either no sources left → load the types, or pop the
                     // next source and rewind its cursor.
                     if state.sequence_sources.is_empty() {
-                        state.sequence_cursor = None;
+                        state.cursor = None;
                         state.phase = MakeFromBtreePhase::LoadingTypesStart;
                         continue;
                     }
                     // Drop any cursor from a previous source before opening
                     // the new one (Drop logic on the BTreeCursor releases
                     // its page pins).
-                    state.sequence_cursor = None;
+                    state.cursor = None;
                     let source = state
                         .sequence_sources
                         .last()
@@ -3629,15 +3641,15 @@ impl Schema {
                     }
                     let cursor =
                         BTreeCursor::new_table(pager.clone(), source.root_page, source.num_columns);
-                    state.sequence_cursor = Some(cursor);
-                    let cursor = state.sequence_cursor.as_mut().expect("just set");
+                    state.cursor = Some(cursor);
+                    let cursor = state.cursor.as_mut().expect("just set");
                     return_if_io!(cursor.rewind());
                     state.phase = MakeFromBtreePhase::PopulatingSequencesFetch;
                 }
 
                 MakeFromBtreePhase::PopulatingSequencesFetch => {
                     let cursor = state
-                        .sequence_cursor
+                        .cursor
                         .as_mut()
                         .expect("cursor must be initialized in PopulatingSequencesRewind");
                     let record = return_if_io!(cursor.record());
@@ -3661,7 +3673,7 @@ impl Schema {
                     // Drop the cursor before transitioning back so we
                     // release its page pins before the next source's
                     // rewind starts.
-                    state.sequence_cursor = None;
+                    state.cursor = None;
                     state.phase = MakeFromBtreePhase::PopulatingSequencesRewind;
                 }
 
@@ -7385,6 +7397,98 @@ impl BTreeTable {
         });
     }
 
+    /// Replaces the column-level foreign keys of the column `column_name` with
+    /// the `REFERENCES` clauses in `constraints`, keeps the `FOREIGN KEY (...)`
+    /// table constraints, and numbers all the foreign keys of the table again
+    /// with `renumber_foreign_keys`. `column_name` must already be a column of
+    /// the table. On error, the table does not change.
+    ///
+    /// ALTER COLUMN calls this because its new definition replaces the old one
+    /// in the stored SQL. ADD COLUMN calls it for the new column.
+    #[turso_macros::spec(
+        requires: self.get_column(column_name).is_some(),
+        captures: self.foreign_keys.iter().map(Arc::as_ptr).collect::<Vec<_>>() as old_keys,
+        ensures: |out| out.is_ok()
+            || self.foreign_keys.iter().map(Arc::as_ptr).eq(old_keys.iter().copied()),
+    )]
+    pub(crate) fn replace_column_foreign_keys(
+        &mut self,
+        column_name: &str,
+        constraints: &[ast::NamedColumnConstraint],
+        supports_namespaces: bool,
+    ) -> Result<()> {
+        let rules = self.name.rules();
+        let references = constraints
+            .iter()
+            .filter(|c| matches!(c.constraint, ast::ColumnConstraint::ForeignKey { .. }));
+
+        // The rank only orders the keys of this column among themselves.
+        // renumber_foreign_keys gives the final numbers.
+        let mut new_foreign_keys = vec![];
+
+        for (rank, constraint) in references.enumerate() {
+            let fk = ForeignKey::from_column_constraint(
+                column_name,
+                constraint,
+                rank,
+                supports_namespaces,
+                rules,
+                // ALTER TABLE does not check the referenced table and columns.
+                ForeignKeyColumnCountCheck::WhenParsed,
+            )?;
+            new_foreign_keys.push(Arc::new(fk));
+        }
+
+        self.foreign_keys.retain(|fk| {
+            fk.placement == ConstraintPlacement::Table
+                || !crate::schema::ident::same(rules, &fk.child_columns[0], column_name)
+        });
+        self.foreign_keys.extend(new_foreign_keys);
+        self.renumber_foreign_keys();
+        Ok(())
+    }
+
+    /// Sets the `decl_order` of each foreign key in declaration order: the
+    /// `REFERENCES` clauses in column order, then the `FOREIGN KEY` table
+    /// constraints. PRAGMA foreign_key_list takes its ids from `decl_order`,
+    /// and the order of the parent-side actions comes from it
+    /// (`Schema::resolved_fks_referencing`). CREATE TABLE, ADD COLUMN and
+    /// ALTER COLUMN all call this, so the ids and the action order do not
+    /// change when the database is opened again.
+    ///
+    /// `self.foreign_keys` has a different order: `create_table` puts the
+    /// table constraints first, then the `REFERENCES` clauses in column order.
+    /// This function puts `self.foreign_keys` in that order, so the foreign
+    /// keys of the table after ALTER COLUMN are the same as after a reopen.
+    /// The child-side checks go through the keys in this order
+    /// (`Schema::resolved_fks_for_child`).
+    fn renumber_foreign_keys(&mut self) {
+        let mut foreign_keys = std::mem::replace(&mut self.foreign_keys, vec![]);
+        foreign_keys.sort_by_key(|fk| match fk.placement {
+            ConstraintPlacement::Column => {
+                let (column_index, _) = self
+                    .get_column(&fk.child_columns[0])
+                    .expect("a REFERENCES clause is in the definition of a column of its table");
+
+                (0, column_index, fk.decl_order)
+            }
+            ConstraintPlacement::Table => (1, 0, fk.decl_order),
+        });
+
+        for (decl_order, fk) in foreign_keys.iter_mut().enumerate() {
+            if fk.decl_order != decl_order {
+                Arc::make_mut(fk).decl_order = decl_order;
+            }
+        }
+
+        // The sort put the REFERENCES clauses first. Move them after the
+        // table constraints, where create_table puts them.
+        let column_fk_count =
+            foreign_keys.partition_point(|fk| fk.placement == ConstraintPlacement::Column);
+        foreign_keys.rotate_left(column_fk_count);
+        self.foreign_keys = foreign_keys;
+    }
+
     /// Binds each generated column, CHECK constraint and DEFAULT that is not
     /// bound yet, for a statement that uses a copy of the table that the
     /// schema does not have, as ALTER TABLE does. The schema binds its own tables in
@@ -7974,22 +8078,11 @@ pub fn create_table(
             // are pushed has room for at least four, and doubles its room when
             // it is full.
             cols.try_reserve_exact(columns.len())?;
-            let column_fk_count = columns
-                .iter()
-                .flat_map(|col| col.constraints.iter())
-                .filter(|constraint| {
-                    matches!(
-                        &constraint.constraint,
-                        ast::ColumnConstraint::ForeignKey { .. }
-                    )
-                })
-                .count();
 
             // we need to preserve order of unique sets definition
             // but also, we analyze constraints first in order to check PRIMARY KEY constraint and recognize rowid alias properly
             // that's why we maintain 2 unique_set sequences and merge them together in the end
 
-            let mut table_fk_order = column_fk_count;
             for c in constraints {
                 if let ast::TableConstraint::PrimaryKey {
                     columns,
@@ -8043,13 +8136,14 @@ pub fn create_table(
                     let fk = ForeignKey::from_table_constraint(
                         tbl_name,
                         c,
-                        table_fk_order,
+                        // Ranks the table constraints among themselves;
+                        // renumber_foreign_keys gives the final numbers.
+                        foreign_keys.len(),
                         supports_namespaces,
                         rules,
                         fk_column_count_check,
                     )?;
                     foreign_keys.try_push(Arc::new(fk))?;
-                    table_fk_order += 1;
                 } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
                     check_constraints.try_push(CheckConstraint::new(
                         c.name.as_ref(),
@@ -8065,7 +8159,6 @@ pub fn create_table(
             // Issue: https://github.com/tursodatabase/turso/issues/3665
             let mut primary_key_desc_columns_constraint = false;
 
-            let mut column_fk_order = 0;
             for ast::ColumnDefinition {
                 col_name,
                 col_type,
@@ -8215,13 +8308,15 @@ pub fn create_table(
                             let fk = ForeignKey::from_column_constraint(
                                 &name,
                                 c_def,
-                                column_fk_order,
+                                // Ranks the REFERENCES clauses of one column
+                                // among themselves; renumber_foreign_keys gives
+                                // the final numbers.
+                                foreign_keys.len(),
                                 supports_namespaces,
                                 rules,
                                 fk_column_count_check,
                             )?;
                             foreign_keys.try_push(Arc::new(fk))?;
-                            column_fk_order += 1;
                         }
                         ast::ColumnConstraint::Identity(kind) => {
                             identity_col = Some(*kind);
@@ -8441,6 +8536,7 @@ pub fn create_table(
         schema_order: None,
         column_dependencies: Default::default(),
     };
+    table.renumber_foreign_keys();
     table.prepare_generated_columns()?;
     if table.is_strict {
         for column in table.columns.iter_mut() {

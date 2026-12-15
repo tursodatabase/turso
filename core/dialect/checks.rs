@@ -1,6 +1,7 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
-use super::{CastSource, TypeRef};
+use super::{CastSource, Dependent, TypeRef};
+use crate::namespace::NamespaceId;
 use crate::schema::{BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, TypeDef};
 use crate::{ast, Result};
 
@@ -130,4 +131,19 @@ pub trait DialectChecks {
     ///
     /// SQLite indexes values of any type.
     fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+
+    /// Refuses `TRUNCATE` of `table` in `namespace` because of `dependents`,
+    /// the objects that depend on the table (see
+    /// [super::Dialect::relation_dependents]) and that the statement does
+    /// not truncate too.
+    ///
+    /// PostgreSQL refuses with 0A000 when one of them is a foreign key, and
+    /// views do not count. SQLite has no `TRUNCATE`.
+    fn check_truncate(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+        dependents: &[Dependent],
+    ) -> Result<()>;
 }

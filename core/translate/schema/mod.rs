@@ -2992,10 +2992,11 @@ pub(crate) enum DroppedWithSequences<'a> {
 /// Describes the first object that still calls a sequence function on one
 /// of `sequences` of `namespace` once `dropped` is gone: a column default,
 /// generated column, CHECK constraint, row security policy, index, view or
-/// trigger. Objects of the namespace that the connection is dropping do not
-/// count.
-// FIXME: this walks every expression the schema stores. Replace it with the
-// dependency rows of pg_depend once they are stored.
+/// trigger. Objects of a relation in the connection's removal scope do not
+/// count, because the statement removes them too.
+// FIXME(pg-depend): This finds the users of the sequences by walking every
+// expression that the schema stores. The pg_depend rows of the sequences
+// replace this scan.
 pub(crate) fn find_object_using_sequence(
     resolver: &Resolver,
     connection: &Connection,
@@ -3006,8 +3007,9 @@ pub(crate) fn find_object_using_sequence(
     if sequences.is_empty() {
         return Ok(None);
     }
-    let namespace_being_dropped = (namespace.database_id == MAIN_DB_ID)
-        .then(|| connection.namespace_being_dropped())
+
+    let removal_scope = (namespace.database_id == MAIN_DB_ID)
+        .then(|| connection.removal_scope())
         .flatten();
     let is_dropped_table = |owner_namespace: NamespaceId, table_name: &str| {
         owner_namespace == namespace.id
@@ -3025,7 +3027,11 @@ pub(crate) fn find_object_using_sequence(
         if database_id != namespace.database_id {
             return false;
         }
-        if namespace_being_dropped == Some(owner_namespace) {
+
+        if removal_scope
+            .as_ref()
+            .is_some_and(|scope| scope.removes(owner_namespace, owner.relation_name()))
+        {
             return true;
         }
         match owner {
@@ -3070,8 +3076,11 @@ pub(crate) fn find_object_using_sequence(
     for (database_id, _, _) in connection.list_all_databases() {
         resolver.with_schema(database_id, |schema| {
             walk_schema_expressions(schema, dialect, &mut |owner_namespace, owner, expr| {
-                if usage.is_none() && !is_dropped(database_id, owner_namespace, &owner) {
+                // Most nodes call no sequence, so the owner test, which scans
+                // the removal scope and allocates, runs only on a call.
+                if usage.is_none() {
                     usage = checked_sequence_called_by(expr)
+                        .filter(|_| !is_dropped(database_id, owner_namespace, &owner))
                         .map(|sequence| (owner.to_string(), sequence));
                 }
                 Ok(if usage.is_some() {

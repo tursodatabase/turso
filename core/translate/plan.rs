@@ -143,8 +143,9 @@ pub struct ResultSetColumn {
     pub contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
     /// for conditions, a registered type or an array. `expr` is only a
-    /// placeholder in a VALUES list.
-    pub(crate) values_type: Option<ExprType>,
+    /// placeholder in a VALUES list. It is boxed because few columns have
+    /// it, and a prepared program keeps its result columns.
+    pub(crate) values_type: Option<Box<ExprType>>,
 }
 
 impl ResultSetColumn {
@@ -1185,8 +1186,9 @@ pub struct SelectPlan {
     /// where clause split into a vec at 'AND' boundaries. all join conditions also get shoved in here,
     /// and we keep track of which join they came from (mainly for OUTER JOIN processing)
     pub where_clause: Vec<WhereTerm>,
-    /// group by clause
-    pub group_by: Option<GroupBy>,
+    /// The GROUP BY clause. It is boxed because most queries have none, and
+    /// inline it makes each plan 120 bytes larger.
+    pub(crate) group_by: Option<Box<GroupBy>>,
     /// order by clause
     pub order_by: Vec<(Box<ast::Expr>, SortOrder, Option<ast::NullsOrder>)>,
     /// all the aggregates collected from the result columns, order by, and (TODO) having clauses
@@ -1394,8 +1396,12 @@ pub struct DeletePlan {
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this DELETE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
-    /// True if foreign key constraints are on and the target table is the child or the
-    /// parent of a foreign key (sqlite3FkRequired in SQLite).
+    /// True if foreign key constraints are on and the target table is the child
+    /// or the parent of a foreign key (sqlite3FkRequired in SQLite). False for
+    /// a TRUNCATE when the dialect runs no foreign key actions on table removal
+    /// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+    /// DELETE emitter emits foreign key instructions for the deleted rows only
+    /// when this is true.
     pub checks_fks: bool,
 }
 
@@ -3250,7 +3256,9 @@ impl Operation {
                         && seek_def.prefix[0].eq.is_some()
                         && matches!(seek_def.start.last_component, SeekKeyComponent::None);
                 };
-                if !idx.unique {
+                // An IN column seeks once for each IN value, so the search
+                // can touch more than one row.
+                if !idx.unique || seek_def.in_key_component().is_some() {
                     return false;
                 }
                 // All index columns must have equality constraints.
@@ -4180,6 +4188,23 @@ impl SeekDef {
         }
     }
 
+    /// Whether the key component at `pos` is an IN column: the search reads
+    /// the IN values in a loop and seeks once for each value.
+    pub fn is_in_key_component(&self, pos: usize) -> bool {
+        self.prefix
+            .get(pos)
+            .is_some_and(|component| component.in_values.is_some())
+    }
+
+    /// The position and the values of the IN column of the key, if the key
+    /// has one.
+    pub fn in_key_component(&self) -> Option<(usize, &InSeekSource)> {
+        self.prefix
+            .iter()
+            .enumerate()
+            .find_map(|(pos, component)| Some((pos, component.in_values.as_ref()?)))
+    }
+
     /// Whether the key component at `pos` came from a NULL-matching equality
     /// (`x IS <expr>`) rather than `x = <expr>`.
     ///
@@ -4305,7 +4330,10 @@ pub enum Search {
     /// A search on a table btree (via `rowid`) or a secondary index search. Uses bytecode instructions like SeekGE, SeekGT etc.
     Seek {
         index: Option<Arc<Index>>,
-        seek_def: SeekDef,
+        /// Boxed, because a seek definition is large and most tables are
+        /// scanned or found by rowid. Inline, it made the operation of each
+        /// table of a plan more than twice as large.
+        seek_def: Box<SeekDef>,
     },
     /// An IN-driven index seek. Iterates an ephemeral B-tree of IN values and
     /// for each value seeks into the real index (or table, if seek by rowid).
@@ -4348,7 +4376,9 @@ pub struct Aggregate {
     pub args: Vec<ast::Expr>,
     pub original_expr: ast::Expr,
     pub distinctness: Distinctness,
-    pub filter_expr: Option<ast::Expr>,
+    /// The FILTER clause. Few aggregates have one, so the expression is
+    /// boxed: inline, it makes each aggregate 120 bytes larger.
+    pub(crate) filter_expr: Option<Box<ast::Expr>>,
     /// For `percentile_cont`/`percentile_disc`: register holding the fraction
     /// after it has been evaluated and range-checked once per invocation,
     /// before the aggregate row loop. Populated by `InitLoop::emit`.
@@ -4361,7 +4391,7 @@ impl Aggregate {
         args: &[Box<Expr>],
         expr: &Expr,
         distinctness: Distinctness,
-        filter_expr: Option<ast::Expr>,
+        filter_expr: Option<Box<ast::Expr>>,
     ) -> Self {
         Aggregate {
             order_cursor: None,
@@ -4402,7 +4432,7 @@ impl Aggregate {
     pub fn input_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
         self.args
             .iter()
-            .chain(self.filter_expr.iter())
+            .chain(self.filter_expr.as_deref())
             .chain(self.order_by().iter().map(|term| term.expr.as_ref()))
     }
 

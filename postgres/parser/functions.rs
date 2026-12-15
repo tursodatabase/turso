@@ -63,6 +63,19 @@ pub fn is_system_column(name: &str) -> bool {
     )
 }
 
+/// The calls that the translator writes for the nodes `MinMaxExpr` of
+/// PostgreSQL, `GREATEST` and `LEAST`. PostgreSQL has no function of these
+/// names, so a function that a user creates as `greatest` is a different
+/// function.
+// FIXME(pg-minmax-expr): The translator hand-codes MinMaxExpr as a call of a
+// name that no user is meant to write, and the frontend resolves the name to the
+// scalar max and min of the engine. A user who writes the name gets that call,
+// where PostgreSQL fails with 42883, because a stored expression holds the name
+// as text and must compile again. A node of its own in the AST, typed with
+// select_common_type, replaces the names.
+pub const GREATEST_FUNCTION: &str = "__pg_greatest";
+pub const LEAST_FUNCTION: &str = "__pg_least";
+
 /// The built-in function called `name`, compared without regard to case.
 pub fn pg_func(name: &str) -> Option<&'static PgFunc> {
     PG_FUNCS.get(name.to_ascii_lowercase().as_str())

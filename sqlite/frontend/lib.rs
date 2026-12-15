@@ -72,9 +72,10 @@ impl Dialect for SqliteDialect {
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+    ) -> turso_core::Result<turso_core::SqlFunctionLookup> {
         // SQLite has no functions that users define in SQL.
-        Ok(None)
+        Ok(turso_core::SqlFunctionLookup::None)
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -323,6 +324,10 @@ impl Dialect for SqliteDialect {
 
     fn checks_restrict_before_actions(&self) -> bool {
         false
+    }
+
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        true
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -597,6 +602,16 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_truncate(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+        _dependents: &[Dependent],
+    ) -> Result<()> {
         Ok(())
     }
 }

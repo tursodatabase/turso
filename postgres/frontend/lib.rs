@@ -37,6 +37,7 @@ mod schema_init;
 mod schema_state;
 mod sequence_rows;
 mod session;
+mod set_returning;
 mod settings;
 mod sql_functions;
 mod statement;

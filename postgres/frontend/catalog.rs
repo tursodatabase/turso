@@ -29,14 +29,14 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr, walk_expr_mut, Connection, Dialect, DialectChecks,
+    text_array_literal, walk_expr, walk_expr_mut, Connection, Dialect, DialectChecks, DialectError,
     DialectTyping, Func, IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register,
     Result, ScalarFunc, Statement, Value, WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{
-    CatalogTable, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgSequence,
+    CatalogTable, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -374,6 +374,30 @@ impl Dialect for PostgresDialect {
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
+        // FIXME(pg-minmax-expr): GREATEST and LEAST are the nodes MinMaxExpr in
+        // PostgreSQL. The translator writes them as calls of two names that
+        // PostgreSQL does not have, and the engine runs them as its scalar max
+        // and min, which order the values of a registered type as the type
+        // orders them. A node of its own replaces this.
+        if arg_count > 0 {
+            match name {
+                turso_pg_parser::functions::GREATEST_FUNCTION => {
+                    return Ok(Some(Func::Scalar(ScalarFunc::Max)))
+                }
+                turso_pg_parser::functions::LEAST_FUNCTION => {
+                    return Ok(Some(Func::Scalar(ScalarFunc::Min)))
+                }
+                _ => {}
+            }
+        }
+        // FIXME(pg-proc-only): `position(needle IN haystack)` is the call of
+        // `position` with the haystack first, which has the rows textpos,
+        // byteapos and bitposition in pg_proc. The engine runs it as its
+        // `strpos`, which finds a needle in text and in bytes. The rows
+        // replace this.
+        if name == "position" && arg_count == 2 {
+            return turso_core::dialect::resolve_builtin_function("strpos", arg_count);
+        }
         // FIXME(pg-proc-only): Do not use this. The last line of this function
         // runs a SQLite function for any name that no row of `PROCS` has, on the
         // stored form of the arguments, which has another meaning in
@@ -402,8 +426,9 @@ impl Dialect for PostgresDialect {
         scope: &turso_core::FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<turso_core::SqlFunction>> {
-        crate::sql_functions::resolve_sql_function(scope, name, argument_count)
+        argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+    ) -> Result<turso_core::SqlFunctionLookup> {
+        crate::sql_functions::resolve_sql_function(scope, name, argument_count, argument_types)
     }
 
     fn call_scalar(
@@ -618,6 +643,10 @@ impl Dialect for PostgresDialect {
     // trigger events for each statement would replace this.
     fn checks_restrict_before_actions(&self) -> bool {
         true
+    }
+
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        false
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -1099,6 +1128,41 @@ impl DialectChecks for PostgresDialect {
             None,
         ))
     }
+
+    fn check_truncate(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &str,
+        dependents: &[Dependent],
+    ) -> Result<()> {
+        // PostgreSQL names the first referencing table, in the order of
+        // `relation_dependents`.
+        let Some((child_namespace, child_table)) =
+            dependents
+                .iter()
+                .find_map(|dependent| match &dependent.object {
+                    DependentObject::ForeignKey {
+                        namespace, table, ..
+                    } => Some((*namespace, table.as_str())),
+                    DependentObject::View { .. } => None,
+                })
+        else {
+            return Ok(());
+        };
+
+        let child = declared_relation_name(schema, child_namespace, child_table);
+        let target = declared_relation_name(schema, namespace, table);
+
+        Err(LimboError::Dialect(Box::new(DialectError {
+            code: SQLSTATE_FEATURE_NOT_SUPPORTED,
+            message: "cannot truncate a table referenced in a foreign key constraint".into(),
+            detail: Some(format!("Table \"{child}\" references \"{target}\".")),
+            hint: Some(format!(
+                "Truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE."
+            )),
+        })))
+    }
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
@@ -1402,12 +1466,14 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_description,
-            // pg_enum, pg_index, pg_init_privs, pg_namespace and pg_sequence.
+            // pg_enum, pg_index, pg_init_privs, pg_namespace, pg_policy and
+            // pg_sequence.
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgIndex::OID as i64, PgIndex::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
+            (PgPolicy::OID as i64, PgPolicy::NAME, RelationKind::Table, false),
             (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
         ];
 
@@ -1434,7 +1500,6 @@ builtin_catalogs! {
     (2612, "pg_language", PgLanguageTable, Table, false),
     (2617, "pg_operator", PgOperatorTable, Table, false),
     (12018, "pg_policies", PgPoliciesTable, View, false),
-    (3256, "pg_policy", PgPolicyTable, Table, false),
     (1255, "pg_proc", PgProcTable, Table, false),
     (PG_REWRITE_OID, "pg_rewrite", PgRewriteTable, Table, false),
     (12000, "pg_roles", PgRolesTable, View, false),
@@ -2986,56 +3051,6 @@ impl SnapshotRows for PgTablesTable {
 }
 
 #[derive(Debug)]
-struct PgPolicyTable;
-
-impl SnapshotRows for PgPolicyTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_policy (
-            oid INTEGER,
-            polname name,
-            polrelid INTEGER,
-            polcmd \"char\",
-            polpermissive BOOLEAN,
-            polroles INTEGER[],
-            polqual TEXT,
-            polwithcheck TEXT,
-            tableoid INTEGER HIDDEN
-        ) STRICT";
-    /// PostgreSQL's oid of pg_policy.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 50;
-
-    /// `polqual` and `polwithcheck` hold the conditions as text, which
-    /// `pg_get_expr` returns as it is.
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        catalog_policies(conn, &schema)
-            .into_iter()
-            .map(|policy| {
-                let roles = policy
-                    .roles
-                    .iter()
-                    .map(|role| role_oid(*role).to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                vec![
-                    Value::from_i64(policy.oid),
-                    Value::build_text(policy.policy.name.clone()),
-                    Value::from_i64(policy.table_oid),
-                    Value::build_text(
-                        crate::policies::command_letter(policy.policy.command).to_string(),
-                    ),
-                    Value::from_i64(i64::from(policy.policy.permissive)),
-                    Value::build_text(format!("{{{roles}}}")),
-                    policy.qual.map_or(Value::Null, Value::build_text),
-                    policy.with_check.map_or(Value::Null, Value::build_text),
-                ]
-            })
-            .collect()
-    }
-}
-
-#[derive(Debug)]
 struct PgPoliciesTable;
 
 impl SnapshotRows for PgPoliciesTable {
@@ -3061,10 +3076,11 @@ impl SnapshotRows for PgPoliciesTable {
         catalog_policies(conn, &schema)
             .into_iter()
             .map(|policy| {
-                let mut roles: Vec<String> = if policy.roles == [RoleId::PUBLIC] {
+                let mut roles: Vec<String> = if policy.policy.roles == [RoleId::PUBLIC] {
                     vec!["public".to_string()]
                 } else {
                     policy
+                        .policy
                         .roles
                         .iter()
                         .filter_map(|role| role_name_by_oid(role_catalog, role_oid(*role)))
@@ -3098,16 +3114,11 @@ impl SnapshotRows for PgPoliciesTable {
     }
 }
 
-/// A row-level security policy as the catalogs show it.
+/// A row-level security policy as `pg_policies` shows it.
 struct CatalogPolicy<'a> {
-    oid: i64,
-    table_oid: i64,
     namespace: NamespaceId,
     table_name: &'a str,
     policy: &'a RowPolicy,
-    /// The roles the policy applies to: only [`RoleId::PUBLIC`] when it is
-    /// one of them, as PostgreSQL stores them.
-    roles: Vec<RoleId>,
     /// The `USING` condition as PostgreSQL prints it.
     qual: Option<String>,
     /// The `WITH CHECK` condition as PostgreSQL prints it.
@@ -3127,25 +3138,17 @@ fn catalog_policies<'a>(conn: &Connection, schema: &'a Schema) -> Vec<CatalogPol
         let Some(table) = schema.get_btree_table(class.relnamespace, &class.relname) else {
             continue;
         };
-        // A condition the printer cannot print as pg_get_expr does is shown
-        // as CREATE POLICY wrote it, which PostgreSQL also reads.
         let condition_text = |condition: &Option<ast::Expr>, written: &Option<String>| {
-            let condition = condition.as_ref()?;
-            crate::deparse::condition_text(conn, condition, &table).or_else(|| written.clone())
+            let (condition, written) = (condition.as_ref()?, written.as_ref()?);
+            Some(crate::policies::condition_text(
+                conn, condition, written, &table,
+            ))
         };
         for (details, policy) in class.relpolicies.iter() {
-            let roles = if policy.roles.contains(&RoleId::PUBLIC) {
-                vec![RoleId::PUBLIC]
-            } else {
-                policy.roles.clone()
-            };
             policies.push(CatalogPolicy {
-                oid: details.oid,
-                table_oid: class.oid,
                 namespace: class.relnamespace,
                 table_name: &class.relname,
                 policy,
-                roles,
                 qual: condition_text(&policy.using_expr, &details.using_sql),
                 with_check: condition_text(&policy.check_expr, &details.check_sql),
             });
@@ -3995,19 +3998,36 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
         crate::unnest::Unnest,
     );
     options = options.native_module(
+        "pg_partition_ancestors",
+        VTabKind::TableValuedFunction,
+        crate::set_returning::PG_PARTITION_ANCESTORS,
+    );
+    options = options.native_module(
         "pg_json_each",
         VTabKind::TableValuedFunction,
-        crate::options::TwoColumnFunction {
+        crate::set_returning::SetReturningFunction {
             schema: "CREATE TABLE pg_json_each (key TEXT, value TEXT, input TEXT HIDDEN)",
-            append_rows: crate::functions::exec_json_each,
+            result_columns: 2,
+            arguments: 1,
+            rows: |args| {
+                let mut rows = Vec::new();
+                crate::functions::exec_json_each(&args[0], &mut rows)?;
+                Ok(rows)
+            },
         },
     );
     options = options.native_module(
         "pg_options_to_table",
         VTabKind::TableValuedFunction,
-        crate::options::TwoColumnFunction {
+        crate::set_returning::SetReturningFunction {
             schema: "CREATE TABLE pg_options_to_table (option_name TEXT, option_value TEXT, options_array TEXT HIDDEN)",
-            append_rows: crate::options::append_options,
+            result_columns: 2,
+            arguments: 1,
+            rows: |args| {
+                let mut rows = Vec::new();
+                crate::options::append_options(&args[0], &mut rows)?;
+                Ok(rows)
+            },
         },
     );
 
@@ -4706,7 +4726,7 @@ fn view_rule_dependencies(schema: &Schema) -> Vec<Dependency> {
 
 /// The views that depend on the table or view `name` of `namespace` in
 /// pg_depend, directly or through other views, each before the relations it
-/// reads.
+/// reads, and then the foreign keys of other tables that reference it.
 pub(crate) fn relation_dependents(
     schema: &Schema,
     namespace: NamespaceId,
@@ -4771,7 +4791,83 @@ pub(crate) fn relation_dependents(
         &mut seen,
         &mut dependents,
     );
+    // A foreign key depends on the relation alone. The keys come last, the
+    // latest table first, so that DROP, which reports the list from its end,
+    // names them in the order of their tables.
+    dependents.extend(
+        foreign_keys_referencing(schema, classes, namespace, name)
+            .into_iter()
+            .rev()
+            .map(|object| Dependent {
+                object,
+                depends_on: (relation.relnamespace, relation.relname.clone()),
+            }),
+    );
+
     dependents
+}
+
+/// The foreign keys of tables other than table `table` of `namespace` that
+/// reference it, in the order of their tables in pg_class and then of the
+/// keys in each table.
+// FIXME(pg-depend): This finds the keys by reading every table. The
+// pg_depend rows of `table` replace this scan.
+fn foreign_keys_referencing(
+    schema: &Schema,
+    classes: &crate::classes::ClassCatalog,
+    namespace: NamespaceId,
+    table: &str,
+) -> Vec<DependentObject> {
+    let mut keys = Vec::new();
+
+    for child_namespace in schema.namespace_ids() {
+        for child in schema.tables(child_namespace) {
+            let Table::BTree(btree) = child.as_ref() else {
+                continue;
+            };
+
+            if child_namespace == namespace && btree.name.is(table) {
+                continue;
+            }
+
+            keys.extend(
+                btree
+                    .foreign_keys
+                    .iter()
+                    .filter(|fk| fk.parent_namespace == namespace && fk.parent_table.is(table))
+                    .map(|fk| (child_namespace, btree.as_ref(), fk.as_ref())),
+            );
+        }
+    }
+
+    let class_oid = |namespace: NamespaceId, name: &str| {
+        classes.get_by_name(namespace, name).map(|class| class.oid)
+    };
+    keys.sort_by(|(a_ns, a_table, a_fk), (b_ns, b_table, b_fk)| {
+        class_oid(*a_ns, a_table.name.as_str())
+            .cmp(&class_oid(*b_ns, b_table.name.as_str()))
+            .then_with(|| a_ns.cmp(b_ns))
+            .then_with(|| a_table.name.as_str().cmp(b_table.name.as_str()))
+            .then_with(|| a_fk.decl_order.cmp(&b_fk.decl_order))
+    });
+
+    keys.into_iter()
+        .map(|(child_namespace, child, fk)| {
+            let child_name = child.name.as_str();
+            let constraint = fk.constraint_name.clone().unwrap_or_else(|| {
+                crate::error::default_fk_constraint_name(
+                    &declared_relation_name(schema, child_namespace, child_name),
+                    &fk.child_columns,
+                )
+            });
+
+            DependentObject::ForeignKey {
+                namespace: child_namespace,
+                table: child_name.to_string(),
+                constraint,
+            }
+        })
+        .collect()
 }
 
 /// Fixed PostgreSQL OID of pg_rewrite, which has the rewrite rules of views.
@@ -5941,13 +6037,11 @@ pub(crate) fn relation_name(
     if let Some(class) = class {
         return class_name(conn, schema, class);
     }
-    let declared_name = schema
-        .get_btree_table(namespace, name)
-        .map_or_else(|| name.to_string(), |table| table.name.as_str().to_string());
+
     format!(
         "{}.{}",
         quote_identifier(schema_name_of(schema, namespace)),
-        quote_identifier(&declared_name)
+        quote_identifier(&declared_relation_name(schema, namespace, name))
     )
 }
 
@@ -5968,6 +6062,19 @@ pub(crate) fn class_name(
         quote_identifier(schema_name_of(schema, class.relnamespace)),
         quote_identifier(&class.relname)
     )
+}
+
+/// The bare name of relation `name` of `namespace`, as it was declared.
+fn declared_relation_name(schema: &Schema, namespace: NamespaceId, name: &str) -> String {
+    crate::classes::class_catalog(schema)
+        .and_then(|catalog| catalog.get_by_name(namespace, name))
+        .map(|class| class.relname.clone())
+        .or_else(|| {
+            schema
+                .get_btree_table(namespace, name)
+                .map(|table| table.name.as_str().to_string())
+        })
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// The oid of the relation that the name `name`, written without a schema,
@@ -6040,18 +6147,7 @@ fn render_expr(conn: &Connection, expr: &ast::Expr) -> String {
                 *word = keyword.as_str().to_string();
             }
         }
-        if let ast::Expr::FunctionCall { name, args, .. } = expr {
-            if args.len() > 1 {
-                let pg_name = match name.as_str().to_ascii_uppercase().as_str() {
-                    "MAX" => Some("greatest"),
-                    "MIN" => Some("least"),
-                    _ => None,
-                };
-                if let Some(pg_name) = pg_name {
-                    *name = ast::Name::from_string(pg_name);
-                }
-            }
-        }
+        name_min_max_call(expr);
         Ok(WalkControl::Continue)
     })
     .expect("rewriting keywords, functions and collations does not fail");
@@ -6298,9 +6394,30 @@ impl CatalogIndex {
     /// this index, as pg_get_expr prints it. An expression that the printer
     /// cannot print in that form is shown as the engine prints it.
     fn expression_text(&self, conn: &Connection, expression: &ast::Expr) -> String {
-        crate::deparse::condition_text(conn, expression, &self.table)
-            .unwrap_or_else(|| crate::deparse::name_reg_constants(conn, expression).to_string())
+        crate::deparse::condition_text(conn, expression, &self.table).unwrap_or_else(|| {
+            let mut expression = crate::deparse::name_reg_constants(conn, expression);
+            walk_expr_mut(&mut expression, &mut |node| {
+                name_min_max_call(node);
+                Ok(WalkControl::Continue)
+            })
+            .expect("naming GREATEST and LEAST does not fail");
+            expression.to_string()
+        })
     }
+}
+
+/// Gives the call that the translator wrote for `GREATEST` or `LEAST` the name
+/// that PostgreSQL prints.
+fn name_min_max_call(expr: &mut ast::Expr) {
+    let ast::Expr::FunctionCall { name, .. } = expr else {
+        return;
+    };
+    let pg_name = match name.as_str() {
+        turso_pg_parser::functions::GREATEST_FUNCTION => "greatest",
+        turso_pg_parser::functions::LEAST_FUNCTION => "least",
+        _ => return,
+    };
+    *name = ast::Name::from_string(pg_name);
 }
 
 /// PostgreSQL's text of what `expression` stands for: the expressions of an
@@ -6912,7 +7029,6 @@ mod tests {
             "pg_sequences",
             "pg_settings",
             "pg_extension",
-            "pg_policy",
             "pg_policies",
             "pg_trigger",
             "pg_statistic_ext",

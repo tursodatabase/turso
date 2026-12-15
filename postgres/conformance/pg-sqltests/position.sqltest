@@ -1,0 +1,34 @@
+# POSITION(needle IN haystack) is the call of `position` with the haystack first,
+# which has a row of pg_proc for text, bytea and bit strings. The expected rows
+# are PostgreSQL 18's.
+
+@database :memory:
+
+test position-in-text {
+    SELECT position('b' IN 'abc'), position('z' IN 'abc'), position('' IN 'abc');
+}
+expect {
+    2|0|1
+}
+
+test position-in-bytea {
+    SELECT position('\x01'::bytea IN '\x0001'::bytea);
+}
+expect {
+    2
+}
+
+test position-in-a-bytea-column {
+    CREATE TABLE t (b bytea, needle bytea);
+    INSERT INTO t VALUES ('\x0001', '\x01');
+    SELECT position(needle IN b) FROM t;
+}
+expect {
+    2
+}
+
+test position-of-an-interval-is-refused {
+    SELECT position('1 day'::interval IN '2 days'::interval);
+}
+@sqlstate 42883
+expect error {}

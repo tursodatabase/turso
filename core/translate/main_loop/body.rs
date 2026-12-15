@@ -141,7 +141,7 @@ fn emit_loop_source<'a>(
                 row_source,
                 registers,
                 ..
-            } = t_ctx.meta_group_by.as_ref().unwrap();
+            } = t_ctx.meta_group_by.as_deref().unwrap();
 
             let start_reg = registers.reg_group_by_source_cols_start;
             let mut cur_reg = start_reg;
