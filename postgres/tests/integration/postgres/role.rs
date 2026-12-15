@@ -344,6 +344,34 @@ fn drop_table_if_exists_skips_a_missing_name_for_an_owner() {
     assert_eq!(error.sqlstate, "42P01");
 }
 
+/// An index is a relation, so the owner check does not skip its name as
+/// missing: as in PostgreSQL, a role that does not own the index cannot
+/// change its owner or name it in DROP TABLE IF EXISTS or DROP POLICY IF
+/// EXISTS.
+#[test]
+fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int)").unwrap();
+    conn.execute("CREATE INDEX ti ON t (id)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    // Without CREATE on the schema, ALTER ... OWNER TO fails for that reason
+    // before the owner check.
+    conn.execute("GRANT CREATE ON SCHEMA public TO alice")
+        .unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+
+    for sql in [
+        "ALTER INDEX ti OWNER TO alice",
+        "ALTER TABLE ti OWNER TO alice",
+        "DROP TABLE IF EXISTS ti",
+        "DROP POLICY IF EXISTS p ON ti",
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate, "42501", "{sql}");
+    }
+}
+
 /// Foreign-key checks and actions need no privileges on the other table, as
 /// in PostgreSQL. The PostgreSQL frontend does not turn foreign keys on, so
 /// the test does.

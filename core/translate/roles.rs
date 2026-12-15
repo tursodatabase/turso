@@ -291,18 +291,18 @@ fn may_act_as_owner_of_table(
     name: &ast::QualifiedName,
 ) -> bool {
     // find_existing_table can give the namespace that the name would be
-    // looked up in even when that namespace has no such relation.
+    // looked up in even when that namespace has no such relation. An index
+    // is a relation too, so its name does not pass as missing.
     let namespace = resolver
         .find_existing_table(name)
         .ok()
         .flatten()
         .filter(|namespace| {
             resolver.with_schema(namespace.database_id, |schema| {
-                CatalogContext::namespace_has_table_like_object(
-                    schema,
-                    namespace.id,
-                    name.name.as_str(),
-                )
+                let name = name.name.as_str();
+
+                CatalogContext::namespace_has_table_like_object(schema, namespace.id, name)
+                    || schema.get_index_by_name(namespace.id, name).is_some()
             })
         });
 
