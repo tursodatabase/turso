@@ -1,0 +1,9 @@
+import Lake
+open Lake DSL
+
+require aeneas from git "https://github.com/AeneasVerif/aeneas" @ "7d2dc3990a5947c7769da8ef5e16c028fc49b592" / "backends/lean"
+
+package turso_protocols
+
+@[default_target] lean_lib TursoProtocols where
+  roots := #[`TursoProtocols.Trusted.Dsl, `TursoProtocols.Trusted.DslTest, `TursoProtocols.CheckLib]
