@@ -494,6 +494,34 @@ expect {
 @sqlstate 42P01
 expect @tursopg error {}
 
+# information_schema.referential_constraints
+@compat-gap "syntax:information-schema"
+test information-schema-referential-constraints {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON DELETE CASCADE);
+    SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule FROM information_schema.referential_constraints;
+}
+expect {
+    c_pid_fkey|p_pkey|NONE|NO ACTION|CASCADE
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
+# information_schema.key_column_usage of a foreign key whose columns are in
+# another order than the columns of the table
+@compat-gap "syntax:information-schema"
+test information-schema-key-column-usage-of-a-foreign-key {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, y int, FOREIGN KEY (y, x) REFERENCES p (a, b));
+    SELECT constraint_name, column_name, ordinal_position, position_in_unique_constraint FROM information_schema.key_column_usage WHERE table_name = 'c' ORDER BY ordinal_position;
+}
+expect {
+    c_y_x_fkey|y|1|1
+    c_y_x_fkey|x|2|2
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
 # E-33: pg_class rows for non-public schema
 @setup schema_api_api_items_id
 test pg-class-rows-for-non-public-schema {
