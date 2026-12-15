@@ -24,8 +24,8 @@ use turso_core::{
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, Index, IndexColumn, Schema,
-        Sequence, Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, CheckConstraint, ForeignKey, Index, IndexColumn, Schema, Sequence, Table,
+        UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -36,7 +36,8 @@ use turso_core::{
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{
-    CatalogTable, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
+    CatalogTable, PgAttrdef, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy,
+    PgSequence,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1702,9 +1703,10 @@ macro_rules! builtin_catalogs {
 
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
-            // catalog_table registers the virtual tables for pg_description,
-            // pg_enum, pg_index, pg_init_privs, pg_namespace, pg_policy and
-            // pg_sequence.
+            // catalog_table registers the virtual tables for pg_attrdef,
+            // pg_description, pg_enum, pg_index, pg_init_privs, pg_namespace,
+            // pg_policy and pg_sequence.
+            (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgIndex::OID as i64, PgIndex::NAME, RelationKind::Table, false),
@@ -1725,7 +1727,6 @@ macro_rules! builtin_catalogs {
 
 builtin_catalogs! {
     (2601, "pg_am", PgAmTable, Table, false),
-    (2604, "pg_attrdef", PgAttrdefTable, Table, false),
     (1249, "pg_attribute", PgAttributeTable, Table, false),
     (1261, "pg_auth_members", PgAuthMembersTable, Table, true),
     (2605, "pg_cast", PgCastTable, Table, false),
@@ -2324,9 +2325,6 @@ impl SnapshotRows for InformationSchemaColumnsTable {
         let attnotnull = column_index::<PgAttributeTable>("attnotnull");
         let attidentity = column_index::<PgAttributeTable>("attidentity");
         let attgenerated = column_index::<PgAttributeTable>("attgenerated");
-        let adrelid = column_index::<PgAttrdefTable>("adrelid");
-        let adnum = column_index::<PgAttrdefTable>("adnum");
-        let adbin = column_index::<PgAttrdefTable>("adbin");
         let type_columns = TypeColumns::new();
         let integer = |value: &Value| value.as_int().expect("catalog numbers are integers");
         let text = |value: &Value| value.to_text().expect("catalog names are text").to_string();
@@ -2338,14 +2336,9 @@ impl SnapshotRows for InformationSchemaColumnsTable {
             .into_iter()
             .map(|row| (integer(&row[type_columns.oid]), row))
             .collect();
-        let defaults: HashMap<(i64, i64), String> = PgAttrdefTable::load_rows(conn)
+        let defaults: HashMap<(i64, i64), String> = attrdef_entries(conn)
             .into_iter()
-            .map(|row| {
-                (
-                    (integer(&row[adrelid]), integer(&row[adnum])),
-                    text(&row[adbin]),
-                )
-            })
+            .map(|entry| ((entry.table_oid, entry.column_number), entry.text(conn)))
             .collect();
         let mut attributes: HashMap<i64, Vec<Vec<Value>>> = HashMap::default();
         for row in PgAttributeTable::load_rows(conn) {
@@ -3998,38 +3991,12 @@ pub(crate) fn pg_constraint_name_use(
 // pg_attrdef
 // ──────────────────────────────────────────────────────────────────────
 
-const PG_ATTRDEF_SQL: &str = "CREATE TABLE pg_attrdef (oid INTEGER, adrelid INTEGER, adnum INTEGER, adbin TEXT, tableoid INTEGER HIDDEN)";
-
-#[derive(Debug)]
-struct PgAttrdefTable;
-
-impl SnapshotRows for PgAttrdefTable {
-    const SCHEMA: &'static str = PG_ATTRDEF_SQL;
-    /// Fixed PostgreSQL OID of pg_attrdef, which describes column default expressions.
-    /// Must match PostgreSQL for tableoid and pg_depend references used by pg_dump.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 50;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        attrdef_entries(conn)
-            .into_iter()
-            .map(|entry| {
-                let btree = entry.table.as_ref();
-                // A default with a form the printer does not know is shown
-                // as the engine's SQL.
-                let adbin =
-                    crate::deparse::default_text(conn, &entry.default, btree, &entry.declared_type)
-                        .unwrap_or_else(|| render_expr(conn, &entry.default));
-                vec![
-                    Value::from_i64(entry.oid),
-                    Value::from_i64(entry.table_oid),
-                    Value::from_i64(entry.column_number),
-                    Value::build_text(adbin),
-                ]
-            })
-            .collect()
-    }
+/// PostgreSQL's text of the column default with the oid `oid`, as
+/// `pg_get_expr` prints its `adbin`. None when there is no such default.
+pub(crate) fn column_default_text(conn: &Connection, oid: i64) -> Option<String> {
+    let schema = conn.current_schema();
+    let default = crate::attrdefs::column_defaults(&schema)?.get(oid)?;
+    Some(attrdef_entry(&schema, default)?.text(conn))
 }
 
 /// A column default or generation expression, with the oid that its
@@ -4043,37 +4010,44 @@ struct AttrdefEntry {
     declared_type: String,
 }
 
-/// The entries of pg_attrdef, in the order of their oids. The oids count up
-/// from a base above the constraint oids.
+impl AttrdefEntry {
+    /// PostgreSQL's text of the expression. A default with a form the
+    /// printer does not know is shown as the engine's SQL.
+    fn text(&self, conn: &Connection) -> String {
+        crate::deparse::default_text(conn, &self.default, &self.table, &self.declared_type)
+            .unwrap_or_else(|| render_expr(conn, &self.default))
+    }
+}
+
+/// The entries of pg_attrdef, in the order of their oids: each stored row
+/// with the expression that its column has now.
 fn attrdef_entries(conn: &Connection) -> Vec<AttrdefEntry> {
     let schema = conn.current_schema();
-    let mut entries = Vec::new();
-    let mut oid: i64 = 50000;
-    for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
-        let Table::BTree(btree) = table.as_ref() else {
-            continue;
-        };
-        for (position, column) in btree.columns().iter().enumerate() {
-            if column.identity.is_some() {
-                continue;
-            }
-            let default = match (&column.default, column.generated_type()) {
-                (Some(default), _) => default.as_ref().clone(),
-                (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
-                (None, _) => continue,
-            };
-            entries.push(AttrdefEntry {
-                oid,
-                table_oid,
-                column_number: position as i64 + 1,
-                default,
-                table: Arc::clone(btree),
-                declared_type: column.ty_str.clone(),
-            });
-            oid += 1;
-        }
-    }
-    entries
+    let Some(defaults) = crate::attrdefs::column_defaults(&schema) else {
+        return Vec::new();
+    };
+    defaults
+        .iter()
+        .filter_map(|default| attrdef_entry(&schema, default))
+        .collect()
+}
+
+/// The entry of the row `default`. None while the statement that writes
+/// the row runs: the row changes before the schema has the new table.
+fn attrdef_entry(schema: &Schema, default: crate::attrdefs::ColumnDefault) -> Option<AttrdefEntry> {
+    let classes = crate::classes::class_catalog(schema)?;
+    let table = crate::attrdefs::default_table(schema, classes, default.table_oid)?;
+    let expr = crate::attrdefs::default_expression(&table, default.column_number)?.clone();
+    let position = usize::try_from(default.column_number - 1).ok()?;
+    let declared_type = table.columns()[position].ty_str.clone();
+    Some(AttrdefEntry {
+        oid: default.oid,
+        table_oid: default.table_oid,
+        column_number: default.column_number,
+        default: expr,
+        table,
+        declared_type,
+    })
 }
 
 /// The sequences the catalogs list, each with its stored oid and its
@@ -4871,13 +4845,13 @@ impl SnapshotRows for PgDependTable {
         for default in attrdef_entries(conn) {
             // Default expressions automatically depend on the column that owns them.
             rows.push(dependency_row(
-                ObjectAddress::whole::<PgAttrdefTable>(default.oid),
+                ObjectAddress::column_default(default.oid),
                 ObjectAddress::column(default.table_oid, default.column_number),
                 DependencyKind::Auto,
             ));
             for relation_oid in crate::deparse::relations_referenced(conn, &default.default) {
                 rows.push(dependency_row(
-                    ObjectAddress::whole::<PgAttrdefTable>(default.oid),
+                    ObjectAddress::column_default(default.oid),
                     ObjectAddress::whole::<PgClassTable>(relation_oid),
                     DependencyKind::Normal,
                 ));
@@ -5237,6 +5211,15 @@ impl ObjectAddress {
         Self {
             catalog_oid: PG_REWRITE_OID,
             object_oid: rule_oid,
+            column_number: WHOLE_OBJECT_COLUMN_NUMBER,
+        }
+    }
+
+    /// The default with the oid `default_oid`, a row of pg_attrdef.
+    const fn column_default(default_oid: i64) -> Self {
+        Self {
+            catalog_oid: PgAttrdef::OID as i64,
+            object_oid: default_oid,
             column_number: WHOLE_OBJECT_COLUMN_NUMBER,
         }
     }
@@ -7264,7 +7247,6 @@ mod tests {
             "pg_get_tabledef",
             "pg_constraint",
             "pg_type",
-            "pg_attrdef",
             "pg_input_error_info",
             "pg_sequences",
             "pg_settings",
