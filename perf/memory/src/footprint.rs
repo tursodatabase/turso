@@ -1,7 +1,8 @@
-//! Workloads that keep many databases, connections or prepared statements
-//! open at the same time. The peak memory of such a workload grows with the
-//! memory that one database, connection or statement keeps, so the CodSpeed
-//! benchmarks in `codspeed/benches/footprint.rs` show changes of that memory.
+//! Workloads that keep many databases, connections, prepared statements or
+//! sorted rows in memory at the same time. The peak memory of such a workload
+//! grows with the memory that one database, connection, statement or sorted
+//! row keeps, so the CodSpeed benchmarks in `codspeed/benches/footprint.rs`
+//! show changes of that memory.
 
 use anyhow::Result;
 use turso::Database;
@@ -23,8 +24,14 @@ impl FootprintFixture {
     /// Creates the database at `path`. A database file that is already there
     /// is removed first.
     pub async fn create(path: &str) -> Result<Self> {
+        Self::with_rows(path, ROWS).await
+    }
+
+    /// Creates the database at `path`, with `rows` rows in its table. A
+    /// database file that is already there is removed first.
+    pub async fn with_rows(path: &str, rows: usize) -> Result<Self> {
         Ok(Self {
-            db: Some(create_database(path).await?),
+            db: Some(create_database(path, rows).await?),
             path: path.to_string(),
         })
     }
@@ -64,6 +71,21 @@ impl FootprintFixture {
         Ok(statements.len())
     }
 
+    /// Reads all the rows of the table in the order of a column that has no
+    /// index. The sorter keeps all the rows until the sort ends. Returns the
+    /// number of rows read.
+    pub async fn sort_rows(&self) -> Result<usize> {
+        let conn = self.db().connect()?;
+        let mut rows = conn
+            .query("SELECT id, name, value FROM t ORDER BY name", ())
+            .await?;
+        let mut rows_read = 0;
+        while rows.next().await?.is_some() {
+            rows_read += 1;
+        }
+        Ok(rows_read)
+    }
+
     fn db(&self) -> &Database {
         self.db.as_ref().expect("the database is open until drop")
     }
@@ -92,7 +114,7 @@ impl DatabaseFiles {
             let path = format!("{prefix}-{i}.db");
             // The files are removed on drop, also when a later create fails.
             files.paths.push(path.clone());
-            create_database(&path).await?;
+            create_database(&path, ROWS).await?;
         }
         Ok(files)
     }
@@ -125,9 +147,9 @@ impl Drop for DatabaseFiles {
     }
 }
 
-/// Creates a WAL database at `path` with a table of [ROWS] rows, and returns
+/// Creates a WAL database at `path` with a table of `rows` rows, and returns
 /// it open. A database file that is already there is removed first.
-async fn create_database(path: &str) -> Result<Database> {
+async fn create_database(path: &str, rows: usize) -> Result<Database> {
     clean_db_files(path);
     let db = turso::Builder::new_local(path).build().await?;
     let conn = db.connect()?;
@@ -138,7 +160,7 @@ async fn create_database(path: &str) -> Result<Database> {
     )
     .await?;
     conn.execute("BEGIN", ()).await?;
-    for id in 0..ROWS {
+    for id in 0..rows {
         conn.execute(
             "INSERT INTO t VALUES (?, ?, ?)",
             (id as i64, format!("row-{id}"), id as f64 * 0.5),

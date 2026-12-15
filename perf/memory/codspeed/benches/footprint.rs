@@ -1,8 +1,8 @@
-//! CodSpeed memory benchmarks of the memory that open databases, connections
-//! and prepared statements keep. Each benchmark keeps `count` databases,
-//! connections or statements open at the same time, so its peak memory grows
-//! with `count` times the memory of one of them. The database files are made
-//! before the measurement.
+//! CodSpeed memory benchmarks of the memory that open databases, connections,
+//! prepared statements and sorted rows keep. Each benchmark keeps `count`
+//! databases, connections, statements or sorted rows in memory at the same
+//! time, so its peak memory grows with `count` times the memory of one of
+//! them. The database files are made before the measurement.
 
 use divan::{Bencher, black_box};
 use memory_benchmark::footprint::{DatabaseFiles, FootprintFixture};
@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static ALLOC: divan::AllocProfiler = divan::AllocProfiler::system();
 
 const COUNTS: &[usize] = &[1, 8, 32];
+
+/// Row counts of the table that `sorted_rows` sorts.
+const SORTED_ROWS: &[usize] = &[1_000, 10_000];
 
 fn main() {
     divan::main();
@@ -49,6 +52,24 @@ fn statements(bencher: Bencher, count: &usize) {
     benchmark(bencher, move |rt, fixture| {
         rt.block_on(fixture.prepare_statements(count)).unwrap()
     });
+}
+
+#[turso_macros::divan_bench_single_call(args = SORTED_ROWS, sample_size = 1)]
+fn sorted_rows(bencher: Bencher, count: &usize) {
+    let count = *count;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    bencher
+        .with_inputs(|| {
+            let path = format!("{}.db", temp_path("sorted-rows"));
+            rt.block_on(FootprintFixture::with_rows(&path, count))
+                .unwrap()
+        })
+        .bench_local_refs(|fixture| {
+            black_box(rt.block_on(fixture.sort_rows()).unwrap());
+        });
 }
 
 fn benchmark(
