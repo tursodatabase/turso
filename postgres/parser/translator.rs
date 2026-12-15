@@ -763,11 +763,10 @@ impl PostgreSQLTranslator {
                     // the text. Turso, as SQLite, puts the keys of REFERENCES
                     // clauses before the FOREIGN KEY table constraints. As a
                     // table constraint, the key keeps its place in the text.
-                    if let Some(fk) = foreign_key {
-                        table_constraints.push(self.pg_fk_to_table_constraint(
-                            &fk,
-                            std::slice::from_ref(&col_def.colname),
-                        ));
+                    if let Some(mut fk) = foreign_key {
+                        let columns = std::slice::from_ref(&col_def.colname);
+                        name_foreign_key(&mut fk, &tbl_name_str, columns, &mut check_names);
+                        table_constraints.push(self.pg_fk_to_table_constraint(&fk, columns));
                     }
                 }
                 Node::Constraint(constraint) => {
@@ -809,8 +808,9 @@ impl PostgreSQLTranslator {
                             });
                         }
                         ConstrType::ConstrForeign => {
-                            let fk = extract_foreign_key(constraint)?;
+                            let mut fk = extract_foreign_key(constraint)?;
                             let columns = extract_key_columns(&constraint.fk_attrs)?;
+                            name_foreign_key(&mut fk, &tbl_name_str, &columns, &mut check_names);
                             table_constraints.push(self.pg_fk_to_table_constraint(&fk, &columns));
                         }
                         ConstrType::ConstrCheck => {
@@ -7652,6 +7652,29 @@ fn pg_check_constraint_name(
         suffix += 1;
     }
     exact_name(name)
+}
+
+/// Gives the foreign key `fk` on `columns` of a new table the name that
+/// PostgreSQL chooses for a foreign key without a name:
+/// `<table>_<columns>_fkey`, with the first number that makes the name
+/// differ from `used_names`, the names of the other constraints of the
+/// table. A foreign key with a name keeps it.
+fn name_foreign_key(
+    fk: &mut PgForeignKey,
+    table_name: &str,
+    columns: &[String],
+    used_names: &mut std::collections::HashSet<String>,
+) {
+    if fk.name.is_some() {
+        return;
+    }
+    let name = available_object_name(
+        bare_table_name(table_name),
+        Some(&columns.join("_")),
+        "fkey",
+        |name| Ok::<_, std::convert::Infallible>(!used_names.insert(name.to_string())),
+    );
+    fk.name = Some(name.unwrap_or_else(|never| match never {}));
 }
 
 /// The column that the expression of the CHECK constraint `constraint` names,
