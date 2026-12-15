@@ -576,21 +576,17 @@ impl Sorter {
             .min_chunk_read_buffer_size
             .max(self.max_payload_size_in_buffer + 9);
 
-        let mut chunk_size = 0;
-        // Pre-compute varint lengths for record sizes to determine the total buffer size.
+        // The size of the chunk: each record and the varint of its size.
         // SAFETY: All pointers are valid because they are allocated in the arena,
         // and the arena hasn't been reset.
-        let mut record_size_lengths = Vec::try_with_capacity_ext(self.records.len())?;
-        for ptr in self.records.iter() {
-            let record_size = unsafe { ptr.as_ref().payload().len() };
-            let size_len = varint_len(record_size as u64);
-            // Enough space was preallocated to `push` instead of `try_push`
-            record_size_lengths.push(size_len);
-            chunk_size += size_len + record_size;
-        }
+        let chunk_size = self
+            .records
+            .iter()
+            .map(|ptr| record_size_in_chunk(unsafe { ptr.as_ref() }))
+            .sum();
 
         let mut chunk = SortedChunk::new(chunk_file, self.next_chunk_offset, chunk_buffer_size)?;
-        let c = chunk.write(&self.records, record_size_lengths, chunk_size)?;
+        let c = chunk.write(&self.records, chunk_size)?;
         self.chunks.try_push(chunk)?;
 
         self.records.clear();
@@ -884,17 +880,15 @@ impl SortedChunk {
 
     /// Writes `records` to the chunk file in their order. [Sorter::flush]
     /// sorts them before it calls this function.
-    #[turso_macros::spec(requires: [
-        record_size_lengths.len() == records.len(),
+    #[turso_macros::spec(requires:
         // SAFETY: the caller keeps the arena of `records` alive.
-        chunk_size == records.iter().zip(&record_size_lengths)
-            .map(|(r, len)| len + unsafe { r.as_ref() }.payload().len())
+        chunk_size == records.iter()
+            .map(|r| record_size_in_chunk(unsafe { r.as_ref() }))
             .sum::<usize>(),
-    ])]
+    )]
     fn write(
         &mut self,
         records: &[NonNull<ArenaSortableRecord>],
-        record_size_lengths: Vec<usize>,
         chunk_size: usize,
     ) -> Result<Completion> {
         turso_assert_eq!(*self.io_state.read(), SortedChunkIOState::None);
@@ -905,12 +899,12 @@ impl SortedChunk {
 
         let mut buf_pos = 0;
         let buf = buffer.as_mut_slice();
-        for (ptr, size_len) in records.iter().zip(record_size_lengths) {
+        for ptr in records.iter() {
             // SAFETY: All pointers are valid (arena not reset).
             let payload = unsafe { ptr.as_ref().payload() };
-            // Write the record size varint.
-            write_varint(&mut buf[buf_pos..buf_pos + size_len], payload.len() as u64);
-            buf_pos += size_len;
+            // Write the record size varint. `chunk_size` counts its length, so
+            // the buffer has room for it.
+            buf_pos += write_varint(&mut buf[buf_pos..], payload.len() as u64);
             // Write the record payload.
             buf[buf_pos..buf_pos + payload.len()].copy_from_slice(payload);
             buf_pos += payload.len();
@@ -938,6 +932,13 @@ impl SortedChunk {
         let c = self.file.pwrite(self.start_offset, buffer_ref, c)?;
         Ok(c)
     }
+}
+
+/// The bytes of `record` in a chunk file: the varint of its size, then its
+/// payload.
+fn record_size_in_chunk(record: &ArenaSortableRecord) -> usize {
+    let size = record.payload().len();
+    varint_len(size as u64) + size
 }
 
 /// Record for in-memory sorting. All data lives in the arena, so no Drop is needed.
