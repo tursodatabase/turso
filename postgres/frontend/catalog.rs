@@ -1263,16 +1263,42 @@ impl DialectChecks for PostgresDialect {
             .name
             .as_deref()
             .expect("a column that DROP COLUMN names has a name");
+        // PostgreSQL drops a key of the table on itself that has the column
+        // among its own columns together with the column. Turso cannot drop
+        // a key, so it refuses the statement when only such keys depend on
+        // the column.
+        let (own_keys, others): (Vec<_>, Vec<_>) = referencing.into_iter().partition(|key| {
+            key.child_namespace == namespace
+                && key.child.name.is(table.name.as_str())
+                && key.fk.child_columns.iter().any(|name| {
+                    table
+                        .get_column(name)
+                        .is_some_and(|(pos, _)| pos == column_index)
+                })
+        });
+
+        if others.is_empty() {
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "DROP COLUMN of a column on both sides of a foreign key of a table on itself is not supported",
+                Some(
+                    foreign_key_detail_lines(
+                        connection,
+                        schema,
+                        &own_keys,
+                        &format!("depends on column {column_name}"),
+                    )
+                    .join("\n"),
+                ),
+            ));
+        }
+
         let target = format!(
             "column {column_name} of table {}",
             relation_name(connection, schema, namespace, table.name.as_str())
         );
-        let dependents = foreign_key_detail_lines(
-            connection,
-            schema,
-            &referencing,
-            &format!("depends on {target}"),
-        );
+        let dependents =
+            foreign_key_detail_lines(connection, schema, &others, &format!("depends on {target}"));
 
         Err(LimboError::dependent_objects(target, dependents))
     }

@@ -76,7 +76,7 @@ expect @tursopg error {
 
 # PostgreSQL drops a foreign key with a column that is among its own
 # columns, also when the key references its own table and the column is in
-# its parent key too. tursopg refuses because of the parent key.
+# its parent key too. tursopg cannot drop the key, so it refuses with 0A000.
 @compat-gap "syntax:alter-table"
 test fk-drop-column-on-both-sides-of-self-referencing-key {
     CREATE TABLE s (t int, id int, parent int, PRIMARY KEY (t, id), FOREIGN KEY (t, parent) REFERENCES s (t, id));
@@ -86,9 +86,9 @@ test fk-drop-column-on-both-sides-of-self-referencing-key {
 expect {
     0
 }
-@sqlstate 2BP01
+@sqlstate 0A000
 expect @tursopg error {
-    cannot drop column t of table s because other objects depend on it
+    DROP COLUMN of a column on both sides of a foreign key of a table on itself is not supported
 }
 
 @compat-gap "syntax:truncate"
