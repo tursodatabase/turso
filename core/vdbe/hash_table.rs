@@ -1887,6 +1887,20 @@ impl HashTable {
         Ok(IOResult::Done(()))
     }
 
+    /// Takes the keys of the last probe, so that the next probe can write its
+    /// keys over them and give them back to [Self::probe]. The next probe sets
+    /// the keys again before a read of them. A spilled table keeps its keys,
+    /// because its probes do not always set them.
+    #[turso_macros::spec(
+        ensures: |keys| keys.is_none() || self.current_probe_keys.is_none(),
+    )]
+    pub(super) fn take_probe_keys(&mut self) -> Option<Vec<Value>> {
+        if self.has_spilled() {
+            return None;
+        }
+        self.current_probe_keys.take()
+    }
+
     /// Probe the hash table with the given keys, returns the first matching entry if found.
     /// NOTE: Calling `probe` on a spilled table requires the relevant partition to be loaded.
     /// Returns None immediately if any probe key is NULL since NULL != NULL in SQL.
