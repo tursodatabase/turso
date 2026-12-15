@@ -34,6 +34,7 @@ use crate::{
     vdbe::{
         builder::{CursorKey, CursorType, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
+        BranchOffset,
     },
     Connection,
 };
@@ -467,6 +468,7 @@ pub fn emit_fk_child_decrement_on_delete(
                 child_rowid_reg,
                 &fk,
                 fk_ref.as_ref(),
+                MissingParentOfOldKey::Decrement,
                 database_id,
                 resolver,
             )?;
@@ -485,6 +487,7 @@ pub fn emit_fk_child_decrement_on_delete(
             child_rowid_reg,
             &fk_ref.fk,
             Some(&fk_ref),
+            MissingParentOfOldKey::Decrement,
             database_id,
             resolver,
         )?;
@@ -492,22 +495,43 @@ pub fn emit_fk_child_decrement_on_delete(
     Ok(())
 }
 
-/// Subtracts one from the immediate or deferred FK counter when the key of
-/// `fk` in the current child row is not NULL and no parent row matches it.
-/// `fk_ref` is `None` when the parent table does not exist, so no parent row
-/// can match.
+/// What [emit_fk_child_decrement_for_key] does when the FK counter is not
+/// zero and the key has no parent row.
+#[derive(Clone, Copy)]
+pub(in crate::translate) enum MissingParentOfOldKey {
+    /// Subtract one from the counter.
+    Decrement,
+    /// Set `reg` to 1 and leave the counter as it is. The UPDATE keeps the
+    /// key, and its check of the NEW key decides about the count.
+    Record { reg: usize },
+}
+
+/// When the key of `fk` in the current child row is not NULL, no parent row
+/// matches it and the immediate or deferred FK counter is not zero, does
+/// what `on_missing` says. `fk_ref` is `None` when the parent table does not
+/// exist, so no parent row can match.
 #[expect(clippy::too_many_arguments)]
-pub fn emit_fk_child_decrement_for_key(
+pub(in crate::translate) fn emit_fk_child_decrement_for_key(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
     child_cursor_id: usize,
     child_rowid_reg: usize,
     fk: &ForeignKey,
     fk_ref: Option<&ResolvedFkRef>,
+    on_missing: MissingParentOfOldKey,
     database_id: usize,
     resolver: &Resolver,
 ) -> crate::Result<()> {
     let is_deferred = resolver.fk_is_deferred(fk);
+    let emit_on_missing = |program: &mut ProgramBuilder, skip: BranchOffset| match on_missing {
+        MissingParentOfOldKey::Decrement => emit_guarded_fk_decrement(program, skip, is_deferred),
+        MissingParentOfOldKey::Record { reg } => {
+            program.emit_insn(Insn::Integer {
+                value: 1,
+                dest: reg,
+            });
+        }
+    };
     let skip_decrement = program.allocate_label();
     // Skip column reads and parent probes when the counter is already zero.
     program.emit_insn(Insn::FkIfZero {
@@ -538,7 +562,7 @@ pub fn emit_fk_child_decrement_for_key(
     }
 
     let Some(fk_ref) = fk_ref else {
-        emit_guarded_fk_decrement(program, skip_decrement, is_deferred);
+        emit_on_missing(program, skip_decrement);
         program.preassign_label_to_next_insn(skip_decrement);
         return Ok(());
     };
@@ -583,7 +607,7 @@ pub fn emit_fk_child_decrement_for_key(
         // Parent MISSING, decrement is guarded by FkIfZero to avoid underflow
         program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: pcur });
-        emit_guarded_fk_decrement(program, done, is_deferred);
+        emit_on_missing(program, done);
         program.preassign_label_to_next_insn(done);
     } else {
         // Probe parent unique index
@@ -627,7 +651,7 @@ pub fn emit_fk_child_decrement_for_key(
         });
         program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: icur });
-        emit_guarded_fk_decrement(program, ok, is_deferred);
+        emit_on_missing(program, ok);
         program.preassign_label_to_next_insn(ok);
         program.emit_insn(Insn::Close { cursor_id: icur });
     }
