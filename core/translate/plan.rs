@@ -1396,8 +1396,12 @@ pub struct DeletePlan {
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this DELETE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
-    /// True if foreign key constraints are on and the target table is the child or the
-    /// parent of a foreign key (sqlite3FkRequired in SQLite).
+    /// True if foreign key constraints are on and the target table is the child
+    /// or the parent of a foreign key (sqlite3FkRequired in SQLite). False for
+    /// a TRUNCATE when the dialect runs no foreign key actions on table removal
+    /// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+    /// DELETE emitter emits foreign key instructions for the deleted rows only
+    /// when this is true.
     pub checks_fks: bool,
 }
 

@@ -19,6 +19,7 @@ use crate::Connection;
 use crate::schema::type_key::TypeKey;
 use crate::security::permission::{Action, Object, PermissionDenied, RelationPermissions};
 use crate::security::roles::RoleId;
+use crate::translate::catalog::CatalogContext;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::plan::{NonFromClauseSubquery, SubqueryState};
@@ -289,13 +290,28 @@ fn may_act_as_owner_of_table(
     connection: &Arc<Connection>,
     name: &ast::QualifiedName,
 ) -> bool {
-    let namespace = resolver.find_existing_table(name).ok().flatten();
+    // find_existing_table can give the namespace that the name would be
+    // looked up in even when that namespace has no such relation. An index
+    // is a relation too, so its name does not pass as missing.
+    let namespace = resolver
+        .find_existing_table(name)
+        .ok()
+        .flatten()
+        .filter(|namespace| {
+            resolver.with_schema(namespace.database_id, |schema| {
+                let name = name.name.as_str();
+
+                CatalogContext::namespace_has_table_like_object(schema, namespace.id, name)
+                    || schema.get_index_by_name(namespace.id, name).is_some()
+            })
+        });
+
     may_act_as_owner(resolver, connection, namespace, name.name.as_str())
 }
 
 /// [`may_act_as_owner_of_table`] with the relation already resolved: None
 /// means it does not exist, and translation reports that.
-fn may_act_as_owner(
+pub(super) fn may_act_as_owner(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     namespace: Option<NamespaceRef>,

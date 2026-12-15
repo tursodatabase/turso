@@ -256,6 +256,127 @@ fn statement_checks_table_privileges_each_time_it_runs() {
     assert_eq!(error.to_string(), "permission denied for table t");
 }
 
+/// As in PostgreSQL, a DROP or TRUNCATE of several tables checks the
+/// privileges on every table it names, in the order written, before what
+/// depends on them: a later table that the role may not remove is what it
+/// reports, not the foreign key that references an earlier table, unless a
+/// name before that table finds nothing.
+#[test]
+fn removal_of_several_tables_reports_a_missing_privilege_before_a_dependent() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE TABLE c (x int REFERENCES p)").unwrap();
+    conn.execute("CREATE TABLE q (id int)").unwrap();
+    conn.execute("CREATE SCHEMA hidden").unwrap();
+    conn.execute("CREATE TABLE hidden.h (id int)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("ALTER TABLE p OWNER TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    let refusal = |sql: &str| {
+        let error = conn.execute(sql).unwrap_err();
+        (error.sqlstate, error.message.clone())
+    };
+
+    let not_owner = ("42501", "must be owner of table q".to_string());
+    let no_truncate = ("42501", "permission denied for table q".to_string());
+    assert_eq!(refusal("DROP TABLE p, q"), not_owner);
+    assert_eq!(refusal("TRUNCATE p, q"), no_truncate);
+    assert_eq!(refusal("DROP TABLE q, nosuch"), not_owner);
+    assert_eq!(refusal("TRUNCATE q, nosuch"), no_truncate);
+    assert_eq!(refusal("DROP TABLE IF EXISTS nosuch, q"), not_owner);
+    // A name that finds nothing, written before q, stops the statement as it
+    // stops a statement of that name alone.
+    assert_eq!(
+        refusal("DROP TABLE nosuch, q"),
+        refusal("DROP TABLE nosuch")
+    );
+    assert_eq!(refusal("TRUNCATE nosuch, q"), refusal("TRUNCATE nosuch"));
+    // A schema that a name writes, and that alice has no USAGE on, is
+    // refused before the relation that the name finds, as PostgreSQL looks
+    // the schema up first.
+    let no_usage = ("42501", "permission denied for schema hidden".to_string());
+    assert_eq!(refusal("DROP TABLE hidden.h, q"), no_usage);
+    assert_eq!(refusal("TRUNCATE hidden.h, q"), no_usage);
+
+    // A read-only transaction is refused before the privileges, also for a
+    // single table, as PostgreSQL refuses the command when it starts.
+    for sql in [
+        "DROP TABLE q",
+        "TRUNCATE q",
+        "DROP TABLE p, q",
+        "TRUNCATE p, q",
+    ] {
+        conn.execute("BEGIN TRANSACTION READ ONLY").unwrap();
+        assert_eq!(refusal(sql).0, "25006", "{sql}");
+        conn.execute("ROLLBACK").unwrap();
+    }
+
+    // With the TRUNCATE privilege on q, or ownership of q through a role
+    // that alice is a member of, the foreign key that references p is what
+    // stops the statement.
+    conn.execute("RESET ROLE").unwrap();
+    conn.execute("GRANT TRUNCATE ON q TO alice").unwrap();
+    conn.execute("CREATE ROLE owners").unwrap();
+    conn.execute("ALTER TABLE q OWNER TO owners").unwrap();
+    conn.execute("GRANT owners TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    assert_eq!(refusal("TRUNCATE p, q").0, "0A000");
+    assert_eq!(refusal("DROP TABLE p, q").0, "2BP01");
+}
+
+/// As in PostgreSQL, `DROP TABLE IF EXISTS` skips a name that finds no
+/// relation for a role that is not superuser, so a role drops the tables it
+/// owns that the statement also names.
+#[test]
+fn drop_table_if_exists_skips_a_missing_name_for_an_owner() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("ALTER TABLE p OWNER TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+
+    conn.execute("DROP TABLE IF EXISTS nosuch").unwrap();
+    conn.execute("DROP TABLE IF EXISTS nosuch, p").unwrap();
+
+    let error = conn.execute("SELECT * FROM p").unwrap_err();
+    assert_eq!(error.sqlstate, "42P01");
+}
+
+/// An index is a relation, so the owner check does not skip its name as
+/// missing, and a role that does not own the index cannot name it where a
+/// table is expected.
+#[test]
+fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int)").unwrap();
+    conn.execute("CREATE INDEX ti ON t (id)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    // Without CREATE on the schema, ALTER ... OWNER TO fails for that reason
+    // before the owner check.
+    conn.execute("GRANT CREATE ON SCHEMA public TO alice")
+        .unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+
+    // As in PostgreSQL, the owner check refuses these with 42501.
+    for sql in [
+        "ALTER INDEX ti OWNER TO alice",
+        "ALTER TABLE ti OWNER TO alice",
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.sqlstate, "42501", "{sql}");
+    }
+
+    // PostgreSQL refuses these with 42809 (wrong object type) for every
+    // role. Turso refuses them with the owner check, so only the refusal is
+    // checked.
+    for sql in ["DROP TABLE IF EXISTS ti", "DROP POLICY IF EXISTS p ON ti"] {
+        assert!(conn.execute(sql).is_err(), "{sql}");
+    }
+}
+
 /// Foreign-key checks and actions need no privileges on the other table, as
 /// in PostgreSQL. The PostgreSQL frontend does not turn foreign keys on, so
 /// the test does.

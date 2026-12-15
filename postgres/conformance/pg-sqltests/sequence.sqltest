@@ -211,6 +211,96 @@ expect {
     0
 }
 
+test drop-tables-together-with-the-owner-of-the-sequence-first {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int DEFAULT nextval('zz_together_owner_id_seq'));
+    DROP TABLE zz_together_owner, zz_together_user;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_together%';
+}
+expect {
+    0
+}
+
+test drop-tables-together-with-the-user-of-the-sequence-first {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int DEFAULT nextval('zz_together_owner_id_seq'));
+    DROP TABLE zz_together_user, zz_together_owner;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_together%';
+}
+expect {
+    0
+}
+
+test drop-table-refuses-when-a-default-of-a-table-that-stays-uses-its-sequence {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int DEFAULT nextval('zz_together_owner_id_seq'));
+    CREATE TABLE zz_together_other (id int);
+    DROP TABLE zz_together_owner, zz_together_other;
+}
+@sqlstate 2BP01
+expect error {cannot drop desired object\(s\) because other objects depend on them}
+
+test drop-table-refuses-when-a-table-of-the-same-name-in-another-schema-stays {
+    CREATE SCHEMA zz_s1;
+    CREATE SCHEMA zz_s2;
+    CREATE TABLE zz_s1.owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_s1.usr (n int DEFAULT nextval('zz_s1.owner_id_seq'));
+    CREATE TABLE zz_s2.usr (n int);
+    DROP TABLE zz_s1.owner, zz_s2.usr;
+}
+@sqlstate 2BP01
+expect error {cannot drop desired object\(s\) because other objects depend on them}
+
+test drop-tables-together-when-a-check-constraint-uses-the-sequence-of-the-other {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int CHECK (n < nextval('zz_together_owner_id_seq')));
+    DROP TABLE zz_together_owner, zz_together_user;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_together%';
+}
+expect {
+    0
+}
+
+test drop-tables-together-when-a-policy-uses-the-sequence-of-the-other {
+    CREATE TABLE zz_together_owner (id serial PRIMARY KEY);
+    CREATE TABLE zz_together_user (n int);
+    CREATE POLICY zz_together_policy ON zz_together_user USING (nextval('zz_together_owner_id_seq') > 0);
+    DROP TABLE zz_together_owner, zz_together_user;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_together%';
+}
+expect {
+    0
+}
+
+test drop-table-refuses-the-first-table-of-a-sequence-cycle {
+    CREATE TABLE zz_cycle_a (id serial PRIMARY KEY);
+    CREATE TABLE zz_cycle_b (id serial PRIMARY KEY, n int DEFAULT nextval('zz_cycle_a_id_seq'));
+    ALTER TABLE zz_cycle_a ADD COLUMN n int DEFAULT nextval('zz_cycle_b_id_seq');
+    DROP TABLE zz_cycle_a;
+}
+@sqlstate 2BP01
+expect error {cannot drop table zz_cycle_a because other objects depend on it}
+
+test drop-table-refuses-the-second-table-of-a-sequence-cycle {
+    CREATE TABLE zz_cycle_a (id serial PRIMARY KEY);
+    CREATE TABLE zz_cycle_b (id serial PRIMARY KEY, n int DEFAULT nextval('zz_cycle_a_id_seq'));
+    ALTER TABLE zz_cycle_a ADD COLUMN n int DEFAULT nextval('zz_cycle_b_id_seq');
+    DROP TABLE zz_cycle_b;
+}
+@sqlstate 2BP01
+expect error {cannot drop table zz_cycle_b because other objects depend on it}
+
+test drop-tables-together-in-a-sequence-cycle {
+    CREATE TABLE zz_cycle_a (id serial PRIMARY KEY);
+    CREATE TABLE zz_cycle_b (id serial PRIMARY KEY, n int DEFAULT nextval('zz_cycle_a_id_seq'));
+    ALTER TABLE zz_cycle_a ADD COLUMN n int DEFAULT nextval('zz_cycle_b_id_seq');
+    DROP TABLE zz_cycle_a, zz_cycle_b;
+    SELECT count(*) FROM pg_class WHERE relname LIKE 'zz_cycle%';
+}
+expect {
+    0
+}
+
 test drop-column-refuses-when-another-default-uses-its-sequence {
     DROP TABLE IF EXISTS zz_depcol_user;
     DROP TABLE IF EXISTS zz_depcol_owner;

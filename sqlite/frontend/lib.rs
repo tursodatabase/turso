@@ -326,6 +326,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        true
+    }
+
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
         false
     }
@@ -598,6 +602,16 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_truncate(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+        _dependents: &[Dependent],
+    ) -> Result<()> {
         Ok(())
     }
 }

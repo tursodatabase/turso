@@ -1691,6 +1691,22 @@ pub enum SchemaExprOwner<'a> {
     Trigger(&'a Trigger),
 }
 
+impl<'a> SchemaExprOwner<'a> {
+    /// The name of the table or view that the expression belongs to,
+    /// directly or through one of its indexes, triggers or policies.
+    pub(crate) fn relation_name(&self) -> &'a str {
+        match *self {
+            Self::ColumnDefault { table, .. }
+            | Self::GeneratedColumn { table, .. }
+            | Self::CheckConstraint { table, .. }
+            | Self::Policy { table, .. } => table.name(),
+            Self::Index(index) => &index.table_name,
+            Self::View(name) | Self::MaterializedView(name) => name,
+            Self::Trigger(trigger) => &trigger.table_name,
+        }
+    }
+}
+
 impl std::fmt::Display for SchemaExprOwner<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let column_name = |column: &Column| column.name.as_deref().unwrap_or("?").to_string();

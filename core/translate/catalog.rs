@@ -933,7 +933,7 @@ impl<'a> CatalogContext<'a> {
         None
     }
 
-    fn namespace_has_table_like_object(
+    pub(super) fn namespace_has_table_like_object(
         schema: &Schema,
         namespace: NamespaceId,
         table_name: &str,
