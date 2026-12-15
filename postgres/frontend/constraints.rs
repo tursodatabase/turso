@@ -1064,3 +1064,119 @@ fn action_sql(action: u8) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(kind: u8, columns: Value, referenced_columns: Value) -> Vec<Value> {
+        vec![
+            Value::from_i64(16390),
+            Value::build_text("t_a_fkey"),
+            Value::from_i64(2200),
+            Value::from_i64(i64::from(kind)),
+            Value::from_i64(0),
+            Value::from_i64(16384),
+            Value::from_i64(16386),
+            Value::from_i64(16385),
+            Value::from_i64(i64::from(b'c')),
+            Value::from_i64(i64::from(b'a')),
+            columns,
+            referenced_columns,
+        ]
+    }
+
+    fn foreign_key() -> Constraint {
+        Constraint {
+            oid: 16390,
+            name: "t_a_fkey".to_string(),
+            namespace_oid: 2200,
+            kind: ConstraintKind::ForeignKey,
+            table_oid: 16384,
+            index_oid: 16386,
+            columns: vec![2, 1],
+            reference: Some(Reference {
+                table_oid: 16385,
+                columns: vec![1, 3],
+                on_update: b'c',
+                on_delete: b'a',
+                deferred: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_row_reads_back_as_the_constraint_that_was_written() {
+        let stored = row(b'f', Value::build_text("{2,1}"), Value::build_text("{1,3}"));
+        assert_eq!(constraint_from_row(&stored).unwrap(), foreign_key());
+
+        // A CHECK that names no column has NULL in conkey.
+        let check = constraint_from_row(&row(b'c', Value::Null, Value::Null)).unwrap();
+        assert_eq!(check.kind, ConstraintKind::Check);
+        assert!(check.columns.is_empty());
+        assert_eq!(check.reference, None);
+    }
+
+    #[test]
+    fn an_invalid_row_is_corruption() {
+        let valid = || row(b'f', Value::build_text("{2}"), Value::build_text("{1}"));
+        let mut no_oid = valid();
+        no_oid[0] = Value::from_i64(0);
+        let mut no_table = valid();
+        no_table[5] = Value::Null;
+        let mut no_name = valid();
+        no_name[1] = Value::Null;
+        for invalid in [
+            no_oid,
+            no_table,
+            no_name,
+            row(b'x', Value::Null, Value::Null),
+            row(b'f', Value::build_text("2"), Value::build_text("{1}")),
+            row(b'f', Value::build_text("{2}"), Value::build_text("{x}")),
+            row(b'p', Value::from_i64(2), Value::Null),
+            valid()[..11].to_vec(),
+        ] {
+            assert!(
+                matches!(constraint_from_row(&invalid), Err(LimboError::Corrupt(_))),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_changes_of_a_statement_reach_the_catalog() {
+        let mut catalog = ConstraintCatalog::default();
+        // The row has the oids that the statement read back, not those of
+        // the constraint that it was made from.
+        let created = ConstraintCreated {
+            constraint: Constraint {
+                oid: 0,
+                table_oid: 0,
+                index_oid: 0,
+                reference: foreign_key().reference.map(|reference| Reference {
+                    table_oid: 0,
+                    ..reference
+                }),
+                ..foreign_key()
+            },
+        };
+        let oids = [16390, 16384, 16386, 16385].map(Value::from_i64);
+        created.apply_to(&mut catalog, &oids).unwrap();
+        assert_eq!(catalog.get(16390), Some(&foreign_key()));
+        assert!(created.apply_to(&mut catalog, &oids[..3]).is_err());
+
+        let mut renumbered = foreign_key();
+        renumbered.columns = vec![1];
+        ConstraintColumnsSet {
+            constraint: renumbered.clone(),
+        }
+        .apply_to(&mut catalog, &[])
+        .unwrap();
+        assert_eq!(catalog.of_table(16384).collect::<Vec<_>>(), [&renumbered]);
+
+        ConstraintsDropped { oids: vec![16390] }
+            .apply_to(&mut catalog, &[])
+            .unwrap();
+        assert_eq!(catalog.iter().count(), 0);
+    }
+}

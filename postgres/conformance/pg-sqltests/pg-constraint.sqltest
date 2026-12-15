@@ -1,0 +1,209 @@
+# pg_constraint is a stored catalog. A statement that makes a table, adds a
+# constraint, drops a column or drops a table writes its rows.
+
+@database :memory:
+
+test pg-constraint-has-a-row-for-each-constraint-of-a-new-table {
+    CREATE TABLE p (id int PRIMARY KEY, u int UNIQUE);
+    CREATE TABLE t (a int REFERENCES p, b int CHECK (b > 0), c int UNIQUE, d int PRIMARY KEY, FOREIGN KEY (b) REFERENCES p (u) ON UPDATE CASCADE ON DELETE SET NULL, CHECK (a > b));
+    SELECT conname, contype, conkey, confkey, confrelid::regclass, conindid::regclass, connoinherit, condeferrable, convalidated, conislocal, pg_get_constraintdef(oid)
+    FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname;
+}
+expect {
+    t_a_fkey|f|{1}|{1}|p|p_pkey|t|f|t|t|FOREIGN KEY (a) REFERENCES p(id)
+    t_b_check|c|{2}||-|-|f|f|t|t|CHECK ((b > 0))
+    t_b_fkey|f|{2}|{2}|p|p_u_key|t|f|t|t|FOREIGN KEY (b) REFERENCES p(u) ON UPDATE CASCADE ON DELETE SET NULL
+    t_c_key|u|{3}||-|t_c_key|t|f|t|t|UNIQUE (c)
+    t_check|c|{1,2}||-|-|f|f|t|t|CHECK ((a > b))
+    t_pkey|p|{4}||-|t_pkey|t|f|t|t|PRIMARY KEY (d)
+}
+
+test pg-constraint-has-the-actions-of-a-foreign-key-and-a-space-for-the-others {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (a int REFERENCES p ON UPDATE CASCADE ON DELETE SET NULL, b int UNIQUE, CHECK (a > 0));
+    SELECT conname, confupdtype, confdeltype, confmatchtype FROM pg_constraint
+    WHERE conrelid = 't'::regclass AND contype = 'f';
+    SELECT conname, confupdtype = ' ', confdeltype = ' ', confmatchtype = ' ' FROM pg_constraint
+    WHERE conrelid = 't'::regclass AND contype <> 'f' ORDER BY conname;
+}
+expect {
+    t_a_fkey|c|n|s
+    t_a_check|t|t|t
+    t_b_key|t|t|t
+}
+
+test pg-constraint-has-the-schema-of-the-table-and-zero-for-what-a-table-has-not {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (a int REFERENCES p, CHECK (a > 0));
+    SELECT conname, connamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public'), contypid, conparentid, coninhcount, conbin IS NULL
+    FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY conname;
+}
+expect {
+    t_a_check|t|0|0|0|f
+    t_a_fkey|t|0|0|0|t
+}
+
+# PostgreSQL makes the CHECK constraints first, then each index with its
+# constraint, the primary key first, then the foreign keys.
+test pg-constraint-oids-are-in-the-order-in-which-postgresql-makes-constraints {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE o (a int CHECK (a > 0), b int UNIQUE, c int PRIMARY KEY, d int REFERENCES p, e int REFERENCES o);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'o'::regclass ORDER BY oid;
+    SELECT count(*) FROM pg_constraint c JOIN pg_class i ON i.oid = c.conindid
+    WHERE c.conrelid = 'o'::regclass AND c.contype IN ('p', 'u') AND c.oid > i.oid;
+}
+expect {
+    o_a_check
+    o_pkey
+    o_b_key
+    o_d_fkey
+    o_e_fkey
+    2
+}
+
+# conindid of a foreign key is the index of the columns that it references,
+# also when the same statement makes that index.
+test pg-constraint-foreign-key-has-the-index-that-it-references {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE o (c int PRIMARY KEY, d int REFERENCES p, e int REFERENCES o);
+    SELECT conname, conindid::regclass FROM pg_constraint
+    WHERE conrelid = 'o'::regclass AND contype = 'f' ORDER BY conname;
+}
+expect {
+    o_d_fkey|p_pkey
+    o_e_fkey|o_pkey
+}
+
+test pg-constraint-conkey-is-an-array-of-column-numbers {
+    CREATE TABLE t (a int, b int CHECK (b > 0), c int UNIQUE, d int PRIMARY KEY, CHECK (a > b));
+    SELECT c.conname, a.attname FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+    WHERE c.conrelid = 't'::regclass ORDER BY c.conname, a.attnum;
+    SELECT conname, conkey[1], array_length(conkey, 1) FROM pg_constraint
+    WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    t_b_check|b
+    t_c_key|c
+    t_check|a
+    t_check|b
+    t_pkey|d
+    t_b_check|2|1
+    t_check|1|2
+}
+
+# The expression of a CHECK follows a column that gets a new name.
+test pg-constraint-prints-a-check-with-pg-get-expr {
+    CREATE TABLE p (u int UNIQUE);
+    CREATE TABLE t (a int, b int CHECK (b > 0) REFERENCES p (u), CHECK (a > b));
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    SELECT conname, pg_get_expr(conbin, conrelid), pg_get_constraintdef(oid) FROM pg_constraint
+    WHERE conrelid = 't'::regclass ORDER BY conname;
+}
+expect {
+    t_b_check|(bb > 0)|CHECK ((bb > 0))
+    t_b_fkey||FOREIGN KEY (bb) REFERENCES p(u)
+    t_check|(a > bb)|CHECK ((a > bb))
+}
+
+test pg-constraint-has-a-row-for-an-added-constraint {
+    CREATE TABLE t (a int, c int, d int PRIMARY KEY);
+    ALTER TABLE t ADD CONSTRAINT t_small CHECK (a < 100);
+    ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES t;
+    ALTER TABLE t ADD UNIQUE (a, c);
+    SELECT conname, contype, conkey, confkey, conindid::regclass, pg_get_constraintdef(oid)
+    FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY oid;
+}
+expect {
+    t_pkey|p|{3}||t_pkey|PRIMARY KEY (d)
+    t_small|c|{1}||-|CHECK ((a < 100))
+    t_c_fkey|f|{2}|{3}|t_pkey|FOREIGN KEY (c) REFERENCES t(d)
+    t_a_c_key|u|{1,2}||t_a_c_key|UNIQUE (a, c)
+}
+
+# A constraint keeps its oid and its name when its table gets a new name.
+test pg-constraint-keeps-its-rows-when-the-table-is-renamed {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (a int REFERENCES p CHECK (a > 0), d int PRIMARY KEY);
+    CREATE TABLE oids AS SELECT oid AS o FROM pg_constraint WHERE conrelid = 't'::regclass;
+    ALTER TABLE t RENAME TO t2;
+    SELECT conname, pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN oids ON oids.o = c.oid
+    WHERE conrelid = 't2'::regclass ORDER BY conname;
+}
+expect {
+    t_a_check|CHECK ((a > 0))
+    t_a_fkey|FOREIGN KEY (a) REFERENCES p(id)
+    t_pkey|PRIMARY KEY (d)
+}
+
+# DROP COLUMN drops the foreign keys and the CHECK of the column. The other
+# constraints of the table, and the foreign keys that reference it, keep
+# their columns.
+test pg-constraint-follows-a-dropped-column {
+    CREATE TABLE p (w int, id int PRIMARY KEY, u int UNIQUE, UNIQUE (id, u));
+    CREATE TABLE t (x int, a int REFERENCES p, b int CHECK (b > 0), c int, d int PRIMARY KEY, FOREIGN KEY (a, c) REFERENCES p (id, u), FOREIGN KEY (c) REFERENCES p (u), CHECK (c > d));
+    ALTER TABLE t DROP COLUMN x;
+    ALTER TABLE p DROP COLUMN w;
+    ALTER TABLE t DROP COLUMN a;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT c.conname, a.attname, f.attname, pg_get_constraintdef(c.oid) FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+    LEFT JOIN pg_attribute f ON f.attrelid = c.confrelid AND f.attnum = ANY (c.confkey)
+    WHERE c.conrelid IN ('t'::regclass, 'p'::regclass) ORDER BY c.conname, a.attnum;
+}
+expect {
+    p_id_u_key|id||UNIQUE (id, u)
+    p_id_u_key|u||UNIQUE (id, u)
+    p_pkey|id||PRIMARY KEY (id)
+    p_u_key|u||UNIQUE (u)
+    t_c_fkey|c|u|FOREIGN KEY (c) REFERENCES p(u)
+    t_check|c||CHECK ((c > d))
+    t_check|d||CHECK ((c > d))
+    t_pkey|d||PRIMARY KEY (d)
+}
+
+test pg-constraint-loses-the-rows-of-a-dropped-table {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (a int REFERENCES p CHECK (a > 0), d int PRIMARY KEY, e int UNIQUE);
+    DROP TABLE t;
+    SELECT conname FROM pg_constraint WHERE conname LIKE 't\_%' OR conname LIKE 'p\_%' ORDER BY conname;
+}
+expect {
+    p_pkey
+}
+
+test pg-constraint-refuses-two-checks-with-one-name {
+    CREATE TABLE d1 (a int CONSTRAINT c CHECK (a > 0), b int CONSTRAINT c CHECK (b > 0));
+}
+@sqlstate 42710
+expect error {
+    check constraint "c" already exists
+}
+
+test pg-constraint-refuses-a-foreign-key-with-the-name-of-a-check {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE d2 (a int CONSTRAINT c REFERENCES p, b int, CONSTRAINT c CHECK (b > 0));
+}
+@sqlstate 42710
+expect error {
+    constraint "c" for relation "d2" already exists
+}
+
+test pg-constraint-refuses-a-foreign-key-with-the-name-of-a-unique-constraint {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE d4 (a int CONSTRAINT c UNIQUE, b int, CONSTRAINT c FOREIGN KEY (b) REFERENCES p);
+}
+@sqlstate 42710
+expect error {
+    constraint "c" for relation "d4" already exists
+}
+
+# The built-in rows of the catalogs of PostgreSQL are in the binary.
+test pg-constraint-has-the-constraints-of-the-catalogs {
+    SELECT conname, contype FROM pg_constraint
+    WHERE conrelid = 'pg_constraint'::regclass AND contype IN ('p', 'u') ORDER BY conname;
+}
+expect {
+    pg_constraint_conrelid_contypid_conname_index|u
+    pg_constraint_oid_index|p
+}

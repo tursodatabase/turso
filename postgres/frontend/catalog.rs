@@ -6959,7 +6959,6 @@ mod tests {
             "pg_tables",
             "pg_indexes",
             "pg_get_tabledef",
-            "pg_constraint",
             "pg_type",
             "pg_input_error_info",
             "pg_sequences",
