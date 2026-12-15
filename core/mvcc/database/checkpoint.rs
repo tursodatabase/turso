@@ -397,10 +397,14 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     /// Positive roots whose btrees were destroyed in this checkpoint's pager write.
     /// Only these may be removed from `dropped_root_pages` at publish.
     freed_root_pages: HashSet<i64>,
-    /// Table rowids whose pager write or delete finished this checkpoint.
-    /// GC stamps only these, after pager commit. Stamping a skip-write makes
-    /// scans fall through to a B-tree that never got the row.
-    written_table_rowids: HashSet<(MVTableId, i64)>,
+    /// For each entry of `write_set`, whether it is a table row whose pager write
+    /// or delete finished this checkpoint. GC stamps only these rows, after pager
+    /// commit. Stamping a skip-write makes scans fall through to a B-tree that
+    /// never got the row. The write set is sorted by row, so all the entries of a
+    /// row are next to each other, and a row is written when one of its entries is.
+    /// One flag for each entry takes a byte, where a set of rowids took 17 bytes
+    /// or more for each row.
+    written_table_rows: crate::alloc::Vec<bool>,
     /// `index_write_set` slots whose pager write or delete finished. Slots, not
     /// keys: `SortableIndexKey` is not `Hash`.
     written_index_slots: HashSet<usize>,
@@ -1005,7 +1009,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             staged_roots: crate::alloc::vec![],
             ended_created_roots: HashSet::default(),
             freed_root_pages: HashSet::default(),
-            written_table_rowids: HashSet::default(),
+            written_table_rows: crate::alloc::vec![],
             written_index_slots: HashSet::default(),
             unwritten_table_rows: crate::alloc::vec![],
             unwritten_index_rows: crate::alloc::vec![],
@@ -2272,7 +2276,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 }
                 let row_id = &self.write_set[current].0;
                 let written = match row_id.row_id {
-                    RowKey::Int(n) => self.written_table_rowids.contains(&(row_id.table_id, n)),
+                    RowKey::Int(_) => self.write_set[current..]
+                        .iter()
+                        .zip(&self.written_table_rows[current..])
+                        .take_while(|((entry_row_id, _, _), _)| entry_row_id == row_id)
+                        .any(|(_, written)| *written),
                     RowKey::Record(_) => false,
                 };
                 (row_id, written)
@@ -2411,16 +2419,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 
     fn record_written_table_row(&mut self, write_set_index: usize) {
-        let Some(row_id) = self
-            .get_current_row_version(write_set_index)
-            .map(|(row_id, _, _)| row_id.clone())
-        else {
+        let Some((row_id, _, _)) = self.get_current_row_version(write_set_index) else {
             return;
         };
-        let RowKey::Int(n) = row_id.row_id else {
+        if !matches!(row_id.row_id, RowKey::Int(_)) {
             return;
-        };
-        self.written_table_rowids.insert((row_id.table_id, n));
+        }
+        // BeginPagerTxn made a flag for each entry of the write set.
+        self.written_table_rows[write_set_index] = true;
     }
 
     /// Stages synthetic `persistent_tx_ts_max` row into the checkpoint write set
@@ -2692,11 +2698,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 // sets, so free the room that they do not use.
                 self.write_set.shrink_to_fit();
                 self.index_write_set.shrink_to_fit();
-                // Each table row that the next states write or delete adds its rowid to this
-                // set, so the set gets the room for all of them now. A set that grows keeps its
-                // old and its new table at each growth, while the write set is also live.
-                self.written_table_rowids
-                    .try_reserve(self.write_set.len())?;
+                // Each table row that the next states write or delete sets its flag.
+                self.written_table_rows = crate::alloc::try_vec![false; self.write_set.len()]?;
                 self.state = CheckpointState::WriteRow {
                     write_set_index: 0,
                     requires_seek: true,
