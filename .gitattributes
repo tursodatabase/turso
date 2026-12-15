@@ -22,3 +22,9 @@
 *.zip binary
 *.gz binary
 *.wasm binary
+
+# A copy of pg_query and libpg_query: see postgres/pg_query/VENDORED.md.
+# GitHub hides the diff of these files, but not of VENDORED.md and Cargo.toml.
+postgres/pg_query/** linguist-vendored linguist-generated
+postgres/pg_query/VENDORED.md -linguist-vendored -linguist-generated
+postgres/pg_query/Cargo.toml -linguist-vendored -linguist-generated
