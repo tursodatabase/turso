@@ -1893,6 +1893,12 @@ impl FtsCursor {
                             self.scan_descriptors.is_empty() && seen.is_empty(),
                             "FTS registry scan started with descriptors of another scan"
                         );
+                        // The last full scan stored the number of segments
+                        // that it saw. Make room for that number, so that the
+                        // lists do not grow one doubling at a time.
+                        let estimate = self.shared.visible_segment_estimate.load(Ordering::Relaxed);
+                        self.scan_descriptors.reserve_exact(estimate);
+                        seen.reserve(estimate);
                         let seek_key = seek_key_for_path(FTS2_SEGMENT_PREFIX)?;
                         let seek_result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(seek_key.as_record_ref()),
@@ -2119,25 +2125,26 @@ impl FtsCursor {
                         let tombs = std::mem::take(&mut self.scan_tombs);
                         let mut data_by_id = std::mem::take(&mut self.scan_data);
                         let mut applied_tombstones = 0usize;
-                        self.segments = descriptors
-                            .into_iter()
-                            .map(|descriptor| {
-                                let id = descriptor.segment_id;
-                                let data = data_by_id.remove(&id).ok_or_else(|| {
-                                    LimboError::Corrupt(format!(
-                                        "FTS segment {} has a registry row but no loaded data",
-                                        id.uuid_string()
-                                    ))
-                                })?;
-                                // A tombstone names a document, not a
-                                // segment. Find the position of each visible
-                                // tombstone in this segment. A merge can
-                                // move the document after the delete.
-                                let deleted = data.identities.tombstoned_positions(&tombs);
-                                applied_tombstones += deleted.len();
-                                Ok(LoadedSegment::new(descriptor, data, deleted))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
+                        // A `collect` into a `Result` cannot reserve the
+                        // number of segments, so the list grew by doubling.
+                        let mut segments = Vec::with_capacity(descriptors.len());
+                        for descriptor in descriptors {
+                            let id = descriptor.segment_id;
+                            let data = data_by_id.remove(&id).ok_or_else(|| {
+                                LimboError::Corrupt(format!(
+                                    "FTS segment {} has a registry row but no loaded data",
+                                    id.uuid_string()
+                                ))
+                            })?;
+                            // A tombstone names a document, not a segment.
+                            // Find the position of each visible tombstone in
+                            // this segment. A merge can move the document
+                            // after the delete.
+                            let deleted = data.identities.tombstoned_positions(&tombs);
+                            applied_tombstones += deleted.len();
+                            segments.push(LoadedSegment::new(descriptor, data, deleted));
+                        }
+                        self.segments = segments;
                         if applied_tombstones < tombs.len() {
                             // A tombstone that names no visible document.
                             // A merge deletes the tombstones of the
@@ -2174,6 +2181,7 @@ impl FtsCursor {
     /// cache does not already hold. Cache hits are collected here.
     fn chunk_load_state(&mut self) -> FtsState {
         let mut queue = Vec::new();
+        self.scan_data.reserve(self.scan_descriptors.len());
         let mut cache = self.shared.segment_bytes.lock();
         for (idx, descriptor) in self.scan_descriptors.iter().enumerate() {
             match cache.get(&descriptor.segment_id) {
