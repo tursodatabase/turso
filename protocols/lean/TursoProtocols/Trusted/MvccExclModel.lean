@@ -124,4 +124,30 @@ structure Run where
   start : state 0 = init
   step : ∀ k < len, Step (state k) (txId k) (event k) (reply k) (state (k + 1))
 
+namespace Run
+
+/-- At step `k`, the transaction `x` does the event `ev`. -/
+def does (run : Run) (k : Nat) (x : U64) (ev : mvcc.Event) : Prop :=
+  k < run.len ∧ run.txId k = x ∧ run.event k = ev
+
+/-- `x` calls `acquire_exclusive_tx` at step `a`, and this call returns `r` at
+step `i`: the reply of step `i` is the first reply of `x` from step `a`. -/
+def acquireReturns (run : Run) (x : U64) (a i : Nat) (r : mvcc.AcquireResult) : Prop :=
+  run.does a x .CallAcquireExclusiveTx ∧ a ≤ i ∧ i < run.len ∧ run.txId i = x ∧
+    run.reply i = some r ∧ ∀ j, a ≤ j → j < i → run.txId j = x → run.reply j = none
+
+/-- At step `k`, `y` commits with writes, and its commit timestamp is `ey`. -/
+def writeCommit (run : Run) (y : U64) (k : Nat) (ey : U64) : Prop :=
+  run.does k y .CommitMarkCommitted ∧
+    ((run.state (k + 1)).tx y).state = .Committed ey ∧
+    ((run.state (k + 1)).tx y).has_writes = true
+
+/-- Between the steps `i` and `k`, `x` does not give up or release
+`exclusive_tx`. -/
+def keepsExclusive (run : Run) (x : U64) (i k : Nat) : Prop :=
+  ∀ j, i < j → j < k →
+    ¬run.does j x .GiveUpExclusiveTx ∧ ¬run.does j x .ReleaseExclusiveTx
+
+end Run
+
 end TursoProtocols.MvccExcl

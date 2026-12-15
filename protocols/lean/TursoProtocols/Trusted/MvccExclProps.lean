@@ -18,20 +18,10 @@ commit can be before or after the `Ok`. Thus no other writer commits after the
 begin of `x` while `x` has exclusive access. This holds over each run. -/
 property exclusive_alone (run : Run) (x y ey : U64) (a i k : Nat)
   requires
-    run.txId a = x
-    run.event a = .CallAcquireExclusiveTx
-    a ≤ i
-    i < run.len
-    run.txId i = x
-    run.reply i = some .Ok
-    ∀ j, a ≤ j → j < i → run.txId j = x → run.reply j = none
-    k < run.len
-    run.txId k = y
-    run.event k = .CommitMarkCommitted
-    ((run.state (k + 1)).tx y).state = .Committed ey
-    ((run.state (k + 1)).tx y).has_writes = true
+    run.acquireReturns x a i .Ok
+    run.writeCommit y k ey
     x ≠ y
-    ∀ j, i < j → j < k → ¬(run.txId j = x ∧ (run.event j = .GiveUpExclusiveTx ∨ run.event j = .ReleaseExclusiveTx))
+    run.keepsExclusive x i k
   ensures
     ey < ((run.state i).tx x).begin_ts
 
@@ -40,11 +30,6 @@ commits, and then 1 calls `acquire_exclusive_tx` and the call returns `Ok`. -/
 property nonvacuous_exclusive
   ensures
     ∃ (run : Run) (a i k : Nat) (ey : U64),
-      run.txId a = 1#u64 ∧ run.event a = .CallAcquireExclusiveTx ∧ a ≤ i ∧
-      i < run.len ∧ run.txId i = 1#u64 ∧ run.reply i = some .Ok ∧
-      (∀ j, a ≤ j → j < i → run.txId j = 1#u64 → run.reply j = none) ∧
-      k < run.len ∧ run.txId k = 2#u64 ∧ run.event k = .CommitMarkCommitted ∧
-      ((run.state (k + 1)).tx 2#u64).state = .Committed ey ∧
-      ((run.state (k + 1)).tx 2#u64).has_writes = true
+      run.acquireReturns 1#u64 a i .Ok ∧ run.writeCommit 2#u64 k ey
 
 end TursoProtocols.MvccExclProps

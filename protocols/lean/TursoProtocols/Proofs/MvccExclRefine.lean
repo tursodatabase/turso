@@ -356,7 +356,15 @@ theorem interval_ind {P : Nat → Prop} {a b : Nat} (hab : a ≤ b) (h0 : P a)
     exact hs (a + d) (by omega) (by omega) (ih (by omega) (fun j h1 _ => hs j h1 (by omega)))
 
 theorem exclusive_alone_holds : MvccExclProps.exclusive_alone := by
-  intro run x y ey a i k _ _ _ hi hxi hok _ hk hyk _ hcy hwy hxy hgap
+  intro run x y ey a i k hacq hcom hxy hkeep
+  obtain ⟨_, _, hi, hxi, hok, _⟩ := hacq
+  obtain ⟨⟨hk, hyk, _⟩, hcy, hwy⟩ := hcom
+  have hgap : ∀ j, i < j → j < k → ¬(run.txId j = x ∧
+      (run.event j = .GiveUpExclusiveTx ∨ run.event j = .ReleaseExclusiveTx)) :=
+    fun j h1 h2 ⟨hz, he⟩ => by
+      rcases he with he | he
+      · exact (hkeep j h1 h2).1 ⟨by omega, hz, he⟩
+      · exact (hkeep j h1 h2).2 ⟨by omega, hz, he⟩
   have hreach : ∀ j ≤ run.len, MvccExclSpec.Reach (abs (run.state j)) :=
     fun j hj => reach_refines (run_reach run j hj)
   have hstep : ∀ j < run.len,
@@ -504,8 +512,9 @@ theorem nonvacuous_exclusive_holds : MvccExclProps.nonvacuous_exclusive := by
       | 0, _ => h0 | 1, _ => h1 | 2, _ => h2 | 3, _ => h3 | 4, _ => h4 | 5, _ => h5
       | 6, _ => h6 | 7, _ => h7 | 8, _ => h8 | 9, _ => h9 | 10, _ => h10 | 11, _ => h11
       | n + 12, h => absurd h (by omega)⟩,
-    8, 11, 4, 1#u64, rfl, rfl, by decide, show 11 < 12 by decide, rfl, rfl,
-    fun j _ hj => by simp [show j ≠ 11 by omega], show 4 < 12 by decide, rfl, rfl,
-    by state_ok, by state_ok⟩
+    8, 11, 4, 1#u64,
+    ⟨⟨show 8 < 12 by decide, rfl, rfl⟩, by decide, show 11 < 12 by decide, rfl, rfl,
+      fun j _ hj => by simp [show j ≠ 11 by omega]⟩,
+    ⟨⟨show 4 < 12 by decide, rfl, rfl⟩, by state_ok, by state_ok⟩⟩
 
 end TursoProtocols.MvccExclRefine
