@@ -188,24 +188,16 @@ When COMMIT is issued, Turso checks whether any other transaction has modified t
 
 This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
 
-Snapshot isolation does not stop write skew: two transactions that each read a row that the other one changes, and write different rows, can both commit. Foreign key checks only read, so this applies to them when `PRAGMA foreign_keys = ON`:
+Snapshot isolation does not stop write skew in general: two transactions that each read a row that the other one changes, and write different rows, can both commit.
+
+With `PRAGMA foreign_keys = ON`, row locks protect foreign key checks from write skew. When the check of a child row finds its parent row, it locks the parent key. The lock conflicts with a transaction that deletes the parent row or changes its key. When the foreign key references a `UNIQUE` key of the parent, a transaction that changes the rowid of the parent row also conflicts, for example with `INSERT OR REPLACE`. The lock does not conflict with another child row of the same parent, or with a change of other columns of the parent row. So one of these two transactions fails with a row lock conflict:
 
 - Transaction A deletes a parent row, or changes its key.
 - Transaction B inserts a child row of it, or changes a child row to point to it.
-- Both pass their foreign key checks and commit.
 
-Only one of the two must use `BEGIN CONCURRENT`. The other can be a `BEGIN` transaction or a single statement. The child row then references a parent key that does not exist. `ON DELETE CASCADE`, `ON UPDATE CASCADE` and `SET NULL` actions have the same problem. `PRAGMA foreign_key_check` reports such rows.
+The same applies when only one of the two uses `BEGIN CONCURRENT`, and to `ON DELETE CASCADE`, `ON UPDATE CASCADE` and `SET NULL` actions. Usually, the transaction that commits second fails. If the parent delete committed before the child check ran, the child statement fails at once.
 
-To make the two transactions conflict, write the parent row in each transaction that writes a child row. A single `INSERT` or `UPDATE` on the child table must also go in a transaction with this parent write:
-
-```sql
-BEGIN CONCURRENT;
-UPDATE parent SET id = id WHERE id = 2;  -- puts the parent row in the write set of this transaction
-INSERT INTO child VALUES (1, 2);
-COMMIT;
-```
-
-If a statement fails with a write-write conflict, the transaction is rolled back. Do not run the next statements. Each one would run and commit as a separate transaction, and it can add the orphan row. Retry the whole transaction. Two transactions that write the same parent row this way also conflict with each other.
+If a statement fails with a write-write conflict or a row lock conflict, the transaction is rolled back. Do not run the next statements. Each one would run and commit as a separate transaction, without the statements before it. Retry the whole transaction.
 
 ### Example
 

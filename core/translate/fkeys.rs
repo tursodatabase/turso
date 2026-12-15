@@ -6,6 +6,7 @@ use super::{
 };
 use crate::alloc::StatementAllocationSite;
 use crate::function::Func;
+use crate::mvcc::database::RowLockMode;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
     delete::{
@@ -1542,6 +1543,12 @@ pub(super) fn emit_fk_child_new_key_check(
             rowid_reg: tmp,
             target_pc: violation,
         });
+        // The child row now depends on the parent key, so keep a concurrent
+        // transaction from deleting the parent row or changing its key.
+        program.emit_insn(Insn::LockRow {
+            cursor_id: pcur,
+            mode: RowLockMode::KeyShare,
+        });
         program.emit_insn(Insn::Close { cursor_id: pcur });
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
@@ -1588,13 +1595,20 @@ pub(super) fn emit_fk_child_new_key_check(
 
         // A row found is a parent. In an UPDATE it can be this row's OLD key,
         // which phase 2 of emit_fk_update_checks checked if the key changed.
+        // Lock the parent key for the same reason as in the rowid case above.
         index_probe(
             program,
             icur,
             probe,
             ncols,
             missing,
-            |_| Ok(()),
+            |program| {
+                program.emit_insn(Insn::LockRow {
+                    cursor_id: icur,
+                    mode: RowLockMode::KeyShare,
+                });
+                Ok(())
+            },
             &emit_missing_parent,
         )?;
         program.emit_insn(Insn::Goto { target_pc: fk_ok });

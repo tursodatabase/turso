@@ -24,7 +24,12 @@
 //!   prevents lost updates by detecting the write-write conflict and letting the
 //!   first-writer win by aborting the later transaction.
 //!
-//! TODO: phantom reads, cursor lost updates, read skew, write skew.
+//! * *Write skew* between a foreign key check and a write of the parent row: a
+//!   transaction inserts a child row of a parent row that another transaction
+//!   deletes. The check locks the parent key (see `database::row_locks`), so one
+//!   of the two transactions fails with a row lock conflict.
+//!
+//! TODO: phantom reads, cursor lost updates, read skew, write skew in general.
 //!
 //! ## TODO
 //!

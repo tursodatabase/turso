@@ -160,45 +160,39 @@ fn on_delete_cascade_into_another_schema_is_committed_in_mvcc_journal_mode(db: T
 }
 
 // D-57: child row inserted after another transaction deleted its parent
-// tursopg: the INSERT and the COMMIT succeed, so profile 20 references
-// user 2, which no longer exists (#5955). The check of the INSERT reads
-// user 2 in the snapshot of its transaction, and COMMIT does not find the
-// conflict with the DELETE.
-// PostgreSQL (REPEATABLE READ): the INSERT fails with SQLSTATE 40001
-// (serialization_failure), because its check locks user 2 with FOR KEY
-// SHARE, and a transaction that committed after the snapshot deleted that
-// row. No profile references a missing user.
+// The INSERT fails with SQLSTATE 40001 (serialization_failure), as in
+// PostgreSQL (REPEATABLE READ): its check locks user 2 (FOR KEY SHARE in
+// PostgreSQL, a key-share row lock in tursopg), and a transaction that
+// committed after the snapshot deleted that row. No profile references a
+// missing user.
 #[turso_macros::test]
-fn gap_d_57_tursopg_returns_wrong_result_child_insert_after_a_concurrent_parent_delete(
-    db: TempDatabase,
-) {
+fn gap_d_57_child_insert_after_a_concurrent_parent_delete(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth` and profile 10 of user 1 in `public`,
     // and a transaction of a second connection that has its snapshot.
     let (first, second) = connect_with_an_open_snapshot(&db);
 
     // WHEN: the first connection deletes user 2, who has no profile. Then
-    // the transaction of the second connection inserts a profile of user 2
-    // and commits.
+    // the transaction of the second connection inserts a profile of user 2.
     first
         .execute("DELETE FROM auth.users WHERE id = 2")
         .unwrap();
-    second
+    let error = second
         .execute("INSERT INTO profiles VALUES (20, 2)")
-        .unwrap();
-    second.execute("COMMIT").unwrap();
+        .unwrap_err();
 
-    // THEN: profile 20 references a user that does not exist.
-    assert_eq!(orphan_profiles(&first), "20|2");
+    // THEN: the INSERT fails, and no profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(orphan_profiles(&first), "");
 }
 
 // D-58: parent row deleted after another transaction inserted its child
-// tursopg: the DELETE and the COMMIT succeed, so profile 20 references
-// user 2, which no longer exists (#5955). The check of the DELETE looks for
-// profiles in the snapshot of its transaction, which does not have profile
-// 20.
+// tursopg: the DELETE succeeds, and the COMMIT fails with SQLSTATE 40001
+// (serialization_failure). The check of the DELETE looks for profiles in
+// the snapshot of its transaction, which does not have profile 20. The
+// commit finds the key-share row lock that the INSERT took on user 2.
 // PostgreSQL (REPEATABLE READ): the DELETE fails with SQLSTATE 23503,
 // because its check also reads the rows that other transactions committed
-// after the snapshot. No profile references a missing user.
+// after the snapshot. In both, no profile references a missing user.
 #[turso_macros::test]
 fn gap_d_58_tursopg_returns_wrong_result_parent_delete_after_a_concurrent_child_insert(
     db: TempDatabase,
@@ -215,10 +209,11 @@ fn gap_d_58_tursopg_returns_wrong_result_parent_delete_after_a_concurrent_child_
     second
         .execute("DELETE FROM auth.users WHERE id = 2")
         .unwrap();
-    second.execute("COMMIT").unwrap();
+    let error = second.execute("COMMIT").unwrap_err();
 
-    // THEN: profile 20 references a user that does not exist.
-    assert_eq!(orphan_profiles(&first), "20|2");
+    // THEN: the COMMIT fails, and no profile references a missing user.
+    assert_eq!(error.sqlstate, "40001");
+    assert_eq!(orphan_profiles(&first), "");
 }
 
 /// Two connections to a database in the MVCC journal mode, with users 1
