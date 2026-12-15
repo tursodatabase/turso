@@ -202,42 +202,42 @@ pub const INITIAL_TX: Tx = Tx {
 pub enum Event {
     /// `begin_tx` takes the begin timestamp and inserts the transaction in the
     /// map.
-    Begin,
+    BeginTx,
     /// The transaction writes a row.
-    Write,
+    WriteRow,
     /// `acquire_exclusive_tx` does the CAS of `exclusive_tx` under the clock
     /// lock.
-    Acquire,
+    CallAcquireExclusiveTx,
     /// The scan after the CAS reads the entry `other_id` of the transaction
     /// map. `other` is its state, or `None` when it is not in the map. The scan
     /// reads the IDs in increasing order.
-    ScanEntry {
+    AcquireScanTx {
         other_id: u64,
         other: Option<TransactionState>,
     },
     /// The scan is done. The acquire reads `last_committed_tx_ts`.
-    ScanDone,
+    AcquireCheckLastCommit,
     /// `begin_exclusive_tx` does not get the pager commit lock and gives up
     /// `exclusive_tx`.
-    GiveUp,
+    GiveUpExclusiveTx,
     /// The commit prepare takes the commit timestamp and the clock lock, and
     /// checks `exclusive_tx`.
-    PrepareCheck,
+    CommitTakeTimestamp,
     /// The end of the closure of the commit prepare. `schema_conflict` is the
     /// result of the schema checks.
-    PrepareStore { schema_conflict: bool },
+    CommitStoreState { schema_conflict: bool },
     /// The state goes to `Committed`.
-    Commit,
+    CommitMarkCommitted,
     /// A commit dependency aborted after `Preparing`.
-    AbortPrepared,
+    CommitDependencyAbort,
     /// `publish_committed_tx` raises `last_committed_tx_ts`.
-    Publish,
+    CommitPublishTimestamp,
     /// The end of a commit or of a rollback releases `exclusive_tx`.
-    Release,
+    ReleaseExclusiveTx,
     /// `rollback_tx` stores `Aborted`.
-    Rollback,
+    RollbackTx,
     /// `finish_committed_tx` removes the transaction from the map.
-    Remove,
+    RemoveTx,
 }
 
 /// What `acquire_exclusive_tx` returns.
@@ -271,7 +271,7 @@ pub fn step(
     let mut tx = tx;
     let mut result = None;
     match event {
-        Event::Begin => {
+        Event::BeginTx => {
             if !matches!(tx.phase, Phase::NotStarted)
                 || tx_id == NO_EXCLUSIVE_TX
                 || shared.clock_lock.is_some()
@@ -286,13 +286,13 @@ pub fn step(
             };
             shared.clock += 1;
         }
-        Event::Write => {
+        Event::WriteRow => {
             if !matches!(tx.phase, Phase::Active | Phase::Holding) {
                 return None;
             }
             tx.has_writes = true;
         }
-        Event::Acquire => {
+        Event::CallAcquireExclusiveTx => {
             if !matches!(tx.phase, Phase::Active) || shared.clock_lock.is_some() {
                 return None;
             }
@@ -305,7 +305,7 @@ pub fn step(
                 None => result = Some(AcquireResult::Busy),
             }
         }
-        Event::ScanEntry { other_id, other } => {
+        Event::AcquireScanTx { other_id, other } => {
             let Phase::AcquireScan { next } = tx.phase else {
                 return None;
             };
@@ -324,7 +324,7 @@ pub fn step(
                 tx.phase = Phase::AcquireScan { next: other_id + 1 };
             }
         }
-        Event::ScanDone => {
+        Event::AcquireCheckLastCommit => {
             if !matches!(tx.phase, Phase::AcquireScan { .. }) {
                 return None;
             }
@@ -337,14 +337,14 @@ pub fn step(
                 result = Some(AcquireResult::Ok);
             }
         }
-        Event::GiveUp => {
+        Event::GiveUpExclusiveTx => {
             if !matches!(tx.phase, Phase::Holding) {
                 return None;
             }
             shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
             tx.phase = Phase::Active;
         }
-        Event::PrepareCheck => {
+        Event::CommitTakeTimestamp => {
             if !matches!(tx.phase, Phase::Active | Phase::Holding) || shared.clock_lock.is_some() {
                 return None;
             }
@@ -355,7 +355,7 @@ pub fn step(
             shared.clock += 1;
             shared.clock_lock = Some(tx_id);
         }
-        Event::PrepareStore { schema_conflict } => {
+        Event::CommitStoreState { schema_conflict } => {
             let Phase::Prepared { conflict, end_ts } = tx.phase else {
                 return None;
             };
@@ -371,7 +371,7 @@ pub fn step(
             }
             shared.clock_lock = None;
         }
-        Event::Commit => {
+        Event::CommitMarkCommitted => {
             let Phase::Committing(end_ts) = tx.phase else {
                 return None;
             };
@@ -383,14 +383,14 @@ pub fn step(
                 Phase::Releasing
             };
         }
-        Event::AbortPrepared => {
+        Event::CommitDependencyAbort => {
             let Phase::Committing(_) = tx.phase else {
                 return None;
             };
             tx.state = TransactionState::Aborted;
             tx.phase = Phase::Releasing;
         }
-        Event::Publish => {
+        Event::CommitPublishTimestamp => {
             let Phase::Publishing(end_ts) = tx.phase else {
                 return None;
             };
@@ -399,21 +399,21 @@ pub fn step(
             }
             tx.phase = Phase::Releasing;
         }
-        Event::Release => {
+        Event::ReleaseExclusiveTx => {
             if !matches!(tx.phase, Phase::Releasing) {
                 return None;
             }
             shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
             tx.phase = Phase::Finished;
         }
-        Event::Rollback => {
+        Event::RollbackTx => {
             if !matches!(tx.phase, Phase::Active | Phase::Holding) {
                 return None;
             }
             tx.state = TransactionState::Aborted;
             tx.phase = Phase::Releasing;
         }
-        Event::Remove => {
+        Event::RemoveTx => {
             if !matches!(tx.phase, Phase::Finished) {
                 return None;
             }
@@ -449,15 +449,15 @@ mod tests {
             1,
             INITIAL_TX,
             &[
-                Event::Begin,
-                Event::Acquire,
-                Event::ScanEntry {
+                Event::BeginTx,
+                Event::CallAcquireExclusiveTx,
+                Event::AcquireScanTx {
                     other_id: 2,
                     other: None,
                 },
-                Event::ScanDone,
-                Event::Write,
-                Event::PrepareCheck,
+                Event::AcquireCheckLastCommit,
+                Event::WriteRow,
+                Event::CommitTakeTimestamp,
             ],
         );
         assert_eq!(shared.exclusive_tx, 1);
@@ -470,19 +470,19 @@ mod tests {
             }
         );
         // The clock lock stops the begin of another transaction.
-        assert!(step(shared, 2, INITIAL_TX, Event::Begin).is_none());
+        assert!(step(shared, 2, INITIAL_TX, Event::BeginTx).is_none());
         let (shared, tx) = run(
             shared,
             1,
             tx,
             &[
-                Event::PrepareStore {
+                Event::CommitStoreState {
                     schema_conflict: false,
                 },
-                Event::Commit,
-                Event::Publish,
-                Event::Release,
-                Event::Remove,
+                Event::CommitMarkCommitted,
+                Event::CommitPublishTimestamp,
+                Event::ReleaseExclusiveTx,
+                Event::RemoveTx,
             ],
         );
         assert_eq!(tx.state, TransactionState::Committed(2));
@@ -498,9 +498,9 @@ mod tests {
             INITIAL_SHARED,
             1,
             INITIAL_TX,
-            &[Event::Begin, Event::Acquire],
+            &[Event::BeginTx, Event::CallAcquireExclusiveTx],
         );
-        let preparing = Event::ScanEntry {
+        let preparing = Event::AcquireScanTx {
             other_id: 2,
             other: Some(TransactionState::Preparing(5)),
         };
@@ -514,10 +514,10 @@ mod tests {
             ..shared
         };
         assert_eq!(
-            reply(held, 1, tx, Event::Acquire),
+            reply(held, 1, tx, Event::CallAcquireExclusiveTx),
             Some(AcquireResult::Busy)
         );
-        let (after, tx) = run(held, 1, tx, &[Event::Acquire]);
+        let (after, tx) = run(held, 1, tx, &[Event::CallAcquireExclusiveTx]);
         assert_eq!(tx.phase, Phase::Active);
         assert_eq!(after.exclusive_tx, 3);
         assert_eq!(after.clock, held.clock + 1);
@@ -529,27 +529,27 @@ mod tests {
             INITIAL_SHARED,
             1,
             INITIAL_TX,
-            &[Event::Begin, Event::Acquire],
+            &[Event::BeginTx, Event::CallAcquireExclusiveTx],
         );
-        let entry = Event::ScanEntry {
+        let entry = Event::AcquireScanTx {
             other_id: 3,
             other: None,
         };
         assert_eq!(reply(shared, 1, tx, entry), None);
         let (shared, tx) = run(shared, 1, tx, &[entry]);
         assert_eq!(tx.phase, Phase::AcquireScan { next: 4 });
-        let back = Event::ScanEntry {
+        let back = Event::AcquireScanTx {
             other_id: 2,
             other: None,
         };
         assert!(step(shared, 1, tx, back).is_none());
-        let again = Event::ScanEntry {
+        let again = Event::AcquireScanTx {
             other_id: 3,
             other: None,
         };
         assert!(step(shared, 1, tx, again).is_none());
         assert_eq!(
-            reply(shared, 1, tx, Event::ScanDone),
+            reply(shared, 1, tx, Event::AcquireCheckLastCommit),
             Some(AcquireResult::Ok)
         );
         // A commit after the begin makes the acquire return `Busy`.
@@ -558,10 +558,10 @@ mod tests {
             ..shared
         };
         assert_eq!(
-            reply(committed, 1, tx, Event::ScanDone),
+            reply(committed, 1, tx, Event::AcquireCheckLastCommit),
             Some(AcquireResult::Busy)
         );
-        let (_, tx) = run(shared, 1, tx, &[Event::ScanDone]);
+        let (_, tx) = run(shared, 1, tx, &[Event::AcquireCheckLastCommit]);
         assert_eq!(tx.phase, Phase::Holding);
     }
 
@@ -576,10 +576,10 @@ mod tests {
             1,
             INITIAL_TX,
             &[
-                Event::Begin,
-                Event::Write,
-                Event::PrepareCheck,
-                Event::PrepareStore {
+                Event::BeginTx,
+                Event::WriteRow,
+                Event::CommitTakeTimestamp,
+                Event::CommitStoreState {
                     schema_conflict: false,
                 },
             ],

@@ -74,7 +74,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
   | step sh t _ hal h =>
     rw [abs_after]
     cases ev with
-    | Begin =>
+    | BeginTx =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       cases hl : s.shared.clock_lock <;> simp [hl] at h
       split_ifs at h with h1 <;> try (simp at h; done)
@@ -84,7 +84,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
       refine step_of_eq (MvccExclSpec.Step.begin (abs s) x _ h1
         (by simp [abs, absTx, absPc, hp]) (by simpa [abs] using hl) hi) ?_
       simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hl]
-    | Write =>
+    | WriteRow =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Active =>
         obtain ⟨rfl, rfl, rfl⟩ := h
@@ -96,7 +96,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
         refine step_of_eq (MvccExclSpec.Step.write (abs s) x
           (Or.inr (by simp [abs, absTx, absPc, hp]))) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp]
-    | Acquire =>
+    | CallAcquireExclusiveTx =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       cases hl : s.shared.clock_lock <;> simp [hl] at h
       obtain ⟨i, hi, h⟩ := add_one_bind h
@@ -113,7 +113,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
           (by simp [abs, absTx, absPc, hp]) (by simp [acquire_ok, abs, he])
           (by simpa [abs] using hl) hi) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hl]
-    | ScanEntry y o =>
+    | AcquireScanTx y o =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case AcquireScan next =>
       obtain ⟨rfl, hskip⟩ := hal
@@ -162,7 +162,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
           obtain ⟨rfl, rfl, rfl⟩ := h
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hi]
-    | ScanDone =>
+    | AcquireCheckLastCommit =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case AcquireScan next =>
       have hsc := MvccExclSpec.Step.check (abs s) x next.val
@@ -187,7 +187,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
         obtain ⟨rfl, rfl, rfl⟩ := h
         refine step_of_eq hsc ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hlt]
-    | GiveUp =>
+    | GiveUpExclusiveTx =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       have hsc := MvccExclSpec.Step.giveUp (abs s) x
         (if s.shared.exclusive_tx = x then some mvcc.NO_EXCLUSIVE_TX else none)
@@ -201,7 +201,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
         obtain ⟨rfl, rfl, rfl⟩ := h
         refine step_of_eq hsc ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, he]
-    | Release =>
+    | ReleaseExclusiveTx =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       have hsc := MvccExclSpec.Step.release (abs s) x
         (if s.shared.exclusive_tx = x then some mvcc.NO_EXCLUSIVE_TX else none)
@@ -215,7 +215,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
         obtain ⟨rfl, rfl, rfl⟩ := h
         refine step_of_eq hsc ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, he]
-    | PrepareCheck =>
+    | CommitTakeTimestamp =>
       obtain ⟨c, hc⟩ : ∃ c, mvcc.commit_conflict s.shared.exclusive_tx x = ok c := by
         unfold mvcc.commit_conflict; split <;> simp
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
@@ -228,7 +228,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
           (by simp [abs, absTx, absPc, hp]) (by simpa [abs] using hl) hi
           (by simpa [abs] using hc)) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hl]
-    | PrepareStore sc =>
+    | CommitStoreState sc =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Prepared c ts =>
         have hr := (prepare_state_ok c sc (!(s.tx x).has_writes) ts _).2 rfl
@@ -239,7 +239,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
           obtain ⟨rfl, rfl, rfl⟩ := h <;>
           refine step_of_eq hsc ?_ <;>
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hw]
-    | Commit =>
+    | CommitMarkCommitted =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Committing ts =>
         have hsc := MvccExclSpec.Step.commit (abs s) x ts (s.tx x).has_writes
@@ -248,14 +248,14 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
           obtain ⟨rfl, rfl, rfl⟩ := h <;>
           refine step_of_eq hsc ?_ <;>
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hw]
-    | AbortPrepared =>
+    | CommitDependencyAbort =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Committing ts =>
         obtain ⟨rfl, rfl, rfl⟩ := h
         refine step_of_eq (MvccExclSpec.Step.abortPrepared (abs s) x ts
           (by simp [abs, absTx, absPc, hp])) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp]
-    | Publish =>
+    | CommitPublishTimestamp =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Publishing ts =>
         have hsc := MvccExclSpec.Step.publish (abs s) x ts
@@ -270,7 +270,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
           obtain ⟨rfl, rfl, rfl⟩ := h
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hlt]
-    | Rollback =>
+    | RollbackTx =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Active =>
         obtain ⟨rfl, rfl, rfl⟩ := h
@@ -282,7 +282,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
         refine step_of_eq (MvccExclSpec.Step.rollback (abs s) x
           (Or.inr (by simp [abs, absTx, absPc, hp]))) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp]
-    | Remove =>
+    | RemoveTx =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       obtain ⟨rfl, rfl, rfl⟩ := h
       refine step_of_eq (MvccExclSpec.Step.remove (abs s) x
@@ -309,11 +309,11 @@ theorem reply_ok {sh sh' : mvcc.Shared} {x : U64} {t t' : mvcc.Tx} {ev : mvcc.Ev
     repeat' (first | (split at h) | (rw [bind_eq_ok'] at h; obtain ⟨_, _, h⟩ := h))
   all_goals ((try simp at h); try (obtain ⟨-, rfl⟩ := h; rfl))
 
-/-- A step from `Holding` to `Active` is `GiveUp`. -/
+/-- A step from `Holding` to `Active` is `GiveUpExclusiveTx`. -/
 theorem holding_active {sh sh' : mvcc.Shared} {x : U64} {t t' : mvcc.Tx} {ev : mvcc.Event}
     {r : Option mvcc.AcquireResult}
     (h : mvcc.step sh x t ev = ok (some (sh', t', r))) (hp : t.phase = .Holding)
-    (hp' : t'.phase = .Active) : ev = .GiveUp := by
+    (hp' : t'.phase = .Active) : ev = .GiveUpExclusiveTx := by
   cases ev <;> simp [mvcc.step, hp] at h
   all_goals try rfl
   all_goals try (cases hl : sh.clock_lock <;> simp [hl] at h)
@@ -321,11 +321,11 @@ theorem holding_active {sh sh' : mvcc.Shared} {x : U64} {t t' : mvcc.Tx} {ev : m
     repeat' (first | (split at h) | (rw [bind_eq_ok'] at h; obtain ⟨_, _, h⟩ := h))
   all_goals ((try simp at h); try (obtain ⟨-, rfl, -⟩ := h; simp at hp'))
 
-/-- A step from `Releasing` is `Release`. -/
+/-- A step from `Releasing` is `ReleaseExclusiveTx`. -/
 theorem releasing_finished {sh sh' : mvcc.Shared} {x : U64} {t t' : mvcc.Tx}
     {ev : mvcc.Event} {r : Option mvcc.AcquireResult}
     (h : mvcc.step sh x t ev = ok (some (sh', t', r))) (hp : t.phase = .Releasing) :
-    ev = .Release := by
+    ev = .ReleaseExclusiveTx := by
   cases ev <;> simp [mvcc.step, hp] at h
   rfl
 
@@ -467,38 +467,38 @@ macro "scan_ok" : tactic => `(tactic| (
 
 /-- 2 writes and commits, and then `acquire_exclusive_tx` of 1 returns `Ok`. -/
 theorem nonvacuous_exclusive_holds : MvccExclProps.nonvacuous_exclusive := by
-  have h0 := Step.step init 2#u64 .Begin _ _ none
+  have h0 := Step.step init 2#u64 .BeginTx _ _ none
     trivial (by step_ok)
-  have h1 := Step.step h0.target 2#u64 .Write _ _ none
+  have h1 := Step.step h0.target 2#u64 .WriteRow _ _ none
     trivial (by step_ok)
-  have h2 := Step.step h1.target 2#u64 .PrepareCheck _ _ none
+  have h2 := Step.step h1.target 2#u64 .CommitTakeTimestamp _ _ none
     trivial (by step_ok)
-  have h3 := Step.step h2.target 2#u64 (.PrepareStore false) _ _ none
+  have h3 := Step.step h2.target 2#u64 (.CommitStoreState false) _ _ none
     trivial (by step_ok)
-  have h4 := Step.step h3.target 2#u64 .Commit _ _ none
+  have h4 := Step.step h3.target 2#u64 .CommitMarkCommitted _ _ none
     trivial (by step_ok)
-  have h5 := Step.step h4.target 2#u64 .Publish _ _ none
+  have h5 := Step.step h4.target 2#u64 .CommitPublishTimestamp _ _ none
     trivial (by step_ok)
-  have h6 := Step.step h5.target 2#u64 .Release _ _ none
+  have h6 := Step.step h5.target 2#u64 .ReleaseExclusiveTx _ _ none
     trivial (by step_ok)
-  have h7 := Step.step h6.target 1#u64 .Begin _ _ none
+  have h7 := Step.step h6.target 1#u64 .BeginTx _ _ none
     trivial (by step_ok)
-  have h8 := Step.step h7.target 1#u64 .Acquire _ _ none
+  have h8 := Step.step h7.target 1#u64 .CallAcquireExclusiveTx _ _ none
     trivial (by step_ok)
-  have h9 := Step.step h8.target 1#u64 (.ScanEntry 1#u64 _) _ _ none
+  have h9 := Step.step h8.target 1#u64 (.AcquireScanTx 1#u64 _) _ _ none
     ⟨rfl, by scan_ok⟩ (by step_ok)
-  have h10 := Step.step h9.target 1#u64 (.ScanEntry 2#u64 _) _ _ none
+  have h10 := Step.step h9.target 1#u64 (.AcquireScanTx 2#u64 _) _ _ none
     ⟨rfl, by scan_ok⟩ (by step_ok)
-  have h11 := Step.step h10.target 1#u64 .ScanDone _ _ (some .Ok)
+  have h11 := Step.step h10.target 1#u64 .AcquireCheckLastCommit _ _ (some .Ok)
     (by scan_ok) (by step_ok)
   refine ⟨⟨12,
     fun j => [init, h0.target, h1.target, h2.target, h3.target, h4.target, h5.target,
       h6.target, h7.target, h8.target, h9.target, h10.target, h11.target].getD j init,
     fun j => [2#u64, 2#u64, 2#u64, 2#u64, 2#u64, 2#u64, 2#u64, 1#u64, 1#u64, 1#u64, 1#u64,
       1#u64].getD j 0#u64,
-    fun j => ([.Begin, .Write, .PrepareCheck, .PrepareStore false, .Commit, .Publish, .Release,
-      .Begin, .Acquire, .ScanEntry 1#u64 (some .Active),
-      .ScanEntry 2#u64 (some (.Committed 1#u64)), .ScanDone] : List mvcc.Event).getD j .Begin,
+    fun j => ([.BeginTx, .WriteRow, .CommitTakeTimestamp, .CommitStoreState false, .CommitMarkCommitted, .CommitPublishTimestamp, .ReleaseExclusiveTx,
+      .BeginTx, .CallAcquireExclusiveTx, .AcquireScanTx 1#u64 (some .Active),
+      .AcquireScanTx 2#u64 (some (.Committed 1#u64)), .AcquireCheckLastCommit] : List mvcc.Event).getD j .BeginTx,
     fun j => if j = 11 then some .Ok else none, rfl,
     fun k hk => match k, hk with
       | 0, _ => h0 | 1, _ => h1 | 2, _ => h2 | 3, _ => h3 | 4, _ => h4 | 5, _ => h5

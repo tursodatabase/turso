@@ -58,10 +58,10 @@ an entry of the map with an ID from `next`, and it ends only when the map has no
 entry with an ID from `next`. -/
 def scanAgreesWithMap (s : Sys) (txId : U64) :
     mvcc.Event → Prop
-  | .ScanEntry entry seen => seen = s.mapEntry entry ∧
+  | .AcquireScanTx entry seen => seen = s.mapEntry entry ∧
       ∀ next, (s.tx txId).phase = .AcquireScan next →
         ∀ e : U64, next.val ≤ e.val → e.val < entry.val → ¬s.inMap e
-  | .ScanDone => ∀ next, (s.tx txId).phase = .AcquireScan next →
+  | .AcquireCheckLastCommit => ∀ next, (s.tx txId).phase = .AcquireScan next →
       ∀ e : U64, next.val ≤ e.val → ¬s.inMap e
   | _ => True
 

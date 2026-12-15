@@ -71,20 +71,20 @@ structure mvcc.Tx where
     Visibility: public -/
 @[discriminant isize]
 inductive mvcc.Event where
-| Begin : mvcc.Event
-| Write : mvcc.Event
-| Acquire : mvcc.Event
-| ScanEntry : Std.U64 → Option mvcc.TransactionState → mvcc.Event
-| ScanDone : mvcc.Event
-| GiveUp : mvcc.Event
-| PrepareCheck : mvcc.Event
-| PrepareStore : Bool → mvcc.Event
-| Commit : mvcc.Event
-| AbortPrepared : mvcc.Event
-| Publish : mvcc.Event
-| Release : mvcc.Event
-| Rollback : mvcc.Event
-| Remove : mvcc.Event
+| BeginTx : mvcc.Event
+| WriteRow : mvcc.Event
+| CallAcquireExclusiveTx : mvcc.Event
+| AcquireScanTx : Std.U64 → Option mvcc.TransactionState → mvcc.Event
+| AcquireCheckLastCommit : mvcc.Event
+| GiveUpExclusiveTx : mvcc.Event
+| CommitTakeTimestamp : mvcc.Event
+| CommitStoreState : Bool → mvcc.Event
+| CommitMarkCommitted : mvcc.Event
+| CommitDependencyAbort : mvcc.Event
+| CommitPublishTimestamp : mvcc.Event
+| ReleaseExclusiveTx : mvcc.Event
+| RollbackTx : mvcc.Event
+| RemoveTx : mvcc.Event
 
 /-- [turso_protocols::mvcc::AcquireResult]
     Source: 'protocols/src/mvcc.rs', lines 245:0-248:1

@@ -580,7 +580,7 @@ def mvcc.step
   Result (Option (mvcc.Shared × mvcc.Tx × (Option mvcc.AcquireResult)))
   := do
   match event with
-  | mvcc.Event.Begin =>
+  | mvcc.Event.BeginTx =>
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok true
@@ -611,7 +611,7 @@ def mvcc.step
               has_writes := false
             }, none))
     else ok none
-  | mvcc.Event.Write =>
+  | mvcc.Event.WriteRow =>
     let (p, b) ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok (mvcc.Phase.NotStarted, false)
@@ -627,7 +627,7 @@ def mvcc.step
     if b
     then ok (some (shared, { tx with phase := p, has_writes := true }, none))
     else ok none
-  | mvcc.Event.Acquire =>
+  | mvcc.Event.CallAcquireExclusiveTx =>
     let (p, b) ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok (mvcc.Phase.NotStarted, false)
@@ -656,7 +656,7 @@ def mvcc.step
           ok (some ({ shared with clock := i, exclusive_tx := next },
             { tx with phase := (mvcc.Phase.AcquireScan 0#u64) }, none))
     else ok none
-  | mvcc.Event.ScanEntry other_id other =>
+  | mvcc.Event.AcquireScanTx other_id other =>
     match tx.phase with
     | mvcc.Phase.NotStarted => ok none
     | mvcc.Phase.Active => ok none
@@ -686,7 +686,7 @@ def mvcc.step
     | mvcc.Phase.Releasing => ok none
     | mvcc.Phase.Finished => ok none
     | mvcc.Phase.Removed => ok none
-  | mvcc.Event.ScanDone =>
+  | mvcc.Event.AcquireCheckLastCommit =>
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok false
@@ -712,7 +712,7 @@ def mvcc.step
         ok (some (shared, { tx with phase := mvcc.Phase.Holding }, some
           mvcc.AcquireResult.Ok))
     else ok none
-  | mvcc.Event.GiveUp =>
+  | mvcc.Event.GiveUpExclusiveTx =>
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok false
@@ -731,7 +731,7 @@ def mvcc.step
       ok (some ({ shared with exclusive_tx := i },
         { tx with phase := mvcc.Phase.Active }, none))
     else ok none
-  | mvcc.Event.PrepareCheck =>
+  | mvcc.Event.CommitTakeTimestamp =>
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok false
@@ -755,7 +755,7 @@ def mvcc.step
         ok (some ({ shared with clock := i, clock_lock := (some tx_id) },
           { tx with phase := (mvcc.Phase.Prepared b2 shared.clock) }, none))
     else ok none
-  | mvcc.Event.PrepareStore schema_conflict =>
+  | mvcc.Event.CommitStoreState schema_conflict =>
     match tx.phase with
     | mvcc.Phase.NotStarted => ok none
     | mvcc.Phase.Active => ok none
@@ -781,7 +781,7 @@ def mvcc.step
     | mvcc.Phase.Releasing => ok none
     | mvcc.Phase.Finished => ok none
     | mvcc.Phase.Removed => ok none
-  | mvcc.Event.Commit =>
+  | mvcc.Event.CommitMarkCommitted =>
     match tx.phase with
     | mvcc.Phase.NotStarted => ok none
     | mvcc.Phase.Active => ok none
@@ -810,7 +810,7 @@ def mvcc.step
     | mvcc.Phase.Releasing => ok none
     | mvcc.Phase.Finished => ok none
     | mvcc.Phase.Removed => ok none
-  | mvcc.Event.AbortPrepared =>
+  | mvcc.Event.CommitDependencyAbort =>
     match tx.phase with
     | mvcc.Phase.NotStarted => ok none
     | mvcc.Phase.Active => ok none
@@ -829,7 +829,7 @@ def mvcc.step
     | mvcc.Phase.Releasing => ok none
     | mvcc.Phase.Finished => ok none
     | mvcc.Phase.Removed => ok none
-  | mvcc.Event.Publish =>
+  | mvcc.Event.CommitPublishTimestamp =>
     match tx.phase with
     | mvcc.Phase.NotStarted => ok none
     | mvcc.Phase.Active => ok none
@@ -848,7 +848,7 @@ def mvcc.step
     | mvcc.Phase.Releasing => ok none
     | mvcc.Phase.Finished => ok none
     | mvcc.Phase.Removed => ok none
-  | mvcc.Event.Release =>
+  | mvcc.Event.ReleaseExclusiveTx =>
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok false
@@ -867,7 +867,7 @@ def mvcc.step
       ok (some ({ shared with exclusive_tx := i },
         { tx with phase := mvcc.Phase.Finished }, none))
     else ok none
-  | mvcc.Event.Rollback =>
+  | mvcc.Event.RollbackTx =>
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok false
@@ -890,7 +890,7 @@ def mvcc.step
             state := mvcc.TransactionState.Aborted
         }, none))
     else ok none
-  | mvcc.Event.Remove =>
+  | mvcc.Event.RemoveTx =>
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok false
