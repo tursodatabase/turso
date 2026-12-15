@@ -1,0 +1,58 @@
+# The payload of NOTIFY is a string constant in the grammar of PostgreSQL.
+# A patch of libpg_query also accepts a parameter. The vendored libpg_query in
+# postgres/pg_query does not have this patch, so tursopg refuses a parameter
+# with the syntax error of PostgreSQL. The error comes before the check that
+# refuses NOTIFY, because PostgreSQL refuses this SQL in its grammar.
+
+@database :memory:
+
+test notify-parameter-payload {
+    NOTIFY ch, $1;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test notify-parameter-payload-in-a-rule {
+    CREATE TABLE t (a int);
+    CREATE RULE r AS ON INSERT TO t DO NOTIFY ch, $1;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test notify-parameter-payload-in-a-function-body {
+    CREATE FUNCTION f(text) RETURNS void AS $$ NOTIFY ch, $1 $$ LANGUAGE sql;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test notify-parameter-payload-in-a-begin-atomic-body {
+    CREATE FUNCTION g(text) RETURNS void BEGIN ATOMIC NOTIFY ch, $1; END;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+test notify-parameter-payload-after-another-statement-in-a-begin-atomic-body {
+    CREATE PROCEDURE p(text) BEGIN ATOMIC SELECT 1; NOTIFY ch, $1; END;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}
+
+# With the patch, the grammar accepts the parameter and refuses the cast.
+# PostgreSQL refuses the parameter.
+test notify-parameter-payload-with-a-cast {
+    NOTIFY ch, $1::text;
+}
+@sqlstate 42601
+expect error {
+    syntax error at or near "\$1"
+}

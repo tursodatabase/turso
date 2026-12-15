@@ -70,6 +70,10 @@ members = [
     "testing/sqltest-pg",
     "testing/synctest"
 ]
+# The vendored copy of pg_query is a path dependency. Without this line, it
+# would be a member, and the checks of the workspace would apply to its code.
+# See postgres/pg_query/VENDORED.md.
+exclude = ["postgres/pg_query"]
 
 default-members = [
     "ast",
@@ -185,7 +189,9 @@ phf = { version = "0.11", features = ["macros"] }
 fallible-iterator = "0.3.0"
 allocator-api2 = "0.4"
 getrandom = "0.4.2"
-pg_query = "18.1"
+# A copy of pg_query with a libpg_query that has the grammar of PostgreSQL 18.7.
+# See postgres/pg_query/VENDORED.md.
+pg_query = { path = "postgres/pg_query" }
 
 criterion = "0.5.0"
 codspeed-criterion-compat = "4.2.1"
