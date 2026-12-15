@@ -1586,21 +1586,23 @@ impl BTreeCursor {
                         if self.stack.has_parent() {
                             let child_page_id = self.stack.top_ref().get().id();
                             self.pop_upwards();
-                            // Each descent into the left child of an index interior cell
-                            // leaves the parent at that cell. That cell sorts after the
-                            // child, so step back to the cell before it.
-                            let came_from_left_child_of_current_cell = {
-                                let contents = self.stack.top_ref().get_contents();
-                                let cell_idx = self.stack.current_cell_index();
-                                contents.page_type()? == PageType::IndexInterior
-                                    && cell_idx >= 0
-                                    && (cell_idx as usize) < contents.cell_count()
-                                    && contents
-                                        .cell_interior_read_left_child_page(cell_idx as usize)?
-                                        as usize
-                                        == child_page_id
-                            };
-                            if came_from_left_child_of_current_cell {
+                            // The parent is at the cell whose left child we came from
+                            // (see `PageStack::node_states`). An index interior cell sorts
+                            // after its left child, so step back to the cell before it.
+                            let contents = self.stack.top_ref().get_contents();
+                            let cell_idx = self.stack.current_cell_index();
+                            if contents.page_type()? == PageType::IndexInterior
+                                && cell_idx >= 0
+                                && (cell_idx as usize) < contents.cell_count()
+                            {
+                                let left_child = contents
+                                    .cell_interior_read_left_child_page(cell_idx as usize)?
+                                    as usize;
+                                turso_assert!(
+                                    left_child == child_page_id,
+                                    "parent cell index must point at the child we left",
+                                    { "parent_page": self.stack.top_ref().get().id(), "cell_idx": cell_idx, "left_child": left_child, "child_page": child_page_id }
+                                );
                                 self.stack.retreat();
                             }
                         } else {
@@ -1629,11 +1631,7 @@ impl BTreeCursor {
                     .unwrap()
                     .cell_interior_read_left_child_page(cell_idx)?;
 
-                // Do not move the parent here. It stays at the cell whose left child
-                // we enter, as it does after a seek and in forward iteration.
-                // `next()` and `balance_non_root()` read that index. When backward
-                // iteration leaves this child, the
-                // `came_from_left_child_of_current_cell` check steps back past the cell.
+                // The parent stays at this cell (see `PageStack::node_states`).
                 //
                 // The loop-top mutations (cell_idx set above, optional
                 // `stack.retreat()` for TableInterior) have already been
@@ -2583,11 +2581,8 @@ impl BTreeCursor {
             .get_page_contents_at_level(old_top_idx)
             .unwrap()
             .cell_interior_read_left_child_page(leftmost_matching_cell)?;
-        // Leave the parent at this cell for both seek directions. Forward and
-        // backward iteration do the same when they enter a left child, and
-        // `balance_non_root()` reads this index to find the child. When a
-        // forward scan leaves the child, it returns this cell. When a backward
-        // scan leaves the child, `get_prev_record` steps back past this cell.
+        // The parent stays at this cell for both seek directions (see
+        // `PageStack::node_states`).
         //
         // On `IO(spill_c)` we MUST NOT mutate `cell_idx` — see the Done branch.
         {
@@ -7448,12 +7443,13 @@ impl CursorTrait for BTreeCursor {
                         unreachable!("expected interior node replacement state");
                     };
 
-                    // Ensure we keep the parent page at the same position as before the replacement.
-                    self.stack
-                        .node_states
-                        .get_mut(btree_depth)
-                        .expect("parent page should be on the stack")
-                        .cell_idx = cell_idx as i32;
+                    // `get_prev_record` descends into the left child of this cell and
+                    // leaves the parent at the cell, which the replacement below needs.
+                    turso_assert_eq!(
+                        self.stack.node_states[btree_depth].cell_idx,
+                        cell_idx as i32,
+                        "the parent must still point at the replaced cell"
+                    );
                     let (cell_payload, leaf_cell_idx) = {
                         let leaf_page = self.stack.top_ref();
                         let leaf_contents = leaf_page.get_contents();
@@ -9262,12 +9258,13 @@ struct PageStack {
     /// [ManuallyDrop] because as an optimization, [Self::drop] clears only the slots that actually hold pages.
     pub stack: std::mem::ManuallyDrop<[Option<PageRef>; BTCURSOR_MAX_DEPTH + 1]>,
     /// List of cell indices in the stack.
-    /// node_states[current_page] is the current cell index being consumed. Similarly
-    /// node_states[current_page-1] is the cell index of the parent of the current page
-    /// that we save in case of going back up.
-    /// There are two points that need special attention:
-    ///  If node_states[current_page] = -1, it indicates that the current iteration has reached the start of the current_page
-    ///  If node_states[current_page] = `cell_count`, it means that the current iteration has reached the end of the current_page
+    /// node_states[current_page] is the cell index being consumed on the current page.
+    /// It is -1 when iteration has passed the start of the page, `cell_count` when it
+    /// has passed the end, and `i32::MAX` after a backward push that has not yet
+    /// picked a cell.
+    /// For each ancestor level, the cell index tells which child pointer leads to the
+    /// next level: `k` for the left child of cell `k`, and `cell_count + 1` for the
+    /// rightmost child. `next()`, `prev()` and `balance_non_root()` depend on this.
     node_states: [BTreeNodeState; BTCURSOR_MAX_DEPTH + 1],
 }
 
