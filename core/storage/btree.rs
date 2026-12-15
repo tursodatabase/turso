@@ -9265,6 +9265,7 @@ struct PageStack {
     /// For each ancestor level, the cell index tells which child pointer leads to the
     /// next level: `k` for the left child of cell `k`, and `cell_count + 1` for the
     /// rightmost child. `next()`, `prev()` and `balance_non_root()` depend on this.
+    /// `count()` breaks this rule while it runs and moves to the root when it ends.
     node_states: [BTreeNodeState; BTCURSOR_MAX_DEPTH + 1],
 }
 
