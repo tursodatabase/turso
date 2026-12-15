@@ -197,10 +197,10 @@ mod tests {
         (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-6
     }
 
-    /// Dense and sparse f32 Jaccard distance match an f64 sum over the same
-    /// f32 values.
+    /// Dense and sparse f32 Jaccard add the same f64 terms in the same order as
+    /// the f64 path, so they give the same result.
     #[quickcheck]
-    fn prop_vector_distance_jaccard_f32_vs_f64_reference(
+    fn prop_vector_distance_jaccard_f32_vs_f64(
         v1: ArbitraryVector<100>,
         v2: ArbitraryVector<100>,
     ) -> bool {
@@ -214,35 +214,26 @@ mod tests {
             VectorType::Float32Dense,
         )
         .unwrap();
-        let (mut min_sum, mut max_sum) = (0.0f64, 0.0f64);
-        for (&a, &b) in v1.as_f32_slice().iter().zip(v2.as_f32_slice()) {
-            min_sum += (a as f64).min(b as f64);
-            max_sum += (a as f64).max(b as f64);
-        }
-        let reference = if max_sum == 0.0 {
-            f64::NAN
-        } else {
-            1.0 - min_sum / max_sum
-        };
         let dense = vector_distance_jaccard(&v1, &v2).unwrap();
+        let f64_1: Vec<f64> = v1.as_f32_slice().iter().map(|&x| x as f64).collect();
+        let f64_2: Vec<f64> = v2.as_f32_slice().iter().map(|&x| x as f64).collect();
+        let reference = vector_f64_distance_jaccard(&f64_1, &f64_2);
 
         let sparse1 = vector_convert(v1, VectorType::Float32Sparse).unwrap();
         let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
         let sparse =
             vector_f32_sparse_distance_jaccard(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
 
-        let close = |d: f64| {
-            (d.is_nan() && reference.is_nan())
-                || (d - reference).abs() < 1e-12 * reference.abs().max(1.0)
-        };
-        close(dense) && close(sparse)
+        let same = |d: f64| d == reference || (d.is_nan() && reference.is_nan());
+        same(dense) && same(sparse)
     }
 
     // FIXME: flaky
     // Float8 optimized Jaccard distance matches dequantized Float32 Jaccard distance.
-    // Tolerance is looser here because the Float8 path computes in f64 precision
-    // while the dequantized path accumulates in f32, causing precision differences
-    // that are amplified by Jaccard's min/max ratio when values are close to zero.
+    // Tolerance is looser here because the Float8 path computes each value in f64
+    // while the dequantized path rounds each value to f32, causing precision
+    // differences that are amplified by Jaccard's min/max ratio when values are
+    // close to zero.
     // #[quickcheck]
     // fn prop_vector_distance_jaccard_f8_vs_dequantized(
     //     v1: ArbitraryVector<100>,
