@@ -16,19 +16,19 @@ theorem step_inv {txIds : List U64} {s s' : Sys} (h : Inv txIds s) (hs : Step tx
     · cases hv; exact inv_cas h hpc ‹_› hl hn
     · cases hv
   | casFail x next _ _ _ hn => exact inv_casFail h hn
-  | scan x y rest b r hpc _ hb hr =>
-    rw [release_ok, if_pos (h.holderScan x rest hpc)] at hr
+  | scan x y next b r hpc hny hskip hb hr =>
+    rw [release_ok, if_pos (h.holderScan x next hpc)] at hr
     subst hr
     split
-    · exact inv_drop h (Or.inl ⟨rest, hpc⟩)
-    · exact inv_scanKeep h hpc hb ‹_›
-  | check x b r hpc hb hr =>
+    · exact inv_drop h (Or.inl ⟨next, hpc⟩)
+    · exact inv_scanKeep h hpc hny hskip hb ‹_›
+  | check x next b r hpc hall hb hr =>
     rw [committed_since_begin_ok] at hb
-    rw [release_ok, if_pos (h.holderScan x [] hpc)] at hr
+    rw [release_ok, if_pos (h.holderScan x next hpc)] at hr
     subst hb hr
     split
-    · exact inv_drop h (Or.inl ⟨[], hpc⟩)
-    · exact inv_checkHold h hpc (fun hlt => by simp_all)
+    · exact inv_drop h (Or.inl ⟨next, hpc⟩)
+    · exact inv_checkHold h hpc hall (fun hlt => by simp_all)
   | giveUp x r hpc hr =>
     rw [release_ok, if_pos (h.holderHold x hpc)] at hr
     subst hr
@@ -69,7 +69,7 @@ theorem reach_inv {txIds : List U64} {s : Sys} (h : Reach txIds s) : Inv txIds s
 
 /-- `exclusive_serial` on the spec. -/
 theorem spec_serial {txIds : List U64} {s : Sys} {x y ex ey : U64} (hr : Reach txIds s)
-    (hxy : x ≠ y) (hep : (s.tx x).heldExclusiveAtPrepare = true)
+    (hxy : x ≠ y) (hep : s.excl = x)
     (hx : (s.tx x).st = .Committed ex) (hy : (s.tx y).st = .Committed ey)
     (hw : (s.tx y).ws = true) : ey < (s.tx x).begin ∨ ex < ey := by
   have := (reach_inv hr).serial x y ex ey hxy hep (Or.inr hx) hw (Or.inr hy)

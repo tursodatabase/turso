@@ -134,8 +134,10 @@ pub enum Phase {
     /// The transaction began. It reads and writes without exclusive access.
     Active,
     /// The CAS gave `exclusive_tx` to the transaction. The scan of the
-    /// transaction map runs.
-    AcquireScan,
+    /// transaction map runs. The map is a `SkipMap` that the scan reads in the
+    /// order of the IDs, so the next entry that it reads has an ID that is not
+    /// less than `next`.
+    AcquireScan { next: u64 },
     /// The acquire is done: the transaction holds `exclusive_tx`.
     Holding,
     /// The commit prepare holds the clock lock. The check of `exclusive_tx`
@@ -206,7 +208,8 @@ pub enum Event {
     /// lock.
     Acquire,
     /// The scan after the CAS reads the entry `other_id` of the transaction
-    /// map. `other` is its state, or `None` when it is not in the map.
+    /// map. `other` is its state, or `None` when it is not in the map. The scan
+    /// reads the IDs in increasing order.
     ScanEntry {
         other_id: u64,
         other: Option<TransactionState>,
@@ -280,11 +283,14 @@ pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared,
             shared.clock += 1;
             if let Some(next) = acquire(shared.exclusive_tx, tx_id) {
                 shared.exclusive_tx = next;
-                tx.phase = Phase::AcquireScan;
+                tx.phase = Phase::AcquireScan { next: 0 };
             }
         }
         Event::ScanEntry { other_id, other } => {
-            if !matches!(tx.phase, Phase::AcquireScan) {
+            let Phase::AcquireScan { next } = tx.phase else {
+                return None;
+            };
+            if other_id < next {
                 return None;
             }
             let blocks = match other {
@@ -294,10 +300,12 @@ pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared,
             if blocks {
                 shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
                 tx.phase = Phase::Active;
+            } else {
+                tx.phase = Phase::AcquireScan { next: other_id + 1 };
             }
         }
         Event::ScanDone => {
-            if !matches!(tx.phase, Phase::AcquireScan) {
+            if !matches!(tx.phase, Phase::AcquireScan { .. }) {
                 return None;
             }
             if committed_since_begin(tx.begin_ts, shared.last_committed) {
@@ -315,9 +323,7 @@ pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared,
             tx.phase = Phase::Active;
         }
         Event::PrepareCheck => {
-            if !matches!(tx.phase, Phase::Active | Phase::Holding)
-                || shared.clock_lock.is_some()
-            {
+            if !matches!(tx.phase, Phase::Active | Phase::Holding) || shared.clock_lock.is_some() {
                 return None;
             }
             tx.phase = Phase::Prepared {
@@ -458,7 +464,12 @@ mod tests {
 
     #[test]
     fn acquire_stops_on_preparing_tx() {
-        let (shared, tx) = run(INITIAL_SHARED, 1, INITIAL_TX, &[Event::Begin, Event::Acquire]);
+        let (shared, tx) = run(
+            INITIAL_SHARED,
+            1,
+            INITIAL_TX,
+            &[Event::Begin, Event::Acquire],
+        );
         let (shared, tx) = run(
             shared,
             1,
@@ -479,6 +490,36 @@ mod tests {
         assert_eq!(tx.phase, Phase::Active);
         assert_eq!(after.exclusive_tx, 3);
         assert_eq!(after.clock, held.clock + 1);
+    }
+
+    #[test]
+    fn scan_reads_ids_in_order() {
+        let (shared, tx) = run(
+            INITIAL_SHARED,
+            1,
+            INITIAL_TX,
+            &[
+                Event::Begin,
+                Event::Acquire,
+                Event::ScanEntry {
+                    other_id: 3,
+                    other: None,
+                },
+            ],
+        );
+        assert_eq!(tx.phase, Phase::AcquireScan { next: 4 });
+        let back = Event::ScanEntry {
+            other_id: 2,
+            other: None,
+        };
+        assert!(step(shared, 1, tx, back).is_none());
+        let again = Event::ScanEntry {
+            other_id: 3,
+            other: None,
+        };
+        assert!(step(shared, 1, tx, again).is_none());
+        let (_, tx) = run(shared, 1, tx, &[Event::ScanDone]);
+        assert_eq!(tx.phase, Phase::Holding);
     }
 
     #[test]

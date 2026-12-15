@@ -16,9 +16,10 @@ inductive Pc where
   | notStarted
   /-- The transaction began. It reads and writes without exclusive access. -/
   | active
-  /-- The CAS gave `exclusive_tx` to the transaction. The scan of the map did
-  not check the entries of `rest` yet. -/
-  | acqScan (rest : List U64)
+  /-- The CAS gave `exclusive_tx` to the transaction. The scan of the map
+  reads the IDs in increasing order, and the next ID that it reads is not
+  less than `next`. -/
+  | acqScan (next : Nat)
   /-- The acquire is done: the transaction holds `exclusive_tx`. -/
   | holding
   /-- The commit prepare holds the clock lock. The check of `exclusive_tx` gave
@@ -37,14 +38,12 @@ inductive Pc where
   | removed
   deriving DecidableEq
 
-/-- One transaction. `heldExclusiveAtPrepare` is ghost: it is true when the transaction held
-`exclusive_tx` at the check of its commit prepare. -/
+/-- One transaction. -/
 structure Tx where
   pc : Pc := .notStarted
   st : mvcc_exclusive.TransactionState := .Active
   begin : U64 := 0#u64
   ws : Bool := false
-  heldExclusiveAtPrepare : Bool := false
 
 /-- The system. `clock` is the next timestamp of `MvccClock`. `lock` is the
 transaction that holds the clock lock across steps. `excl` is `exclusive_tx`,
@@ -91,27 +90,29 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
       (s.tx x).pc = .active → mvcc_exclusive.acquire s.excl x = ok (some v) →
       s.lock = none → s.clock.val + 1 = next.val →
       Step txIds s
-        { s.set x { s.tx x with pc := .acqScan txIds } with clock := next, excl := v }
+        { s.set x { s.tx x with pc := .acqScan 0 } with clock := next, excl := v }
   /-- The CAS fails because another transaction holds `exclusive_tx`: the
   acquire gives `Busy`. It still moves the clock. -/
   | casFail (s : Sys) (x next : U64) :
       (s.tx x).pc = .active → mvcc_exclusive.acquire s.excl x = ok none →
       s.lock = none → s.clock.val + 1 = next.val →
       Step txIds s { s with clock := next }
-  /-- One entry `y` of the scan after the CAS. When `y` is in the map and
-  `blocks_acquire` says that it stops the acquire, the acquire releases
-  `exclusive_tx` and gives `Busy`. -/
-  | scan (s : Sys) (x y : U64) (rest : List U64) (b : Bool) (r : Option U64) :
-      (s.tx x).pc = .acqScan rest → y ∈ rest →
+  /-- One entry `y` of the scan after the CAS. The scan does not skip an entry
+  of the map. When `y` is in the map and `blocks_acquire` says that it stops
+  the acquire, the acquire releases `exclusive_tx` and gives `Busy`. -/
+  | scan (s : Sys) (x y : U64) (next : Nat) (b : Bool) (r : Option U64) :
+      (s.tx x).pc = .acqScan next → next ≤ y.val →
+      (∀ e ∈ txIds, next ≤ e.val → e.val < y.val → ¬s.inMap e) →
       mvcc_exclusive.blocks_acquire x (some (s.tx x).begin) y (s.tx y).st = ok b →
       mvcc_exclusive.release s.excl x = ok r →
       Step txIds s
         (if s.inMap y ∧ b = true then
           { s.set x { s.tx x with pc := .active } with excl := r.getD s.excl }
-        else s.set x { s.tx x with pc := .acqScan (rest.erase y) })
-  /-- The check of `last_committed_tx_ts` after the scan. -/
-  | check (s : Sys) (x : U64) (b : Bool) (r : Option U64) :
-      (s.tx x).pc = .acqScan [] →
+        else s.set x { s.tx x with pc := .acqScan (y.val + 1) })
+  /-- The check of `last_committed_tx_ts` after the scan. The map has no entry
+  that the scan did not read. -/
+  | check (s : Sys) (x : U64) (next : Nat) (b : Bool) (r : Option U64) :
+      (s.tx x).pc = .acqScan next → (∀ e ∈ txIds, next ≤ e.val → ¬s.inMap e) →
       mvcc_exclusive.committed_since_begin (s.tx x).begin s.lastCommitted = ok b →
       mvcc_exclusive.release s.excl x = ok r →
       Step txIds s
@@ -131,7 +132,7 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
       s.lock = none → s.clock.val + 1 = next.val →
       mvcc_exclusive.commit_conflict s.excl x = ok c →
       Step txIds s
-        { s.set x { s.tx x with pc := .prepared c s.clock, heldExclusiveAtPrepare := decide (s.excl = x) }
+        { s.set x { s.tx x with pc := .prepared c s.clock }
           with clock := next, lock := some x }
   /-- The end of the closure of the commit prepare stores the state that
   `prepare_state` gives. When it gives no state, the commit fails and the

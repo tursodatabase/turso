@@ -9,9 +9,10 @@ gives each step: which events a transaction can do in each phase, its next
 phase, and the next shared state. This file gives only what is outside of
 `step`:
 - the scheduler: each transaction of `txIds` can do its next event at each point;
-- the map `txs`: the scan of the acquire reads the state of each entry one
-  time, or nothing when the transaction is not in the map;
-- the ghost `heldExclusiveAtPrepare`, which the property `exclusive_serial` needs.
+- the map `txs`: the scan of the acquire reads the entries in the order of
+  their IDs, and sees the state of each entry, or nothing when the transaction
+  is not in the map. `step` keeps the position of the scan in the phase
+  `AcquireScan`.
 
 The clock lock is explicit. `get_timestamp` (core/mvcc/clock.rs:101-107) holds
 it while its closure runs. A commit checks `exclusive_tx` and stores
@@ -29,24 +30,16 @@ open Aeneas Aeneas.Std Result turso_protocols
 
 deriving instance DecidableEq for mvcc_exclusive.Phase
 
-/-- The system: the shared state, the transactions and two ghost fields that
-only the model and the properties use. -/
+/-- The system: the shared state and the transactions. -/
 structure Sys where
   /-- The shared state of MVCC, as `mvcc_exclusive::Shared` gives it. -/
   shared : mvcc_exclusive.Shared
   /-- `tx txId` is the state of the transaction `txId`. -/
   tx : U64 → mvcc_exclusive.Tx
-  /-- Ghost. `unscanned txId` holds the entries of the transaction map that the
-  acquire scan of `txId` did not read yet. -/
-  unscanned : U64 → List U64
-  /-- Ghost. `heldExclusiveAtPrepare txId` is true when `txId` held
-  `exclusive_tx` at the check of its commit prepare. -/
-  heldExclusiveAtPrepare : U64 → Bool
 
 /-- The start: no transaction began. -/
 def init : Sys :=
-  ⟨mvcc_exclusive.INITIAL_SHARED, fun _ => mvcc_exclusive.INITIAL_TX, fun _ => [],
-    fun _ => false⟩
+  ⟨mvcc_exclusive.INITIAL_SHARED, fun _ => mvcc_exclusive.INITIAL_TX⟩
 
 /-- The transaction `y` is in the map `txs`. -/
 def Sys.inMap (s : Sys) (y : U64) : Prop :=
@@ -59,31 +52,31 @@ instance (s : Sys) (y : U64) : Decidable (s.inMap y) := by
 def Sys.mapEntry (s : Sys) (y : U64) : Option mvcc_exclusive.TransactionState :=
   if s.inMap y then some (s.tx y).state else none
 
-/-- The event `ev` of the transaction `txId` agrees with the map: the scan
-reads each entry one time and sees its real value, and it ends only when it
-read all the entries. -/
-def Sys.scanAgreesWithMap (s : Sys) (txId : U64) : mvcc_exclusive.Event → Prop
-  | .ScanEntry entry seen => entry ∈ s.unscanned txId ∧ seen = s.mapEntry entry
-  | .ScanDone => s.unscanned txId = []
+/-- The event `ev` of the transaction `txId` agrees with the map. The scan sees
+the real value of the entry that it reads. The map is a `SkipMap`, so the scan
+reads the IDs in increasing order: when the scan is at `next`, it does not skip
+an entry of the map with an ID from `next`, and it ends only when the map has no
+entry with an ID from `next`. Only the transactions of `txIds` are in the map. -/
+def Sys.scanAgreesWithMap (s : Sys) (txIds : List U64) (txId : U64) :
+    mvcc_exclusive.Event → Prop
+  | .ScanEntry entry seen => seen = s.mapEntry entry ∧
+      ∀ next, (s.tx txId).phase = .AcquireScan next →
+        ∀ e ∈ txIds, next.val ≤ e.val → e.val < entry.val → ¬s.inMap e
+  | .ScanDone => ∀ next, (s.tx txId).phase = .AcquireScan next →
+      ∀ e ∈ txIds, next.val ≤ e.val → ¬s.inMap e
   | _ => True
 
-/-- `s` after the event `ev` of `txId`, when `step` gives the shared state
-`newShared` and the transaction `newTx`. The CAS of the acquire starts a scan of all of `txIds`. -/
-def Sys.after (s : Sys) (txIds : List U64) (txId : U64) (ev : mvcc_exclusive.Event)
-    (newShared : mvcc_exclusive.Shared) (newTx : mvcc_exclusive.Tx) : Sys where
+/-- `s` after a step of `txId`, when `step` gives the shared state `newShared`
+and the transaction `newTx`. -/
+def Sys.after (s : Sys) (txId : U64) (newShared : mvcc_exclusive.Shared)
+    (newTx : mvcc_exclusive.Tx) : Sys where
   shared := newShared
   tx := Function.update s.tx txId newTx
-  unscanned := match ev with
-    | .Acquire => Function.update s.unscanned txId txIds
-    | .ScanEntry entry _ => Function.update s.unscanned txId ((s.unscanned txId).erase entry)
-    | _ => s.unscanned
-  heldExclusiveAtPrepare := match ev with
-    | .Begin => Function.update s.heldExclusiveAtPrepare txId false
-    | .PrepareCheck => Function.update s.heldExclusiveAtPrepare txId (decide (s.shared.exclusive_tx = txId))
-    | _ => s.heldExclusiveAtPrepare
 
 /-- One step of the transaction `txId`. -/
 @[rust "core/mvcc/database/mod.rs:5027 tx_ids"
+  "core/mvcc/database/mod.rs:4786 SkipMap"
+  "core/mvcc/database/mod.rs:7990 iter"
   "core/mvcc/clock.rs:101-107 get_timestamp"
   "core/mvcc/database/mod.rs:6982 begin_ts"
   "core/mvcc/database/mod.rs:8049-8054 excl::acquire"
@@ -112,9 +105,9 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
   /-- `step` accepts the event `ev` of `txId`. -/
   | step (s : Sys) (txId : U64) (ev : mvcc_exclusive.Event) (newShared : mvcc_exclusive.Shared)
       (newTx : mvcc_exclusive.Tx) :
-      txId ∈ txIds → s.scanAgreesWithMap txId ev →
+      txId ∈ txIds → s.scanAgreesWithMap txIds txId ev →
       mvcc_exclusive.step s.shared txId (s.tx txId) ev = ok (some (newShared, newTx)) →
-      Step txIds s (s.after txIds txId ev newShared newTx)
+      Step txIds s (s.after txId newShared newTx)
 
 /-- The states that the steps reach from `init`. -/
 inductive Reach (txIds : List U64) : Sys → Prop where

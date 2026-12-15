@@ -96,24 +96,45 @@ structure Inv (txIds : List U64) (s : Sys) : Prop where
     (s.tx x).begin.val < ts.val
   holderScan : ∀ z r, (s.tx z).pc = .acqScan r → s.excl = z
   holderHold : ∀ z, (s.tx z).pc = .holding → s.excl = z
-  exclPrepHolder : ∀ z c ts, (s.tx z).heldExclusiveAtPrepare = true → (s.tx z).pc = .prepared c ts →
-    s.excl = z
   exclPc : ∀ z, s.excl = z → z ≠ mvcc_exclusive.NO_EXCLUSIVE_TX →
     (s.tx z).pc ≠ .notStarted ∧ (s.tx z).pc ≠ .active
-  scan : ∀ x rest, (s.tx x).pc = .acqScan rest → ∀ y t, y ≠ x → (s.tx y).ws = true →
+  scan : ∀ x next, (s.tx x).pc = .acqScan next → ∀ y t, y ≠ x → (s.tx y).ws = true →
     prepd (s.tx y).st t →
-    y ∈ rest ∨ t.val < (s.tx x).begin.val ∨ (s.tx x).begin.val < s.lastCommitted.val
+    next ≤ y.val ∨ t.val < (s.tx x).begin.val ∨ (s.tx x).begin.val < s.lastCommitted.val
   heldHold : ∀ x, (s.tx x).pc = .holding →
     ∀ y t, y ≠ x → (s.tx y).ws = true → prepd (s.tx y).st t → t.val < (s.tx x).begin.val
-  heldPrep : ∀ x c ts, (s.tx x).pc = .prepared c ts → (s.tx x).heldExclusiveAtPrepare = true →
+  heldPrep : ∀ x c ts, (s.tx x).pc = .prepared c ts → s.excl = x →
     ∀ y t, y ≠ x → (s.tx y).ws = true → prepd (s.tx y).st t → t.val < (s.tx x).begin.val
   preparedAfter : ∀ y c ts x ex, (s.tx y).pc = .prepared c ts → prepd (s.tx x).st ex →
     ex.val < ts.val
-  serial : ∀ x y ex t, x ≠ y → (s.tx x).heldExclusiveAtPrepare = true → prepd (s.tx x).st ex →
+  serial : ∀ x y ex t, x ≠ y → s.excl = x → prepd (s.tx x).st ex →
     (s.tx y).ws = true → prepd (s.tx y).st t →
     t.val < (s.tx x).begin.val ∨ ex.val < t.val
 
 theorem inv_init (txIds : List U64) : Inv txIds init := by
   constructor <;> simp [init, prepd, Pc.early]
+
+/-- A transaction that holds a commit timestamp began, so it is in `txIds`. -/
+theorem prepd_started {txIds : List U64} {s : Sys} {y t : U64} (h : Inv txIds s)
+    (hp : prepd (s.tx y).st t) : (s.tx y).pc ≠ .notStarted ∧ y ∈ txIds := by
+  have hne : (s.tx y).pc ≠ .notStarted := by
+    intro hpc
+    have := h.early y (by simp [hpc, Pc.early])
+    rcases hp with hp | hp <;> simp_all
+  exact ⟨hne, (h.started y hne).1⟩
+
+/-- A transaction with writes that holds a commit timestamp `t` and is not in
+the map was removed after it raised `last_committed_tx_ts` to `t` or more. -/
+theorem notInMap_prepd {txIds : List U64} {s : Sys} {y t : U64} (h : Inv txIds s)
+    (hm : ¬s.inMap y) (hw : (s.tx y).ws = true) (hp : prepd (s.tx y).st t) :
+    t.val ≤ s.lastCommitted.val := by
+  have hne := (prepd_started h hp).1
+  have hrm : (s.tx y).pc = .removed := by
+    simp only [Sys.inMap, not_and, not_not] at hm; exact hm hne
+  rcases hp with hp | hp
+  · have := h.preparingPc y t hp; simp_all
+  · rcases h.published y t hw hp with h1 | h1
+    · simp_all
+    · exact h1
 
 end TursoProtocols.MvccExclProofs

@@ -33,13 +33,13 @@ inductive mvcc_exclusive.TransactionState where
 | Committed : Std.U64 → mvcc_exclusive.TransactionState
 
 /-- [turso_protocols::mvcc_exclusive::Phase]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 131:0-156:1
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 131:0-158:1
     Visibility: public -/
 @[discriminant isize]
 inductive mvcc_exclusive.Phase where
 | NotStarted : mvcc_exclusive.Phase
 | Active : mvcc_exclusive.Phase
-| AcquireScan : mvcc_exclusive.Phase
+| AcquireScan : Std.U64 → mvcc_exclusive.Phase
 | Holding : mvcc_exclusive.Phase
 | Prepared : Bool → Std.U64 → mvcc_exclusive.Phase
 | Committing : Std.U64 → mvcc_exclusive.Phase
@@ -49,7 +49,7 @@ inductive mvcc_exclusive.Phase where
 | Removed : mvcc_exclusive.Phase
 
 /-- [turso_protocols::mvcc_exclusive::Shared]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 160:0-169:1
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 162:0-171:1
     Visibility: public -/
 structure mvcc_exclusive.Shared where
   clock : Std.U64
@@ -58,7 +58,7 @@ structure mvcc_exclusive.Shared where
   last_committed : Std.U64
 
 /-- [turso_protocols::mvcc_exclusive::Tx]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 181:0-186:1
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 183:0-188:1
     Visibility: public -/
 structure mvcc_exclusive.Tx where
   phase : mvcc_exclusive.Phase
@@ -67,7 +67,7 @@ structure mvcc_exclusive.Tx where
   has_writes : Bool
 
 /-- [turso_protocols::mvcc_exclusive::Event]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 199:0-237:1
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 201:0-240:1
     Visibility: public -/
 @[discriminant isize]
 inductive mvcc_exclusive.Event where
