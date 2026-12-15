@@ -16766,6 +16766,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn create_table_reports_the_names_that_it_chooses() {
+        let sql = "CREATE TABLE s.t (a int REFERENCES p CHECK (a > 0), \
+                   CONSTRAINT t_a_fkey1 FOREIGN KEY (a) REFERENCES p, CHECK (a < 9))";
+        let parsed = crate::parse(sql).unwrap();
+        // A constraint of the schema has the name t_a_fkey, and a constraint
+        // of the statement has the name t_a_fkey1.
+        let translated = PostgreSQLTranslator::new()
+            .with_constraint_name_check(|schema, table, name| {
+                assert_eq!((schema, table), (Some("s"), "t"));
+                NameUse {
+                    relation: name == "t_a_check",
+                    constraint: name == "t_a_fkey",
+                    constraint_of_table: false,
+                }
+            })
+            .translate_with_prereqs(&parsed)
+            .unwrap();
+        let chosen: Vec<(&str, &str)> = translated
+            .chosen_constraint_names
+            .iter()
+            .map(|(location, name)| (&sql[*location..*location + 5], name.as_str()))
+            .collect();
+        assert_eq!(
+            chosen,
+            [
+                ("REFER", "t_a_fkey2"),
+                ("CHECK", "t_a_check"),
+                ("CHECK", "t_a_check1")
+            ]
+        );
+    }
+
     /// Translates `sql`, an ALTER TABLE ADD CONSTRAINT statement, for a schema
     /// that uses each name as `name_use` says. Returns the name of the new
     /// constraint, or the SQLSTATE and the message of the error.
