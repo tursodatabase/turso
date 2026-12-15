@@ -111,10 +111,12 @@ fn vector_f64_distance_cos_rust(v1: &[f64], v2: &[f64]) -> f64 {
 fn vector_f32_sparse_distance_cos(v1: VectorSparse<f32>, v2: VectorSparse<f32>) -> f64 {
     let mut v1_pos = 0;
     let mut v2_pos = 0;
-    let (mut dot, mut norm1, mut norm2) = (0.0, 0.0, 0.0);
+    // Accumulate in f64 like the sparse dot product: f32 sums over many
+    // elements lose about 1e-6 of precision.
+    let (mut dot, mut norm1, mut norm2) = (0.0f64, 0.0f64, 0.0f64);
     while v1_pos < v1.idx.len() && v2_pos < v2.idx.len() {
-        let e1 = v1.values[v1_pos];
-        let e2 = v2.values[v2_pos];
+        let e1 = v1.values[v1_pos] as f64;
+        let e2 = v2.values[v2_pos] as f64;
         if v1.idx[v1_pos] == v2.idx[v2_pos] {
             dot += e1 * e2;
             norm1 += e1 * e1;
@@ -131,20 +133,22 @@ fn vector_f32_sparse_distance_cos(v1: VectorSparse<f32>, v2: VectorSparse<f32>) 
     }
 
     while v1_pos < v1.idx.len() {
-        norm1 += v1.values[v1_pos] * v1.values[v1_pos];
+        let e1 = v1.values[v1_pos] as f64;
+        norm1 += e1 * e1;
         v1_pos += 1;
     }
     while v2_pos < v2.idx.len() {
-        norm2 += v2.values[v2_pos] * v2.values[v2_pos];
+        let e2 = v2.values[v2_pos] as f64;
+        norm2 += e2 * e2;
         v2_pos += 1;
     }
 
     // Check for zero norms
-    if norm1 == 0.0f32 || norm2 == 0.0f32 {
+    if norm1 == 0.0 || norm2 == 0.0 {
         return f64::NAN;
     }
 
-    (1.0f32 - (dot / (norm1 * norm2).sqrt())) as f64
+    1.0 - dot / (norm1 * norm2).sqrt()
 }
 
 #[cfg(test)]
@@ -210,27 +214,66 @@ mod tests {
         );
     }
 
+    /// Cosine distance of the dense f32 path and of the sparse f32 path.
+    fn dense_and_sparse_cos(v1: Vector<'static>, v2: Vector<'static>) -> (f64, f64) {
+        let v1 = vector_convert(v1, VectorType::Float32Dense).unwrap();
+        let v2 = vector_convert(v2, VectorType::Float32Dense).unwrap();
+        let dense = vector_distance_cos(&v1, &v2).unwrap();
+        let sparse1 = vector_convert(v1, VectorType::Float32Sparse).unwrap();
+        let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
+        let sparse =
+            vector_f32_sparse_distance_cos(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
+        (dense, sparse)
+    }
+
+    /// Builds a Float8 vector from the 100 quantized bytes, alpha and shift
+    /// that `ArbitraryVector<100>` prints.
+    fn f8_vector(data: &[u8; 108]) -> Vector<'static> {
+        let mut quantized = crate::alloc::Vec::new();
+        quantized.extend_from_slice(&data[..100]);
+        let alpha = f32::from_le_bytes(data[100..104].try_into().unwrap());
+        let shift = f32::from_le_bytes(data[104..108].try_into().unwrap());
+        Vector::from_f8(100, quantized, alpha, shift).unwrap()
+    }
+
+    /// Inputs for which prop_vector_distance_cos_dense_vs_sparse failed on
+    /// x86_64 CI with a tolerance of 1e-6.
+    #[test]
+    fn test_vector_distance_cos_dense_vs_sparse_ci_failure() {
+        let v1 = f8_vector(&[
+            124, 191, 191, 124, 124, 191, 124, 124, 221, 124, 191, 191, 191, 191, 191, 191, 17,
+            124, 87, 124, 191, 191, 124, 191, 191, 0, 124, 191, 124, 124, 124, 124, 124, 191, 191,
+            191, 191, 191, 124, 191, 124, 124, 157, 191, 124, 124, 191, 124, 191, 191, 191, 191,
+            191, 191, 191, 124, 124, 191, 191, 191, 124, 191, 124, 191, 191, 124, 191, 124, 191,
+            124, 124, 191, 191, 191, 124, 124, 191, 124, 124, 191, 124, 191, 191, 124, 191, 191,
+            124, 124, 167, 191, 191, 255, 124, 124, 191, 74, 191, 191, 191, 191, 107, 177, 116, 60,
+            186, 124, 54, 192,
+        ]);
+        let v2 = f8_vector(&[
+            211, 211, 211, 211, 211, 93, 93, 211, 211, 93, 211, 93, 93, 211, 211, 211, 93, 211,
+            211, 211, 211, 211, 93, 211, 93, 61, 211, 29, 93, 93, 93, 211, 93, 255, 93, 93, 211,
+            211, 93, 211, 242, 211, 93, 211, 93, 211, 211, 93, 93, 211, 211, 93, 93, 93, 211, 93,
+            0, 93, 93, 93, 211, 93, 211, 251, 93, 211, 211, 211, 211, 93, 211, 211, 93, 211, 211,
+            211, 211, 211, 211, 211, 93, 93, 211, 93, 93, 211, 211, 93, 93, 211, 211, 211, 211, 93,
+            211, 229, 211, 211, 211, 211, 83, 83, 11, 60, 0, 144, 229, 191,
+        ]);
+        let (dense, sparse) = dense_and_sparse_cos(v1, v2);
+        assert!(
+            (dense - sparse).abs() < 1e-6,
+            "dense {dense:e} sparse {sparse:e} delta {:e}",
+            (dense - sparse).abs()
+        );
+    }
+
     #[quickcheck]
     fn prop_vector_distance_cos_dense_vs_sparse(
         v1: ArbitraryVector<100>,
         v2: ArbitraryVector<100>,
     ) -> bool {
-        let v1 = vector_convert(
+        let (d1, d2) = dense_and_sparse_cos(
             v1.try_into().expect("generated vector must be valid"),
-            VectorType::Float32Dense,
-        )
-        .unwrap();
-        let v2 = vector_convert(
             v2.try_into().expect("generated vector must be valid"),
-            VectorType::Float32Dense,
-        )
-        .unwrap();
-        let d1 = vector_distance_cos(&v1, &v2).unwrap();
-
-        let sparse1 = vector_convert(v1, VectorType::Float32Sparse).unwrap();
-        let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
-        let d2 = vector_f32_sparse_distance_cos(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
-
+        );
         (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-6
     }
 
