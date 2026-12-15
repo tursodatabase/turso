@@ -74,6 +74,10 @@ pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointSt
 mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 
+mod row_locks;
+pub use row_locks::RowLockMode;
+use row_locks::{HeldRowLock, RowLockMap};
+
 #[cfg(feature = "conn_raw_api")]
 use super::persistent_storage::logical_log::{
     parse_ops_from_plaintext, LogSerializer, LOG_RECORD_PREFIX_SIZE,
@@ -1161,6 +1165,9 @@ pub struct Savepoint {
     /// open, the write set does not get shorter than this, so on rollback the
     /// entries from this index on are the chains that the savepoint added.
     write_set_len_at_begin: usize,
+    /// Number of row locks of the transaction when this savepoint began. On
+    /// rollback, the locks from this index on are the ones the savepoint took.
+    row_locks_len_at_begin: usize,
 }
 
 impl Savepoint {
@@ -1169,11 +1176,13 @@ impl Savepoint {
         header: DatabaseHeader,
         header_dirty: bool,
         write_set_len_at_begin: usize,
+        row_locks_len_at_begin: usize,
     ) -> Self {
         Self {
             header,
             header_dirty,
             write_set_len_at_begin,
+            row_locks_len_at_begin,
             ..Default::default()
         }
     }
@@ -1186,6 +1195,7 @@ impl Savepoint {
         header: DatabaseHeader,
         header_dirty: bool,
         write_set_len_at_begin: usize,
+        row_locks_len_at_begin: usize,
     ) -> Self {
         Self {
             kind: SavepointKind::Named {
@@ -1196,6 +1206,7 @@ impl Savepoint {
             header,
             header_dirty,
             write_set_len_at_begin,
+            row_locks_len_at_begin,
             ..Default::default()
         }
     }
@@ -1280,6 +1291,11 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     begin_ts: u64,
     /// The transaction write set. Only writer is the [Transaction]'s own connection.
     write_set: Mutex<WriteSet<A>>,
+    /// The row locks that the transaction took, in the order it took them. Only
+    /// the connection of the transaction adds to it, while the transaction is
+    /// active. The leader of a group commit can rewrite the locks of a waiter
+    /// that it abandoned.
+    row_locks: Mutex<Vec<HeldRowLock>>,
     /// The transaction header.
     header: RwLock<DatabaseHeader>,
     /// True when the transaction mutated its local database header snapshot.
@@ -1361,6 +1377,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             read_mark,
             portable_logical_changes,
             write_set: Mutex::new(WriteSet::new()),
+            row_locks: Mutex::new(Vec::new()),
             header: RwLock::new(header),
             header_dirty: AtomicBool::new(false),
             savepoint_stack: RwLock::new(Vec::new()),
@@ -1393,10 +1410,12 @@ impl<A: RowVersionAllocator> Transaction<A> {
         let header = *self.header.read();
         let header_dirty = self.header_dirty.load(Ordering::Acquire);
         let write_set_len = self.write_set.lock().len();
+        let row_locks_len = self.row_locks.lock().len();
         self.savepoint_stack.write().push(Savepoint::statement(
             header,
             header_dirty,
             write_set_len,
+            row_locks_len,
         ));
     }
 
@@ -1419,6 +1438,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         let header = *self.header.read();
         let header_dirty = self.header_dirty.load(Ordering::Acquire);
         let write_set_len = self.write_set.lock().len();
+        let row_locks_len = self.row_locks.lock().len();
         self.savepoint_stack.write().push(Savepoint::named(
             name,
             starts_transaction,
@@ -1426,6 +1446,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             header,
             header_dirty,
             write_set_len,
+            row_locks_len,
         ));
     }
 
@@ -1532,6 +1553,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         // The rollback of the drained savepoints shortens the write set to this
         // length after this function returns.
         let write_set_len_at_begin = savepoints[target_idx].write_set_len_at_begin;
+        let row_locks_len_at_begin = savepoints[target_idx].row_locks_len_at_begin;
 
         let drained: Vec<Savepoint> = savepoints.drain(target_idx..).collect();
         savepoints.push(Savepoint::named(
@@ -1541,6 +1563,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             header,
             header_dirty,
             write_set_len_at_begin,
+            row_locks_len_at_begin,
         ));
         Some(SavepointRollbackResult {
             rolledback_savepoints: drained,
@@ -3397,6 +3420,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         if ctx.cursor < write_set_len {
             return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
         }
+        drop(write_set);
+        if !mvcc_store.rewrite_row_locks_to_timestamp(tx, end_ts, MVCC_COMMIT_BATCH_SIZE) {
+            return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
+        }
         self.state = CommitState::FinalizeCommit { end_ts };
         Ok(TransitionResult::Continue)
     }
@@ -3615,6 +3642,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 tracing::trace!("commit_tx(tx_id={})", self.tx_id);
                 // Header-only writes must not take this fast path; they need durable log records.
                 if read_only {
+                    // No write of the transaction depends on its row locks.
+                    mvcc_store.release_row_locks(tx, 0);
                     turso_assert!(
                         tx.commit_dep_set.lock().is_empty(),
                         "MVCC read only transaction should not have commit dependencies on other txns"
@@ -3660,13 +3689,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or(LimboError::TxTerminated)?;
 
-                for (id, _chain) in tx.write_set.lock().iter() {
+                // Another transaction adds its lock to the map before it gets its
+                // commit timestamp. So this check finds every lock that can win
+                // over this transaction.
+                let check_row_locks = !mvcc_store.row_locks.is_empty();
+                for (id, chain) in tx.write_set.lock().iter() {
                     if id.row_id.is_int_key() {
                         self.check_rowid_for_conflicts(id, *end_ts, tx, mvcc_store)?;
                     } else {
                         self.check_index_for_conflicts(id, *end_ts, tx, mvcc_store)?;
                     }
+                    if check_row_locks {
+                        mvcc_store.check_row_locks_on_written_chain(tx, id, chain, *end_ts)?;
+                    }
                 }
+                mvcc_store.check_held_row_locks(tx, *end_ts)?;
 
                 // Validation passed. Wait for commit dependencies before building
                 // the durable commit record. The live row versions must stay on
@@ -3709,6 +3746,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // which would make a read-only transaction look like a write,
                 // causing spurious Busy errors from acquire_exclusive_tx.
                 if tx.write_set.lock().is_empty() && !tx.header_dirty.load(Ordering::Acquire) {
+                    mvcc_store.release_row_locks(tx, 0);
                     turso_assert!(
                         tx.commit_dep_set.lock().is_empty(),
                         "MVCC read-only transaction should not have other transactions depending on it"
@@ -4753,6 +4791,8 @@ pub struct GcDebugSnapshot {
     pub table_sweep_unfinished: bool,
     /// Like `table_sweep_unfinished`, for index rows.
     pub index_sweep_unfinished: bool,
+    /// Number of rows that have row locks.
+    pub locked_rows: usize,
     pub min_reader_mark: WalPos,
     pub backfill_floor: WalPos,
 }
@@ -4761,6 +4801,9 @@ pub struct GcDebugSnapshot {
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
     pub rows: SkipMap<RowID, RowVersions<A>, BasicComparator, A>,
+    /// Row locks, keyed by the [`RowID`] of the version chain that they cover.
+    /// See the `row_locks` module.
+    row_locks: RowLockMap<A>,
     /// Table ID is an opaque identifier that is only meaningful to the MV store.
     /// Each checkpointed MVCC table corresponds to a single B-tree on the pager,
     /// which naturally has a root page.
@@ -4912,6 +4955,9 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// `gc_table_cursor` but over the nested `index_rows` maps, so a single
     /// huge index can't force an unbounded pass.
     gc_index_cursor: Mutex<Option<(MVTableId, Arc<SortableIndexKey>)>>,
+    /// Resume cursor for the incremental row-lock GC sweep: the last `RowID`
+    /// processed by the previous `gc_incremental` pass.
+    gc_row_locks_cursor: Mutex<Option<RowID>>,
     /// Single-flight gate for inline GC. Many connections commit concurrently
     /// (each shares this `MvStore`), and the commit path calls
     /// `gc_incremental` without holding any global lock — so without this gate
@@ -5022,6 +5068,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         table_id_to_rootpage.try_insert(SQLITE_SCHEMA_MVCC_TABLE_ID, RootEntry::live(Some(1)))?;
         Ok(Self {
             rows: SkipMap::new_in(alloc.clone()),
+            row_locks: SkipMap::new_in(alloc.clone()),
             table_id_to_rootpage,
             index_rows: SkipMap::new_in(alloc.clone()),
             index_rows_epoch: AtomicU64::new(0),
@@ -5059,6 +5106,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             gc_version_threshold: AtomicI64::new(Self::DEFAULT_GC_VERSION_THRESHOLD),
             gc_table_cursor: Mutex::new(None),
             gc_index_cursor: Mutex::new(None),
+            gc_row_locks_cursor: Mutex::new(None),
             gc_in_progress: AtomicBool::new(false),
             gc_last_lwm: AtomicU64::new(u64::MAX),
             experimental_mvcc_passive_checkpoint,
@@ -7087,6 +7135,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "committed writer must be visible in finalized_tx_states before leaving txs",
                 { "tx_id": tx_id }
             );
+            // Commit rewrites the id of the transaction in its row locks, and
+            // rollback removes them, so no lock names a transaction that left
+            // `txs`. Lock checks treat a holder that they cannot find as a
+            // conflict.
+            turso_assert!(
+                tx.row_locks.lock().is_empty(),
+                "a transaction must rewrite or release its row locks before leaving txs",
+                { "tx_id": tx_id }
+            );
             self.txs.remove(&tx_id);
             // The epoch collector of `txs` frees the removed transaction later,
             // often many transactions later. The write set holds a reference to
@@ -7098,6 +7155,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // savepoint keeps a copy of the database header, so the room for the
             // savepoints of a statement is about 1 KiB.
             drop(std::mem::take(&mut *tx.savepoint_stack.write()));
+            // `drain` keeps the room of the list of row locks, about 40 bytes
+            // per locked row, so free it too.
+            drop(std::mem::take(&mut *tx.row_locks.lock()));
             if held_checkpoint_read {
                 self.blocking_checkpoint_lock.unlock();
             }
@@ -7440,6 +7500,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         drop(dep_set);
         tracing::trace!("abort(tx_id={})", tx_id);
         self.unlock_commit_lock_if_held(tx);
+        self.release_row_locks(tx, 0);
 
         for dep_tx_id in dependents {
             if let Some(dep_tx_entry) = self.txs.get(&dep_tx_id) {
@@ -7667,6 +7728,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 row_version.rewrite_txid_to_timestamp(tx_id, end_ts);
             }
         }
+        drop(write_set);
+        self.rewrite_row_locks_to_timestamp(tx_entry.value(), end_ts, usize::MAX);
     }
 
     fn unlock_commit_lock_if_held(&self, tx: &Transaction<A>) {
@@ -7807,6 +7870,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             deleted_table_versions,
             deleted_index_versions,
             write_set_len_at_begin,
+            row_locks_len_at_begin,
             ..
         } = savepoint;
 
@@ -7919,6 +7983,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
         let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
+        self.release_row_locks(tx, row_locks_len_at_begin);
         *tx.header.write() = header;
         tx.header_dirty.store(header_dirty, Ordering::Release);
     }
@@ -8344,6 +8409,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             finalized_tx_states: self.finalized_tx_states.len(),
             table_sweep_unfinished: self.gc_table_cursor.lock().is_some(),
             index_sweep_unfinished: self.gc_index_cursor.lock().is_some(),
+            locked_rows: self.row_locks.len(),
             min_reader_mark: self.compute_min_reader_mark(),
             backfill_floor: *self.backfill_floor.read(),
         }
@@ -8631,6 +8697,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // `gc_index_incremental`). Each map has an independent cursor so a
         // single huge index can't force an unbounded pass.
         dropped += self.gc_index_incremental(lwm, ckpt_max, max_chains);
+        let row_locks_wrapped = self.gc_row_locks_incremental(max_chains);
 
         self.dec_live_version_count_approx(dropped);
         // Reset the trigger baseline so `should_gc` measures growth from here.
@@ -8639,13 +8706,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             Ordering::Relaxed,
         );
 
-        // Record the LWM only once a full cycle (both cursors wrapped back to
+        // Record the LWM only once a full cycle (all cursors wrapped back to
         // the start) has completed at this LWM, so the short-circuit above
-        // never skips chains we haven't yet swept at the current LWM. Until the
-        // cycle finishes, leave `gc_last_lwm` unchanged so subsequent passes
-        // keep scanning.
-        let full_cycle =
-            self.gc_table_cursor.lock().is_none() && self.gc_index_cursor.lock().is_none();
+        // never skips chains or locks we haven't yet swept at the current LWM.
+        // Until the cycle finishes, leave `gc_last_lwm` unchanged so subsequent
+        // passes keep scanning.
+        let full_cycle = self.gc_table_cursor.lock().is_none()
+            && self.gc_index_cursor.lock().is_none()
+            && row_locks_wrapped;
         if full_cycle {
             self.gc_last_lwm.store(lwm, Ordering::Relaxed);
         }
@@ -8747,6 +8815,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             reader_mark_floor,
         );
         self.dec_live_version_count_approx(dropped);
+        self.gc_all_row_locks();
         let pruned_finalized = self.prune_finalized_tx_states(&referenced_tx_ids);
 
         tracing::trace!(

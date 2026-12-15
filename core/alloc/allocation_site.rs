@@ -88,6 +88,7 @@ pub enum MvStoreAllocationSite {
     RowVersionReserve,
     RowPayload,
     SchemaRowPayload,
+    RowLockEntry,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
