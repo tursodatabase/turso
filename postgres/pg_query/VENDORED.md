@@ -50,6 +50,11 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   hand, because the generator of this file needs protoc 36.2 with the upb
   plugin. The value is in `pg_query.proto` and in `src/protobuf.rs` too.
   `build.rs` writes `src/protobuf.rs` again when `protoc` is installed.
+- `libpg_query/src/postgres/src_backend_utils_mmgr_slab.c`: in `SlabStats`, two
+  products of 32-bit values are computed as `Size`, with a cast of one factor.
+  Without the cast, a product can overflow before it becomes a `Size`, and
+  CodeQL reports it (`cpp/integer-multiplication-cast-to-long`). Make this
+  change again when you make the files again.
 
 ## How to make the files of `libpg_query/` again
 

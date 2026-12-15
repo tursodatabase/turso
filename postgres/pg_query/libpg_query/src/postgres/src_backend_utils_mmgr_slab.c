@@ -877,7 +877,7 @@ SlabStats(MemoryContext context,
 	totalspace = Slab_CONTEXT_HDRSZ(slab->chunksPerBlock);
 
 	/* Add the space consumed by blocks in the emptyblocks list */
-	totalspace += dclist_count(&slab->emptyblocks) * slab->blockSize;
+	totalspace += (Size) dclist_count(&slab->emptyblocks) * slab->blockSize;
 
 	for (i = 0; i < SLAB_BLOCKLIST_COUNT; i++)
 	{
@@ -889,7 +889,7 @@ SlabStats(MemoryContext context,
 
 			nblocks++;
 			totalspace += slab->blockSize;
-			freespace += slab->fullChunkSize * block->nfree;
+			freespace += (Size) slab->fullChunkSize * block->nfree;
 			freechunks += block->nfree;
 		}
 	}
