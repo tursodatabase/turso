@@ -163,7 +163,9 @@ pub struct Sorter {
     /// Sorted chunks stored on disk.
     chunks: Vec<SortedChunk>,
     /// The heap of records consumed from the chunks and their corresponding chunk index.
-    chunk_heap: BinaryHeap<(Reverse<Box<BoxedSortableRecord>>, usize)>,
+    /// It holds one record for each chunk, so it moves the records by value: a box for each
+    /// record would be one more allocation for each row of the merge.
+    chunk_heap: BinaryHeap<(Reverse<BoxedSortableRecord>, usize)>,
     /// The maximum size of the in-memory buffer in bytes before the records are flushed to a chunk file.
     max_buffer_size: usize,
     /// The current size of the in-memory buffer in bytes.
@@ -496,7 +498,7 @@ impl Sorter {
     /// from that chunk. If IO is needed, we store it in `pending_completion` and wait for it
     /// on the next call before popping again - this ensures all non-exhausted chunks have
     /// a record in the heap before we decide which is smallest.
-    fn next_from_chunk_heap(&mut self) -> IOResultOr<Option<Box<BoxedSortableRecord>>> {
+    fn next_from_chunk_heap(&mut self) -> IOResultOr<Option<BoxedSortableRecord>> {
         // If there is a pending IO, we must wait for it before popping from the heap,
         // otherwise we might return records out of order.
         while let Some((completion, chunk_idx)) = self.pending_completion.take() {
@@ -531,11 +533,11 @@ impl Sorter {
         match chunk.next()? {
             ChunkNextResult::Done(Some(record)) => {
                 self.chunk_heap.try_push((
-                    Reverse(Box::new(BoxedSortableRecord::new(
+                    Reverse(BoxedSortableRecord::new(
                         record,
                         self.key_len,
                         self.index_key_info.clone(),
-                    )?)),
+                    )?),
                     chunk_idx,
                 ))?;
                 Ok(None)
