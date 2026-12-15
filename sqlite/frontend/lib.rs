@@ -53,6 +53,14 @@ impl Dialect for SqliteDialect {
         None
     }
 
+    fn foreign_key_comparison_lookup(&self) -> turso_core::dialect::ForeignKeyComparisonLookup {
+        |_, _| turso_core::dialect::ForeignKeyComparison::StoredValues
+    }
+
+    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
+        turso_core::dialect::UnchangedChildKeyCheck::Always
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -565,6 +573,7 @@ impl DialectChecks for SqliteDialect {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }

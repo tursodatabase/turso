@@ -44,6 +44,14 @@ impl Dialect for DialectThatCannotParse {
         None
     }
 
+    fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
+        |_, _| super::ForeignKeyComparison::StoredValues
+    }
+
+    fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
+        super::UnchangedChildKeyCheck::Always
+    }
+
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
     }
@@ -555,6 +563,7 @@ impl DialectChecks for DialectThatCannotParse {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }

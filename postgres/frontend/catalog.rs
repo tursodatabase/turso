@@ -18,8 +18,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyComparisonLookup, ForeignKeyOrder, FunctionInfo, ResultAliases,
+        ScalarFuncContext, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -649,6 +649,14 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup {
+        crate::foreign_keys::foreign_key_comparison
+    }
+
+    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
+        turso_core::dialect::UnchangedChildKeyCheck::RowsOfThisTransaction
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }
@@ -992,8 +1000,9 @@ impl DialectChecks for PostgresDialect {
         column_name: &str,
         source: &dyn Fn() -> turso_core::dialect::CastSource,
         column_type: &turso_core::dialect::TypeRef,
+        cast_target: &turso_core::dialect::TypeRef,
     ) -> Result<()> {
-        crate::cast_planning::check_column_default(column_name, source, column_type)
+        crate::cast_planning::check_column_default(column_name, source, column_type, cast_target)
     }
 
     fn check_foreign_key_target<'a>(
@@ -1317,18 +1326,14 @@ fn is_only_index_checking_key(
     key: &ReferencingKey,
 ) -> Result<bool> {
     let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child) {
-        Ok(Some((resolved, _))) if !resolved.parent_uses_rowid => resolved,
+        Ok(Some(resolved)) if !resolved.parent_uses_rowid => resolved,
         // No index checks a key on the rowid, or a key whose parent key has
         // no index in key order, so dropping an index cannot break such a key.
         Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
         Err(err) => return Err(err),
     };
     let checks_key = |candidate: &Index| {
-        schema.index_enforces_parent_key(
-            candidate,
-            &resolved.parent_cols,
-            &resolved.parent_collations,
-        )
+        schema.index_enforces_parent_key(candidate, &resolved.parent_cols, &resolved.columns)
     };
 
     Ok(checks_key(index)
