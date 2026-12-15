@@ -53,6 +53,7 @@ use crate::{
     vtab::VirtualTableType,
     Result,
 };
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 
 /// Expands one SELECT core. The tables of `from` go to `table_references`,
@@ -2635,7 +2636,9 @@ pub(super) fn expand_star(
     // always one read. Reserve the space once, not once per doubling.
     let column_count = tables.iter().map(|table| table.columns().len()).sum();
     out_columns.reserve(column_count);
-    let mut used_columns = Vec::with_capacity(column_count);
+    // Most tables have few columns, so the reads of 8 columns are inline.
+    let mut used_columns: SmallVec<[(TableInternalId, usize); 8]> =
+        SmallVec::with_capacity(column_count);
     for (table_index, table) in tables.iter().enumerate() {
         // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
         // and should not contribute columns to SELECT *.
@@ -2827,7 +2830,9 @@ pub(crate) fn append_table_star(
     }
 
     out_columns.reserve(matching_columns.len());
-    let mut used_columns = Vec::with_capacity(matching_columns.len());
+    // Most tables have few columns, so the reads of 8 columns are inline.
+    let mut used_columns: SmallVec<[(TableInternalId, usize); 8]> =
+        SmallVec::with_capacity(matching_columns.len());
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
         let column_name = table.columns()[column_index].name.as_str();
