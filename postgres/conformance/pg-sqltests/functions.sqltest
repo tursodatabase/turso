@@ -4082,6 +4082,7 @@ expect {
 test pg-encoding-to-char-refuses-a-quoted-argument-that-is-not-an-integer {
     SELECT pg_encoding_to_char('abc');
 }
+@sqlstate 22P02
 expect error {
     invalid input syntax for type integer: "abc"
 }
@@ -4089,6 +4090,7 @@ expect error {
 test pg-encoding-to-char-refuses-a-quoted-argument-out-of-the-range-of-int4 {
     SELECT pg_encoding_to_char('2147483648');
 }
+@sqlstate 22003
 expect error {
     value "2147483648" is out of range for type integer
 }
@@ -4098,6 +4100,7 @@ expect error {
 test pg-encoding-to-char-refuses-a-boolean-argument {
     SELECT pg_encoding_to_char(true);
 }
+@sqlstate 42883
 expect error {
     function pg_encoding_to_char\(boolean\) does not exist
 }
@@ -4105,6 +4108,7 @@ expect error {
 test pg-encoding-to-char-refuses-a-bigint-argument {
     SELECT pg_encoding_to_char(3000000000);
 }
+@sqlstate 42883
 expect error {
     function pg_encoding_to_char\(bigint\) does not exist
 }
@@ -4112,6 +4116,7 @@ expect error {
 test pg-encoding-to-char-refuses-a-text-argument {
     SELECT pg_encoding_to_char('6'::text);
 }
+@sqlstate 42883
 expect error {
     function pg_encoding_to_char\(text\) does not exist
 }
