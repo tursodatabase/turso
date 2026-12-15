@@ -113,8 +113,8 @@ pub struct Constraint {
     comparison_affinity: Option<Affinity>,
     /// Whether this constraint's seek key can be NULL and still match rows.
     /// True only for `IS` whose constraining value is not known to be
-    /// non-NULL. `a IS 5` gets false: a literal 5 is never NULL, so the
-    /// constraint filters exactly like `a = 5`. `a IS NULL`, `a IS ?` and
+    /// non-NULL after conversion. For a built-in integer, `a IS 5` filters
+    /// exactly like `a = 5`. `a IS NULL`, `a IS ?` and
     /// `a IS other.col` get true — an index (even a UNIQUE one) can store
     /// many NULL keys, so such a constraint can match many rows and its cost
     /// and row estimates must not be taken from equality statistics.
@@ -1096,12 +1096,15 @@ pub(super) fn table_constraints_from_where_clause(
                 };
                 let is_op = matches!(key_use.operator.as_ast_operator(), Some(ast::Operator::Is));
                 let lhs_mask = table_mask_from_expr(constraining, table_references, subqueries)?;
+                let null_matching = is_op
+                    && (key_use.null_matching
+                        || key_may_encode_null(table_column, table_reference, schema));
                 let selectivity = estimate_constraint_selectivity(
                     schema,
                     table_reference,
                     table_column,
                     key_use.operator,
-                    key_use.null_matching,
+                    null_matching,
                     index,
                     params,
                     is_rowid,
@@ -1132,7 +1135,7 @@ pub(super) fn table_constraints_from_where_clause(
                     outer_join_compatible: can_use_before_null_extension(is_op),
                     is_rowid,
                     comparison_affinity: key_use.affinity,
-                    null_matching: key_use.null_matching,
+                    null_matching,
                     collation: key_use.collation,
                     constraining_expr_is_volatile: is_volatile(constraining)?,
                 });
@@ -1664,14 +1667,20 @@ impl RangeConstraintRef {
             };
         }
         if let Some(ref eq) = self.eq {
+            let (mut op, expr, affinity) = constraints[eq.constraint_pos].get_constraining_expr(
+                where_clause,
+                referenced_tables,
+                resolver,
+            );
+            // Use the same NULL decision for unique lookups, bloom filters
+            // and the seek itself. Only the planner knows the column type.
+            if op == ast::Operator::Is && !eq.null_matching {
+                op = ast::Operator::Equals;
+            }
             return SeekRangeConstraint::new_eq(
                 self.sort_order,
                 self.nulls_order,
-                constraints[eq.constraint_pos].get_constraining_expr(
-                    where_clause,
-                    referenced_tables,
-                    resolver,
-                ),
+                (op, expr, affinity),
             );
         }
         SeekRangeConstraint::new_range(
@@ -2257,10 +2266,9 @@ fn estimate_bound_expr_selectivity(
         let index = col_pos.and_then(|pos| {
             selectivity_index_for_column(schema, table_reference, available_indexes, pos)
         });
-        // For `IS`, the key can be NULL unless one side is a non-NULL literal
-        // (the constrained column is on the other side).
         let null_matching = op.as_ast_operator() == Some(ast::Operator::Is)
-            && !(is_non_null_literal(lhs) || is_non_null_literal(rhs));
+            && ((!is_non_null_literal(lhs) && !is_non_null_literal(rhs))
+                || key_may_encode_null(col, table_reference, schema));
         estimate_constraint_selectivity(
             schema,
             table_reference,
@@ -2606,6 +2614,9 @@ impl AccessMethodSearch<'_, '_> {
         let affinity = affinity.unwrap_or(Affinity::Blob);
 
         let table_column = table_col_pos.and_then(|pos| table_reference.table.columns().get(pos));
+        // See [Constraint::null_matching].
+        let null_matching = operator.as_ast_operator() == Some(ast::Operator::Is)
+            && (null_matching || key_may_encode_null(table_column, table_reference, schema));
         let selectivity = estimate_constraint_selectivity(
             schema,
             table_reference,
@@ -2880,6 +2891,13 @@ fn single_constraint_ref(
             _ => None,
         },
     }
+}
+
+/// A custom type can encode even a non-NULL literal as NULL. An index
+/// expression has no table column here, so its type can also be custom.
+fn key_may_encode_null(column: Option<&Column>, table: &JoinedTable, schema: &Schema) -> bool {
+    !schema.type_registry().is_empty()
+        && column.is_none_or(|col| schema.column_has_custom_type(col, table.table.is_strict()))
 }
 
 #[cfg(test)]

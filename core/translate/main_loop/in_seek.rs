@@ -87,7 +87,7 @@ impl InSeekCursor<'_> {
             target_pc: next_val_label,
         });
         if let Some((index, pos)) = self.subquery_index {
-            encode_seek_keys_for_custom_types(
+            let encoded = encode_seek_keys_for_custom_types(
                 program,
                 tables,
                 index,
@@ -97,6 +97,12 @@ impl InSeekCursor<'_> {
                 None,
                 resolver,
             )?;
+            if encoded.get(0) {
+                program.emit_insn(Insn::IsNull {
+                    reg: seek_reg,
+                    target_pc: next_val_label,
+                });
+            }
         }
         Ok(InSeekMetadata {
             ephemeral_cursor_id: cursor_id,
