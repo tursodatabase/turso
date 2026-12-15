@@ -320,20 +320,33 @@ impl SegmentDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SegmentIdentities {
     by_position: Vec<DocumentIdentity>,
-    /// Positions sorted by their identity, for binary search.
+    /// Positions sorted by their identity, for binary search. Empty when
+    /// `by_position` is sorted, because a binary search of `by_position` then
+    /// gives the position. The identities of a segment from one build are
+    /// sorted: the build gives consecutive identities to its documents.
     positions_by_identity: Vec<u32>,
 }
 
 impl SegmentIdentities {
     pub fn new(by_position: Vec<DocumentIdentity>) -> Self {
-        let mut positions_by_identity: Vec<u32> = (0..by_position.len() as u32).collect();
-        positions_by_identity.sort_unstable_by_key(|position| by_position[*position as usize]);
+        let positions_by_identity = if by_position.is_sorted() {
+            Vec::new()
+        } else {
+            let mut positions: Vec<u32> = (0..by_position.len() as u32).collect();
+            positions.sort_unstable_by_key(|position| by_position[*position as usize]);
+            positions
+        };
         Self {
             by_position,
             positions_by_identity,
         }
     }
 
+    /// The bytes that the byte cache of the segments counts for the
+    /// identities. It counts a position for each document also when
+    /// `positions_by_identity` is empty, so that the cache keeps the same
+    /// segments and the cost estimate of an FTS scan, which reads this count,
+    /// does not change.
     pub fn resident_bytes(&self) -> usize {
         self.by_position.len() * (size_of::<DocumentIdentity>() + size_of::<u32>())
     }
@@ -343,6 +356,13 @@ impl SegmentIdentities {
     }
 
     pub fn position_of(&self, identity: DocumentIdentity) -> Option<u32> {
+        if self.positions_by_identity.is_empty() {
+            return self
+                .by_position
+                .binary_search(&identity)
+                .ok()
+                .map(|position| position as u32);
+        }
         self.positions_by_identity
             .binary_search_by_key(&identity, |position| self.by_position[*position as usize])
             .ok()
@@ -721,6 +741,31 @@ mod tests {
             );
         }
         assert_eq!(identities.resident_bytes(), 40);
+    }
+
+    #[test]
+    fn sorted_identities_map_both_ways_without_a_position_list() {
+        // The identities of one build cross a carry into the high 64 bits.
+        let base = DocumentIdentity::new(u128::from(u64::MAX) - 1);
+        let identities =
+            SegmentIdentities::new((0..4).map(|position| base.plus(position)).collect());
+        for position in 0..4 {
+            assert_eq!(identities.identity_of(position), Some(base.plus(position)));
+            assert_eq!(identities.position_of(base.plus(position)), Some(position));
+        }
+        assert_eq!(identities.position_of(base.plus(4)), None);
+        assert_eq!(identities.position_of(DocumentIdentity::new(7)), None);
+
+        let tombstones = HashSet::from_iter([base.plus(1), base.plus(3), DocumentIdentity::new(7)]);
+        assert_eq!(
+            identities.tombstoned_positions(&tombstones),
+            BTreeSet::from([1, 3])
+        );
+        let many = HashSet::from_iter((0..6).map(|position| base.plus(position)));
+        assert_eq!(
+            identities.tombstoned_positions(&many),
+            BTreeSet::from([0, 1, 2, 3])
+        );
     }
 
     #[test]
