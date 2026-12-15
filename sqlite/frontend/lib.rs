@@ -310,7 +310,7 @@ impl Dialect for SqliteDialect {
         Vec::new()
     }
 
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         _schema: &Schema,
         _namespace: NamespaceId,

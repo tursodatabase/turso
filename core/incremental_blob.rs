@@ -415,10 +415,13 @@ fn check_blob_privileges(
     if read_write {
         return Err(denied(Action::Write));
     }
-    if conn
-        .dialect()
-        .role_has_privilege(schema, NamespaceId::ROOT, table, role, Privilege::Select)
-    {
+    if conn.dialect().role_has_relation_privilege(
+        schema,
+        NamespaceId::ROOT,
+        table,
+        role,
+        Privilege::Select,
+    ) {
         return Ok(());
     }
     Err(denied(Action::Read))

@@ -395,10 +395,13 @@ pub(crate) fn check_sequence_change(
     let schema = resolver.schema();
     let role = resolver.row_security_role;
     let has = |privilege| {
-        resolver
-            .catalog
-            .dialect
-            .role_has_privilege(schema, namespace.id, sequence, role, privilege)
+        resolver.catalog.dialect.role_has_relation_privilege(
+            schema,
+            namespace.id,
+            sequence,
+            role,
+            privilege,
+        )
     };
     if has(ast::Privilege::Update) || (is_nextval && has(ast::Privilege::Usage)) {
         return Ok(());
@@ -523,7 +526,7 @@ pub(crate) fn check_relation_permissions(
             return None;
         }
         relation.required.iter().copied().find(|privilege| {
-            !dialect.role_has_privilege(
+            !dialect.role_has_relation_privilege(
                 schema,
                 relation.namespace,
                 &relation.name,
@@ -598,7 +601,7 @@ fn has_privilege(
     let dialect = &resolver.catalog.dialect;
     let role = table_reader(resolver, connection.current_role());
     dialect.role_is_superuser(schema, role)
-        || dialect.role_has_privilege(schema, namespace.id, name, role, privilege)
+        || dialect.role_has_relation_privilege(schema, namespace.id, name, role, privilege)
 }
 
 /// The error for a role that lacks `privilege` on `object`.

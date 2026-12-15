@@ -581,7 +581,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether `role` has `privilege` on relation `name` of `namespace`,
     /// from the privileges the dialect stores. A dialect without privileges
     /// gives every role every privilege.
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         schema: &Schema,
         namespace: NamespaceId,

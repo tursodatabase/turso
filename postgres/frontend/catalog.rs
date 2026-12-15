@@ -748,7 +748,7 @@ impl Dialect for PostgresDialect {
         crate::classes::owned_sequences(schema, namespace, table, column)
     }
 
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         schema: &Schema,
         namespace: NamespaceId,
@@ -756,7 +756,7 @@ impl Dialect for PostgresDialect {
         role: RoleId,
         privilege: ast::Privilege,
     ) -> bool {
-        crate::classes::role_has_privilege(schema, namespace, name, role, privilege)
+        crate::classes::role_has_relation_privilege(schema, namespace, name, role, privilege)
     }
 
     fn role_has_namespace_privilege(

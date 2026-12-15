@@ -848,15 +848,16 @@ pub(crate) fn owned_sequences(
         .collect()
 }
 
-/// [`turso_core::Dialect::role_has_privilege`] for the PostgreSQL frontend:
-/// a role has the privileges the relation's list gives it, by oid or through
-/// PUBLIC, together with those it gives the roles whose privileges the role
-/// inherits. A relation without a list has the default one, which gives the
-/// owner every privilege and no one else any. As in PostgreSQL, an owner
-/// that revoked a privilege from itself no longer has it. A table without a
-/// class row is one of the engine's own, such as `__turso_internal_authid`,
-/// and only a superuser uses it, because nothing says who else may.
-pub(crate) fn role_has_privilege(
+/// [`turso_core::Dialect::role_has_relation_privilege`] for the PostgreSQL
+/// frontend: a role has the privileges the relation's list gives it, by oid
+/// or through PUBLIC, together with those it gives the roles whose
+/// privileges the role inherits. A relation without a list has the default
+/// one, which gives the owner every privilege and no one else any. As in
+/// PostgreSQL, an owner that revoked a privilege from itself no longer has
+/// it. A table without a class row is one of the engine's own, such as
+/// `__turso_internal_authid`, and only a superuser uses it, because nothing
+/// says who else may.
+pub(crate) fn role_has_relation_privilege(
     schema: &Schema,
     namespace: NamespaceId,
     name: &str,
