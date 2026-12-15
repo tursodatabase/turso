@@ -461,9 +461,14 @@ impl SegmentData {
 
 /// One segment as seen by a cursor's snapshot: immutable bytes plus the
 /// tombstoned doc ids visible at (or created by) this transaction.
+///
+/// It keeps the id and the document count of the descriptor of the segment,
+/// but not the list of its files: `data` holds the files, and each query opens
+/// a new cursor that would decode the list again.
 #[derive(Debug, Clone)]
 pub(super) struct LoadedSegment {
-    pub descriptor: SegmentDescriptor,
+    segment_id: SegmentId,
+    pub(super) max_doc: u32,
     pub data: Arc<SegmentData>,
     /// Doc ids whose postings are dead at this snapshot. Ordered so cache
     /// identity comparisons and bitset builds are deterministic.
@@ -472,23 +477,34 @@ pub(super) struct LoadedSegment {
 
 impl LoadedSegment {
     pub fn new(
-        descriptor: SegmentDescriptor,
+        descriptor: &SegmentDescriptor,
         data: Arc<SegmentData>,
         deleted: BTreeSet<u32>,
     ) -> Self {
         Self {
-            descriptor,
+            segment_id: descriptor.segment_id,
+            max_doc: descriptor.max_doc,
             data,
             deleted,
         }
     }
 
     pub fn id(&self) -> SegmentId {
-        self.descriptor.segment_id
+        self.segment_id
+    }
+
+    /// The size of the files of the segment. The load of a segment checks
+    /// that each file has the size of the descriptor.
+    pub(super) fn file_bytes(&self) -> u64 {
+        self.data
+            .files
+            .values()
+            .map(|bytes| bytes.len() as u64)
+            .sum()
     }
 
     pub fn live_docs(&self) -> u64 {
-        u64::from(self.descriptor.max_doc).saturating_sub(self.deleted.len() as u64)
+        u64::from(self.max_doc).saturating_sub(self.deleted.len() as u64)
     }
 
     /// The identities of the documents that are deleted at this snapshot.
@@ -499,11 +515,7 @@ impl LoadedSegment {
     }
 
     pub fn meta_spec(&self) -> SegmentMetaSpec {
-        SegmentMetaSpec::new(
-            self.id(),
-            self.descriptor.max_doc,
-            self.deleted.len() as u32,
-        )
+        SegmentMetaSpec::new(self.id(), self.max_doc, self.deleted.len() as u32)
     }
 }
 

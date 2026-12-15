@@ -541,13 +541,7 @@ type SearcherKey = Vec<(SegmentId, u32, BTreeSet<u32>)>;
 fn searcher_key(segments: &[LoadedSegment]) -> SearcherKey {
     let mut key: SearcherKey = segments
         .iter()
-        .map(|segment| {
-            (
-                segment.id(),
-                segment.descriptor.max_doc,
-                segment.deleted.clone(),
-            )
-        })
+        .map(|segment| (segment.id(), segment.max_doc, segment.deleted.clone()))
         .collect();
     // `SegmentId` compares the bytes of the UUID. They sort in the same
     // order as `uuid_string()`, which is lowercase hex, and the sort then
@@ -1652,7 +1646,7 @@ impl FtsCursor {
                 // the alive filter is enforced at the SegmentReader level
                 // and every query path honors it.
                 let bytes = with_tantivy_footer(alive_bitset_bytes(
-                    segment.descriptor.max_doc,
+                    segment.max_doc,
                     &segment.deleted,
                     &self.allocator,
                 )?)?;
@@ -2142,7 +2136,7 @@ impl FtsCursor {
                             // after the delete.
                             let deleted = data.identities.tombstoned_positions(&tombs);
                             applied_tombstones += deleted.len();
-                            segments.push(LoadedSegment::new(descriptor, data, deleted));
+                            segments.push(LoadedSegment::new(&descriptor, data, deleted));
                         }
                         self.segments = segments;
                         if applied_tombstones < tombs.len() {
@@ -2634,7 +2628,7 @@ impl FtsCursor {
             tracing::debug!(
                 inputs = candidate_ids.len(),
                 survivors = new_segments.len(),
-                merged_docs = segment.descriptor.max_doc,
+                merged_docs = segment.max_doc,
                 "FTS merge: merged candidate segments"
             );
             inserts = rows;
@@ -2668,15 +2662,15 @@ impl FtsCursor {
         /// boundary never merge on size grounds.
         const FTS_MERGE_LAYER_BYTES: [u64; 4] = [100 << 10, 1 << 20, 100 << 20, 1 << 30];
         fn segment_bytes(segment: &LoadedSegment) -> u64 {
-            segment.descriptor.files.iter().map(|file| file.size).sum()
+            segment.file_bytes()
         }
 
         let mut candidates: HashSet<SegmentId> = self
             .segments
             .iter()
             .filter(|segment| {
-                segment.descriptor.max_doc > 0
-                    && segment.deleted.len() as u64 * 2 >= u64::from(segment.descriptor.max_doc)
+                segment.max_doc > 0
+                    && segment.deleted.len() as u64 * 2 >= u64::from(segment.max_doc)
             })
             .map(LoadedSegment::id)
             .collect();
@@ -3105,7 +3099,7 @@ fn segment_rows_from_files(
         bytes: descriptor.encode()?,
     });
     let segment = LoadedSegment::new(
-        descriptor,
+        &descriptor,
         Arc::new(SegmentData::new(data_files, identities)),
         BTreeSet::new(),
     );
@@ -4117,7 +4111,7 @@ impl IndexMethodCursor for FtsCursor {
         let file_count: usize = self
             .segments
             .iter()
-            .map(|segment| segment.descriptor.files.len())
+            .map(|segment| segment.data.files.len())
             .sum();
         Ok(Some(crate::index_method::IndexMethodTestStats {
             storage_format_version: format_version,
