@@ -1,6 +1,6 @@
-# Tests of the names that CREATE TABLE gives to FOREIGN KEY and CHECK
-# constraints without a name, through the PostgreSQL frontend. PostgreSQL
-# chooses a name that no constraint of the schema has.
+# Tests of the names that CREATE TABLE gives to constraints without a name,
+# through the PostgreSQL frontend. PostgreSQL chooses a name that no
+# constraint of the schema has.
 #
 # The tests of these names after a reopen of the database are in
 # tests/integration/postgres/default_constraint_names.rs.
@@ -88,4 +88,21 @@ test default-name-is-free-again-after-drop-table {
 expect {
     swd_a_check
     swd_a_fkey
+}
+
+# The index of a PRIMARY KEY or UNIQUE constraint gets the name of the
+# constraint. PostgreSQL chooses a default name that no relation and no
+# constraint of the schema has.
+test default-name-of-a-key-constraint-avoids-the-constraints-of-the-schema {
+    CREATE TABLE swi_o (
+        z int CONSTRAINT swi_t_pkey CHECK (z > 0),
+        y int CONSTRAINT swi_t_a_key CHECK (y > 0)
+    );
+    CREATE TABLE swi_t (id int PRIMARY KEY, a int UNIQUE);
+    SELECT conname FROM pg_constraint
+    WHERE conrelid = 'swi_t'::regclass AND contype IN ('p', 'u') ORDER BY conname;
+}
+expect {
+    swi_t_a_key1
+    swi_t_pkey1
 }
