@@ -874,6 +874,7 @@ impl GapCase {
                 .pragma_update("journal_mode", "'mvcc'")
                 .unwrap();
         }
+
         conn
     }
 

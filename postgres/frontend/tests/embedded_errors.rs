@@ -741,6 +741,7 @@ fn foreign_key_restrict_applies_only_to_its_own_action() {
 #[test]
 fn foreign_key_violation_of_several_rows_reports_the_first_row() {
     let (_io, conn) = pg_connection();
+
     for sql in [
         "CREATE TABLE parent (id INT PRIMARY KEY)",
         "CREATE TABLE child (pid INT REFERENCES parent(id))",
@@ -774,6 +775,7 @@ fn foreign_key_violation_of_several_rows_reports_the_first_row() {
 #[test]
 fn foreign_key_violation_names_a_quoted_child_table_as_it_was_written() {
     let (_io, conn) = pg_connection();
+
     for sql in [
         r#"CREATE TABLE "Par" (id INT PRIMARY KEY)"#,
         r#"CREATE TABLE "Chi" (pid INT REFERENCES "Par"(id))"#,
@@ -835,6 +837,7 @@ fn foreign_key_violation_does_not_name_a_key_that_a_later_row_repaired() {
     ];
     for (setup, sql, repaired_key) in cases {
         let (_io, conn) = pg_connection();
+
         for statement in setup {
             conn.execute(*statement).unwrap();
         }
@@ -920,6 +923,7 @@ fn foreign_key_update_reports_parent_violation_before_child_violation() {
         ),
     ] {
         let (_io, conn) = pg_connection();
+
         for sql in [
             "CREATE TABLE q (id INT PRIMARY KEY)",
             "CREATE TABLE m (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
@@ -964,6 +968,7 @@ fn foreign_key_update_reports_parent_violation_before_child_violation() {
     // earlier child FK on another table still reports the parent-side violation.
     {
         let (_io, conn) = pg_connection();
+
         for sql in [
             "CREATE TABLE q (id INT PRIMARY KEY)",
             "CREATE TABLE t (id INT PRIMARY KEY, qid INT REFERENCES q(id), \
@@ -1010,6 +1015,7 @@ fn foreign_key_update_reports_parent_violation_before_child_violation() {
     // order rather than checking PK before UNIQUE.
     {
         let (_io, conn) = pg_connection();
+
         for sql in [
             "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)",
             "CREATE TABLE c1 (pu INT REFERENCES p(u) ON UPDATE NO ACTION)",
@@ -1089,6 +1095,7 @@ fn foreign_key_restrict_is_reported_only_when_it_is_the_first_violation() {
     // Older NO ACTION on a UNIQUE parent key comes before newer RESTRICT on PK.
     {
         let (_io, conn) = pg_connection();
+
         for stmt in [
             "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)",
             "CREATE TABLE c1 (pu INT REFERENCES p(u) ON UPDATE NO ACTION)",
@@ -1166,6 +1173,7 @@ fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
         "UPDATE p SET id = CASE WHEN id = 1 THEN 99 ELSE 1 END RETURNING id",
     ] {
         let (_io, conn) = pg_connection();
+
         for stmt in [
             "CREATE TABLE p (id INT PRIMARY KEY)",
             "CREATE TABLE c (b INT REFERENCES p(id) ON UPDATE RESTRICT, \
@@ -1190,6 +1198,7 @@ fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
     // row 3 repairs row 1 (3 -> 1).
     {
         let (_io, conn) = pg_connection();
+
         for stmt in [
             "CREATE TABLE p (id INT PRIMARY KEY)",
             "CREATE TABLE c (a INT REFERENCES p(id) ON UPDATE NO ACTION, \
@@ -1218,6 +1227,7 @@ fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
     // RESTRICT still precedes row 4's violation.
     {
         let (_io, conn) = pg_connection();
+
         for stmt in [
             "CREATE TABLE q (id INT PRIMARY KEY)",
             "CREATE TABLE p (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
@@ -1247,6 +1257,7 @@ fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
     // Row 1's violation comes first in PostgreSQL's trigger queue.
     {
         let (_io, conn) = pg_connection();
+
         for stmt in [
             "CREATE TABLE q (id INT PRIMARY KEY)",
             "CREATE TABLE m (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
@@ -1274,6 +1285,7 @@ fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
     // RESTRICT runs before NO ACTION and gives 23001.
     {
         let (_io, conn) = pg_connection();
+
         for stmt in [
             "CREATE TABLE p (id INT PRIMARY KEY)",
             "CREATE TABLE s (pid INT REFERENCES p(id) ON DELETE CASCADE)",
@@ -1300,6 +1312,7 @@ fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
     // NO ACTION precedes RESTRICT, so SQLSTATE stays 23503 (not 23001).
     {
         let (_io, conn) = pg_connection();
+
         for stmt in [
             "CREATE TABLE p (id INT PRIMARY KEY)",
             "CREATE TABLE s (pid INT REFERENCES p(id) ON DELETE CASCADE)",
@@ -1320,6 +1333,7 @@ fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
 #[test]
 fn foreign_key_referenced_parent_key_shows_custom_type_values_as_the_user_wrote_them() {
     let (_io, conn) = pg_connection();
+
     for sql in [
         "CREATE TABLE parent (id uuid PRIMARY KEY)",
         "CREATE TABLE child (pid uuid REFERENCES parent(id))",
@@ -1413,6 +1427,7 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
 #[test]
 fn foreign_key_details_show_custom_type_values_as_the_user_wrote_them() {
     let (_io, conn) = pg_connection();
+
     for sql in [
         "CREATE TABLE parent (id uuid PRIMARY KEY)",
         "CREATE TABLE child (id INT PRIMARY KEY, pid uuid REFERENCES parent(id))",

@@ -522,5 +522,6 @@ fn connect(db: &TempDatabase, mvcc: bool) -> Connection {
     if mvcc {
         switch_to_mvcc_journal_mode(db);
     }
+
     db.connect_postgres()
 }

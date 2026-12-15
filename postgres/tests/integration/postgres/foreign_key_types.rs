@@ -353,6 +353,7 @@ fn added_foreign_key_from_date_to_timestamp_checks_rows_at_midnight(db: TempData
 #[turso_macros::test]
 fn cascades_reach_child_rows_of_date_time_and_timestamp_keys(db: TempDatabase) {
     let conn = db.connect_postgres();
+
     for (ty, old, new) in [
         ("date", "2024-01-01", "2024-02-02"),
         ("time", "10:00:00", "11:00:00"),
