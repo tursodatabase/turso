@@ -742,7 +742,9 @@ impl Value {
                 },
                 Some(ignore) => match ignore.cast_text_ref() {
                     Some(ignore) => {
-                        let input = self.cast_text_ref().expect("a NULL value returns above");
+                        let raw_input_text =
+                            self.cast_text_ref().expect("a NULL value returns above");
+                        let input = sqlite_text_prefix(&raw_input_text);
                         let mut chars = input.chars().peekable();
                         let mut out =
                             <crate::ValueBlob as crate::alloc::TursoVecExt<u8>>::with_capacity(
