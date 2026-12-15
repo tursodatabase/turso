@@ -325,6 +325,25 @@ fn removal_of_several_tables_reports_a_missing_privilege_before_a_dependent() {
     assert_eq!(refusal("DROP TABLE p, q").0, "2BP01");
 }
 
+/// As in PostgreSQL, `DROP TABLE IF EXISTS` skips a name that finds no
+/// relation for a role that is not superuser, so a role drops the tables it
+/// owns that the statement also names.
+#[test]
+fn drop_table_if_exists_skips_a_missing_name_for_an_owner() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("ALTER TABLE p OWNER TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+
+    conn.execute("DROP TABLE IF EXISTS nosuch").unwrap();
+    conn.execute("DROP TABLE IF EXISTS nosuch, p").unwrap();
+
+    let error = conn.execute("SELECT * FROM p").unwrap_err();
+    assert_eq!(error.sqlstate, "42P01");
+}
+
 /// Foreign-key checks and actions need no privileges on the other table, as
 /// in PostgreSQL. The PostgreSQL frontend does not turn foreign keys on, so
 /// the test does.

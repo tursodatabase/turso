@@ -19,6 +19,7 @@ use crate::Connection;
 use crate::schema::type_key::TypeKey;
 use crate::security::permission::{Action, Object, PermissionDenied, RelationPermissions};
 use crate::security::roles::RoleId;
+use crate::translate::catalog::CatalogContext;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::plan::{NonFromClauseSubquery, SubqueryState};
@@ -289,7 +290,22 @@ fn may_act_as_owner_of_table(
     connection: &Arc<Connection>,
     name: &ast::QualifiedName,
 ) -> bool {
-    let namespace = resolver.find_existing_table(name).ok().flatten();
+    // find_existing_table can give the namespace that the name would be
+    // looked up in even when that namespace has no such relation.
+    let namespace = resolver
+        .find_existing_table(name)
+        .ok()
+        .flatten()
+        .filter(|namespace| {
+            resolver.with_schema(namespace.database_id, |schema| {
+                CatalogContext::namespace_has_table_like_object(
+                    schema,
+                    namespace.id,
+                    name.name.as_str(),
+                )
+            })
+        });
+
     may_act_as_owner(resolver, connection, namespace, name.name.as_str())
 }
 
