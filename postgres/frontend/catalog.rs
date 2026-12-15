@@ -4045,9 +4045,7 @@ impl SnapshotRows for PgConstraintTable {
                         (index.name.clone(), kind, index.oid, Some(conkey))
                     }
                     ConstraintSource::ForeignKey(fk) => {
-                        let conname = fk.constraint_name.clone().unwrap_or_else(|| {
-                            crate::error::default_fk_constraint_name(table_name, &fk.child_columns)
-                        });
+                        let conname = foreign_key_name(table_name, fk);
                         let conkey = column_numbers_text(
                             Some(table),
                             fk.child_columns.iter().map(String::as_str),
@@ -4059,10 +4057,7 @@ impl SnapshotRows for PgConstraintTable {
                         (conname, ConstraintKind::ForeignKey, conindid, Some(conkey))
                     }
                     ConstraintSource::Check(chk) => {
-                        let conname = chk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{table_name}_check"));
+                        let conname = check_name(table_name, chk);
                         let conkey = check_column_numbers_text(&chk.expr, table);
                         (conname, ConstraintKind::Check, 0, conkey)
                     }
@@ -4124,32 +4119,67 @@ impl SnapshotRows for PgConstraintTable {
     }
 }
 
-/// Returns two values from the rows of pg_constraint:
-/// - whether a constraint of the namespace `namespace` has the name `name`
-/// - whether one of those constraints belongs to the table `table` of that
-///   namespace
-///
-/// `rows` keeps the rows after the first read.
-pub(crate) fn pg_constraint_name_use(
-    conn: &Connection,
-    rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
-    namespace: NamespaceId,
-    table: &str,
-    name: &str,
-) -> (bool, bool) {
-    let rows = rows.get_or_init(|| PgConstraintTable::load_rows(conn));
-    let schema = conn.current_schema();
-    let namespace_oid = namespace_oid(namespace);
-    let table_oid = stored_relation_oid(&schema, namespace, table);
-    let mut in_namespace = false;
-    let mut of_table = false;
-    for constraint in rows.iter().map(Vec::as_slice).map(ConstraintRow::from_row) {
-        if constraint.name == name && constraint.namespace_oid == namespace_oid {
-            in_namespace = true;
-            of_table |= table_oid == Some(constraint.table_oid);
+/// The names of the constraints of a namespace. Each name has the oids of
+/// the tables that have a constraint with the name.
+pub(crate) type ConstraintNames = HashMap<String, Vec<i64>>;
+
+/// The names of the constraints of the tables of the namespace `namespace`
+/// of the main database, as pg_constraint lists them. A statement that
+/// chooses or checks the name of a constraint needs only the names, not the
+/// rows of pg_constraint.
+pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> ConstraintNames {
+    let mut names = ConstraintNames::default();
+    let Some(classes) = crate::classes::class_catalog(schema) else {
+        return names;
+    };
+    for table in schema.tables(namespace) {
+        let Table::BTree(btree) = table.as_ref() else {
+            continue;
+        };
+        let Some(table_class) = classes.get_by_name(namespace, &table.legacy_name()) else {
+            continue;
+        };
+        // A PRIMARY KEY or UNIQUE constraint has the name of its index. The
+        // primary key index of a rowid table has no object in the schema.
+        let keys = classes
+            .indexes_of(table_class.oid)
+            .filter(|index| {
+                index.engine_name.as_deref().is_none_or(|engine_name| {
+                    engine_name.starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+                })
+            })
+            .map(|index| index.relname.clone());
+        let table_name = btree.name.as_str();
+        let foreign_keys = btree
+            .foreign_keys
+            .iter()
+            .map(|fk| foreign_key_name(table_name, fk));
+        let checks = btree
+            .check_constraints
+            .iter()
+            .map(|check| check_name(table_name, check));
+        for name in keys.chain(foreign_keys).chain(checks) {
+            names.entry(name).or_default().push(table_class.oid);
         }
     }
-    (in_namespace, of_table)
+    names
+}
+
+/// The name of the foreign key `fk` of the table `table_name` in
+/// pg_constraint.
+fn foreign_key_name(table_name: &str, fk: &ForeignKey) -> String {
+    fk.constraint_name
+        .clone()
+        .unwrap_or_else(|| crate::error::default_fk_constraint_name(table_name, &fk.child_columns))
+}
+
+/// The name of the CHECK constraint `check` of the table `table_name` in
+/// pg_constraint.
+fn check_name(table_name: &str, check: &CheckConstraint) -> String {
+    check
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("{table_name}_check"))
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -4883,8 +4913,6 @@ struct RelationRow {
 
 struct ConstraintRow<'a> {
     oid: i64,
-    name: &'a str,
-    namespace_oid: i64,
     kind: ConstraintKind,
     table_oid: i64,
     index_oid: i64,
@@ -5433,8 +5461,6 @@ impl RelationRow {
 impl<'a> ConstraintRow<'a> {
     // Zero-based positions in PgConstraintTable's SQL column order.
     const OID_COLUMN: usize = 0;
-    const NAME_COLUMN: usize = 1;
-    const NAMESPACE_OID_COLUMN: usize = 2;
     const KIND_COLUMN: usize = 3;
     const TABLE_OID_COLUMN: usize = 7;
     const INDEX_OID_COLUMN: usize = 9;
@@ -5445,12 +5471,6 @@ impl<'a> ConstraintRow<'a> {
     fn from_row(row: &'a [Value]) -> Self {
         Self {
             oid: row[Self::OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            name: row[Self::NAME_COLUMN]
-                .to_text()
-                .expect("catalog constraint names are text"),
-            namespace_oid: row[Self::NAMESPACE_OID_COLUMN]
                 .as_int()
                 .expect("catalog OIDs are integers"),
             kind: row[Self::KIND_COLUMN]

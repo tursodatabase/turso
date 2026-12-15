@@ -1348,13 +1348,11 @@ fn refuse_constraint_name_of_table(
     if ctx.database_id != MAIN_DB_ID {
         return Ok(());
     }
-    let (_, of_table) = crate::catalog::pg_constraint_name_use(
-        ctx.connection,
-        &std::cell::OnceCell::new(),
-        namespace,
-        table.name.as_str(),
-        name,
-    );
+    let schema = ctx.connection.current_schema();
+    let table_oid = crate::catalog::stored_relation_oid(&schema, namespace, table.name.as_str());
+    let of_table = crate::catalog::constraint_names(&schema, namespace)
+        .get(name)
+        .is_some_and(|tables| table_oid.is_some_and(|oid| tables.contains(&oid)));
     if of_table {
         return Err(sqlstate_error(
             SQLSTATE_DUPLICATE_OBJECT,
@@ -1509,15 +1507,19 @@ fn emit_new_table_rows(
     crate::attrdefs::emit_new_table_defaults(program, rows.ctx, table_oid_reg, btree)?;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
-    // The rows of pg_constraint, which do not change while the statement is
-    // translated.
-    let constraint_rows = std::cell::OnceCell::new();
+    // pg_constraint lists the constraints of the main database only.
+    let constraint_names = if rows.ctx.database_id == MAIN_DB_ID {
+        crate::catalog::constraint_names(&rows.connection.current_schema(), table.namespace)
+    } else {
+        crate::catalog::ConstraintNames::default()
+    };
     let mut new_index = |program: &mut ProgramBuilder,
                          key: ConstraintKey<'_>,
                          engine_name: Option<&str>,
                          index: NewIndex|
      -> turso_core::Result<()> {
-        let name = constraint_index_name(rows, &constraint_rows, table, key, &chosen_names)?;
+        let name =
+            constraint_index_name(rows.schema, &constraint_names, table, key, &chosen_names)?;
         chosen_names.push(name.clone());
         rows.new_relation(
             program,
@@ -1656,11 +1658,10 @@ enum ConstraintKey<'a> {
 /// `<table>_<columns>_key`, followed by the first number that makes it
 /// unused in the namespace. As PostgreSQL's ChooseRelationName does for a
 /// constraint, the number also makes the name differ from the constraints of
-/// the namespace. `constraint_rows` keeps the rows of pg_constraint after the
-/// first read.
+/// the namespace, which `constraint_names` has.
 fn constraint_index_name(
-    rows: &ClassRowWriter<'_>,
-    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
+    schema: &Schema,
+    constraint_names: &crate::catalog::ConstraintNames,
     table: &CreateTable<'_>,
     key: ConstraintKey<'_>,
     chosen_names: &[String],
@@ -1693,20 +1694,8 @@ fn constraint_index_name(
     };
     let is_taken = |name: &str| {
         chosen_names.iter().any(|chosen| chosen == name)
-            || class_catalog(rows.schema)
+            || class_catalog(schema)
                 .is_some_and(|catalog| catalog.name_is_taken(table.namespace, name))
-    };
-    // pg_constraint lists the constraints of the main database only.
-    let is_constraint = |name: &str| {
-        rows.ctx.database_id == MAIN_DB_ID
-            && crate::catalog::pg_constraint_name_use(
-                rows.connection,
-                constraint_rows,
-                table.namespace,
-                table.name,
-                name,
-            )
-            .0
     };
     // PostgreSQL adds the CHECK constraints of a new table first, then the
     // keys, then the foreign keys. So a default key name avoids the name of a
@@ -1734,7 +1723,9 @@ fn constraint_index_name(
         }
         Some(name) => name,
         None => available_object_name(table_name, columns.as_deref(), label, |name| {
-            Ok::<_, LimboError>(is_taken(name) || is_constraint(name) || is_check(name))
+            Ok::<_, LimboError>(
+                is_taken(name) || constraint_names.contains_key(name) || is_check(name),
+            )
         })?,
     };
     if is_check(&name) || is_foreign_key(&name) {

@@ -674,11 +674,24 @@ fn translate_statement<'a>(
     let conn_for_functions = Arc::clone(&pg_conn.conn);
     let conn_for_types = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
-    // The translator can ask about several constraint names. pg_constraint does
-    // not change during the translation, so the session reads it only once.
-    let constraint_rows = std::cell::OnceCell::new();
-    let new_table_namespace =
-        created_table(&pg_conn.conn, &parse_result).map(|(namespace, _)| namespace);
+    // CREATE TABLE and ALTER TABLE ADD CONSTRAINT choose or check constraint
+    // names in the schema of their table. A new table is in the schema that
+    // the statement creates it in. The statement fails later for a table that
+    // does not exist.
+    let constraint_namespace = created_table(&pg_conn.conn, &parse_result)
+        .map(|(namespace, _)| namespace)
+        .or_else(|| {
+            let (schema, table) = turso_pg_parser::alter_table_add_table(&parse_result)?;
+            table_namespace(&pg_conn.conn, schema.as_deref(), &table)
+        });
+    // pg_constraint lists the constraints of the main database only.
+    let constraint_names = constraint_namespace
+        .as_ref()
+        .filter(|namespace| namespace.database_id() == turso_core::MAIN_DB_ID)
+        .map(|namespace| {
+            catalog::constraint_names(&pg_conn.conn.current_schema(), namespace.target.id)
+        })
+        .unwrap_or_default();
     let translator = PostgreSQLTranslator::new()
         .with_source_text(&sql)
         .with_type_resolver(move |schema, name, resolution| {
@@ -691,15 +704,18 @@ fn translate_statement<'a>(
         .with_type_modifier_check(crate::pg_type::check_written_modifiers)
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
-        .with_constraint_name_check(move |schema, table, name| {
-            constraint_name_use(
-                &conn_for_constraints,
-                &constraint_rows,
-                new_table_namespace.as_ref(),
-                schema,
-                table,
-                name,
-            )
+        .with_constraint_name_check(move |_, table, name| {
+            constraint_namespace
+                .as_ref()
+                .map_or_else(NameUse::default, |namespace| {
+                    constraint_name_use(
+                        &conn_for_constraints,
+                        namespace,
+                        &constraint_names,
+                        table,
+                        name,
+                    )
+                })
         })
         .with_repeated_unique_column_check();
     let translated = translator
@@ -2152,45 +2168,27 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
         })
 }
 
-/// What the schema of table `table` uses `name` for: the name of a relation, of
-/// a constraint, or of a constraint of `table` itself. PostgreSQL refuses a
-/// constraint name that ALTER TABLE ADD CONSTRAINT gives if the name is already
-/// in use. If the statement gives no name, PostgreSQL chooses a free name.
-/// CREATE TABLE chooses a free name too, in `new_table_namespace`, the schema
-/// that it creates its table in.
-/// `constraint_rows` keeps the rows of pg_constraint after the first read.
+/// What `namespace`, the schema of table `table`, uses `name` for: the name of
+/// a relation, of a constraint, or of a constraint of `table` itself.
+/// `constraint_names` has the names of the constraints of the schema.
+/// PostgreSQL refuses a constraint name that ALTER TABLE ADD CONSTRAINT gives
+/// if the name is already in use. If a statement gives no name, PostgreSQL
+/// chooses a free name.
 fn constraint_name_use(
     conn: &Arc<Connection>,
-    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
-    new_table_namespace: Option<&Qualifier>,
-    schema: Option<&str>,
+    namespace: &Qualifier,
+    constraint_names: &catalog::ConstraintNames,
     table: &str,
     name: &str,
 ) -> NameUse {
-    // The statement fails later for a table that does not exist.
-    let Some(namespace) = new_table_namespace
-        .cloned()
-        .or_else(|| table_namespace(conn, schema, table))
-    else {
-        return NameUse::default();
-    };
-    let relation = class_name_is_taken(conn, &namespace, name);
-    // pg_constraint lists the constraints of the main database only.
-    let (constraint, constraint_of_table) = if namespace.database_id() == turso_core::MAIN_DB_ID {
-        crate::catalog::pg_constraint_name_use(
-            conn,
-            constraint_rows,
-            namespace.target.id,
-            table,
-            name,
-        )
-    } else {
-        (false, false)
-    };
+    let tables = constraint_names.get(name);
+    let table_oid =
+        catalog::stored_relation_oid(&conn.current_schema(), namespace.target.id, table);
     NameUse {
-        relation,
-        constraint,
-        constraint_of_table,
+        relation: class_name_is_taken(conn, namespace, name),
+        constraint: tables.is_some(),
+        constraint_of_table: tables
+            .is_some_and(|tables| table_oid.is_some_and(|oid| tables.contains(&oid))),
     }
 }
 
