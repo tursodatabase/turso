@@ -83,6 +83,8 @@ SELECT 10 / 3.0;         -- 3.333... (real division)
 SELECT CAST(10 AS REAL) / 3;  -- 3.333...
 ```
 
+In the SQLite frontend, arithmetic that produces NaN returns `NULL`. For example, `1e999` is positive infinity, so `0 * 1e999` returns `NULL`. A filter such as `WHERE a = (0 * 1e999)` matches no rows. Use `a IS (0 * 1e999)` to match rows where `a` is NULL. These rules also apply to index lookups.
+
 ### Comparison Operators
 
 | Operator | Description | Example |
