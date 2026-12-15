@@ -2705,6 +2705,16 @@ pub enum Insn {
         source_reg: usize,
         dest: usize,
     },
+
+    /// Lock the row or index entry that `cursor_id` is on, for the transaction
+    /// of the cursor. In the MVCC journal mode, a conflicting write of another
+    /// transaction fails one of the two with `RowLockConflict` (see the
+    /// `mvcc::database::row_locks` module). Without MVCC, only one transaction
+    /// can write at a time, so the instruction does nothing.
+    LockRow {
+        cursor_id: CursorID,
+        mode: crate::mvcc::database::RowLockMode,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2968,6 +2978,7 @@ impl InsnVariants {
             InsnVariants::DialectArrayNext => execute::op_dialect_array_next,
             InsnVariants::DialectArrayPush => execute::op_dialect_array_push,
             InsnVariants::DialectArrayClose => execute::op_dialect_array_close,
+            InsnVariants::LockRow => execute::op_lock_row,
         }
     }
 }
