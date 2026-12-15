@@ -223,7 +223,7 @@ impl Dialect for TestDialect {
     fn resolve_sql_function(
         &self,
         _scope: &FunctionScope<'_>,
-        name: &str,
+        name: &turso_core::ast::FunctionName,
         argument_count: usize,
         _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
     ) -> Result<SqlFunctionLookup> {
@@ -239,7 +239,7 @@ impl Dialect for TestDialect {
         };
         let two = || Box::new(Expr::Literal(Literal::Numeric("2".to_string())));
         let call_again = |name: &str| Expr::FunctionCall {
-            name: Name::exact(name.to_string()),
+            name: Name::exact(name.to_string()).into(),
             distinctness: None,
             args: vec![parameter()],
             order_by: Vec::new(),
@@ -250,7 +250,13 @@ impl Dialect for TestDialect {
             },
             schema_expr: Default::default(),
         };
-        let body = match name.to_ascii_lowercase().as_str() {
+        let function = match name.namespace() {
+            None => name.name.as_str(),
+            // The namespace fns has test_twice under the name twice.
+            Some("fns") if name.name.as_str() == "twice" => "test_twice",
+            Some(_) => return Ok(SqlFunctionLookup::None),
+        };
+        let body = match function.to_ascii_lowercase().as_str() {
             // Reads its parameter once.
             "test_twice" => Expr::Binary(parameter(), Operator::Multiply, two()),
             // Reads its parameter twice.
@@ -262,7 +268,7 @@ impl Dialect for TestDialect {
                 parameter(),
                 Operator::Multiply,
                 Box::new(Expr::FunctionCall {
-                    name: Name::exact("random".to_string()),
+                    name: Name::exact("random".to_string()).into(),
                     distinctness: None,
                     args: Vec::new(),
                     order_by: Vec::new(),
@@ -277,7 +283,7 @@ impl Dialect for TestDialect {
             "test_forever" => call_again("test_forever"),
             // Calls an aggregate.
             "test_sum" => Expr::FunctionCall {
-                name: Name::exact("sum".to_string()),
+                name: Name::exact("sum".to_string()).into(),
                 distinctness: None,
                 args: vec![parameter()],
                 order_by: Vec::new(),
@@ -290,7 +296,7 @@ impl Dialect for TestDialect {
             },
             // 40 calls of abs, each one the argument of the one before it.
             "test_deep" => (0..40).fold(*parameter(), |inner, _| Expr::FunctionCall {
-                name: Name::exact("abs".to_string()),
+                name: Name::exact("abs".to_string()).into(),
                 distinctness: None,
                 args: vec![Box::new(inner)],
                 order_by: Vec::new(),
@@ -310,7 +316,7 @@ impl Dialect for TestDialect {
             _ => return Ok(SqlFunctionLookup::None),
         };
         Ok(SqlFunctionLookup::Found(SqlFunction {
-            qualified_name: name.to_string(),
+            qualified_name: name.clone(),
             return_type: turso_core::ast::Type {
                 name: "INTEGER".to_string(),
                 size: None,
@@ -1578,6 +1584,26 @@ fn call_of_an_sql_function_is_inlined() {
         query("SELECT test_square(test_square(2))"),
         vec![vec![Value::from_i64(16)]]
     );
+    // A call that names a namespace finds a function of that namespace
+    // only, and a call that names none finds no function of a namespace.
+    assert_eq!(
+        query("SELECT fns.twice(2), fns.twice(test_twice(2))"),
+        vec![vec![Value::from_i64(4), Value::from_i64(8)]]
+    );
+    for (sql, name) in [
+        ("SELECT fns.test_twice(2)", "fns.test_twice"),
+        ("SELECT other.twice(2)", "other.twice"),
+        ("SELECT twice(2)", "twice"),
+        ("SELECT main.abs(2)", "main.abs"),
+        ("SELECT fns.count(*) FROM t", "fns.count"),
+    ] {
+        let err = conn.prepare(sql).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("no such function: {name}")),
+            "{sql}: {err}"
+        );
+    }
     // The limits on inlining also end the look at an argument whose
     // functions call each other. Each level of test_fork doubles the calls.
     let err = conn
@@ -2646,7 +2672,7 @@ fn create_function_with_a_body_that_calls_an_aggregate_is_refused() {
             name: QualifiedName::single(Name::exact("total".to_string())),
             argument_count: 0,
             body: Box::new(Expr::FunctionCall {
-                name: Name::exact("sum".to_string()),
+                name: Name::exact("sum".to_string()).into(),
                 distinctness: None,
                 args: vec![Box::new(Expr::Literal(Literal::Numeric("1".to_string())))],
                 order_by: Vec::new(),

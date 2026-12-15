@@ -581,12 +581,12 @@ pub(crate) fn expr_contains_function(
                 within_group: _within_group,
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
-            } => catalog.resolve_function(name.as_str(), args.len())?,
+            } => catalog.resolve_function(name, args.len())?,
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
-            } => catalog.resolve_function(name.as_str(), 0)?,
+            } => catalog.resolve_function(name, 0)?,
             ast::Expr::TypedCall {
                 function,
                 args,
@@ -618,7 +618,7 @@ mod tests {
 
     fn call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
         ast::Expr::FunctionCall {
-            name: ast::Name::exact(name.to_string()),
+            name: ast::Name::exact(name.to_string()).into(),
             distinctness: None,
             args: args.into_iter().map(Box::new).collect(),
             order_by: vec![],
@@ -642,7 +642,7 @@ mod tests {
     fn label(expr: &ast::Expr) -> String {
         match expr {
             ast::Expr::Id(name) => name.as_str().to_string(),
-            ast::Expr::FunctionCall { name, .. } => format!("{}()", name.as_str()),
+            ast::Expr::FunctionCall { name, .. } => format!("{name}()"),
             ast::Expr::Binary(..) => "+".to_string(),
             other => unreachable!("{other:?}"),
         }

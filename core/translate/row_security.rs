@@ -857,20 +857,14 @@ fn prepare_policy_expr(
                 // definition at that time.
                 let inlines = resolver
                     .catalog
-                    .inline_function_call(
-                        name.as_str(),
-                        args,
-                        clauses,
-                        0,
-                        WrittenCall::ByStatement,
-                    )?
+                    .inline_function_call(name, args, clauses, 0, WrittenCall::ByStatement)?
                     .is_some();
                 if !inlines {
-                    check_policy_function(name.as_str(), args.len(), resolver)?;
+                    check_policy_function(name, args.len(), resolver)?;
                     // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
                     // CREATE POLICY succeeds and every later statement on the table fails.
                     validate_function_tail(
-                        name.as_str(),
+                        name,
                         args.len(),
                         filter_over,
                         !order_by.is_empty(),
@@ -883,7 +877,7 @@ fn prepare_policy_expr(
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
             } => {
-                check_policy_function(name.as_str(), 0, resolver)?;
+                check_policy_function(name, 0, resolver)?;
             }
             _ => {}
         }
@@ -908,7 +902,11 @@ fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
 
 /// A policy condition is checked on one row at a time, so it can only call
 /// scalar functions, as in PostgreSQL.
-fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> Result<()> {
+fn check_policy_function(
+    name: &ast::FunctionName,
+    arg_count: usize,
+    resolver: &Resolver,
+) -> Result<()> {
     match resolver.resolve_function(name, arg_count)? {
         None => bail_parse_error!("function {name} does not exist"),
         Some(func) if func.is_aggregate() => {

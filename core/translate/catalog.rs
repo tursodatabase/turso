@@ -263,12 +263,24 @@ impl<'a> CatalogContext<'a> {
         (scope.kind == "view").then(|| (scope.namespace, scope.object_name.clone()))
     }
 
+    /// The function of the dialect or of an extension that a call of `name`
+    /// with `arg_count` arguments calls.
     pub fn resolve_function(
+        &self,
+        name: &ast::FunctionName,
+        arg_count: usize,
+    ) -> Result<Option<Func>, LimboError> {
+        resolve_function(&*self.dialect, self.symbol_table, name, arg_count)
+    }
+
+    /// [CatalogContext::resolve_function] for a call that names function
+    /// `func_name` and no namespace.
+    pub fn resolve_unqualified_function(
         &self,
         func_name: &str,
         arg_count: usize,
     ) -> Result<Option<Func>, LimboError> {
-        resolve_function(&*self.dialect, self.symbol_table, func_name, arg_count)
+        resolve_unqualified_function(&*self.dialect, self.symbol_table, func_name, arg_count)
     }
 
     /// The function a typed call runs.
@@ -302,7 +314,7 @@ impl<'a> CatalogContext<'a> {
     /// 0 and checks the whole expression with [check_inlined_depth].
     pub(crate) fn inline_function_call(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         args: &[Box<ast::Expr>],
         clauses: AggregateClauses,
         depth: usize,
@@ -335,7 +347,7 @@ impl<'a> CatalogContext<'a> {
     fn inline_function_calls_in(
         &self,
         expr: &mut ast::Expr,
-        called: &str,
+        called: &ast::FunctionName,
         depth: usize,
         added: &mut usize,
     ) -> Result<()> {
@@ -364,7 +376,7 @@ impl<'a> CatalogContext<'a> {
             // stored definition, such as a default.
             let usage_role = self.usage_role.get();
             if let Some(inlined) = self.inline_one_function_call(
-                name.as_str(),
+                name,
                 args,
                 clauses,
                 (called, depth, usage_role),
@@ -396,10 +408,10 @@ impl<'a> CatalogContext<'a> {
     /// call needs USAGE of `usage_role` on the namespace of its name.
     fn inline_one_function_call(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         args: &[Box<ast::Expr>],
         clauses: AggregateClauses,
-        (called, depth, usage_role): (&str, usize, Option<RoleId>),
+        (called, depth, usage_role): (&ast::FunctionName, usize, Option<RoleId>),
         added: &mut usize,
     ) -> Result<Option<ast::Expr>> {
         // The sort terms of WITHIN GROUP are arguments of the function too:
@@ -453,10 +465,10 @@ impl<'a> CatalogContext<'a> {
     /// function `called`.
     fn arguments_for_parameters<'e>(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         args: &'e [Box<ast::Expr>],
         uses: &[usize],
-        called: &str,
+        called: &ast::FunctionName,
         added: &mut usize,
         copy: &mut dyn FnMut(&'e ast::Expr, &mut usize) -> Result<Cow<'e, ast::Expr>>,
     ) -> Result<Vec<Cow<'e, ast::Expr>>> {
@@ -540,7 +552,7 @@ impl<'a> CatalogContext<'a> {
     /// it is defined now, and would not match a later definition of it.
     pub(crate) fn refuse_sql_function_call(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
         place: &str,
     ) -> Result<()> {
@@ -557,7 +569,7 @@ impl<'a> CatalogContext<'a> {
     /// extension function, or no function at all.
     pub(crate) fn resolve_sql_function(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
     ) -> Result<Option<crate::dialect::SqlFunction>> {
         self.resolve_sql_function_as(name, argument_count, None)
@@ -567,7 +579,7 @@ impl<'a> CatalogContext<'a> {
     /// of `usage_role` on the namespace that qualifies `name`.
     pub(crate) fn resolve_sql_function_as(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
         usage_role: Option<RoleId>,
     ) -> Result<Option<crate::dialect::SqlFunction>> {
@@ -587,7 +599,7 @@ impl<'a> CatalogContext<'a> {
     /// call.
     pub(crate) fn find_sql_function(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
         written: WrittenCall,
     ) -> Result<SqlFunctionLookup> {
@@ -607,7 +619,7 @@ impl<'a> CatalogContext<'a> {
     /// expressions that the bodies of the calls in `args` added.
     pub(crate) fn choose_sql_function(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         args: &[Box<ast::Expr>],
         clauses: AggregateClauses,
         argument_types: &dyn Fn() -> Vec<crate::dialect::OperandType>,
@@ -640,17 +652,20 @@ impl<'a> CatalogContext<'a> {
 
     fn look_up_sql_function(
         &self,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
         argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
         usage_role: Option<RoleId>,
     ) -> Result<SqlFunctionLookup> {
         // A name with the wrong number of arguments for a built-in function
-        // is still that function's name.
-        if !matches!(
-            self.dialect.resolve_function(name, argument_count),
-            Ok(None)
-        ) {
+        // is still that function's name. A name with a namespace is never
+        // the name of a built-in function.
+        if name.unqualified().is_some_and(|name| {
+            !matches!(
+                self.dialect.resolve_function(name, argument_count),
+                Ok(None)
+            )
+        }) {
             return Ok(SqlFunctionLookup::None);
         }
         let lookup = self.dialect.resolve_sql_function(
@@ -1152,7 +1167,7 @@ impl AggregateClauses {
     /// Fails when the call of scalar function `name` has one of the clauses.
     /// ORDER BY, OVER and FILTER are reported as on a call of a built-in
     /// scalar function.
-    fn check_scalar_function(self, name: &str) -> Result<()> {
+    fn check_scalar_function(self, name: &ast::FunctionName) -> Result<()> {
         let clause = if self.distinct {
             Some(AggregateClause::Distinct)
         } else if self.within_group > 0 {
@@ -1212,7 +1227,7 @@ fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
 /// one value for the rows of the query that has the call. `dialect` and
 /// `symbol_table` find the functions, as for a statement.
 pub(crate) fn check_sql_function_body(
-    name: &str,
+    name: &ast::FunctionName,
     body: &ast::Expr,
     dialect: &dyn crate::dialect::Dialect,
     symbol_table: &SymbolTable,
@@ -1239,8 +1254,8 @@ pub(crate) fn check_sql_function_body(
                 AggregateClauses::new(distinctness, order_by, within_group, filter_over).any();
             // A name that is not found is an error of the statement that
             // calls the function.
-            let is_aggregate = resolve_function(dialect, symbol_table, name.as_str(), args.len())
-                .is_ok_and(|func| {
+            let is_aggregate =
+                resolve_function(dialect, symbol_table, name, args.len()).is_ok_and(|func| {
                     func.is_some_and(|func| func.is_aggregate() || matches!(func, Func::Window(_)))
                 });
             if has_clause || is_aggregate {
@@ -1257,10 +1272,28 @@ pub(crate) fn check_sql_function_body(
     Ok(())
 }
 
-/// The function that a statement names `name` and calls with `arg_count`
-/// arguments. The dialect owns the function name surface of user SQL;
-/// extension functions resolve after it.
+/// The function of the dialect or of an extension that a statement names
+/// `name` and calls with `arg_count` arguments.
 fn resolve_function(
+    dialect: &dyn crate::dialect::Dialect,
+    symbol_table: &SymbolTable,
+    name: &ast::FunctionName,
+    arg_count: usize,
+) -> Result<Option<Func>, LimboError> {
+    match name.unqualified() {
+        Some(name) => resolve_unqualified_function(dialect, symbol_table, name, arg_count),
+        // A function of a namespace is not one of the dialect's own
+        // functions, which have names without a namespace.
+        None => Ok(symbol_table
+            .resolve_call(name, arg_count)
+            .map(Func::External)),
+    }
+}
+
+/// [resolve_function] for a call that names function `name` and no
+/// namespace. The dialect owns the function name surface of user SQL;
+/// extension functions resolve after it.
+fn resolve_unqualified_function(
     dialect: &dyn crate::dialect::Dialect,
     symbol_table: &SymbolTable,
     name: &str,
@@ -1276,7 +1309,11 @@ fn resolve_function(
 
 /// Adds `count` to `added`, the expressions that inlining has added for a
 /// call of function `called`, and fails when they are too many.
-fn count_added_expressions(added: &mut usize, count: usize, called: &str) -> Result<()> {
+fn count_added_expressions(
+    added: &mut usize,
+    count: usize,
+    called: &ast::FunctionName,
+) -> Result<()> {
     *added = added.saturating_add(count);
     if *added > MAX_INLINED_EXPRESSIONS {
         return Err(LimboError::NotSupported(format!(

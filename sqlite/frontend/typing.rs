@@ -86,7 +86,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             rhs,
             ..
         } => function_type(
-            &ast::Name::exact(String::from("regexp")),
+            &ast::Name::exact(String::from("regexp")).into(),
             &[rhs.clone(), lhs.clone()],
             typer,
         ),
@@ -198,8 +198,8 @@ fn binary_type(
     }
 }
 
-fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -> ExprType {
-    let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
+fn function_type(name: &ast::FunctionName, args: &[Box<ast::Expr>], typer: &ExprTyper) -> ExprType {
+    let Ok(Some(func)) = typer.resolve_call(name, args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };
     match func {

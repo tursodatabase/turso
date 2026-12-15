@@ -76,10 +76,11 @@ pub struct FunctionScope<'a> {
 /// the parameters, so the optimizer sees what the function computes.
 pub struct SqlFunction {
     /// A name that finds this function with any search path, such as
-    /// `public.f`. An expression stored in the schema calls the function
-    /// by this name, so the expression keeps its function when the search
-    /// path changes.
-    pub qualified_name: String,
+    /// `public.f`: it names the namespace of the function. An expression
+    /// stored in the schema calls the function by this name, so the
+    /// expression keeps its function when the search path changes, as the
+    /// name of a table does that a view stores.
+    pub qualified_name: ast::FunctionName,
     /// The type of the value that a call returns. A call that the engine
     /// has not compiled the body in place of yet, such as one in a column
     /// default that is checked against its column, has this type.
@@ -376,13 +377,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// The SQL function that a call of `name` with `argument_count`
     /// arguments calls. A dialect uses it for functions that users define
     /// with an SQL expression. Consulted for a name that
-    /// [`Dialect::resolve_function`] does not resolve, before extension
-    /// functions. `argument_types` gives the types of the arguments once
-    /// they are bound, and is None before that.
+    /// [`Dialect::resolve_function`] does not resolve and for a name with a
+    /// namespace, before extension functions. `argument_types` gives the
+    /// types of the arguments once they are bound, and is None before that.
     fn resolve_sql_function(
         &self,
         scope: &FunctionScope<'_>,
-        name: &str,
+        name: &ast::FunctionName,
         argument_count: usize,
         argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
     ) -> Result<SqlFunctionLookup>;

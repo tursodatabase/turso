@@ -70,7 +70,7 @@ impl Dialect for SqliteDialect {
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
+        _name: &turso_core::ast::FunctionName,
         _argument_count: usize,
         _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
     ) -> turso_core::Result<turso_core::SqlFunctionLookup> {

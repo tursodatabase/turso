@@ -573,7 +573,7 @@ fn can_return_json_subtype(expr: &ast::Expr) -> bool {
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
             } => matches!(
-                crate::function::Func::resolve_function(name.as_str(), args.len()),
+                crate::function::Func::resolve_call(name, args.len()),
                 Ok(Some(crate::function::Func::Json(_)))
             ),
             ast::Expr::Binary(_, ast::Operator::ArrowRight, _) => true,

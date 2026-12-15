@@ -382,7 +382,7 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
                 schema_expr: _,
             },
         ) => {
-            if !name1.as_str().eq_ignore_ascii_case(name2.as_str()) {
+            if !name1.is_same_function(name2) {
                 return None;
             }
             if distinct1.is_some() || distinct2.is_some() {
@@ -444,7 +444,7 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
 pub fn count_fts_column_args(expr: &Expr) -> usize {
     match expr {
         Expr::FunctionCall { name, args, .. } => {
-            let name_lower = name.as_str().to_lowercase();
+            let name_lower = name.unqualified().unwrap_or_default().to_lowercase();
             match name_lower.as_str() {
                 "fts_match" | "fts_score" => args.len().saturating_sub(1),
                 "fts_highlight" => args.len().saturating_sub(3),
@@ -498,10 +498,7 @@ pub fn try_capture_parameters_column_agnostic(
         return try_capture_parameters(pattern, query);
     };
     // Function names must match
-    if !pattern_name
-        .as_str()
-        .eq_ignore_ascii_case(query_name.as_str())
-    {
+    if !pattern_name.is_same_function(query_name) {
         return None;
     }
 
@@ -716,7 +713,7 @@ fn exprs_match(
                                 && exprs_match(&c1.expr, &c2.expr, operands_can_swap, self_table)
                         })
                 };
-            name1.as_str().eq_ignore_ascii_case(name2.as_str())
+            name1.is_same_function(name2)
                 && distinct1 == distinct2
                 && args1.len() == args2.len()
                 && args1
@@ -740,7 +737,7 @@ fn exprs_match(
                 schema_expr: _,
             },
         ) => {
-            name1.as_str().eq_ignore_ascii_case(name2.as_str())
+            name1.is_same_function(name2)
                 && options_match(&filter1.filter_clause, &filter2.filter_clause)
                 && filter1.over_clause == filter2.over_clause
         }
@@ -2470,7 +2467,7 @@ pub fn validate_select_for_views(
                 // SQLite gives this message for each function. The error
                 // has its own kind when the function is not an aggregate.
                 return match crate::translate::expr::validate_function_tail(
-                    name.as_str(),
+                    name,
                     args.len(),
                     filter_over,
                     true,
@@ -2478,8 +2475,7 @@ pub fn validate_select_for_views(
                 ) {
                     Err(err @ LimboError::InvalidFunctionType { .. }) => Err(err),
                     _ => Err(LimboError::ParseError(format!(
-                        "ORDER BY may not be used with non-aggregate {}()",
-                        name.as_str()
+                        "ORDER BY may not be used with non-aggregate {name}()"
                     ))),
                 };
             }
@@ -2755,7 +2751,7 @@ pub mod tests {
     #[test]
     fn test_expressions_equivalent_case_insensitive_functioncalls() {
         let func1 = Expr::FunctionCall {
-            name: Name::exact("SUM".to_string()),
+            name: Name::exact("SUM".to_string()).into(),
             distinctness: None,
             args: vec![Expr::Id(Name::exact("x".to_string())).into()],
             order_by: vec![],
@@ -2767,7 +2763,7 @@ pub mod tests {
             schema_expr: Default::default(),
         };
         let func2 = Expr::FunctionCall {
-            name: Name::exact("sum".to_string()),
+            name: Name::exact("sum".to_string()).into(),
             distinctness: None,
             args: vec![Expr::Id(Name::exact("x".to_string())).into()],
             order_by: vec![],
@@ -2781,7 +2777,7 @@ pub mod tests {
         assert!(exprs_are_equivalent(&func1, &func2));
 
         let func3 = Expr::FunctionCall {
-            name: Name::exact("SUM".to_string()),
+            name: Name::exact("SUM".to_string()).into(),
             distinctness: Some(ast::Distinctness::Distinct),
             args: vec![Expr::Id(Name::exact("x".to_string())).into()],
             order_by: vec![],
@@ -2798,7 +2794,7 @@ pub mod tests {
     #[test]
     fn test_expressions_equivalent_identical_fn_with_distinct() {
         let sum = Expr::FunctionCall {
-            name: Name::exact("SUM".to_string()),
+            name: Name::exact("SUM".to_string()).into(),
             distinctness: None,
             args: vec![Expr::Id(Name::exact("x".to_string())).into()],
             order_by: vec![],
@@ -2810,7 +2806,7 @@ pub mod tests {
             schema_expr: Default::default(),
         };
         let sum_distinct = Expr::FunctionCall {
-            name: Name::exact("SUM".to_string()),
+            name: Name::exact("SUM".to_string()).into(),
             distinctness: Some(ast::Distinctness::Distinct),
             args: vec![Expr::Id(Name::exact("x".to_string())).into()],
             order_by: vec![],
@@ -2982,7 +2978,7 @@ pub mod tests {
                 Expr::Binary(b(col(2)), Add, b(col(1))),
                 Expr::Parenthesized(vec![b(col(1))]),
                 Expr::FunctionCall {
-                    name: Name::exact("lower".to_string()),
+                    name: Name::exact("lower".to_string()).into(),
                     distinctness: None,
                     args: vec![b(col(1))],
                     order_by: vec![],

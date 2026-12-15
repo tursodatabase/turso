@@ -392,7 +392,7 @@ fn select_ast(
 
 fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     ast::Expr::FunctionCall {
-        name: ast::Name::exact(name.to_string()),
+        name: ast::Name::exact(name.to_string()).into(),
         distinctness: None,
         args: args.into_iter().map(Box::new).collect(),
         order_by: Vec::new(),

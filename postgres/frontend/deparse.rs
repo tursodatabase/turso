@@ -276,7 +276,10 @@ pub(crate) fn relations_referenced(conn: &Connection, expr: &ast::Expr) -> Vec<i
     turso_core::walk_expr(expr, &mut |expr| {
         match expr {
             ast::Expr::FunctionCall { name, args, .. } => {
-                if let Some(row) = regclass_function(name.as_str(), args.len()) {
+                let row = name
+                    .unqualified()
+                    .and_then(|name| regclass_function(name, args.len()));
+                if let Some(row) = row {
                     for (arg, &parameter) in args.iter().zip(row.proargtypes) {
                         if parameter == REGCLASS_OID {
                             oids.extend(regclass_argument(conn, arg));
@@ -482,7 +485,7 @@ impl Printer<'_> {
                 && filter_over.filter_clause.is_none()
                 && filter_over.over_clause.is_none() =>
             {
-                self.function_call(name.as_str(), args)
+                self.function_call(name, args)
             }
             ast::Expr::Subquery(select) => self.scalar_subquery(select),
             ast::Expr::Collate(operand, collation) => self.collate(operand, collation),
@@ -718,15 +721,30 @@ impl Printer<'_> {
         ))
     }
 
-    /// A function that a user defined, or one of the functions whose
-    /// argument types this module knows. PostgreSQL casts the arguments of
-    /// other functions to their parameter types, which are not known here.
-    fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Option<Printed> {
-        if let Some(function) = regclass_function(name, args.len()) {
-            return self.regclass_call(function, args);
-        }
+    /// A function that a user defined, a function of a schema that tursopg
+    /// has built in, or one of the functions whose argument types this module
+    /// knows. PostgreSQL casts the arguments of other functions to their
+    /// parameter types, which are not known here.
+    fn function_call(&self, name: &ast::FunctionName, args: &[Box<ast::Expr>]) -> Option<Printed> {
         if let Some(function) = crate::sql_functions::printed_call(self.conn, name, args.len()) {
             return self.sql_function_call(&function, args);
+        }
+        let Some(name) = name.unqualified() else {
+            // A function of a schema that tursopg has built in, such as
+            // auth.uid(). A call without arguments has no argument to cast.
+            return args.is_empty().then(|| {
+                Printed::new(
+                    format!(
+                        "{}.{}()",
+                        quote_identifier(name.namespace().expect("the name has a schema")),
+                        quote_identifier(name.name.as_str())
+                    ),
+                    PgType::Other,
+                )
+            });
+        };
+        if let Some(function) = regclass_function(name, args.len()) {
+            return self.regclass_call(function, args);
         }
         let args = args
             .iter()

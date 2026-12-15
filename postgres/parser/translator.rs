@@ -82,7 +82,9 @@ pub struct SerialSequence {
 type RelationNameCheck = Box<dyn Fn(&str, &str) -> bool>;
 
 /// Whether a function name, called with no arguments, resolves to a function
-/// that is neither an aggregate nor a window function.
+/// that is neither an aggregate nor a window function. The name of a
+/// function of a schema is `schema.function`, which is the name that the
+/// frontend has such a function under.
 type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// Says whether the type with this name takes no modifier: its `typmodin` in
@@ -497,7 +499,7 @@ impl PostgreSQLTranslator {
             .map(|pair| {
                 let column = format!("'{}'", pair[0].replace('\'', "''"));
                 let call = ast::Expr::FunctionCall {
-                    name: exact_name(TEST_ASSIGN_FUNCTION),
+                    name: exact_name(TEST_ASSIGN_FUNCTION).into(),
                     distinctness: None,
                     args: vec![
                         Box::new(ast::Expr::Literal(ast::Literal::String(column))),
@@ -633,7 +635,7 @@ impl PostgreSQLTranslator {
             order_by: vec![],
             limit: Some(ast::Limit {
                 expr: Box::new(ast::Expr::FunctionCall {
-                    name: exact_name("pg_lock_access_share"),
+                    name: exact_name("pg_lock_access_share").into(),
                     distinctness: None,
                     args: vec![],
                     order_by: vec![],
@@ -1303,7 +1305,7 @@ impl PostgreSQLTranslator {
             options,
         });
         ast::Expr::FunctionCall {
-            name: exact_name("nextval"),
+            name: exact_name("nextval").into(),
             distinctness: None,
             args: vec![Box::new(ast::Expr::Literal(ast::Literal::String(format!(
                 "'{}'",
@@ -3137,7 +3139,10 @@ impl PostgreSQLTranslator {
             else {
                 continue;
             };
-            let name = function_name(&call.funcname)?;
+            // A set-returning function is a function of the catalog.
+            let (None, name) = function_name(&call.funcname)? else {
+                continue;
+            };
             if let Some(function) = self.set_returning_function(&name, call.args.len())? {
                 calls.push((position, target, call, function));
             }
@@ -3463,7 +3468,7 @@ impl PostgreSQLTranslator {
         // A function that a user defines returns one value, so none can be
         // in the FROM clause, and the functions of tursopg are in no schema.
         object_name(&func_call.funcname, is_pg_catalog, "function")?;
-        let func_name = function_name(&func_call.funcname)?;
+        let (_, func_name) = function_name(&func_call.funcname)?;
         self.note_catalog_qualified_call(func_call);
         let func_name = func_name.as_str();
         if func_call.func_variadic
@@ -3522,7 +3527,7 @@ impl PostgreSQLTranslator {
                 .map_or(func_name, |range_alias| range_alias.aliasname.as_str());
             let names = range_function_column_names(range_func, vec![result_name.to_string()])?;
             let call = ast::Expr::FunctionCall {
-                name: exact_name(func_name),
+                name: exact_name(func_name).into(),
                 distinctness: None,
                 args: vec![],
                 order_by: vec![],
@@ -4525,7 +4530,7 @@ impl PostgreSQLTranslator {
             .map(|a| Ok(Box::new(self.translate_expr(a)?)))
             .collect::<Result<Vec<_>, ParseError>>()?;
         Ok(ast::Expr::FunctionCall {
-            name: exact_name("COALESCE"),
+            name: exact_name("COALESCE").into(),
             distinctness: None,
             args,
             order_by: vec![],
@@ -4556,7 +4561,7 @@ impl PostgreSQLTranslator {
             .map(|a| Ok(Box::new(self.translate_expr(a)?)))
             .collect::<Result<Vec<_>, ParseError>>()?;
         Ok(ast::Expr::FunctionCall {
-            name: exact_name(func_name),
+            name: exact_name(func_name).into(),
             distinctness: None,
             args,
             order_by: vec![],
@@ -4646,7 +4651,7 @@ impl PostgreSQLTranslator {
             // The bare keywords route through the frontend scalars so both
             // syntaxes share one implementation and agree with pg_catalog.
             Ok(SqlValueFunctionOp::SvfopCurrentSchema) => Ok(ast::Expr::FunctionCall {
-                name: exact_name("current_schema"),
+                name: exact_name("current_schema").into(),
                 distinctness: None,
                 args: vec![],
                 order_by: vec![],
@@ -4658,7 +4663,7 @@ impl PostgreSQLTranslator {
                 schema_expr: Default::default(),
             }),
             Ok(SqlValueFunctionOp::SvfopCurrentCatalog) => Ok(ast::Expr::FunctionCall {
-                name: exact_name("current_database"),
+                name: exact_name("current_database").into(),
                 distinctness: None,
                 args: vec![],
                 order_by: vec![],
@@ -4689,7 +4694,7 @@ impl PostgreSQLTranslator {
             .map(|e| Ok(Box::new(self.translate_expr(e)?)))
             .collect::<Result<Vec<_>, ParseError>>()?;
         Ok(ast::Expr::FunctionCall {
-            name: exact_name("array"),
+            name: exact_name("array").into(),
             distinctness: None,
             args,
             order_by: vec![],
@@ -4762,7 +4767,7 @@ impl PostgreSQLTranslator {
                         }
                         after_slice = true;
                         expr = ast::Expr::FunctionCall {
-                            name: exact_name("array_slice"),
+                            name: exact_name("array_slice").into(),
                             distinctness: None,
                             args: vec![Box::new(expr), Box::new(start_expr), Box::new(end_expr)],
                             order_by: vec![],
@@ -4781,7 +4786,7 @@ impl PostgreSQLTranslator {
                         })?;
                         let index_expr = self.translate_expr(index_node)?;
                         expr = ast::Expr::FunctionCall {
-                            name: exact_name("array_element"),
+                            name: exact_name("array_element").into(),
                             distinctness: None,
                             args: vec![Box::new(expr), Box::new(index_expr)],
                             order_by: vec![],
@@ -4983,7 +4988,7 @@ impl PostgreSQLTranslator {
                     args.push(Box::new(self.translate_expr(rexpr)?));
                 }
                 Ok(ast::Expr::FunctionCall {
-                    name: exact_name("NULLIF"),
+                    name: exact_name("NULLIF").into(),
                     distinctness: None,
                     args,
                     order_by: vec![],
@@ -5270,7 +5275,7 @@ impl PostgreSQLTranslator {
                     _ => unreachable!(),
                 };
                 return Ok(ast::Expr::FunctionCall {
-                    name: exact_name(func_name),
+                    name: exact_name(func_name).into(),
                     distinctness: None,
                     args,
                     order_by: vec![],
@@ -5424,7 +5429,7 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::Expr, ParseError> {
         let array = self.translate_expr(rhs_node)?;
         let call = ast::Expr::FunctionCall {
-            name: exact_name("array_contains"),
+            name: exact_name("array_contains").into(),
             distinctness: None,
             args: vec![Box::new(array), Box::new(lhs)],
             order_by: vec![],
@@ -5485,7 +5490,7 @@ impl PostgreSQLTranslator {
         // character.
         let rhs = self.translate_operand(rexpr)?;
         if self.translating_index.get()
-            && matches!(&rhs, ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("like_escape"))
+            && matches!(&rhs, ast::Expr::FunctionCall { name, .. } if name.is_named("like_escape"))
         {
             return Err(ParseError::sqlstate(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -5620,8 +5625,11 @@ impl PostgreSQLTranslator {
         &self,
         func_call: &pg_query::protobuf::FuncCall,
     ) -> Result<ast::Expr, ParseError> {
-        let func_name = function_name(&func_call.funcname)?;
+        let (schema, func_name) = function_name(&func_call.funcname)?;
         self.note_catalog_qualified_call(func_call);
+        if let Some(schema) = schema {
+            return self.translate_schema_function_call(schema, func_name, func_call);
+        }
         if self
             .is_internal_function
             .as_ref()
@@ -5684,34 +5692,12 @@ impl PostgreSQLTranslator {
                 "could not determine polymorphic type because input has type unknown",
             ));
         }
-        if func_call.func_variadic {
-            return Err(ParseError::not_supported("a VARIADIC function argument")
-                .with_hint("Pass the array elements as separate arguments."));
-        }
-
-        // Translate FILTER clause
-        let filter_clause = if let Some(ref filter) = func_call.agg_filter {
-            Some(Box::new(self.translate_expr(filter)?))
-        } else {
-            None
-        };
-
-        // Translate OVER clause (window function)
-        let over_clause = if let Some(ref window_def) = func_call.over {
-            Some(Box::new(self.translate_window_def(window_def)?))
-        } else {
-            None
-        };
-
-        let filter_over = ast::FunctionTail {
-            filter_clause,
-            over_clause,
-        };
+        let filter_over = self.translate_function_tail(func_call)?;
 
         // COUNT(*) and similar aggregate star calls
         if func_call.agg_star {
             return Ok(ast::Expr::FunctionCallStar {
-                name: exact_name(func_name),
+                name: exact_name(func_name).into(),
                 filter_over,
                 schema_expr: Default::default(),
             });
@@ -5834,19 +5820,7 @@ impl PostgreSQLTranslator {
             }
         }
 
-        let translated_order = self.translate_order_by(&func_call.agg_order)?;
-        let (order_by, within_group) = if func_call.agg_within_group {
-            let within_group = translated_order
-                .into_iter()
-                .map(|column| ast::SortedColumn {
-                    nulls: None,
-                    ..column
-                })
-                .collect();
-            (vec![], within_group)
-        } else {
-            (translated_order, vec![])
-        };
+        let (order_by, within_group) = self.translate_aggregate_order(func_call)?;
 
         let args = if func_call.agg_within_group
             && ["percentile_cont", "percentile_disc"]
@@ -5873,13 +5847,106 @@ impl PostgreSQLTranslator {
         };
 
         Ok(ast::Expr::FunctionCall {
-            name: exact_name(func_name),
+            name: exact_name(func_name).into(),
             distinctness,
             args,
             order_by,
             within_group,
             filter_over,
             schema_expr: Default::default(),
+        })
+    }
+
+    /// Translates a call of function `name` of schema `schema`, which is not
+    /// the catalog. The translator knows the functions of PostgreSQL itself
+    /// by their names. It knows nothing about this function, so it translates
+    /// the call as it is written.
+    fn translate_schema_function_call(
+        &self,
+        schema: String,
+        name: String,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<ast::Expr, ParseError> {
+        // The frontend has a function of a schema under the name
+        // `schema.function`.
+        if func_call.agg_star
+            && self
+                .is_scalar_function
+                .as_ref()
+                .is_some_and(|is_scalar| is_scalar(&format!("{schema}.{name}")))
+        {
+            return Err(star_argument_error(&func_call.funcname));
+        }
+        let name = ast::FunctionName::in_namespace(exact_name(schema), exact_name(name));
+        let filter_over = self.translate_function_tail(func_call)?;
+        if func_call.agg_star {
+            return Ok(ast::Expr::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: Default::default(),
+            });
+        }
+        let args = func_call
+            .args
+            .iter()
+            .map(|arg| Ok(Box::new(self.translate_expr(arg)?)))
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        let (order_by, within_group) = self.translate_aggregate_order(func_call)?;
+        Ok(ast::Expr::FunctionCall {
+            name,
+            distinctness: func_call
+                .agg_distinct
+                .then_some(ast::Distinctness::Distinct),
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            schema_expr: Default::default(),
+        })
+    }
+
+    /// The FILTER and OVER clauses of `func_call`.
+    fn translate_function_tail(
+        &self,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<ast::FunctionTail, ParseError> {
+        if func_call.func_variadic {
+            return Err(ParseError::not_supported("a VARIADIC function argument")
+                .with_hint("Pass the array elements as separate arguments."));
+        }
+        let filter_clause = match &func_call.agg_filter {
+            Some(filter) => Some(Box::new(self.translate_expr(filter)?)),
+            None => None,
+        };
+        // A window function has an OVER clause.
+        let over_clause = match &func_call.over {
+            Some(window_def) => Some(Box::new(self.translate_window_def(window_def)?)),
+            None => None,
+        };
+        Ok(ast::FunctionTail {
+            filter_clause,
+            over_clause,
+        })
+    }
+
+    /// The ORDER BY of the arguments of `func_call` and its WITHIN GROUP
+    /// (ORDER BY ...). A call has at most one of them.
+    fn translate_aggregate_order(
+        &self,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<(Vec<ast::SortedColumn>, Vec<ast::SortedColumn>), ParseError> {
+        let translated_order = self.translate_order_by(&func_call.agg_order)?;
+        Ok(if func_call.agg_within_group {
+            let within_group = translated_order
+                .into_iter()
+                .map(|column| ast::SortedColumn {
+                    nulls: None,
+                    ..column
+                })
+                .collect();
+            (vec![], within_group)
+        } else {
+            (translated_order, vec![])
         })
     }
 
@@ -6294,7 +6361,7 @@ impl PostgreSQLTranslator {
         let table = exact_name(table_name);
         let column = exact_name("_turso_array_value");
         let call = |name: &str, args: Vec<Box<ast::Expr>>| ast::Expr::FunctionCall {
-            name: exact_name(name),
+            name: exact_name(name).into(),
             distinctness: None,
             args,
             order_by: vec![],
@@ -7430,7 +7497,7 @@ fn bigint(expr: ast::Expr) -> ast::Expr {
 /// The number of a row of a function in FROM, counted from 1 for each call of the function.
 fn row_number() -> ast::Expr {
     bigint(ast::Expr::FunctionCall {
-        name: exact_name("row_number"),
+        name: exact_name("row_number").into(),
         distinctness: None,
         args: vec![],
         order_by: vec![],
@@ -9033,7 +9100,7 @@ impl PostgreSQLTranslator {
 #[allow(clippy::vec_box)]
 fn json_type(args: Vec<Box<ast::Expr>>) -> ast::Expr {
     ast::Expr::FunctionCall {
-        name: exact_name("json_type"),
+        name: exact_name("json_type").into(),
         distinctness: None,
         args,
         order_by: vec![],
@@ -9067,7 +9134,7 @@ fn json_type_or_raise(
     let expected_type = string(expected_type);
     ast::Expr::Case {
         base: Some(Box::new(ast::Expr::FunctionCall {
-            name: exact_name("coalesce"),
+            name: exact_name("coalesce").into(),
             distinctness: None,
             args: vec![Box::new(json_type), expected_type.clone()],
             order_by: vec![],
@@ -11696,28 +11763,13 @@ pub fn try_extract_create_function(
         [schema, name] => (Some(schema.clone()), name.clone()),
         names => unreachable!("check_create_function rejects the function name {names:?}"),
     };
-    // A call names a function of a schema by the schema and the function in
-    // one name, so a dot in either would read as another schema and
-    // function. Function names are looked up without regard to case. The
-    // schema of a function is looked up by its name as written, where the
-    // schema of a table is found without regard to case, so a schema name
-    // with an uppercase letter would not be found.
-    if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
-        || schema
-            .as_deref()
-            .is_some_and(|schema| schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR))
-    {
+    // The engine matches the names of functions without regard to case, and
+    // PostgreSQL matches them exactly. So a function with an uppercase
+    // letter in its name would also be found by a call that PostgreSQL
+    // finds no function for.
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(ParseError::not_supported(
-            "a dot in the function or schema name of CREATE FUNCTION",
-        ));
-    }
-    if schema
-        .iter()
-        .chain([&name])
-        .any(|name| name.bytes().any(|b| b.is_ascii_uppercase()))
-    {
-        return Err(ParseError::not_supported(
-            "an uppercase letter in the function or schema name of CREATE FUNCTION",
+            "an uppercase letter in the function name of CREATE FUNCTION",
         ));
     }
     let definition = sql_function_definition(create)?;
@@ -12115,7 +12167,7 @@ fn deparse_default_expr(node: &pg_query::protobuf::Node) -> Option<String> {
 
 fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     ast::Expr::FunctionCall {
-        name: exact_name(name),
+        name: exact_name(name).into(),
         distinctness: None,
         args: args.into_iter().map(Box::new).collect(),
         order_by: vec![],
@@ -12879,27 +12931,19 @@ fn no_such_function(name: &str) -> ParseError {
     )
 }
 
-/// The name of a function call, in the FROM clause or in an expression. A
-/// function of a schema other than the catalog is one that a user defined,
-/// and is named `schema.function`, which is how the frontend looks it up.
-fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseError> {
+/// The schema and the name of the function that a call names, in the FROM
+/// clause or in an expression. The schema is None for a call that names no
+/// schema or the catalog. A function of another schema is one that a user
+/// defined, or one that the frontend has in that schema.
+fn function_name(
+    names: &[pg_query::protobuf::Node],
+) -> Result<(Option<String>, String), ParseError> {
     if let [schema, name] = extract_key_columns(names)?.as_slice() {
         if !is_pg_catalog(schema) {
-            let qualified_name = qualified_function_name(schema, name);
-            // CREATE FUNCTION refuses a name with a dot, which would read
-            // as another schema and function.
-            if schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
-                || name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
-            {
-                return Err(no_such_function(&qualified_name));
-            }
-            return Ok(qualified_name);
+            return Ok((Some(schema.clone()), name.clone()));
         }
     }
     let name = object_name(names, is_pg_catalog, "function")?;
-    if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR) {
-        return Err(no_such_function(&name));
-    }
     // libpg_query lowercases unquoted names, so an uppercase letter means the
     // name was quoted. PostgreSQL matches function names exactly and every
     // function tursopg provides has a lowercase name, so a quoted name like
@@ -12908,30 +12952,9 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     if name.bytes().any(|b| b.is_ascii_uppercase())
         || FUNCTIONS_USER_SQL_CANNOT_CALL.contains(&name.as_str())
     {
-        return Err(ParseError::sqlstate(
-            SQLSTATE_UNDEFINED_FUNCTION,
-            format!("no such function: {name}"),
-        ));
+        return Err(no_such_function(&name));
     }
-    Ok(name)
-}
-
-const QUALIFIED_FUNCTION_NAME_SEPARATOR: char = '.';
-
-/// The name that a call of function `name` of schema `schema` has in the
-/// translated statement.
-pub fn qualified_function_name(schema: &str, name: &str) -> String {
-    format!("{schema}{QUALIFIED_FUNCTION_NAME_SEPARATOR}{name}")
-}
-
-/// The schema and the function that the function name `name` of a
-/// translated statement stands for. The schema is None for a name that was
-/// written without one.
-pub fn split_function_name(name: &str) -> (Option<&str>, &str) {
-    match name.split_once(QUALIFIED_FUNCTION_NAME_SEPARATOR) {
-        Some((schema, name)) => (Some(schema), name),
-        None => (None, name),
-    }
+    Ok((None, name))
 }
 
 /// FIXME(pg-catalog): A call of jsonb_delete by name is refused because tursopg cannot check the types of its arguments as PostgreSQL does: a string literal and a text value both have the type text in core, and only the literal is jsonb input for PostgreSQL. Core still calls the function for the operator `-`, whose rows check the types. Argument types from pg_proc, checked when the statement is planned, replace this, and jsonb_delete leaves the list.
@@ -13907,7 +13930,7 @@ mod tests {
     fn test_ilike_translation_calls_the_operator() {
         let where_expr = where_clause_of("SELECT * FROM users WHERE name ILIKE 'John%'");
         assert!(
-            matches!(&where_expr, ast::Expr::FunctionCall { name, args, .. } if name.as_str() == "~~*" && args.len() == 2),
+            matches!(&where_expr, ast::Expr::FunctionCall { name, args, .. } if name.unqualified() == Some("~~*") && args.len() == 2),
             "Expected a call of ~~* but got: {where_expr:?}"
         );
     }
@@ -14608,7 +14631,7 @@ mod tests {
                 assert_eq!(columns.len(), 1);
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "NULLIF");
+                        assert_eq!(name.unqualified(), Some("NULLIF"));
                         assert_eq!(args.len(), 2);
                     } else {
                         panic!("Expected FunctionCall, got: {expr:?}");
@@ -14629,7 +14652,7 @@ mod tests {
             if let ast::OneSelect::Select { columns, .. } = &select.body.select {
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "COALESCE");
+                        assert_eq!(name.unqualified(), Some("COALESCE"));
                         assert_eq!(args.len(), 3);
                     } else {
                         panic!("Expected COALESCE function call");
@@ -14822,7 +14845,10 @@ mod tests {
                 assert_eq!(columns.len(), 2);
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), crate::functions::GREATEST_FUNCTION);
+                        assert_eq!(
+                            name.unqualified(),
+                            Some(crate::functions::GREATEST_FUNCTION)
+                        );
                         assert_eq!(args.len(), 3);
                     } else {
                         panic!("Expected the call of GREATEST");
@@ -14830,7 +14856,7 @@ mod tests {
                 }
                 if let ast::ResultColumn::Expr(expr, _) = &columns[1] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), crate::functions::LEAST_FUNCTION);
+                        assert_eq!(name.unqualified(), Some(crate::functions::LEAST_FUNCTION));
                         assert_eq!(args.len(), 2);
                     } else {
                         panic!("Expected the call of LEAST");
@@ -14944,8 +14970,8 @@ mod tests {
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, .. } = &**expr {
                         assert_eq!(
-                            name.as_str(),
-                            "string_agg",
+                            name.unqualified(),
+                            Some("string_agg"),
                             "string_agg should pass through (resolved in core/function.rs)"
                         );
                     } else {
@@ -14968,8 +14994,8 @@ mod tests {
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
                         assert_eq!(
-                            name.as_str(),
-                            "concat",
+                            name.unqualified(),
+                            Some("concat"),
                             "concat should pass through (resolved in core/function.rs)"
                         );
                         assert_eq!(args.len(), 3);
@@ -14993,8 +15019,8 @@ mod tests {
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, .. } = &**expr {
                         assert_eq!(
-                            name.as_str(),
-                            "now",
+                            name.unqualified(),
+                            Some("now"),
                             "now() should pass through as registered scalar"
                         );
                     } else {
@@ -15017,8 +15043,8 @@ mod tests {
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, .. } = &**expr {
                         assert_eq!(
-                            name.as_str(),
-                            "char_length",
+                            name.unqualified(),
+                            Some("char_length"),
                             "char_length should pass through (resolved in core/function.rs)"
                         );
                     }
@@ -15040,7 +15066,7 @@ mod tests {
                     if let ast::Expr::FunctionCall { name, .. } = &**expr {
                         // gen_random_uuid is registered as a scalar function,
                         // not remapped at the AST level.
-                        assert_eq!(name.as_str(), "gen_random_uuid");
+                        assert_eq!(name.unqualified(), Some("gen_random_uuid"));
                     }
                 }
             }
@@ -15139,7 +15165,7 @@ mod tests {
         let ast::Expr::FunctionCall { name, args, .. } = wc else {
             panic!("Expected FunctionCall for = ANY(param), got: {wc:?}");
         };
-        assert_eq!(name.as_str(), "array_contains");
+        assert_eq!(name.unqualified(), Some("array_contains"));
         assert_eq!(args.len(), 2);
         assert!(
             matches!(&*args[0], ast::Expr::Parameter(_)),
@@ -15167,7 +15193,7 @@ mod tests {
         let ast::Expr::FunctionCall { name, .. } = &*inner else {
             panic!("Expected FunctionCall under NOT, got: {inner:?}");
         };
-        assert_eq!(name.as_str(), "array_contains");
+        assert_eq!(name.unqualified(), Some("array_contains"));
     }
 
     #[test]
@@ -15264,7 +15290,7 @@ mod tests {
                 let col = &columns[0];
                 if let ast::ResultColumn::Expr(expr, _) = col {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "array");
+                        assert_eq!(name.unqualified(), Some("array"));
                         assert_eq!(args.len(), 3);
                     } else {
                         panic!("Expected FunctionCall for ARRAY[...], got: {expr:?}");
@@ -15291,7 +15317,7 @@ mod tests {
                 let col = &columns[0];
                 if let ast::ResultColumn::Expr(expr, _) = col {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "array_element");
+                        assert_eq!(name.unqualified(), Some("array_element"));
                         assert_eq!(args.len(), 2);
                     } else {
                         panic!("Expected FunctionCall for tags[1], got: {expr:?}");
@@ -15318,7 +15344,7 @@ mod tests {
                 let col = &columns[0];
                 if let ast::ResultColumn::Expr(expr, _) = col {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "array_slice");
+                        assert_eq!(name.unqualified(), Some("array_slice"));
                         assert_eq!(args.len(), 3);
                     } else {
                         panic!("Expected FunctionCall for tags[1:3], got: {expr:?}");
@@ -17166,14 +17192,41 @@ mod tests {
     fn schema_qualified_functions_are_scalar_only() {
         // A function of a schema is one that a user defined. The frontend
         // looks it up by the schema and the name together.
-        let parsed = crate::parse("SELECT myschema.f(1)").unwrap();
-        let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
-        assert!(
-            translated.to_string().contains("myschema.f"),
-            "{translated}"
+        let call_name = |sql: &str| {
+            let parsed = crate::parse(sql).unwrap();
+            let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+            let ast::Stmt::Select(select) = translated else {
+                panic!("{sql} is not a SELECT");
+            };
+            let ast::OneSelect::Select { columns, .. } = &select.body.select else {
+                panic!("{sql} is not a simple SELECT");
+            };
+            match &columns[0] {
+                ast::ResultColumn::Expr(expr, _) => match expr.as_ref() {
+                    ast::Expr::FunctionCall { name, .. } => name.clone(),
+                    other => panic!("{other:?} is not a function call"),
+                },
+                other => panic!("{other:?} is not an expression"),
+            }
+        };
+        assert_eq!(
+            call_name("SELECT myschema.f(1)"),
+            ast::FunctionName::in_namespace(exact_name("myschema"), exact_name("f"))
         );
-        assert_eq!(split_function_name("myschema.f"), (Some("myschema"), "f"));
-        assert_eq!(split_function_name("f"), (None, "f"));
+        // A dot in a quoted name is a part of the name.
+        assert_eq!(
+            call_name(r#"SELECT "my.schema"."f.g"(1)"#),
+            ast::FunctionName::in_namespace(exact_name("my.schema"), exact_name("f.g"))
+        );
+        assert_eq!(
+            call_name(r#"SELECT "myschema.f"(1)"#),
+            exact_name("myschema.f").into()
+        );
+        // The functions of the catalog are named without it.
+        assert_eq!(
+            call_name("SELECT pg_catalog.lower('A')").unqualified(),
+            Some("lower")
+        );
         assert_not_supported(
             "SELECT * FROM myschema.generate_series(1, 3)",
             "schema-qualified function",
@@ -18020,17 +18073,5 @@ mod tests {
             translate("SELECT setval('s', 5, false)")
         );
         assert!(translate("SELECT pg_relation_size('t'::regclass)").contains("regclass"));
-    }
-
-    #[test]
-    fn function_name_with_a_schema_splits_into_the_schema_and_the_function() {
-        let parsed = crate::parse("SELECT auth.uid()").unwrap();
-        let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
-        assert!(translated.to_string().contains("auth.uid"), "{translated}");
-        assert_eq!(
-            split_function_name(&qualified_function_name("auth", "uid")),
-            (Some("auth"), "uid")
-        );
-        assert_eq!(split_function_name("lower"), (None, "lower"));
     }
 }

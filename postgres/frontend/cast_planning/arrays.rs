@@ -222,7 +222,7 @@ fn is_vector(ty: &TypeRef) -> bool {
 fn is_array_constructor(expr: &ast::Expr) -> bool {
     match expr {
         ast::Expr::Parenthesized(inner) if inner.len() == 1 => is_array_constructor(&inner[0]),
-        ast::Expr::FunctionCall { name, .. } => name.as_str().eq_ignore_ascii_case("array"),
+        ast::Expr::FunctionCall { name, .. } => name.is_named("array"),
         _ => false,
     }
 }

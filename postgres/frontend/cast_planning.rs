@@ -91,7 +91,7 @@ fn coerce_to_modifier(
         args.push(number(i64::from(context == CastContext::Explicit)));
     }
     Ok(ast::Expr::FunctionCall {
-        name: ast::Name::exact(function.name.to_string()),
+        name: ast::Name::exact(function.name.to_string()).into(),
         distinctness: None,
         args: args.into_iter().map(Box::new).collect(),
         order_by: vec![],
@@ -513,7 +513,7 @@ fn conversion_call_by_name(operand: &ast::Expr, source: &str, target: &str) -> a
         .map(Box::new)
         .collect();
     ast::Expr::FunctionCall {
-        name: ast::Name::exact("pg_cast".to_string()),
+        name: ast::Name::exact("pg_cast".to_string()).into(),
         distinctness: None,
         args,
         order_by: vec![],
