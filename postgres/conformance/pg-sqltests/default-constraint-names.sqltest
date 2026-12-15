@@ -106,3 +106,35 @@ expect {
     swi_t_a_key1
     swi_t_pkey1
 }
+
+# PostgreSQL adds the CHECK constraints of a new table before its keys. So
+# the default name of a key avoids the name of a CHECK constraint of the
+# same statement.
+test default-name-of-a-key-constraint-avoids-the-checks-of-the-statement {
+    CREATE TABLE swj_t (
+        a int CONSTRAINT swj_t_pkey CHECK (a > 0),
+        id int PRIMARY KEY,
+        b int UNIQUE,
+        CONSTRAINT swj_t_b_key CHECK (b > 0)
+    );
+    SELECT conname, contype FROM pg_constraint
+    WHERE conrelid = 'swj_t'::regclass AND contype IN ('c', 'p', 'u') ORDER BY conname;
+}
+expect {
+    swj_t_b_key|c
+    swj_t_b_key1|u
+    swj_t_pkey|c
+    swj_t_pkey1|p
+}
+
+# PostgreSQL adds the foreign keys of a new table after its keys. A foreign
+# key with the name of a key fails.
+test foreign-key-with-the-default-name-of-a-key-fails {
+    CREATE TABLE swf_p (id int PRIMARY KEY);
+    CREATE TABLE swf_f (
+        id int PRIMARY KEY,
+        CONSTRAINT swf_f_pkey FOREIGN KEY (id) REFERENCES swf_p
+    );
+}
+@sqlstate 42710
+expect error {constraint "swf_f_pkey" for relation "swf_f" already exists}
