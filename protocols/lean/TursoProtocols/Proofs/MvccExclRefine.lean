@@ -6,7 +6,7 @@ import TursoProtocols.Trusted.MvccExclProps
 Each step of the model in `Trusted/MvccExclModel.lean`, which runs the
 extracted Rust `step`, is a step of the spec in `MvccExclSpec.lean` (with the
 CAS under the clock lock). Then the invariant of the spec gives
-`exclusive_serial` for the model. -/
+`acquire_ok` and `exclusive_alone` for the model. -/
 
 namespace TursoProtocols.MvccExclRefine
 open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExcl TursoProtocols.Mvcc
@@ -294,13 +294,20 @@ theorem reach_refines {txIds : List U64} {s : Sys} (h : Reach txIds s) :
   | init => rw [abs_init]; exact .init
   | step _ _ _ hs ih => exact .step _ _ ih (step_refines hs)
 
-theorem exclusive_serial_holds : MvccExclProps.exclusive_serial := by
-  intro txIds s x y ey hr hxy hx0 hex hscan hy hw
-  refine MvccExclProofs.spec_serial (reach_refines hr) hxy hx0 hex ?_ hy hw
+theorem exclusive_alone_holds : MvccExclProps.exclusive_alone := by
+  intro txIds s x y ey hr ⟨hex, hx0, hscan⟩ hxy hy hw
+  refine MvccExclProofs.spec_alone (reach_refines hr) hxy hx0 hex ?_ hy hw
   intro r hr'
   cases hp : (s.tx x).phase with
   | AcquireScan next => exact hscan next hp
   | _ => simp_all [abs, absTx, absPc]
+
+theorem acquire_ok_holds : MvccExclProps.acquire_ok := by
+  intro txIds s s' x y ey hr hs ⟨_, hh⟩ hxy hy hw
+  have hr' := reach_refines (Reach.step _ _ hr hs)
+  have hh' : ((abs s').tx x).pc = .holding := by simp [abs, absTx, absPc, hh]
+  obtain ⟨hex, hx0, hscan⟩ := MvccExclProofs.spec_holding hr' hh'
+  exact MvccExclProofs.spec_alone hr' hxy hx0 hex hscan hy hw
 
 theorem reachNext {txIds : List U64} {s s' : Sys} (h : Reach txIds s)
     (hs : Step txIds s s') : Reach txIds s' :=
@@ -339,8 +346,7 @@ macro "state_ok" : tactic => `(tactic| (
   simp [Sys.after, scanAgreesWithMap, init, mvcc.INITIAL_SHARED, mvcc.INITIAL_TX, TursoProtocols.MvccExclProofs.noex_val,
     Function.update]))
 
-/-- 2 writes and commits, and then 1 takes `exclusive_tx` and finishes its
-scan. -/
+/-- 2 writes and commits, and then `acquire_exclusive_tx` of 1 returns `Ok`. -/
 theorem nonvacuous_exclusive_holds : MvccExclProps.nonvacuous_exclusive := by
   have r0 := Reach.init (txIds := [1#u64, 2#u64])
   have r1 := reachNext r0 (Step.step _ 2#u64 .Begin _ _ (by decide) trivial (by step_ok))
@@ -358,8 +364,9 @@ theorem nonvacuous_exclusive_holds : MvccExclProps.nonvacuous_exclusive := by
     ⟨rfl, by state_ok⟩ (by step_ok))
   have r11 := reachNext r10 (Step.step _ 1#u64 (.ScanEntry 2#u64 _) _ _ (by decide)
     ⟨rfl, by state_ok⟩ (by step_ok))
-  have r12 := reachNext r11
-    (Step.step _ 1#u64 .ScanDone _ _ (by decide) (by state_ok) (by step_ok))
-  exact ⟨_, r12, by state_ok, fun n => by state_ok, ⟨1#u64, by state_ok⟩, by state_ok⟩
+  exact ⟨_, _, r11,
+    Step.step _ 1#u64 .ScanDone _ _ (by decide) (by state_ok) (by step_ok),
+    ⟨⟨3#u64, by state_ok⟩, by state_ok⟩,
+    ⟨by state_ok, by simp [TursoProtocols.MvccExclProofs.noex_val], fun n => by state_ok⟩, ⟨1#u64, by state_ok⟩, by state_ok⟩
 
 end TursoProtocols.MvccExclRefine

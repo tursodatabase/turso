@@ -67,8 +67,15 @@ theorem reach_inv {txIds : List U64} {s : Sys} (h : Reach txIds s) : Inv txIds s
   | init => exact inv_init txIds
   | step _ _ _ hs ih => exact step_inv ih hs
 
-/-- `exclusive_serial` on the spec. -/
-theorem spec_serial {txIds : List U64} {s : Sys} {x y ey : U64} (hr : Reach txIds s)
+/-- A transaction in `holding` holds `exclusive_tx`. -/
+theorem spec_holding {txIds : List U64} {s : Sys} {x : U64} (hr : Reach txIds s)
+    (hh : (s.tx x).pc = .holding) :
+    s.excl = x ∧ x ≠ mvcc.NO_EXCLUSIVE_TX ∧ ∀ r, (s.tx x).pc ≠ .acqScan r := by
+  have hi := reach_inv hr
+  exact ⟨hi.holderHold x hh, (hi.started x (by simp [hh])).2, by simp [hh]⟩
+
+/-- `exclusive_alone` on the spec. -/
+theorem spec_alone {txIds : List U64} {s : Sys} {x y ey : U64} (hr : Reach txIds s)
     (hxy : x ≠ y) (hx0 : x ≠ mvcc.NO_EXCLUSIVE_TX) (hep : s.excl = x)
     (hscan : ∀ r, (s.tx x).pc ≠ .acqScan r)
     (hy : (s.tx y).st = .Committed ey) (hw : (s.tx y).ws = true) : ey < (s.tx x).begin := by

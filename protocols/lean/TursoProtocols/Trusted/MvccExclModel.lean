@@ -106,4 +106,19 @@ inductive Reach (txIds : List U64) : Sys → Prop where
   | step (s s' : Sys) : Reach txIds s → Step txIds s s' →
       Reach txIds s'
 
+/-- In the step from `s` to `s'`, `acquire_exclusive_tx` of `x` returns `Ok`.
+The call starts with the CAS of `exclusive_tx`, and then it scans the other
+transactions in `AcquireScan`. Other transactions run between these steps. The
+call returns `Ok` when the scan ends in `Holding`. Otherwise it releases
+`exclusive_tx` and returns `Busy`. -/
+def acquireOk (s s' : Sys) (x : U64) : Prop :=
+  (∃ next, (s.tx x).phase = .AcquireScan next) ∧ (s'.tx x).phase = .Holding
+
+/-- `acquire_exclusive_tx` of `x` returned `Ok`, and `x` did not release
+`exclusive_tx` yet. While the call runs, `exclusive_tx` is already `x`, but `x`
+does not hold it in this sense. -/
+def holdsExclusive (s : Sys) (x : U64) : Prop :=
+  s.shared.exclusive_tx = x ∧ x ≠ mvcc.NO_EXCLUSIVE_TX ∧
+    ∀ next, (s.tx x).phase ≠ .AcquireScan next
+
 end TursoProtocols.MvccExcl
