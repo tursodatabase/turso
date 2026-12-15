@@ -954,10 +954,13 @@ jobs:
   # that need MVCC run in a second pass with --mvcc. The job only reports;
   # it never fails. A PostgreSQL run takes about a minute, so a gap that
   # does not reproduce costs several minutes. The whole PostgreSQL check
-  # takes more than half an hour, so it runs only outside pull requests.
+  # takes about 60 to 90 minutes, so it runs only outside pull requests.
+  # A job that reaches its timeout is cancelled, and continue-on-error does
+  # not stop a cancelled job from cancelling the workflow run, so the
+  # timeout is well above the slowest run.
   differential-fuzzer-known-gaps:
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 90
+    timeout-minutes: 120
     continue-on-error: true
     env:
       DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS: 180
