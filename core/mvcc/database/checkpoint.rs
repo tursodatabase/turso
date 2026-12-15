@@ -1240,14 +1240,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// A stable sort of the entries allocates scratch space for a copy of all of them, which
     /// was the largest allocation of a checkpoint. This sorts the positions of the entries,
     /// and then moves each entry to its place along the cycles of the permutation.
+    ///
+    /// The positions are all different, thus an unstable sort that compares equal entries by
+    /// position gives the order of a stable sort. Unlike a stable sort, it needs no scratch
+    /// space.
     #[turso_macros::spec(ensures: |out| out.is_err()
         || write_set.is_sorted_by(|a, b| Self::write_set_order(a) <= Self::write_set_order(b)))]
     fn sort_write_set(
         write_set: &mut [(RowID, RowVersion, Option<Box<SpecialWrite>>)],
     ) -> std::result::Result<(), TryReserveError> {
         let mut order: Vec<usize> = (0..write_set.len()).try_collect()?;
-        order.sort_by(|&a, &b| {
-            Self::write_set_order(&write_set[a]).cmp(&Self::write_set_order(&write_set[b]))
+        order.sort_unstable_by(|&a, &b| {
+            Self::write_set_order(&write_set[a])
+                .cmp(&Self::write_set_order(&write_set[b]))
+                .then(a.cmp(&b))
         });
         // `order[i]` is the position of the entry that goes to position `i`. Each step of a
         // cycle moves one entry to its place, and marks the place as done.
