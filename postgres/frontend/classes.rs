@@ -804,7 +804,7 @@ pub(crate) fn schema_state_query(schema: &Schema) -> turso_core::Result<Option<S
             .columns()
             .iter()
             .zip(CLASS_COLUMNS)
-            .any(|(column, name)| column.name.as_deref() != Some(name))
+            .any(|(column, name)| column.name != name)
     {
         return Err(not_supported("the database has a relation catalog from an earlier version of tursopg; this version does not open it"));
     }
@@ -1573,8 +1573,7 @@ fn constraint_index_name(
                         .expect("constraint columns exist")
                         .1
                         .name
-                        .as_deref()
-                        .expect("table columns have names")
+                        .as_str()
                 })
                 .collect();
             (set.constraint_name.clone(), Some(columns.join("_")), "key")
@@ -1622,7 +1621,7 @@ fn emit_indkey_after_dropped_column(
     // The position in the new table of the column at `position` in the old
     // one. The statement drops each index on the dropped column.
     let new_position = |position: usize| {
-        let name = old_table.columns()[position].name.as_deref()?;
+        let name = &old_table.columns()[position].name;
         new_table.get_column(name).map(|(position, _)| position)
     };
     for index in

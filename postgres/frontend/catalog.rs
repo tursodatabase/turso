@@ -538,6 +538,40 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    fn result_column_name_from_subquery(
+        &self,
+        expr: &ast::Expr,
+        first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        // The translator gives a column no name only when this chain ends in
+        // a scalar subquery with a `*` target (`ColumnName::OfStarSubquery`).
+        // It writes a subscript as a call of array_element or array_slice on
+        // the array.
+        let name_from =
+            |expr: &ast::Expr| self.result_column_name_from_subquery(expr, first_column_name);
+        match expr {
+            ast::Expr::SubqueryResult {
+                subquery_id,
+                lhs: None,
+                query_type: ast::SubqueryType::RowValue { .. },
+                ..
+            } => Some(first_column_name(*subquery_id).unwrap_or_else(|| "?column?".to_string())),
+            ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => name_from(expr),
+            ast::Expr::Case {
+                else_expr: Some(else_expr),
+                ..
+            } => name_from(else_expr),
+            ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => name_from(&exprs[0]),
+            ast::Expr::FunctionCall { name, args, .. }
+                if name.as_str().eq_ignore_ascii_case("array_element")
+                    || name.as_str().eq_ignore_ascii_case("array_slice") =>
+            {
+                name_from(args.first()?)
+            }
+            _ => None,
+        }
+    }
+
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: match clause {
@@ -1268,10 +1302,7 @@ impl DialectChecks for PostgresDialect {
             return Ok(());
         }
 
-        let column_name = table.columns()[column_index]
-            .name
-            .as_deref()
-            .expect("a column that DROP COLUMN names has a name");
+        let column_name = table.columns()[column_index].name.as_str();
         // PostgreSQL drops a key of the table on itself that has the column
         // among its own columns together with the column. Turso cannot drop
         // a key, so it refuses the statement when only such keys depend on
@@ -2462,7 +2493,7 @@ impl SnapshotRows for PgAttributeTable {
         for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
             let columns = table.columns();
             for (i, col) in columns.iter().enumerate() {
-                let col_name = col.name.clone().unwrap_or_default();
+                let col_name = col.name.clone();
                 let type_oid = attribute_type_oid(&schema, col, table.is_strict());
                 let storage = if col.is_array() {
                     "x"
@@ -2556,7 +2587,7 @@ impl SnapshotRows for PgAttributeTable {
                 } else {
                     table.columns()[indexed.position].clone()
                 };
-                column.name = Some(indexed.name.clone());
+                column.name.clone_from(&indexed.name);
                 // FIXME(pg-catalog): PostgreSQL index attributes have no NOT NULL
                 // constraint. A stored pg_attribute should own this flag.
                 column.set_notnull(false);
@@ -2588,7 +2619,7 @@ fn simple_attribute_row(
 ) -> Vec<Value> {
     vec![
         Value::from_i64(oid),
-        Value::build_text(column.name.clone().unwrap_or_default()),
+        Value::build_text(column.name.clone()),
         Value::from_i64(attribute_type_oid(schema, column, true)),
         Value::from_i64(-1),
         Value::from_i64(-1),
@@ -4860,14 +4891,11 @@ impl SnapshotRows for PgDependTable {
         );
         for (namespace, table_name, table, table_oid) in user_tables_with_oids(&schema) {
             for (index, column) in table.columns().iter().enumerate() {
-                let Some(column_name) = column.name.as_deref() else {
-                    continue;
-                };
                 for sequence_name in crate::classes::owned_sequences(
                     &schema,
                     namespace,
                     &table_name,
-                    Some(column_name),
+                    Some(column.name.as_str()),
                 ) {
                     let Some(sequence_oid) =
                         stored_relation_oid(&schema, namespace, &sequence_name)
@@ -5958,12 +5986,7 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
         names
             .map(|name| {
                 let (_, column) = btree.get_column(name).expect("constraint columns exist");
-                quote_identifier(
-                    column
-                        .name
-                        .as_deref()
-                        .expect("constraint columns have names"),
-                )
+                quote_identifier(&column.name)
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -6332,8 +6355,7 @@ fn constraint_column_list<'a>(
         .map(|name| {
             let declared_name = table
                 .and_then(|table| table.get_column(name))
-                .and_then(|(_, column)| column.name.as_deref())
-                .unwrap_or(name);
+                .map_or(name, |(_, column)| column.name.as_str());
             quote_identifier(declared_name)
         })
         .collect::<Vec<_>>()
@@ -6738,7 +6760,7 @@ fn catalog_index(
             table: btree.clone(),
             name: class.relname.clone(),
             columns: vec![CatalogIndexColumn {
-                name: column.name.clone().expect("primary key columns have names"),
+                name: column.name.clone(),
                 position,
                 expression: None,
                 order: SortOrder::Asc,
@@ -6783,10 +6805,7 @@ fn catalog_index(
                     name: if expression.is_some() {
                         column.name.clone()
                     } else {
-                        btree.columns()[column.pos_in_table]
-                            .name
-                            .clone()
-                            .expect("index columns have names")
+                        btree.columns()[column.pos_in_table].name.clone()
                     },
                     position: column.pos_in_table,
                     expression: expression.cloned().map(Box::new),

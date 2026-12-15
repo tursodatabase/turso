@@ -137,8 +137,8 @@ use crate::translate::{
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
-        QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences, WhereTerm,
-        WhereTermOrigin,
+        NameSource, QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences,
+        WhereTerm, WhereTermOrigin,
     },
 };
 use crate::util::exprs_are_equivalent;
@@ -602,6 +602,7 @@ fn try_rewrite_single_value_aggregate(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
     let column_count = group_columns.len();

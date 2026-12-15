@@ -1984,7 +1984,7 @@ fn action_parameter_type(
         return Err(LimboError::InternalError(format!(
             "foreign key action cannot pass the key of {}.{} as a value of type {}, which does not read its stored values unchanged",
             table.name.as_str(),
-            column.name.as_deref().unwrap_or_default(),
+            column.name,
             column.ty_str
         )));
     }

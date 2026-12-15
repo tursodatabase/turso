@@ -146,6 +146,8 @@ pub struct ResultSetColumn {
     /// placeholder in a VALUES list. It is boxed because few columns have
     /// it, and a prepared program keeps its result columns.
     pub(crate) values_type: Option<Box<ExprType>>,
+    /// What names the column when it has no alias. See [NameSource].
+    pub(crate) name_source: NameSource,
 }
 
 impl ResultSetColumn {
@@ -193,55 +195,49 @@ impl ResultSetColumn {
         expr: &'a ast::Expr,
         tables: &'a TableReferences,
     ) -> Option<&'a str> {
-        match expr {
-            ast::Expr::Column {
-                table,
-                column,
-                database: _database,
-                is_rowid_alias: _is_rowid_alias,
-            } => {
+        match (&self.name_source, expr) {
+            (NameSource::Text, _) => self.implicit_column_name.as_deref(),
+            (NameSource::Column { .. }, ast::Expr::Column { .. } | ast::Expr::RowId { .. }) => {
+                self.name_source.column().map(|(_, name)| name)
+            }
+            (
+                _,
+                ast::Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                },
+            ) => {
                 if let Some(joined_table_ref) = tables.find_joined_table_by_internal_id(*table) {
                     if let Operation::IndexMethodQuery(module) = &joined_table_ref.op {
                         if module.covered_columns.contains_key(column) {
                             return None;
                         }
                     }
-                    // Fall back to `implicit_column_name` when an expression
-                    // (such as an inner window function or aggregate) was
-                    // pushed into an unnamed internal subquery column.
-                    joined_table_ref
-                        .table
-                        .get_column_at(*column)
-                        .unwrap()
-                        .name
-                        .as_deref()
-                        .or(self.implicit_column_name.as_deref())
+                    Some(
+                        joined_table_ref
+                            .table
+                            .get_column_at(*column)
+                            .unwrap()
+                            .name
+                            .as_str(),
+                    )
                 } else {
                     // Column references an outer query table (correlated subquery).
                     let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
-                    table_ref
-                        .get_column_at(*column)?
-                        .name
-                        .as_deref()
-                        .or(self.implicit_column_name.as_deref())
+                    Some(table_ref.get_column_at(*column)?.name.as_str())
                 }
             }
-            ast::Expr::RowId {
-                table,
-                database: _database,
-            } => {
-                // If there is a rowid alias column, use its name
+            (
+                _,
+                ast::Expr::RowId {
+                    table,
+                    database: _database,
+                },
+            ) => {
                 let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
-                if let Table::BTree(table) = &table_ref {
-                    if let Some(rowid_alias_column) = table.get_rowid_alias_column() {
-                        if let Some(name) = &rowid_alias_column.1.name {
-                            return Some(name);
-                        }
-                    }
-                }
-
-                // If there is no rowid alias, use "rowid".
-                Some("rowid")
+                column_name_of(table_ref, None)
             }
             _ => self.implicit_column_name.as_deref(),
         }
@@ -252,6 +248,73 @@ impl ResultSetColumn {
     pub fn declared_type(&self, tables: &TableReferences, resolver: &Resolver) -> &'static str {
         get_expr_affinity(&self.expr, &ExprContext::new(Some(tables), resolver)).short_type_name()
     }
+}
+
+/// What names a result column that has no alias. The planner records it when
+/// it binds the column, as SQLite names the result columns before it rewrites
+/// them. A rewrite, such as the window rewrite or the unnesting of a
+/// subquery, can later replace the expression with a column of a subquery,
+/// but the name stays.
+#[derive(Debug, Clone)]
+pub(crate) enum NameSource {
+    /// The expression as it is when the name is asked for. The columns that
+    /// the planner makes have this source.
+    Expression,
+    /// `implicit_column_name`: the bound expression is not a column
+    /// reference.
+    Text,
+    /// The column that the bound expression reads: column `column` of
+    /// `table`, or its rowid when `column` is None.
+    Column { table: Table, column: Option<usize> },
+}
+
+impl NameSource {
+    /// The source of the name of a result column with the bound expression
+    /// `expr`. A column reference records the column of `tables` that it
+    /// reads. Without `tables`, a column reference is named by its expression.
+    pub(super) fn of(expr: &ast::Expr, tables: Option<&TableReferences>) -> Self {
+        let (table, column) = match skip_parens_and_collate(expr) {
+            ast::Expr::Column {
+                database: _database,
+                table,
+                column,
+                is_rowid_alias: _is_rowid_alias,
+            } => (*table, Some(*column)),
+            ast::Expr::RowId {
+                database: _database,
+                table,
+            } => (*table, None),
+            _ => return Self::Text,
+        };
+        match tables.and_then(|tables| tables.find_table_by_internal_id(table)) {
+            Some((_, table)) => Self::Column {
+                table: table.clone(),
+                column,
+            },
+            None => Self::Expression,
+        }
+    }
+
+    /// For a `Column` source, its table and the name of its column.
+    pub(crate) fn column(&self) -> Option<(&Table, &str)> {
+        let Self::Column { table, column } = self else {
+            return None;
+        };
+        Some((table, column_name_of(table, *column)?))
+    }
+}
+
+/// The name of column `column` of `table`, or of its rowid when `column` is
+/// None: the name of the rowid alias column, else `rowid`.
+fn column_name_of(table: &Table, column: Option<usize>) -> Option<&str> {
+    let Some(column) = column else {
+        let rowid_alias = match table {
+            Table::BTree(table) => table.get_rowid_alias_column(),
+            _ => None,
+        };
+        return Some(rowid_alias.map_or("rowid", |(_, column)| column.name.as_str()));
+    };
+    Some(table.get_column_at(column)?.name.as_str())
 }
 
 #[derive(Debug, Clone)]
@@ -3330,7 +3393,8 @@ pub(super) fn query_output_columns(
                         }
                     }
                     .map(String::from)
-                });
+                })
+                .unwrap_or_else(|| default_column_name(column_index));
             let affinity = compound_arms
                 .as_ref()
                 .map(|arms| compound_column_affinity(arms, column_index, resolver))
@@ -3395,18 +3459,16 @@ fn subquery_output_columns(
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
     make_column_names_unique(
         resolver.schema().ident_rules(),
-        columns.iter_mut().filter_map(|column| column.name.as_mut()),
+        columns.iter_mut().map(|column| &mut column.name),
     );
     let renamed_columns = names_in_query
         .into_iter()
         .zip(&columns)
         .enumerate()
         .filter(|(_, (name_in_query, column))| *name_in_query != column.name)
-        .filter_map(|(index, (name_in_query, _))| {
-            Some(RenamedColumn {
-                index,
-                name_in_query: name_in_query?,
-            })
+        .map(|(index, (name_in_query, _))| RenamedColumn {
+            index,
+            name_in_query,
         })
         .try_collect::<alloc::Vec<_>>()?;
     Ok((columns, column_types, renamed_columns))
@@ -3421,7 +3483,7 @@ fn output_column_names_in_query(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     columns: &[Column],
-) -> Vec<Option<String>> {
+) -> Vec<String> {
     let (result_columns, table_references) = naming_select(plan);
     columns
         .iter()
@@ -3443,12 +3505,38 @@ fn output_column_names_in_query(
                 return column.name.clone();
             };
             if source.columns()[*source_index].name == column.name {
-                source.column_name_in_query(*source_index).map(String::from)
+                source.column_name_in_query(*source_index).to_string()
             } else {
                 column.name.clone()
             }
         })
         .collect()
+}
+
+/// The name that the dialect gives a result column without a name after a
+/// scalar subquery in `expr`, the bound expression of the column. `subqueries`
+/// holds the subqueries that binding `expr` added, with their plans.
+pub(super) fn result_column_name_from_subquery(
+    expr: &ast::Expr,
+    subqueries: &[NonFromClauseSubquery],
+    resolver: &Resolver,
+) -> Option<String> {
+    resolver
+        .catalog
+        .dialect
+        .result_column_name_from_subquery(expr, &|subquery_id| {
+            let subquery = subqueries
+                .iter()
+                .find(|subquery| subquery.internal_id == subquery_id)?;
+            let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
+                return None;
+            };
+            let (result_columns, tables) = naming_select(plan);
+            result_columns
+                .first()?
+                .subquery_column_name(tables)
+                .map(str::to_string)
+        })
 }
 
 /// The result columns that give the output columns of `plan` their names,
@@ -3497,6 +3585,13 @@ pub(crate) fn make_column_names_unique<'a>(
 fn strip_numbered_suffix(name: &str) -> &str {
     let without_digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
     without_digits.strip_suffix(':').unwrap_or(name)
+}
+
+/// The name that SQLite gives a result column that has no name: `column` and
+/// the position of the column, counted from 1. sqlite3ColumnsFromExprList()
+/// and sqlite3GenerateColumnNames() name such a column this way.
+pub(super) fn default_column_name(index: usize) -> String {
+    format!("column{}", index + 1)
 }
 
 impl JoinedTable {

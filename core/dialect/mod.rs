@@ -450,6 +450,25 @@ pub trait Dialect: Send + Sync + 'static {
     /// entry, and without an alias `public.t.a` works.
     fn returning_uses_table_name(&self) -> bool;
 
+    /// The name that a result column without a name takes from a scalar
+    /// subquery in `expr`, the bound expression of the column. None leaves
+    /// the column without a name. `first_column_name` gives the name of the
+    /// first result column of the subquery with an id.
+    ///
+    /// SQLite gives each result column a name in its parser: the text of an
+    /// expression without an alias is its name (sqlite3ExprListSetSpan).
+    /// PostgreSQL names a scalar subquery after the first result column of
+    /// the subquery, which it names after it expands a `*` there. A cast, a
+    /// COLLATE, a subscript and the ELSE of a CASE pass the name of the
+    /// subquery through (parse_target.c, FigureColnameInternal). The
+    /// PostgreSQL translator does not know the columns of a `*`, so it gives
+    /// such a column no name.
+    fn result_column_name_from_subquery(
+        &self,
+        expr: &ast::Expr,
+        first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String>;
+
     /// The rules that say when two names are the same name.
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
