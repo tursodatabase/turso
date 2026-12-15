@@ -2035,11 +2035,27 @@ impl Jsonb {
             let end_pos = pos + len;
             let header_pos = self.data.len();
 
-            // Write header and content
-            if let Some(&header) = TEXT_HEADERS.get(len) {
+            // A single-quoted string with a raw double quote in its payload
+            // is TEXT5, as SQLite writes it: only TEXT5 payloads hold a raw
+            // double quote, because the other element types escape it.
+            let element_type = if quote == b'\'' && rest[..len].contains(&b'"') {
+                ElementType::TEXT5
+            } else {
+                ElementType::TEXT
+            };
+
+            // Write header and content. Short TEXT payloads have their
+            // header in TEXT_HEADERS; everything else goes through
+            // write_element_header.
+            let text_header = if element_type == ElementType::TEXT {
+                TEXT_HEADERS.get(len).copied()
+            } else {
+                None
+            };
+            if let Some(header) = text_header {
                 self.data.push(header);
             } else {
-                self.write_element_header(header_pos, ElementType::TEXT, len, false)
+                self.write_element_header(header_pos, element_type, len, false)
                     .map_err(|_| PError::Message {
                         msg: "Failed to write header".to_string(),
                         location: Some(pos),
@@ -2182,6 +2198,13 @@ impl Jsonb {
             pos += plain_part_len(&input[pos..], quote);
         }
 
+        // A raw double quote in a single-quoted payload also makes the
+        // string TEXT5, whatever escapes it has: TEXT and TEXTJ payloads
+        // hold their double quotes as escapes already, so a raw one would
+        // be copied into the JSON text unescaped.
+        if quote == b'\'' && Self::has_raw_double_quote(&input[start..pos]) {
+            element_type = ElementType::TEXT5;
+        }
         if matches!(element_type, ElementType::TEXT5) {
             info.has_json5 = true;
         }
@@ -2189,6 +2212,22 @@ impl Jsonb {
             .map_err(|_| parse_error("Failed to write header", pos))?;
         self.data.extend_from_slice(&input[start..pos]);
         Ok(pos + 1) // Skip past closing quote
+    }
+
+    /// Whether `payload` holds a double quote that no backslash escapes.
+    /// The byte after a backslash is skipped whatever it is, which is
+    /// enough here: an escaped quote is `\"`, and the digits of a `\u`
+    /// escape are never a quote.
+    fn has_raw_double_quote(payload: &[u8]) -> bool {
+        let mut i = 0;
+        while i < payload.len() {
+            match payload[i] {
+                b'\\' => i += 2,
+                b'"' => return true,
+                _ => i += 1,
+            }
+        }
+        false
     }
 
     /// Parses an unquoted JSON5 object key, whose first byte is `first`. `pos`
@@ -5692,6 +5731,30 @@ mod tests {
                 assert_eq!(json.to_string().unwrap(), input, "{input:?}");
             }
         }
+    }
+
+    /// A single-quoted string with a raw double quote in its payload is
+    /// TEXT5, with or without other escapes: TEXT and TEXTJ payloads hold
+    /// their double quotes as escapes already, so a raw one would be
+    /// copied into the JSON text unescaped. SQLite writes TEXT5 here.
+    #[test]
+    fn single_quoted_string_with_raw_double_quote_is_text5() {
+        let cases = [
+            ("'a\"b'", "\"a\\\"b\""),
+            ("'\"'", "\"\\\"\""),
+            ("'a\\n\"b'", "\"a\\n\\\"b\""),
+            ("['s\"q']", "[\"s\\\"q\"]"),
+        ];
+        for (input, expected_json) in cases {
+            let json = Jsonb::from_str(input).unwrap();
+            assert_eq!(json.to_string().unwrap(), expected_json, "{input:?}");
+        }
+        let json = Jsonb::from_str("'a\\n\"b'").unwrap();
+        let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
+        assert!(matches!(header.0, ElementType::TEXT5));
+        let json = Jsonb::from_str("'a\"b'").unwrap();
+        let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
+        assert!(matches!(header.0, ElementType::TEXT5));
     }
 
     #[test]
