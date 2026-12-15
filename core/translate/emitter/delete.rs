@@ -603,6 +603,7 @@ pub fn emit_fk_child_decrement_for_key(
                 extra_amount: 0,
             });
         }
+
         emit_child_key_in_parent_form(
             program,
             resolver,

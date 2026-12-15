@@ -365,6 +365,7 @@ fn cast_on_assignment(
     if let Some(converted) = dialect_assignment_cast(value, source, column, resolver)? {
         return Ok(Some(converted));
     }
+
     let declared = crate::translate::expr::expr_type::type_ref_of_name(
         &column.ty_str,
         array_dimensions,

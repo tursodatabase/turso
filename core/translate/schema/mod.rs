@@ -2100,6 +2100,7 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
     // takes it as the type the domain is based on.
     let cast_target =
         crate::translate::expr::expr_type::cast_target_of(column_type.clone(), resolver.schema())?;
+
     resolver.catalog.dialect.checks().check_column_default(
         column.name.as_deref().unwrap_or_default(),
         &source,

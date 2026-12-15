@@ -94,12 +94,14 @@ impl Schema {
         {
             return ForeignKeyComparison::StoredValues;
         }
+
         let key_column_types = |column| {
             column_type_refs(column, true, self).map(|(declared, without_domains)| KeyColumnTypes {
                 declared,
                 without_domains,
             })
         };
+
         // A column that holds values of any type compares its stored values.
         let (Some(child_types), Some(parent_types)) = (
             key_column_types(child_column),
@@ -107,6 +109,7 @@ impl Schema {
         ) else {
             return ForeignKeyComparison::StoredValues;
         };
+
         (self.foreign_key_comparison_lookup)(&child_types, &parent_types)
     }
 }

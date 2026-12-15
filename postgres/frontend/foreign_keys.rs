@@ -60,6 +60,7 @@ pub(crate) fn check_foreign_key_column_types(
         ) else {
             continue;
         };
+
         if key_comparison(&referencing_key, &referenced_key).is_some() {
             continue;
         }
@@ -99,6 +100,7 @@ pub(crate) fn foreign_key_comparison(
     ) else {
         return ForeignKeyComparison::StoredValues;
     };
+
     key_comparison(&referencing, &referenced).unwrap_or(ForeignKeyComparison::StoredValues)
 }
 
@@ -156,6 +158,7 @@ fn key_comparison(referencing: &KeyType, referenced: &KeyType) -> Option<Foreign
         return Some(ForeignKeyComparison::StoredValues);
     };
     let (family, input) = (class.opcfamily, i64::from(class.opcintype));
+
     if has_equality(family, input, referencing.base)
         && has_equality(family, referencing.base, referencing.base)
     {
@@ -166,13 +169,17 @@ fn key_comparison(referencing: &KeyType, referenced: &KeyType) -> Option<Foreign
             },
         );
     }
+
     if !casts_implicitly(referenced, referencing, input) {
         return None;
     }
+
     let referencing_class = default_btree_class(referencing.base, referencing.base_is_enum);
+
     if referencing_class.is_some_and(|referencing_class| referencing_class.oid == class.oid) {
         return Some(ForeignKeyComparison::StoredValues);
     }
+
     // anyenum and anyarray cast only a value of the same type, whose class
     // is the class of the referenced column.
     turso_core::turso_assert!(
@@ -182,6 +189,7 @@ fn key_comparison(referencing: &KeyType, referenced: &KeyType) -> Option<Foreign
     let to = PgType::by_oid(class.opcintype)
         .expect("the input type of an operator class has a pg_type row")
         .typname;
+
     Some(ForeignKeyComparison::CastChild { to })
 }
 

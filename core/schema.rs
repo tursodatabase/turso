@@ -5219,6 +5219,7 @@ impl Schema {
                     continue;
                 }
             }
+
             let resolved = self
                 .resolve_child_fk(namespace, fk, &child)?
                 .ok_or_else(|| {
@@ -5261,6 +5262,7 @@ impl Schema {
             &parent_tbl,
             /*require_unique=*/ true,
         )?;
+
         Ok(Some(resolved))
     }
 
@@ -5291,6 +5293,7 @@ impl Schema {
                 })?;
                 continue;
             };
+
             let child_pos = resolved
                 .columns
                 .iter()
@@ -5364,10 +5367,12 @@ impl Schema {
         }
 
         let mut columns: Vec<ForeignKeyColumn> = Vec::try_with_capacity_ext(parent_cols.len())?;
+
         for (pc, &child_pos) in parent_cols.iter().zip(child_pos.iter()) {
             let Some((parent_pos, parent_column)) = parent_tbl.get_column(pc) else {
                 return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
             };
+
             let child_column = &child.columns[child_pos];
             let parent_is_rowid = parent_column.is_rowid_alias();
             let column = ForeignKeyColumn {
@@ -8925,6 +8930,7 @@ impl ResolvedFkRef {
             // Without a rowid alias, a direct rowid update is represented separately with ROWID_SENTINEL
             return true;
         }
+
         self.columns
             .iter()
             .any(|column| affected_parent_positions.get(column.parent.pos))

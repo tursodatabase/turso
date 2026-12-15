@@ -240,9 +240,9 @@ fn copy_with_affinity(
     dst
 }
 
-/// Issue an index probe using `Found`/`NotFound` and route to `on_found`/`on_not_found`.
-/// `not_found` is placed at the start of the not-found path, so the code
-/// before the probe can jump there.
+/// Issue an index probe using `Found`/`NotFound` and route to
+/// `on_found`/`on_not_found`. `not_found` is placed at the start of the
+/// not-found path, so the code before the probe can jump there.
 pub fn index_probe<F, G>(
     program: &mut ProgramBuilder,
     icur: usize,
@@ -745,6 +745,7 @@ fn prepare_parent_update_keys<'a>(
                     old_key_start: old_rowid_reg,
                     new_key_start: new_rowid_reg,
                 });
+
                 keys.len() - 1
             }
         } else if let Some(pos) = keys
@@ -771,6 +772,7 @@ fn prepare_parent_update_keys<'a>(
                     )
                 })
                 .transpose()?;
+
             for (i, pos_in_table) in fk_ref.parent_key().map(|parent| parent.pos).enumerate() {
                 if let Some(ref ctx) = dml_ctx {
                     program.emit_insn(Insn::Copy {
@@ -784,6 +786,7 @@ fn prepare_parent_update_keys<'a>(
             }
 
             let new_key = program.alloc_registers(key_len);
+
             for (i, pos_in_table) in fk_ref.parent_key().map(|parent| parent.pos).enumerate() {
                 let column = &table_btree.columns()[pos_in_table];
                 program.emit_insn(Insn::Copy {
@@ -804,6 +807,7 @@ fn prepare_parent_update_keys<'a>(
                 old_key_start: old_key,
                 new_key_start: new_key,
             });
+
             keys.len() - 1
         };
 
@@ -936,6 +940,7 @@ fn emit_fk_self_ref_old_key_check(
         });
     } else {
         let probe = program.alloc_registers(ncols);
+
         for (k, child_pos) in fk_ref.columns.iter().map(|c| c.child_pos).enumerate() {
             let child_reg = layout.column_register(
                 new_start_reg,
@@ -953,6 +958,7 @@ fn emit_fk_self_ref_old_key_check(
                 extra_amount: 0,
             });
         }
+
         // The affinities of the parent columns apply to the key in the stored
         // form of the parent columns.
         emit_child_key_in_parent_form(
@@ -963,6 +969,7 @@ fn emit_fk_self_ref_old_key_check(
             probe,
             skip,
         )?;
+
         if let Some(cnt) = NonZeroUsize::new(ncols) {
             let affinities: String = fk_ref
                 .parent_key()
@@ -974,6 +981,7 @@ fn emit_fk_self_ref_old_key_check(
                 affinities,
             });
         }
+
         for (k, parent) in fk_ref.parent_key().enumerate() {
             let parent_affinity = table_btree.columns()[parent.pos].affinity();
             program.emit_insn(Insn::Ne {
@@ -1113,9 +1121,11 @@ pub(super) fn child_index_for_fk(
         .columns
         .iter()
         .any(|column| matches!(column.comparison, ForeignKeyComparison::CastChild { .. }));
+
     if casts_child_values {
         return None;
     }
+
     let child_cols = &fk_ref.fk.child_columns;
     resolver.with_schema(database_id, |s| {
         s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
@@ -1283,6 +1293,7 @@ pub(crate) fn emit_fk_child_new_key_check(
                 }
             }
         }
+
         if is_deferred {
             return emit_fk_violation(p, true, None);
         }
@@ -1336,6 +1347,7 @@ pub(crate) fn emit_fk_child_new_key_check(
     // coerces the child value, as the rowid lookup does.
     if is_self_ref && !fk_ref.parent_uses_rowid {
         let self_mismatch = program.allocate_label();
+
         for column in fk_ref.columns.iter() {
             let child_reg = emit_child_value_in_parent_form(
                 program,
@@ -1426,6 +1438,7 @@ pub(crate) fn emit_fk_child_new_key_check(
         // affinities of the parent columns.
         let missing = program.allocate_label();
         let probe = program.alloc_registers(ncols);
+
         for (k, column) in fk_ref.columns.iter().enumerate() {
             program.emit_insn(Insn::Copy {
                 src_reg: new_reg(column.child_pos),
@@ -1433,6 +1446,7 @@ pub(crate) fn emit_fk_child_new_key_check(
                 extra_amount: 0,
             });
         }
+
         emit_child_key_in_parent_form(
             program,
             resolver,
@@ -1441,6 +1455,7 @@ pub(crate) fn emit_fk_child_new_key_check(
             probe,
             missing,
         )?;
+
         if let Some(cnt) = NonZeroUsize::new(ncols) {
             program.emit_insn(Insn::Affinity {
                 start_reg: probe,
@@ -1497,6 +1512,7 @@ fn emit_unchanged_child_key_failure(
         fk_ref.columns.iter().map(|column| column.child_pos),
         resolver,
     )?;
+
     for column in fk_ref.columns.iter() {
         let old_reg = old_row.to_column_reg(column.child_pos);
         let old = emit_child_value_in_search_form(program, resolver, child_tbl, column, old_reg)?;
@@ -1510,6 +1526,7 @@ fn emit_unchanged_child_key_failure(
             collation: column.child_search_collation().clone(),
         });
     }
+
     program.emit_insn(Insn::NotSupported {
         message: format!(
             "an UPDATE that keeps the foreign key ({}) of a row that has no parent row is not supported, because the check of such a key depends on the transaction that inserted the row",
@@ -1613,11 +1630,12 @@ fn copy_key_from_values(
     Ok(())
 }
 
-/// Emit instructions to detect if key values have changed between old and new registers.
-/// NULL values compare equal here, and each key column compares with the
-/// collation of its parent column, matching SQLite's FK action WHEN guard
-/// (`old.k IS new.k`, where old.k has the parent column's collation).
-/// Jumps to `skip_label` if all values are equal, falls through to `changed_label` if any differ.
+/// Emit instructions to detect if key values have changed between old and new
+/// registers. NULL values compare equal here, and each key column compares with
+/// the collation of its parent column, matching SQLite's FK action WHEN guard
+/// (`old.k IS new.k`, where old.k has the parent column's collation). Jumps to
+/// `skip_label` if all values are equal, falls through to `changed_label` if
+/// any differ.
 fn emit_key_change_check<'a>(
     program: &mut ProgramBuilder,
     old_key_start: usize,
@@ -1627,6 +1645,7 @@ fn emit_key_change_check<'a>(
     changed_label: BranchOffset,
 ) {
     let ncols = parent_collations.len();
+
     for (i, collation) in parent_collations.enumerate() {
         let next = if i + 1 == ncols {
             None
@@ -1792,6 +1811,7 @@ fn generate_fk_action_stmt(
     // so the collation and the affinity of its parameter decide the
     // comparison.
     let mut conditions: Option<Expr> = None;
+
     for (i, (column, child_col)) in fk_ref.columns.iter().zip(child_cols.iter()).enumerate() {
         let condition = Expr::Binary(
             Box::new(Expr::Parameter(action_old_key_parameter(
@@ -1809,6 +1829,7 @@ fn generate_fk_action_stmt(
             ),
         });
     }
+
     let where_clause = Some(Box::new(
         conditions.expect("a foreign key has at least one column"),
     ));
@@ -1841,6 +1862,7 @@ fn generate_fk_action_stmt(
                     // action assigns it to the child column with the
                     // dialect's cast, as PostgreSQL does.
                     let column = &fk_ref.columns[i];
+
                     Expr::Parameter(ast::Parameter::for_column(
                         fk_param(child_cols.len() + i + 1),
                         action_parameter_type(&fk_ref.parent_table, column.parent.pos, schema)?,
@@ -1857,6 +1879,7 @@ fn generate_fk_action_stmt(
                 RefAct::SetNull => Expr::Literal(Literal::Null),
                 RefAct::NoAction | RefAct::Restrict => unreachable!("rejected above"),
             };
+
             Ok(ast::Set {
                 col_names: vec![Name::from_string(col)],
                 expr: Box::new(value),
@@ -1873,6 +1896,7 @@ fn generate_fk_action_stmt(
         where_clause,
         returning: vec![],
     });
+
     Ok((Box::new(stmt), description))
 }
 
@@ -1900,6 +1924,7 @@ fn action_old_key_parameter(
         CollationSeq::Text(collation) => Some(collation.name()),
         CollationSeq::Type(_) => None,
     };
+
     Ok(ast::Parameter::for_column(
         fk_param(i + 1),
         custom_type,
@@ -1914,6 +1939,7 @@ fn action_old_key_parameter(
 /// action (`$1 = k::bpchar`).
 fn action_child_key(column: &ForeignKeyColumn, child_col: &str) -> Expr {
     let child_key = Expr::Id(Name::from_string(child_col));
+
     match &column.comparison {
         ForeignKeyComparison::CastChild { to } => Expr::Cast {
             expr: Box::new(child_key),
@@ -1940,9 +1966,11 @@ fn action_parameter_type(
     schema: &Schema,
 ) -> Result<Option<ast::Type>> {
     let column = &table.columns()[pos];
+
     let Some(custom_type) = column_custom_type_of(column, table.is_strict, schema) else {
         return Ok(None);
     };
+
     // The action gives the parameter a stored key value, and a parameter
     // holds a value as its type reads it. Only a STRUCT or UNION reads its
     // stored values changed. Neither frontend lets such a type be a key, but
@@ -1951,6 +1979,7 @@ fn action_parameter_type(
     let reads_stored_values_unchanged = schema
         .resolve_type(&column.ty_str, table.is_strict)?
         .is_some_and(|resolved| resolved.reads_stored_values_unchanged());
+
     if !reads_stored_values_unchanged {
         return Err(LimboError::InternalError(format!(
             "foreign key action cannot pass the key of {}.{} as a value of type {}, which does not read its stored values unchanged",
@@ -1959,6 +1988,7 @@ fn action_parameter_type(
             column.ty_str
         )));
     }
+
     Ok(Some(custom_type.type_name()))
 }
 
@@ -2023,9 +2053,11 @@ fn fire_fk_action(
         fk_ref.fk.clone(),
         description,
     )?;
+
     if let Some(no_child) = no_child {
         program.preassign_label_to_next_insn(no_child);
     }
+
     Ok(())
 }
 
@@ -2530,6 +2562,7 @@ fn parent_key_in_child_form(
     if !fk_ref.converts_key_to_child_form() {
         return parent_key_start;
     }
+
     let ncols = fk_ref.columns.len();
     let key = program.alloc_registers(ncols);
     program.emit_insn(Insn::Copy {
@@ -2537,11 +2570,13 @@ fn parent_key_in_child_form(
         dst_reg: key,
         extra_amount: ncols - 1,
     });
+
     for (i, column) in fk_ref.columns.iter().enumerate() {
         if let Some(func) = column.key_to_child_form() {
             emit_conversion_call(program, func, key + i, key + i, no_match);
         }
     }
+
     key
 }
 
@@ -2554,9 +2589,11 @@ fn parent_key_in_child_form(
 fn child_key_takes_parent_stored_key(schema: &Schema, fk_ref: &ResolvedFkRef) -> bool {
     let child_bt = &fk_ref.child_table;
     let parent_bt = &fk_ref.parent_table;
+
     fk_ref.columns.iter().all(|column| {
         let child_col = &child_bt.columns()[column.child_pos];
         let parent_col = &parent_bt.columns()[column.parent.pos];
+
         match (
             schema.column_has_custom_type(child_col, child_bt.is_strict),
             schema.column_has_custom_type(parent_col, parent_bt.is_strict),
@@ -2584,6 +2621,7 @@ pub(crate) fn emit_child_key_in_parent_form(
 ) -> Result<()> {
     for (i, column) in columns.iter().enumerate() {
         let reg = start + i;
+
         match &column.comparison {
             ForeignKeyComparison::StoredValues => {}
             ForeignKeyComparison::Converted(conversion) => {
@@ -2594,6 +2632,7 @@ pub(crate) fn emit_child_key_in_parent_form(
             }
         }
     }
+
     Ok(())
 }
 
@@ -2698,6 +2737,7 @@ fn emit_key_value_in_child_form(
     let Some(func) = column.key_to_child_form() else {
         return src;
     };
+
     let dest = program.alloc_register();
     emit_conversion_call(program, func, src, dest, no_match);
     dest

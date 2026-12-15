@@ -1316,9 +1316,11 @@ pub(crate) fn cast_target_of(target: TypeRef, schema: &Schema) -> Result<TypeRef
     let TypeIdentity::Registered(type_def) = &target.identity else {
         return Ok(target);
     };
+
     if !type_def.is_domain {
         return Ok(target);
     }
+
     let resolved = schema
         .resolve_type_unchecked(type_def.stored_name())?
         .ok_or_else(|| {
@@ -1331,6 +1333,7 @@ pub(crate) fn cast_target_of(target: TypeRef, schema: &Schema) -> Result<TypeRef
         Some(base) => TypeIdentity::Registered(Arc::clone(base)),
         None => TypeIdentity::Name(resolved.primitive.clone()),
     };
+
     Ok(TypeRef { identity, ..target })
 }
 
@@ -1347,6 +1350,7 @@ pub(crate) fn type_ref_of_name(
         Some(type_def) => TypeIdentity::Registered(Arc::clone(type_def)),
         None => TypeIdentity::Name(name.to_string()),
     };
+
     TypeRef {
         identity,
         array_dimensions,

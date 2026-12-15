@@ -143,6 +143,7 @@ pub(crate) fn emit_check_of_child(
 ) -> Result<()> {
     let child_cursor_id = open_read_table(program, table, database_id);
     let mut parents: Vec<OpenParent> = Vec::try_with_capacity_ext(items.len())?;
+
     for item in items {
         parents.try_push(match &item.parent {
             FkCheckParent::Missing => OpenParent::Missing,
@@ -242,6 +243,7 @@ pub(crate) fn emit_check_of_child(
                 let violation = program.allocate_label();
                 let key_len = item.child_pos.len();
                 let key_start = program.alloc_registers(key_len);
+
                 for (i, &pos) in item.child_pos.iter().enumerate() {
                     program.emit_insn(Insn::Copy {
                         src_reg: columns.to_column_reg(pos),
@@ -249,9 +251,11 @@ pub(crate) fn emit_check_of_child(
                         extra_amount: 0,
                     });
                 }
+
                 emit_child_key_in_parent_form(
                     program, resolver, table, fk_columns, key_start, violation,
                 )?;
+
                 if let Some(count) = std::num::NonZeroUsize::new(key_len) {
                     program.emit_insn(Insn::Affinity {
                         start_reg: key_start,
@@ -259,6 +263,7 @@ pub(crate) fn emit_check_of_child(
                         affinities: build_index_affinity_string(index, parent_tbl),
                     });
                 }
+
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,
                     target_pc: next_fk,

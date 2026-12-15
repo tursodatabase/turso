@@ -20,7 +20,13 @@ use turso_core::{Func, Numeric, Register, Value};
 /// timestamp and a timestamptz store the same number, because the session
 /// time zone is UTC.
 ///
-/// FIXME(pg-catalog): This hand-codes the cross-type equality of the btree operator family `datetime_ops`, whose support functions `date_cmp_timestamp`, `timestamp_cmp_date`, `date_cmp_timestamptz` and `timestamptz_cmp_date` (pg_amproc) compare a date with a timestamp in an index search. The engine compares only values of one stored form when it searches an index, so it converts the key first. Index searches that compare two types through the support functions of pg_amproc replace this.
+/// FIXME(pg-catalog): This hand-codes the cross-type equality of the btree
+/// operator family `datetime_ops`, whose support functions
+/// `date_cmp_timestamp`, `timestamp_cmp_date`, `date_cmp_timestamptz` and
+/// `timestamptz_cmp_date` (pg_amproc) compare a date with a timestamp in an
+/// index search. The engine compares only values of one stored form when it
+/// searches an index, so it converts the key first. Index searches that compare
+/// two types through the support functions of pg_amproc replace this.
 pub(crate) fn foreign_key_conversion(child: i64, parent: i64) -> Option<ForeignKeyConversion> {
     let is_timestamp = |oid| matches!(oid, TIMESTAMP_OID | TIMESTAMPTZ_OID);
     let [to_timestamp, to_date] = &*CONVERSION_FUNCTIONS;
@@ -29,6 +35,7 @@ pub(crate) fn foreign_key_conversion(child: i64, parent: i64) -> Option<ForeignK
         (child, DATE_OID) if is_timestamp(child) => (to_date, to_timestamp),
         _ => return None,
     };
+
     Some(ForeignKeyConversion {
         to_parent: to_parent.clone(),
         to_child: to_child.clone(),
@@ -53,6 +60,7 @@ static CONVERSION_FUNCTIONS: LazyLock<[Func; 2]> = LazyLock::new(|| {
             let [arg] = args else {
                 unreachable!("FunctionArity::Exact(1) gives a key conversion one argument");
             };
+
             match arg.get_value() {
                 Value::Numeric(Numeric::Integer(stored)) => conversion.run(*stored),
                 Value::Null => Ok(None),
@@ -65,6 +73,7 @@ static CONVERSION_FUNCTIONS: LazyLock<[Func; 2]> = LazyLock::new(|| {
             true,
             step,
         );
+
         Func::External(Arc::new(function))
     })
 });
@@ -100,6 +109,7 @@ impl KeyConversion {
     /// operators of that type do.
     fn run(self, stored: i64) -> turso_core::Result<Option<i64>> {
         let not_stored = || not_stored(&Value::from_i64(stored), self.source());
+
         match self {
             Self::DateToTimestamp => {
                 let days = i32::try_from(stored)
@@ -108,19 +118,23 @@ impl KeyConversion {
                         matches!(days, DATE_NOBEGIN | DATE_NOEND) || is_valid_date(days)
                     })
                     .ok_or_else(not_stored)?;
+
                 // A date after the last timestamp is equal to no timestamp, as
                 // in PostgreSQL's date2timestamp_opt_overflow.
                 Ok(date_to_timestamp(days).ok())
             }
             Self::TimestampToDate => {
                 let is_infinite = is_infinite_timestamp(stored);
+
                 if !is_infinite && !is_valid_timestamp(stored) {
                     return Err(not_stored());
                 }
+
                 // Only the timestamp at midnight of a date is equal to it.
                 if !is_infinite && stored % USECS_PER_DAY != 0 {
                     return Ok(None);
                 }
+
                 Ok(Some(i64::from(timestamp_to_date(stored)?)))
             }
         }
