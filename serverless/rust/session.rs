@@ -52,7 +52,7 @@ pub struct StmtOutput {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
     pub rows_affected: u64,
-    pub last_insert_rowid: Option<i64>,
+    pub(crate) last_insert_rowid: Option<i64>,
 }
 
 pub struct Session {

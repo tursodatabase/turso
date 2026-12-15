@@ -568,6 +568,87 @@ fn is_transaction_control_statement(sql: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{named_params, BatchStatement};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    /// Serve one cursor response on a loopback connection and return its port.
+    async fn serve_cursor_response(response_body: String) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let head_end = loop {
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            };
+            let head = String::from_utf8_lossy(&request[..head_end]);
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let body_start = head_end + 4;
+            while request.len() < body_start + content_length {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn query_reports_insert_rowid_after_draining_rows() {
+        let response_body = [
+            r#"{"baton":null,"base_url":null}"#,
+            r#"{"type":"step_begin","step":0,"cols":[{"name":"id","decltype":null}]}"#,
+            r#"{"type":"row","row":[{"type":"integer","value":"0"}]}"#,
+            r#"{"type":"step_end","affected_row_count":0,"last_insert_rowid":0}"#,
+            r#"{"type":"step_begin","step":1,"cols":[]}"#,
+            r#"{"type":"step_end","affected_row_count":0,"last_insert_rowid":null}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let port = serve_cursor_response(response_body).await;
+        let conn = Connection::new(&format!("http://127.0.0.1:{port}"), None, None);
+
+        let mut rows = conn
+            .query("INSERT INTO t VALUES (0) RETURNING id", ())
+            .await
+            .unwrap();
+        assert_eq!(rows.last_insert_rowid(), None);
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64>(0).unwrap(), 0);
+        assert_eq!(rows.last_insert_rowid(), None);
+        assert!(rows.next().await.unwrap().is_none());
+        assert_eq!(rows.last_insert_rowid(), Some(0));
+        assert!(rows.next().await.unwrap().is_none());
+        assert_eq!(rows.last_insert_rowid(), Some(0));
+        assert_eq!(conn.last_insert_rowid(), 0);
+    }
 
     #[test]
     fn batch_preflight_reports_late_infinite_positional_param() {
