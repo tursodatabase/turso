@@ -139,7 +139,6 @@ expect {
     2026-01-01 10:00:00+00
 }
 
-@compat-gap "type:timestamptz"
 test timestamptz-input-zone-name {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00:00 Europe/Helsinki');
@@ -148,8 +147,6 @@ test timestamptz-input-zone-name {
 expect {
     2026-01-01 08:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test timestamptz-input-mdy-slashes {
     CREATE TABLE t (id int, created_at timestamptz);
@@ -351,15 +348,12 @@ expect {
     2026-08-19 00:00:00+00
 }
 
-@compat-gap "function:date_trunc"
 test date-trunc-with-zone {
     SELECT date_trunc('day', timestamptz '2026-08-19 01:00+00', 'Asia/Tokyo');
 }
 expect {
     2026-08-18 15:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test date-trunc-invalid-field {
     SELECT date_trunc('fortnight', timestamptz '2026-08-19 13:45:56.789012+00');
@@ -457,7 +451,6 @@ expect {
     2026
 }
 
-@compat-gap "function:timezone"
 test at-time-zone-utc {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -466,10 +459,7 @@ test at-time-zone-utc {
 expect {
     2026-01-31 10:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:timezone"
 test at-time-zone-name {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -478,8 +468,6 @@ test at-time-zone-name {
 expect {
     2026-01-31 12:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 test isfinite-timestamptz {
     CREATE TABLE t (ts timestamptz);
@@ -635,28 +623,22 @@ expect {
     Asia/Tokyo
     2026-01-31 19:20:30+09
 }
-@sqlstate 42704
+@sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:show"
 test show-timezone {
     SHOW timezone;
 }
 expect {
     Etc/UTC
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:current_setting"
 test current-setting-timezone {
     SELECT current_setting('TimeZone');
 }
 expect {
     Etc/UTC
 }
-@sqlstate 42704
-expect @tursopg error {}
 
 @compat-gap "syntax:set"
 test set-datestyle {
@@ -834,17 +816,12 @@ expect @tursopg error {
     a type modifier in a cast is not supported
 }
 
-@compat-gap "type:time"
 test time-input-with-a-zone-of-the-tz-database {
     SELECT '10:00 Europe/Helsinki'::time;
 }
 @sqlstate 22007
 expect error {
     invalid input syntax for type time: "10:00 Europe/Helsinki"
-}
-@sqlstate 0A000
-expect @tursopg error {
-    time zone "europe/helsinki" is not supported
 }
 
 # The frontend has no function for generate_series over timestamps with an

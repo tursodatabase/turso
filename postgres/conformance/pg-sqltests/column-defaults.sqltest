@@ -94,3 +94,48 @@ test default-call-without-a-best-candidate-fails-at-create {
 expect error {
     function age\(unknown\) is not unique
 }
+
+test added-column-default-negates-a-negative-number {
+    CREATE TABLE d (id int);
+    INSERT INTO d VALUES (1);
+    ALTER TABLE d ADD COLUMN n int DEFAULT OPERATOR(pg_catalog.-) (-1);
+    SELECT n FROM d;
+}
+expect {
+    1
+}
+
+test column-default-negates-a-negative-number {
+    CREATE TABLE d (n int DEFAULT OPERATOR(pg_catalog.-) (-1));
+    INSERT INTO d DEFAULT VALUES;
+    SELECT n FROM d;
+}
+expect {
+    1
+}
+
+test default-in-the-first-values-list-of-a-set-operation-is-refused {
+    CREATE TABLE t (a int DEFAULT 7);
+    INSERT INTO t VALUES (DEFAULT) UNION ALL VALUES (2);
+}
+@sqlstate 42601
+expect error {
+}
+
+test default-in-a-later-values-list-of-a-set-operation-is-refused {
+    CREATE TABLE t (a int DEFAULT 7);
+    INSERT INTO t SELECT 1 UNION ALL VALUES (DEFAULT);
+}
+@sqlstate 42601
+expect error {
+}
+
+test default-in-each-row-of-a-values-list-that-is-the-source {
+    CREATE TABLE t (a int DEFAULT 7, b int DEFAULT 8);
+    INSERT INTO t VALUES (DEFAULT, 1), (5, DEFAULT);
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    5|8
+    7|1
+}

@@ -1258,6 +1258,7 @@ impl WriteSql for Expr {
                 ParameterKind::Named(name) => s.text(name),
                 ParameterKind::Anonymous
                 | ParameterKind::Numbered
+                | ParameterKind::Declared(_)
                 | ParameterKind::CallerColumn { .. } => {
                     let indexed = format!("?{}", parameter.index.get());
                     s.text(indexed.as_str())

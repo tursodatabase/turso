@@ -104,7 +104,7 @@ fn from_array(
             let call = conversion_call_by_name(operand, &output_array_name(source), string.name());
             Ok(Some(CastDecision::Applied(coerce_to_modifier(
                 call, string, target, context,
-            ))))
+            )?)))
         }
         _ => Err(no_cast(source, target, context)),
     }
@@ -138,7 +138,7 @@ fn reads_text_as_array(
         return Ok(None);
     };
     let name = array_name_of(element, target.array_dimensions);
-    let call = match modifier_typmod(element, &target_element) {
+    let call = match modifier_typmod(element, &target_element)? {
         Some((_, typmod)) => element_call(operand, &name, &name, typmod, context),
         None if !element.is_string() && type_input(element.oid()).is_some() => {
             conversion_call_by_name(operand, &name, &name)
@@ -177,7 +177,7 @@ fn between_arrays(
         resolve(source_type, target_type, context).map_err(|_| no_cast(source, target, context))?;
     let converts =
         matches!(resolution, Resolution::Convert) && needs_conversion(source_type, target_type);
-    let typmod = modifier_typmod(target_type, &target_element).map(|(_, typmod)| typmod);
+    let typmod = modifier_typmod(target_type, &target_element)?.map(|(_, typmod)| typmod);
     if !converts && typmod.is_none() {
         return Ok(None);
     }

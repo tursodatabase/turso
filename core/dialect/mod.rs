@@ -95,6 +95,17 @@ pub struct SqlFunction {
     pub body: Expr,
 }
 
+/// What a dialect finds for a call of an SQL function.
+pub enum SqlFunctionLookup {
+    /// The call is of no SQL function.
+    None,
+    Found(SqlFunction),
+    /// Several SQL functions take that number of arguments, and the types of
+    /// the arguments choose between them. The error refuses a call whose
+    /// argument types are not known.
+    NeedsArgumentTypes(crate::LimboError),
+}
+
 /// What a scalar function may read besides its arguments.
 pub struct ScalarFuncContext<'a> {
     pub connection: &'a Arc<Connection>,
@@ -363,16 +374,18 @@ pub trait Dialect: Send + Sync + 'static {
     fn exec_scalar_function(&self, conn: &Connection, name: &str, args: &[Value]) -> Result<Value>;
 
     /// The SQL function that a call of `name` with `argument_count`
-    /// arguments calls, or None when the dialect has no such function. A
-    /// dialect uses it for functions that users define with an SQL
-    /// expression. Consulted for a name that [`Dialect::resolve_function`]
-    /// does not resolve, before extension functions.
+    /// arguments calls. A dialect uses it for functions that users define
+    /// with an SQL expression. Consulted for a name that
+    /// [`Dialect::resolve_function`] does not resolve, before extension
+    /// functions. `argument_types` gives the types of the arguments once
+    /// they are bound, and is None before that.
     fn resolve_sql_function(
         &self,
         scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<SqlFunction>>;
+        argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
+    ) -> Result<SqlFunctionLookup>;
 
     /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
@@ -1014,6 +1027,11 @@ pub use crate::translate::expr::expr_type::{
 #[derive(Debug, Clone)]
 pub enum FunctionChoice {
     /// The engine's own rules run the call. SQLite always gives this.
+    ///
+    /// FIXME(pg-proc-only): The PostgreSQL frontend must not give this. It runs
+    /// a SQLite function on the stored form of the arguments. Every call of the
+    /// PostgreSQL frontend is resolved through pg_proc and runs the function of
+    /// the `prosrc` of its row. It is to be removed from that frontend.
     LeftToTheEngine,
     /// The call runs with the changes of the choice.
     Chosen(ChosenFunction),

@@ -454,6 +454,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The visibility step compares the pull request with its base, the
+          # first parent of the merge commit.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -477,6 +481,38 @@ jobs:
           npm install --global @ast-grep/cli@0.51.3
           scripts/lint/gen-funnel-rules.sh --check
           scripts/lint/run.sh
+      # A build of the visibility tool needs the rustc-dev component, a
+      # download of 115 MB that uses 561 MB of disk. Thus the cache keeps the
+      # built tool. The key changes when the tool or the toolchain changes. A
+      # pull request can read the caches of main, but not the caches of other
+      # pull requests. Thus a push to main also builds the tool when the cache
+      # does not have it.
+      - name: Restore the visibility tool
+        id: visibility-tool
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/turso-visibility
+          key: visibility-tool-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'tools/visibility/**') }}
+      - name: Build and check the visibility tool
+        # tools/visibility is not in the workspace, so the steps above do not
+        # check it. The cache keeps the tool only when the job succeeds, so a
+        # tool from the cache passed these checks.
+        if: steps.visibility-tool.outputs.cache-hit != 'true'
+        run: |
+          rustup component add rustc-dev
+          target_dir="$(scripts/cargo-target-dir)"
+          manifest=tools/visibility/Cargo.toml
+          cargo fmt --check --manifest-path "$manifest"
+          RUSTC_BOOTSTRAP=1 cargo clippy --locked --manifest-path "$manifest" --target-dir "$target_dir" --all-targets -- --deny=warnings
+          RUSTC_BOOTSTRAP=1 cargo test --locked --manifest-path "$manifest" --target-dir "$target_dir"
+          RUSTC_BOOTSTRAP=1 cargo build --locked --manifest-path "$manifest" --target-dir "$target_dir"
+          mkdir -p ~/.cache/turso-visibility
+          cp "$target_dir/debug/turso-visibility" ~/.cache/turso-visibility/
+      - name: Visibility of changed items
+        # Only a pull request has a base to compare with.
+        if: github.event_name == 'pull_request'
+        run: |
+          TURSO_VISIBILITY_BIN="$HOME/.cache/turso-visibility/turso-visibility" scripts/lint/visibility.sh --base HEAD^1
 
   simulator:
     runs-on: blacksmith-4vcpu-ubuntu-2404

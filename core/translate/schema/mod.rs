@@ -1860,6 +1860,10 @@ pub fn translate_create_table(
     for column in table.columns() {
         check_default_type(column, resolver)?;
     }
+    // The catalog command of the dialect reads the key columns of each
+    // constraint, so a key column that the table does not have must fail
+    // here, before the dialect sees the table.
+    check_key_columns_exist(&table, &normalized_tbl_name)?;
     let index_regs = collect_autoindexes(&table, program)?;
 
     // SQLite compiles `SELECT * FROM t` at the end of CREATE TABLE, after all other
@@ -2236,6 +2240,18 @@ fn collect_autoindexes(
     } else {
         Ok(Some(regs))
     }
+}
+
+/// Fails when a PRIMARY KEY or UNIQUE constraint of `table` names a column
+/// that the table does not have. `name` is the name of the table as the
+/// statement wrote it.
+fn check_key_columns_exist(table: &BTreeTable, name: &str) -> Result<()> {
+    for column in table.unique_sets.iter().flat_map(|set| &set.columns) {
+        if table.get_column(&column.name).is_none() {
+            bail_parse_error!("Column {} not found in table {name}", column.name);
+        }
+    }
+    Ok(())
 }
 
 fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImpl>) -> String {

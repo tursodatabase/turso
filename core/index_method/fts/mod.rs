@@ -57,8 +57,8 @@ use tantivy::{
         TextFieldIndexing, TextOptions,
     },
     tokenizer::{
-        NgramTokenizer, RawTokenizer, SimpleTokenizer, TextAnalyzer, TokenStream,
-        WhitespaceTokenizer,
+        Language, NgramTokenizer, RawTokenizer, SimpleTokenizer, Stemmer, TextAnalyzer, Token,
+        TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer,
     },
     DocAddress, DocSet, Index, IndexReader, IndexSettings, Searcher, SegmentReader,
     TantivyDocument, Term, TERMINATED,
@@ -600,9 +600,27 @@ impl SearcherCache {
     }
 }
 
+/// The fields of the documents of one FTS index.
+struct FtsFields {
+    /// The user-visible index name, for error messages.
+    index_name: String,
+    /// The Tantivy field of each indexed column.
+    indexed: Vec<(IndexColumn, Field)>,
+    /// The fields that the query parser searches.
+    default: Vec<Field>,
+    /// The boost of each field that has a weight in the WITH clause.
+    boosts: Vec<(Field, f32)>,
+}
+
 /// Attachment-level shared state.
-#[derive(Default)]
 struct FtsShared {
+    /// The schema objects of the index. They are here, and not in each cursor,
+    /// because each query opens a cursor and the names in the objects do not
+    /// change.
+    store: FtsStore,
+    /// The fields of the documents of the index. They are here for the same
+    /// reason as `store`.
+    fields: FtsFields,
     segment_bytes: Mutex<SegmentByteCache>,
     searchers: Mutex<SearcherCache>,
     /// The one cursor currently allowed to flush this index per connection.
@@ -627,6 +645,19 @@ impl std::fmt::Debug for FtsShared {
 }
 
 impl FtsShared {
+    fn new(fields: FtsFields) -> Self {
+        Self {
+            store: FtsStore::new(&fields.index_name),
+            fields,
+            segment_bytes: Mutex::default(),
+            searchers: Mutex::default(),
+            writer_slot: Mutex::default(),
+            scratch: Mutex::default(),
+            visible_segment_estimate: AtomicUsize::default(),
+            stats: FtsRuntimeStats::default(),
+        }
+    }
+
     /// The scratch index exists because tantivy only hands out `SegmentMeta`
     /// values through an `Index`'s segment inventory
     /// (`Index::new_segment_meta`), and the read path needs one per visible
@@ -662,12 +693,8 @@ pub struct FtsIndexAttachment {
     /// Tantivy fields for the document identity
     identity_hi_field: Field,
     identity_lo_field: Field,
-    /// Schema fields for each indexed column
-    indexed_fields: Vec<(IndexColumn, Field)>,
     /// Parsed query patterns for FTS queries
     patterns: Vec<Select>,
-    /// Weights for each field in FTS scoring, from the WITH clause.
-    field_weights: HashMap<String, f32>,
     /// (min_gram, max_gram) for the ngram tokenizer, from the WITH clause
     /// `min_gram`/`max_gram` keys. [DEFAULT_NGRAM_WINDOW] unless configured.
     ngram_window: (usize, usize),
@@ -678,11 +705,78 @@ pub struct FtsIndexAttachment {
 pub const SUPPORTED_TOKENIZERS: &[&str] = &[
     "default",    // Tantivy default: lowercase + punctuation split + 40 char limit
     "en_stem",    // Like default, plus English stemming ("running" matches "runs")
+    "ru_stem",    // Lowercase and apply Russian Snowball stemming
     "raw",        // No tokenization - exact match only
     "simple",     // Basic whitespace/punctuation split
     "whitespace", // Split on whitespace only
     "ngram",      // N-gram tokenizer (2-3 chars by default)
 ];
+
+#[derive(Clone)]
+struct RussianYoToYeFilter;
+
+impl TokenFilter for RussianYoToYeFilter {
+    type Tokenizer<T: Tokenizer> = RussianYoToYeFilterWrapper<T>;
+
+    fn transform<T: Tokenizer>(self, tokenizer: T) -> Self::Tokenizer<T> {
+        RussianYoToYeFilterWrapper {
+            tokenizer,
+            buffer: String::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RussianYoToYeFilterWrapper<T> {
+    tokenizer: T,
+    buffer: String,
+}
+
+impl<T: Tokenizer> Tokenizer for RussianYoToYeFilterWrapper<T> {
+    type TokenStream<'a> = RussianYoToYeTokenStream<'a, T::TokenStream<'a>>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        self.buffer.clear();
+        RussianYoToYeTokenStream {
+            buffer: &mut self.buffer,
+            tail: self.tokenizer.token_stream(text),
+        }
+    }
+}
+
+struct RussianYoToYeTokenStream<'a, T> {
+    buffer: &'a mut String,
+    tail: T,
+}
+
+impl<T: TokenStream> TokenStream for RussianYoToYeTokenStream<'_, T> {
+    fn advance(&mut self) -> bool {
+        if !self.tail.advance() {
+            return false;
+        }
+        let text = &self.tail.token().text;
+        if text.contains('ё') || text.contains('Ё') {
+            self.buffer.clear();
+            for character in text.chars() {
+                self.buffer.push(if matches!(character, 'ё' | 'Ё') {
+                    'е'
+                } else {
+                    character
+                });
+            }
+            std::mem::swap(&mut self.tail.token_mut().text, self.buffer);
+        }
+        true
+    }
+
+    fn token(&self) -> &Token {
+        self.tail.token()
+    }
+
+    fn token_mut(&mut self) -> &mut Token {
+        self.tail.token_mut()
+    }
+}
 
 /// Supported keys in the WITH clause of an FTS index
 pub const SUPPORTED_WITH_KEYS: &[&str] = &[
@@ -896,6 +990,17 @@ impl FtsIndexAttachment {
         }
 
         let schema = schema_builder.build();
+        let default = indexed_fields.iter().map(|(_, f)| *f).collect();
+        let boosts = indexed_fields
+            .iter()
+            .filter_map(|(col, field)| field_weights.get(&col.name).map(|&boost| (*field, boost)))
+            .collect();
+        let shared = Arc::new(FtsShared::new(FtsFields {
+            index_name: cfg.index_name.clone(),
+            indexed: indexed_fields,
+            default,
+            boosts,
+        }));
 
         Ok(Self {
             cfg,
@@ -903,11 +1008,9 @@ impl FtsIndexAttachment {
             rowid_field,
             identity_hi_field,
             identity_lo_field,
-            indexed_fields,
             patterns,
-            field_weights,
             ngram_window,
-            shared: Arc::new(FtsShared::default()),
+            shared,
         })
     }
 }
@@ -1134,7 +1237,10 @@ enum FtsState {
         pos: usize,
         /// file_ord -> (chunk_no -> bytes) for the segment at `queue[pos]`.
         chunks: HashMap<u32, HashMap<i64, Vec<u8>>>,
-        seeked: bool,
+        /// The chunk prefix of the segment at `queue[pos]`, which each chunk
+        /// row of the segment starts with. The seek to the first chunk row
+        /// sets it, so `None` means that this seek did not finish.
+        prefix: Option<String>,
         advance_pending: bool,
     },
     /// Assembling the Tantivy view over the loaded segment set.
@@ -1236,14 +1342,6 @@ pub struct FtsCursor {
     identity_lo_field: Field,
     /// (min_gram, max_gram) window for the ngram tokenizer
     ngram_window: (usize, usize),
-    indexed_fields: Vec<(IndexColumn, Field)>,
-    /// The user-visible index name, for error messages.
-    index_name: String,
-    store: FtsStore,
-    /// Pre-computed default fields for QueryParser (avoids rebuilding Vec per query)
-    default_fields: Vec<Field>,
-    /// Pre-computed (Field, boost) pairs for QueryParser (avoids re-iterating per query)
-    field_boosts: Vec<(Field, f32)>,
     shared: Arc<FtsShared>,
     /// This cursor's identity in [`FtsWriterSlot`] claims.
     cursor_instance_id: u64,
@@ -1312,18 +1410,6 @@ pub struct FtsCursor {
 impl FtsCursor {
     /// Creates a new FTS cursor with the given configuration.
     fn new(attachment: &FtsIndexAttachment) -> Self {
-        let store = FtsStore::new(&attachment.cfg.index_name);
-        let indexed_fields = attachment.indexed_fields.clone();
-        let default_fields: Vec<Field> = indexed_fields.iter().map(|(_, f)| *f).collect();
-        let field_boosts: Vec<(Field, f32)> = indexed_fields
-            .iter()
-            .filter_map(|(col, field)| {
-                attachment
-                    .field_weights
-                    .get(&col.name)
-                    .map(|&boost| (*field, boost))
-            })
-            .collect();
         Self {
             allocator: DynAllocator::default(),
             schema: attachment.schema.clone(),
@@ -1331,11 +1417,6 @@ impl FtsCursor {
             identity_hi_field: attachment.identity_hi_field,
             identity_lo_field: attachment.identity_lo_field,
             ngram_window: attachment.ngram_window,
-            indexed_fields,
-            index_name: attachment.cfg.index_name.clone(),
-            store,
-            default_fields,
-            field_boosts,
             shared: Arc::clone(&attachment.shared),
             cursor_instance_id: NEXT_FTS_CURSOR_INSTANCE.fetch_add(1, Ordering::Relaxed),
             connection: None,
@@ -1445,11 +1526,11 @@ impl FtsCursor {
         if self.fts_dir_cursor.is_some() {
             return Ok(());
         }
-        let backing =
-            BackingStore::lookup(conn, database_id, self.store.index())?.ok_or_else(|| {
+        let backing = BackingStore::lookup(conn, database_id, self.shared.store.index())?
+            .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "FTS backing store {} not found",
-                    self.store.table_name()
+                    self.shared.store.table_name()
                 ))
             })?;
         self.fts_dir_cursor = Some(backing.open_cursor()?);
@@ -1463,6 +1544,14 @@ impl FtsCursor {
         tokenizers.register("raw", RawTokenizer::default());
         tokenizers.register("simple", SimpleTokenizer::default());
         tokenizers.register("whitespace", WhitespaceTokenizer::default());
+        let russian_stemmer = TextAnalyzer::builder(SimpleTokenizer::default())
+            .filter(tantivy::tokenizer::LowerCaser)
+            .filter(RussianYoToYeFilter)
+            .filter(Stemmer::new(Language::Russian))
+            .build();
+        // Do not add en_stem's 40-byte RemoveLongFilter here: long Russian
+        // words can exceed 40 UTF-8 bytes because Cyrillic letters use two bytes.
+        tokenizers.register("ru_stem", russian_stemmer);
         // Full n-grams for substring matching (not prefix-only). The window
         // comes from the WITH clause `min_gram`/`max_gram` keys and was
         // validated at CREATE INDEX time, so construction cannot fail here.
@@ -1478,8 +1567,9 @@ impl FtsCursor {
     }
 
     fn build_query_parser(&self, index: &Index) -> Arc<tantivy::query::QueryParser> {
-        let mut parser = tantivy::query::QueryParser::for_index(index, self.default_fields.clone());
-        for &(field, boost) in &self.field_boosts {
+        let mut parser =
+            tantivy::query::QueryParser::for_index(index, self.shared.fields.default.clone());
+        for &(field, boost) in &self.shared.fields.boosts {
             parser.set_field_boost(field, boost);
         }
         Arc::new(parser)
@@ -1674,7 +1764,7 @@ impl FtsCursor {
                         self.state = FtsState::ProbeFormat { rewound: false };
                         continue;
                     }
-                    self.control = Some(match FtsControl::decode(&bytes)? {
+                    self.control = Some(match FtsControl::decode(bytes)? {
                         ControlRecord::Current(control) => control,
                         ControlRecord::OtherVersion(format_version) => {
                             return Err(self.unsupported_format_error(format_version).into());
@@ -1713,7 +1803,7 @@ impl FtsCursor {
                                 "FTS index {name} has a backing store with no control row \
                                  and cannot be written; rebuild it with `DROP INDEX {name}` \
                                  followed by `CREATE INDEX ... USING fts`",
-                                name = self.index_name
+                                name = self.shared.fields.index_name
                             ))
                             .into());
                         }
@@ -1745,7 +1835,7 @@ impl FtsCursor {
                         "FTS index {name} was created by an older version of Turso \
                          and its storage format is no longer supported; rebuild it \
                          with `DROP INDEX {name}` followed by `CREATE INDEX ... USING fts`",
-                        name = self.index_name
+                        name = self.shared.fields.index_name
                     ))
                     .into());
                 }
@@ -1817,7 +1907,7 @@ impl FtsCursor {
                         continue;
                     };
                     let segment_id = parse_segment_id(uuid)?;
-                    let descriptor = SegmentDescriptor::decode(segment_id, &bytes)?;
+                    let descriptor = SegmentDescriptor::decode(segment_id, bytes)?;
                     // Duplicate segment ids in one searcher trip a
                     // SearcherGeneration assert inside Tantivy; dedupe the
                     // registry scan defensively.
@@ -1892,7 +1982,7 @@ impl FtsCursor {
                     queue,
                     pos,
                     chunks,
-                    seeked,
+                    prefix,
                     advance_pending,
                 } => {
                     let Some(descriptor_idx) = queue.get(*pos).copied() else {
@@ -1900,17 +1990,17 @@ impl FtsCursor {
                         continue;
                     };
                     let segment_id = self.scan_descriptors[descriptor_idx].segment_id;
-                    let prefix = segment_chunk_prefix(&segment_id);
                     let cursor = self.fts_dir_cursor.as_mut().ok_or_else(|| {
                         LimboError::InternalError("cursor not initialized".into())
                     })?;
-                    if !*seeked {
-                        let seek_key = seek_key_for_path(&prefix)?;
+                    if prefix.is_none() {
+                        let segment_prefix = segment_chunk_prefix(&segment_id);
+                        let seek_key = seek_key_for_path(&segment_prefix)?;
                         let seek_result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(seek_key.as_record_ref()),
                             SeekOp::GE { eq_only: false },
                         ));
-                        *seeked = true;
+                        *prefix = Some(segment_prefix);
                         if matches!(seek_result, SeekResult::TryAdvance) {
                             *advance_pending = true;
                         }
@@ -1925,7 +2015,10 @@ impl FtsCursor {
                             LimboError::Corrupt("FTS cursor has no record payload".into())
                         })?;
                         let (path, chunk_no, bytes) = row_fields(record)?;
-                        match path.strip_prefix(prefix.as_str()) {
+                        let segment_prefix = prefix
+                            .as_deref()
+                            .expect("the seek to the first chunk row sets the prefix");
+                        match path.strip_prefix(segment_prefix) {
                             Some(file_ord) => {
                                 let file_ord: u32 = file_ord.parse().map_err(|_| {
                                     LimboError::Corrupt(format!(
@@ -1935,7 +2028,7 @@ impl FtsCursor {
                                 if chunks
                                     .entry(file_ord)
                                     .or_default()
-                                    .insert(chunk_no, bytes)
+                                    .insert(chunk_no, bytes.to_vec())
                                     .is_some()
                                 {
                                     return Err(LimboError::Corrupt(format!(
@@ -1974,7 +2067,7 @@ impl FtsCursor {
                         );
                         self.scan_data.insert(descriptor.segment_id, data);
                         *pos += 1;
-                        *seeked = false;
+                        *prefix = None;
                         *advance_pending = false;
                     }
                 }
@@ -2053,7 +2146,7 @@ impl FtsCursor {
             queue,
             pos: 0,
             chunks: HashMap::default(),
-            seeked: false,
+            prefix: None,
             advance_pending: false,
         }
     }
@@ -2073,7 +2166,7 @@ impl FtsCursor {
              {format_version}, this version reads format {FTS_STORAGE_FORMAT_VERSION}) \
              and its storage format is not supported; rebuild it with \
              `DROP INDEX {name}` followed by `CREATE INDEX ... USING fts`",
-            name = self.index_name
+            name = self.shared.fields.index_name
         ))
     }
 
@@ -2100,7 +2193,7 @@ impl FtsCursor {
     /// it. Every later open finds it in the schema and does not run DDL.
     fn ensure_backing_store(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         if self.pending_store_op.is_none() {
-            self.pending_store_op = Some(context.create_backing_schema(&self.store.schema)?);
+            self.pending_store_op = Some(context.create_backing_schema(&self.shared.store.schema)?);
         }
         let op = self.pending_store_op.as_mut().expect("set above");
         return_if_io!(op.step());
@@ -2683,7 +2776,11 @@ impl FtsCursor {
         self.scan_data.clear();
         self.control = None;
         self.invalidate_snapshot_view();
-        self.fts_dir_cursor = None;
+        // The pool of the pager keeps the allocation of the cursor for the
+        // next statement that opens a cursor.
+        if let Some(cursor) = self.fts_dir_cursor.take() {
+            cursor.recycle();
+        }
         self.backing = None;
         self.current_hits.clear();
         self.streaming_hits = None;
@@ -3026,7 +3123,8 @@ impl FtsBackingRowDumper {
             let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
                 (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
             });
-            self.rows.push((path, chunk_no, bytes.len(), hash));
+            self.rows
+                .push((path.to_string(), chunk_no, bytes.len(), hash));
             self.advance_pending = true;
         }
     }
@@ -3103,7 +3201,7 @@ impl IndexMethodCursor for FtsCursor {
         }
         tracing::debug!(
             "FTS destroy: dropping internal storage {}",
-            self.store.table_name()
+            self.shared.store.table_name()
         );
 
         self.open_cursor(&conn, database_id)?;
@@ -3122,7 +3220,7 @@ impl IndexMethodCursor for FtsCursor {
         *self.shared.segment_bytes.lock() = SegmentByteCache::default();
         *self.shared.searchers.lock() = SearcherCache::default();
 
-        let mut op = context.drop_backing_schema(&self.store.schema)?;
+        let mut op = context.drop_backing_schema(&self.shared.store.schema)?;
         if let IOResult::IO(io) = op.step()? {
             self.pending_store_op = Some(op);
             return Ok(IOResult::IO(io));
@@ -3192,7 +3290,13 @@ impl IndexMethodCursor for FtsCursor {
         let mut doc = TantivyDocument::default();
         doc.add_i64(self.rowid_field, rowid);
 
-        for ((col, field), reg) in self.indexed_fields.iter().zip(&values[..values.len() - 1]) {
+        for ((col, field), reg) in self
+            .shared
+            .fields
+            .indexed
+            .iter()
+            .zip(&values[..values.len() - 1])
+        {
             if matches!(
                 self.schema.get_field_entry(*field).field_type(),
                 FieldType::JsonObject(_)
@@ -3364,13 +3468,13 @@ impl IndexMethodCursor for FtsCursor {
                 field
                     .parse::<usize>()
                     .ok()
-                    .and_then(|i| self.default_fields.get(i).copied())
+                    .and_then(|i| self.shared.fields.default.get(i).copied())
                     .ok_or_else(|| {
                         LimboError::InternalError("FTS query_start: invalid field".into())
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        let parser = if selected_fields.len() == self.default_fields.len() {
+        let parser = if selected_fields.len() == self.shared.fields.default.len() {
             Arc::clone(
                 self.cached_parser
                     .as_ref()
@@ -3381,7 +3485,7 @@ impl IndexMethodCursor for FtsCursor {
                 self.index.as_ref().expect("index built with the searcher"),
                 selected_fields,
             );
-            for &(field, boost) in &self.field_boosts {
+            for &(field, boost) in &self.shared.fields.boosts {
                 parser.set_field_boost(field, boost);
             }
             Arc::new(parser)

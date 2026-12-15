@@ -371,6 +371,7 @@ pub fn translate_create_index(
             written_table: &original_tbl_name,
             declared_table: tbl.name.as_str(),
             statement: &written_stmt,
+            index: &idx,
             root_reg: root_page_reg,
         }),
     )?;

@@ -5,8 +5,8 @@ use crate::resolve::{
     get_element_type, is_preferred_type, type_category, CastMethod, Catalog, PgCatalog,
     ANYARRAYOID, ANYENUMOID, INVALID_OID,
 };
-use turso_core::dialect::CastContext;
 use turso_pg_catalog::{PgOpclass, PG_OPCLASS};
+use turso_pg_typing::Coercion;
 
 /// The default btree operator class of the type with the oid `ty`, or None
 /// when PostgreSQL has no such class. `ty` has no domain at the top, and
@@ -65,7 +65,7 @@ fn is_binary_coercible(ty: i64, is_enum: bool, target: i64) -> bool {
         || (target == ANYARRAYOID && get_element_type(&PgCatalog, ty) != INVALID_OID)
         || (target == ANYENUMOID && is_enum)
         || PgCatalog.pg_cast(ty, target).is_some_and(|cast| {
-            cast.method == CastMethod::Binary && cast.context == CastContext::Implicit
+            cast.method == CastMethod::Binary && cast.context == Coercion::Implicit
         })
 }
 

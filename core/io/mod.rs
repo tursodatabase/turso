@@ -569,10 +569,8 @@ pub trait IO: Clock + Send + Sync {
         while !c.finished() {
             self.step()?
         }
-        if let Some(inner) = &c.inner {
-            if let Some(Some(err)) = inner.result.get().copied() {
-                return Err(err.into());
-            }
+        if let Some(err) = c.get_error() {
+            return Err(err.into());
         }
         Ok(())
     }

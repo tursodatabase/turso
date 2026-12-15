@@ -5,7 +5,7 @@
 use crate::ast::{self, Grantee, Privilege, RoleSpec};
 use crate::{
     namespace::{NamespaceId, NamespaceRef},
-    schema::{load::LoadStep, BTreeTable, Index, Schema},
+    schema::{load::LoadStep, BTreeTable, Index, Schema, UniqueSet},
     translate::{
         emitter::Resolver,
         schema::{
@@ -332,6 +332,10 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
+    /// The index as the engine resolved the statement: which key is a
+    /// column of the table and which is an expression. Its root page is not
+    /// known yet.
+    pub index: &'a Index,
     pub root_reg: usize,
 }
 
@@ -510,6 +514,8 @@ pub struct AddConstraint<'a> {
     pub constraint_name: Option<&'a str>,
     /// The automatic index of a new UNIQUE constraint.
     pub automatic_index: Option<&'a AutomaticIndex>,
+    /// The set of a new UNIQUE constraint, one of the sets of `table`.
+    pub unique_set: Option<&'a UniqueSet>,
     pub statement: &'a str,
 }
 

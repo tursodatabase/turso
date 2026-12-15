@@ -30,12 +30,12 @@ use turso_core::{
 };
 use turso_pg_catalog::{CatalogTable, PgNamespace};
 
-use super::{namespace_oid, open_writer, NAME_COLUMN, OWNER_COLUMN};
+use super::{namespace_oid, NAME_COLUMN, OWNER_COLUMN};
 use crate::acl::{Acl, Privileges};
 use crate::catalog::{builtin_schemas, PG_DATABASE_OWNER_OID, SUPERUSER_OID};
 use crate::catalog::{role_id_from_oid, role_name_by_oid, role_oid_by_name};
 use crate::catalog_table::catalog;
-use crate::catalog_writer::Duplicates;
+use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::error::sqlstate_error;
 use crate::roles::{schema_roles, RoleCatalog};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
@@ -412,7 +412,7 @@ fn emit_set_acl(
     owner: i64,
     acl: &str,
 ) -> turso_core::Result<()> {
-    let writer = open_writer(program, ctx.schema)?;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgNamespace>())?;
     let oid = namespace_oid(namespace);
     let has_stored_row = schema_state(ctx.schema)
         .is_some_and(|state| state.namespace_acls.stored.contains_key(&namespace));
