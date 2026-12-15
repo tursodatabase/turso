@@ -10741,9 +10741,7 @@ pub struct PgTruncateStmt {
 }
 
 /// Extracts a TRUNCATE of several tables for the frontend to run.
-pub fn try_extract_truncate(
-    parse_result: &ParseResult,
-) -> Result<Option<PgTruncateStmt>, ParseError> {
+fn try_extract_truncate(parse_result: &ParseResult) -> Result<Option<PgTruncateStmt>, ParseError> {
     use pg_query::NodeRef;
 
     let nodes = parse_result.protobuf.nodes();

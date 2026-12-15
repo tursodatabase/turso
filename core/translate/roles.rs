@@ -295,7 +295,7 @@ fn may_act_as_owner_of_table(
 
 /// [`may_act_as_owner_of_table`] with the relation already resolved: None
 /// means it does not exist, and translation reports that.
-pub(crate) fn may_act_as_owner(
+pub(super) fn may_act_as_owner(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     namespace: Option<NamespaceRef>,

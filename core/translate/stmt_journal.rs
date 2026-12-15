@@ -367,7 +367,7 @@ pub(crate) fn update_checks_fks(
 }
 
 /// Set multi_write / may_abort for DELETE statements.
-pub(crate) fn set_delete_stmt_journal_flags(
+pub(super) fn set_delete_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &DeletePlan,
     resolver: &Resolver,

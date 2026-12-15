@@ -840,7 +840,7 @@ pub(crate) fn dependents_blocking_drop(
 /// directly or through other objects, nearest first. An object in the
 /// connection's removal scope does not count, because the statement removes
 /// it too. `name` is normalized.
-pub(crate) fn dependents_outside_removal(
+pub(super) fn dependents_outside_removal(
     resolver: &Resolver,
     connection: &Connection,
     namespace: NamespaceRef,

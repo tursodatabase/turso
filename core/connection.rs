@@ -390,7 +390,7 @@ impl RemovalScope {
     /// Whether the statement removes the table or view `relation` of
     /// `namespace`: drops it with what it owns, or for `TRUNCATE` deletes
     /// all of its rows.
-    pub fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
+    pub(crate) fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
         match self {
             Self::Namespace(removed) => *removed == namespace,
             Self::Relations(relations) => relations.iter().any(|(removed_namespace, removed)| {
