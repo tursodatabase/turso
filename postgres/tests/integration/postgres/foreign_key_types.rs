@@ -16,24 +16,15 @@
 //! current transaction inserted. tursopg cannot tell which rows those are,
 //! so it refuses such an UPDATE with 0A000 when the key has no parent row.
 //!
-//! A PostgreSQL session of tursopg does not check foreign keys yet. That is
-//! gap D-01 in `conformance/pg-sqltests/gaps/errors.sqltest`. Each test here
-//! turns the checks on with `connect_with_foreign_keys`, and turns them off
-//! with `connect_without_foreign_keys` to insert child rows without parents.
+//! A test that needs a child row without a parent row inserts it on a
+//! connection that does not check foreign keys
+//! (`connect_without_foreign_keys`).
 //!
 //! Run the tests with
 //! `cargo test -p turso_pg_tests --test integration_tests foreign_key_types::`.
 
 use crate::common::TempDatabase;
 use turso_pg::Connection;
-
-/// A connection that checks foreign keys. Remove the call that turns the
-/// checks on when the PostgreSQL frontend checks foreign keys by default.
-fn connect_with_foreign_keys(db: &TempDatabase) -> Connection {
-    let conn = db.connect_postgres();
-    conn.inner().set_foreign_keys_enabled(true);
-    conn
-}
 
 /// A connection that does not check foreign keys, which can insert a child
 /// row whose parent row does not exist.
@@ -58,7 +49,7 @@ fn texts(conn: &Connection, sql: &str) -> Vec<String> {
 #[turso_macros::test]
 fn date_child_row_finds_its_timestamp_parent_row(db: TempDatabase) {
     // GIVEN: a timestamp parent key at midnight of 2024-01-01.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts));
@@ -76,7 +67,7 @@ fn date_child_row_finds_its_timestamp_parent_row(db: TempDatabase) {
 #[turso_macros::test]
 fn date_child_row_without_a_parent_at_its_midnight_is_refused(db: TempDatabase) {
     // GIVEN: a timestamp parent key at noon of 2024-01-02.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts));
@@ -104,7 +95,7 @@ fn date_child_row_without_a_parent_at_its_midnight_is_refused(db: TempDatabase) 
 #[turso_macros::test]
 fn update_that_moves_one_date_key_away_and_another_onto_a_parent_is_refused(db: TempDatabase) {
     // GIVEN: two date child rows of the timestamp parent key at 2024-01-01.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY, d date REFERENCES p (ts));
@@ -133,7 +124,7 @@ fn update_that_moves_one_date_key_away_and_another_onto_a_parent_is_refused(db: 
 #[turso_macros::test]
 fn timestamp_parent_row_that_a_date_child_row_references_is_kept(db: TempDatabase) {
     // GIVEN: a date child row of the timestamp parent key at its midnight.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts));
@@ -162,7 +153,7 @@ fn timestamp_parent_row_that_a_date_child_row_references_is_kept(db: TempDatabas
 #[turso_macros::test]
 fn cascade_from_a_timestamp_parent_row_reaches_its_date_child_rows(db: TempDatabase) {
     // GIVEN: date child rows that cascade from their timestamp parent rows.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY,
@@ -190,7 +181,7 @@ fn cascade_from_a_timestamp_parent_row_reaches_its_date_child_rows(db: TempDatab
 #[turso_macros::test]
 fn cascade_of_a_timestamp_key_to_a_time_after_midnight_is_refused(db: TempDatabase) {
     // GIVEN: a date child row that cascades from its timestamp parent row.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts) ON UPDATE CASCADE);
@@ -214,7 +205,7 @@ fn cascade_of_a_timestamp_key_to_a_time_after_midnight_is_refused(db: TempDataba
 fn cascade_from_a_date_parent_after_the_last_timestamp_finds_no_child_row(db: TempDatabase) {
     // GIVEN: a date parent key past the last timestamp, and a timestamp child
     // row of another parent key that cascades on delete.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (d date PRIMARY KEY);
          CREATE TABLE c (ts timestamp REFERENCES p (d) ON DELETE CASCADE);
@@ -239,7 +230,7 @@ fn cascade_from_a_date_parent_after_the_last_timestamp_finds_no_child_row(db: Te
 #[turso_macros::test]
 fn timestamp_child_row_finds_a_date_parent_row_only_at_midnight(db: TempDatabase) {
     // GIVEN: a date parent key and a timestamptz child key.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (d date PRIMARY KEY);
          CREATE TABLE c (ts timestamptz REFERENCES p (d));
@@ -267,7 +258,7 @@ fn timestamp_child_row_finds_a_date_parent_row_only_at_midnight(db: TempDatabase
 #[turso_macros::test]
 fn date_key_of_a_row_that_references_its_own_timestamp_key(db: TempDatabase) {
     // GIVEN: a table whose date column references its own timestamp key.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute("CREATE TABLE s (ts timestamp PRIMARY KEY, d date REFERENCES s (ts))")
         .unwrap();
 
@@ -303,7 +294,7 @@ fn date_key_of_a_row_that_references_its_own_timestamp_key(db: TempDatabase) {
 #[turso_macros::test]
 fn timestamp_assigned_to_a_date_domain_key_finds_the_parent_of_its_date(db: TempDatabase) {
     // GIVEN: a child key of a domain over date that references a timestamp.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE DOMAIN dd AS date;
          CREATE TABLE p (ts timestamp PRIMARY KEY);
@@ -333,7 +324,7 @@ fn timestamp_assigned_to_a_date_domain_key_finds_the_parent_of_its_date(db: Temp
 fn added_foreign_key_from_date_to_timestamp_checks_rows_at_midnight(db: TempDatabase) {
     // GIVEN: two date child tables. The row of `c1` has a parent key at its
     // midnight, and the row of `c2` has a parent key only at noon of its day.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c1 (d date);
@@ -361,7 +352,7 @@ fn added_foreign_key_from_date_to_timestamp_checks_rows_at_midnight(db: TempData
 
 #[turso_macros::test]
 fn cascades_reach_child_rows_of_date_time_and_timestamp_keys(db: TempDatabase) {
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
 
     for (ty, old, new) in [
         ("date", "2024-01-01", "2024-02-02"),
@@ -403,7 +394,7 @@ fn cascades_reach_child_rows_of_date_time_and_timestamp_keys(db: TempDatabase) {
 fn set_null_and_set_default_reach_child_rows_of_timestamptz_and_date_keys(db: TempDatabase) {
     // GIVEN: a timestamptz key with ON DELETE SET NULL, and a date key with
     // ON DELETE SET DEFAULT, each with one child row.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p1 (k timestamptz PRIMARY KEY);
          CREATE TABLE c1 (k timestamptz REFERENCES p1 ON DELETE SET NULL);
@@ -433,7 +424,7 @@ fn set_null_and_set_default_reach_child_rows_of_timestamptz_and_date_keys(db: Te
 fn actions_from_a_numeric_parent_key_reach_int_and_bigint_child_rows(db: TempDatabase) {
     // GIVEN: int and bigint child keys of numeric parent keys. They compare
     // in the order of numeric, which is not a collation that SQL can name.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p1 (k numeric PRIMARY KEY);
          CREATE TABLE c1 (k int REFERENCES p1 ON UPDATE CASCADE);
@@ -471,7 +462,7 @@ fn actions_from_a_numeric_parent_key_reach_int_and_bigint_child_rows(db: TempDat
 fn set_null_from_a_char_parent_row_reaches_its_varchar_child_rows(db: TempDatabase) {
     // GIVEN: varchar(5) child rows of the char(5) key 'ab'. They compare in
     // the order of bpchar, which is not a collation that SQL can name.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k char(5) PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY, k varchar(5) REFERENCES p (k) ON DELETE SET NULL);
@@ -496,7 +487,7 @@ fn set_null_from_a_char_parent_row_reaches_its_varchar_child_rows(db: TempDataba
 #[turso_macros::test]
 fn cascade_from_a_float8_parent_key_assigns_the_new_key_to_an_int_child_key(db: TempDatabase) {
     // GIVEN: an int child key of a float8 parent key.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k float8 PRIMARY KEY);
          CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
@@ -517,7 +508,7 @@ fn cascade_from_a_float8_parent_key_assigns_the_new_key_to_an_int_child_key(db: 
 fn actions_on_a_key_with_a_converted_and_an_unconverted_column(db: TempDatabase) {
     // GIVEN: a key (d, d2) whose column d is a date child of a date parent,
     // and whose column d2 is a date child of a timestamp parent.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
          CREATE TABLE c (d date, d2 date,
@@ -545,7 +536,7 @@ fn actions_on_a_key_with_a_converted_and_an_unconverted_column(db: TempDatabase)
 fn delete_cascade_from_a_char_parent_row_reaches_its_text_child_rows(db: TempDatabase) {
     // GIVEN: text child rows of the char(5) key 'ab', one with a space at
     // the end, which PostgreSQL compares as a bpchar.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k char(5) PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
@@ -564,7 +555,7 @@ fn delete_cascade_from_a_char_parent_row_reaches_its_text_child_rows(db: TempDat
 #[turso_macros::test]
 fn update_cascade_from_a_char_parent_row_gives_its_text_child_rows_the_new_text(db: TempDatabase) {
     // GIVEN: text child rows of the char(5) key 'ab'.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k char(5) PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON UPDATE CASCADE);
@@ -650,7 +641,7 @@ fn delete_cascade_from_a_domain_parent_row_keeps_child_rows_that_the_domain_refu
 fn row_that_references_its_own_key_matches_it_in_the_order_of_the_key_type(db: TempDatabase) {
     // GIVEN: a char(5) key with a text reference in its own table, and a
     // numeric key with an int reference in its own table.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE t1 (k char(5) PRIMARY KEY, r text REFERENCES t1 (k));
          CREATE TABLE t2 (k numeric PRIMARY KEY, r int REFERENCES t2 (k));",
@@ -676,7 +667,7 @@ fn row_that_references_its_own_key_matches_it_in_the_order_of_the_key_type(db: T
 fn char_child_row_finds_its_text_parent_row(db: TempDatabase) {
     // GIVEN: text parent keys, and a char(5) child key that stores the
     // spaces it is padded with.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k text PRIMARY KEY);
          CREATE TABLE c (k char(5) REFERENCES p (k));
@@ -712,7 +703,7 @@ fn char_child_row_finds_its_text_parent_row(db: TempDatabase) {
 #[turso_macros::test]
 fn char_child_row_finds_its_varchar_parent_row(db: TempDatabase) {
     // GIVEN: a varchar parent key.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k varchar(5) PRIMARY KEY);
          CREATE TABLE c (k char(5) REFERENCES p (k));
@@ -731,7 +722,7 @@ fn char_child_row_finds_its_varchar_parent_row(db: TempDatabase) {
 fn text_parent_row_that_a_char_child_row_references_is_kept(db: TempDatabase) {
     // GIVEN: a char(5) child row of the text key 'ab', and a text key 'ab '
     // that no char(5) value is equal to.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k text PRIMARY KEY);
          CREATE TABLE c (k char(5) REFERENCES p (k));
@@ -759,7 +750,7 @@ fn text_parent_row_that_an_indexed_char_child_key_references_is_kept(db: TempDat
     // 'ab'. The index is in the order of bpchar, which is not the order of
     // the text that the child key is cast to, so the parent-side check must
     // not seek it.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k text PRIMARY KEY);
          CREATE TABLE c (k char(5) REFERENCES p (k));
@@ -782,7 +773,7 @@ fn text_parent_row_that_an_indexed_char_child_key_references_is_kept(db: TempDat
 fn cascade_from_a_text_parent_row_reaches_its_char_child_rows(db: TempDatabase) {
     // GIVEN: char(5) child rows that cascade from their text parent rows, and
     // a text key 'ab ' that no char(5) value is equal to.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k text PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY,
@@ -819,7 +810,7 @@ fn cascade_from_a_text_parent_row_reaches_its_char_child_rows(db: TempDatabase) 
 fn bpchar_child_key_without_a_length_keeps_its_spaces_and_finds_its_parent(db: TempDatabase) {
     // GIVEN: a bpchar child key without a length, which is not padded and
     // keeps the spaces that it is written with.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k text PRIMARY KEY);
          CREATE TABLE c (k bpchar REFERENCES p (k));
@@ -848,7 +839,7 @@ fn bpchar_child_key_without_a_length_keeps_its_spaces_and_finds_its_parent(db: T
 fn char_column_of_a_composite_key_finds_its_text_parent_column(db: TempDatabase) {
     // GIVEN: a two-column key whose char(5) column comes after an int column,
     // in a child table whose key does not start at its first column.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (id int, k text, PRIMARY KEY (id, k));
          CREATE TABLE c (x int, id int, k char(5),
@@ -889,7 +880,7 @@ fn added_foreign_key_from_char_to_text_checks_rows_without_their_spaces(db: Temp
     // GIVEN: two char(5) child tables without a foreign key. The row 'ab' of
     // `c1` matches the parent key 'ab'. The row 'cd' of `c2` matches no parent
     // key: `p` has only 'cd ', with a space at the end.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k text PRIMARY KEY);
          CREATE TABLE c1 (k char(5));
@@ -918,7 +909,7 @@ fn added_foreign_key_from_char_to_text_checks_rows_without_their_spaces(db: Temp
 #[turso_macros::test]
 fn char_key_of_a_row_that_references_its_own_text_key(db: TempDatabase) {
     // GIVEN: a table whose char(5) key references its own text key.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (k text PRIMARY KEY, r char(5) REFERENCES t (k));")
         .unwrap();
 
@@ -939,7 +930,7 @@ fn char_key_of_a_row_that_references_its_own_text_key(db: TempDatabase) {
 fn numeric_child_row_finds_its_float8_parent_row_as_a_float8(db: TempDatabase) {
     // GIVEN: float8 parent keys 1.5 and 0.1, and a numeric child key that
     // cascades from them.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k float8 PRIMARY KEY);
          CREATE TABLE c (id int, k numeric REFERENCES p (k) ON DELETE CASCADE);
@@ -965,7 +956,7 @@ fn numeric_child_row_finds_its_float8_parent_row_as_a_float8(db: TempDatabase) {
 fn float8_parent_row_that_a_numeric_child_row_references_is_kept(db: TempDatabase) {
     // GIVEN: a numeric child row that is equal to its float8 parent key only
     // as a float8.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k float8 PRIMARY KEY);
          CREATE TABLE c (k numeric REFERENCES p (k));
@@ -985,7 +976,7 @@ fn float8_parent_row_that_a_numeric_child_row_references_is_kept(db: TempDatabas
 #[turso_macros::test]
 fn bigint_child_row_finds_its_float8_parent_row_as_a_float8(db: TempDatabase) {
     // GIVEN: the float8 parent key 2^53.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k float8 PRIMARY KEY);
          CREATE TABLE c (k bigint REFERENCES p (k));
@@ -1006,7 +997,7 @@ fn bigint_child_row_finds_its_float8_parent_row_as_a_float8(db: TempDatabase) {
 fn date_child_row_finds_a_timestamptz_parent_row_only_at_midnight(db: TempDatabase) {
     // GIVEN: timestamptz parent keys at midnight and at noon, and a date
     // child key that cascades from them.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamptz PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts) ON DELETE CASCADE);
@@ -1034,7 +1025,7 @@ fn indexed_date_child_key_finds_its_timestamp_parent_rows(db: TempDatabase) {
     // GIVEN: indexes on date child keys of timestamp parent keys, one key
     // without an action and one with ON DELETE CASCADE. The parent-side
     // searches convert the parent key to a date and seek the indexes.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p1 (ts timestamp PRIMARY KEY);
          CREATE TABLE c1 (d date REFERENCES p1 (ts));
@@ -1065,7 +1056,7 @@ fn indexed_date_child_key_finds_its_timestamp_parent_rows(db: TempDatabase) {
 fn set_null_reaches_the_date_child_rows_of_a_timestamp_parent_row(db: TempDatabase) {
     // GIVEN: a date child row of a timestamp parent key with ON DELETE SET
     // NULL.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (id int, d date REFERENCES p (ts) ON DELETE SET NULL);
@@ -1091,7 +1082,7 @@ fn set_null_reaches_the_date_child_rows_of_a_timestamp_parent_row(db: TempDataba
 fn parent_row_with_a_null_key_of_a_converted_key_reaches_no_child_row(db: TempDatabase) {
     // GIVEN: a parent row whose nullable unique timestamp key is NULL, and a
     // date child row whose key is NULL.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (id int PRIMARY KEY, ts timestamp UNIQUE);
          CREATE TABLE c (id int, d date REFERENCES p (ts) ON DELETE CASCADE);
@@ -1125,7 +1116,7 @@ fn timestamp_parent_row_after_midnight_has_no_date_child_rows(db: TempDatabase) 
              INSERT INTO c2 VALUES ('2024-01-02');",
         )
         .unwrap();
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
 
     // WHEN: the parent rows are deleted.
     conn.execute("DELETE FROM p1").unwrap();
@@ -1142,7 +1133,7 @@ fn timestamp_parent_row_after_midnight_has_no_date_child_rows(db: TempDatabase) 
 fn cascade_that_keeps_a_date_child_key_without_a_parent_is_not_supported(db: TempDatabase) {
     // GIVEN: a date child row that cascades from its timestamp parent row at
     // midnight.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (ts timestamp PRIMARY KEY);
          CREATE TABLE c (d date REFERENCES p (ts) ON UPDATE CASCADE);
@@ -1183,7 +1174,7 @@ fn update_that_keeps_a_child_key_without_a_parent_is_not_supported(db: TempDatab
              INSERT INTO c VALUES (1, 5);",
         )
         .unwrap();
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
 
     // WHEN: the row is updated without assigning its key, then assigning its
     // own key, then a key without a parent, then a key with a parent.
@@ -1206,7 +1197,7 @@ fn update_that_keeps_a_child_key_without_a_parent_is_not_supported(db: TempDatab
 fn set_default_to_the_removed_parent_key_violates_the_key(db: TempDatabase) {
     // GIVEN: a child row whose key is the DEFAULT of its column, with SET
     // DEFAULT actions, and a parent row with that key.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE TABLE p (k int PRIMARY KEY);
          CREATE TABLE c (id int PRIMARY KEY, k int DEFAULT 0 REFERENCES p (k) ON DELETE SET DEFAULT ON UPDATE SET DEFAULT);

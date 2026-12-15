@@ -378,13 +378,11 @@ fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
 }
 
 /// Foreign-key checks and actions need no privileges on the other table, as
-/// in PostgreSQL. The PostgreSQL frontend does not turn foreign keys on, so
-/// the test does.
+/// in PostgreSQL.
 #[test]
 fn foreign_key_checks_and_actions_need_no_privileges_on_the_other_table() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
-    conn.inner().set_foreign_keys_enabled(true);
     conn.execute("CREATE ROLE alice").unwrap();
     conn.execute("CREATE TABLE parent (id int PRIMARY KEY)")
         .unwrap();

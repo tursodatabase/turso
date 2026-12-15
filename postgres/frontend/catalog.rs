@@ -691,6 +691,10 @@ impl Dialect for PostgresDialect {
         turso_core::dialect::UnchangedChildKeyCheck::RowsOfThisTransaction
     }
 
+    fn enforces_foreign_keys_by_default(&self) -> bool {
+        true
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }

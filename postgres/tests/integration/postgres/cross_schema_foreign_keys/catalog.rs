@@ -1,12 +1,12 @@
 //! What the system catalogs say about a foreign key between two schemas.
 
-use super::{connect_with_foreign_keys, rows};
+use super::rows;
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
 fn pg_constraint_gives_the_child_and_the_parent_with_their_schemas(db: TempDatabase) {
     // GIVEN: a foreign key from `public.profiles` to `auth.users`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -37,7 +37,7 @@ fn pg_constraint_gives_the_child_and_the_parent_with_their_schemas(db: TempDatab
 #[turso_macros::test]
 fn pg_constraint_namespace_of_a_foreign_key_is_the_schema_of_its_table(db: TempDatabase) {
     // GIVEN: a foreign key from `billing.invoices` to `auth.users`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE SCHEMA billing;
@@ -62,7 +62,7 @@ fn pg_constraint_namespace_of_a_foreign_key_is_the_schema_of_its_table(db: TempD
 fn pg_constraint_gives_the_actions_of_a_foreign_key_to_another_schema(db: TempDatabase) {
     // GIVEN: a foreign key from `billing.invoices` to `auth.users` with
     // `ON UPDATE CASCADE ON DELETE SET NULL`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE SCHEMA billing;
@@ -89,7 +89,7 @@ fn pg_constraint_gives_the_actions_of_a_foreign_key_to_another_schema(db: TempDa
 fn pg_get_constraintdef_qualifies_a_parent_that_is_not_on_the_search_path(db: TempDatabase) {
     // GIVEN: a foreign key from `public.profiles` to `auth.users` with
     // `ON DELETE CASCADE`. The search path does not have `auth`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -117,7 +117,7 @@ fn pg_get_constraintdef_qualifies_a_parent_that_is_not_on_the_search_path(db: Te
 fn pg_get_constraintdef_does_not_qualify_a_parent_on_the_search_path(db: TempDatabase) {
     // GIVEN: a foreign key from `billing.payments` to `public.customers`.
     // The search path has `public`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA billing;
          CREATE TABLE customers (id int PRIMARY KEY);
@@ -145,7 +145,7 @@ fn pg_get_constraintdef_does_not_qualify_a_parent_on_the_search_path(db: TempDat
 fn foreign_keys_of_other_schemas_are_found_by_the_regclass_of_the_parent(db: TempDatabase) {
     // GIVEN: `auth.users`, which `public.profiles` and `billing.invoices`
     // reference, and `public.users`, which no table references.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE SCHEMA billing;

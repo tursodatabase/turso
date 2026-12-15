@@ -6,7 +6,7 @@
 //! The test of E-10 here adds a foreign key over a row without a parent,
 //! which the test of E-10 there does not do.
 
-use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use super::{connect_to_users_and_profiles, rows};
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
@@ -159,7 +159,7 @@ fn gap_e_120_tursopg_returns_wrong_result_drop_schema_cascade_of_the_schema_of_t
 #[turso_macros::test]
 fn drop_schema_cascade_of_the_schema_of_the_child_frees_the_parent(db: TempDatabase) {
     // GIVEN: an order in `app` that references customer 1 in `public`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA app;
          CREATE TABLE customers (id int PRIMARY KEY);
@@ -189,7 +189,7 @@ fn drop_schema_cascade_runs_no_foreign_key_action_inside_the_schema(db: TempData
     // GIVEN: employee 1 in `org.employees`, who manages employee 1 and
     // employee 2 through a key with ON DELETE RESTRICT, and a review in
     // `org.reviews` of employee 2, also through a key with ON DELETE RESTRICT.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE TABLE org.employees (
@@ -298,7 +298,7 @@ fn foreign_key_checks_writes_after_add_column_and_reopen(db: TempDatabase) {
     conn.close().unwrap();
     drop(conn);
     let db = db.reopen();
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
 
     // WHEN: the test inserts a profile of user 2 and a profile of user 99, who
     // does not exist.
@@ -345,7 +345,7 @@ fn foreign_key_follows_the_child_column_when_it_is_renamed(db: TempDatabase) {
 fn gap_e_10_add_constraint_foreign_key_over_a_row_without_a_parent(db: TempDatabase) {
     // GIVEN: users in `auth`, and a `profiles` table in `public` without a
     // foreign key. Profile 11 has user 99, who does not exist.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -390,7 +390,7 @@ fn foreign_key_added_by_alter_table_checks_later_writes(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and a `profiles` table in `public`
     // without a foreign key. Profile 10 has user 1, and profile 11 has no
     // user.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -441,7 +441,7 @@ fn gap_e_122_tursopg_returns_wrong_result_alter_table_adds_a_column_that_referen
 ) {
     // GIVEN: users in `auth`, and a `profiles` table in `public` without a
     // `user_id` column.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
