@@ -1171,7 +1171,20 @@ pub fn translate_alter_table(
                     && !computes_default_for_existing_rows
                     && effective_default.is_none_or(crate::util::expr_contains_null);
 
-                let (needs_empty_table_check, error_message) = if needs_notnull_check {
+                // Existing rows would get a child key that no check has seen.
+                let adds_foreign_key_with_default = connection.foreign_keys_enabled()
+                    && constraints
+                        .iter()
+                        .any(|c| matches!(c.constraint, ast::ColumnConstraint::ForeignKey { .. }))
+                    && effective_default
+                        .is_some_and(|default| !crate::util::expr_contains_null(default));
+
+                let (needs_empty_table_check, error_message) = if adds_foreign_key_with_default {
+                    (
+                        true,
+                        "Cannot add a REFERENCES column with non-NULL default value",
+                    )
+                } else if needs_notnull_check {
                     (true, "Cannot add a NOT NULL column with default value NULL")
                 } else if has_non_constant_default && !computes_default_for_existing_rows {
                     (true, "Cannot add a column with non-constant default")
