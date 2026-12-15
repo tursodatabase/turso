@@ -18456,9 +18456,8 @@ pub fn op_hash_build(
     }) {
         Some(op_state) => op_state,
         None => OpHashBuildState {
-            key_values: crate::alloc::Vec::try_with_capacity_ext(data.num_keys)?,
+            values: crate::alloc::Vec::try_with_capacity_ext(data.num_keys + data.num_payload)?,
             key_idx: 0,
-            payload_values: crate::alloc::Vec::try_with_capacity_ext(data.num_payload)?,
             payload_idx: 0,
             rowid: None,
             cursor_id: data.cursor_id,
@@ -18498,7 +18497,7 @@ pub fn op_hash_build(
         let reg = &state.registers[data.key_start_reg + i];
         let value = reg.get_value().clone();
         // The resume state preallocates space for every key register before the loop starts.
-        op_state.key_values.push(value);
+        op_state.values.push(value);
         op_state.key_idx += 1;
     }
 
@@ -18509,7 +18508,7 @@ pub fn op_hash_build(
             let reg = &state.registers[payload_reg + i];
             let value = reg.get_value().clone();
             // The resume state preallocates space for every payload register before the loop starts.
-            op_state.payload_values.push(value);
+            op_state.values.push(value);
             op_state.payload_idx += 1;
         }
     }
@@ -18549,15 +18548,13 @@ pub fn op_hash_build(
     if let Some(ht) = state.hash_tables.get_mut(&data.hash_table_id) {
         let rowid = op_state.rowid.expect("rowid set");
         let pending = PendingHashInsert {
-            key_values: std::mem::replace(&mut op_state.key_values, crate::alloc::vec![]),
+            values: std::mem::replace(&mut op_state.values, crate::alloc::vec![]),
             rowid,
-            payload_values: std::mem::replace(&mut op_state.payload_values, crate::alloc::vec![]),
         };
         match ht.insert_pending(pending, Some(&mut state.metrics.hash_join))? {
             HashInsertResult::Done => {}
             HashInsertResult::IO { io, pending } => {
-                op_state.key_values = pending.key_values;
-                op_state.payload_values = pending.payload_values;
+                op_state.values = pending.values;
                 *state.active_op_state.hash_build() = Some(op_state);
                 return Ok(state.suspend_on_io(io));
             }
@@ -18664,7 +18661,7 @@ fn write_hash_payload_to_registers(
 ) -> Result<()> {
     if let Some(dest_reg) = payload_dest_reg {
         let mut outputs = registers.write(dest_reg..dest_reg + num_payload);
-        for (i, value) in entry.payload_values.iter().take(num_payload).enumerate() {
+        for (i, value) in entry.payload_values().iter().take(num_payload).enumerate() {
             // try_clone_value_from reuses the destination register's allocation.
             outputs[i].try_clone_value_from(value)?;
         }

@@ -753,10 +753,10 @@ impl ProgramExecutionState {
 /// Allows HashBuild to resume cleanly after async I/O without re-reading the row.
 #[derive(Debug)]
 pub struct OpHashBuildState {
-    pub key_values: crate::alloc::Vec<Value>,
-    pub key_idx: usize,
-    pub payload_values: crate::alloc::Vec<Value>,
-    pub payload_idx: usize,
+    /// The join key values of the row, then its payload values.
+    pub values: crate::alloc::Vec<Value>,
+    key_idx: usize,
+    payload_idx: usize,
     pub rowid: Option<i64>,
     pub cursor_id: CursorID,
     pub hash_table_id: usize,
