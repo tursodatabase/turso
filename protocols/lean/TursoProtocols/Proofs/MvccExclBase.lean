@@ -109,7 +109,7 @@ structure Inv (txIds : List U64) (s : Sys) : Prop where
     ex.val < ts.val
   serial : ∀ x y ex t, x ≠ y → s.excl = x → prepd (s.tx x).st ex →
     (s.tx y).ws = true → prepd (s.tx y).st t →
-    t.val < (s.tx x).begin.val ∨ ex.val < t.val
+    t.val < (s.tx x).begin.val
 
 theorem inv_init (txIds : List U64) : Inv txIds init := by
   constructor <;> simp [init, prepd, Pc.early]

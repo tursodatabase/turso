@@ -71,7 +71,7 @@ theorem reach_inv {txIds : List U64} {s : Sys} (h : Reach txIds s) : Inv txIds s
 theorem spec_serial {txIds : List U64} {s : Sys} {x y ex ey : U64} (hr : Reach txIds s)
     (hxy : x ≠ y) (hep : s.excl = x)
     (hx : (s.tx x).st = .Committed ex) (hy : (s.tx y).st = .Committed ey)
-    (hw : (s.tx y).ws = true) : ey < (s.tx x).begin ∨ ex < ey := by
+    (hw : (s.tx y).ws = true) : ey < (s.tx x).begin := by
   have := (reach_inv hr).serial x y ex ey hxy hep (Or.inr hx) hw (Or.inr hy)
   simpa using this
 

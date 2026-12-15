@@ -11,8 +11,9 @@ open Aeneas Aeneas.Std turso_protocols TursoProtocols.MvccExcl TursoProtocols.Mv
 
 /-- An exclusive transaction runs alone among the writers. When `x` committed at
 `ex` and still holds `exclusive_tx`, each other transaction with writes that
-committed at `ey` committed before `x` began or after `x` committed. This holds
-over each interleaving of the transactions `txIds`.
+committed at `ey` committed before `x` began. No other writer can commit while
+`x` holds `exclusive_tx`, because its commit prepare sees the conflict. This
+holds over each interleaving of the transactions `txIds`.
 
 `x` can check `exclusive_tx` at its commit prepare only from `Active` or
 `Holding`, and only the acquire of `x` sets `exclusive_tx` to `x`. Thus when
@@ -27,7 +28,7 @@ property exclusive_serial (txIds : List U64) (s : Sys) (x y ex ey : U64)
     (s.tx y).state = .Committed ey
     (s.tx y).has_writes = true
   ensures
-    ey < (s.tx x).begin_ts ∨ ex < ey
+    ey < (s.tx x).begin_ts
 
 /-- The assumptions of `exclusive_serial` are not always false: 2 writes and
 commits, and then 1 takes `exclusive_tx` and commits. -/
