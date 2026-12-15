@@ -3,16 +3,15 @@ import TursoProtocols.Trusted.Dsl
 
 /-! # A small model of the exclusive transaction of MVCC
 
-The transactions of the list `ids` run in parallel. Each step is one atomic
+The transactions of the list `txIds` run in parallel. Each step is one atomic
 event of one transaction. The extracted Rust function `mvcc_exclusive::step`
 gives each step: which events a transaction can do in each phase, its next
 phase, and the next shared state. This file gives only what is outside of
 `step`:
-- the scheduler: each transaction of `ids` can do its next event at each point;
+- the scheduler: each transaction of `txIds` can do its next event at each point;
 - the map `txs`: the scan of the acquire reads the state of each entry one
   time, or nothing when the transaction is not in the map;
-- the ghost `exclPrep`, which the property `exclusive_serial` needs;
-- the CAS before the fix, which ignored the clock lock (`casUnderLock` false).
+- the ghost `exclPrep`, which the property `exclusive_serial` needs.
 
 The clock lock is explicit. `get_timestamp` (core/mvcc/clock.rs:101-107) holds
 it while its closure runs. A commit checks `exclusive_tx` and stores
@@ -64,13 +63,13 @@ def Sys.allows (s : Sys) (x : U64) : mvcc_exclusive.Event → Prop
   | _ => True
 
 /-- `s` after the event `ev` of `x`, which gives the shared state `sh` and the
-transaction `t`. The CAS of the acquire starts a scan of all of `ids`. -/
-def Sys.after (s : Sys) (ids : List U64) (x : U64) (ev : mvcc_exclusive.Event)
+transaction `t`. The CAS of the acquire starts a scan of all of `txIds`. -/
+def Sys.after (s : Sys) (txIds : List U64) (x : U64) (ev : mvcc_exclusive.Event)
     (sh : mvcc_exclusive.Shared) (t : mvcc_exclusive.Tx) : Sys where
   sh := sh
   tx := Function.update s.tx x t
   rest := match ev with
-    | .Acquire => Function.update s.rest x ids
+    | .Acquire => Function.update s.rest x txIds
     | .ScanEntry y _ => Function.update s.rest x ((s.rest x).erase y)
     | _ => s.rest
   exclPrep := match ev with
@@ -78,8 +77,7 @@ def Sys.after (s : Sys) (ids : List U64) (x : U64) (ev : mvcc_exclusive.Event)
     | .PrepareCheck => Function.update s.exclPrep x (decide (s.sh.exclusive_tx = x))
     | _ => s.exclPrep
 
-/-- One step of the transaction `x`. `casUnderLock` says whether the CAS of the
-acquire takes the clock lock. -/
+/-- One step of the transaction `x`. -/
 @[rust "core/mvcc/database/mod.rs:5027 tx_ids"
   "core/mvcc/clock.rs:101-107 get_timestamp"
   "core/mvcc/database/mod.rs:6982 begin_ts"
@@ -105,28 +103,18 @@ acquire takes the clock lock. -/
   "core/mvcc/database/mod.rs:7431 Aborted"
   "core/mvcc/database/mod.rs:7443-7445 release_exclusive_tx"
   "core/mvcc/database/mod.rs:7216-7217 remove_tx"]
-inductive Step (ids : List U64) (casUnderLock : Bool) : Sys → Sys → Prop where
+inductive Step (txIds : List U64) : Sys → Sys → Prop where
   /-- `step` accepts the event `ev` of `x`. -/
   | step (s : Sys) (x : U64) (ev : mvcc_exclusive.Event) (sh : mvcc_exclusive.Shared)
       (t : mvcc_exclusive.Tx) :
-      x ∈ ids → s.allows x ev → (ev = .Acquire → casUnderLock = true) →
+      x ∈ txIds → s.allows x ev →
       mvcc_exclusive.step s.sh x (s.tx x) ev = ok (some (sh, t)) →
-      Step ids casUnderLock s (s.after ids x ev sh t)
-  /-- The CAS before the fix: it runs when another transaction holds the clock
-  lock, and it does not move the clock. Only a CAS that succeeds is a step: a
-  CAS that fails changes nothing. -/
-  | casNoLock (s : Sys) (x : U64) (sh : mvcc_exclusive.Shared) (t : mvcc_exclusive.Tx) :
-      casUnderLock = false → x ∈ ids →
-      mvcc_exclusive.step { s.sh with clock_lock := none } x (s.tx x) .Acquire =
-        ok (some (sh, t)) →
-      t.phase = .AcquireScan →
-      Step ids casUnderLock s
-        (s.after ids x .Acquire { sh with clock := s.sh.clock, clock_lock := s.sh.clock_lock } t)
+      Step txIds s (s.after txIds x ev sh t)
 
 /-- The states that the steps reach from `init`. -/
-inductive Reach (ids : List U64) (casUnderLock : Bool) : Sys → Prop where
-  | init : Reach ids casUnderLock init
-  | step (s s' : Sys) : Reach ids casUnderLock s → Step ids casUnderLock s s' →
-      Reach ids casUnderLock s'
+inductive Reach (txIds : List U64) : Sys → Prop where
+  | init : Reach txIds init
+  | step (s s' : Sys) : Reach txIds s → Step txIds s s' →
+      Reach txIds s'
 
 end TursoProtocols.MvccExcl

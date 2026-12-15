@@ -5,8 +5,8 @@ import TursoProtocols.Proofs.MvccExclSteps
 namespace TursoProtocols.MvccExclProofs
 open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExclSpec
 
-theorem step_inv {ids : List U64} {s s' : Sys} (h : Inv ids s) (hs : Step ids s s') :
-    Inv ids s' := by
+theorem step_inv {txIds : List U64} {s s' : Sys} (h : Inv txIds s) (hs : Step txIds s s') :
+    Inv txIds s' := by
   cases hs with
   | begin x next hx hx0 hpc hl hn => exact inv_begin h hx hx0 hpc hl hn
   | write x hpc => exact inv_write h hpc
@@ -62,13 +62,13 @@ theorem step_inv {ids : List U64} {s s' : Sys} (h : Inv ids s) (hs : Step ids s 
   | rollback x hpc => exact inv_rollback h hpc
   | remove x hpc => exact inv_remove h hpc
 
-theorem reach_inv {ids : List U64} {s : Sys} (h : Reach ids s) : Inv ids s := by
+theorem reach_inv {txIds : List U64} {s : Sys} (h : Reach txIds s) : Inv txIds s := by
   induction h with
-  | init => exact inv_init ids
+  | init => exact inv_init txIds
   | step _ _ _ hs ih => exact step_inv ih hs
 
 /-- `exclusive_serial` on the spec. -/
-theorem spec_serial {ids : List U64} {s : Sys} {x y ex ey : U64} (hr : Reach ids s)
+theorem spec_serial {txIds : List U64} {s : Sys} {x y ex ey : U64} (hr : Reach txIds s)
     (hxy : x ≠ y) (hep : (s.tx x).exclPrep = true)
     (hx : (s.tx x).st = .Committed ex) (hy : (s.tx y).st = .Committed ey)
     (hw : (s.tx y).ws = true) : ey < (s.tx x).begin ∨ ex < ey := by

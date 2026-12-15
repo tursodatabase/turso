@@ -37,11 +37,11 @@ theorem abs_init : abs init = MvccExclSpec.init := by
   simp only [abs, init, MvccExclSpec.init, absTx, mvcc_exclusive.INITIAL_SHARED,
     mvcc_exclusive.INITIAL_TX, absPc]
 
-theorem abs_after (s : Sys) (ids : List U64) (x : U64) (ev : mvcc_exclusive.Event)
+theorem abs_after (s : Sys) (txIds : List U64) (x : U64) (ev : mvcc_exclusive.Event)
     (sh : mvcc_exclusive.Shared) (t : mvcc_exclusive.Tx) :
-    abs (s.after ids x ev sh t) =
-      { (abs s).set x (absTx t ((s.after ids x ev sh t).rest x)
-          ((s.after ids x ev sh t).exclPrep x)) with
+    abs (s.after txIds x ev sh t) =
+      { (abs s).set x (absTx t ((s.after txIds x ev sh t).rest x)
+          ((s.after txIds x ev sh t).exclPrep x)) with
         clock := sh.clock, lock := sh.clock_lock, excl := sh.exclusive_tx,
         lastCommitted := sh.last_committed } := by
   simp only [abs, MvccExclSpec.Sys.set, MvccExclSpec.Sys.mk.injEq]
@@ -66,14 +66,13 @@ theorem live_abs (s : Sys) (y : U64) : (abs s).live y ↔ s.live y := by
   cases h : (s.tx y).phase <;>
     simp [MvccExclSpec.Sys.live, Sys.live, abs, absTx, absPc, h]
 
-theorem step_of_eq {ids : List U64} {a b c : MvccExclSpec.Sys} (h : MvccExclSpec.Step ids a b)
-    (e : b = c) : MvccExclSpec.Step ids a c := e ▸ h
+theorem step_of_eq {txIds : List U64} {a b c : MvccExclSpec.Sys} (h : MvccExclSpec.Step txIds a b)
+    (e : b = c) : MvccExclSpec.Step txIds a c := e ▸ h
 
-theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
-    MvccExclSpec.Step ids (abs s) (abs s') := by
+theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
+    MvccExclSpec.Step txIds (abs s) (abs s') := by
   cases hs with
-  | casNoLock _ _ _ hc => exact absurd hc (by decide)
-  | step x ev sh t hx hal hacq h =>
+  | step x ev sh t hx hal h =>
     rw [abs_after]
     cases ev with
     | Begin =>
@@ -124,7 +123,7 @@ theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
         split
         · exact ⟨_, rfl⟩
         · cases (s.tx y).state <;> simp
-      have hsc := MvccExclSpec.Step.scan (ids := ids) (abs s) x y (s.rest x) b
+      have hsc := MvccExclSpec.Step.scan (txIds := txIds) (abs s) x y (s.rest x) b
         (if s.sh.exclusive_tx = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none)
         (by simp [abs, absTx, absPc, hp]) hy (by simpa [abs, absTx] using hb)
         ((release_ok _ _ _).2 rfl)
@@ -153,7 +152,7 @@ theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, Sys.after, hp]
     | ScanDone =>
       cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
-      have hsc := MvccExclSpec.Step.check (ids := ids) (abs s) x
+      have hsc := MvccExclSpec.Step.check (txIds := txIds) (abs s) x
         (decide ((s.tx x).begin_ts.val < s.sh.last_committed.val))
         (if s.sh.exclusive_tx = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none)
         (by simp [abs, absTx, absPc, hp, show s.rest x = [] from hal]) (by simp [abs, absTx])
@@ -176,7 +175,7 @@ theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, Sys.after, hp, hlt]
     | GiveUp =>
       cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
-      have hsc := MvccExclSpec.Step.giveUp (ids := ids) (abs s) x
+      have hsc := MvccExclSpec.Step.giveUp (txIds := txIds) (abs s) x
         (if s.sh.exclusive_tx = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none)
         (by simp [abs, absTx, absPc, hp]) ((release_ok _ _ _).2 rfl)
       by_cases he : s.sh.exclusive_tx = x
@@ -190,7 +189,7 @@ theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, Sys.after, hp, he]
     | Release =>
       cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
-      have hsc := MvccExclSpec.Step.release (ids := ids) (abs s) x
+      have hsc := MvccExclSpec.Step.release (txIds := txIds) (abs s) x
         (if s.sh.exclusive_tx = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none)
         (by simp [abs, absTx, absPc, hp]) ((release_ok _ _ _).2 rfl)
       by_cases he : s.sh.exclusive_tx = x
@@ -219,7 +218,7 @@ theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
       cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
       case Prepared c ts =>
         have hr := (prepare_state_ok c sc (!(s.tx x).has_writes) ts _).2 rfl
-        have hsc := MvccExclSpec.Step.prepStore (ids := ids) (abs s) x ts c sc _
+        have hsc := MvccExclSpec.Step.prepStore (txIds := txIds) (abs s) x ts c sc _
           (by simp [abs, absTx, absPc, hp]) (by simpa [abs, absTx] using hr)
         cases c <;> cases sc <;> cases hw : (s.tx x).has_writes <;>
           simp [mvcc_exclusive.prepare_state, hw] at h <;>
@@ -229,7 +228,7 @@ theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
     | Commit =>
       cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
       case Committing ts =>
-        have hsc := MvccExclSpec.Step.commit (ids := ids) (abs s) x ts (s.tx x).has_writes
+        have hsc := MvccExclSpec.Step.commit (txIds := txIds) (abs s) x ts (s.tx x).has_writes
           (by simp [abs, absTx, absPc, hp]) (fun hw => by simpa [abs, absTx] using hw)
         cases hw : (s.tx x).has_writes <;> simp [hw] at h <;>
           obtain ⟨rfl, rfl⟩ := h <;>
@@ -245,7 +244,7 @@ theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
     | Publish =>
       cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
       case Publishing ts =>
-        have hsc := MvccExclSpec.Step.publish (ids := ids) (abs s) x ts
+        have hsc := MvccExclSpec.Step.publish (txIds := txIds) (abs s) x ts
           (if s.sh.last_committed < ts then some ts else none)
           (by simp [abs, absTx, absPc, hp]) ((publish_ok _ _ _).2 rfl)
         by_cases hlt : s.sh.last_committed < ts
@@ -276,18 +275,18 @@ theorem step_refines {ids : List U64} {s s' : Sys} (hs : Step ids true s s') :
         (by simp [abs, absTx, absPc, hp])) ?_
       simp [MvccExclSpec.Sys.set, abs, absTx, absPc, Sys.after, hp]
 
-theorem reach_refines {ids : List U64} {s : Sys} (h : Reach ids true s) :
-    MvccExclSpec.Reach ids (abs s) := by
+theorem reach_refines {txIds : List U64} {s : Sys} (h : Reach txIds s) :
+    MvccExclSpec.Reach txIds (abs s) := by
   induction h with
   | init => rw [abs_init]; exact .init
   | step _ _ _ hs ih => exact .step _ _ ih (step_refines hs)
 
 theorem exclusive_serial_holds : MvccExclProps.exclusive_serial := by
-  intro ids s x y ex ey hr hxy hep hx hy hw
+  intro txIds s x y ex ey hr hxy hep hx hy hw
   exact MvccExclProofs.spec_serial (reach_refines hr) hxy hep hx hy hw
 
-theorem reachNext {ids : List U64} {c : Bool} {s s' : Sys} (h : Reach ids c s)
-    (hs : Step ids c s s') : Reach ids c s' :=
+theorem reachNext {txIds : List U64} {s s' : Sys} (h : Reach txIds s)
+    (hs : Step txIds s s') : Reach txIds s' :=
   Reach.step _ _ h hs
 
 theorem add_one_ok {a b : U64} (h : a.val + 1 = b.val) : a + 1#u64 = ok b := by
@@ -326,56 +325,28 @@ macro "state_ok" : tactic => `(tactic| (
 /-- 1 takes `exclusive_tx` and commits without writes, and then 2 writes and
 commits. -/
 theorem nonvacuous_exclusive_holds : MvccExclProps.nonvacuous_exclusive := by
-  have r0 := Reach.init (ids := [1#u64, 2#u64]) (casUnderLock := true)
-  have r1 := reachNext r0 (Step.step _ 1#u64 .Begin _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
-  have r2 := reachNext r1 (Step.step _ 1#u64 .Acquire _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
+  have r0 := Reach.init (txIds := [1#u64, 2#u64])
+  have r1 := reachNext r0 (Step.step _ 1#u64 .Begin _ _ (by decide) trivial (by step_ok))
+  have r2 := reachNext r1 (Step.step _ 1#u64 .Acquire _ _ (by decide) trivial (by step_ok))
   have r3 := reachNext r2 (Step.step _ 1#u64 (.ScanEntry 1#u64 _) _ _ (by decide)
-    ⟨by state_ok, rfl⟩ (fun _ => rfl) (by step_ok))
+    ⟨by state_ok, rfl⟩ (by step_ok))
   have r4 := reachNext r3 (Step.step _ 1#u64 (.ScanEntry 2#u64 _) _ _ (by decide)
-    ⟨by state_ok, rfl⟩ (fun _ => rfl) (by step_ok))
+    ⟨by state_ok, rfl⟩ (by step_ok))
   have r5 := reachNext r4
-    (Step.step _ 1#u64 .ScanDone _ _ (by decide) (by state_ok) (fun _ => rfl) (by step_ok))
+    (Step.step _ 1#u64 .ScanDone _ _ (by decide) (by state_ok) (by step_ok))
   have r6 := reachNext r5
-    (Step.step _ 1#u64 .PrepareCheck _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
+    (Step.step _ 1#u64 .PrepareCheck _ _ (by decide) trivial (by step_ok))
   have r7 := reachNext r6
-    (Step.step _ 1#u64 (.PrepareStore false) _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
-  have r8 := reachNext r7 (Step.step _ 1#u64 .Commit _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
-  have r9 := reachNext r8 (Step.step _ 1#u64 .Release _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
-  have r10 := reachNext r9 (Step.step _ 2#u64 .Begin _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
-  have r11 := reachNext r10 (Step.step _ 2#u64 .Write _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
+    (Step.step _ 1#u64 (.PrepareStore false) _ _ (by decide) trivial (by step_ok))
+  have r8 := reachNext r7 (Step.step _ 1#u64 .Commit _ _ (by decide) trivial (by step_ok))
+  have r9 := reachNext r8 (Step.step _ 1#u64 .Release _ _ (by decide) trivial (by step_ok))
+  have r10 := reachNext r9 (Step.step _ 2#u64 .Begin _ _ (by decide) trivial (by step_ok))
+  have r11 := reachNext r10 (Step.step _ 2#u64 .Write _ _ (by decide) trivial (by step_ok))
   have r12 := reachNext r11
-    (Step.step _ 2#u64 .PrepareCheck _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
+    (Step.step _ 2#u64 .PrepareCheck _ _ (by decide) trivial (by step_ok))
   have r13 := reachNext r12
-    (Step.step _ 2#u64 (.PrepareStore false) _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
-  have r14 := reachNext r13 (Step.step _ 2#u64 .Commit _ _ (by decide) trivial (fun _ => rfl) (by step_ok))
+    (Step.step _ 2#u64 (.PrepareStore false) _ _ (by decide) trivial (by step_ok))
+  have r14 := reachNext r13 (Step.step _ 2#u64 .Commit _ _ (by decide) trivial (by step_ok))
   exact ⟨_, r14, by state_ok, ⟨2#u64, by state_ok⟩, ⟨4#u64, by state_ok⟩, by state_ok⟩
-
-/-- 2 checks `exclusive_tx` in its commit prepare, then 1 does the CAS without
-the clock lock, the scan and the check, and then 2 stores `Preparing` and
-commits between the begin and the commit of 1. -/
-theorem cas_outside_lock_breaks_serial_holds : MvccExclProps.cas_outside_lock_breaks_serial := by
-  have r0 := Reach.init (ids := [1#u64, 2#u64]) (casUnderLock := false)
-  have r1 := reachNext r0 (Step.step _ 1#u64 .Begin _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  have r2 := reachNext r1 (Step.step _ 2#u64 .Begin _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  have r3 := reachNext r2 (Step.step _ 2#u64 .Write _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  have r4 := reachNext r3
-    (Step.step _ 2#u64 .PrepareCheck _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  have r5 := reachNext r4 (Step.casNoLock _ 1#u64 _ _ rfl (by decide) (by step_ok) (by rfl))
-  have r6 := reachNext r5 (Step.step _ 1#u64 (.ScanEntry 1#u64 _) _ _ (by decide)
-    ⟨by state_ok, rfl⟩ (by intro h; cases h) (by step_ok))
-  have r7 := reachNext r6 (Step.step _ 1#u64 (.ScanEntry 2#u64 _) _ _ (by decide)
-    ⟨by state_ok, rfl⟩ (by intro h; cases h) (by step_ok))
-  have r8 := reachNext r7
-    (Step.step _ 1#u64 .ScanDone _ _ (by decide) (by state_ok) (by intro h; cases h) (by step_ok))
-  have r9 := reachNext r8
-    (Step.step _ 2#u64 (.PrepareStore false) _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  have r10 := reachNext r9
-    (Step.step _ 1#u64 .PrepareCheck _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  have r11 := reachNext r10
-    (Step.step _ 1#u64 (.PrepareStore false) _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  have r12 := reachNext r11 (Step.step _ 2#u64 .Commit _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  have r13 := reachNext r12 (Step.step _ 1#u64 .Commit _ _ (by decide) trivial (by intro h; cases h) (by step_ok))
-  exact ⟨_, 3#u64, 2#u64, r13, by state_ok, by state_ok, by state_ok, by state_ok,
-    by state_ok⟩
 
 end TursoProtocols.MvccExclRefine

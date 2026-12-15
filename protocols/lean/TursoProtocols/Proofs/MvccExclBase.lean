@@ -76,8 +76,8 @@ def Pc.early : Pc → Bool
   | .removed => false
 
 /-- The inductive invariant of the model with the CAS under the clock lock. -/
-structure Inv (ids : List U64) (s : Sys) : Prop where
-  started : ∀ y, (s.tx y).pc ≠ .notStarted → y ∈ ids ∧ y ≠ mvcc_exclusive.NO_EXCLUSIVE_TX
+structure Inv (txIds : List U64) (s : Sys) : Prop where
+  started : ∀ y, (s.tx y).pc ≠ .notStarted → y ∈ txIds ∧ y ≠ mvcc_exclusive.NO_EXCLUSIVE_TX
   early : ∀ y, Pc.early (s.tx y).pc = true → (s.tx y).st = .Active
   prepdClock : ∀ y t, prepd (s.tx y).st t → t.val < s.clock.val
   beginClock : ∀ y, (s.tx y).pc ≠ .notStarted → (s.tx y).begin.val < s.clock.val
@@ -113,7 +113,7 @@ structure Inv (ids : List U64) (s : Sys) : Prop where
     (s.tx y).ws = true → prepd (s.tx y).st t →
     t.val < (s.tx x).begin.val ∨ ex.val < t.val
 
-theorem inv_init (ids : List U64) : Inv ids init := by
+theorem inv_init (txIds : List U64) : Inv txIds init := by
   constructor <;> simp [init, prepd, Pc.early]
 
 end TursoProtocols.MvccExclProofs
