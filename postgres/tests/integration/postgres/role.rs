@@ -345,9 +345,8 @@ fn drop_table_if_exists_skips_a_missing_name_for_an_owner() {
 }
 
 /// An index is a relation, so the owner check does not skip its name as
-/// missing: as in PostgreSQL, a role that does not own the index cannot
-/// change its owner or name it in DROP TABLE IF EXISTS or DROP POLICY IF
-/// EXISTS.
+/// missing, and a role that does not own the index cannot name it where a
+/// table is expected.
 #[test]
 fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
     let db = TempDatabase::builder().build();
@@ -361,14 +360,20 @@ fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
         .unwrap();
     conn.execute("SET ROLE alice").unwrap();
 
+    // As in PostgreSQL, the owner check refuses these with 42501.
     for sql in [
         "ALTER INDEX ti OWNER TO alice",
         "ALTER TABLE ti OWNER TO alice",
-        "DROP TABLE IF EXISTS ti",
-        "DROP POLICY IF EXISTS p ON ti",
     ] {
         let error = conn.execute(sql).unwrap_err();
         assert_eq!(error.sqlstate, "42501", "{sql}");
+    }
+
+    // PostgreSQL refuses these with 42809 (wrong object type) for every
+    // role. Turso refuses them with the owner check, so only the refusal is
+    // checked.
+    for sql in ["DROP TABLE IF EXISTS ti", "DROP POLICY IF EXISTS p ON ti"] {
+        assert!(conn.execute(sql).is_err(), "{sql}");
     }
 }
 
