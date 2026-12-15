@@ -98,6 +98,10 @@ fn take_vec<T>(values: &mut crate::alloc::Vec<T>) -> crate::alloc::Vec<T> {
     std::mem::replace(values, crate::alloc::vec![])
 }
 
+/// The largest part of a cell before its payload: the child pointer (4 bytes),
+/// the payload size varint (up to 9 bytes) and the rowid varint (up to 9 bytes).
+const MAX_CELL_HEADER: usize = 22;
+
 /// The B-Tree page header is 12 bytes for interior pages and 8 bytes for leaf pages.
 ///
 /// +--------+-----------------+-----------------+-----------------+--------+----- ..... ----+
@@ -3354,9 +3358,6 @@ impl BTreeCursor {
                     // Reuse the cell payload buffer to avoid allocations
                     let mut payload = take_vec(&mut self.reusable_cell_payload);
                     payload.clear();
-                    // Reserve capacity if needed (typical cell is small)
-                    // child pointer (4) + payload size varint (up to 9) + rowid varint (up to 9)
-                    const MAX_CELL_HEADER: usize = 22;
                     let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
                     if payload.capacity() < needed_capacity {
                         crate::with_btree_allocation_site!(
@@ -6492,14 +6493,16 @@ impl BTreeCursor {
             turso_assert!(page.is_loaded(), "page is not loaded", { "page_id": page.get().id() });
             match state {
                 OverwriteCellState::AllocatePayload => {
-                    let serial_types_len = record.column_count();
-                    // Reuse the cell payload buffer to avoid allocations
+                    // Reuse the cell payload buffer to avoid allocations. Make
+                    // room for the whole cell at once, as an insert does, so
+                    // that the fill does not grow the buffer again.
                     let mut new_payload = take_vec(&mut self.reusable_cell_payload);
                     new_payload.clear();
-                    if new_payload.capacity() < serial_types_len {
+                    let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
+                    if new_payload.capacity() < needed_capacity {
                         crate::with_btree_allocation_site!(
                             CellPayload,
-                            new_payload.try_reserve(serial_types_len - new_payload.capacity())
+                            new_payload.try_reserve(needed_capacity - new_payload.capacity())
                         )?;
                     }
                     let rowid = return_if_io!(self.rowid());
