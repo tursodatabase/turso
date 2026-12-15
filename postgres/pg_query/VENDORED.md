@@ -27,6 +27,10 @@ The PostgreSQL version is the version in `postgres/version`. A test in
 
 - `Cargo.toml`: `publish = false`. The tests and the benchmarks of pg_query are
   not copied, so their targets and dev-dependencies are removed.
+- `build.rs`: it writes `src/protobuf.rs` again only when the environment
+  variable `REGENERATE_PROTOBUF` is set. In pg_query, it also does this each
+  time `protoc` is installed. `src/protobuf.rs` is in git here, so a build must
+  not change it.
 - `libpg_query/Makefile`: PostgreSQL 18.7 instead of 18.6, and the patch list
   below.
 - The patches of libpg_query that are not applied:
@@ -48,8 +52,9 @@ The PostgreSQL version is the version in `postgres/version`. A test in
 - `libpg_query/protobuf/pg_query.upb.h`: PostgreSQL 18.7 adds the value
   `WCO_VIEW_CONFLICT_CHECK` to `WCOKind`. The value is added to this file by
   hand, because the generator of this file needs protoc 36.2 with the upb
-  plugin. The value is in `pg_query.proto` and in `src/protobuf.rs` too.
-  `build.rs` writes `src/protobuf.rs` again when `protoc` is installed.
+  plugin. The value is in `pg_query.proto` and in `src/protobuf.rs` too. To
+  write `src/protobuf.rs` again from `pg_query.proto`, build the crate with
+  `protoc` installed and `REGENERATE_PROTOBUF=1`.
 - `libpg_query/src/postgres/src_backend_utils_mmgr_slab.c`: in `SlabStats`, two
   products of 32-bit values are computed as `Size`, with a cast of one factor.
   Without the cast, a product can overflow before it becomes a `Size`, and

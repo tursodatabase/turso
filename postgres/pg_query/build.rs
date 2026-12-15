@@ -7,7 +7,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::env;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
@@ -83,12 +82,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("Unable to generate bindings: {e}"))?
         .write_to_file(out_dir.join("bindings.rs"))?;
 
-    // Only generate protobuf bindings if protoc is available
-    let protoc_exists = Command::new("protoc").arg("--version").status().is_ok();
+    // src/protobuf.rs is in the git repository of Turso, so a build writes it
+    // again only when REGENERATE_PROTOBUF is set, not each time protoc is
+    // installed. See VENDORED.md.
+    println!("cargo:rerun-if-env-changed=REGENERATE_PROTOBUF");
     // If the package is being built by docs.rs, we don't want to regenerate the protobuf bindings
     let is_built_by_docs_rs = env::var("DOCS_RS").is_ok();
 
-    if !is_built_by_docs_rs && (env::var("REGENERATE_PROTOBUF").is_ok() || protoc_exists) {
+    if !is_built_by_docs_rs && env::var("REGENERATE_PROTOBUF").is_ok() {
         println!("generating protobuf bindings");
         let src_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("src");
         let proto_tmp_dir = out_dir.join("proto_gen");
