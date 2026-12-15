@@ -15051,133 +15051,146 @@ mod tests {
         assert!(!cursor.has_record());
     }
 
+    /// Index shapes for the parent cell index tests. Index interior cells hold
+    /// the full key, so a long pad gives a small fan-out and a deep tree.
+    const PADDED_INDEX_SHAPES: [PaddedIndexShape; 2] = [
+        PaddedIndexShape {
+            pad_len: 96,
+            min_depth: 2,
+        },
+        PaddedIndexShape {
+            pad_len: 900,
+            min_depth: 4,
+        },
+    ];
+    const PADDED_INDEX_KEY_COUNT: i64 = 150;
+
+    #[derive(Clone, Copy, Debug)]
+    struct PaddedIndexShape {
+        pad_len: usize,
+        min_depth: usize,
+    }
+
     #[test]
-    fn index_prev_then_next_reverses_across_interior_dividers() {
-        let count = 150i64;
-        let (pager, mut cursor) = create_populated_index_cursor(count);
+    fn index_next_after_prev_returns_to_starting_key() {
+        for shape in PADDED_INDEX_SHAPES {
+            let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
 
-        run_until_done(|| cursor.last(), pager.deref()).unwrap();
-        let mut expected = count - 1;
-        assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), expected);
+            run_until_done(|| cursor.last(), pager.deref()).unwrap();
+            let mut start_key = PADDED_INDEX_KEY_COUNT - 1;
+            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), start_key);
 
-        while expected > 0 {
+            while start_key > 0 {
+                run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                assert_eq!(
+                    read_index_key_i64(&mut cursor, pager.deref()),
+                    start_key - 1
+                );
+
+                run_until_done(|| cursor.next(), pager.deref()).unwrap();
+                assert_eq!(
+                    read_index_key_i64(&mut cursor, pager.deref()),
+                    start_key,
+                    "{shape:?}: next() after prev() must return to key {start_key}"
+                );
+
+                run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                assert_eq!(
+                    read_index_key_i64(&mut cursor, pager.deref()),
+                    start_key - 1
+                );
+                start_key -= 1;
+            }
             run_until_done(|| cursor.prev(), pager.deref()).unwrap();
-            assert!(cursor.has_record());
-            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), expected - 1);
-
-            run_until_done(|| cursor.next(), pager.deref()).unwrap();
-            assert!(
-                cursor.has_record(),
-                "next() after prev() from key {expected} lost record"
-            );
-            assert_eq!(
-                read_index_key_i64(&mut cursor, pager.deref()),
-                expected,
-                "next() after prev() must return to key {expected}"
-            );
-
-            run_until_done(|| cursor.prev(), pager.deref()).unwrap();
-            assert!(cursor.has_record());
-            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), expected - 1);
-            expected -= 1;
+            assert!(!cursor.has_record(), "{shape:?}: prev() from key 0");
         }
     }
 
     #[test]
     fn index_delete_during_backward_scan_preserves_remaining_keys() {
-        let count = 150i64;
-        let (pager, mut cursor) = create_populated_index_cursor(count);
-        let mut remaining: std::collections::BTreeSet<i64> = (0..count).collect();
+        for shape in PADDED_INDEX_SHAPES {
+            let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
+            let mut remaining: std::collections::BTreeSet<i64> =
+                (0..PADDED_INDEX_KEY_COUNT).collect();
 
-        // The leftmost leaf holds the keys below the first divider. Delete keys
-        // below `count / 5` from it in backward scans, so that it underflows and
-        // `balance_non_root` runs on a leaf that `prev()` entered.
-        // One scan is not enough: after a delete that does not balance, `prev()`
-        // skips one key, so each scan deletes only every second key.
-        for _ in 0..2 {
-            run_until_done(|| cursor.last(), pager.deref()).unwrap();
-            while cursor.has_record() {
-                let key = read_index_key_i64(&mut cursor, pager.deref());
-                if key < count / 5 {
-                    run_until_done(|| cursor.delete(), pager.deref()).unwrap();
-                    assert!(remaining.remove(&key));
+            // Delete the low keys in backward scans, so that the leftmost leaves
+            // underflow and `balance_non_root` runs on leaves that `prev()` entered.
+            // A delete that does not balance leaves the cursor for a following
+            // `next()`, so `prev()` then skips a key. Scan twice to delete enough
+            // keys.
+            let first_kept = PADDED_INDEX_KEY_COUNT / 5;
+            for _ in 0..2 {
+                run_until_done(|| cursor.last(), pager.deref()).unwrap();
+                while cursor.has_record() {
+                    let key = read_index_key_i64(&mut cursor, pager.deref());
+                    if key < first_kept {
+                        run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+                        assert!(remaining.remove(&key));
+                    }
+                    run_until_done(|| cursor.prev(), pager.deref()).unwrap();
                 }
-                run_until_done(|| cursor.prev(), pager.deref()).unwrap();
             }
-        }
 
-        let mut observed = Vec::new();
-        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
-        while cursor.has_record() {
-            observed.push(read_index_key_i64(&mut cursor, pager.deref()));
-            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+            assert_index_keys_and_integrity(&mut cursor, &pager, remaining);
         }
-        assert_eq!(observed, remaining.into_iter().collect::<Vec<_>>());
-        let db_size = pager
-            .io
-            .block(|| pager.with_header(|header| header.database_size.get()))
-            .unwrap() as usize;
-        let mut check_state = IntegrityCheckState::new(db_size);
-        let mut errors = crate::alloc::vec![];
-        check_state
-            .start(cursor.root_page(), PageCategory::Normal, &mut errors)
-            .unwrap();
-        run_until_done(
-            || integrity_check(&mut check_state, &mut errors, &pager, None),
-            pager.deref(),
-        )
-        .unwrap();
-        assert!(errors.is_empty(), "integrity errors: {errors:?}");
     }
 
     #[test]
     fn index_next_after_backward_seek_returns_following_key() {
-        let count = 150i64;
-        let (pager, mut cursor) = create_populated_index_cursor(count);
+        for shape in PADDED_INDEX_SHAPES {
+            let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
 
-        for key in 0..count - 1 {
-            seek_index_last_key_below(&mut cursor, pager.deref(), key + 1);
-            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), key);
+            for key in 0..PADDED_INDEX_KEY_COUNT {
+                // LT stops in the left child of a divider equal to the bound.
+                // LE stops in its right child.
+                for (op, bound) in [(SeekOp::LT, key + 1), (SeekOp::LE { eq_only: false }, key)] {
+                    seek_index_backward(&mut cursor, pager.deref(), op, bound);
+                    assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), key);
 
-            run_until_done(|| cursor.next(), pager.deref()).unwrap();
-            assert!(
-                cursor.has_record(),
-                "next() after a backward seek to key {key} lost record"
-            );
-            assert_eq!(
-                read_index_key_i64(&mut cursor, pager.deref()),
-                key + 1,
-                "next() after a backward seek to key {key} must return key {}",
-                key + 1
-            );
+                    run_until_done(|| cursor.next(), pager.deref()).unwrap();
+                    if key == PADDED_INDEX_KEY_COUNT - 1 {
+                        assert!(
+                            !cursor.has_record(),
+                            "{shape:?} {op:?}: next() from the last key"
+                        );
+                    } else {
+                        assert_eq!(
+                            read_index_key_i64(&mut cursor, pager.deref()),
+                            key + 1,
+                            "{shape:?} {op:?}: next() after a backward seek to key {key}"
+                        );
+                    }
+                }
+            }
         }
     }
 
     #[test]
     fn index_delete_after_backward_seek_preserves_remaining_keys() {
-        let count = 150i64;
-        let (pager, mut cursor) = create_populated_index_cursor(count);
+        for shape in PADDED_INDEX_SHAPES {
+            let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
 
-        // The leftmost leaf holds the keys below the first divider. Delete
-        // most of its keys, so that it underflows and `balance_non_root`
-        // runs on a leaf that a backward seek entered.
-        let first_kept = count / 5;
-        for key in (0..first_kept).rev() {
-            seek_index_last_key_below(&mut cursor, pager.deref(), key + 1);
-            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), key);
-            run_until_done(|| cursor.delete(), pager.deref()).unwrap();
-        }
+            // Delete the low keys, so that the leftmost leaves underflow and
+            // `balance_non_root` runs on leaves that a backward seek entered.
+            let first_kept = PADDED_INDEX_KEY_COUNT / 5;
+            for key in (0..first_kept).rev() {
+                seek_index_backward(&mut cursor, pager.deref(), SeekOp::LT, key + 1);
+                assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), key);
+                run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+            }
 
-        let mut observed = Vec::new();
-        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
-        while cursor.has_record() {
-            observed.push(read_index_key_i64(&mut cursor, pager.deref()));
-            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+            assert_index_keys_and_integrity(
+                &mut cursor,
+                &pager,
+                first_kept..PADDED_INDEX_KEY_COUNT,
+            );
         }
-        assert_eq!(observed, (first_kept..count).collect::<Vec<_>>());
     }
 
-    fn create_populated_index_cursor(count: i64) -> (Arc<Pager>, BTreeCursor) {
+    /// Builds an index on `(k, pad)` with the keys `0..count`. Each pad is
+    /// `shape.pad_len` bytes long, and the tree has at least `shape.min_depth`
+    /// levels.
+    fn padded_index(count: i64, shape: PaddedIndexShape) -> (Arc<Pager>, BTreeCursor) {
         let (pager, _) = empty_btree();
         let root_page = run_until_done(
             || pager.btree_create(&crate::storage::pager::CreateBTreeFlags::new_index()),
@@ -15200,11 +15213,11 @@ mod tests {
             bound: None,
         };
         let mut cursor = BTreeCursor::new_index(pager.clone(), root_page, &index, 2).unwrap();
-        let pad = "x".repeat(96);
+        let pad = Value::Text(Text::new("x".repeat(shape.pad_len)));
         for key in 0..count {
             let regs = [
                 Register::Value(Value::from_i64(key)),
-                Register::Value(Value::Text(Text::new(pad.clone()))),
+                Register::Value(pad.clone()),
             ];
             let record = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
             run_until_done(
@@ -15223,14 +15236,21 @@ mod tests {
             )
             .unwrap();
         }
+        run_until_done(|| cursor.last(), pager.deref()).unwrap();
+        let depth = cursor.stack.current() + 1;
+        assert!(
+            depth >= shape.min_depth,
+            "{shape:?}: the tree has only {depth} levels"
+        );
         (pager, cursor)
     }
 
+    /// Reads column 0 (`k`) of the current index entry.
     fn read_index_key_i64(cursor: &mut BTreeCursor, pager: &Pager) -> i64 {
         loop {
             match cursor.record().unwrap() {
                 IOResult::Done(record) => {
-                    let record = record.unwrap();
+                    let record = record.expect("the cursor must be on an entry");
                     return match record.get_value(0).unwrap() {
                         ValueRef::Numeric(Numeric::Integer(v)) => v,
                         other => panic!("expected integer index key, got {other:?}"),
@@ -15241,18 +15261,53 @@ mod tests {
         }
     }
 
-    /// Puts the cursor on the last entry whose first column is less than `bound`.
-    fn seek_index_last_key_below(cursor: &mut BTreeCursor, pager: &Pager, bound: i64) {
+    /// Puts the cursor on the last entry whose first column matches `op`
+    /// against `bound`. `op` must be `LT` or `LE`.
+    fn seek_index_backward(cursor: &mut BTreeCursor, pager: &Pager, op: SeekOp, bound: i64) {
         let regs = [Register::Value(Value::from_i64(bound))];
         let record = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
         let result = run_until_done(
-            || cursor.seek(SeekKey::IndexKey(record.as_record_ref()), SeekOp::LT),
+            || cursor.seek(SeekKey::IndexKey(record.as_record_ref()), op),
             pager,
         )
         .unwrap();
-        if matches!(result, SeekResult::TryAdvance) {
-            run_until_done(|| cursor.prev(), pager).unwrap();
+        match result {
+            SeekResult::Found => {}
+            SeekResult::TryAdvance => run_until_done(|| cursor.prev(), pager).unwrap(),
+            SeekResult::NotFound => panic!("no entry matches {op:?} {bound}"),
         }
+    }
+
+    /// Checks that a forward scan returns exactly `expected` and that the
+    /// b-tree passes the integrity check.
+    fn assert_index_keys_and_integrity(
+        cursor: &mut BTreeCursor,
+        pager: &Arc<Pager>,
+        expected: impl IntoIterator<Item = i64>,
+    ) {
+        let mut observed = Vec::new();
+        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+        while cursor.has_record() {
+            observed.push(read_index_key_i64(cursor, pager.deref()));
+            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        }
+        assert_eq!(observed, expected.into_iter().collect::<Vec<_>>());
+
+        let db_size = pager
+            .io
+            .block(|| pager.with_header(|header| header.database_size.get()))
+            .unwrap() as usize;
+        let mut check_state = IntegrityCheckState::new(db_size);
+        let mut errors = crate::alloc::vec![];
+        check_state
+            .start(cursor.root_page(), PageCategory::Normal, &mut errors)
+            .unwrap();
+        run_until_done(
+            || integrity_check(&mut check_state, &mut errors, pager, None),
+            pager.deref(),
+        )
+        .unwrap();
+        assert!(errors.is_empty(), "integrity errors: {errors:?}");
     }
 
     #[test]
