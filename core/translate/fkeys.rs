@@ -243,7 +243,7 @@ fn copy_with_affinity(
 /// Issue an index probe using `Found`/`NotFound` and route to
 /// `on_found`/`on_not_found`. `not_found` is placed at the start of the
 /// not-found path, so the code before the probe can jump there.
-pub fn index_probe<F, G>(
+fn index_probe<F, G>(
     program: &mut ProgramBuilder,
     icur: usize,
     record_reg: usize,
@@ -2611,7 +2611,7 @@ fn child_key_takes_parent_stored_key(schema: &Schema, fk_ref: &ResolvedFkRef) ->
 /// key is equal to the key. The key must have no NULL: a NULL child key
 /// references no parent row, so it needs no parent, which a jump to
 /// `no_match` would not say.
-pub(crate) fn emit_child_key_in_parent_form(
+pub(super) fn emit_child_key_in_parent_form(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     child_table: &BTreeTable,
@@ -2641,7 +2641,7 @@ pub(crate) fn emit_child_key_in_parent_form(
 /// compare their stored values, or a new register. Jumps to `no_match`
 /// when no parent value is equal to it. `src` must not be NULL, as in
 /// [emit_child_key_in_parent_form].
-pub(crate) fn emit_child_value_in_parent_form(
+pub(super) fn emit_child_value_in_parent_form(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     child_table: &BTreeTable,

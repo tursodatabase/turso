@@ -1312,7 +1312,7 @@ pub fn column_type_refs(
 /// source too (see [dialect_cast_source]). The checks of the domain run when
 /// the value takes the domain, after the conversion. A domain over a type
 /// that is not registered casts as that type, by its name.
-pub(crate) fn cast_target_of(target: TypeRef, schema: &Schema) -> Result<TypeRef> {
+pub(in crate::translate) fn cast_target_of(target: TypeRef, schema: &Schema) -> Result<TypeRef> {
     let TypeIdentity::Registered(type_def) = &target.identity else {
         return Ok(target);
     };
@@ -1340,7 +1340,7 @@ pub(crate) fn cast_target_of(target: TypeRef, schema: &Schema) -> Result<TypeRef
 /// The type written as `name`, with `array_dimensions` dimensions and the
 /// modifiers `modifiers`: the registered type of that name when the schema has
 /// one.
-pub(crate) fn type_ref_of_name(
+pub(in crate::translate) fn type_ref_of_name(
     name: &str,
     array_dimensions: u32,
     modifiers: Vec<ast::Expr>,

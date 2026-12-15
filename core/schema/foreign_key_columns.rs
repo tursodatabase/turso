@@ -17,14 +17,14 @@ use crate::vdbe::affinity::Affinity;
 #[derive(Debug, Clone)]
 pub struct ForeignKeyColumn {
     /// The position of the child key column in the child table.
-    pub child_pos: usize,
+    pub(crate) child_pos: usize,
     /// The parent key column.
     pub parent: ParentKeyColumn,
     /// The collation of the child key column.
-    pub child_collation: CollationSeq,
+    pub(super) child_collation: CollationSeq,
     /// The affinity applied when a child key value is compared with a parent
     /// key value, as SQLite compares `parent_col = child_col`.
-    pub comparison_affinity: Affinity,
+    pub(crate) comparison_affinity: Affinity,
     /// How a child key value and a parent key value compare.
     pub comparison: ForeignKeyComparison,
 }
@@ -39,7 +39,7 @@ pub struct ParentKeyColumn {
     /// Whether the column is the rowid or its INTEGER PRIMARY KEY alias. As in
     /// SQLite's `fkActionTrigger`, an action that compares the child key with
     /// such a parent key value gives the comparison INTEGER affinity.
-    pub is_rowid: bool,
+    pub(crate) is_rowid: bool,
     /// The collation of the column, BINARY for the rowid. A child key matches
     /// a parent key when they compare equal under it, as in SQLite's
     /// `fkScanChildren` and `fkActionTrigger`, unless a search of child rows
@@ -52,7 +52,7 @@ impl ForeignKeyColumn {
     /// The function that converts a parent key value to the stored form of
     /// the child column before a search of child rows, or None when the
     /// search compares the parent key value.
-    pub fn key_to_child_form(&self) -> Option<&Func> {
+    pub(crate) fn key_to_child_form(&self) -> Option<&Func> {
         match &self.comparison {
             ForeignKeyComparison::Converted(conversion) => Some(&conversion.to_child),
             ForeignKeyComparison::StoredValues | ForeignKeyComparison::CastChild { .. } => None,
@@ -64,7 +64,7 @@ impl ForeignKeyColumn {
     /// search converts the key to the stored form of the child column (see
     /// [ForeignKeyColumn::key_to_child_form]), and the collation of the
     /// parent column otherwise.
-    pub fn child_search_collation(&self) -> &CollationSeq {
+    pub(crate) fn child_search_collation(&self) -> &CollationSeq {
         match &self.comparison {
             ForeignKeyComparison::Converted(_) => &self.child_collation,
             ForeignKeyComparison::StoredValues | ForeignKeyComparison::CastChild { .. } => {

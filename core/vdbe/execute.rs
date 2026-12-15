@@ -4523,7 +4523,7 @@ pub fn op_check_permissions(
     Ok(InsnFunctionStepResult::Step)
 }
 
-pub fn op_not_supported(
+pub(super) fn op_not_supported(
     _program: &Program,
     _state: &mut ProgramState,
     insn: &Insn,

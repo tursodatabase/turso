@@ -8826,7 +8826,7 @@ pub struct ResolvedFkRef {
     /// Child table that owns the FK.
     pub child_table: Arc<BTreeTable>,
     /// The table that `fk.parent_table` names, as resolved.
-    pub parent_table: Arc<BTreeTable>,
+    pub(crate) parent_table: Arc<BTreeTable>,
     /// The FK as declared on the child table.
     pub fk: Arc<ForeignKey>,
 
@@ -8876,14 +8876,14 @@ impl ResolvedFkRef {
     }
 
     /// The parent key: the parent key column of each key column, in order.
-    pub fn parent_key(&self) -> impl ExactSizeIterator<Item = &ParentKeyColumn> {
+    pub(crate) fn parent_key(&self) -> impl ExactSizeIterator<Item = &ParentKeyColumn> {
         self.columns.iter().map(|column| &column.parent)
     }
 
     /// Whether a search of child rows converts the parent key to the stored
     /// form of the child key columns (see
     /// [ForeignKeyColumn::key_to_child_form]).
-    pub fn converts_key_to_child_form(&self) -> bool {
+    pub(crate) fn converts_key_to_child_form(&self) -> bool {
         self.columns
             .iter()
             .any(|column| column.key_to_child_form().is_some())
