@@ -342,6 +342,40 @@ fn delete_by_rowid_with_fk(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A TEMP trigger that a foreign-key action fires writes a TEMP table. The
+/// DELETE starts a transaction on temp for the action, so its statement
+/// journal also undoes the writes to temp when the trigger aborts.
+#[turso_macros::test]
+fn delete_fk_cascade_abort_undoes_temp_trigger_writes(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")?;
+    conn.execute(
+        "CREATE TABLE child (parent_id INT REFERENCES parent(id) ON DELETE CASCADE, n INT)",
+    )?;
+    conn.execute("CREATE TEMP TABLE audit (x)")?;
+    conn.execute(
+        "CREATE TEMP TRIGGER child_delete AFTER DELETE ON child BEGIN \
+         INSERT INTO audit VALUES (old.parent_id); \
+         SELECT RAISE(ABORT, 'second child') WHERE old.n = 2; \
+         END",
+    )?;
+    conn.execute("INSERT INTO parent VALUES (1), (2)")?;
+    conn.execute("INSERT INTO child VALUES (1, 1), (2, 2)")?;
+
+    conn.execute("BEGIN")?;
+    let result = conn.execute("DELETE FROM parent");
+    assert!(result.is_err(), "the trigger aborts at the second child");
+    // The trigger wrote a row for each child before the abort.
+    assert_eq!(
+        query_rows(&conn, "SELECT count(*) FROM temp.audit"),
+        vec!["0"]
+    );
+    assert_eq!(query_rows(&conn, "SELECT count(*) FROM child"), vec!["2"]);
+    conn.execute("COMMIT")?;
+    Ok(())
+}
+
 // ──────────────────────────────────────────────────────────
 // DROP TABLE
 // ──────────────────────────────────────────────────────────

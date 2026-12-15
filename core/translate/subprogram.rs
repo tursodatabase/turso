@@ -1,12 +1,15 @@
-//! The build and the call of a subprogram: a trigger body.
+//! The build and the call of a subprogram: a trigger body or a foreign-key
+//! action.
 //!
 //! A subprogram starts no transaction and has no statement journal. The
 //! statement that runs it does these for it. Thus the caller of a subprogram
 //! adds the needs of the subprogram to its own needs, and a caller that is
-//! also a subprogram sends them to its own caller, up to the statement.
+//! also a subprogram sends them to its own caller, up to the statement. This
+//! module is the only place that sends the needs of a subprogram to its
+//! caller.
 
 use crate::alloc::DynBox;
-use crate::sync::Arc;
+use crate::sync::{Arc, OnceLock, Weak};
 use crate::translate::emitter::Resolver;
 use crate::translate::{build_program, ProgramBuilder};
 use crate::vdbe::insn::{Insn, Subprogram};
@@ -26,7 +29,8 @@ pub(super) struct BuiltSubprogram {
 
 impl BuiltSubprogram {
     /// The program, for the slot that a call reads when the call comes
-    /// before the end of the build of the subprogram.
+    /// before the end of the build of the subprogram (see
+    /// [emit_recursive_subprogram_call]).
     pub(super) fn program(&self) -> &Arc<PreparedProgram> {
         &self.program
     }
@@ -70,6 +74,27 @@ pub(super) fn emit_subprogram_call(
         ignore_jump_target,
     });
     Ok(())
+}
+
+/// Emits the call of a subprogram whose build is not finished: a foreign-key
+/// action that fires itself again. `slot` gets the program when its build is
+/// finished. The parameters are as for [emit_subprogram_call].
+///
+/// The call adds no needs to `program`. The callee calls `program`, directly
+/// or through other subprograms. When the build of the callee is finished,
+/// its own call adds the needs of the callee to its caller, and from there
+/// they go to the statement.
+pub(super) fn emit_recursive_subprogram_call(
+    program: &mut ProgramBuilder,
+    slot: Arc<OnceLock<Weak<PreparedProgram>>>,
+    param_registers: Vec<usize>,
+    ignore_jump_target: BranchOffset,
+) {
+    program.emit_insn(Insn::Program {
+        param_registers: param_registers.into(),
+        program: Subprogram::Pending(slot),
+        ignore_jump_target,
+    });
 }
 
 /// Builds the program of `builder`, a subprogram that can raise ABORT if

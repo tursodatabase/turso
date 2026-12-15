@@ -1,8 +1,7 @@
 use crate::ast::{self, Expr, Literal, Name, QualifiedName, RefAct};
 
-use super::{
-    build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
-};
+use super::subprogram::{build_subprogram, emit_recursive_subprogram_call, emit_subprogram_call};
+use super::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::alloc::StatementAllocationSite;
 use crate::function::Func;
 use crate::namespace::NamespaceRef;
@@ -29,7 +28,7 @@ use crate::{
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
+        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn},
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,
@@ -1848,7 +1847,15 @@ fn emit_fk_action_subprogram(
     let parent_change = ctx.parent_change();
     let shared = Rc::clone(&resolver.fork_shared);
 
-    let subprogram = if let Some(slot) = shared
+    let mut param_registers = ctx.old_key_registers.to_vec();
+    if let Some(new_regs) = &ctx.new_key_registers {
+        param_registers.extend(new_regs.iter().copied());
+    }
+    // Foreign-key action subprograms can't contain RAISE(IGNORE), so ignore_jump_target
+    // is a no-op that resolves to the next instruction (just falls through).
+    let ignore_jump_target = program.allocate_label();
+
+    if let Some(slot) = shared
         .fk_action_compile_stack
         .find(&foreign_key, parent_change)
     {
@@ -1856,7 +1863,7 @@ fn emit_fk_action_subprogram(
             program.flags.is_subprogram(),
             "recursive foreign-key action calls must be emitted from a foreign-key action subprogram"
         );
-        Subprogram::Pending(slot)
+        emit_recursive_subprogram_call(program, slot, param_registers, ignore_jump_target);
     } else {
         let depth = crate::vdbe::nested_program_depth(program.subprogram_depth())?;
         // new_program_builder makes the large builder in its own stack frame,
@@ -1895,27 +1902,22 @@ fn emit_fk_action_subprogram(
             )
         })?;
         subprogram_builder.epilogue(resolver.schema());
-        let built = build_program(subprogram_builder, connection, true, description)?;
-        let prepared = built.prepared().clone();
+        // An action is one statement, so the flag of its program is the flag
+        // of the whole action.
+        let may_abort = subprogram_builder.may_abort();
+        let built = build_subprogram(subprogram_builder, may_abort, connection, description)?;
         entry
             .slot
-            .set(Arc::downgrade(&prepared))
+            .set(Arc::downgrade(built.program()))
             .expect("foreign-key action subprogram should be set exactly once");
-        Subprogram::PreparedProgram(prepared)
-    };
-
-    // Foreign-key action subprograms can't contain RAISE(IGNORE), so ignore_jump_target
-    // is a no-op that resolves to the next instruction (just falls through).
-    let mut param_registers = ctx.old_key_registers.to_vec();
-    if let Some(new_regs) = &ctx.new_key_registers {
-        param_registers.extend(new_regs.iter().copied());
+        emit_subprogram_call(
+            program,
+            resolver,
+            &built,
+            param_registers,
+            ignore_jump_target,
+        )?;
     }
-    let ignore_jump_target = program.allocate_label();
-    program.emit_insn(Insn::Program {
-        param_registers: param_registers.into(),
-        program: subprogram,
-        ignore_jump_target,
-    });
     program.preassign_label_to_next_insn(ignore_jump_target);
 
     Ok(())
