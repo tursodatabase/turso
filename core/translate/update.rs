@@ -11,6 +11,7 @@ use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindCont
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
 use crate::translate::planner::ROWID_STRS;
+use crate::translate::stmt_journal::CannotAbortProof;
 use crate::translate::trigger_exec::{
     columns_modified_by_triggers, get_triggers_including_temp, UpdatedColumns,
 };
@@ -79,13 +80,18 @@ pub fn plan_update(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     root: &BindScope,
-) -> crate::Result<Plan> {
+) -> crate::Result<(Plan, Option<CannotAbortProof>)> {
     let plan =
         prepare_and_optimize_update_plan(program, resolver, body, connection, false, None, root)?;
     let Plan::Update(ref update_plan) = plan else {
         unreachable!("prepare_and_optimize_update_plan must return Plan::Update");
     };
-    super::stmt_journal::set_update_stmt_journal_flags(program, update_plan, resolver, connection)?;
+    let cannot_abort = super::stmt_journal::set_update_stmt_journal_flags(
+        program,
+        update_plan,
+        resolver,
+        connection,
+    )?;
 
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);
@@ -93,7 +99,7 @@ pub fn plan_update(
     // its old key and the insert of its new key. Make room for them at once,
     // so that the instructions are not copied at each doubling of the Vec.
     program.reserve_insns(15 * update_plan.indexes_to_update.len());
-    Ok(plan)
+    Ok((plan, cannot_abort))
 }
 
 /// Normalize a planned UPDATE RHS into the per-column expressions consumed by SET.

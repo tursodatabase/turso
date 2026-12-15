@@ -1227,7 +1227,7 @@ impl ProgramBuilder {
     /// instructions instead of `Insn::Function`, or a call to a subprogram
     /// that can abort. Nothing can undo it. Mirrors SQLite's sqlite3MayAbort(),
     /// which sets the flag on the top-level statement.
-    pub const fn mark_may_abort(&mut self) {
+    pub(crate) const fn mark_may_abort(&mut self) {
         self.may_abort = true;
     }
 

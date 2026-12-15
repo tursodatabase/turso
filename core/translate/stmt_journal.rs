@@ -23,9 +23,13 @@
 //!   may abort as it emits them (`ProgramBuilder::abort_behavior`).
 //!
 //! `is_multi_write` defaults to `true` (conservative). Each DML translate
-//! path calls into this module to set it to `false` when safe. `may_abort`
-//! starts `false`, and only reports raise it: the analysis here reports each
-//! case that can abort with `ProgramBuilder::mark_may_abort`.
+//! path calls into this module to set it to `false` when safe. A statement
+//! can abort unless this module proves that it cannot: the analysis of an
+//! INSERT, UPDATE or DELETE returns a [CannotAbortProof] when it finds no
+//! case that can abort, and a SELECT gets one because it writes no rows. The
+//! translation of each statement returns its proof, and `translate_statement`
+//! marks a statement that has none. So a path that skips the analysis costs
+//! a statement journal, never the rows that an error leaves behind.
 
 use crate::ast::{ResolveType, TriggerEvent};
 use crate::namespace::NamespaceRef;
@@ -34,6 +38,20 @@ use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan
 use crate::translate::trigger_exec::{has_triggers_including_temp, UpdatedColumns};
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
+
+/// The proof that this module found that a statement cannot abort by
+/// itself. Its field is private, so only this module can make one: a path
+/// that skips the analysis cannot claim that its statement cannot abort. The
+/// proof does not undo a mark: code of the statement that can abort, such
+/// as a function call, still reports it.
+pub(crate) struct CannotAbortProof(());
+
+/// The proof for a SELECT: it writes no rows, so an error leaves no rows
+/// behind. A function that writes, such as `nextval()`, marks the program
+/// itself.
+pub(crate) fn select_cannot_abort() -> CannotAbortProof {
+    CannotAbortProof(())
+}
 
 /// Check whether any DDL-level constraint (IPK or index) uses REPLACE.
 pub(crate) fn any_index_or_ipk_has_replace(
@@ -147,7 +165,8 @@ pub(crate) fn constraint_may_abort(
     pk_aborts || idx_aborts || default_aborts
 }
 
-/// Set multi_write for INSERT statements, and report may_abort.
+/// Sets multi_write for an INSERT, and returns the proof that the INSERT
+/// cannot abort, when the analysis finds no case that can abort.
 ///
 /// Constraint analysis (any_replace, constraint_may_abort) is computed internally
 /// from the table schema and resolver. The caller provides INSERT-specific flags
@@ -169,7 +188,7 @@ pub(crate) fn set_insert_stmt_journal_flags(
     has_autoincrement: bool,
     notnull_col_exists: bool,
     has_unique: bool,
-) {
+) -> Option<CannotAbortProof> {
     let (index_modes, has_index_method): (Vec<(Option<ResolveType>, bool)>, bool) = resolver
         .with_schema(namespace.database_id, |s| {
             (
@@ -239,25 +258,24 @@ pub(crate) fn set_insert_stmt_journal_flags(
     {
         program.set_multi_write(false);
     }
-    if may_abort {
-        program.mark_may_abort();
-    }
+    (!may_abort).then_some(CannotAbortProof(()))
 }
 
-/// Set multi_write for UPDATE statements, and report may_abort.
+/// Sets multi_write for an UPDATE, and returns the proof that the UPDATE
+/// cannot abort, when the analysis finds no case that can abort.
 pub(crate) fn set_update_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &UpdatePlan,
     resolver: &Resolver,
     connection: &crate::sync::Arc<crate::Connection>,
-) -> Result<()> {
+) -> Result<Option<CannotAbortProof>> {
     use crate::alloc::*;
     let target_table = &plan.target_table;
     let Some(btree_table) = target_table.btree() else {
-        // The module of a virtual table can fail on each row, as SQLite's
-        // updateVirtualTable() expects when it calls sqlite3MayAbort().
-        program.mark_may_abort();
-        return Ok(());
+        // No proof: the module of a virtual table can fail on each row, as
+        // SQLite's updateVirtualTable() expects when it calls
+        // sqlite3MayAbort().
+        return Ok(None);
     };
     let namespace = target_table.namespace;
 
@@ -340,10 +358,7 @@ pub(crate) fn set_update_stmt_journal_flags(
             has_check,
             has_unique,
         );
-    if may_abort {
-        program.mark_may_abort();
-    }
-    Ok(())
+    Ok((!may_abort).then_some(CannotAbortProof(())))
 }
 
 /// Whether an UPDATE checks a foreign key: it assigns a child key column of the table,
@@ -375,20 +390,21 @@ pub(crate) fn update_checks_fks(
     Ok(!parent_fks.is_empty())
 }
 
-/// Set multi_write for DELETE statements, and report may_abort.
+/// Sets multi_write for a DELETE, and returns the proof that the DELETE
+/// cannot abort, when the analysis finds no case that can abort.
 pub(super) fn set_delete_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &DeletePlan,
     resolver: &Resolver,
-) -> Result<()> {
+) -> Result<Option<CannotAbortProof>> {
     let Some(target_table) = plan.table_references.joined_tables().first() else {
         crate::bail_parse_error!("DELETE should have one target table");
     };
     let Some(btree_table) = target_table.btree() else {
-        // The module of a virtual table can fail on each row, as SQLite's
-        // sqlite3DeleteFrom() expects when it calls sqlite3MayAbort().
-        program.mark_may_abort();
-        return Ok(());
+        // No proof: the module of a virtual table can fail on each row, as
+        // SQLite's sqlite3DeleteFrom() expects when it calls
+        // sqlite3MayAbort().
+        return Ok(None);
     };
     let has_triggers = plan.safety.reasons.contains(&DmlSafetyReason::Trigger);
     let has_fks = plan.checks_fks;
@@ -414,8 +430,6 @@ pub(super) fn set_delete_stmt_journal_flags(
     // only FK violations, a RETURNING expression, or materialized-view
     // maintenance (both evaluated after the row is deleted) can abort. A
     // trigger body that may abort marks the builder itself.
-    if has_returning || has_materialized_views || has_index_method || has_fks {
-        program.mark_may_abort();
-    }
-    Ok(())
+    let may_abort = has_returning || has_materialized_views || has_index_method || has_fks;
+    Ok((!may_abort).then_some(CannotAbortProof(())))
 }

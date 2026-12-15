@@ -47,7 +47,9 @@ use crate::{
         },
         planner::ROWID_STRS,
         select::translate_insert_source_select,
-        stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
+        stmt_journal::{
+            any_index_or_ipk_has_replace, set_insert_stmt_journal_flags, CannotAbortProof,
+        },
         subquery::{
             emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery,
             plan_subqueries_from_returning,
@@ -262,7 +264,7 @@ pub fn translate_insert(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     root: &BindScope,
-) -> Result<()> {
+) -> Result<Option<CannotAbortProof>> {
     let opts = ProgramBuilderOpts::new(1, 30, 5);
     program.extend(&opts);
 
@@ -312,9 +314,6 @@ pub fn translate_insert(
     let fk_enabled = connection.foreign_keys_enabled();
     if let Some(virtual_table) = &table.virtual_table() {
         program.begin_write_on_database(database_id, resolver)?;
-        // The module of a virtual table can fail on each row, as SQLite's
-        // sqlite3Insert() expects when it calls sqlite3MayAbort().
-        program.mark_may_abort();
         translate_virtual_table_insert(
             program,
             resolver,
@@ -328,7 +327,10 @@ pub fn translate_insert(
             on_conflict,
             connection,
         )?;
-        return Ok(());
+        // No proof that the statement cannot abort: the module of a virtual
+        // table can fail on each row, as SQLite's sqlite3Insert() expects
+        // when it calls sqlite3MayAbort().
+        return Ok(None);
     }
 
     let Some(btree_table) = table.btree() else {
@@ -1143,7 +1145,7 @@ pub fn translate_insert(
 
     emit_epilogue(program, resolver, &ctx, inserting_multiple_rows)?;
 
-    {
+    let cannot_abort = {
         let has_statement_conflict = ctx.statement_on_conflict.is_some();
         let notnull_col_exists = insertion.col_mappings.iter().any(|m| {
             m.column.notnull()
@@ -1171,12 +1173,12 @@ pub fn translate_insert(
             btree_table.has_autoincrement,
             notnull_col_exists,
             has_unique,
-        );
-    }
+        )
+    };
 
     program.result_columns = result_columns;
     program.table_references.extend(table_references);
-    Ok(())
+    Ok(cannot_abort)
 }
 
 /// The register that holds the rowid of NEW for the BEFORE INSERT triggers. The statement makes

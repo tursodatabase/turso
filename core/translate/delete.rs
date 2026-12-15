@@ -16,6 +16,7 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::parse_where;
 use crate::translate::stmt_journal::table_has_fks;
+use crate::translate::stmt_journal::CannotAbortProof;
 use crate::translate::subquery::{
     plan_subqueries_from_returning, plan_subqueries_from_select_plan,
 };
@@ -104,7 +105,7 @@ pub fn plan_delete(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     root: &BindScope,
-) -> Result<Plan> {
+) -> Result<(Plan, Option<CannotAbortProof>)> {
     let (privilege, command) = if truncate {
         (ast::Privilege::Truncate, Command::Truncate)
     } else {
@@ -200,10 +201,11 @@ pub fn plan_delete(
         panic!("delete_plan is not a DeletePlan");
     };
 
-    super::stmt_journal::set_delete_stmt_journal_flags(program, delete, resolver)?;
+    let cannot_abort =
+        super::stmt_journal::set_delete_stmt_journal_flags(program, delete, resolver)?;
     let opts = ProgramBuilderOpts::new(1, estimate_num_instructions(delete), 0);
     program.extend(&opts);
-    Ok(delete_plan)
+    Ok((delete_plan, cannot_abort))
 }
 
 /// Emits the DELETE of every row of `table` that DROP TABLE runs when foreign

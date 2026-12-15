@@ -67,6 +67,7 @@ use crate::translate::delete::plan_delete;
 use crate::translate::emitter::emit_program;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{BindScope, WalkControl};
+use crate::translate::stmt_journal::CannotAbortProof;
 use crate::translate::stored_names::{bind_names_in_stored_expressions, StoredNames};
 use crate::util::walk_stmt_expressions;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, QueryMode};
@@ -165,8 +166,10 @@ pub fn translate(
     match stmt {
         // There can be no nesting with pragma, so lift it up here
         ast::Stmt::Pragma { name, body } => {
-            // No analysis finds whether a PRAGMA can abort, so it reports
-            // that it can. A PRAGMA that writes then uses a statement journal.
+            // A PRAGMA does not go through translate_statement, which marks
+            // each statement that has no proof that it cannot abort. No
+            // analysis gives a PRAGMA this proof, so it reports that it can
+            // abort. A PRAGMA that writes then uses a statement journal.
             program.mark_may_abort();
             pragma::translate_pragma(
                 &resolver,
@@ -574,7 +577,7 @@ fn translate_statement(
     // UPDATE or SELECT. Each kind of statement is translated in a function
     // that is not inlined, so that the values of the other kinds are not in
     // the stack frame of this function.
-    match &*stmt {
+    let cannot_abort = match &*stmt {
         ast::Stmt::Delete {
             with: _with,
             tbl_name: _tbl_name,
@@ -598,8 +601,18 @@ fn translate_statement(
         ast::Stmt::Select(_) => {
             translate_select_statement(stmt, resolver, program, connection, root)?
         }
-        _ => translate_other_statement(stmt, resolver, program, connection, input, stored_names)?,
+        _ => {
+            translate_other_statement(stmt, resolver, program, connection, input, stored_names)?;
+            None
+        }
     };
+
+    // A statement can abort unless stmt_journal.rs proved that it cannot (see
+    // CannotAbortProof). So a new path that skips the analysis costs a
+    // statement journal, never the rows that an error leaves behind.
+    if cannot_abort.is_none() {
+        program.mark_may_abort();
+    }
 
     if is_write {
         if is_dml {
@@ -686,9 +699,10 @@ fn translate_delete_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     root: &BindScope,
-) -> Result<()> {
-    let plan = plan_delete_statement(stmt, resolver, program, connection, root)?;
-    emit_program(connection, resolver, program, plan)
+) -> Result<Option<CannotAbortProof>> {
+    let (plan, cannot_abort) = plan_delete_statement(stmt, resolver, program, connection, root)?;
+    emit_program(connection, resolver, program, plan)?;
+    Ok(cannot_abort)
 }
 
 /// Plans a DELETE for [translate_delete_statement]. This function is not
@@ -702,7 +716,7 @@ fn plan_delete_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     root: &BindScope,
-) -> Result<plan::Plan> {
+) -> Result<(plan::Plan, Option<CannotAbortProof>)> {
     let ast::Stmt::Delete {
         tbl_name,
         where_clause,
@@ -742,7 +756,7 @@ fn translate_insert_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     root: &BindScope,
-) -> Result<()> {
+) -> Result<Option<CannotAbortProof>> {
     let ast::Stmt::Insert {
         with,
         or_conflict,
@@ -779,9 +793,10 @@ fn translate_update_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     root: &BindScope,
-) -> Result<()> {
-    let plan = plan_update_statement(stmt, resolver, program, connection, root)?;
-    emit_program(connection, resolver, program, plan)
+) -> Result<Option<CannotAbortProof>> {
+    let (plan, cannot_abort) = plan_update_statement(stmt, resolver, program, connection, root)?;
+    emit_program(connection, resolver, program, plan)?;
+    Ok(cannot_abort)
 }
 
 /// Plans an UPDATE for [translate_update_statement]. This function is not
@@ -795,7 +810,7 @@ fn plan_update_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     root: &BindScope,
-) -> Result<plan::Plan> {
+) -> Result<(plan::Plan, Option<CannotAbortProof>)> {
     let ast::Stmt::Update(update) = *stmt else {
         unreachable!("plan_update_statement plans an UPDATE")
     };
@@ -816,7 +831,7 @@ fn translate_select_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     root: &BindScope,
-) -> Result<()> {
+) -> Result<Option<CannotAbortProof>> {
     let ast::Stmt::Select(select) = *stmt else {
         unreachable!("translate_select_statement translates a SELECT")
     };
@@ -828,7 +843,7 @@ fn translate_select_statement(
         connection,
         root,
     )?;
-    Ok(())
+    Ok(Some(stmt_journal::select_cannot_abort()))
 }
 
 /// Translates the statements that are not a DELETE, an INSERT, an UPDATE or
@@ -844,10 +859,9 @@ fn translate_other_statement(
     input: &str,
     stored_names: StoredNames,
 ) -> Result<()> {
-    // No analysis finds whether these statements can abort, so each one
-    // reports that it can. A statement that writes then uses a statement
-    // journal.
-    program.mark_may_abort();
+    // No analysis gives these statements a proof that they cannot abort, so
+    // translate_statement marks each one. A statement that writes then uses
+    // a statement journal.
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
             translate_alter_table(alter, resolver, program, connection, input)?;
