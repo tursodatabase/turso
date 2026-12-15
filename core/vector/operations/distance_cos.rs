@@ -63,8 +63,11 @@ fn vector_f32_distance_cos_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
 
 #[allow(dead_code)]
 fn vector_f32_distance_cos_rust(v1: &[f32], v2: &[f32]) -> f64 {
-    let (mut dot, mut norm1, mut norm2) = (0.0, 0.0, 0.0);
-    for (a, b) in v1.iter().zip(v2.iter()) {
+    // Accumulate in f64 like simsimd and the sparse path, so that dense and
+    // sparse results agree on builds without simsimd too.
+    let (mut dot, mut norm1, mut norm2) = (0.0f64, 0.0f64, 0.0f64);
+    for (&a, &b) in v1.iter().zip(v2.iter()) {
+        let (a, b) = (a as f64, b as f64);
         dot += a * b;
         norm1 += a * a;
         norm2 += b * b;
@@ -78,7 +81,7 @@ fn vector_f32_distance_cos_rust(v1: &[f32], v2: &[f32]) -> f64 {
     if dot == 0.0 {
         return 1.0;
     }
-    (1.0 - dot / (norm1 * norm2).sqrt()) as f64
+    1.0 - dot / (norm1 * norm2).sqrt()
 }
 
 fn vector_f64_distance_cos_simsimd(v1: &[f64], v2: &[f64]) -> f64 {
@@ -295,7 +298,7 @@ mod tests {
         let d1 = vector_f32_distance_cos_rust(v1.as_f32_slice(), v2.as_f32_slice());
         let d2 = vector_f32_distance_cos_simsimd(v1.as_f32_slice(), v2.as_f32_slice());
         println!("d1 vs d2: {d1} vs {d2}");
-        (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-4
+        (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-6
     }
 
     #[quickcheck]
