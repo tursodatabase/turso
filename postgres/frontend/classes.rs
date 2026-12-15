@@ -1075,6 +1075,15 @@ impl Catalog for PostgresCatalog {
                 )?;
             }
             CatalogCmd::AlterColumn(column) => {
+                if writes_class_rows(ctx)? {
+                    crate::attrdefs::assert_default_is_not_altered(
+                        ctx.schema,
+                        column.namespace,
+                        column.table,
+                        column.old_name,
+                        column.definition,
+                    );
+                }
                 rename_owner_column(
                     program,
                     ctx,
@@ -1115,13 +1124,26 @@ impl Catalog for PostgresCatalog {
                 // index name.
                 refuse_constraint_name_of_table(ctx, constraint.namespace, constraint.table, name)?;
             }
-            // Column metadata is derived from the schema by the virtual catalog.
+            // Column metadata is derived from the schema by the virtual
+            // catalog. A default of the new column gets its row in
+            // pg_attrdef.
             CatalogCmd::AddColumn(column) => {
                 if ctx.database_id == MAIN_DB_ID {
                     refuse_changed_view_width(
                         ctx.schema,
                         column.namespace,
                         column.name,
+                        column.table,
+                    )?;
+                }
+                // An engine table has no class row and no defaults.
+                let class = class_catalog(ctx.schema)
+                    .and_then(|classes| classes.get_by_name(column.namespace, column.name));
+                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    crate::attrdefs::emit_added_column_default(
+                        program,
+                        ctx,
+                        class.oid,
                         column.table,
                     )?;
                 }
@@ -1137,6 +1159,9 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
                 emit_indkey_after_dropped_column(program, ctx, column)?;
+                if writes_class_rows(ctx)? {
+                    crate::attrdefs::emit_dropped_column_defaults(program, ctx.schema, column)?;
+                }
             }
             CatalogCmd::DropType(ty) => {
                 let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
@@ -1402,6 +1427,9 @@ fn emit_new_table_rows(
         return Ok(());
     };
     let btree = table.table;
+    // PostgreSQL stores the defaults when it creates the table, before it
+    // makes the indexes of the constraints, so they have lower oids.
+    crate::attrdefs::emit_new_table_defaults(program, rows.ctx, table_oid_reg, btree)?;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
     let mut new_index = |program: &mut ProgramBuilder,
@@ -1660,17 +1688,7 @@ fn emit_dropped_column_comments(
     else {
         return Ok(());
     };
-    let Some(table_before) = ctx.schema.get_btree_table(column.namespace, column.name) else {
-        return Ok(());
-    };
-    let remaining = column.table.columns();
-    let position = table_before
-        .columns()
-        .iter()
-        .zip(remaining)
-        .position(|(before, after)| before.name != after.name)
-        .unwrap_or(remaining.len());
-    let column_number = position as i64 + 1;
+    let column_number = column.column_index as i64 + 1;
     emit_delete_comments(
         program,
         ctx.schema,
@@ -1793,6 +1811,8 @@ impl<'a> ClassRowWriter<'a> {
         for (policy, _) in class.relpolicies.iter() {
             policies::emit_drop_policy(program, self.schema, policy.oid)?;
         }
+        // The defaults of the columns of a table go away with the table.
+        crate::attrdefs::emit_drop_table_defaults(program, self.schema, class.oid)?;
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }

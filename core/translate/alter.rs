@@ -954,6 +954,7 @@ pub fn translate_alter_table(
                     namespace: namespace.id,
                     name: &table_name_norm,
                     table: &btree,
+                    column_index: dropped_index,
                     statement: input,
                 }),
             )?;
