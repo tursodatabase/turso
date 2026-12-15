@@ -2136,7 +2136,7 @@ fn commit_write_after_preparing_delete(
     (b_result, rows)
 }
 
-fn step_until_done(stmt: &mut turso_core::Statement) -> Result<()> {
+pub(super) fn step_until_done(stmt: &mut turso_core::Statement) -> Result<()> {
     loop {
         match stmt.step()? {
             turso_core::StepResult::Done => return Ok(()),
