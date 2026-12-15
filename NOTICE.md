@@ -17,6 +17,11 @@ This project depends on rustls, rustls-native-certs, and tokio-rustls, distribut
 * Homepage: https://github.com/rustls/rustls-native-certs
 * Homepage: https://github.com/rustls/tokio-rustls
 
+This project depends on smallvec, distributed by the Servo Project Developers:
+
+* License: licenses/bindings/rust/smallvec-mit-license.md (MIT License)
+* Homepage: https://github.com/servo/rust-smallvec
+
 This project depends on rustls-platform-verifier, distributed by the rustls project:
 
 * License: licenses/serverless/rust/rustls-platform-verifier-mit-license.md (MIT License)

@@ -7171,6 +7171,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "serde_json",
+ "smallvec",
  "tempfile",
  "thiserror 2.0.16",
  "tokio",
