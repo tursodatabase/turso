@@ -4,7 +4,7 @@ use crate::schema::Column;
 use crate::translate::expr::bound_to_table;
 use crate::translate::expr::expr_type::{column_type, type_of, ExprType, TypeEnv};
 use crate::translate::expr_context::TableMetadata;
-use crate::translate::plan::{self, BitSet};
+use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
 use compact_str::CompactString;
 
@@ -12,6 +12,8 @@ use compact_str::CompactString;
 /// `keys` are the keys' expressions, or None for a key that is not one, such
 /// as a value read from a subquery. `in_list_affinity` is the comparison
 /// affinity of an IN list's values, which a key gets before it is encoded.
+/// Returns the positions relative to `start_reg` that a conversion can turn
+/// into NULL, even when the input was a non-NULL literal.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn encode_seek_keys_for_custom_types<'e>(
     program: &mut ProgramBuilder,
@@ -22,7 +24,11 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
     idx_col_offset: usize,
     in_list_affinity: Option<&str>,
     resolver: &Resolver<'_>,
-) -> crate::Result<()> {
+) -> crate::Result<BitSet> {
+    let mut encoded = BitSet::default();
+    if in_list_affinity.is_none() && resolver.schema().type_registry().is_empty() {
+        return Ok(encoded);
+    }
     // An automatic index names the base table, which an alias can hide.
     let joined_tables = tables.joined_tables();
     let joined_table = joined_tables
@@ -62,6 +68,7 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         };
         if let Some(resolved) = read_as {
             crate::translate::expr::emit_untyped_operand_store(program, &resolved, reg, resolver)?;
+            encoded.set(i)?;
             continue;
         }
         if let Some(affinities) = in_list_affinity {
@@ -108,8 +115,9 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         } else {
             emit_seek_key_encode(program, &resolved, reg, resolver)?;
         }
+        encoded.set(i)?;
     }
-    Ok(())
+    Ok(encoded)
 }
 
 /// The type of the values the index column holds, as a scan reads them.
@@ -282,7 +290,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         let num_regs = self.seek_def.size(&self.seek_def.start);
         let in_key = self.seek_def.in_key_component();
         let fixed_count = in_key.map_or(num_regs, |(pos, _)| pos);
-        let null_matching_mask = self.emit_fixed_keys(fixed_count, in_key.is_some())?;
+        let null_matching_mask = self.emit_fixed_keys(fixed_count)?;
         let in_values = if let Some((pos, source)) = in_key {
             turso_assert!(
                 pos + 1 == num_regs && pos + 1 == self.seek_def.size(&self.seek_def.end),
@@ -361,7 +369,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
 
     /// Evaluate the fixed part of the start key once. A prefix expression
     /// such as last_insert_rowid() can change between IN probes.
-    fn emit_fixed_keys(&mut self, fixed_count: usize, has_in: bool) -> Result<NullMatchingMask> {
+    fn emit_fixed_keys(&mut self, fixed_count: usize) -> Result<NullMatchingMask> {
         let mut null_matching = BitSet::default();
         for (i, key) in self
             .seek_def
@@ -380,28 +388,12 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                         &self.t_ctx.resolver,
                         NoConstantOptReason::RegisterReuse,
                     )?;
-                    // ENCODE can turn even a literal into NULL. An IS
-                    // prefix must still find those keys.
-                    let matches_null = if has_in {
-                        matches!(self.seek_def.prefix[i].eq, Some((ast::Operator::Is, ..)))
-                    } else {
-                        self.seek_def.is_null_matching_key_component(i)
-                    };
-                    if matches_null {
+                    if self.seek_def.is_null_matching_key_component(i) {
                         null_matching.set(i)?;
-                        continue;
-                    }
-                    // The IN loop can use SeekGE without its equality NULL
-                    // check. Even non-NULL operands can produce a NULL result.
-                    let nonnull = if has_in {
-                        plan::is_non_null_literal(expr)
-                    } else {
-                        expr.is_nonnull(
-                            &TableMetadata::new(Some(self.tables)),
-                            &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
-                        )
-                    };
-                    if !nonnull {
+                    } else if !expr.is_nonnull(
+                        &TableMetadata::new(Some(self.tables)),
+                        &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
+                    ) {
                         self.program.emit_insn(Insn::IsNull {
                             reg,
                             target_pc: self.loop_end,
@@ -419,15 +411,14 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 .seek_def
                 .iter(&self.seek_def.start)
                 .take(fixed_count)
-                .map(|key| match key {
-                    SeekKeyComponent::Expr(expr) => Some(expr),
+                // A trailing NULL marks a range boundary. It is not a
+                // comparison operand and must never reject the seek.
+                .map_while(|key| match key {
+                    SeekKeyComponent::Expr(expr) => Some(Some(expr)),
                     SeekKeyComponent::Null => None,
-                    SeekKeyComponent::None => {
-                        unreachable!("None component is not possible in iterator")
-                    }
+                    SeekKeyComponent::None => unreachable!(),
                 });
-            let before_encode = self.program.offset();
-            encode_seek_keys_for_custom_types(
+            let encoded = encode_seek_keys_for_custom_types(
                 self.program,
                 self.tables,
                 idx,
@@ -437,16 +428,13 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 None,
                 &self.t_ctx.resolver,
             )?;
-            let encoded = self.program.offset() != before_encode;
             self.emit_seek_affinity(&self.seek_def.start, fixed_count);
-            if has_in && encoded {
-                for (i, component) in self.seek_def.prefix[..fixed_count].iter().enumerate() {
-                    if matches!(component.eq, Some((ast::Operator::Equals, ..))) {
-                        self.program.emit_insn(Insn::IsNull {
-                            reg: self.start_reg + i,
-                            target_pc: self.loop_end,
-                        });
-                    }
+            for i in encoded.iter() {
+                if !null_matching.get(i) {
+                    self.program.emit_insn(Insn::IsNull {
+                        reg: self.start_reg + i,
+                        target_pc: self.loop_end,
+                    });
                 }
             }
         }
@@ -582,8 +570,8 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     &self.t_ctx.resolver,
                     NoConstantOptReason::RegisterReuse,
                 )?;
-                if let Some(idx) = self.seek_index {
-                    encode_seek_keys_for_custom_types(
+                let encoded = if let Some(idx) = self.seek_index {
+                    let encoded = encode_seek_keys_for_custom_types(
                         self.program,
                         self.tables,
                         idx,
@@ -594,11 +582,16 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                         &self.t_ctx.resolver,
                     )?;
                     self.emit_seek_affinity(&self.seek_def.end, num_regs);
-                }
-                if !expr.is_nonnull(
-                    &TableMetadata::new(Some(self.tables)),
-                    &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
-                ) {
+                    encoded.get(0)
+                } else {
+                    false
+                };
+                if encoded
+                    || !expr.is_nonnull(
+                        &TableMetadata::new(Some(self.tables)),
+                        &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
+                    )
+                {
                     self.program.emit_insn(Insn::IsNull {
                         reg: last_reg,
                         target_pc: self.loop_end,
