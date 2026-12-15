@@ -523,6 +523,107 @@ fn test_missing_prefix_skips_large_in_list() {
 }
 
 #[test]
+fn test_count_integer_arithmetic_work() {
+    let conn = open_test_connection().unwrap();
+    conn.execute(
+        "CREATE TABLE t(x INTEGER NOT NULL, y INTEGER NOT NULL) STRICT;
+         INSERT INTO t SELECT value, value - 1 FROM generate_series(1,1024);",
+    )
+    .unwrap();
+
+    // None of these expressions can produce NULL. COUNT can skip the rows.
+    for expr in [
+        "x + y",
+        "x * y",
+        "x * 0",
+        "0 * 0",
+        "rowid * 0",
+        "x + -1",
+        "x * 2",
+    ] {
+        let sql = format!("SELECT count({expr}) FROM t");
+        let mut stmt = conn.prepare(&sql).unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(1024)]],
+            "{sql}"
+        );
+        let m = stmt.metrics();
+        assert!(m.fullscan_steps == 0 && m.vm_steps <= 16, "{sql}, {m:?}");
+    }
+}
+
+#[test]
+fn test_comparison_seek_work() {
+    let conn = open_test_connection().unwrap();
+    conn.execute(
+        "CREATE TABLE t(a, b INTEGER);
+         INSERT INTO t SELECT column1, value FROM (VALUES (NULL),(1),(1.5),('1'),(x'31'))
+             CROSS JOIN generate_series(0,1023);
+         CREATE INDEX ab ON t(a,b DESC);",
+    )
+    .unwrap();
+
+    // A rejected equality must skip the entire prefix, including its IN loop.
+    for suffix in ["> 0", "< 1023", "IN (1,1023)"] {
+        let sql = format!("SELECT b FROM t WHERE a = (0 * 1e999) AND b {suffix}");
+        let mut stmt = conn.prepare(&sql).unwrap();
+        assert!(stmt.run_collect_rows().unwrap().is_empty(), "{sql}");
+        let m = stmt.metrics();
+        assert_eq!(
+            m.btree_seeks + m.btree_next + m.btree_prev,
+            0,
+            "{sql}, {m:?}"
+        );
+    }
+
+    // Reuse a statement across NULL and non-NULL bindings. The type of
+    // each key matters because a has no affinity.
+    for op in ["=", "IS"] {
+        for (suffix, expected) in [
+            ("= 1", &[1][..]),
+            ("IS 1", &[1]),
+            ("> 1021", &[1022, 1023]),
+            (">= 1022", &[1022, 1023]),
+            ("< 2", &[0, 1]),
+            ("<= 1", &[0, 1]),
+            ("BETWEEN 1 AND 2", &[1, 2]),
+            ("IN (1,1023,1,NULL)", &[1, 1023]),
+        ] {
+            let sql = format!("SELECT a, b FROM t WHERE a {op} ?1 AND b {suffix} ORDER BY b");
+            let mut stmt = conn.prepare(&sql).unwrap();
+            for key in [
+                Value::from_i64(1),
+                Value::Null,
+                Value::from_f64(1.5),
+                Value::build_text("1"),
+                Value::Blob(vec![0x31]),
+            ] {
+                stmt.reset_metrics();
+                stmt.bind_at(1.try_into().unwrap(), key.clone()).unwrap();
+                let values: Vec<_> = expected
+                    .iter()
+                    .filter(|_| op == "IS" || key != Value::Null)
+                    .map(|&b| vec![key.clone(), Value::from_i64(b)])
+                    .collect();
+                assert_eq!(stmt.run_collect_rows().unwrap(), values, "{sql}, {key:?}");
+                // At most four list entries and two matching rows. Neither
+                // a full scan nor a walk of all 1024 prefix rows is needed.
+                let m = stmt.metrics();
+                assert!(
+                    m.fullscan_steps == 0
+                        && m.btree_seeks <= 8
+                        && m.btree_next + m.btree_prev <= 8
+                        && m.vm_steps <= 128,
+                    "{sql}, {key:?}, {m:?}"
+                );
+                stmt.reset().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn test_correlated_subquery_runs_after_selective_join() {
     let conn = open_test_connection().unwrap();
     conn.execute("CREATE TABLE outer_rows(id INTEGER PRIMARY KEY, allowed_id INTEGER)")

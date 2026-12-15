@@ -1,0 +1,150 @@
+@database :memory:
+
+# A UNIQUE index can hold duplicate keys when a key column is NULL.
+# Match rowids against SQLite so a wrong row cannot hide behind a correct count.
+setup keys {
+    CREATE TABLE t(a, b INTEGER, v INTEGER DEFAULT 0);
+    CREATE UNIQUE INDEX ab ON t(a, b);
+    CREATE UNIQUE INDEX ab_desc ON t(a, b DESC);
+    INSERT INTO t(a,b) VALUES
+        (NULL,NULL),(NULL,1),(NULL,1),(NULL,2),(NULL,3),
+        (1,NULL),(1,1),(1,2),(1,3),(1.5,2),('1',2),(x'31',2);
+    CREATE TABLE s(x INTEGER);
+    INSERT INTO s VALUES (NULL),(1),(1),(2);
+}
+
+# A non-NULL value on each side of an arithmetic operator can still give NULL.
+# The SQL comments give operators distinct names in the test output.
+@setup keys
+@var idx { ab | ab_desc }
+@var op { = /*eq*/ | IS }
+@var key { NULL | (0 * 1e999) | (1e999 - 1e999) | (1e999 + -1e999) /*add*/ | (1 / 0) | (1 % 0) /*mod*/ | (2 - 1) | 1.5 | '1' | x'31' }
+@var suffix { = 2 | IS NULL | > 0 | >= 2 /*ge*/ | < 3 | <= 2 /*le*/ | BETWEEN 1 AND 2 | IN (1,2,2,NULL) | IN (SELECT x FROM s) }
+matrix seek-prefix {
+    SELECT rowid FROM t INDEXED BY $idx WHERE a $op $key AND b $suffix ORDER BY rowid;
+}
+
+# Check the last component as both a start key and a stop key.
+@setup keys
+@var idx { ab | ab_desc }
+@var bound { (0 * 1e999) | CAST(1e999 - 1e999 AS TEXT) | 2.0 | '2' | x'32' }
+@var cmp { = /*eq*/ | IS | IS NOT | <> /*ne*/ | < /*lt*/ | <= /*le*/ | > /*gt*/ | >= /*ge*/ }
+@var order { ASC | DESC }
+matrix seek-bound {
+    SELECT rowid FROM t INDEXED BY $idx WHERE a = 1 AND b $cmp $bound ORDER BY b $order;
+}
+
+# A NULL from one iteration must not end the join or reuse a previous key.
+@setup keys
+@var idx { ab | ab_desc }
+@var op { = /*eq*/ | IS }
+@var suffix { > 0 | IN (1, 2) | IN (SELECT x FROM s) }
+matrix seek-outer-row {
+    WITH l(id, x) AS (VALUES (1,1),(2,0),(3,1))
+    SELECT l.id, t.rowid FROM l LEFT JOIN t INDEXED BY $idx
+        ON t.a $op (CASE WHEN l.x = 0 THEN l.x * 1e999 ELSE l.x END) AND t.b $suffix
+    ORDER BY l.id, t.rowid;
+}
+
+# Put a computed expression between a case-insensitive prefix and a text
+# key. The REAL column converts '2' to 2.0 but leaves a blob unchanged.
+setup three-keys {
+    CREATE TABLE items(a TEXT COLLATE NOCASE, b REAL, c TEXT);
+    CREATE INDEX abc ON items(a, b, c DESC);
+    INSERT INTO items VALUES
+        ('k',NULL,NULL),('K',NULL,'1'),('k',NULL,'2'),('k',NULL,'3'),
+        ('K',2,'1'),('k',2,'2'),('k',x'32','2'),('z',NULL,'2');
+}
+
+@setup three-keys
+@var op { = /*eq*/ | IS }
+@var key { (0 * 1e999) | (1e999 / 1e999) | 2.0 | '2' | x'32' }
+@var suffix { = 2 | IS NULL | > '1' | <= 2.0 | BETWEEN '1' AND '2' | IN (2,'1','2',NULL) }
+matrix seek-middle-key {
+    SELECT rowid FROM items INDEXED BY abc WHERE a = 'k' AND b $op $key AND c $suffix ORDER BY rowid;
+}
+
+# Every returned value is the same, so the row order cannot affect the test.
+@setup keys
+@var write { UPDATE t SET v = 1 | DELETE FROM t }
+@var op { = /*eq*/ | IS }
+@var key { (0 * 1e999) | 1 | '1' /*text*/ | x'31' }
+@var suffix { > 0 | <= 2 | BETWEEN 1 AND 2 | IN (1,2,NULL) | IN (SELECT x FROM s) }
+matrix seek-write {
+    $write WHERE a $op $key AND b $suffix RETURNING 1;
+}
+
+@setup keys
+test computed-null-prefix-update {
+    UPDATE t SET v = 1 WHERE a = (0 * 1e999) AND b > 0;
+    SELECT changes();
+    UPDATE t SET v = 2 WHERE a IS (0 * 1e999) AND b <= 1;
+    SELECT changes();
+    SELECT rowid, v FROM t WHERE v <> 0 ORDER BY rowid;
+}
+expect {
+    0
+    2
+    2|2
+    3|2
+}
+
+@setup keys
+test computed-null-prefix-delete {
+    DELETE FROM t WHERE a = (0 * 1e999) AND b > 0;
+    SELECT changes();
+    DELETE FROM t WHERE a IS (0 * 1e999) AND b IN (1, 2);
+    SELECT changes();
+    SELECT rowid FROM t WHERE a IS NULL ORDER BY rowid;
+}
+expect {
+    0
+    3
+    1
+    5
+}
+
+setup mixed {
+    CREATE TABLE t(a,b);
+    CREATE INDEX ab ON t(a,b);
+    INSERT INTO t VALUES
+        (NULL,1),(NULL,2),(NULL,NULL),(2,1),(1,1),(1,NULL),
+        (0,1),(0,NULL),(1e999,1),(-1e999,1),('1',1),(x'31',1);
+    CREATE TABLE l(x INTEGER NOT NULL, y INTEGER NOT NULL);
+    INSERT INTO l VALUES (1,2),(0,1e999),(1e999,-1e999),(-1e999,-1e999),(2,0);
+}
+
+@setup mixed
+@var op { = /*eq*/ | IS | > /*gt*/ | >= /*ge*/ | < /*lt*/ | <= /*le*/ | <> /*ne*/ }
+@var key { -0.0 * 1e999 | 1e999 * 0 | 1e-999 * 1e999 | (1e999-1e999)+1 | (1e999+ -1e999) /*add*/ | -(0*1e999) | 1e999 | CAST(0 * 1e999 AS INTEGER) }
+@var suffix { > 0 | IN (1, 2) | IS 1 | BETWEEN 1 AND 2 }
+matrix seek-reversed-operands {
+    SELECT rowid FROM t INDEXED BY ab WHERE ($key) $op a AND b $suffix ORDER BY rowid;
+}
+
+# IS TRUE accepts 2 and 1. A seek for 1 alone would miss a row.
+@setup mixed
+@var op { = /*eq*/ | IS | IS NOT }
+@var key { TRUE | FALSE | (TRUE) COLLATE BINARY | NULL }
+@var suffix { > 0 | IN (1, 2) | IS 1 }
+matrix seek-truth-test {
+    SELECT rowid FROM t INDEXED BY ab WHERE a $op $key AND b $suffix ORDER BY rowid;
+}
+
+# An unequal first column decides the comparison even when the second is NULL.
+@setup mixed
+@var op { > /*gt*/ | >= /*ge*/ | < /*lt*/ | <= /*le*/ }
+@var key { (0*1e999) | (1e999-1e999) | 1 | NULL }
+matrix seek-tuple-bound {
+    SELECT rowid FROM t INDEXED BY ab WHERE (a,b) $op (1,$key) ORDER BY rowid;
+}
+
+# A NOT NULL column can still hold an infinity.
+@setup mixed
+@var op { = /*eq*/ | IS }
+@var key { l.x * l.y | l.x + l.y /*plus*/ | l.x - l.y /*minus*/ | l.x * 0 | l.y * 1e-999 | -l.x * 1e999 | l.x * 1 | 1e999 - l.y | 1e999 + l.y /*plus*/ }
+@var suffix { > 0 | IN (1, 2) | IS 1 | BETWEEN 1 AND 2 }
+matrix seek-join-arithmetic {
+    SELECT l.rowid, t.rowid FROM l LEFT JOIN t INDEXED BY ab
+        ON a $op ($key) AND b $suffix ORDER BY l.rowid, t.rowid;
+}

@@ -4465,7 +4465,14 @@ impl Optimizable for ast::Expr {
             Expr::Binary(_, ast::Operator::Modulus | ast::Operator::Divide, _) => false, // 1 % 0, 1 / 0
             Expr::Binary(_, ast::Operator::ArrowRight | ast::Operator::ArrowRightShift, _) => false, // JSON path may be absent, yielding NULL
             Expr::Binary(_, ast::Operator::ArrayContains | ast::Operator::ArrayOverlap, _) => false,
-            Expr::Binary(lhs, _, rhs) => {
+            Expr::Binary(lhs, op, rhs) => {
+                if matches!(
+                    op,
+                    ast::Operator::Add | ast::Operator::Subtract | ast::Operator::Multiply
+                ) && arithmetic_can_produce_nan(lhs, *op, rhs, types)
+                {
+                    return false;
+                }
                 // A custom type's function may return NULL for any operands.
                 !runs_custom_type_function(self, types)
                     && lhs.is_nonnull(properties, types)
@@ -4782,6 +4789,75 @@ impl Optimizable for ast::Expr {
             }
             _ => Ok(None),
         }
+    }
+}
+
+/// SQLite converts NaN to NULL. A finite operand rules out inf - inf
+/// and inf + -inf. To rule out 0 * inf, both operands must be finite
+/// or one must be finite and nonzero.
+fn arithmetic_can_produce_nan(lhs: &Expr, op: ast::Operator, rhs: &Expr, types: &TypeEnv) -> bool {
+    let mut finite = 0;
+    for operand in [lhs, rhs] {
+        let operand = match operand {
+            Expr::Unary(ast::UnaryOperator::Negative | ast::UnaryOperator::Positive, inner) => {
+                inner.as_ref()
+            }
+            _ => operand,
+        };
+        match operand {
+            Expr::Literal(ast::Literal::Numeric(text)) => {
+                let Ok(value) = crate::util::parse_numeric_literal(text) else {
+                    continue;
+                };
+                let n = value.as_float();
+                if !n.is_finite() {
+                    continue;
+                }
+                if n != 0.0 {
+                    return false;
+                }
+            }
+            Expr::RowId { .. }
+            | Expr::Column {
+                is_rowid_alias: true,
+                ..
+            } => {}
+            Expr::Column {
+                table,
+                column,
+                database: _database,
+                is_rowid_alias: _is_rowid_alias,
+            } => {
+                // INTEGER affinity alone accepts infinities. Only a stored
+                // integer in a STRICT table has a finite range.
+                let TypeEnv::Statement {
+                    tables: Some(tables),
+                    ..
+                } = types
+                else {
+                    continue;
+                };
+                let Some((_, Table::BTree(table))) = tables.find_table_by_internal_id(*table)
+                else {
+                    continue;
+                };
+                let col = &table.columns()[*column];
+                if !table.is_strict
+                    || col.affinity() != Affinity::Integer
+                    || col.is_virtual_generated()
+                    || types.schema().column_has_custom_type(col, true)
+                {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        finite += 1;
+    }
+    if op == ast::Operator::Multiply {
+        finite < 2
+    } else {
+        finite == 0
     }
 }
 
