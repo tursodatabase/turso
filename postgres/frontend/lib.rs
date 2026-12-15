@@ -9,6 +9,7 @@ mod catalog;
 mod catalog_table;
 mod catalog_writer;
 mod classes;
+mod constraints;
 mod copy;
 mod deparse;
 mod descriptions;

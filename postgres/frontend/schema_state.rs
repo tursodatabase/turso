@@ -2,7 +2,7 @@
 //! the opaque dialect schema state of the main database. It holds the
 //! relation catalog of [`crate::classes`] with the policies of
 //! [`crate::policies`], the column defaults of [`crate::attrdefs`], the
-//! roles of [`crate::roles`]
+//! constraints of [`crate::constraints`], the roles of [`crate::roles`]
 //! with their memberships of [`crate::auth_members`], the functions of
 //! [`crate::function_catalog`] and the privileges on schemas of
 //! [`crate::namespace::acl`], each loaded from its own table.
@@ -18,6 +18,7 @@ use turso_core::{
 use crate::attrdefs::{self, ColumnDefaults};
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
+use crate::constraints::{self, ConstraintCatalog};
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes;
 use crate::namespace::{self, acl::NamespaceAcls};
@@ -28,6 +29,7 @@ use crate::roles::{self, RoleCatalog};
 pub(crate) struct SchemaState {
     pub(crate) classes: Arc<ClassCatalog>,
     pub(crate) defaults: Arc<ColumnDefaults>,
+    pub(crate) constraints: Arc<ConstraintCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
     pub(crate) functions: Arc<FunctionCatalog>,
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
@@ -59,6 +61,7 @@ struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
     defaults: ColumnDefaults,
+    constraints: ConstraintCatalog,
     roles: RoleCatalog,
     functions: FunctionCatalog,
     namespace_acls: NamespaceAcls,
@@ -80,6 +83,8 @@ enum Table {
     Policies,
     /// `pg_attrdef`, for the oid of each column default.
     Defaults,
+    /// `pg_constraint`, for the constraints of each table.
+    Constraints,
     Roles,
     Memberships,
     Functions,
@@ -87,11 +92,12 @@ enum Table {
 }
 
 impl Table {
-    const ALL: [Table; 8] = [
+    const ALL: [Table; 9] = [
         Table::Classes,
         Table::Indexes,
         Table::Policies,
         Table::Defaults,
+        Table::Constraints,
         Table::Roles,
         Table::Memberships,
         Table::Functions,
@@ -106,6 +112,7 @@ impl Table {
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
             Table::Defaults => attrdefs::schema_state_query(schema),
+            Table::Constraints => constraints::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
@@ -150,6 +157,7 @@ impl LoadStep for SchemaStateRows {
             Table::Indexes => self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
             Table::Defaults => self.defaults = ColumnDefaults::from_rows(rows)?,
+            Table::Constraints => self.constraints = ConstraintCatalog::from_rows(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,
@@ -169,6 +177,7 @@ impl SchemaStateRows {
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(classes),
             defaults: Arc::new(defaults),
+            constraints: Arc::new(std::mem::take(&mut self.constraints)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
