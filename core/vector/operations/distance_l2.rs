@@ -46,13 +46,15 @@ fn vector_f32_distance_l2_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
     )
 }
 
+// Accumulate in f64 like the sparse path, so that dense and sparse results
+// agree on builds without simsimd.
 #[allow(dead_code)]
 fn vector_f32_distance_l2_rust(v1: &[f32], v2: &[f32]) -> f64 {
     let sum = v1
         .iter()
         .zip(v2.iter())
-        .map(|(a, b)| (a - b).powi(2))
-        .sum::<f32>() as f64;
+        .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+        .sum::<f64>();
     sum.sqrt()
 }
 
@@ -202,9 +204,9 @@ mod tests {
         v1: ArbitraryVector<100>,
         v2: ArbitraryVector<100>,
     ) -> bool {
-        // Dense uses simsimd, which sums in f32, so the two paths agree only to
-        // f32 precision. L2 distances here reach about 40, so the tolerance is
-        // relative.
+        // Dense uses simsimd when it is available, which sums in f32 lanes, so
+        // the two paths agree only to f32 precision. L2 distances here reach
+        // about 40, so the tolerance is relative.
         let v1 = vector_convert(
             v1.try_into().expect("generated vector must be valid"),
             VectorType::Float32Dense,
@@ -224,9 +226,10 @@ mod tests {
         (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-6 * d1.max(1.0)
     }
 
-    /// Sparse L2 distance matches an f64 sum over the same f32 values.
+    /// The f32 Rust paths add the same f64 terms in the same order as the f64
+    /// Rust path, so they give the same result.
     #[quickcheck]
-    fn prop_vector_distance_l2_sparse_vs_f64_reference(
+    fn prop_vector_distance_l2_f32_rust_paths_vs_f64(
         v1: ArbitraryVector<100>,
         v2: ArbitraryVector<100>,
     ) -> bool {
@@ -240,20 +243,17 @@ mod tests {
             VectorType::Float32Dense,
         )
         .unwrap();
-        let reference = v1
-            .as_f32_slice()
-            .iter()
-            .zip(v2.as_f32_slice())
-            .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
-            .sum::<f64>()
-            .sqrt();
+        let fallback = vector_f32_distance_l2_rust(v1.as_f32_slice(), v2.as_f32_slice());
+        let f64_1: Vec<f64> = v1.as_f32_slice().iter().map(|&x| x as f64).collect();
+        let f64_2: Vec<f64> = v2.as_f32_slice().iter().map(|&x| x as f64).collect();
+        let reference = vector_f64_distance_l2_rust(&f64_1, &f64_2);
 
         let sparse1 = vector_convert(v1, VectorType::Float32Sparse).unwrap();
         let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
         let sparse =
             vector_f32_sparse_distance_l2(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
 
-        (sparse - reference).abs() < 1e-12 * reference.max(1.0)
+        sparse == reference && fallback == reference
     }
 
     #[quickcheck]
