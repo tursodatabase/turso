@@ -140,11 +140,9 @@ theorem inv_commit {txIds : List U64} {s : Sys} {x ts : U64} {publishes : Bool} 
   have a1 := h.prepdClock x ts hp
   have a2 := fun z => h.distinct x ts z hp
   have a3 := fun z rest hz hne hw => h.scan z rest hz x ts hne hw hp
-  have a4 := fun z hz hne hw => h.heldHold z hz x ts hne hw hp
-  have a5 := fun z c t' hz he hne hw => h.heldPrep z c t' hz he x ts hne hw hp
+  have a4 := fun z he hz0 hns hne hw => h.held z he hz0 hns x ts hne hw hp
   have a6 := fun y c t' hy => h.preparedAfter y c t' x ts hy hp
-  have a7 := fun y t hne he hw hpy => h.serial x y ts t hne he hp hw hpy
-  have a8 := fun z ex hne he hpz hw => h.serial z x ex ts hne he hpz hw hp
+  have a7 := fun he hx0 => h.held x he hx0 (by simp [hpc])
   cases h
   cases publishes <;> simp only [Bool.false_eq_true, ite_true, ite_false] <;>
   inv_tac

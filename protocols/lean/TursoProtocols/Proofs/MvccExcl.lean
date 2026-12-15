@@ -68,11 +68,11 @@ theorem reach_inv {txIds : List U64} {s : Sys} (h : Reach txIds s) : Inv txIds s
   | step _ _ _ hs ih => exact step_inv ih hs
 
 /-- `exclusive_serial` on the spec. -/
-theorem spec_serial {txIds : List U64} {s : Sys} {x y ex ey : U64} (hr : Reach txIds s)
-    (hxy : x ≠ y) (hep : s.excl = x)
-    (hx : (s.tx x).st = .Committed ex) (hy : (s.tx y).st = .Committed ey)
-    (hw : (s.tx y).ws = true) : ey < (s.tx x).begin := by
-  have := (reach_inv hr).serial x y ex ey hxy hep (Or.inr hx) hw (Or.inr hy)
+theorem spec_serial {txIds : List U64} {s : Sys} {x y ey : U64} (hr : Reach txIds s)
+    (hxy : x ≠ y) (hx0 : x ≠ mvcc.NO_EXCLUSIVE_TX) (hep : s.excl = x)
+    (hscan : ∀ r, (s.tx x).pc ≠ .acqScan r)
+    (hy : (s.tx y).st = .Committed ey) (hw : (s.tx y).ws = true) : ey < (s.tx x).begin := by
+  have := (reach_inv hr).held x hep hx0 hscan y ey (Ne.symm hxy) hw (Or.inr hy)
   simpa using this
 
 end TursoProtocols.MvccExclProofs

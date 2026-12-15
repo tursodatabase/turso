@@ -101,15 +101,10 @@ structure Inv (txIds : List U64) (s : Sys) : Prop where
   scan : ∀ x next, (s.tx x).pc = .acqScan next → ∀ y t, y ≠ x → (s.tx y).ws = true →
     prepd (s.tx y).st t →
     next ≤ y.val ∨ t.val < (s.tx x).begin.val ∨ (s.tx x).begin.val < s.lastCommitted.val
-  heldHold : ∀ x, (s.tx x).pc = .holding →
-    ∀ y t, y ≠ x → (s.tx y).ws = true → prepd (s.tx y).st t → t.val < (s.tx x).begin.val
-  heldPrep : ∀ x c ts, (s.tx x).pc = .prepared c ts → s.excl = x →
+  held : ∀ x, s.excl = x → x ≠ mvcc.NO_EXCLUSIVE_TX → (∀ r, (s.tx x).pc ≠ .acqScan r) →
     ∀ y t, y ≠ x → (s.tx y).ws = true → prepd (s.tx y).st t → t.val < (s.tx x).begin.val
   preparedAfter : ∀ y c ts x ex, (s.tx y).pc = .prepared c ts → prepd (s.tx x).st ex →
     ex.val < ts.val
-  serial : ∀ x y ex t, x ≠ y → s.excl = x → prepd (s.tx x).st ex →
-    (s.tx y).ws = true → prepd (s.tx y).st t →
-    t.val < (s.tx x).begin.val
 
 theorem inv_init (txIds : List U64) : Inv txIds init := by
   constructor <;> simp [init, prepd, Pc.early]
