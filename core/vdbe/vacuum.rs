@@ -429,6 +429,211 @@ pub(crate) fn finalize_vacuum_into_output(target: &VacuumTargetBuildContext) -> 
     Ok(())
 }
 
+/// Where a file-backed `VACUUM INTO` builds its copy, and how the
+/// destination is left as it was found — absent, or an empty file — should
+/// the copy fail.
+///
+/// Normally the copy is built in a temporary file beside the destination
+/// and moved over it once complete and synced. The target is committed in
+/// batches, so until then the file is a valid database holding only some
+/// of the rows. Built under the destination's own name, that is what a
+/// statement that fails or a process that dies partway would leave behind —
+/// and a retry would refuse the "existing" output. This way the
+/// destination path only ever holds a complete copy, as it did when the
+/// whole copy was one transaction.
+///
+/// The temporary file is named for this process and this statement
+/// (`<destination>-vacuum-<pid>-<n>.tmp`), so it is never the source — a
+/// database may be named anything, `<destination>-vacuum` included — nor
+/// the copy another statement is building to the same destination, in
+/// this process or another. Only the files this statement created are
+/// ever removed: nothing beside the destination is swept, so what a
+/// process that died partway left behind stays, under that name, until
+/// someone removes it. The `.tmp` extension matters: the engine names a
+/// database's MVCC logical log by replacing the path's extension with
+/// `db-log` ([`logical_log_path`]), so the temporary copy's log is
+/// `<destination>-vacuum-<pid>-<n>.db-log` — its own, not the
+/// destination's — and moves to the destination's name with it.
+///
+/// A destination that already exists — an empty file — may be open
+/// elsewhere: attached on this connection, or created by another process
+/// that waits for it. The copy must land in that file, so it is built there
+/// directly, as it always was. The same goes for an IO that cannot rename a
+/// file ([`crate::IO::supports_rename`]). A copy built at the destination is
+/// one transaction, not batches (see `op_vacuum_into_inner`), so a failure
+/// rolls it back and leaves no rows; and since initialising a database
+/// writes its first page to the file outside any transaction, which the
+/// next `VACUUM INTO` would refuse as an existing output, the file is then
+/// truncated back to the empty file it was. A process killed partway cannot
+/// do that: it leaves an empty database (a header page, no schema, no rows)
+/// that a retry refuses until the file is removed or emptied, as before.
+pub(super) struct VacuumIntoOutputFile {
+    io: Arc<dyn crate::IO>,
+    dest_path: String,
+    /// The temporary copy; None when the copy is built at the destination.
+    temp_path: Option<String>,
+}
+
+impl VacuumIntoOutputFile {
+    /// Names tried before giving up on a free one, which takes a process
+    /// that reuses the pid of one that died partway, that many times.
+    const NAME_ATTEMPTS: u32 = 64;
+
+    /// Where a copy to `dest_path` is built: a temporary file named so
+    /// that no file of it exists yet, or the destination itself when it
+    /// already exists or `io` cannot move a temporary file over it.
+    pub(super) fn prepare(io: Arc<dyn crate::IO>, dest_path: &str) -> Result<Self> {
+        if !io.supports_rename() || std::fs::metadata(dest_path).is_ok() {
+            return Ok(Self {
+                io,
+                dest_path: dest_path.to_string(),
+                temp_path: None,
+            });
+        }
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..Self::NAME_ATTEMPTS {
+            let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let this = Self {
+                io: io.clone(),
+                dest_path: dest_path.to_string(),
+                temp_path: Some(format!("{dest_path}-vacuum-{pid}-{seq}.tmp")),
+            };
+            if this
+                .temp_files()
+                .iter()
+                .all(|path| std::fs::metadata(path).is_err())
+            {
+                return Ok(this);
+            }
+        }
+        Err(LimboError::InternalError(format!(
+            "VACUUM INTO found no free name for its temporary copy beside {dest_path}"
+        )))
+    }
+
+    /// The path the copy is built at.
+    pub(super) fn build_path(&self) -> &str {
+        self.temp_path.as_deref().unwrap_or(&self.dest_path)
+    }
+
+    /// Whether the copy is built in a temporary file, which may be
+    /// committed in batches: a failed or killed copy is discarded with it.
+    /// A copy built at the destination must be one transaction.
+    pub(super) fn is_temporary(&self) -> bool {
+        self.temp_path.is_some()
+    }
+
+    /// The temporary copy and the files the engine keeps beside a database:
+    /// its WAL, shm and MVCC logical log. Nothing for a copy built at the
+    /// destination.
+    fn temp_files(&self) -> Vec<String> {
+        let Some(temp_path) = &self.temp_path else {
+            return Vec::new();
+        };
+        vec![
+            temp_path.clone(),
+            format!("{temp_path}-wal"),
+            format!("{temp_path}-shm"),
+            logical_log_path(temp_path),
+        ]
+    }
+
+    /// Leaves the destination as it was found after the copy failed: the
+    /// temporary copy and its WAL, shm and MVCC logical log — only ever
+    /// files this statement created — are removed; a destination the copy
+    /// was built at is truncated back to the empty file it was, unless the
+    /// copy's transaction `committed` and only what came after (its
+    /// checkpoint) failed: then the whole copy is in that destination's
+    /// WAL, and the file is left as it is, header page and all, as before.
+    /// The output database must be closed first.
+    pub(super) fn discard(&self, committed: bool) -> Result<()> {
+        if self.temp_path.is_none() {
+            if committed {
+                return Ok(());
+            }
+            let file = self
+                .io
+                .open_file(&self.dest_path, crate::OpenFlags::NoLock, false)?;
+            let truncated = file.truncate(0, Completion::new_trunc(|_| {}))?;
+            self.io.wait_for_completion(truncated)?;
+            let synced = file.sync(Completion::new_sync(|_| {}), crate::io::FileSyncType::Fsync)?;
+            return self.io.wait_for_completion(synced);
+        }
+        for path in self.temp_files() {
+            remove_file_if_exists(&*self.io, &path)?;
+        }
+        Ok(())
+    }
+
+    /// Moves a finished temporary copy to the destination; a copy built at
+    /// the destination is there already. The copy was checkpointed under
+    /// `SyncMode::Full` and closed, so the file is self-contained and synced
+    /// and its WAL is empty; the WAL and shm are dropped and an MVCC copy's
+    /// logical log moves with it. The move is the IO's no-replace rename, so
+    /// the destination goes from absent to complete in one step, durably, and
+    /// a file that appeared at the destination after `prepare` chose the
+    /// temporary path is not clobbered: the move fails, the copy is discarded
+    /// with the rest of a failed build, and the destination is left as it was
+    /// found. (`prepare` already builds at the destination when a file is
+    /// there from the start, so the race this guards is a writer that creates
+    /// the destination while the copy runs; on `main` that writer's database
+    /// was silently replaced.) The log moves after the copy: should the
+    /// process die between the two, the destination holds a complete copy and
+    /// the log is left under the temporary name, where it troubles nothing (a
+    /// log under the destination's name beside no database would make a later
+    /// non-MVCC copy there look corrupt). Should the log fail to move, the
+    /// copy is moved back, so the destination is as it was found.
+    pub(super) fn install(&self) -> Result<()> {
+        let Some(temp_path) = &self.temp_path else {
+            return Ok(());
+        };
+        for sidecar in ["-wal", "-shm"] {
+            remove_file_if_exists(&*self.io, &format!("{temp_path}{sidecar}"))?;
+        }
+        self.io.rename_file_no_replace(temp_path, &self.dest_path)?;
+        let temp_log = logical_log_path(temp_path);
+        if std::fs::metadata(&temp_log).is_err() {
+            return Ok(());
+        }
+        let dest_log = logical_log_path(&self.dest_path);
+        if let Err(err) = self.io.rename_file(&temp_log, &dest_log) {
+            if let Err(undo) = self.io.rename_file(&self.dest_path, temp_path) {
+                tracing::warn!(
+                    "VACUUM INTO could not move its copy's MVCC log to {dest_log} ({err}) \
+                     nor move the copy back from {}: {undo}",
+                    self.dest_path
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// The MVCC logical log the engine keeps beside the database at `db_path`,
+/// by the rule `open_mv_store` opens it with.
+fn logical_log_path(db_path: &str) -> String {
+    crate::storage::journal_mode::logical_log_path(db_path)
+        .to_str()
+        .expect("a path derived from a str is a str")
+        .to_string()
+}
+
+fn remove_file_if_exists(io: &dyn crate::IO, path: &str) -> Result<()> {
+    not_found_is_ok(io.remove_file(path))
+}
+
+fn not_found_is_ok(result: Result<()>) -> Result<()> {
+    match result {
+        Err(LimboError::CompletionError(crate::CompletionError::IOError(
+            std::io::ErrorKind::NotFound,
+            _,
+        ))) => Ok(()),
+        result => result,
+    }
+}
+
 /// Copy functions, vtab modules, and index methods from one connection to
 /// another so that schema replay on the target sees the same symbols as
 /// the source.
@@ -477,6 +682,41 @@ pub(crate) struct VacuumTargetBuildConfig {
     pub target_auto_vacuum_mode: AutoVacuumMode,
     /// Whether to copy the source MVCC metadata table into the target image.
     pub copy_mvcc_metadata_table: bool,
+    /// Commit the target every so many copied rows / bytes instead of
+    /// building it in one write transaction. The commit path re-reads every
+    /// page a transaction spilled and holds a WAL frame per page until the
+    /// batch is submitted, so one transaction for the whole copy costs about
+    /// twice the database size in memory. `None` keeps the single transaction
+    /// (the in-place VACUUM temp image is copied back page-wise and relies
+    /// on it).
+    pub(super) commit_every: Option<VacuumCommitBatch>,
+}
+
+/// Batch bounds for [`VacuumTargetBuildConfig::commit_every`]: the target
+/// is committed when either is reached.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VacuumCommitBatch {
+    pub rows: u64,
+    pub bytes: u64,
+    /// Committed batches between `TRUNCATE` checkpoints of the target WAL.
+    /// The in-memory frame index (`frame_cache`) holds an entry per frame
+    /// until the log is reset, and auto-actions are off on the target, so
+    /// without a periodic reset it — and the `-wal` file — grow with the
+    /// copy.
+    checkpoint_every_batches: u32,
+}
+
+impl VacuumCommitBatch {
+    /// What `VACUUM INTO` uses: a commit costs ~2 × its data in memory, so
+    /// this bounds the rows' share of the copy's peak at a few tens of MB
+    /// whatever the size. Each index is a transaction of its own (one
+    /// CREATE INDEX statement, which cannot be split), so with indexes the
+    /// peak is that or ~2 × the largest index, whichever is more.
+    pub(super) const VACUUM_INTO: Self = Self {
+        rows: 20_000,
+        bytes: 8 * 1024 * 1024,
+        checkpoint_every_batches: 8,
+    };
 }
 
 /// Context for the vacuum target build. Holds the target connection and all
@@ -484,6 +724,15 @@ pub(crate) struct VacuumTargetBuildConfig {
 pub(crate) struct VacuumTargetBuildContext {
     target_conn: Arc<Connection>,
     phase: VacuumTargetBuildPhase,
+    /// Rows and bytes copied since the target was last committed, and
+    /// commits since its WAL was last truncated.
+    batch_rows: u64,
+    batch_bytes: u64,
+    batches_since_checkpoint: u32,
+    /// Whether the target's final transaction has committed. A copy built
+    /// at the destination that committed but then failed its checkpoint has
+    /// the whole copy in that file's WAL, so it must not be truncated away.
+    committed: bool,
     /// Typed schema entries collected from sqlite_schema, ordered by rowid.
     schema_entries: Vec<SchemaEntry>,
     /// Storage-backed tables to CREATE (excludes sqlite_sequence).
@@ -501,12 +750,46 @@ impl VacuumTargetBuildContext {
         Self {
             target_conn,
             phase: VacuumTargetBuildPhase::Init,
+            batch_rows: 0,
+            batch_bytes: 0,
+            batches_since_checkpoint: 0,
+            committed: false,
             schema_entries: Vec::new(),
             tables_to_create: Vec::new(),
             tables_to_copy: Vec::new(),
             indexes_to_create: Vec::new(),
             post_data_entries: Vec::new(),
         }
+    }
+
+    /// Whether the target's final transaction committed, so the whole
+    /// copy is in the target whatever failed after.
+    pub(crate) fn committed(&self) -> bool {
+        self.committed
+    }
+
+    /// Commits the target's transaction and opens the next, so the commit
+    /// path never holds more than what was written since the last commit.
+    /// Every `checkpoint_every_batches` commits — or at once, when
+    /// `checkpoint` asks — the target WAL is truncate-checkpointed first,
+    /// which resets its frame index (`frame_cache`) and the `-wal` file —
+    /// auto-actions are off on the target, so nothing else does. Nothing
+    /// reads the target while it is built, so the truncate always
+    /// completes.
+    fn commit_batch(&mut self, batch: VacuumCommitBatch, checkpoint: bool) -> Result<()> {
+        self.target_conn.execute("COMMIT")?;
+        self.batches_since_checkpoint += 1;
+        if checkpoint || self.batches_since_checkpoint >= batch.checkpoint_every_batches {
+            self.target_conn
+                .checkpoint(crate::CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })?;
+            self.batches_since_checkpoint = 0;
+        }
+        self.target_conn.execute("BEGIN IMMEDIATE")?;
+        self.batch_rows = 0;
+        self.batch_bytes = 0;
+        Ok(())
     }
 
     pub(crate) fn cleanup_after_error(&mut self) -> Result<()> {
@@ -570,6 +853,12 @@ pub(crate) enum VacuumTargetBuildPhase {
     },
     /// Prepare CREATE INDEX statement on the target (idx into indexes_to_create)
     PrepareCreateIndex { idx: usize },
+    /// Step a CREATE INDEX on the target so a batched build can commit each
+    /// index in a transaction of its own.
+    StepCreateIndex {
+        target_schema_stmt: Box<crate::Statement>,
+        idx: usize,
+    },
     /// Prepare post-data schema objects (triggers, views, rootpage = 0 entries)
     PreparePostData { idx: usize },
     /// Finalize database header metadata before committing the target database.
@@ -794,17 +1083,30 @@ pub(crate) fn vacuum_target_build_step(
                 let entry = &state.schema_entries[entry_ordinal];
                 let sql = table_sql_for_vacuum_replay(&state.target_conn, &entry.sql)?;
 
-                // Temporarily mark the target connection as nested during prepare()
-                // so that checks for new user SQL do not reject a table the database
-                // already has: the reserved names of system tables (sqlite_stat1,
-                // __turso_internal_types, etc.) and a COLLATE on a type with its own
-                // order. The guard is only for prepare: keeping it during step()
-                // would make this CREATE TABLE look nested, so its Transaction
-                // opcode would skip write setup.
-                state.target_conn.start_nested();
-                let target_stmt = state.target_conn.prepare(&sql);
-                state.target_conn.end_nested();
-                let target_stmt = target_stmt?;
+                let target_stmt = if target_table_has_overlay(&state.target_conn, &entry.name) {
+                    // A catalog table shadowed by an overlay (pg_namespace, …)
+                    // stores engine (SQLite) DDL that may use syntax the
+                    // frontend parser rejects — e.g. a STRICT table or a
+                    // custom column type. Prepare its CREATE TABLE as an
+                    // engine schema write, the same bypass the copy's
+                    // INSERT/DELETE take in prepare_on_target, so replay parses
+                    // it with the engine parser and writes the stored table
+                    // beneath the overlay rather than the overlay itself.
+                    state.target_conn.prepare_engine_schema_statement(&sql)?
+                } else {
+                    // Temporarily mark the target connection as nested during
+                    // prepare() so that checks for new user SQL do not reject a
+                    // table the database already has: the reserved names of
+                    // system tables (sqlite_stat1, __turso_internal_types, etc.)
+                    // and a COLLATE on a type with its own order. The guard is
+                    // only for prepare: keeping it during step() would make this
+                    // CREATE TABLE look nested, so its Transaction opcode would
+                    // skip write setup.
+                    state.target_conn.start_nested();
+                    let target_stmt = state.target_conn.prepare(&sql);
+                    state.target_conn.end_nested();
+                    target_stmt?
+                };
                 state.phase = VacuumTargetBuildPhase::RunOnTarget {
                     stmt: Box::new(target_stmt),
                     next: Box::new(VacuumTargetBuildPhase::PrepareCreateTable { idx: idx + 1 }),
@@ -944,8 +1246,14 @@ pub(crate) fn vacuum_target_build_step(
                     for (i, value) in row.get_values().cloned().enumerate() {
                         let index =
                             std::num::NonZero::new(i + 1).expect("i + 1 is always non-zero");
+                        state.batch_bytes += match &value {
+                            crate::Value::Text(t) => t.as_str().len() as u64,
+                            crate::Value::Blob(b) => b.len() as u64,
+                            _ => 8,
+                        };
                         target_insert_stmt.bind_at(index, value)?;
                     }
+                    state.batch_rows += 1;
 
                     state.phase = VacuumTargetBuildPhase::StepTargetInsert {
                         select_stmt,
@@ -988,6 +1296,14 @@ pub(crate) fn vacuum_target_build_step(
                     unreachable!("INSERT statement unexpectedly returned a row");
                 }
                 crate::StepResult::Done => {
+                    // Bound the target transaction: commit and reopen once
+                    // the batch is full, so the commit path never has to
+                    // re-read more than a batch's worth of spilled pages.
+                    if let Some(batch) = config.commit_every {
+                        if state.batch_rows >= batch.rows || state.batch_bytes >= batch.bytes {
+                            state.commit_batch(batch, false)?;
+                        }
+                    }
                     // Go back to get next row from source
                     state.phase = VacuumTargetBuildPhase::CopyRows {
                         select_stmt,
@@ -1023,6 +1339,20 @@ pub(crate) fn vacuum_target_build_step(
                     continue;
                 }
 
+                // A batched build gives each index a transaction of its
+                // own: the rows' last batch is committed before the first
+                // index, and every index is committed and checkpointed as
+                // it completes (`StepCreateIndex`). CREATE INDEX is one
+                // statement, so an index is the smallest transaction the
+                // build can make of it, and this way the commit path holds
+                // at most the largest index's pages rather than every
+                // index's.
+                if let Some(batch) = config.commit_every {
+                    if state.batch_rows > 0 {
+                        state.commit_batch(batch, true)?;
+                    }
+                }
+
                 let entry_ordinal = state.indexes_to_create[idx];
                 let entry = &state.schema_entries[entry_ordinal];
                 // Backing-btree indexes for custom index methods were filtered
@@ -1037,12 +1367,46 @@ pub(crate) fn vacuum_target_build_step(
                 let target_stmt = state.target_conn.prepare(&entry.sql);
                 state.target_conn.end_nested();
                 let target_stmt = target_stmt?;
-                state.phase = VacuumTargetBuildPhase::RunOnTarget {
-                    stmt: Box::new(target_stmt),
-                    next: Box::new(VacuumTargetBuildPhase::PrepareCreateIndex { idx: idx + 1 }),
+                state.phase = VacuumTargetBuildPhase::StepCreateIndex {
+                    target_schema_stmt: Box::new(target_stmt),
+                    idx,
                 };
                 continue;
             }
+
+            VacuumTargetBuildPhase::StepCreateIndex {
+                mut target_schema_stmt,
+                idx,
+            } => match target_schema_stmt.step()? {
+                crate::StepResult::Row => {
+                    unreachable!("CREATE INDEX statement unexpectedly returned a row");
+                }
+                crate::StepResult::Done => {
+                    // The index is one transaction; commit it and reset the
+                    // target WAL before the next (see `PrepareCreateIndex`).
+                    // A single-transaction build commits everything in `Done`.
+                    if let Some(batch) = config.commit_every {
+                        state.commit_batch(batch, true)?;
+                    }
+                    state.phase = VacuumTargetBuildPhase::PrepareCreateIndex { idx: idx + 1 };
+                    continue;
+                }
+                crate::StepResult::IO
+                | crate::StepResult::Yield
+                | crate::StepResult::Sleep { .. } => {
+                    let io = target_schema_stmt
+                        .take_io_completions()
+                        .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
+                    state.phase = VacuumTargetBuildPhase::StepCreateIndex {
+                        target_schema_stmt,
+                        idx,
+                    };
+                    return Ok(crate::IOResult::IO(io));
+                }
+                crate::StepResult::Busy | crate::StepResult::Interrupt => {
+                    return Err(LimboError::Busy.into());
+                }
+            },
 
             // Phase 4: Create triggers, views, and rootpage=0 schema objects.
             VacuumTargetBuildPhase::PreparePostData { idx } => {
@@ -1078,6 +1442,7 @@ pub(crate) fn vacuum_target_build_step(
             VacuumTargetBuildPhase::Done => {
                 // Commit the target transaction started in Init phase.
                 state.target_conn.execute("COMMIT")?;
+                state.committed = true;
                 state.target_conn.publish_schema_if_newer();
                 return Ok(crate::IOResult::Done(()));
             }
@@ -1085,17 +1450,47 @@ pub(crate) fn vacuum_target_build_step(
     }
 }
 
-/// System tables (sqlite_stat1, sqlite_sequence, __turso_internal_*, etc.)
-/// have reserved names that user SQL may not create or modify. Mark the target
-/// connection as nested during prepare() so those checks are bypassed at
-/// compile time. Can't use prepare_internal() because the nested guard must
-/// not persist into step(): a nested statement's Transaction opcode skips
-/// write setup.
+/// Whether a stored table of the target's root namespace is shadowed by a
+/// catalog overlay (a dialect's `pg_namespace`, `pg_description`, …): a
+/// virtual table whose rows a normal statement reads and that a normal
+/// statement may not write. The copy reads and writes the stored table
+/// beneath it, not the overlay.
+fn target_table_has_overlay(target_conn: &Arc<Connection>, table_name: &str) -> bool {
+    let key = target_conn
+        .schema
+        .read()
+        .ident_rules()
+        .key(table_name)
+        .into_owned();
+    target_conn.syms.read().table_overlays.contains_key(&key)
+}
+
+/// Prepares a statement that copies into a target table, bypassing the write
+/// guards that user SQL may not: the reserved-name check (sqlite_stat1,
+/// sqlite_sequence, `__turso_internal_*`, the mangled objects of a namespace),
+/// and a catalog overlay that shadows a stored table.
+///
+/// A reserved-name table is prepared nested, so the checks are bypassed at
+/// compile time; the nested guard is dropped before step(), since a nested
+/// statement's Transaction opcode skips write setup. That is why
+/// prepare_internal() — whose InternalHelper guard would persist into step()
+/// — is not used.
+///
+/// A catalog table (its name has an overlay) is prepared as an engine schema
+/// write instead: an engine-origin statement writes the stored table beneath
+/// the overlay rather than the overlay — the same bypass the source read
+/// takes with prepare_internal — and, being top-level, still sets up its write
+/// transaction. The source builds a catalog's stored table from the dialect's
+/// bytecode and reads it directly, so without this the copy's INSERT hit the
+/// overlay and failed with "table <catalog> may not be modified".
 fn prepare_on_target(
     target_conn: &Arc<Connection>,
     table_name: &str,
     sql: &str,
 ) -> Result<crate::Statement> {
+    if target_table_has_overlay(target_conn, table_name) {
+        return target_conn.prepare_engine_schema_statement(sql);
+    }
     let is_system = replay_bypasses_reserved_names(table_name);
     if is_system {
         target_conn.start_nested();
@@ -1125,9 +1520,10 @@ fn table_sql_for_vacuum_replay(target_conn: &Arc<Connection>, sql: &str) -> Resu
 //       bonus INTEGER GENERATED ALWAYS AS (salary * 0.1) VIRTUAL
 //   )
 //
-//   Output:
-//   - select_sql: SELECT rowid, "name", "salary" FROM "main"."employees"
-//   - insert_sql: INSERT INTO "main"."employees" (rowid, "name", "salary") VALUES (?, ?, ?)
+//   Output (the INTEGER PRIMARY KEY rowid alias is copied by its own name,
+//   which carries the rowid; see the column-list comment below):
+//   - select_sql: SELECT "id", "name", "salary" FROM "main"."employees"
+//   - insert_sql: INSERT INTO "main"."employees" ("id", "name", "salary") VALUES (?, ?, ?)
 /// `target_schema_name` qualifies the table in the INSERT, for a table of a
 /// namespace, which the target names by the namespace's name; a
 /// table of the root is inserted into unqualified, into the target's main.
@@ -1182,41 +1578,31 @@ pub(crate) fn build_copy_sql(
         None
     };
 
-    // Build the column lists. If there's a rowid alias column (INTEGER PRIMARY KEY),
-    // we exclude it from the data columns and use the rowid alias instead, since
-    // the rowid alias column IS the rowid.
+    // Build the column lists.
     //
-    // Track bind_count explicitly instead of parsing the joined string - column
-    // names can contain commas inside quotes which would miscount.
-    let (select_cols, insert_cols, bind_count) = if let Some(alias) = rowid_alias {
-        if let Some(alias_idx) = rowid_alias_col_idx {
-            // Remove the rowid alias column from data_columns (it IS the rowid)
-            let mut filtered: Vec<&str> = Vec::new();
-            let mut col_physical_idx = 0;
-            for (i, col) in btree.columns().iter().enumerate() {
-                if col.is_generated() {
-                    continue;
-                }
-                if i != alias_idx {
-                    filtered.push(&data_columns[col_physical_idx]);
-                }
-                col_physical_idx += 1;
-            }
-            if filtered.is_empty() {
-                // Table only has the rowid alias column
-                (alias.to_string(), alias.to_string(), 1)
-            } else {
-                let count = filtered.len() + 1; // +1 for rowid alias
-                let cols = filtered.join(", ");
-                (
-                    format!("{alias}, {cols}"),
-                    format!("{alias}, {cols}"),
-                    count,
-                )
-            }
-        } else {
+    // A rowid table with an INTEGER PRIMARY KEY (a rowid-alias column) is
+    // copied by that column's own name, not the `rowid` pseudo-column. The two
+    // are equivalent on the source — the alias column reads back the rowid —
+    // but a `rowid`-keyed INSERT relies on the target treating the column as
+    // the rowid alias too, and a target that does not leaves the real column
+    // NULL. That is exactly what happens to an engine sequence's backing table
+    // (`value INTEGER PRIMARY KEY`) under the PostgreSQL dialect: the source
+    // builds that table's schema from CREATE SEQUENCE bytecode, so `value` is
+    // the rowid alias, while the target rebuilds it by parsing the stored DDL,
+    // where a custom-typed INTEGER is not an alias — so a `rowid`-keyed copy
+    // inserted NULL into `value` and tripped its NOT NULL constraint. Naming
+    // the column copies its value into it directly; where the target does
+    // treat it as the alias, the rowid is still preserved (value == rowid).
+    // The `rowid` pseudo-column is used only for a rowid table with no
+    // INTEGER-PRIMARY-KEY alias column, where SQL has no other way to carry
+    // the physical rowid.
+    //
+    // Track bind_count explicitly instead of parsing the joined string -
+    // column names can contain commas inside quotes which would miscount.
+    let (select_cols, insert_cols, bind_count) = match (rowid_alias, rowid_alias_col_idx) {
+        (Some(alias), None) => {
             // has_rowid but no explicit alias column - prepend the chosen rowid
-            // pseudo-column to the stored column list.
+            // pseudo-column to the stored column list to preserve rowids.
             let count = data_columns.len() + 1; // +1 for rowid alias
             let cols = data_columns.join(", ");
             (
@@ -1225,14 +1611,16 @@ pub(crate) fn build_copy_sql(
                 count,
             )
         }
-    } else {
-        // Either WITHOUT ROWID, or a rowid table where all three pseudo-names
-        // are shadowed by real columns. In the shadowed case SQL cannot name
-        // the hidden rowid, and SQLite does not require rowid stability for
-        // tables without an INTEGER PRIMARY KEY during VACUUM.
-        let count = data_columns.len();
-        let cols = data_columns.join(", ");
-        (cols.clone(), cols, count)
+        _ => {
+            // An INTEGER-PRIMARY-KEY rowid-alias column (copied by its own
+            // name, see above), a WITHOUT ROWID table, or a rowid table whose
+            // pseudo-names are all shadowed by real columns. SQLite does not
+            // require rowid stability for a table without an INTEGER PRIMARY
+            // KEY during VACUUM.
+            let count = data_columns.len();
+            let cols = data_columns.join(", ");
+            (cols.clone(), cols, count)
+        }
     };
 
     // The first placeholder is just "?"; each later placeholder adds ", ?".
@@ -1248,15 +1636,14 @@ pub(crate) fn build_copy_sql(
 
     let select_sql =
         format!("SELECT {select_cols} FROM \"{escaped_schema_name}\".\"{escaped_table_name}\"");
-    let insert_sql =
-        match target_schema_name {
-            Some(schema) => format!(
-                "INSERT INTO \"{schema}\".\"{escaped_table_name}\" ({insert_cols}) VALUES ({placeholders})"
-            ),
-            None => format!(
-                "INSERT INTO \"{escaped_table_name}\" ({insert_cols}) VALUES ({placeholders})"
-            ),
-        };
+    let insert_sql = match target_schema_name {
+        Some(schema) => format!(
+            "INSERT INTO \"{schema}\".\"{escaped_table_name}\" ({insert_cols}) VALUES ({placeholders})"
+        ),
+        None => {
+            format!("INSERT INTO \"{escaped_table_name}\" ({insert_cols}) VALUES ({placeholders})")
+        }
+    };
 
     Ok((select_sql, insert_sql))
 }
@@ -1950,6 +2337,9 @@ fn vacuum_in_place_step(
                     target_mvcc_enabled: false,
                     target_auto_vacuum_mode: source_pager.get_auto_vacuum_mode(),
                     copy_mvcc_metadata_table: source_db.mvcc_enabled(),
+                    // In-place VACUUM copies its temp image back page-wise and
+                    // relies on the single transaction; it is not batched.
+                    commit_every: None,
                 };
 
                 let target_build_context = VacuumTargetBuildContext::new(new_temp_db.conn.clone());
@@ -3104,6 +3494,109 @@ mod tests {
         assert!(temp.conn.encryption_key.is_some());
         assert_eq!(temp.conn.get_reserved_bytes(), Some(reserved_space));
 
+        Ok(())
+    }
+
+    /// With the destination absent and an IO that can rename, VACUUM INTO
+    /// builds the copy in a temporary file beside it and installs it by moving
+    /// it over, leaving no temporary file behind.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn vacuum_into_output_file_install_moves_the_copy_to_the_destination() -> Result<()> {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::io::PlatformIO::new()?);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest.db");
+        let dest = dest.to_str().unwrap();
+
+        let output = VacuumIntoOutputFile::prepare(io, dest)?;
+        assert!(
+            output.is_temporary(),
+            "an absent destination on a renaming IO builds in a temporary file"
+        );
+        let build_path = output.build_path().to_string();
+        assert_ne!(build_path, dest);
+        std::fs::write(&build_path, b"the copy").unwrap();
+
+        output.install()?;
+
+        assert_eq!(std::fs::read(dest).unwrap(), b"the copy");
+        assert!(
+            std::fs::metadata(&build_path).is_err(),
+            "the temporary copy is moved, not left behind"
+        );
+        Ok(())
+    }
+
+    /// A file that appears at the destination while the copy runs is not
+    /// clobbered: install refuses to replace it, and the copy is discarded,
+    /// leaving the destination as it was found. On `main` the rename replaced
+    /// it and the other writer's database was lost.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn vacuum_into_output_file_install_refuses_a_destination_that_appeared() -> Result<()> {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::io::PlatformIO::new()?);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest.db");
+        let dest = dest.to_str().unwrap();
+
+        // The destination is absent when the copy is prepared, so it builds in
+        // a temporary file.
+        let output = VacuumIntoOutputFile::prepare(io, dest)?;
+        assert!(output.is_temporary());
+        let build_path = output.build_path().to_string();
+        std::fs::write(&build_path, b"the copy").unwrap();
+
+        // A racing writer creates a database at the destination mid-copy.
+        std::fs::write(dest, b"another writer's database").unwrap();
+
+        assert!(
+            output.install().is_err(),
+            "install must not replace a destination that appeared"
+        );
+        assert_eq!(
+            std::fs::read(dest).unwrap(),
+            b"another writer's database",
+            "the other writer's database is left intact"
+        );
+
+        // The failed copy is discarded, and the destination still stands.
+        output.discard(false)?;
+        assert!(std::fs::metadata(&build_path).is_err());
+        assert_eq!(std::fs::read(dest).unwrap(), b"another writer's database");
+        Ok(())
+    }
+
+    /// Discarding a temporary build removes the copy and its sidecars and
+    /// never touches the destination, which no copy was ever moved to.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn vacuum_into_output_file_discard_removes_the_temporary_copy() -> Result<()> {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::io::PlatformIO::new()?);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest.db");
+        let dest = dest.to_str().unwrap();
+
+        let output = VacuumIntoOutputFile::prepare(io, dest)?;
+        assert!(output.is_temporary());
+        let build_path = output.build_path().to_string();
+        let sidecars = [
+            build_path.clone(),
+            format!("{build_path}-wal"),
+            format!("{build_path}-shm"),
+        ];
+        for path in &sidecars {
+            std::fs::write(path, b"partial").unwrap();
+        }
+
+        output.discard(false)?;
+
+        for path in &sidecars {
+            assert!(std::fs::metadata(path).is_err(), "{path} should be removed");
+        }
+        assert!(
+            std::fs::metadata(dest).is_err(),
+            "no copy was installed, so no destination exists"
+        );
         Ok(())
     }
 }
