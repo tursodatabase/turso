@@ -1708,19 +1708,43 @@ fn constraint_index_name(
             )
             .0
     };
-    if let Some(name) = written {
-        if is_taken(&name) {
+    // PostgreSQL adds the CHECK constraints of a new table first, then the
+    // keys, then the foreign keys. So a default key name avoids the name of a
+    // CHECK constraint of the statement. A key name that the statement wrote
+    // fails on such a CHECK name, and a foreign key fails on the name of a key.
+    let is_check = |name: &str| {
+        let checks = &table.table.check_constraints;
+        checks
+            .iter()
+            .any(|check| check.name.as_deref() == Some(name))
+    };
+    let is_foreign_key = |name: &str| {
+        let foreign_keys = &table.table.foreign_keys;
+        foreign_keys
+            .iter()
+            .any(|key| key.constraint_name.as_deref() == Some(name))
+    };
+    let name = match written {
+        Some(name) if is_taken(&name) => {
             return Err(sqlstate_error(
                 SQLSTATE_DUPLICATE_TABLE,
                 format!("relation \"{name}\" already exists"),
                 None,
             ));
         }
-        return Ok(name);
+        Some(name) => name,
+        None => available_object_name(table_name, columns.as_deref(), label, |name| {
+            Ok::<_, LimboError>(is_taken(name) || is_constraint(name) || is_check(name))
+        })?,
+    };
+    if is_check(&name) || is_foreign_key(&name) {
+        return Err(sqlstate_error(
+            SQLSTATE_DUPLICATE_OBJECT,
+            format!("constraint \"{name}\" for relation \"{table_name}\" already exists"),
+            None,
+        ));
     }
-    available_object_name(table_name, columns.as_deref(), label, |name| {
-        Ok(is_taken(name) || is_constraint(name))
-    })
+    Ok(name)
 }
 
 /// Writes the new `indkey` of each index of the table that loses a column.
