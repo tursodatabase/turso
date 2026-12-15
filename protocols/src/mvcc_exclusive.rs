@@ -6,7 +6,7 @@
 //! `core/mvcc/database/mod.rs` calls these functions inside its atomic
 //! actions. A function gets the values that the action reads and gives the
 //! values that it writes. The acquire does a compare-and-swap of
-//! `exclusive_tx` with [`acquire`]. It then scans the
+//! `exclusive_tx` with [`acquire`] under the clock lock. It then scans the
 //! transaction map with [`blocks_acquire`] and reads `last_committed_tx_ts`
 //! with [`committed_since_begin`]. A commit checks [`commit_conflict`] and
 //! stores the state that [`prepare_state`] gives under the clock lock. It

@@ -2424,6 +2424,124 @@ fn test_commit_dep_readonly_does_not_cause_spurious_busy() {
     mvcc_store.release_exclusive_tx(&exclusive_tx_id);
 }
 
+/// At `ExclusiveTxYieldPoint::CommitAfterExclusiveCheck`, starts the exclusive
+/// acquisition on the other thread and waits a short time for it to finish.
+#[derive(Debug)]
+struct AcquireExclusiveInCommitInjector {
+    start: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    finished: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl YieldInjector for AcquireExclusiveInCommitInjector {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        if point == ExclusiveTxYieldPoint::CommitAfterExclusiveCheck.point() {
+            if let Some(start) = self.start.lock().take() {
+                start.send(()).unwrap();
+                // With correct locking the acquisition waits for the clock lock that
+                // this commit holds, so the timeout expires.
+                let _ = self
+                    .finished
+                    .lock()
+                    .recv_timeout(std::time::Duration::from_millis(500));
+            }
+        }
+        false
+    }
+}
+
+/// A commit checks for an exclusive tx and stores `Preparing` under the clock lock.
+/// An exclusive acquisition between these two steps must not succeed while the
+/// commit also succeeds: then a tx commits after the exclusive tx began, while the
+/// exclusive tx holds its exclusive access.
+#[test]
+fn test_exclusive_acquire_does_not_interleave_commit_prepare() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    commit_dep_insert_initial_row(&db);
+
+    let exclusive_conn = db.connect();
+    let exclusive_tx_id = mvcc_store
+        .begin_tx(exclusive_conn.pager.load().clone())
+        .unwrap();
+
+    let writer_conn = db.connect();
+    let writer_tx_id = mvcc_store
+        .begin_tx(writer_conn.pager.load().clone())
+        .unwrap();
+    mvcc_store
+        .insert(writer_tx_id, commit_dep_row(2, "writer"))
+        .unwrap();
+
+    let (start_tx, start_rx) = std::sync::mpsc::channel();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+    let acquirer_store = mvcc_store.clone();
+    let acquirer = std::thread::spawn(move || {
+        start_rx.recv().unwrap();
+        let result = acquirer_store.acquire_exclusive_tx(&exclusive_tx_id, None);
+        let _ = finished_tx.send(());
+        result
+    });
+
+    writer_conn.set_yield_injector(Some(Arc::new(AcquireExclusiveInCommitInjector {
+        start: Mutex::new(Some(start_tx)),
+        finished: Mutex::new(finished_rx),
+    })));
+    let commit_result = commit_tx(mvcc_store.clone(), &writer_conn, writer_tx_id);
+    writer_conn.set_yield_injector(None);
+    let acquire_result = acquirer.join().unwrap();
+
+    let exclusive_begin_ts = mvcc_store
+        .txs
+        .get(&exclusive_tx_id)
+        .unwrap()
+        .value()
+        .begin_ts;
+    let last_committed_tx_ts = mvcc_store.last_committed_tx_ts.load(Ordering::Acquire);
+    assert!(
+        !(acquire_result.is_ok() && commit_result.is_ok()),
+        "the writer committed at {last_committed_tx_ts} after the exclusive tx began at \
+         {exclusive_begin_ts}, while the exclusive tx held exclusive access"
+    );
+    if acquire_result.is_ok() {
+        mvcc_store.release_exclusive_tx(&exclusive_tx_id);
+    }
+}
+
+/// A writer that commits while another transaction holds `exclusive_tx` must
+/// fail, and the exclusive transaction then commits.
+#[test]
+fn test_writer_commit_while_exclusive_tx_held_keeps_exclusive_serial() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    commit_dep_insert_initial_row(&db);
+
+    let exclusive_conn = db.connect();
+    let exclusive_tx_id = mvcc_store
+        .begin_tx(exclusive_conn.pager.load().clone())
+        .unwrap();
+    mvcc_store
+        .acquire_exclusive_tx(&exclusive_tx_id, None)
+        .unwrap();
+
+    let writer_conn = db.connect();
+    let writer_tx_id = mvcc_store
+        .begin_tx(writer_conn.pager.load().clone())
+        .unwrap();
+    mvcc_store
+        .insert(writer_tx_id, commit_dep_row(2, "writer"))
+        .unwrap();
+    let writer_result = commit_tx(mvcc_store.clone(), &writer_conn, writer_tx_id);
+    assert!(
+        writer_result.is_err(),
+        "the writer committed while another tx held exclusive access"
+    );
+
+    mvcc_store
+        .insert(exclusive_tx_id, commit_dep_row(3, "exclusive"))
+        .unwrap();
+    commit_tx(mvcc_store, &exclusive_conn, exclusive_tx_id).unwrap();
+}
+
 /// The table the commit dependency tests write to. It has no schema entry; the
 /// tests read and write its rows through `MvStore`.
 const COMMIT_DEP_TABLE_ID: i64 = -2;
