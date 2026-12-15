@@ -4139,8 +4139,16 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
         let Some(table_class) = classes.get_by_name(namespace, &table.legacy_name()) else {
             continue;
         };
-        // A PRIMARY KEY or UNIQUE constraint has the name of its index. The
-        // primary key index of a rowid table has no object in the schema.
+        let table_name = btree.name.as_str();
+        // The match has every source of a constraint, so that a new source
+        // must say where its name comes from.
+        let written = table_constraint_sources(btree).filter_map(|source| match source {
+            // A PRIMARY KEY or UNIQUE constraint has the name of its index.
+            ConstraintSource::RowidPrimaryKey | ConstraintSource::Unique(_) => None,
+            ConstraintSource::ForeignKey(fk) => Some(foreign_key_name(table_name, fk)),
+            ConstraintSource::Check(check) => Some(check_name(table_name, check)),
+        });
+        // The primary key index of a rowid table has no object in the schema.
         let keys = classes
             .indexes_of(table_class.oid)
             .filter(|index| {
@@ -4149,16 +4157,7 @@ pub(crate) fn constraint_names(schema: &Schema, namespace: NamespaceId) -> Const
                 })
             })
             .map(|index| index.relname.clone());
-        let table_name = btree.name.as_str();
-        let foreign_keys = btree
-            .foreign_keys
-            .iter()
-            .map(|fk| foreign_key_name(table_name, fk));
-        let checks = btree
-            .check_constraints
-            .iter()
-            .map(|check| check_name(table_name, check));
-        for name in keys.chain(foreign_keys).chain(checks) {
+        for name in keys.chain(written) {
             names.entry(name).or_default().push(table_class.oid);
         }
     }
@@ -6252,20 +6251,7 @@ fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstrain
             _ => None,
         })
         .flat_map(|(namespace, table)| {
-            let rowid_primary_key = table
-                .get_rowid_alias_column()
-                .map(|_| ConstraintSource::RowidPrimaryKey);
-            rowid_primary_key
-                .into_iter()
-                .chain(table.unique_sets.iter().map(ConstraintSource::Unique))
-                .chain(
-                    table
-                        .foreign_keys
-                        .iter()
-                        .map(|fk| ConstraintSource::ForeignKey(fk)),
-                )
-                .chain(table.check_constraints.iter().map(ConstraintSource::Check))
-                .map(move |source| (namespace, table, source))
+            table_constraint_sources(table).map(move |source| (namespace, table, source))
         })
         .zip(CONSTRAINT_OID_START..)
         .map(|((namespace, table, source), oid)| CatalogConstraint {
@@ -6274,6 +6260,25 @@ fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstrain
             table,
             source,
         })
+}
+
+/// The parts of the schema of `table` that its constraints come from: the
+/// primary key of a rowid table, then its unique sets, its foreign keys and
+/// its checks.
+fn table_constraint_sources(table: &BTreeTable) -> impl Iterator<Item = ConstraintSource<'_>> {
+    let rowid_primary_key = table
+        .get_rowid_alias_column()
+        .map(|_| ConstraintSource::RowidPrimaryKey);
+    rowid_primary_key
+        .into_iter()
+        .chain(table.unique_sets.iter().map(ConstraintSource::Unique))
+        .chain(
+            table
+                .foreign_keys
+                .iter()
+                .map(|fk| ConstraintSource::ForeignKey(fk)),
+        )
+        .chain(table.check_constraints.iter().map(ConstraintSource::Check))
 }
 
 /// The names of the parent columns that foreign key `fk` references: the
