@@ -240,6 +240,13 @@ pub enum Event {
     Remove,
 }
 
+/// What `acquire_exclusive_tx` returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquireResult {
+    Ok,
+    Busy,
+}
+
 /// `exclusive_tx` after `tx_id` releases it. It does not change when `tx_id`
 /// does not hold it.
 fn released(holder: u64, tx_id: u64) -> u64 {
@@ -249,12 +256,20 @@ fn released(holder: u64, tx_id: u64) -> u64 {
     }
 }
 
-/// One step of the transaction `tx_id` in the state `tx`: the new shared state
-/// and the new state of the transaction, or `None` when the event cannot occur
-/// in this phase.
-pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared, Tx)> {
+/// One step of the transaction `tx_id` in the state `tx`: the new shared state,
+/// the new state of the transaction and the result of `acquire_exclusive_tx`,
+/// or `None` when the event cannot occur in this phase. The result is `Some`
+/// only at the step where the call of `acquire_exclusive_tx` returns: a failed
+/// CAS, a scan entry that stops the acquire, or the end of the scan.
+pub fn step(
+    shared: Shared,
+    tx_id: u64,
+    tx: Tx,
+    event: Event,
+) -> Option<(Shared, Tx, Option<AcquireResult>)> {
     let mut shared = shared;
     let mut tx = tx;
+    let mut result = None;
     match event {
         Event::Begin => {
             if !matches!(tx.phase, Phase::NotStarted)
@@ -282,9 +297,12 @@ pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared,
                 return None;
             }
             shared.clock += 1;
-            if let Some(next) = acquire(shared.exclusive_tx, tx_id) {
-                shared.exclusive_tx = next;
-                tx.phase = Phase::AcquireScan { next: 0 };
+            match acquire(shared.exclusive_tx, tx_id) {
+                Some(next) => {
+                    shared.exclusive_tx = next;
+                    tx.phase = Phase::AcquireScan { next: 0 };
+                }
+                None => result = Some(AcquireResult::Busy),
             }
         }
         Event::ScanEntry { other_id, other } => {
@@ -301,6 +319,7 @@ pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared,
             if blocks {
                 shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
                 tx.phase = Phase::Active;
+                result = Some(AcquireResult::Busy);
             } else {
                 tx.phase = Phase::AcquireScan { next: other_id + 1 };
             }
@@ -312,8 +331,10 @@ pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared,
             if committed_since_begin(tx.begin_ts, shared.last_committed) {
                 shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
                 tx.phase = Phase::Active;
+                result = Some(AcquireResult::Busy);
             } else {
                 tx.phase = Phase::Holding;
+                result = Some(AcquireResult::Ok);
             }
         }
         Event::GiveUp => {
@@ -399,7 +420,7 @@ pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared,
             tx.phase = Phase::Removed;
         }
     }
-    Some((shared, tx))
+    Some((shared, tx, result))
 }
 
 #[cfg(test)]
@@ -409,8 +430,16 @@ mod tests {
     /// Runs the events of `tx_id` in order and gives the end states.
     fn run(shared: Shared, tx_id: u64, tx: Tx, events: &[Event]) -> (Shared, Tx) {
         events.iter().fold((shared, tx), |(shared, tx), event| {
-            step(shared, tx_id, tx, *event).expect("the event can occur")
+            let (shared, tx, _) = step(shared, tx_id, tx, *event).expect("the event can occur");
+            (shared, tx)
         })
+    }
+
+    /// The result of `acquire_exclusive_tx` that the event of `tx_id` gives.
+    fn reply(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<AcquireResult> {
+        step(shared, tx_id, tx, event)
+            .expect("the event can occur")
+            .2
     }
 
     #[test]
@@ -471,15 +500,12 @@ mod tests {
             INITIAL_TX,
             &[Event::Begin, Event::Acquire],
         );
-        let (shared, tx) = run(
-            shared,
-            1,
-            tx,
-            &[Event::ScanEntry {
-                other_id: 2,
-                other: Some(TransactionState::Preparing(5)),
-            }],
-        );
+        let preparing = Event::ScanEntry {
+            other_id: 2,
+            other: Some(TransactionState::Preparing(5)),
+        };
+        assert_eq!(reply(shared, 1, tx, preparing), Some(AcquireResult::Busy));
+        let (shared, tx) = run(shared, 1, tx, &[preparing]);
         assert_eq!(tx.phase, Phase::Active);
         assert_eq!(shared.exclusive_tx, NO_EXCLUSIVE_TX);
         // A failed CAS moves the clock and keeps the phase.
@@ -487,6 +513,10 @@ mod tests {
             exclusive_tx: 3,
             ..shared
         };
+        assert_eq!(
+            reply(held, 1, tx, Event::Acquire),
+            Some(AcquireResult::Busy)
+        );
         let (after, tx) = run(held, 1, tx, &[Event::Acquire]);
         assert_eq!(tx.phase, Phase::Active);
         assert_eq!(after.exclusive_tx, 3);
@@ -499,15 +529,14 @@ mod tests {
             INITIAL_SHARED,
             1,
             INITIAL_TX,
-            &[
-                Event::Begin,
-                Event::Acquire,
-                Event::ScanEntry {
-                    other_id: 3,
-                    other: None,
-                },
-            ],
+            &[Event::Begin, Event::Acquire],
         );
+        let entry = Event::ScanEntry {
+            other_id: 3,
+            other: None,
+        };
+        assert_eq!(reply(shared, 1, tx, entry), None);
+        let (shared, tx) = run(shared, 1, tx, &[entry]);
         assert_eq!(tx.phase, Phase::AcquireScan { next: 4 });
         let back = Event::ScanEntry {
             other_id: 2,
@@ -519,6 +548,19 @@ mod tests {
             other: None,
         };
         assert!(step(shared, 1, tx, again).is_none());
+        assert_eq!(
+            reply(shared, 1, tx, Event::ScanDone),
+            Some(AcquireResult::Ok)
+        );
+        // A commit after the begin makes the acquire return `Busy`.
+        let committed = Shared {
+            last_committed: tx.begin_ts + 1,
+            ..shared
+        };
+        assert_eq!(
+            reply(committed, 1, tx, Event::ScanDone),
+            Some(AcquireResult::Busy)
+        );
         let (_, tx) = run(shared, 1, tx, &[Event::ScanDone]);
         assert_eq!(tx.phase, Phase::Holding);
     }

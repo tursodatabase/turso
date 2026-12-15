@@ -28,7 +28,8 @@ The model trusts these facts about the Rust code. Each one has a cite below:
 The transactions of the list `txIds` run in parallel. Each step is one atomic
 event of one transaction. The extracted Rust function `mvcc::step`
 gives each step: which events a transaction can do in each phase, its next
-phase, and the next shared state. This file gives only what is outside of
+phase, the next shared state, and what `acquire_exclusive_tx` returns at the
+step where the call returns. This file gives only what is outside of
 `step`:
 - the scheduler: each transaction of `txIds` can do its next event at each point;
 - the map `txs`: the scan of the acquire reads the entries in the order of
@@ -64,7 +65,9 @@ def scanAgreesWithMap (s : Sys) (txIds : List U64) (txId : U64) :
       ∀ e ∈ txIds, next.val ≤ e.val → ¬s.inMap e
   | _ => True
 
-/-- One step of the transaction `txId`. -/
+/-- One step: the transaction `txId` does the event `ev`, and the state goes from
+`s` to `s'`. `reply` is `some r` when the call of `acquire_exclusive_tx`
+returns `r` at this step, and `none` at the other steps. -/
 @[rust "core/mvcc/database/mod.rs:5027 tx_ids"
   "core/mvcc/database/mod.rs:4786 SkipMap"
   "core/mvcc/database/mod.rs:7990 iter"
@@ -75,6 +78,8 @@ def scanAgreesWithMap (s : Sys) (txIds : List U64) (txId : U64) :
   "core/mvcc/database/mod.rs:7988-7993 has_committing_tx_other_than"
   "core/mvcc/database/mod.rs:8058-8060 has_committing_tx_other_than"
   "core/mvcc/database/mod.rs:8081-8087 committed_since_begin"
+  "core/mvcc/database/mod.rs:8089 Ok"
+  "core/mvcc/database/mod.rs:8091-8093 Busy"
   "core/mvcc/database/mod.rs:8097-8104 excl::release"
   "core/mvcc/database/mod.rs:6829-6839 release_exclusive_tx"
   "core/mvcc/database/mod.rs:3442 read_only"
@@ -92,33 +97,31 @@ def scanAgreesWithMap (s : Sys) (txIds : List U64) (txId : U64) :
   "core/mvcc/database/mod.rs:7431 Aborted"
   "core/mvcc/database/mod.rs:7443-7445 release_exclusive_tx"
   "core/mvcc/database/mod.rs:7216-7217 remove_tx"]
-inductive Step (txIds : List U64) : Sys → Sys → Prop where
+inductive Step (txIds : List U64) :
+    Sys → U64 → mvcc.Event → Option mvcc.AcquireResult → Sys → Prop where
   /-- `step` accepts the event `ev` of `txId`. -/
   | step (s : Sys) (txId : U64) (ev : mvcc.Event) (newShared : mvcc.Shared)
-      (newTx : mvcc.Tx) :
+      (newTx : mvcc.Tx) (reply : Option mvcc.AcquireResult) :
       txId ∈ txIds → scanAgreesWithMap s txIds txId ev →
-      mvcc.step s.shared txId (s.tx txId) ev = ok (some (newShared, newTx)) →
-      Step txIds s (s.after txId newShared newTx)
+      mvcc.step s.shared txId (s.tx txId) ev = ok (some (newShared, newTx, reply)) →
+      Step txIds s txId ev reply (s.after txId newShared newTx)
 
 /-- The states that the steps reach from `init`. -/
 inductive Reach (txIds : List U64) : Sys → Prop where
   | init : Reach txIds init
-  | step (s s' : Sys) : Reach txIds s → Step txIds s s' →
-      Reach txIds s'
+  | step (s : Sys) (txId : U64) (ev : mvcc.Event) (reply : Option mvcc.AcquireResult)
+      (s' : Sys) : Reach txIds s → Step txIds s txId ev reply s' → Reach txIds s'
 
-/-- In the step from `s` to `s'`, `acquire_exclusive_tx` of `x` returns `Ok`.
-The call starts with the CAS of `exclusive_tx`, and then it scans the other
-transactions in `AcquireScan`. Other transactions run between these steps. The
-call returns `Ok` when the scan ends in `Holding`. Otherwise it releases
-`exclusive_tx` and returns `Busy`. -/
-def acquireOk (s s' : Sys) (x : U64) : Prop :=
-  (∃ next, (s.tx x).phase = .AcquireScan next) ∧ (s'.tx x).phase = .Holding
-
-/-- `acquire_exclusive_tx` of `x` returned `Ok`, and `x` did not release
-`exclusive_tx` yet. While the call runs, `exclusive_tx` is already `x`, but `x`
-does not hold it in this sense. -/
-def holdsExclusive (s : Sys) (x : U64) : Prop :=
-  s.shared.exclusive_tx = x ∧ x ≠ mvcc.NO_EXCLUSIVE_TX ∧
-    ∀ next, (s.tx x).phase ≠ .AcquireScan next
+/-- A run of `len` steps from `init`. Step `k` goes from `state k` to
+`state (k + 1)`: the transaction `txId k` does the event `event k`, and
+`reply k` is what `acquire_exclusive_tx` returns at this step, if it returns. -/
+structure Run (txIds : List U64) where
+  len : Nat
+  state : Nat → Sys
+  txId : Nat → U64
+  event : Nat → mvcc.Event
+  reply : Nat → Option mvcc.AcquireResult
+  start : state 0 = init
+  step : ∀ k < len, Step txIds (state k) (txId k) (event k) (reply k) (state (k + 1))
 
 end TursoProtocols.MvccExcl

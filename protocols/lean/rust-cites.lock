@@ -26,5 +26,7 @@ core/mvcc/database/mod.rs:8049-8054 33e41ca3a089e332
 core/mvcc/database/mod.rs:8056-8061 d364a81ff3e0f9b4
 core/mvcc/database/mod.rs:8058-8060 20e51f75ccf9a8d8
 core/mvcc/database/mod.rs:8081-8087 84031449638627e6
+core/mvcc/database/mod.rs:8089 f5836dedbac60d49
+core/mvcc/database/mod.rs:8091-8093 2517d359c8d50f75
 core/mvcc/database/mod.rs:8097-8104 ba2716768b9b8304
 protocols/src/lib.rs:8 483c7d349218cddf

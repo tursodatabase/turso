@@ -86,4 +86,12 @@ inductive mvcc.Event where
 | Rollback : mvcc.Event
 | Remove : mvcc.Event
 
+/-- [turso_protocols::mvcc::AcquireResult]
+    Source: 'protocols/src/mvcc.rs', lines 245:0-248:1
+    Visibility: public -/
+@[discriminant isize]
+inductive mvcc.AcquireResult where
+| Ok : mvcc.AcquireResult
+| Busy : mvcc.AcquireResult
+
 end turso_protocols

@@ -9,44 +9,36 @@ They are not properties of all of MVCC. -/
 namespace TursoProtocols.MvccExclProps
 open Aeneas Aeneas.Std turso_protocols TursoProtocols.MvccExcl TursoProtocols.Mvcc
 
-/-- When `acquire_exclusive_tx` of `x` returns `Ok`, each other transaction with
-writes that committed at `ey` committed before `x` began. When such a commit is
-at the begin of `x` or later, the call returns `Busy`. This holds over each
-interleaving of the transactions `txIds`. -/
-property acquire_ok (txIds : List U64) (s s' : Sys) (x y ey : U64)
+/-- An exclusive transaction runs alone among the writers. After
+`acquire_exclusive_tx` of `x` returns `Ok` at step `i`, and until `x` gives up
+or releases `exclusive_tx`, each commit with writes of another transaction `y`
+at step `k` has a commit timestamp `ey` below the begin timestamp of `x`. The
+commit can be before or after the `Ok`. Thus no other writer commits after the
+begin of `x` while `x` has exclusive access. This holds over each run of the
+transactions `txIds`. -/
+property exclusive_alone (txIds : List U64) (run : Run txIds) (x y ey : U64) (i k : Nat)
   requires
-    Reach txIds s
-    Step txIds s s'
-    acquireOk s s' x
+    i < run.len
+    run.txId i = x
+    run.reply i = some .Ok
+    k < run.len
+    run.txId k = y
+    run.event k = .Commit
+    ((run.state (k + 1)).tx y).state = .Committed ey
+    ((run.state (k + 1)).tx y).has_writes = true
     x ≠ y
-    (s'.tx y).state = .Committed ey
-    (s'.tx y).has_writes = true
+    ∀ j, i < j → j < k → ¬(run.txId j = x ∧ (run.event j = .GiveUp ∨ run.event j = .Release))
   ensures
-    ey < (s'.tx x).begin_ts
+    ey < ((run.state i).tx x).begin_ts
 
-/-- An exclusive transaction runs alone among the writers. While `x` holds
-`exclusive_tx`, each other transaction with writes that committed at `ey`
-committed before `x` began. Thus no other writer commits from the `Ok` of
-`acquire_exclusive_tx` until `x` releases `exclusive_tx`: such a commit is after
-the begin of `x`. `x` can be in a phase after its commit, because `x` releases
-`exclusive_tx` after it. This holds over each interleaving of the transactions
-`txIds`. -/
-property exclusive_alone (txIds : List U64) (s : Sys) (x y ey : U64)
-  requires
-    Reach txIds s
-    holdsExclusive s x
-    x ≠ y
-    (s.tx y).state = .Committed ey
-    (s.tx y).has_writes = true
-  ensures
-    ey < (s.tx x).begin_ts
-
-/-- The assumptions of `acquire_ok` and `exclusive_alone` are not always false:
-2 writes and commits, and then `acquire_exclusive_tx` of 1 returns `Ok`. -/
+/-- The assumptions of `exclusive_alone` are not always false: 2 writes and
+commits, and then `acquire_exclusive_tx` of 1 returns `Ok`. -/
 property nonvacuous_exclusive
   ensures
-    ∃ s s', Reach [1#u64, 2#u64] s ∧ Step [1#u64, 2#u64] s s' ∧ acquireOk s s' 1#u64 ∧
-      holdsExclusive s' 1#u64 ∧
-      (∃ c, (s'.tx 2#u64).state = .Committed c) ∧ (s'.tx 2#u64).has_writes = true
+    ∃ (run : Run [1#u64, 2#u64]) (i k : Nat) (ey : U64),
+      i < run.len ∧ run.txId i = 1#u64 ∧ run.reply i = some .Ok ∧
+      k < run.len ∧ run.txId k = 2#u64 ∧ run.event k = .Commit ∧
+      ((run.state (k + 1)).tx 2#u64).state = .Committed ey ∧
+      ((run.state (k + 1)).tx 2#u64).has_writes = true
 
 end TursoProtocols.MvccExclProps
