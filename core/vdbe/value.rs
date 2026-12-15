@@ -171,11 +171,16 @@ pub(crate) fn sqlite_text_prefix(s: &str) -> &str {
     }
 }
 
-/// The offset of the first NUL byte, a machine word at a time. LIKE and GLOB
-/// ask this of their pattern and their text on every row, and a byte-at-a-time
-/// scan of a short value costs more than the match that follows it.
+/// The offset of the first NUL byte. LIKE and GLOB ask this of their pattern
+/// and their text on every row, and a byte-at-a-time scan of a short value
+/// costs more than the match that follows it, so short values are tested a
+/// machine word at a time. Long values go through `memchr`, which tests
+/// wider vectors at a time.
 #[inline(always)]
 pub(crate) fn first_nul(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() > SHORT_TEXT_BYTES {
+        return memchr::memchr(0, bytes);
+    }
     const WORD_BYTES: usize = size_of::<usize>();
     const LOW_BITS: usize = usize::from_ne_bytes([0x01; WORD_BYTES]);
     const HIGH_BITS: usize = usize::from_ne_bytes([0x80; WORD_BYTES]);
