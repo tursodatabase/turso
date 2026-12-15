@@ -1125,8 +1125,11 @@ pub fn translate_alter_table(
             // Propagate domain CHECK and NOT NULL constraints to the newly
             // added column. Without this, columns typed with a domain would
             // silently skip domain-level enforcement after ALTER TABLE.
+            // The other columns already have the constraints of their
+            // domains.
+            let new_column_index = btree.columns().len() - 1;
             resolver.with_schema(database_id, |schema| {
-                btree.propagate_domain_constraints(schema)
+                btree.propagate_domain_constraints_of_column(schema, new_column_index)
             })?;
             // Refresh local `column` from btree so that domain NOT NULL is
             // visible to the empty-table check below.

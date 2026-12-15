@@ -6773,21 +6773,33 @@ impl BTreeTable {
     }
 
     /// Propagate domain NOT NULL and CHECK constraints to table columns.
-    /// For each column whose type resolves to a domain, this:
+    /// The table must not have the constraints of its domains yet.
+    fn propagate_domain_constraints(&mut self, schema: &Schema) -> Result<()> {
+        for column_index in 0..self.columns.len() {
+            self.propagate_domain_constraints_of_column(schema, column_index)?;
+        }
+        Ok(())
+    }
+
+    /// Propagate domain NOT NULL and CHECK constraints to the column at
+    /// `column_index`. If the type of the column resolves to a domain, this:
     /// - Sets the column's NOT NULL flag if any domain in the chain has NOT NULL
     /// - Adds domain CHECK constraints (with `value` rewritten to the column name)
     ///   to the table's check_constraints list
-    pub fn propagate_domain_constraints(&mut self, schema: &Schema) -> Result<()> {
+    pub(crate) fn propagate_domain_constraints_of_column(
+        &mut self,
+        schema: &Schema,
+        column_index: usize,
+    ) -> Result<()> {
         if !self.is_strict {
             return Ok(());
         }
-        for col in self.columns.iter_mut() {
-            let (not_null, checks) = schema.column_domain_constraints(col)?;
-            if not_null {
-                col.set_notnull(true);
-            }
-            self.check_constraints.try_extend(checks)?;
+        let col = &mut self.columns[column_index];
+        let (not_null, checks) = schema.column_domain_constraints(col)?;
+        if not_null {
+            col.set_notnull(true);
         }
+        self.check_constraints.try_extend(checks)?;
         Ok(())
     }
 
