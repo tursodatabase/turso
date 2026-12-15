@@ -51,7 +51,7 @@ use tantivy::{
     fastfield::Column,
     index::SegmentId,
     indexer::{AddOperation, SegmentWriter},
-    query::{EnableScoring, Query, Scorer},
+    query::{EnableScoring, Query, Scorer, Weight},
     schema::{
         Field, FieldType, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema,
         TextFieldIndexing, TextOptions,
@@ -1284,8 +1284,22 @@ struct FtsStreamingSegment {
     alive: Option<tantivy::fastfield::AliveBitSet>,
 }
 
+/// The hits of an unordered query, read one segment after the other. The
+/// scorer of a segment can be large (the union scorer of an OR query keeps a
+/// buffer of 16 KiB), so the stream makes the scorer of a segment when it
+/// gets to the segment, and drops it when it goes to the next segment.
 struct FtsHitStream {
-    segments: Vec<FtsStreamingSegment>,
+    /// The weight of the query, until the stream makes the scorer of the last
+    /// segment. No later scorer needs it, and a weight can be larger than the
+    /// scorer of a segment.
+    weight: Option<Box<dyn Weight>>,
+    /// The searcher of the query. The stream keeps its own handle, so that it
+    /// reads the segments of the query also if the cursor assembles a new view.
+    searcher: Searcher,
+    /// The rowid column of each segment of `searcher`.
+    rowid_readers: Arc<[Column<i64>]>,
+    /// The scorer of the segment at `segment_pos`, after the stream made it.
+    segment: Option<FtsStreamingSegment>,
     segment_pos: usize,
     remaining: usize,
     scores_enabled: bool,
@@ -1299,9 +1313,34 @@ impl FtsHitStream {
             return Ok(false);
         }
 
-        while let Some(segment) = self.segments.get_mut(self.segment_pos) {
+        loop {
+            let segment = match &mut self.segment {
+                Some(segment) => segment,
+                None => {
+                    let segment_readers = self.searcher.segment_readers();
+                    let Some(segment_reader) = segment_readers.get(self.segment_pos) else {
+                        return Ok(false);
+                    };
+                    let weight = self
+                        .weight
+                        .as_ref()
+                        .expect("the stream keeps the weight until the last segment");
+                    let scorer = weight
+                        .scorer(segment_reader, 1.0)
+                        .map_err(|e| LimboError::InternalError(format!("FTS scorer error: {e}")))?;
+                    if self.segment_pos + 1 == segment_readers.len() {
+                        self.weight = None;
+                    }
+                    self.segment.insert(FtsStreamingSegment {
+                        scorer,
+                        rowids: self.rowid_readers[self.segment_pos].clone(),
+                        alive: segment_reader.alive_bitset().cloned(),
+                    })
+                }
+            };
             let doc_id = segment.scorer.doc();
             if doc_id == TERMINATED {
+                self.segment = None;
                 self.segment_pos += 1;
                 continue;
             }
@@ -1322,8 +1361,6 @@ impl FtsHitStream {
             self.remaining -= 1;
             return Ok(true);
         }
-
-        Ok(false)
     }
 }
 
@@ -1402,7 +1439,8 @@ pub struct FtsCursor {
 
     // Query iteration.
     current_hits: Vec<(f32, DocAddress, i64)>,
-    streaming_hits: Option<FtsHitStream>,
+    /// Boxed, because the stream is large and only unordered queries make one.
+    streaming_hits: Option<Box<FtsHitStream>>,
     hit_pos: usize,
     current_pattern: i64,
 }
@@ -3550,24 +3588,16 @@ impl IndexMethodCursor for FtsCursor {
             let weight = query
                 .weight(scoring)
                 .map_err(|e| LimboError::InternalError(format!("FTS query weight error: {e}")))?;
-            let mut segments = Vec::with_capacity(searcher.segment_readers().len());
-            for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
-                let scorer = weight
-                    .scorer(segment_reader, 1.0)
-                    .map_err(|e| LimboError::InternalError(format!("FTS scorer error: {e}")))?;
-                segments.push(FtsStreamingSegment {
-                    scorer,
-                    rowids: self.rowid_readers[segment_ord].clone(),
-                    alive: segment_reader.alive_bitset().cloned(),
-                });
-            }
-            let mut stream = FtsHitStream {
-                segments,
+            let mut stream = Box::new(FtsHitStream {
+                weight: Some(weight),
+                searcher: searcher.clone(),
+                rowid_readers: Arc::clone(&self.rowid_readers),
+                segment: None,
                 segment_pos: 0,
                 remaining: limit,
                 scores_enabled,
                 current: None,
-            };
+            });
             let has_result = stream.advance()?;
             self.streaming_hits = Some(stream);
             return Ok(IOResult::Done(has_result));
