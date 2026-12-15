@@ -3039,6 +3039,49 @@ expect {
     1
 }
 
+# A simple CASE with a row-valued base compares the base with each WHEN as
+# records, so every column of a WHEN must have the type of the base's column.
+test case-row-value-base {
+    CREATE TABLE case_rows (a int, b text);
+    INSERT INTO case_rows VALUES (1, 'x'), (2, 'y');
+    SELECT CASE (1, 2) WHEN (1, 3) THEN 'first' WHEN (1, 2) THEN 'second' ELSE 'none' END;
+    SELECT CASE (1, 'a'::text) WHEN (1, 'b'::text) THEN 'hit' ELSE 'miss' END;
+    SELECT a, CASE (a, b) WHEN (1, 'x'::text) THEN 'hit' ELSE 'miss' END FROM case_rows ORDER BY a;
+    DROP TABLE case_rows;
+}
+expect {
+    second
+    miss
+    1|hit
+    2|miss
+}
+
+test case-row-value-base-dissimilar-types-errors {
+    SELECT CASE (1, 'a'::text) WHEN (1, 2) THEN 'hit' ELSE 'miss' END;
+}
+@sqlstate 42804
+expect error {
+    cannot compare dissimilar column types text and integer at record column 2
+}
+
+test case-row-value-when-dissimilar-types-errors {
+    SELECT CASE (1, 2) WHEN (0, 0) THEN 'zero' WHEN (1, 'a'::text) THEN 'hit' ELSE 'miss' END;
+}
+@sqlstate 42804
+expect error {
+    cannot compare dissimilar column types integer and text at record column 2
+}
+
+test case-row-value-base-column-dissimilar-types-errors {
+    CREATE TABLE case_rows (a int, b text);
+    INSERT INTO case_rows VALUES (1, 'x');
+    SELECT CASE (a, b) WHEN (1, 2) THEN 'hit' ELSE 'miss' END FROM case_rows;
+}
+@sqlstate 42804
+expect error {
+    cannot compare dissimilar column types text and integer at record column 2
+}
+
 test row-constructor-between {
     CREATE TABLE row_between (a int, b int);
     INSERT INTO row_between VALUES (1, 2), (1, 5), (2, 0);

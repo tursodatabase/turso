@@ -484,7 +484,7 @@ set test_files {
   rowvalue5            fail
   rowvalue6            pass
   rowvalue7            pass
-  rowvalue8            fail
+  rowvalue8            pass
   rowvalue9          fail
   rowvalueA            pass
   rowvaluevtab         fail

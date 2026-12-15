@@ -68,6 +68,43 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     Ok(choice)
 }
 
+/// Refuses column `column` of a simple CASE with a row-valued base when the
+/// base and a WHEN have values of different types there. PostgreSQL compares
+/// the two rows as records (`record_eq` in rowtypes.c), which fails with 42804
+/// for two columns of different types.
+///
+/// A value without a type that `CHECKED_TYPES` names is accepted. An engine
+/// type stands for several types, such as int4 and int8, so two types of the
+/// same category are refused only when neither is an engine type.
+pub(crate) fn check_row_case_column(
+    column: usize,
+    base: &OperandType,
+    when: &OperandType,
+) -> Result<()> {
+    let Some(types) = checked_operand_types(&[base.clone(), when.clone()]) else {
+        return Ok(());
+    };
+    let [Some(base), Some(when)] = types.as_slice() else {
+        return Ok(());
+    };
+    if base.oid == when.oid {
+        return Ok(());
+    }
+    let is_guess = base.engine.is_some() || when.engine.is_some();
+    if is_guess && pg_type_category(base.oid) == pg_type_category(when.oid) {
+        return Ok(());
+    }
+    Err(sqlstate_error(
+        SQLSTATE_DATATYPE_MISMATCH,
+        format!(
+            "cannot compare dissimilar column types {} and {} at record column {column}",
+            format_type(base.oid, None),
+            format_type(when.oid, None)
+        ),
+        None,
+    ))
+}
+
 fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
     check_enum_operands(op, operands)?;
     if matches!(op, "~~" | "~~*") {

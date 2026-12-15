@@ -1,0 +1,91 @@
+@database :memory:
+
+# Regression tests for https://github.com/tursodatabase/turso/issues/13289
+#
+# A simple CASE compares its base with each WHEN value, so a row-valued base
+# is allowed when every WHEN has the same number of values, as in SQLite.
+
+setup schema {
+    CREATE TABLE t(a INTEGER, b TEXT);
+    INSERT INTO t VALUES (1, '2'), (1, 'x'), (2, NULL);
+}
+
+test case-row-value-base-match {
+    SELECT CASE (1, 2) WHEN (1, 2) THEN 'hit' ELSE 'miss' END;
+}
+expect {
+    hit
+}
+
+test case-row-value-base-second-when {
+    SELECT CASE (1, 2) WHEN (1, 3) THEN 'a' WHEN (1, 2) THEN 'b' ELSE 'c' END;
+}
+expect {
+    b
+}
+
+test case-row-value-base-no-match-no-else {
+    SELECT CASE (1, 2) WHEN (1, 3) THEN 'hit' END IS NULL;
+}
+expect {
+    1
+}
+
+test case-row-value-base-null-is-not-a-match {
+    SELECT CASE (1, NULL) WHEN (1, NULL) THEN 'hit' ELSE 'miss' END;
+}
+expect {
+    miss
+}
+
+test case-row-value-base-collate {
+    SELECT CASE (1, 'A') WHEN (1, 'a' COLLATE nocase) THEN 'hit' ELSE 'miss' END;
+}
+expect {
+    hit
+}
+
+test case-row-value-base-subquery-when {
+    SELECT CASE (1, 2) WHEN (SELECT 1, 2) THEN 'hit' ELSE 'miss' END;
+}
+expect {
+    hit
+}
+
+@setup schema
+test case-row-value-base-columns {
+    SELECT a, b, CASE (a, b) WHEN (1, 2) THEN 'one-two' WHEN (1, 'x') THEN 'one-x' ELSE 'other' END FROM t ORDER BY rowid;
+}
+expect {
+    1|2|one-two
+    1|x|one-x
+    2||other
+}
+
+test case-row-value-base-scalar-when-error {
+    SELECT CASE (1, 2) WHEN 1 THEN 'hit' END;
+}
+expect error {
+    row value misused
+}
+
+test case-row-value-base-arity-mismatch-error {
+    SELECT CASE (1, 2) WHEN (1, 2, 3) THEN 'hit' END;
+}
+expect error {
+    row value misused
+}
+
+test case-scalar-base-row-value-when-error {
+    SELECT CASE 1 WHEN (1, 2) THEN 'hit' END;
+}
+expect error {
+    row value misused
+}
+
+test case-row-value-then-error {
+    SELECT CASE (1, 2) WHEN (1, 2) THEN (1, 2) END;
+}
+expect error {
+    row value misused
+}
