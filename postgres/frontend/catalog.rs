@@ -6298,7 +6298,7 @@ fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstrain
 
 /// The parts of the schema of `table` that its constraints come from: the
 /// primary key of a rowid table, then its unique sets, its foreign keys and
-/// its checks.
+/// its own checks, without the copies of the checks of a domain.
 fn table_constraint_sources(table: &BTreeTable) -> impl Iterator<Item = ConstraintSource<'_>> {
     let rowid_primary_key = table
         .get_rowid_alias_column()
@@ -6312,7 +6312,7 @@ fn table_constraint_sources(table: &BTreeTable) -> impl Iterator<Item = Constrai
                 .iter()
                 .map(|fk| ConstraintSource::ForeignKey(fk)),
         )
-        .chain(table.check_constraints.iter().map(ConstraintSource::Check))
+        .chain(table.own_check_constraints().map(ConstraintSource::Check))
 }
 
 /// The names of the parent columns that foreign key `fk` references: the

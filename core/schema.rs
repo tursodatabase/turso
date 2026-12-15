@@ -2541,6 +2541,7 @@ impl Schema {
                     expr: *rewritten,
                     source: None,
                     column: Some(col_name.clone()),
+                    domain: Some(td.stored_name().to_string()),
                     bound: None,
                 })?;
             }
@@ -6262,6 +6263,10 @@ pub struct CheckConstraint {
     /// Column name if this is a column-level CHECK constraint (defined inline with the column).
     /// None if this is a table-level CHECK constraint.
     pub column: Option<String>,
+    /// The stored name of the domain that the constraint comes from, when
+    /// the schema copied it from the type of `column`. None for a constraint
+    /// that the definition of the table has.
+    pub domain: Option<String>,
     /// `expr` bound.
     pub bound: Bound<ast::Expr>,
 }
@@ -6292,6 +6297,7 @@ impl CheckConstraint {
             expr: expr.clone(),
             source: source.map(|s| s.to_string()),
             column: column.map(|s| s.to_string()),
+            domain: None,
             bound: None,
         }
     }
@@ -6778,6 +6784,14 @@ impl BTreeTable {
             self.check_constraints.try_extend(checks)?;
         }
         Ok(())
+    }
+
+    /// The CHECK constraints that the definition of the table has: all of
+    /// them except the ones that the schema copied from a domain.
+    pub fn own_check_constraints(&self) -> impl Iterator<Item = &CheckConstraint> {
+        self.check_constraints
+            .iter()
+            .filter(|check| check.domain.is_none())
     }
 
     /// Builds the column that `ALTER COLUMN` puts at `column_index`. A table-level
