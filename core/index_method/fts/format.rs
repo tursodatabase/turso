@@ -264,6 +264,34 @@ impl SegmentDescriptor {
     }
 
     pub fn decode(segment_id: SegmentId, bytes: &[u8]) -> Result<Self> {
+        let mut files = Vec::new();
+        let max_doc = Self::parse(bytes, |file_count, name, size, num_chunks| {
+            if files.is_empty() {
+                files.reserve_exact(file_count.min(64));
+            }
+            files.push(SegmentFileEntry {
+                name: name.to_string(),
+                size,
+                num_chunks,
+            });
+        })?;
+        Ok(Self {
+            segment_id,
+            max_doc,
+            files,
+        })
+    }
+
+    /// The document count of a registry row. It checks the row as
+    /// [Self::decode] does, but it makes no list of the files of the segment.
+    pub(super) fn decode_max_doc(bytes: &[u8]) -> Result<u32> {
+        Self::parse(bytes, |_, _, _, _| {})
+    }
+
+    /// Checks the checksum and the format of a registry row, and gives the
+    /// number of files and the name, size and chunk count of each file entry
+    /// to `file`. Returns the document count of the segment.
+    fn parse(bytes: &[u8], mut file: impl FnMut(usize, &str, u64, u32)) -> Result<u32> {
         let payload = verify_checksum(bytes, "segment descriptor")?;
         let mut offset = 0;
         if take::<8>(payload, &mut offset)? != *FTS2_SEGMENT_MAGIC {
@@ -273,7 +301,6 @@ impl SegmentDescriptor {
         }
         let max_doc = u32::from_le_bytes(take(payload, &mut offset)?);
         let file_count = u32::from_le_bytes(take(payload, &mut offset)?) as usize;
-        let mut files = Vec::with_capacity(file_count.min(64));
         for _ in 0..file_count {
             let name_len = u32::from_le_bytes(take(payload, &mut offset)?) as usize;
             let name_end = offset
@@ -284,8 +311,7 @@ impl SegmentDescriptor {
                 .ok_or_else(|| LimboError::Corrupt("truncated FTS segment file name".into()))?;
             offset = name_end;
             let name = std::str::from_utf8(name_bytes)
-                .map_err(|_| LimboError::Corrupt("FTS segment file name is not UTF-8".into()))?
-                .to_string();
+                .map_err(|_| LimboError::Corrupt("FTS segment file name is not UTF-8".into()))?;
             let size = u64::from_le_bytes(take(payload, &mut offset)?);
             let num_chunks = u32::from_le_bytes(take(payload, &mut offset)?);
             if num_chunks == 0 {
@@ -293,22 +319,14 @@ impl SegmentDescriptor {
                     "FTS segment file {name} has zero chunks"
                 )));
             }
-            files.push(SegmentFileEntry {
-                name,
-                size,
-                num_chunks,
-            });
+            file(file_count, name, size, num_chunks);
         }
         if offset != payload.len() {
             return Err(LimboError::Corrupt(
                 "FTS segment descriptor has trailing payload bytes".into(),
             ));
         }
-        Ok(Self {
-            segment_id,
-            max_doc,
-            files,
-        })
+        Ok(max_doc)
     }
 }
 
@@ -477,13 +495,14 @@ pub(super) struct LoadedSegment {
 
 impl LoadedSegment {
     pub fn new(
-        descriptor: &SegmentDescriptor,
+        segment_id: SegmentId,
+        max_doc: u32,
         data: Arc<SegmentData>,
         deleted: BTreeSet<u32>,
     ) -> Self {
         Self {
-            segment_id: descriptor.segment_id,
-            max_doc: descriptor.max_doc,
+            segment_id,
+            max_doc,
             data,
             deleted,
         }
@@ -888,10 +907,27 @@ mod tests {
             SegmentDescriptor::decode(segment_id, &bytes).unwrap(),
             descriptor
         );
+        assert_eq!(SegmentDescriptor::decode_max_doc(&bytes).unwrap(), 42);
 
         let mut corrupted = bytes;
         *corrupted.last_mut().unwrap() ^= 0x01;
         assert!(SegmentDescriptor::decode(segment_id, &corrupted).is_err());
+        assert!(SegmentDescriptor::decode_max_doc(&corrupted).is_err());
+
+        // A row with a file of zero chunks is refused by both readers.
+        let zero_chunks = SegmentDescriptor {
+            segment_id,
+            max_doc: 42,
+            files: vec![SegmentFileEntry {
+                name: format!("{}.term", segment_id.uuid_string()),
+                size: 0,
+                num_chunks: 0,
+            }],
+        }
+        .encode()
+        .unwrap();
+        assert!(SegmentDescriptor::decode(segment_id, &zero_chunks).is_err());
+        assert!(SegmentDescriptor::decode_max_doc(&zero_chunks).is_err());
     }
 
     #[test]
