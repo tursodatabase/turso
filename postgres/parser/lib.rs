@@ -8,6 +8,7 @@ pub mod functions;
 mod grammar_error;
 mod identifier_list;
 mod names;
+mod plpgsql;
 mod policy_condition;
 pub mod prepared;
 pub mod role_keyword;

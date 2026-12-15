@@ -8,6 +8,7 @@
 
 use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
+use crate::plpgsql::CompileError;
 use crate::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_FUNCTION_DEFINITION,
     SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_TOO_MANY_ARGUMENTS,
@@ -15,8 +16,8 @@ use crate::sqlstate::{
 };
 use crate::{FunctionTypeUse, ParseError};
 use pg_query::protobuf::{
-    node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode, TypeName,
-    VariableSetKind,
+    node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
+    PLpgSqlFunction, TypeName, VariableSetKind,
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
@@ -31,9 +32,12 @@ const FUNC_MAX_ARGS: usize = 100;
 /// error of the validator of the function's language, or else the error for
 /// the first feature that tursopg does not support. The frontend looks for
 /// the function first. Ok(None) when tursopg can define the function of
-/// `stmt`.
+/// `stmt`, whose text is `sql`, with the setting check_function_bodies of
+/// the session.
 pub(crate) fn check_create_function(
     stmt: &CreateFunctionStmt,
+    sql: &str,
+    check_function_bodies: bool,
 ) -> Result<Option<ParseError>, ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
@@ -71,12 +75,30 @@ pub(crate) fn check_create_function(
     // function, and tursopg cannot look them up.
     check_lookup_options(&stmt.options)?;
     if language == "plpgsql" {
+        // The copy of PostgreSQL's CREATE FUNCTION in libpg_query gives the
+        // errors that the checks above do not give, such as a result type
+        // that the output parameters do not give. PostgreSQL gives them before
+        // it looks for an existing function, and the errors of the compiler
+        // after it.
+        let compiled = crate::plpgsql::compile(sql)?;
         // PostgreSQL reads the signature before it looks for an existing
         // function, so tursopg refuses what it cannot read before it looks.
         check_signature_features(&parameters, &parameter_types, result_type.as_ref())?;
         // PostgreSQL's ProcedureCreate looks for an existing function before
         // the validator of the language checks the function.
-        return Ok(Some(ParseError::not_supported("LANGUAGE plpgsql")));
+        // A PL/pgSQL function has its body in AS: function_body refuses the
+        // other forms for a language other than SQL.
+        let Some(body) = body else {
+            unreachable!("a PL/pgSQL function has no body")
+        };
+        return Ok(check_plpgsql_function(
+            compiled,
+            body,
+            result_type.as_ref(),
+            &parameter_types,
+            check_function_bodies,
+        )
+        .err());
     }
     // PostgreSQL parses and analyzes a RETURN or BEGIN ATOMIC body before it
     // looks for an existing function (interpret_AS_clause). tursopg cannot
@@ -152,6 +174,49 @@ fn check_sql_function(
         check_result_features(stmt, class)?;
     }
     check_option_features(&stmt.options, !parameters.is_empty())
+}
+
+/// Raises the errors of PostgreSQL's PL/pgSQL validator and compiler for a
+/// function in PL/pgSQL, which the compiler gave as `compiled`, then the
+/// error for the first feature that tursopg does not support.
+fn check_plpgsql_function(
+    compiled: Result<PLpgSqlFunction, CompileError>,
+    body: &str,
+    result_type: Option<&TypeClass>,
+    parameter_types: &[TypeClass],
+    check_function_bodies: bool,
+) -> Result<(), ParseError> {
+    // PostgreSQL's plpgsql_validator refuses the pseudo-types that PL/pgSQL
+    // cannot pass, before it compiles the function.
+    // FIXME(pg-catalog): the pseudo-types that a PL/pgSQL function can return
+    // or take are found by name. PostgreSQL compares the oids of the types
+    // with TRIGGEROID, EVENT_TRIGGEROID, RECORDOID and VOIDOID. A lookup in
+    // pg_type replaces the names.
+    if let Some(TypeClass::Pseudo(name)) = result_type {
+        if !matches!(
+            name.as_str(),
+            "trigger" | "event_trigger" | "record" | "void"
+        ) {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!("PL/pgSQL functions cannot return type {name}"),
+            ));
+        }
+    }
+    for class in parameter_types {
+        if let TypeClass::Pseudo(name) = class {
+            if name != "record" {
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("PL/pgSQL functions cannot accept type {name}"),
+                ));
+            }
+        }
+    }
+    compiled.map_err(|error| error.into_parse_error(body, check_function_bodies))?;
+
+    // PostgreSQL accepts the statement from here on.
+    Err(ParseError::not_supported("LANGUAGE plpgsql"))
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or

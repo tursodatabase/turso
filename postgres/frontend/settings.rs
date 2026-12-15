@@ -418,6 +418,11 @@ pub(crate) enum ConfigParameter {
     Fixed(&'static FixedParameter),
 }
 
+/// The value of check_function_bodies in the session of `conn`.
+pub(crate) fn check_function_bodies(conn: &Connection) -> bool {
+    ConfigParameter::CheckFunctionBodies.get(conn) == "on"
+}
+
 pub(crate) enum Parameter<'a> {
     BuiltIn(ConfigParameter),
     Custom(&'a str),

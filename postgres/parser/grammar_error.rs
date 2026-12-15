@@ -2,7 +2,8 @@
 //! that do not have the SQLSTATE syntax_error or that have a hint.
 //!
 //! pg_query gives the message of an error, but not its SQLSTATE and its
-//! hint, so they come from the message.
+//! hint, so they come from the message. The parser of a statement and the
+//! PL/pgSQL compiler, which parses the SQL of a body, both use this table.
 
 use crate::sqlstate::{
     SQLSTATE_CHARACTER_NOT_IN_REPERTOIRE, SQLSTATE_DUPLICATE_OBJECT,
