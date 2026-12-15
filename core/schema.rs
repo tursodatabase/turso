@@ -6846,8 +6846,6 @@ pub fn create_table(
                         Ok(())
                     },
                 )?;
-                // HIDDEN marks a column only in the schema of a virtual table.
-                col.set_hidden(false);
 
                 if let Some(gen_expr) = col.generated_expr() {
                     if primary_key {
@@ -7849,9 +7847,6 @@ impl Column {
             _ => std::vec::Vec::new(),
         };
 
-        coldef
-            .flags
-            .set(ColDefFlags::Hidden, ty_str.contains("HIDDEN"));
         coldef.flags.set(
             ColDefFlags::RowIdAlias,
             coldef.flags.contains(ColDefFlags::PrimaryKey)
