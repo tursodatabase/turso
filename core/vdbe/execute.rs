@@ -18605,26 +18605,15 @@ pub fn op_hash_distinct(
         .get_mut(&data.hash_table_id)
         .expect("hash table exists");
 
-    // Stage the key values in a per-statement scratch Vec; try_clone_from
-    // reuses each slot's allocation across rows.
+    // Stage the key values in a per-statement scratch Vec, which the refill
+    // reuses across rows.
+    refill_from_registers(
+        &mut state.distinct_key_values,
+        &state.registers,
+        data.key_start_reg,
+        data.num_keys,
+    )?;
     let key_values = &mut state.distinct_key_values;
-    key_values.truncate(data.num_keys);
-    for (i, dst) in key_values.iter_mut().enumerate() {
-        dst.try_clone_from(state.registers[data.key_start_reg + i].get_value())?;
-    }
-    // Clone new values
-    if key_values.len() < data.num_keys {
-        key_values.try_reserve(data.num_keys)?;
-        for i in key_values.len()..data.num_keys {
-            key_values
-                .push_within_capacity(
-                    state.registers[data.key_start_reg + i]
-                        .get_value()
-                        .try_clone()?,
-                )
-                .unwrap();
-        }
-    }
 
     let mut key_refs: SmallVec<[ValueRef; 2]> = SmallVec::with_capacity(data.num_keys);
     key_refs.extend(key_values.iter().map(|v| v.as_ref()));
@@ -18712,32 +18701,19 @@ pub fn op_hash_probe<C, P>(
     let num_payload = *num_payload as usize;
     let probe_rowid_reg = probe_rowid_reg.map(|r| r as usize);
     let (probe_keys, partition_idx, probe_buffered) =
-        if let Some(op_state) = state.active_op_state.hash_probe().take() {
-            if op_state.hash_table_id == hash_table_id {
-                (
-                    op_state.probe_keys,
-                    Some(op_state.partition_idx),
-                    op_state.probe_buffered,
-                )
-            } else {
-                // Different hash table, read fresh keys
-                let keys = (0..num_keys)
-                    .map(|i| {
-                        let reg = &state.registers[key_start_reg + i];
-                        reg.get_value().clone()
-                    })
-                    .try_collect()?;
-                (keys, None, false)
-            }
-        } else {
-            // First entry, read probe keys from registers
-            let keys = (0..num_keys)
-                .map(|i| {
-                    let reg = &state.registers[key_start_reg + i];
-                    reg.get_value().clone()
-                })
-                .try_collect()?;
-            (keys, None, false)
+        match state.active_op_state.hash_probe().take() {
+            Some(op_state) if op_state.hash_table_id == hash_table_id => (
+                op_state.probe_keys,
+                Some(op_state.partition_idx),
+                op_state.probe_buffered,
+            ),
+            // A first entry, or the state of a different hash table: read the keys
+            // from the registers.
+            _ => (
+                read_probe_keys(state, hash_table_id, key_start_reg, num_keys)?,
+                None,
+                false,
+            ),
         };
 
     let Some(hash_table) = state.hash_tables.get_mut(&hash_table_id) else {
@@ -18846,6 +18822,47 @@ pub fn op_hash_probe<C, P>(
             }
         }
     }
+}
+
+/// Reads the probe keys of [Insn::HashProbe] from their registers. A new probe
+/// of an in-memory table does not use the keys of the last probe again, so the
+/// new keys replace them in their list, and a probe does not allocate a new
+/// list for each row.
+fn read_probe_keys(
+    state: &mut ProgramState,
+    hash_table_id: usize,
+    key_start_reg: usize,
+    num_keys: usize,
+) -> Result<crate::alloc::Vec<Value>> {
+    let mut keys = state
+        .hash_tables
+        .get_mut(&hash_table_id)
+        .and_then(HashTable::take_probe_keys)
+        .unwrap_or_else(|| crate::alloc::vec![]);
+    refill_from_registers(&mut keys, &state.registers, key_start_reg, num_keys)?;
+    Ok(keys)
+}
+
+/// Sets `values` to a copy of the values of the `count` registers from
+/// `start`, written over the values that are there. `try_clone_from` reuses
+/// the text or blob allocation of each old value, so a refill for each row
+/// allocates only when a value needs more room than the old one had.
+fn refill_from_registers(
+    values: &mut crate::alloc::Vec<Value>,
+    registers: &super::registers::Registers,
+    start: usize,
+    count: usize,
+) -> Result<()> {
+    values.truncate(count);
+    values.try_reserve_exact(count - values.len())?;
+    for i in 0..count {
+        let value = registers[start + i].get_value();
+        match values.get_mut(i) {
+            Some(old) => old.try_clone_from(value)?,
+            None => values.push(value.try_clone()?),
+        }
+    }
+    Ok(())
 }
 
 pub fn op_hash_next(

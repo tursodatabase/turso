@@ -1,6 +1,6 @@
 use crate::alloc::{
-    ConcurrentAllocator, TryReserveError, TursoAllocator, TursoIteratorExt, TursoVecExt, Vec,
-    ALLOC_ERR_MSG,
+    ConcurrentAllocator, TryReserveError, TursoAllocator, TursoIteratorExt, TursoTryNewExt,
+    TursoVecExt, Vec, ALLOC_ERR_MSG,
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
@@ -318,7 +318,9 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     checkpoint_lock: Arc<TursoRwLock>,
     /// All committed versions to write to the B-tree, with the `RowID` of their chain.
     /// In the case of CREATE TABLE / DROP TABLE ops, contains a [SpecialWrite] to create/destroy the B-tree.
-    write_set: Vec<(RowID, RowVersion, Option<SpecialWrite>)>,
+    /// The [SpecialWrite] is boxed: few versions have one, and the list has an entry for
+    /// each version that the checkpoint writes.
+    write_set: Vec<(RowID, RowVersion, Option<Box<SpecialWrite>>)>,
     /// State machine for writing rows to the B-tree
     write_row_state_machine: Option<StateMachine<WriteRowStateMachine>>,
     /// State machine for deleting rows from the B-tree
@@ -1237,7 +1239,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     #[turso_macros::spec(ensures: |out| out.is_err()
         || write_set.is_sorted_by(|a, b| Self::write_set_order(a) <= Self::write_set_order(b)))]
     fn sort_write_set(
-        write_set: &mut [(RowID, RowVersion, Option<SpecialWrite>)],
+        write_set: &mut [(RowID, RowVersion, Option<Box<SpecialWrite>>)],
     ) -> std::result::Result<(), TryReserveError> {
         let mut order: Vec<usize> = (0..write_set.len()).try_collect()?;
         order.sort_by(|&a, &b| {
@@ -1261,7 +1263,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// The sort key of an entry of the write set: the table id, descending, and then the row
     /// id.
     fn write_set_order(
-        (row_id, _, _): &(RowID, RowVersion, Option<SpecialWrite>),
+        (row_id, _, _): &(RowID, RowVersion, Option<Box<SpecialWrite>>),
     ) -> (std::cmp::Reverse<MVTableId>, &RowKey) {
         (std::cmp::Reverse(row_id.table_id), &row_id.row_id)
     }
@@ -1458,6 +1460,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             if should_write_to_btree {
                 tracing::trace!("adding to write_set {:?}", (key, &version, &special_write));
                 with_mvcc_checkpoint_allocation_site!(CheckpointWriteSet, {
+                    let special_write = special_write
+                        .map(<Box<SpecialWrite> as TursoTryNewExt<_>>::try_new)
+                        .transpose()?;
                     self.write_set
                         .try_push((key.clone(), version, special_write))?;
                 });
@@ -1830,7 +1835,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn get_current_row_version(
         &self,
         write_set_index: usize,
-    ) -> Option<&(RowID, RowVersion, Option<SpecialWrite>)> {
+    ) -> Option<&(RowID, RowVersion, Option<Box<SpecialWrite>>)> {
         self.write_set.get(write_set_index)
     }
 
@@ -1838,7 +1843,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn get_current_row_version_mut(
         &mut self,
         write_set_index: usize,
-    ) -> Option<&mut (RowID, RowVersion, Option<SpecialWrite>)> {
+    ) -> Option<&mut (RowID, RowVersion, Option<Box<SpecialWrite>>)> {
         self.write_set.get_mut(write_set_index)
     }
 
@@ -2741,7 +2746,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     (
                         row_version.column_count(row_id),
                         row_id.table_id,
-                        *special_write,
+                        special_write.as_deref().copied(),
                         drop_ts,
                     )
                 };
@@ -4186,7 +4191,7 @@ mod tests {
             (-1, 2),
             (-3, 1),
         ];
-        let mut write_set: std::vec::Vec<(RowID, RowVersion, Option<SpecialWrite>)> = keys
+        let mut write_set: std::vec::Vec<(RowID, RowVersion, Option<Box<SpecialWrite>>)> = keys
             .iter()
             .enumerate()
             .map(|(id, &(table_id, row_id))| {
@@ -4215,7 +4220,7 @@ mod tests {
         CheckpointStateMachine::<crate::mvcc::clock::MvccClock>::sort_write_set(&mut write_set)
             .unwrap();
 
-        let version_ids = |set: &[(RowID, RowVersion, Option<SpecialWrite>)]| {
+        let version_ids = |set: &[(RowID, RowVersion, Option<Box<SpecialWrite>>)]| {
             set.iter()
                 .map(|(_, version, _)| version.id)
                 .collect::<std::vec::Vec<_>>()

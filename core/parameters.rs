@@ -132,13 +132,15 @@ impl Parameters {
         // neither renames it nor makes "?N" resolvable — and a numbered
         // slot keeps "?N" across later bare-? occurrences.
         let numbered = numbered && !self.index_to_name.contains_key(&index);
-        match self.present.insert(index, numbered) {
-            None => self.list.push(Parameter::Indexed(index)),
-            Some(was_numbered) => {
-                if was_numbered && !numbered {
-                    self.present.insert(index, true);
-                }
-            }
+        // An index that is present only gets its numbered bit. An insert would
+        // also work, but it makes room for a new entry before it looks for the
+        // key, so it grows a full map. A statement registers each of its
+        // parameters two times.
+        if let Some(was_numbered) = self.present.get_mut(&index) {
+            *was_numbered |= numbered;
+        } else {
+            self.present.insert(index, numbered);
+            self.list.push(Parameter::Indexed(index));
         }
         tracing::trace!("indexed parameter at {index}");
         index
