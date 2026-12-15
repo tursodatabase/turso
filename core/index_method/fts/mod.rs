@@ -1697,6 +1697,11 @@ impl FtsCursor {
             // Manual reload policy: this directory's `watch` cannot deliver
             // callbacks, so the default on-commit policy would never fire.
             .reload_policy(tantivy::ReloadPolicy::Manual)
+            // FTS never reads stored documents: the rowid of a hit comes from
+            // a fast field, and fts_highlight reads the text of the base
+            // table. With no cache, the store reader of a segment makes no
+            // block cache (a map with room for 100 blocks).
+            .doc_store_cache_num_blocks(0)
             .try_into()
             .map_err(|e: tantivy::TantivyError| LimboError::InternalError(e.to_string()))?;
         let parser = self.build_query_parser(&index);
