@@ -3531,3 +3531,18 @@ expect {
     dc_limit|c
     1
 }
+
+# ALTER TABLE writes the definition of the table again. The CHECK of the
+# domain of a column is not a part of it.
+test pg-constraint-has-no-row-of-a-table-for-the-check-of-a-domain-after-alter-table {
+    CREATE DOMAIN dc_low AS int CONSTRAINT dc_low_limit CHECK (VALUE < 10);
+    CREATE TABLE dc_v (a dc_low, b int);
+    ALTER TABLE dc_v ADD CONSTRAINT dc_pos CHECK (a > 0);
+    ALTER TABLE dc_v RENAME COLUMN b TO bb;
+    SELECT conname, contype FROM pg_constraint WHERE conrelid = 'dc_v'::regclass;
+    SELECT relchecks FROM pg_class WHERE relname = 'dc_v';
+}
+expect {
+    dc_pos|c
+    1
+}
