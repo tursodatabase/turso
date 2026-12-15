@@ -227,8 +227,13 @@ impl VirtualTable {
                 false,
             )?);
         }
-        // Like SQLite, HIDDEN marks the column and is not part of its declared type.
-        for column in columns.iter_mut().filter(|column| column.hidden()) {
+        // Like SQLite, HIDDEN marks the column only in a virtual table, and is
+        // not part of its declared type.
+        for column in columns
+            .iter_mut()
+            .filter(|column| column.ty_str.contains("HIDDEN"))
+        {
+            column.set_hidden(true);
             column.ty_str = column
                 .ty_str
                 .split(' ')
