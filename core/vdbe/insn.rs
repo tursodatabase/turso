@@ -165,7 +165,7 @@ impl InsertFlags {
     pub const SET_LAST_ROWID: u8 = 0x08; // Flag indicating that this insert sets last_insert_rowid(). As in SQLite, only INSERT sets it
     pub const SKIP_STATEMENT_CHANGE_COUNT: u8 = 0x10; // Flag indicating that changes() must not count this insert
     pub const SKIP_ALL_CHANGE_COUNTS: u8 = 0x20; // Flag indicating that neither changes() nor total_changes() must count this insert
-    pub const RETURNING: u8 = 0x40; // Flag indicating that this insert buffers a RETURNING result row
+    pub(super) const RETURNING: u8 = 0x40; // Flag indicating that this insert buffers a RETURNING result row
 
     pub fn new() -> Self {
         InsertFlags(0)
@@ -205,7 +205,7 @@ impl InsertFlags {
         self
     }
 
-    pub fn returning(mut self) -> Self {
+    pub(crate) fn returning(mut self) -> Self {
         self.0 |= InsertFlags::RETURNING;
         self
     }

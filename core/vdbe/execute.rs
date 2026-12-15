@@ -17119,7 +17119,7 @@ pub fn op_integrity_check(
 
     Ok(InsnFunctionStepResult::Step)
 }
-pub fn op_cast(
+pub(super) fn op_cast(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,

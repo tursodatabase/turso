@@ -58,7 +58,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn check_text_cast(&self) -> Result<()> {
+    pub(super) fn check_text_cast(&self) -> Result<()> {
         if let Self::Blob(b) = self {
             if b.len().saturating_mul(3) <= current_value_limit() {
                 return Ok(());
@@ -1742,7 +1742,7 @@ impl Value {
 
     /// Fallibly concatenate another value onto this Text value, converting it to a string.
     /// Panics if self is not a Text value.
-    pub fn exec_group_concat(&mut self, other: &Value) -> Result<()> {
+    pub(super) fn exec_group_concat(&mut self, other: &Value) -> Result<()> {
         let Value::Text(text) = self else {
             panic!("group_concat accumulator must be a Text value");
         };
