@@ -63,8 +63,9 @@ fn vector_f32_distance_cos_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
 
 #[allow(dead_code)]
 fn vector_f32_distance_cos_rust(v1: &[f32], v2: &[f32]) -> f64 {
-    // Accumulate in f64 like simsimd and the sparse path, so that dense and
-    // sparse results agree on builds without simsimd too.
+    // Accumulate in f64 like the sparse path, so that dense and sparse results
+    // agree on builds without simsimd. A single f32 sum over 100 elements
+    // loses about 1e-6; simsimd splits the sum over f32 lanes, which loses less.
     let (mut dot, mut norm1, mut norm2) = (0.0f64, 0.0f64, 0.0f64);
     for (&a, &b) in v1.iter().zip(v2.iter()) {
         let (a, b) = (a as f64, b as f64);
