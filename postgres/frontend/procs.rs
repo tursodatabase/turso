@@ -339,6 +339,7 @@ const RESOLVED_SOURCES: &[&str] = &[
     "has_schema_privilege_id",
     "pg_get_indexdef",
     "pg_get_indexdef_ext",
+    "PG_encoding_to_char",
 ];
 
 /// FIXME(pg-proc-only): Do not use this list. A function must not run by its
