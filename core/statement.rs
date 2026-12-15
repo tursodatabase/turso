@@ -826,7 +826,6 @@ impl Statement {
             self.state
                 .with_metrics(|metrics| connection.metrics.write().record_statement(metrics));
             self.busy = false;
-            self.busy_handler_state = None; // Reset busy state on completion
             self.state.query_deadline = None;
 
             // After ANALYZE completes, refresh in-memory stats so planners can use them.
@@ -875,6 +874,10 @@ impl Statement {
 
         if matches!(res, Ok(StepResult::Row)) {
             self.has_returned_row = true;
+        }
+
+        if matches!(res, Ok(StepResult::Done | StepResult::Interrupt)) || res.is_err() {
+            self.busy_handler_state = None;
         }
 
         if self.counted_as_active_root
@@ -1036,7 +1039,7 @@ impl Statement {
         let result = self
             .program
             .abort(&self.connection, &self.pager, err, &mut self.state, false);
-        self.state.execution_state = vdbe::ProgramExecutionState::Failed;
+        self.state.mark_aborted(err);
         result
     }
 

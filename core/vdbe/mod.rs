@@ -1322,7 +1322,12 @@ pub struct ProgramState {
     has_stmt_transaction: bool,
     pub n_change: AtomicI64,
     pub n_total_change: AtomicI64,
+    /// The last row ID inserted by the current run, reported once the run
+    /// completes successfully.
     pub(crate) last_insert_rowid: Option<i64>,
+    /// The error that moved the run to `Failed`, returned again by later
+    /// steps until reset.
+    terminal_error: Option<Box<LimboError>>,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
@@ -1438,6 +1443,7 @@ impl ProgramState {
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
             last_insert_rowid: None,
+            terminal_error: None,
             explain_state: RwLock::new(None),
             pending_fail_error: None,
             halt_in_progress: false,
@@ -1550,6 +1556,55 @@ impl ProgramState {
                 self.commit_state,
                 CommitState::CommittingMvcc { .. } | CommitState::CommittingAttachedMvcc { .. }
             )
+    }
+
+    /// Begin one step of the current run. A terminal outcome is repeated
+    /// without running bytecode again, so a failed or interrupted statement
+    /// stays that way until reset.
+    fn begin_step(&mut self) -> Option<ProgramStep> {
+        self.result_row = None;
+        match self.execution_state {
+            ProgramExecutionState::Init | ProgramExecutionState::Running => {
+                self.execution_state = ProgramExecutionState::Running;
+                None
+            }
+            // A pending interrupt stays set until the next instruction checks it.
+            ProgramExecutionState::Interrupting => None,
+            ProgramExecutionState::Done => Some(ProgramStep::Done),
+            ProgramExecutionState::Interrupted => Some(ProgramStep::Interrupt),
+            ProgramExecutionState::Failed => Some(ProgramStep::Error(
+                self.terminal_error.clone().unwrap_or_else(|| {
+                    Box::new(LimboError::InternalError(
+                        "failed statement has no recorded error".to_string(),
+                    ))
+                }),
+            )),
+        }
+    }
+
+    fn mark_done(&mut self) {
+        crate::native_ext::close_cursors(&mut self.cursors);
+        self.execution_state = ProgramExecutionState::Done;
+        // The metrics of a statement are read when it is done (see
+        // Statement::step), so they are synced one time here, and
+        // not for each row.
+        self.sync_step_counts();
+    }
+
+    fn mark_interrupted(&mut self) {
+        self.execution_state = ProgramExecutionState::Interrupted;
+    }
+
+    fn mark_failed(&mut self, error: Box<LimboError>) {
+        self.execution_state = ProgramExecutionState::Failed;
+        self.terminal_error = Some(error);
+    }
+
+    /// Mark a subprogram statement failed after the parent aborts it. The
+    /// statement is not reused, but a later step still repeats the failure.
+    pub(crate) fn mark_aborted(&mut self, error: Option<&LimboError>) {
+        self.execution_state = ProgramExecutionState::Failed;
+        self.terminal_error = error.cloned().map(Box::new);
     }
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
@@ -1665,6 +1720,7 @@ impl ProgramState {
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
         self.last_insert_rowid = None;
+        self.terminal_error = None;
         // reset has exclusive access, so no lock or atomic store is needed.
         if let Some(explain_state) = self.explain_state.get_mut() {
             explain_state.clear();
@@ -2664,17 +2720,19 @@ impl Program {
         if let QueryMode::Normal = query_mode {
             return self.normal_step(state, connection, pager, waker).into();
         }
-        state.execution_state = ProgramExecutionState::Running;
+        if let Some(terminal) = state.begin_step() {
+            return terminal.into();
+        }
         let result = self.explain_step_for_mode(state, connection, pager, query_mode);
         match &result {
             Ok(StepResult::Done) => {
-                state.execution_state = ProgramExecutionState::Done;
+                state.mark_done();
             }
             Ok(StepResult::Interrupt) => {
-                state.execution_state = ProgramExecutionState::Interrupted;
+                state.mark_interrupted();
             }
-            Err(_) => {
-                state.execution_state = ProgramExecutionState::Failed;
+            Err(error) => {
+                state.mark_failed(error.clone());
             }
             _ => {}
         }
@@ -2952,46 +3010,34 @@ impl Program {
         pager: &Arc<Pager>,
         waker: Option<&Waker>,
     ) -> ProgramStep {
-        // An interrupt requested between two steps stays pending until the
-        // next instruction checks it.
-        if !state.is_interrupted() {
-            state.execution_state = ProgramExecutionState::Running;
-        }
-        let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
-        let vdbe_trace = connection.get_vdbe_trace();
-        let result = if enable_tracing || vdbe_trace {
-            dispatch_loop_traced(
-                self,
-                state,
-                connection,
-                pager,
-                waker,
-                enable_tracing,
-                vdbe_trace,
-            )
-        } else {
-            dispatch_loop::<false>(self, state, connection, pager, waker, false, false)
+        let result = match state.begin_step() {
+            Some(terminal) => terminal,
+            None => {
+                let enable_tracing = tracing::enabled!(tracing::Level::TRACE);
+                let vdbe_trace = connection.get_vdbe_trace();
+                let result = if enable_tracing || vdbe_trace {
+                    dispatch_loop_traced(
+                        self,
+                        state,
+                        connection,
+                        pager,
+                        waker,
+                        enable_tracing,
+                        vdbe_trace,
+                    )
+                } else {
+                    dispatch_loop::<false>(self, state, connection, pager, waker, false, false)
+                };
+                match &result {
+                    ProgramStep::Row => {}
+                    ProgramStep::Done => state.mark_done(),
+                    ProgramStep::Interrupt => state.mark_interrupted(),
+                    ProgramStep::Error(error) => state.mark_failed(error.clone()),
+                    _ => {}
+                }
+                result
+            }
         };
-        match &result {
-            ProgramStep::Row => {}
-            ProgramStep::Done => {
-                crate::native_ext::close_cursors(&mut state.cursors);
-                state.execution_state = ProgramExecutionState::Done;
-                // The metrics of a statement are read when it is done (see
-                // Statement::step), so they are synced one time here, and
-                // not for each row.
-                state.sync_step_counts();
-            }
-            ProgramStep::Interrupt => {
-                state.last_insert_rowid = None;
-                state.execution_state = ProgramExecutionState::Interrupted;
-            }
-            ProgramStep::Error(_) => {
-                state.last_insert_rowid = None;
-                state.execution_state = ProgramExecutionState::Failed;
-            }
-            _ => {}
-        }
         if !matches!(result, ProgramStep::IO | ProgramStep::Yield) {
             state.current_time = None;
         }
@@ -3032,10 +3078,6 @@ impl Program {
             // every iteration defeats LLVM's hoisting because the opcode call
             // below is opaque to it.
             let insns = program.insns.as_slice();
-            // Invalidate the previous result row once per step call: rows are only
-            // handed out between step calls, and ResultRow returns immediately
-            // after setting a fresh one.
-            let _ = state.result_row.take();
             // The outer loop runs once per step call and is re-entered only when an
             // instruction completed its IO inline; the inner loop dispatches
             // instructions without re-inspecting the completion slot every time.

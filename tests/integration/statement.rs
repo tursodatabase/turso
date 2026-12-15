@@ -740,6 +740,56 @@ fn test_metrics_include_subprogram_writes() {
 }
 
 #[test]
+fn terminal_failure_and_interrupt_stay_sticky_until_reset() {
+    let conn = constraint_test_connection();
+    let mut stmt = conn
+        .prepare("INSERT INTO deferred_child VALUES (99) RETURNING pid")
+        .unwrap();
+    assert!(matches!(stmt.step().unwrap(), StepResult::Row));
+    assert_eq!(stmt.last_insert_rowid(), None);
+    let error = stmt.step().unwrap_err();
+    assert!(
+        error.to_string().contains("FOREIGN KEY constraint failed"),
+        "{error}"
+    );
+    assert_eq!(stmt.execution_state(), ProgramExecutionState::Failed);
+    assert_eq!(stmt.last_insert_rowid(), None);
+    let repeated = stmt.step().unwrap_err();
+    assert_eq!(repeated.to_string(), error.to_string());
+    assert_eq!(stmt.execution_state(), ProgramExecutionState::Failed);
+    assert_eq!(stmt.last_insert_rowid(), None);
+    stmt.reset().unwrap();
+
+    let mut interrupted = conn
+        .prepare("INSERT INTO parent (id, code, score) VALUES (2, 'b', 1) RETURNING id")
+        .unwrap();
+    assert!(matches!(interrupted.step().unwrap(), StepResult::Row));
+    interrupted.interrupt();
+    assert!(matches!(interrupted.step().unwrap(), StepResult::Interrupt));
+    assert_eq!(
+        interrupted.execution_state(),
+        ProgramExecutionState::Interrupted
+    );
+    assert_eq!(interrupted.last_insert_rowid(), None);
+    assert!(matches!(interrupted.step().unwrap(), StepResult::Interrupt));
+    assert_eq!(
+        interrupted.execution_state(),
+        ProgramExecutionState::Interrupted
+    );
+    assert_eq!(interrupted.last_insert_rowid(), None);
+    interrupted.reset().unwrap();
+
+    let mut inserted = conn
+        .prepare("INSERT INTO parent (id, code, score) VALUES (2, 'b', 1)")
+        .unwrap();
+    inserted.run_ignore_rows().unwrap();
+    assert_eq!(inserted.last_insert_rowid(), Some(2));
+    assert!(matches!(inserted.step().unwrap(), StepResult::Done));
+    assert_eq!(inserted.execution_state(), ProgramExecutionState::Done);
+    assert_eq!(inserted.last_insert_rowid(), Some(2));
+}
+
+#[test]
 fn normal_step_preserves_execution_state_with_and_without_tracing() {
     for trace in [false, true] {
         let io = Arc::new(turso_core::MemoryIO::new());
