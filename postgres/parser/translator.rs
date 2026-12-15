@@ -1835,20 +1835,9 @@ impl PostgreSQLTranslator {
         if !constraint.conname.is_empty() {
             return constraint.conname.clone();
         }
-        let schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
-        let name = available_object_name(
-            bare_table_name(&relation.relname),
-            columns.as_deref(),
-            label,
-            |name| {
-                let in_schema = self
-                    .constraint_name_use
-                    .as_ref()
-                    .is_some_and(|name_use| name_use(schema, &relation.relname, name).constraint);
-                Ok::<_, std::convert::Infallible>(!used_names.insert(name.to_string()) || in_schema)
-            },
-        )
-        .unwrap_or_else(|never| match never {});
+        let name = self.default_constraint_name(relation, columns.as_deref(), label, |name, _| {
+            !used_names.insert(name.to_string())
+        });
         self.chosen_constraint_names
             .borrow_mut()
             .push((constraint.location as usize, name.clone()));
@@ -1898,34 +1887,58 @@ impl PostgreSQLTranslator {
     ) -> Result<String, ParseError> {
         use pg_query::protobuf::ConstrType;
 
-        let schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
-        let table = bare_table_name(&relation.relname);
-        let name_use = |name: &str| {
-            self.constraint_name_use
-                .as_ref()
-                .map_or_else(NameUse::default, |name_use| {
-                    name_use(schema, &relation.relname, name)
-                })
-        };
         if constraint.conname.is_empty() {
             let is_index = contype == ConstrType::ConstrUnique;
-            return available_object_name(table, columns, label, |name| {
-                let name_use = name_use(name);
-                Ok(name_use.constraint || (is_index && name_use.relation))
-            });
+            return Ok(
+                self.default_constraint_name(relation, columns, label, |_, name_use| {
+                    is_index && name_use.relation
+                }),
+            );
         }
         let name = &constraint.conname;
         // PostgreSQL checks the name of a foreign key before its parent table.
         // It checks the name of a UNIQUE or CHECK constraint after the columns
         // and the expression. So for these constraints, the PostgreSQL catalog
         // checks the name when the engine adds the constraint.
-        if contype == ConstrType::ConstrForeign && name_use(name).constraint_of_table {
+        if contype == ConstrType::ConstrForeign && self.name_use(relation, name).constraint_of_table
+        {
+            let table = bare_table_name(&relation.relname);
             return Err(ParseError::sqlstate(
                 SQLSTATE_DUPLICATE_OBJECT,
                 format!("constraint \"{name}\" for relation \"{table}\" already exists"),
             ));
         }
         Ok(name.clone())
+    }
+
+    /// PostgreSQL's default name `<table>_<columns>_<label>` of a constraint
+    /// of the table `relation`, with the first number for which no constraint
+    /// of the schema has the name and `is_taken` returns false. `is_taken`
+    /// gets each name with what the schema uses the name for.
+    fn default_constraint_name(
+        &self,
+        relation: &pg_query::protobuf::RangeVar,
+        columns: Option<&str>,
+        label: &str,
+        mut is_taken: impl FnMut(&str, NameUse) -> bool,
+    ) -> String {
+        let table = bare_table_name(&relation.relname);
+        available_object_name(table, columns, label, |name| {
+            let name_use = self.name_use(relation, name);
+            Ok::<_, std::convert::Infallible>(name_use.constraint || is_taken(name, name_use))
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// What the schema of the table `relation` uses `name` for. Nothing when
+    /// the translator knows nothing about the schema.
+    fn name_use(&self, relation: &pg_query::protobuf::RangeVar, name: &str) -> NameUse {
+        let schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
+        self.constraint_name_use
+            .as_ref()
+            .map_or_else(NameUse::default, |name_use| {
+                name_use(schema, &relation.relname, name)
+            })
     }
 
     /// Translates the `OWNER TO` subcommand of `ALTER TABLE`, `ALTER VIEW`,
