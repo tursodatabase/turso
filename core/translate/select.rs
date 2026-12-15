@@ -1176,7 +1176,7 @@ fn plan_bound_select(
                     .filter(|having| !having.is_empty()),
                     None => None,
                 };
-                plan.group_by = Some(GroupBy {
+                plan.group_by = Some(Box::new(GroupBy {
                     sort_order: Vec::new(),
                     nulls_order: Vec::new(),
                     exprs,
@@ -1184,10 +1184,10 @@ fn plan_bound_select(
                     having,
                     columns_read_by_group_subqueries: Vec::new(),
                     synthesized: false,
-                });
+                }));
             } else {
                 // HAVING without GROUP BY: treat as ungrouped aggregation with filter
-                plan.group_by = Some(GroupBy {
+                plan.group_by = Some(Box::new(GroupBy {
                     sort_order: Vec::new(),
                     nulls_order: Vec::new(),
                     sort_elided: false,
@@ -1195,7 +1195,7 @@ fn plan_bound_select(
                     having: having_predicates,
                     columns_read_by_group_subqueries: Vec::new(),
                     synthesized: false,
-                });
+                }));
             }
         }
     }
@@ -1864,7 +1864,7 @@ pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
             crate::translate::expr::expr_type::ExprType::Custom { .. }
         );
         plan.result_columns[column].values_type =
-            (is_condition || is_registered || ty.is_array()).then_some(ty);
+            (is_condition || is_registered || ty.is_array()).then(|| Box::new(ty));
     }
 }
 
@@ -2649,7 +2649,13 @@ fn estimate_num_instructions_for_simple_select(select: &SelectPlan) -> usize {
         })
         .sum();
 
-    20 + table_instructions
+    // The instructions that each SELECT has: Transaction, Goto, Halt and the
+    // ResultRow of its loop. The program has its Init before the estimate.
+    // `SELECT 1` has 5 instructions.
+    let select_instructions = 4;
+
+    select_instructions
+        + table_instructions
         + group_by_instructions
         + order_by_instructions
         + condition_instructions
@@ -2747,6 +2753,9 @@ pub fn emit_simple_count(
         .aggregates
         .first()
         .expect("simple count requires exactly one aggregate");
+    // An entry of the register cache is large, and the first push to a Vec
+    // makes room for 4 entries, so make room for this one only.
+    t_ctx.resolver.expr_to_reg_cache.reserve_exact(1);
     t_ctx
         .resolver
         .cache_aggregate_reg(Cow::Owned(agg.original_expr.clone()), target_reg);

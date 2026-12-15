@@ -56,6 +56,7 @@ use crate::{
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -160,8 +161,11 @@ pub struct Resolver<'a> {
     /// internal ID.
     pub(crate) in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
     /// Context and metadata for resolving Expr::Column values that use
-    /// [TableInternalId::SELF_TABLE] as a placeholder.
-    self_table_scope: RefCell<Option<SelfTableScope>>,
+    /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
+    /// few expressions set it, for example the keys of expression indexes
+    /// and generated columns, and inline it makes each resolver 120 bytes
+    /// larger.
+    self_table_scope: RefCell<Option<Box<SelfTableScope>>>,
     /// Controls whether unresolved double-quoted identifiers fall back to string
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub dqs_dml: DoubleQuotedDml,
@@ -572,7 +576,7 @@ impl<'a> Resolver<'a> {
 
     /// Runs `f` with `SELF_TABLE` column references referring to `ctx`.
     pub(crate) fn with_self_table<T>(&self, ctx: &SelfTableContext, f: impl FnOnce() -> T) -> T {
-        let scope = SelfTableScope::new(ctx.clone());
+        let scope = Box::new(SelfTableScope::new(ctx.clone()));
         let prev = self.self_table_scope.borrow_mut().replace(scope);
         let result = f();
         *self.self_table_scope.borrow_mut() = prev;
@@ -1088,7 +1092,10 @@ pub struct HashCtx {
 /// generation process.
 pub struct TranslateCtx<'a> {
     // A typical query plan is a nested loop. Each loop has its own LoopLabels (see the definition of LoopLabels for more details)
-    pub labels_main_loop: Vec<LoopLabels>,
+    // The lists with an entry for each table of the loop keep one entry
+    // inline, because most statements read one table: then these lists
+    // allocate nothing.
+    pub(super) labels_main_loop: SmallVec<[LoopLabels; 1]>,
     // label for the instruction that jumps to the next phase of the query after the main loop
     // we don't know ahead of time what that is (GROUP BY, ORDER BY, etc.)
     pub label_main_loop_end: Option<BranchOffset>,
@@ -1110,19 +1117,20 @@ pub struct TranslateCtx<'a> {
     pub reg_offset: Option<usize>,
     // The register holding the limit+offset value, if any.
     pub reg_limit_offset_sum: Option<usize>,
-    // metadata for the group by operator
-    pub meta_group_by: Option<GroupByMetadata>,
+    // metadata for the group by operator. It is boxed because most queries
+    // have no GROUP BY, and inline it makes each context 168 bytes larger.
+    pub(super) meta_group_by: Option<Box<GroupByMetadata>>,
     // metadata for the order by operator
     pub meta_sort: Option<SortMetadata>,
     /// Match state for each JOIN that keeps unmatched left rows.
     ///
     /// Left-row and right-row match state are separate because a FULL JOIN needs both.
     /// This matches SQLite's `WhereLevel.iLeftJoin` and `WhereLevel.pRJ` fields.
-    pub meta_left_joins: Vec<Option<LeftJoinMetadata>>,
+    pub(super) meta_left_joins: SmallVec<[Option<LeftJoinMetadata>; 1]>,
     /// Match state for each JOIN that keeps unmatched right rows.
-    pub meta_right_joins: Vec<Option<RightJoinMetadata>>,
+    pub(super) meta_right_joins: SmallVec<[Option<RightJoinMetadata>; 1]>,
     /// mapping between table loop index and associated metadata (for semi/anti joins)
-    pub meta_semi_anti_joins: Vec<Option<SemiAntiJoinMetadata>>,
+    pub(super) meta_semi_anti_joins: SmallVec<[Option<SemiAntiJoinMetadata>; 1]>,
     pub resolver: Resolver<'a>,
     /// Hash table contexts for hash joins, keyed by build table index.
     pub hash_table_contexts: HashMap<usize, HashCtx>,
@@ -1153,7 +1161,7 @@ pub struct TranslateCtx<'a> {
     /// and each `TranslateCtx` that a statement makes would hold its 392 bytes.
     pub meta_window: Option<Box<WindowMetadata<'a>>>,
     /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
-    pub meta_in_seeks: Vec<Option<InSeekMetadata>>,
+    pub(super) meta_in_seeks: SmallVec<[Option<InSeekMetadata>; 1]>,
     pub unsafe_testing: bool,
 }
 

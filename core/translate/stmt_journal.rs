@@ -29,7 +29,7 @@ use crate::ast::{ResolveType, TriggerEvent};
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::Resolver;
 use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan};
-use crate::translate::trigger_exec::has_triggers_including_temp;
+use crate::translate::trigger_exec::{has_triggers_including_temp, UpdatedColumns};
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
 
@@ -259,16 +259,11 @@ pub(crate) fn set_update_stmt_journal_flags(
         .iter()
         .map(|set_clause| set_clause.column_index)
         .try_collect()?;
-    let updated_col_names: Vec<_> = plan
-        .set_clauses
-        .iter()
-        .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-        .try_collect()?;
     let has_triggers = has_triggers_including_temp(
         resolver,
         namespace,
         TriggerEvent::Update,
-        Some(&updated_col_names),
+        Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
         &btree_table,
         connection,
     );

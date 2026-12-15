@@ -48,7 +48,7 @@ use crate::{
             NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
             SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
-        trigger_exec::has_triggers_including_temp,
+        trigger_exec::{has_triggers_including_temp, UpdatedColumns},
     },
     types::SeekOp,
     util::{
@@ -589,7 +589,7 @@ fn collect_index_method_candidates(
     available_indexes: &AvailableIndexes,
     where_clause: &[WhereTerm],
     order_by: &[(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)],
-    group_by: &Option<GroupBy>,
+    group_by: &Option<Box<GroupBy>>,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
     base_table_rows: &[RowCountEstimate],
@@ -1735,11 +1735,13 @@ fn optimize_update_plan(
         &mut None,
         1.0,
     )?;
-    plan.target_table = target_tables
-        .joined_tables()
-        .first()
-        .expect("UPDATE must optimize exactly one target table")
-        .clone();
+    let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
+    // The plan takes the optimized table back. `target_tables` has no
+    // other use, so the table moves and is not copied.
+    plan.target_table = std::mem::take(target_tables.joined_tables_mut())
+        .into_iter()
+        .next()
+        .expect("UPDATE must optimize exactly one target table");
 
     if let Some(reason) = update_write_set_reason(plan, resolver, connection)? {
         plan.safety.require(reason);
@@ -1748,8 +1750,6 @@ fn optimize_update_plan(
     if !plan.safety.requires_stable_write_set() {
         return Ok(());
     }
-
-    let join_order = optimize_result.unwrap_or_else(|| default_join_order(&target_tables));
 
     build_update_write_set_plan(program, plan)?;
     plan.write_set_plan
@@ -1797,16 +1797,11 @@ fn update_write_set_reason(
             .iter()
             .map(|set_clause| set_clause.column_index)
             .try_collect()?;
-        let updated_col_names: Vec<_> = plan
-            .set_clauses
-            .iter()
-            .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-            .try_collect()?;
         if has_triggers_including_temp(
             resolver,
             table_ref.namespace,
             TriggerEvent::Update,
-            Some(&updated_col_names),
+            Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
             btree_table,
             connection,
         ) {
@@ -2196,7 +2191,7 @@ fn optimize_table_access_with_custom_modules(
     subqueries: &[NonFromClauseSubquery],
     where_query: &mut [WhereTerm],
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     limit: &mut Option<Box<Expr>>,
     offset: &mut Option<Box<Expr>>,
     rows_pass_through: bool,
@@ -2766,7 +2761,7 @@ fn optimize_table_access(
     available_indexes: &AvailableIndexes,
     where_clause: &mut Vec<WhereTerm>,
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     simple_aggregate: Option<&SimpleAggregate>,
     subqueries: &[NonFromClauseSubquery],
     limit: &mut Option<Box<Expr>>,
@@ -2816,7 +2811,7 @@ fn find_table_access_plan(
     available_indexes: &AvailableIndexes,
     where_clause: &mut Vec<WhereTerm>,
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     simple_aggregate: Option<&SimpleAggregate>,
     subqueries: &[NonFromClauseSubquery],
     limit: &mut Option<Box<Expr>>,
@@ -2943,7 +2938,7 @@ fn find_table_access_plan(
             table_references,
             result_columns,
             order_by.as_slice(),
-            group_by.as_ref(),
+            group_by.as_deref(),
             where_clause,
             available_indexes,
         )?;
@@ -3008,7 +3003,12 @@ fn find_table_access_plan(
     };
     let maybe_order_target = match simple_aggregate_target {
         Some(target) => Some(target),
-        None => compute_order_target(order_by, group_by.as_mut(), table_references, resolver)?,
+        None => compute_order_target(
+            order_by,
+            group_by.as_deref_mut(),
+            table_references,
+            resolver,
+        )?,
     };
 
     add_implied_column_equalities(where_clause, table_references, resolver)?;
@@ -3465,7 +3465,7 @@ fn apply_table_access_plan(
     table_references: &mut TableReferences,
     where_clause: &mut [WhereTerm],
     order_by: &mut Vec<(Box<ast::Expr>, SortOrder, Option<crate::ast::NullsOrder>)>,
-    group_by: &mut Option<GroupBy>,
+    group_by: &mut Option<Box<GroupBy>>,
     plan: TableAccessPlan,
 ) -> Result<Vec<JoinOrderMember>> {
     let TableAccessPlan {
@@ -3606,21 +3606,25 @@ fn apply_table_access_plan(
         .filter(|table_idx| !hash_join_probe_tables.get(*table_idx))
         .try_collect()?;
 
-    let best_join_order: Vec<JoinOrderMember> = best_table_numbers
-        .iter()
-        .filter(|table_number| {
-            !hash_join_build_tables.get(**table_number)
-                || hash_join_probe_tables.get(**table_number)
-        })
-        .map(|&table_number| JoinOrderMember {
-            table_id: table_references.joined_tables_mut()[table_number].internal_id,
-            original_idx: table_number,
-            is_outer: table_references.joined_tables_mut()[table_number]
-                .join_info
-                .as_ref()
-                .is_some_and(|join_info| join_info.is_outer()),
-        })
-        .collect();
+    // A collect of a filter does not know the number of tables, so its list
+    // starts with room for 4 entries, also for one table.
+    let mut best_join_order: Vec<JoinOrderMember> = Vec::with_capacity(best_table_numbers.len());
+    best_join_order.extend(
+        best_table_numbers
+            .iter()
+            .filter(|table_number| {
+                !hash_join_build_tables.get(**table_number)
+                    || hash_join_probe_tables.get(**table_number)
+            })
+            .map(|&table_number| JoinOrderMember {
+                table_id: table_references.joined_tables_mut()[table_number].internal_id,
+                original_idx: table_number,
+                is_outer: table_references.joined_tables_mut()[table_number]
+                    .join_info
+                    .as_ref()
+                    .is_some_and(|join_info| join_info.is_outer()),
+            }),
+    );
 
     // Mutate the Operations in `joined_tables` to use the selected access methods.
     // We iterate over ALL tables (including hash join build tables) to set their operations,
@@ -3773,7 +3777,7 @@ fn apply_table_access_plan(
                 table_references.joined_tables_mut()[table_idx].op =
                     Operation::Search(Search::Seek {
                         index: Some(index.clone()),
-                        seek_def,
+                        seek_def: Box::new(seek_def),
                     });
             }
             AccessMethodParams::HashJoin {
@@ -4040,14 +4044,14 @@ fn btree_search_operation(
     if index.is_some() {
         return Ok(Operation::Search(Search::Seek {
             index,
-            seek_def: build_seek_def_from_constraints(
+            seek_def: Box::new(build_seek_def_from_constraints(
                 constraints,
                 constraint_refs,
                 iter_dir,
                 where_clause,
                 Some(table_references),
                 Some(resolver),
-            )?,
+            )?),
         }));
     }
     turso_assert_eq!(
@@ -4065,14 +4069,14 @@ fn btree_search_operation(
     }
     Ok(Operation::Search(Search::Seek {
         index: None,
-        seek_def: build_seek_def_from_constraints(
+        seek_def: Box::new(build_seek_def_from_constraints(
             constraints,
             constraint_refs,
             iter_dir,
             where_clause,
             Some(table_references),
             Some(resolver),
-        )?,
+        )?),
     }))
 }
 
