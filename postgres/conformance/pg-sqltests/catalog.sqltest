@@ -3516,3 +3516,18 @@ test unique-name-passes-to-the-primary-key {
 expect {
     uq
 }
+
+# A CHECK of a domain belongs to the domain. A table with a column of the
+# domain has no constraint for it, also when a constraint of the table has
+# the same name.
+test pg-constraint-has-no-row-of-a-table-for-the-check-of-a-domain {
+    CREATE DOMAIN dc_small AS int CONSTRAINT dc_limit CHECK (VALUE < 10);
+    CREATE TABLE dc_u (a dc_small, b int, CONSTRAINT dc_limit CHECK (a > b));
+    ALTER TABLE dc_u ADD COLUMN c dc_small;
+    SELECT conname, contype FROM pg_constraint WHERE conrelid = 'dc_u'::regclass;
+    SELECT relchecks FROM pg_class WHERE relname = 'dc_u';
+}
+expect {
+    dc_limit|c
+    1
+}
