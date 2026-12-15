@@ -14,35 +14,35 @@ macro "inv_tac" : tactic =>
     simp only [set_tx, set_clock, set_lock, set_excl, set_lastCommitted] at * <;>
     (try split_ifs at *) <;> subst_vars <;> grind -ext [prepd, Pc.early]))
 
-theorem inv_begin {txIds : List U64} {s : Sys} {x next : U64} (h : Inv txIds s)
-    (hx : x ∈ txIds) (hx0 : x ≠ NX) (hpc : (s.tx x).pc = .notStarted) (hl : s.lock = none)
+theorem inv_begin {s : Sys} {x next : U64} (h : Inv s)
+    (hx0 : x ≠ NX) (hpc : (s.tx x).pc = .notStarted) (hl : s.lock = none)
     (hn : s.clock.val + 1 = next.val) :
-    Inv txIds { s.set x { pc := .active, begin := s.clock } with clock := next } := by
+    Inv { s.set x { pc := .active, begin := s.clock } with clock := next } := by
   cases h
   inv_tac
 
-theorem inv_write {txIds : List U64} {s : Sys} {x : U64} (h : Inv txIds s)
+theorem inv_write {s : Sys} {x : U64} (h : Inv s)
     (hpc : (s.tx x).pc = .active ∨ (s.tx x).pc = .holding) :
-    Inv txIds (s.set x { s.tx x with ws := true }) := by
+    Inv (s.set x { s.tx x with ws := true }) := by
   cases h
   inv_tac
 
-theorem inv_cas {txIds : List U64} {s : Sys} {x next : U64} (h : Inv txIds s)
+theorem inv_cas {s : Sys} {x next : U64} (h : Inv s)
     (hpc : (s.tx x).pc = .active) (he : s.excl = NX) (hl : s.lock = none)
     (hn : s.clock.val + 1 = next.val) :
-    Inv txIds { s.set x { s.tx x with pc := .acqScan 0 } with clock := next, excl := x } := by
+    Inv { s.set x { s.tx x with pc := .acqScan 0 } with clock := next, excl := x } := by
   cases h
   inv_tac
 
-theorem inv_casFail {txIds : List U64} {s : Sys} {next : U64} (h : Inv txIds s)
-    (hn : s.clock.val + 1 = next.val) : Inv txIds { s with clock := next } := by
+theorem inv_casFail {s : Sys} {next : U64} (h : Inv s)
+    (hn : s.clock.val + 1 = next.val) : Inv { s with clock := next } := by
   cases h
   inv_tac
 
 /-- The scan, the check or `begin_exclusive_tx` gives up `exclusive_tx`. -/
-theorem inv_drop {txIds : List U64} {s : Sys} {x : U64} (h : Inv txIds s)
+theorem inv_drop {s : Sys} {x : U64} (h : Inv s)
     (hpc : (∃ r, (s.tx x).pc = .acqScan r) ∨ (s.tx x).pc = .holding) :
-    Inv txIds { s.set x { s.tx x with pc := .active } with excl := NX } := by
+    Inv { s.set x { s.tx x with pc := .active } with excl := NX } := by
   have hst : (s.tx x).st = .Active :=
     h.early x (by rcases hpc with ⟨r, hr⟩ | hr <;> simp [hr, Pc.early])
   have hx : s.excl = x := by
@@ -55,12 +55,12 @@ theorem inv_drop {txIds : List U64} {s : Sys} {x : U64} (h : Inv txIds s)
   cases h
   inv_tac
 
-theorem inv_scanKeep {txIds : List U64} {s : Sys} {x y : U64} {next : Nat} {b : Bool}
-    (h : Inv txIds s) (hpc : (s.tx x).pc = .acqScan next) (hny : next ≤ y.val)
-    (hskip : ∀ e ∈ txIds, next ≤ e.val → e.val < y.val → ¬s.inMap e)
+theorem inv_scanKeep {s : Sys} {x y : U64} {next : Nat} {b : Bool}
+    (h : Inv s) (hpc : (s.tx x).pc = .acqScan next) (hny : next ≤ y.val)
+    (hskip : ∀ e : U64, next ≤ e.val → e.val < y.val → ¬s.inMap e)
     (hb : mvcc.blocks_acquire x (some (s.tx x).begin) y (s.tx y).st = ok b)
     (hnb : ¬(s.inMap y ∧ b = true)) :
-    Inv txIds (s.set x { s.tx x with pc := .acqScan (y.val + 1) }) := by
+    Inv (s.set x { s.tx x with pc := .acqScan (y.val + 1) }) := by
   have hx0 : (s.tx x).pc ≠ .notStarted := by simp [hpc]
   have hscan : ∀ z t, z ≠ x → (s.tx z).ws = true → prepd (s.tx z).st t →
       y.val + 1 ≤ z.val ∨ t.val < (s.tx x).begin.val ∨
@@ -85,56 +85,56 @@ theorem inv_scanKeep {txIds : List U64} {s : Sys} {x y : U64} {next : Nat} {b : 
       · have hv : z.val ≠ y.val := fun e => hzy (UScalar.eq_of_val_eq e)
         by_cases hlt : y.val < z.val
         · left; omega
-        · have hm := hskip z ((prepd_started h hp).2) h1 (by omega)
+        · have hm := hskip z h1 (by omega)
           exact Or.inr (hrem hm)
     · exact Or.inr (Or.inl h1)
     · exact Or.inr (Or.inr h1)
   cases h
   inv_tac
 
-theorem inv_checkHold {txIds : List U64} {s : Sys} {x : U64} {next : Nat} (h : Inv txIds s)
-    (hpc : (s.tx x).pc = .acqScan next) (hall : ∀ e ∈ txIds, next ≤ e.val → ¬s.inMap e)
+theorem inv_checkHold {s : Sys} {x : U64} {next : Nat} (h : Inv s)
+    (hpc : (s.tx x).pc = .acqScan next) (hall : ∀ e : U64, next ≤ e.val → ¬s.inMap e)
     (hb : ¬(s.tx x).begin.val < s.lastCommitted.val) :
-    Inv txIds (s.set x { s.tx x with pc := .holding }) := by
+    Inv (s.set x { s.tx x with pc := .holding }) := by
   have hx0 : (s.tx x).pc ≠ .notStarted := by simp [hpc]
   have hheld : ∀ z t, z ≠ x → (s.tx z).ws = true → prepd (s.tx z).st t →
       t.val < (s.tx x).begin.val := by
     intro z t hzx hw hp
     have hd := h.distinct z t x hp hx0
     rcases h.scan x next hpc z t hzx hw hp with h1 | h1 | h1
-    · have hm := hall z ((prepd_started h hp).2) h1
+    · have hm := hall z h1
       have := notInMap_prepd h hm hw hp; omega
     · exact h1
     · exact absurd h1 hb
   cases h
   inv_tac
 
-theorem inv_prepCheck {txIds : List U64} {s : Sys} {x next : U64} {c : Bool} (h : Inv txIds s)
+theorem inv_prepCheck {s : Sys} {x next : U64} {c : Bool} (h : Inv s)
     (hpc : (s.tx x).pc = .active ∨ (s.tx x).pc = .holding) (hl : s.lock = none)
     (hn : s.clock.val + 1 = next.val)
     (hc : c = true ↔ s.excl ≠ x ∧ s.excl ≠ NX) :
-    Inv txIds { s.set x { s.tx x with pc := .prepared c s.clock }
+    Inv { s.set x { s.tx x with pc := .prepared c s.clock }
       with clock := next, lock := some x } := by
   cases h
   inv_tac
 
-theorem inv_prepAbort {txIds : List U64} {s : Sys} {x ts : U64} {c : Bool} (h : Inv txIds s)
+theorem inv_prepAbort {s : Sys} {x ts : U64} {c : Bool} (h : Inv s)
     (hpc : (s.tx x).pc = .prepared c ts) :
-    Inv txIds { s.set x { s.tx x with pc := .releasing, st := .Aborted } with lock := none } := by
+    Inv { s.set x { s.tx x with pc := .releasing, st := .Aborted } with lock := none } := by
   cases h
   inv_tac
 
-theorem inv_prepStore {txIds : List U64} {s : Sys} {x ts : U64} {c : Bool} (h : Inv txIds s)
+theorem inv_prepStore {s : Sys} {x ts : U64} {c : Bool} (h : Inv s)
     (hpc : (s.tx x).pc = .prepared c ts) (hc : ¬(c = true ∧ (s.tx x).ws = true)) :
-    Inv txIds { s.set x { s.tx x with pc := .committing ts, st := .Preparing ts }
+    Inv { s.set x { s.tx x with pc := .committing ts, st := .Preparing ts }
       with lock := none } := by
   cases h
   inv_tac
 
 set_option maxHeartbeats 1000000 in
-theorem inv_commit {txIds : List U64} {s : Sys} {x ts : U64} {publishes : Bool} (h : Inv txIds s)
+theorem inv_commit {s : Sys} {x ts : U64} {publishes : Bool} (h : Inv s)
     (hpc : (s.tx x).pc = .committing ts) (hp : (s.tx x).ws = true → publishes = true) :
-    Inv txIds (s.set x { s.tx x with
+    Inv (s.set x { s.tx x with
       pc := if publishes then .publishing ts else .releasing, st := .Committed ts }) := by
   have hp : prepd (s.tx x).st ts := Or.inl (h.committingSt x ts hpc)
   have a1 := h.prepdClock x ts hp
@@ -147,35 +147,35 @@ theorem inv_commit {txIds : List U64} {s : Sys} {x ts : U64} {publishes : Bool} 
   cases publishes <;> simp only [Bool.false_eq_true, ite_true, ite_false] <;>
   inv_tac
 
-theorem inv_abortPrepared {txIds : List U64} {s : Sys} {x ts : U64} (h : Inv txIds s)
+theorem inv_abortPrepared {s : Sys} {x ts : U64} (h : Inv s)
     (hpc : (s.tx x).pc = .committing ts) :
-    Inv txIds (s.set x { s.tx x with pc := .releasing, st := .Aborted }) := by
+    Inv (s.set x { s.tx x with pc := .releasing, st := .Aborted }) := by
   cases h
   inv_tac
 
-theorem inv_publish {txIds : List U64} {s : Sys} {x ts : U64} (h : Inv txIds s)
+theorem inv_publish {s : Sys} {x ts : U64} (h : Inv s)
     (hpc : (s.tx x).pc = .publishing ts) :
-    Inv txIds { s.set x { s.tx x with pc := .releasing } with
+    Inv { s.set x { s.tx x with pc := .releasing } with
       lastCommitted := if s.lastCommitted < ts then ts else s.lastCommitted } := by
   cases h
   inv_tac
 
-theorem inv_release {txIds : List U64} {s : Sys} {x : U64} (h : Inv txIds s)
+theorem inv_release {s : Sys} {x : U64} (h : Inv s)
     (hpc : (s.tx x).pc = .releasing) :
-    Inv txIds { s.set x { s.tx x with pc := .finished } with
+    Inv { s.set x { s.tx x with pc := .finished } with
       excl := if s.excl = x then NX else s.excl } := by
   cases h
   inv_tac
 
-theorem inv_rollback {txIds : List U64} {s : Sys} {x : U64} (h : Inv txIds s)
+theorem inv_rollback {s : Sys} {x : U64} (h : Inv s)
     (hpc : (s.tx x).pc = .active ∨ (s.tx x).pc = .holding) :
-    Inv txIds (s.set x { s.tx x with pc := .releasing, st := .Aborted }) := by
+    Inv (s.set x { s.tx x with pc := .releasing, st := .Aborted }) := by
   cases h
   inv_tac
 
-theorem inv_remove {txIds : List U64} {s : Sys} {x : U64} (h : Inv txIds s)
+theorem inv_remove {s : Sys} {x : U64} (h : Inv s)
     (hpc : (s.tx x).pc = .finished) :
-    Inv txIds (s.set x { s.tx x with pc := .removed }) := by
+    Inv (s.set x { s.tx x with pc := .removed }) := by
   cases h
   inv_tac
 

@@ -14,9 +14,8 @@ open Aeneas Aeneas.Std turso_protocols TursoProtocols.MvccExcl TursoProtocols.Mv
 or releases `exclusive_tx`, each commit with writes of another transaction `y`
 at step `k` has a commit timestamp `ey` below the begin timestamp of `x`. The
 commit can be before or after the `Ok`. Thus no other writer commits after the
-begin of `x` while `x` has exclusive access. This holds over each run of the
-transactions `txIds`. -/
-property exclusive_alone (txIds : List U64) (run : Run txIds) (x y ey : U64) (i k : Nat)
+begin of `x` while `x` has exclusive access. This holds over each run. -/
+property exclusive_alone (run : Run) (x y ey : U64) (i k : Nat)
   requires
     i < run.len
     run.txId i = x
@@ -35,7 +34,7 @@ property exclusive_alone (txIds : List U64) (run : Run txIds) (x y ey : U64) (i 
 commits, and then `acquire_exclusive_tx` of 1 returns `Ok`. -/
 property nonvacuous_exclusive
   ensures
-    ∃ (run : Run [1#u64, 2#u64]) (i k : Nat) (ey : U64),
+    ∃ (run : Run) (i k : Nat) (ey : U64),
       i < run.len ∧ run.txId i = 1#u64 ∧ run.reply i = some .Ok ∧
       k < run.len ∧ run.txId k = 2#u64 ∧ run.event k = .Commit ∧
       ((run.state (k + 1)).tx 2#u64).state = .Committed ey ∧

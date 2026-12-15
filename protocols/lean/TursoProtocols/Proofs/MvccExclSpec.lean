@@ -71,51 +71,51 @@ def Sys.set (s : Sys) (x : U64) (t : Tx) : Sys :=
   { s with tx := Function.update s.tx x t }
 
 /-- One step of the transaction `x`. -/
-inductive Step (txIds : List U64) : Sys → Sys → Prop where
+inductive Step : Sys → Sys → Prop where
   /-- `begin_tx` takes the begin timestamp under the clock lock and inserts the
   transaction in the map. Transaction IDs start at 1. -/
   | begin (s : Sys) (x next : U64) :
-      x ∈ txIds → x ≠ mvcc.NO_EXCLUSIVE_TX → (s.tx x).pc = .notStarted →
+      x ≠ mvcc.NO_EXCLUSIVE_TX → (s.tx x).pc = .notStarted →
       s.lock = none → s.clock.val + 1 = next.val →
-      Step txIds s
+      Step s
         ({ s.set x { pc := .active, begin := s.clock } with clock := next })
   /-- The transaction writes a row. -/
   | write (s : Sys) (x : U64) :
       (s.tx x).pc = .active ∨ (s.tx x).pc = .holding →
-      Step txIds s (s.set x { s.tx x with ws := true })
+      Step s (s.set x { s.tx x with ws := true })
   /-- `acquire_exclusive_tx`: the CAS of `exclusive_tx` from no holder to `x`
   succeeds. It runs in `get_timestamp`, which takes the lock and moves the
   clock. -/
   | cas (s : Sys) (x next v : U64) :
       (s.tx x).pc = .active → mvcc.acquire s.excl x = ok (some v) →
       s.lock = none → s.clock.val + 1 = next.val →
-      Step txIds s
+      Step s
         { s.set x { s.tx x with pc := .acqScan 0 } with clock := next, excl := v }
   /-- The CAS fails because another transaction holds `exclusive_tx`: the
   acquire gives `Busy`. It still moves the clock. -/
   | casFail (s : Sys) (x next : U64) :
       (s.tx x).pc = .active → mvcc.acquire s.excl x = ok none →
       s.lock = none → s.clock.val + 1 = next.val →
-      Step txIds s { s with clock := next }
+      Step s { s with clock := next }
   /-- One entry `y` of the scan after the CAS. The scan does not skip an entry
   of the map. When `y` is in the map and `blocks_acquire` says that it stops
   the acquire, the acquire releases `exclusive_tx` and gives `Busy`. -/
   | scan (s : Sys) (x y : U64) (next : Nat) (b : Bool) (r : Option U64) :
       (s.tx x).pc = .acqScan next → next ≤ y.val →
-      (∀ e ∈ txIds, next ≤ e.val → e.val < y.val → ¬s.inMap e) →
+      (∀ e : U64, next ≤ e.val → e.val < y.val → ¬s.inMap e) →
       mvcc.blocks_acquire x (some (s.tx x).begin) y (s.tx y).st = ok b →
       mvcc.release s.excl x = ok r →
-      Step txIds s
+      Step s
         (if s.inMap y ∧ b = true then
           { s.set x { s.tx x with pc := .active } with excl := r.getD s.excl }
         else s.set x { s.tx x with pc := .acqScan (y.val + 1) })
   /-- The check of `last_committed_tx_ts` after the scan. The map has no entry
   that the scan did not read. -/
   | check (s : Sys) (x : U64) (next : Nat) (b : Bool) (r : Option U64) :
-      (s.tx x).pc = .acqScan next → (∀ e ∈ txIds, next ≤ e.val → ¬s.inMap e) →
+      (s.tx x).pc = .acqScan next → (∀ e : U64, next ≤ e.val → ¬s.inMap e) →
       mvcc.committed_since_begin (s.tx x).begin s.lastCommitted = ok b →
       mvcc.release s.excl x = ok r →
-      Step txIds s
+      Step s
         (if b then
           { s.set x { s.tx x with pc := .active } with excl := r.getD s.excl }
         else s.set x { s.tx x with pc := .holding })
@@ -123,7 +123,7 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
   commit lock: it releases `exclusive_tx` and gives `Busy`. -/
   | giveUp (s : Sys) (x : U64) (r : Option U64) :
       (s.tx x).pc = .holding → mvcc.release s.excl x = ok r →
-      Step txIds s
+      Step s
         { s.set x { s.tx x with pc := .active } with excl := r.getD s.excl }
   /-- The commit prepare takes the commit timestamp and the clock lock, and
   checks `commit_conflict`. -/
@@ -131,7 +131,7 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
       (s.tx x).pc = .active ∨ (s.tx x).pc = .holding →
       s.lock = none → s.clock.val + 1 = next.val →
       mvcc.commit_conflict s.excl x = ok c →
-      Step txIds s
+      Step s
         { s.set x { s.tx x with pc := .prepared c s.clock }
           with clock := next, lock := some x }
   /-- The end of the closure of the commit prepare stores the state that
@@ -142,7 +142,7 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
       (r : Option mvcc.TransactionState) :
       (s.tx x).pc = .prepared c ts →
       mvcc.prepare_state c schema (!(s.tx x).ws) ts = ok r →
-      Step txIds s
+      Step s
         (match r with
         | some st => { s.set x { s.tx x with pc := .committing ts, st := st } with lock := none }
         | none => { s.set x { s.tx x with pc := .releasing, st := .Aborted } with lock := none })
@@ -150,38 +150,38 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
   `last_committed_tx_ts`; a read-only one can skip it. -/
   | commit (s : Sys) (x ts : U64) (publishes : Bool) :
       (s.tx x).pc = .committing ts → ((s.tx x).ws = true → publishes = true) →
-      Step txIds s
+      Step s
         (s.set x { s.tx x with
           pc := if publishes then .publishing ts else .releasing, st := .Committed ts })
   /-- A commit dependency aborted after `Preparing`: the transaction aborts. -/
   | abortPrepared (s : Sys) (x ts : U64) :
       (s.tx x).pc = .committing ts →
-      Step txIds s (s.set x { s.tx x with pc := .releasing, st := .Aborted })
+      Step s (s.set x { s.tx x with pc := .releasing, st := .Aborted })
   /-- `publish_committed_tx` raises `last_committed_tx_ts` with `publish`. -/
   | publish (s : Sys) (x ts : U64) (r : Option U64) :
       (s.tx x).pc = .publishing ts → mvcc.publish s.lastCommitted ts = ok r →
-      Step txIds s
+      Step s
         { s.set x { s.tx x with pc := .releasing } with lastCommitted := r.getD s.lastCommitted }
   /-- The end of a commit or of a rollback releases `exclusive_tx` when `x`
   holds it. `release` gives no new value when `x` does not hold it. -/
   | release (s : Sys) (x : U64) (r : Option U64) :
       (s.tx x).pc = .releasing → mvcc.release s.excl x = ok r →
-      Step txIds s
+      Step s
         { s.set x { s.tx x with pc := .finished } with excl := r.getD s.excl }
   /-- `rollback_tx` stores `Aborted`. -/
   | rollback (s : Sys) (x : U64) :
       (s.tx x).pc = .active ∨ (s.tx x).pc = .holding →
-      Step txIds s (s.set x { s.tx x with pc := .releasing, st := .Aborted })
+      Step s (s.set x { s.tx x with pc := .releasing, st := .Aborted })
   /-- `finish_committed_tx` and the end of `rollback_tx` remove the
   transaction from the map. -/
   | remove (s : Sys) (x : U64) :
       (s.tx x).pc = .finished →
-      Step txIds s (s.set x { s.tx x with pc := .removed })
+      Step s (s.set x { s.tx x with pc := .removed })
 
 /-- The states that the steps reach from `init`. -/
-inductive Reach (txIds : List U64) : Sys → Prop where
-  | init : Reach txIds init
-  | step (s s' : Sys) : Reach txIds s → Step txIds s s' →
-      Reach txIds s'
+inductive Reach : Sys → Prop where
+  | init : Reach init
+  | step (s s' : Sys) : Reach s → Step s s' →
+      Reach s'
 
 end TursoProtocols.MvccExclSpec

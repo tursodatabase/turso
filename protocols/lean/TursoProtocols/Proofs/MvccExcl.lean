@@ -5,10 +5,10 @@ import TursoProtocols.Proofs.MvccExclSteps
 namespace TursoProtocols.MvccExclProofs
 open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExclSpec
 
-theorem step_inv {txIds : List U64} {s s' : Sys} (h : Inv txIds s) (hs : Step txIds s s') :
-    Inv txIds s' := by
+theorem step_inv {s s' : Sys} (h : Inv s) (hs : Step s s') :
+    Inv s' := by
   cases hs with
-  | begin x next hx hx0 hpc hl hn => exact inv_begin h hx hx0 hpc hl hn
+  | begin x next hx0 hpc hl hn => exact inv_begin h hx0 hpc hl hn
   | write x hpc => exact inv_write h hpc
   | cas x next v hpc hv hl hn =>
     rw [acquire_ok] at hv
@@ -62,20 +62,20 @@ theorem step_inv {txIds : List U64} {s s' : Sys} (h : Inv txIds s) (hs : Step tx
   | rollback x hpc => exact inv_rollback h hpc
   | remove x hpc => exact inv_remove h hpc
 
-theorem reach_inv {txIds : List U64} {s : Sys} (h : Reach txIds s) : Inv txIds s := by
+theorem reach_inv {s : Sys} (h : Reach s) : Inv s := by
   induction h with
-  | init => exact inv_init txIds
+  | init => exact inv_init
   | step _ _ _ hs ih => exact step_inv ih hs
 
 /-- A transaction in `holding` holds `exclusive_tx`. -/
-theorem spec_holding {txIds : List U64} {s : Sys} {x : U64} (hr : Reach txIds s)
+theorem spec_holding {s : Sys} {x : U64} (hr : Reach s)
     (hh : (s.tx x).pc = .holding) :
     s.excl = x ∧ x ≠ mvcc.NO_EXCLUSIVE_TX ∧ ∀ r, (s.tx x).pc ≠ .acqScan r := by
   have hi := reach_inv hr
-  exact ⟨hi.holderHold x hh, (hi.started x (by simp [hh])).2, by simp [hh]⟩
+  exact ⟨hi.holderHold x hh, hi.started x (by simp [hh]), by simp [hh]⟩
 
 /-- `exclusive_alone` on the spec. -/
-theorem spec_alone {txIds : List U64} {s : Sys} {x y ey : U64} (hr : Reach txIds s)
+theorem spec_alone {s : Sys} {x y ey : U64} (hr : Reach s)
     (hxy : x ≠ y) (hx0 : x ≠ mvcc.NO_EXCLUSIVE_TX) (hep : s.excl = x)
     (hscan : ∀ r, (s.tx x).pc ≠ .acqScan r)
     (hy : (s.tx y).st = .Committed ey) (hw : (s.tx y).ws = true) : ey < (s.tx x).begin := by
@@ -94,13 +94,13 @@ def Pc.held : Pc → Bool
 
 /-- A step keeps `x` as the holder of `exclusive_tx` and keeps its begin
 timestamp, unless `x` gives up or releases `exclusive_tx`. -/
-theorem held_step {txIds : List U64} {s s' : Sys} {x : U64} (hs : Step txIds s s')
+theorem held_step {s s' : Sys} {x : U64} (hs : Step s s')
     (hex : s.excl = x) (hx0 : x ≠ mvcc.NO_EXCLUSIVE_TX) (hp : Pc.held (s.tx x).pc = true) :
     (s'.excl = x ∧ Pc.held (s'.tx x).pc = true ∧ (s'.tx x).begin = (s.tx x).begin) ∨
       ((s.tx x).pc = .holding ∧ (s'.tx x).pc = .active) ∨
       ((s.tx x).pc = .releasing ∧ (s'.tx x).pc = .finished) := by
   cases hs with
-  | begin z next _ _ hpc _ _ =>
+  | begin z next _ hpc _ _ =>
     by_cases hz : x = z
     · subst hz; simp [hpc, Pc.held] at hp
     · simp [hz, hex, hp]
@@ -152,8 +152,8 @@ theorem held_step {txIds : List U64} {s s' : Sys} {x : U64} (hs : Step txIds s s
     · simp [hz, hex, hp]
 
 /-- A step keeps the commit of a transaction with writes. -/
-theorem committed_step {txIds : List U64} {s s' : Sys} {y ey : U64} (h : Inv txIds s)
-    (hs : Step txIds s s') (hy : (s.tx y).st = .Committed ey) (hw : (s.tx y).ws = true) :
+theorem committed_step {s s' : Sys} {y ey : U64} (h : Inv s)
+    (hs : Step s s') (hy : (s.tx y).st = .Committed ey) (hw : (s.tx y).ws = true) :
     (s'.tx y).st = .Committed ey ∧ (s'.tx y).ws = true := by
   have hearly : Pc.early (s.tx y).pc = false := by
     cases he : Pc.early (s.tx y).pc
@@ -162,7 +162,7 @@ theorem committed_step {txIds : List U64} {s s' : Sys} {y ey : U64} (h : Inv txI
   have hcm : ∀ ts, (s.tx y).pc ≠ .committing ts := fun ts hc => by
     have := h.committingSt y ts hc; simp_all
   cases hs with
-  | begin z next _ _ hpc _ _ =>
+  | begin z next _ hpc _ _ =>
     by_cases hz : y = z
     · subst hz; simp [hpc, Pc.early] at hearly
     · simp [hz, hy, hw]
@@ -209,7 +209,7 @@ theorem committed_step {txIds : List U64} {s s' : Sys} {y ey : U64} (h : Inv txI
   | remove z hpc => by_cases hz : y = z <;> simp_all
 
 /-- A step that ends with `x` in `holding` keeps the begin timestamp of `x`. -/
-theorem holding_begin {txIds : List U64} {s s' : Sys} {x : U64} (hs : Step txIds s s')
+theorem holding_begin {s s' : Sys} {x : U64} (hs : Step s s')
     (hh : (s'.tx x).pc = .holding) : (s'.tx x).begin = (s.tx x).begin := by
   cases hs <;> (try split) <;> simp only [Sys.set, Function.update_apply] at hh ⊢ <;>
     split_ifs at hh ⊢ <;> simp_all

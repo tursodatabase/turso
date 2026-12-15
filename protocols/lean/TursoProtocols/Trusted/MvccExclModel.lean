@@ -25,13 +25,13 @@ The model trusts these facts about the Rust code. Each one has a cite below:
 
 ## The model
 
-The transactions of the list `txIds` run in parallel. Each step is one atomic
+All transactions run in parallel. Each step is one atomic
 event of one transaction. The extracted Rust function `mvcc::step`
 gives each step: which events a transaction can do in each phase, its next
 phase, the next shared state, and what `acquire_exclusive_tx` returns at the
 step where the call returns. This file gives only what is outside of
 `step`:
-- the scheduler: each transaction of `txIds` can do its next event at each point;
+- the scheduler: each transaction can do its next event at each point;
 - the map `txs`: the scan of the acquire reads the entries in the order of
   their IDs, and sees the state of each entry, or nothing when the transaction
   is not in the map. `step` keeps the position of the scan in the phase
@@ -55,14 +55,14 @@ open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.Mvcc
 the real value of the entry that it reads. The map is a `SkipMap`, so the scan
 reads the IDs in increasing order: when the scan is at `next`, it does not skip
 an entry of the map with an ID from `next`, and it ends only when the map has no
-entry with an ID from `next`. Only the transactions of `txIds` are in the map. -/
-def scanAgreesWithMap (s : Sys) (txIds : List U64) (txId : U64) :
+entry with an ID from `next`. -/
+def scanAgreesWithMap (s : Sys) (txId : U64) :
     mvcc.Event → Prop
   | .ScanEntry entry seen => seen = s.mapEntry entry ∧
       ∀ next, (s.tx txId).phase = .AcquireScan next →
-        ∀ e ∈ txIds, next.val ≤ e.val → e.val < entry.val → ¬s.inMap e
+        ∀ e : U64, next.val ≤ e.val → e.val < entry.val → ¬s.inMap e
   | .ScanDone => ∀ next, (s.tx txId).phase = .AcquireScan next →
-      ∀ e ∈ txIds, next.val ≤ e.val → ¬s.inMap e
+      ∀ e : U64, next.val ≤ e.val → ¬s.inMap e
   | _ => True
 
 /-- One step: the transaction `txId` does the event `ev`, and the state goes from
@@ -97,31 +97,31 @@ returns `r` at this step, and `none` at the other steps. -/
   "core/mvcc/database/mod.rs:7431 Aborted"
   "core/mvcc/database/mod.rs:7443-7445 release_exclusive_tx"
   "core/mvcc/database/mod.rs:7216-7217 remove_tx"]
-inductive Step (txIds : List U64) :
+inductive Step :
     Sys → U64 → mvcc.Event → Option mvcc.AcquireResult → Sys → Prop where
   /-- `step` accepts the event `ev` of `txId`. -/
   | step (s : Sys) (txId : U64) (ev : mvcc.Event) (newShared : mvcc.Shared)
       (newTx : mvcc.Tx) (reply : Option mvcc.AcquireResult) :
-      txId ∈ txIds → scanAgreesWithMap s txIds txId ev →
+      scanAgreesWithMap s txId ev →
       mvcc.step s.shared txId (s.tx txId) ev = ok (some (newShared, newTx, reply)) →
-      Step txIds s txId ev reply (s.after txId newShared newTx)
+      Step s txId ev reply (s.after txId newShared newTx)
 
 /-- The states that the steps reach from `init`. -/
-inductive Reach (txIds : List U64) : Sys → Prop where
-  | init : Reach txIds init
+inductive Reach : Sys → Prop where
+  | init : Reach init
   | step (s : Sys) (txId : U64) (ev : mvcc.Event) (reply : Option mvcc.AcquireResult)
-      (s' : Sys) : Reach txIds s → Step txIds s txId ev reply s' → Reach txIds s'
+      (s' : Sys) : Reach s → Step s txId ev reply s' → Reach s'
 
 /-- A run of `len` steps from `init`. Step `k` goes from `state k` to
 `state (k + 1)`: the transaction `txId k` does the event `event k`, and
 `reply k` is what `acquire_exclusive_tx` returns at this step, if it returns. -/
-structure Run (txIds : List U64) where
+structure Run where
   len : Nat
   state : Nat → Sys
   txId : Nat → U64
   event : Nat → mvcc.Event
   reply : Nat → Option mvcc.AcquireResult
   start : state 0 = init
-  step : ∀ k < len, Step txIds (state k) (txId k) (event k) (reply k) (state (k + 1))
+  step : ∀ k < len, Step (state k) (txId k) (event k) (reply k) (state (k + 1))
 
 end TursoProtocols.MvccExcl
