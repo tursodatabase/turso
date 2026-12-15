@@ -40,7 +40,7 @@ def lifeEnd (s : Sys) (v : Ver) : Nat :=
   | some e => e.val
   | none => U64.max
 
-/-- `version_chain_well_formed` (core/mvcc/database/mod.rs:11205-11233), with
+/-- `version_chain_well_formed` (core/mvcc/database/mod.rs:11243-11271), with
 the IDs of committed transactions read as their commit timestamps, in a form
 that compares two versions at a time: each lifetime has begin ≤ end, and two
 non-empty lifetimes do not overlap. The Rust check does not know the end of a

@@ -15,7 +15,7 @@ The system is a set of transactions with the IDs `ids` and one checkpoint
 actor. A transaction with the ID `x` writes the value `W x k` to the key `k`,
 or does not write `k` when `W x k = none`. `syncMode` is true when the commit
 must sync the log before it ends (`log_sync_required`). `passive` is true when
-`experimental_mvcc_passive_checkpoint` is on (core/mvcc/database/mod.rs:8446-8447).
+`experimental_mvcc_passive_checkpoint` is on (core/mvcc/database/mod.rs:8484-8485).
 In one `Step`, the scheduler picks one actor and runs one effect. The step is
 atomic.
 
@@ -24,25 +24,25 @@ atomic.
 - Without `passive`, each transaction holds the read lock of
   `blocking_checkpoint_lock` from its begin to its end, and the checkpoint takes
   the write lock before it takes the snapshot
-  (core/mvcc/database/checkpoint.rs:2496-2510).
+  (core/mvcc/database/checkpoint.rs:2533-2547).
 - With `passive`, no transaction takes the read lock, and the checkpoint takes
-  the snapshot without the lock (core/mvcc/database/checkpoint.rs:2482-2483). So
+  the snapshot without the lock (core/mvcc/database/checkpoint.rs:2519-2520). So
   transactions run and commit while the checkpoint runs. In the TRUNCATE mode the
   checkpoint takes the write lock after it collected the rows
-  (core/mvcc/database/checkpoint.rs:3240-3246,
-  core/mvcc/database/checkpoint.rs:3433-3438). No transaction holds the read
+  (core/mvcc/database/checkpoint.rs:3287-3293,
+  core/mvcc/database/checkpoint.rs:3480-3485). No transaction holds the read
   lock, so the model does not change the lock word in this mode. The gate
   `checkpoint_in_progress` lets one checkpoint run at a time
-  (core/mvcc/database/checkpoint.rs:2458-2479); the model has one checkpoint
+  (core/mvcc/database/checkpoint.rs:2495-2516); the model has one checkpoint
   actor.
 - The checkpoint writes only the rows of `Committed` transactions at or below the
-  snapshot (core/mvcc/database/checkpoint.rs:1756-1767,
-  core/mvcc/database/checkpoint.rs:3579-3585). A version of a newer commit
+  snapshot (core/mvcc/database/checkpoint.rs:1793-1804,
+  core/mvcc/database/checkpoint.rs:3626-3632). A version of a newer commit
   stays in memory for the next checkpoint. The model does not model the rows:
   `collect` takes the records of these transactions.
 - A begin whose `try_read` fails, because a checkpoint holds the write lock or
   the reader count is full, returns `Busy` and changes no state
-  (core/storage/wal.rs:584-608 `TursoRwLock::read`). The model has no step
+  (core/storage/wal.rs:585-609 `TursoRwLock::read`). The model has no step
   for it: the transaction stays in `init`.
 - Group commit: a leader writes the records of other transactions and does one
   sync for all of them. The model lets each transaction append its own record.
@@ -53,7 +53,7 @@ atomic.
   both locks back and changes no other state. The model does the begin of an
   exclusive transaction in one step that takes both locks.
 - The checkpoint writes the B-tree and the metadata table in one pager
-  transaction (core/mvcc/database/checkpoint.rs:2394-2446) and syncs the
+  transaction (core/mvcc/database/checkpoint.rs:2431-2483) and syncs the
   database file before it truncates the log. The model makes this one atomic
   step that is durable at once. The WAL model (`Trusted/Props.lean`) proves
   the durability of a WAL commit.
@@ -123,7 +123,7 @@ memory. `log` is the logical log file, `durable` the length of its synced
 prefix, and `maxAppended` is `max_appended_commit_ts`. `ckpt` holds the records
 of the transactions in the database file, and `metaTs` is `persistent_tx_ts_max`.
 `olds` and the transaction IDs in the records are ghost. -/
-@[rust "core/mvcc/clock.rs:88-90 MvccClock" "core/mvcc/persistent_storage/logical_log.rs:621 max_appended_commit_ts" "core/mvcc/database/mod.rs:4904 blocking_checkpoint_lock" "core/mvcc/database/mod.rs:4939 last_committed_tx_ts"]
+@[rust "core/mvcc/clock.rs:88-90 MvccClock" "core/mvcc/persistent_storage/logical_log.rs:621 max_appended_commit_ts" "core/mvcc/database/mod.rs:4927 blocking_checkpoint_lock" "core/mvcc/database/mod.rs:4962 last_committed_tx_ts"]
 structure Sys where
   clock : U64
   lastCommitted : U64
@@ -162,7 +162,7 @@ def preparingAt : TPc → Option U64
 /-- `f` is the minimum of the `Preparing` timestamps, or `u64::MAX` when no
 transaction prepares: the scan of `checkpoint_snapshot_ts`, under the clock
 lock. -/
-@[rust "core/mvcc/database/mod.rs:8337-8353 inflight_floor"]
+@[rust "core/mvcc/database/mod.rs:8375-8391 inflight_floor"]
 def floorOf (ids : List U64) (s : Sys) (f : U64) : Prop :=
   (∀ x ∈ ids, ∀ e, preparingAt (s.pc x) = some e → f ≤ e) ∧
   (f.val = U64.max ∨ ∃ x ∈ ids, preparingAt (s.pc x) = some f)
@@ -173,25 +173,25 @@ def floorOf (ids : List U64) (s : Sys) (f : U64) : Prop :=
 the checkpoint lock. An exclusive transaction also takes the commit lock. Under
 the clock lock, it takes the clock as its begin timestamp. So each commit
 timestamp is above 0, the initial `persistent_tx_ts_max`. -/
-leaf beginTx (rust := "core/mvcc/database/mod.rs:7053-7057 blocking_checkpoint_lock" "core/mvcc/database/mod.rs:7085-7114 get_timestamp"
-    "core/mvcc/database/mod.rs:6798-6799 acquires_checkpoint_guard"
-    "core/mvcc/database/mod.rs:6808-6814 blocking_checkpoint_lock" "core/mvcc/database/mod.rs:6922-6940 pager_commit_lock" "core/mvcc/clock.rs:101-107 get_timestamp")
+leaf beginTx (rust := "core/mvcc/database/mod.rs:7075-7079 blocking_checkpoint_lock" "core/mvcc/database/mod.rs:7107-7135 get_timestamp"
+    "core/mvcc/database/mod.rs:6821-6822 acquires_checkpoint_guard"
+    "core/mvcc/database/mod.rs:6831-6837 blocking_checkpoint_lock" "core/mvcc/database/mod.rs:6944-6962 pager_commit_lock" "core/mvcc/clock.rs:101-107 get_timestamp")
     (s : Sys) (x : U64) (excl : Bool) (next ck cm : U64) : Sys :=
   { s.setPc x (.active excl) with clock := next, ckLock := ck, cmLock := cm }
 
 /-- Prepare: under the clock lock, the transaction takes the clock as its
 commit timestamp and stores `Preparing`. -/
-leaf prepareTx (rust := "core/mvcc/database/mod.rs:3972 get_commit_timestamp" "core/mvcc/database/mod.rs:4042-4043 Preparing")
+leaf prepareTx (rust := "core/mvcc/database/mod.rs:3978 get_commit_timestamp" "core/mvcc/database/mod.rs:4048-4049 Preparing")
     (s : Sys) (x : U64) (excl : Bool) (next : U64) : Sys :=
   { s.setPc x (.preparing excl s.clock) with clock := next }
 
 /-- The commit takes the commit lock. An exclusive transaction holds it. -/
-leaf lockCommit (rust := "core/mvcc/database/mod.rs:3489-3501 pager_commit_lock")
+leaf lockCommit (rust := "core/mvcc/database/mod.rs:3495-3507 pager_commit_lock")
     (s : Sys) (x e cm : U64) : Sys :=
   { s.setPc x (.locked e) with cmLock := cm }
 
 /-- The commit writes its record at the end of the log. -/
-leaf appendRec (rust := "core/mvcc/database/mod.rs:3566-3571 log_tx"
+leaf appendRec (rust := "core/mvcc/database/mod.rs:3572-3577 log_tx"
     "core/mvcc/persistent_storage/logical_log.rs:719-720 max_appended_commit_ts")
     (s : Sys) (x e : U64) : Sys :=
   { s.setPc x (.appended e) with
@@ -199,44 +199,44 @@ leaf appendRec (rust := "core/mvcc/database/mod.rs:3566-3571 log_tx"
     maxAppended := if s.maxAppended.val < e.val then e else s.maxAppended }
 
 /-- A sync of the log file. It also makes each truncate durable. -/
-leaf syncLog (rust := "core/mvcc/database/mod.rs:3627-3635 sync")
+leaf syncLog (rust := "core/mvcc/database/mod.rs:3633-3641 sync")
     (s : Sys) : Sys :=
   { s with durable := s.log.length, olds := [] }
 
 /-- `unlock_commit_lock_if_held` after the log write. -/
-leaf unlockCommit (rust := "core/mvcc/database/mod.rs:3641-3648 unlock_commit_lock_if_held" "core/mvcc/database/mod.rs:7860-7866 unlock_pager_commit_lock")
+leaf unlockCommit (rust := "core/mvcc/database/mod.rs:3647-3654 unlock_commit_lock_if_held" "core/mvcc/database/mod.rs:7898-7904 unlock_pager_commit_lock")
     (s : Sys) (x e cm : U64) : Sys :=
   { s.setPc x (.logged e) with cmLock := cm }
 
 /-- The end of the commit stores `Committed` and raises
 `last_committed_tx_ts`. -/
-leaf commitEnd (rust := "core/mvcc/database/mod.rs:4155 Committed" "core/mvcc/database/mod.rs:7739-7755 fetch_max")
+leaf commitEnd (rust := "core/mvcc/database/mod.rs:4161 Committed" "core/mvcc/database/mod.rs:7777-7793 fetch_max")
     (s : Sys) (x e : U64) : Sys :=
   { s.setPc x (.committed e) with
     lastCommitted := if s.lastCommitted.val < e.val then e else s.lastCommitted }
 
 /-- The transaction gives back the read lock of the checkpoint lock, if it
 holds it: only without `passive`. -/
-leaf finishTx (rust := "core/mvcc/database/mod.rs:7211-7214 blocking_checkpoint_lock"
-    "core/mvcc/database/mod.rs:7124-7131 holds_blocking_checkpoint_read" "core/mvcc/database/mod.rs:7151-7155 holds_blocking_checkpoint_read")
+leaf finishTx (rust := "core/mvcc/database/mod.rs:7249-7252 blocking_checkpoint_lock"
+    "core/mvcc/database/mod.rs:7145-7152 holds_blocking_checkpoint_read" "core/mvcc/database/mod.rs:7185-7189 holds_blocking_checkpoint_read")
     (s : Sys) (x e ck : U64) : Sys :=
   { s.setPc x (.done e) with ckLock := ck }
 
 /-- A rollback before the log write. It gives back the commit lock that an
 exclusive transaction holds and the read lock, if it holds it. -/
-leaf abortTx (rust := "core/mvcc/database/mod.rs:7545-7549 release_exclusive_tx" "core/mvcc/database/mod.rs:7602-7602 remove_tx" "core/mvcc/database/mod.rs:7814-7817 unlock_commit_lock_if_held")
+leaf abortTx (rust := "core/mvcc/database/mod.rs:7583-7587 release_exclusive_tx" "core/mvcc/database/mod.rs:7640 remove_tx" "core/mvcc/database/mod.rs:7852-7855 unlock_commit_lock_if_held")
     (s : Sys) (x ck cm : U64) : Sys :=
   { s.setPc x .aborted with ckLock := ck, cmLock := cm }
 
 /-- Without `passive`, the checkpoint takes the write lock, and then the
 snapshot under the clock lock. With `passive`, it takes only the snapshot. -/
-leaf ckStart (rust := "core/mvcc/database/checkpoint.rs:2500-2510 checkpoint_lock" "core/mvcc/database/mod.rs:8337-8353 checkpoint_snapshot_ts"
-    "core/mvcc/database/checkpoint.rs:2482-2483 checkpoint_snapshot_ts")
+leaf ckStart (rust := "core/mvcc/database/checkpoint.rs:2537-2547 checkpoint_lock" "core/mvcc/database/mod.rs:8375-8391 checkpoint_snapshot_ts"
+    "core/mvcc/database/checkpoint.rs:2519-2520 checkpoint_snapshot_ts")
     (s : Sys) (trunc : Bool) (snap ck : U64) : Sys :=
   { s with ck := .locked trunc snap, ckLock := ck }
 
 /-- The records of the `Committed` transactions at or below the snapshot. -/
-@[rust "core/mvcc/database/checkpoint.rs:1756-1767 committed_ts" "core/mvcc/database/checkpoint.rs:3579-3585 snapshot_ts"]
+@[rust "core/mvcc/database/checkpoint.rs:1793-1804 committed_ts" "core/mvcc/database/checkpoint.rs:3626-3632 snapshot_ts"]
 def collect (ids : List U64) (s : Sys) (snap : U64) : List Rec :=
   ids.filterMap fun x => match s.pc x with
     | .committed e | .done e => if e.val ≤ snap.val then some (x, e) else none
@@ -244,7 +244,7 @@ def collect (ids : List U64) (s : Sys) (snap : U64) : List Rec :=
 
 /-- The checkpoint writes the rows of the snapshot to the database file, and
 `persistent_tx_ts_max := max(old, snapshot)` in the same pager transaction. -/
-leaf ckWrite (rust := "core/mvcc/database/checkpoint.rs:2394-2446 maybe_stage_mvcc_metadata_write" "core/mvcc/database/checkpoint.rs:2622-2623 durable_txid_max_new")
+leaf ckWrite (rust := "core/mvcc/database/checkpoint.rs:2431-2483 maybe_stage_mvcc_metadata_write" "core/mvcc/database/checkpoint.rs:2659-2660 durable_txid_max_new")
     (ids : List U64) (s : Sys) (trunc : Bool) (snap : U64) : Sys :=
   { s with
     ck := .written trunc
@@ -253,13 +253,13 @@ leaf ckWrite (rust := "core/mvcc/database/checkpoint.rs:2394-2446 maybe_stage_mv
 
 /-- The boundary of the truncate of the log: `u64::MAX` in the TRUNCATE mode
 without `passive`, and `persistent_tx_ts_max` otherwise. -/
-leaf truncBoundary (rust := "core/mvcc/database/checkpoint.rs:1843-1849 clears_whole_logical_log"
-    "core/mvcc/database/checkpoint.rs:1866-1868 uses_passive_checkpoint")
+leaf truncBoundary (rust := "core/mvcc/database/checkpoint.rs:1880-1886 clears_whole_logical_log"
+    "core/mvcc/database/checkpoint.rs:1903-1905 uses_passive_checkpoint")
     (s : Sys) (trunc passive : Bool) : U64 :=
   if trunc && !passive then core.num.U64.MAX else s.metaTs
 
 /-- The truncate of the log, when the core allows it. -/
-leaf ckTrunc (rust := "core/mvcc/database/checkpoint.rs:1843-1858 truncate_logical_log"
+leaf ckTrunc (rust := "core/mvcc/database/checkpoint.rs:1880-1895 truncate_logical_log"
     "core/mvcc/persistent_storage/logical_log.rs:1116-1136 log_truncate_ok" "core/mvcc/persistent_storage/logical_log.rs:1205-1209 max_appended_commit_ts")
     (s : Sys) (ok : Bool) : Sys :=
   if ok then
@@ -267,7 +267,7 @@ leaf ckTrunc (rust := "core/mvcc/database/checkpoint.rs:1843-1858 truncate_logic
   else { s with ck := .truncated }
 
 /-- The checkpoint gives back the write lock, if it holds it. -/
-leaf ckEnd (rust := "core/mvcc/database/checkpoint.rs:1049-1054 release_checkpoint_locks_if_needed")
+leaf ckEnd (rust := "core/mvcc/database/checkpoint.rs:1051-1056 release_checkpoint_locks_if_needed")
     (s : Sys) (ck : U64) : Sys :=
   { s with ck := .idle, ckLock := ck }
 
@@ -301,7 +301,7 @@ def okTrue (r : Result Bool) : Bool :=
 
 /-- The recovery: it replays each record that the core accepts, in the order of
 the log. A replayed value replaces the value of the B-tree. -/
-leaf recovered (rust := "core/mvcc/database/mod.rs:9911-9915 maybe_recover_logical_log" "core/mvcc/database/mod.rs:10284-10286 replay_frame")
+leaf recovered (rust := "core/mvcc/database/mod.rs:9949-9953 maybe_recover_logical_log" "core/mvcc/database/mod.rs:10322-10324 replay_frame")
     (W : U64 → Nat → Option Nat) (s : Sys) (surv : List Rec) : Nat → Option Nat := fun k =>
   let replay := image W (surv.filter fun r => okTrue (mvcc_durability.replay_frame r.2 s.metaTs))
   match replay k with

@@ -83,7 +83,7 @@ structure Op where
   /-- The connection that submitted the fsync. -/
   owner : Nat
   /-- The length of the WAL when the fsync was submitted. The Rust fsync
-  (`file.sync`, core/storage/wal.rs:5634) syncs the whole WAL file: it covers
+  (`file.sync`, core/storage/wal.rs:5639) syncs the whole WAL file: it covers
   each write that completed before it, and maybe later writes too. The model
   covers exactly the frames below `upto` (`makeDurable`). It does not model a
   later frame that this fsync makes durable. -/
@@ -123,12 +123,12 @@ structure Conn where
 
 /-- The read transaction of a reader connection (`WalFile::begin_read_tx` ..
 `end_read_tx`). -/
-@[rust "core/storage/wal.rs:3645-3779 try_begin_read_tx"]
+@[rust "core/storage/wal.rs:3650-3784 try_begin_read_tx"]
 inductive RSt
   /-- The reader has no read transaction. -/
   | idle
   /-- The reader loaded the shared snapshot (`load_coordination_snapshot`,
-  core/storage/wal.rs:3670) and holds no slot yet. `mf`: the max frame, `nb`:
+  core/storage/wal.rs:3675) and holds no slot yet. `mf`: the max frame, `nb`:
   the backfill count, `ls`: `lastSeq` (Model.lean) of the snapshot. -/
   | loaded (mf nb ls : Nat)
   /-- The reader holds read slot `slot` in shared mode. `mark`: the read mark of
@@ -145,7 +145,7 @@ structure Rdr where
 
 /-- The state of the whole system: the connections, the WAL file, the database
 file and the shared WAL state. `slotR` is the reader count of `TursoRwLock`. -/
-@[rust "core/storage/wal.rs:550-726 TursoRwLock"]
+@[rust "core/storage/wal.rs:551-727 TursoRwLock"]
 structure Sys where
   /-- The writer connections. -/
   conns : List Conn
@@ -206,7 +206,7 @@ structure Sys where
 /-- Choices of the model. Every property in `Props.lean` uses `gateOpts`: the
 defaults with `serialSync := true`, which is Turso now. For each field:
 - `ckptMarks := true` is Turso (each failed WAL fsync calls `mark_sync_failed`,
-  core/storage/wal.rs:5623-5625); `false` is a mutation.
+  core/storage/wal.rs:5628-5630); `false` is a mutation.
 - `splitCheck := true` is Turso with threads or io_uring; `false` is a variant
   with one atomic step.
 - `serialSync := false` is Turso before the gate, which has a durability
@@ -214,25 +214,25 @@ defaults with `serialSync := true`, which is Turso now. For each field:
 - `restartEarly := false` is Turso; `true` is a mutation.
 
 Each WAL fsync of the model goes through `start_sync`
-(core/storage/wal.rs:5040-5065): the commit `SyncWal` calls `sync_keep_dirty`
+(core/storage/wal.rs:5045-5070): the commit `SyncWal` calls `sync_keep_dirty`
 (core/storage/pager.rs:1529) and the checkpoint `SyncWal` calls `sync`
-(core/storage/wal.rs:5337). `start_sync` calls `sync_wal_file`
-(core/storage/wal.rs:5595-5647). When the fsync fails, two completions call
-`mark_sync_failed`: the one of `start_sync` (core/storage/wal.rs:5048) and the
-one of `sync_wal_file` (core/storage/wal.rs:5623-5625). Either call is enough
+(core/storage/wal.rs:5342). `start_sync` calls `sync_wal_file`
+(core/storage/wal.rs:5600-5652). When the fsync fails, two completions call
+`mark_sync_failed`: the one of `start_sync` (core/storage/wal.rs:5053) and the
+one of `sync_wal_file` (core/storage/wal.rs:5628-5630). Either call is enough
 for `ckptMarks := true`. The field cites the call in `sync_wal_file` because
-that call also runs for the fsync of `truncate_log` (core/storage/wal.rs:5562),
+that call also runs for the fsync of `truncate_log` (core/storage/wal.rs:5567),
 which does not use `start_sync`. `Opts` cites both calls, `sync_wal_file` and
-the gate (core/storage/wal.rs:1603-1626). -/
-@[rust "core/storage/wal.rs:5040-5065 start_sync" "core/storage/wal.rs:5048 mark_sync_failed" "core/storage/wal.rs:5595-5647 sync_wal_file"
-  "core/storage/wal.rs:1603-1626 try_acquire_sync_gate"]
+the gate (core/storage/wal.rs:1604-1627). -/
+@[rust "core/storage/wal.rs:5045-5070 start_sync" "core/storage/wal.rs:5053 mark_sync_failed" "core/storage/wal.rs:5600-5652 sync_wal_file"
+  "core/storage/wal.rs:1604-1627 try_acquire_sync_gate"]
 structure Opts where
   /-- The completion of a failed checkpoint WAL fsync calls `mark_sync_failed`. -/
   ckptMarks : Bool := true
   /-- The kernel error check and the completion callback are separate steps
   (two threads, or io_uring). With false, they are one atomic step. -/
   splitCheck : Bool := true
-  /-- The WAL fsync gate (`sync_wal_file`, core/storage/wal.rs:5595-5647). One
+  /-- The WAL fsync gate (`sync_wal_file`, core/storage/wal.rs:5600-5652). One
   WAL fsync (commit or
   checkpoint) holds the gate at a time. Waiters take it in any order. The fsync
   checks `sync_failed` when it takes the gate, and the gate refuses it (Err)
