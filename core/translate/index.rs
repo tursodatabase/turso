@@ -1467,6 +1467,7 @@ pub fn translate_drop_index(
                     .to_string(),
             ));
         }
+
         resolver.with_schema(database_id, |schema| {
             connection
                 .dialect()

@@ -1176,10 +1176,13 @@ impl DialectChecks for PostgresDialect {
         if !index.unique || index.where_clause.is_some() {
             return Ok(());
         }
+
         let referencing = foreign_keys_referencing(schema, namespace, &index.table_name);
+
         if referencing.is_empty() {
             return Ok(());
         }
+
         let parent = schema
             .get_btree_table(namespace, &index.table_name)
             .expect("an index belongs to a B-tree table");
@@ -1195,6 +1198,7 @@ impl DialectChecks for PostgresDialect {
             "index {}",
             relation_name(connection, schema, namespace, index.name.as_str())
         );
+
         if !depending.is_empty() {
             let dependents = foreign_key_detail_lines(
                 connection,
@@ -1204,15 +1208,19 @@ impl DialectChecks for PostgresDialect {
             );
             return Err(LimboError::dependent_objects(target, dependents));
         }
+
         let mut needing = Vec::new();
+
         for key in others {
             if is_only_index_checking_key(schema, index, &key)? {
                 needing.push(key);
             }
         }
+
         if needing.is_empty() {
             return Ok(());
         }
+
         Err(sqlstate_error(
             SQLSTATE_FEATURE_NOT_SUPPORTED,
             "DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported",
@@ -1246,9 +1254,11 @@ impl DialectChecks for PostgresDialect {
                         .is_some_and(|(pos, _)| pos == column_index)
                 })
         });
+
         if referencing.is_empty() {
             return Ok(());
         }
+
         let column_name = table.columns()[column_index]
             .name
             .as_deref()
@@ -1263,6 +1273,7 @@ impl DialectChecks for PostgresDialect {
             &referencing,
             &format!("depends on {target}"),
         );
+
         Err(LimboError::dependent_objects(target, dependents))
     }
 }
@@ -1293,6 +1304,7 @@ fn is_only_index_checking_key(
             &resolved.parent_collations,
         )
     };
+
     Ok(checks_key(index)
         && !schema
             .get_indices(key.fk.parent_namespace, &index.table_name)
@@ -1315,6 +1327,7 @@ fn foreign_key_detail_lines(
                 key.child_namespace,
                 key.child.name.as_str(),
             );
+
             format!(
                 "constraint {} on table {child} {dependency}",
                 key.constraint_name(schema)
@@ -5031,6 +5044,7 @@ fn foreign_keys_referencing<'a>(
     // replace this sort.
     keys.sort_by_cached_key(|key| {
         let child = key.child;
+
         (
             stored_relation_oid(schema, key.child_namespace, child.name.as_str()),
             key.child_namespace,
