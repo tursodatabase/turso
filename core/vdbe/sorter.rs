@@ -336,24 +336,7 @@ impl Sorter {
             }
         } else {
             // Serve from sorted chunk files
-            match return_if_io!(self.next_from_chunk_heap()) {
-                Some(boxed_record) => {
-                    if let Some(ref error) = boxed_record.deserialization_error {
-                        return Err(error.clone().into());
-                    }
-                    let payload = boxed_record.record.get_payload();
-                    match &mut self.current {
-                        Some(record) => {
-                            record.invalidate();
-                            record.start_serialization(payload)?;
-                        }
-                        None => {
-                            self.current = Some(boxed_record.record);
-                        }
-                    }
-                }
-                None => self.current = None,
-            }
+            return_if_io!(self.next_from_chunk_heap());
         }
         Ok(IOResult::Done(()))
     }
@@ -481,7 +464,7 @@ impl Sorter {
                     "chunks should have been read"
                 );
                 while chunk_idx < self.chunks.len() {
-                    if let Some(completion) = self.push_to_chunk_heap(chunk_idx)? {
+                    if let Some(completion) = self.push_to_chunk_heap(chunk_idx, None)? {
                         io_yield_one!(completion);
                     }
                     chunk_idx += 1;
@@ -493,13 +476,15 @@ impl Sorter {
         }
     }
 
-    /// Returns the next record from the chunk heap in sorted order.
+    /// Moves the next record of the chunk heap, in sorted order, into `current`. Sets
+    /// `current` to None when the chunks have no more records.
     ///
     /// The heap contains at most one record per chunk. When we pop a record, we try to refill
-    /// from that chunk. If IO is needed, we store it in `pending_completion` and wait for it
-    /// on the next call before popping again - this ensures all non-exhausted chunks have
-    /// a record in the heap before we decide which is smallest.
-    fn next_from_chunk_heap(&mut self) -> IOResultOr<Option<BoxedSortableRecord>> {
+    /// from that chunk, and the refill reuses the buffer of the popped record. If IO is needed,
+    /// we store it in `pending_completion` and wait for it on the next call before popping
+    /// again - this ensures all non-exhausted chunks have a record in the heap before we
+    /// decide which is smallest.
+    fn next_from_chunk_heap(&mut self) -> IOResultOr<()> {
         // If there is a pending IO, we must wait for it before popping from the heap,
         // otherwise we might return records out of order.
         while let Some((completion, chunk_idx)) = self.pending_completion.take() {
@@ -509,30 +494,68 @@ impl Sorter {
                 return Ok(IOResult::IO(IOCompletions(completion)));
             }
             // IO completed - push result to heap and retry
-            if let Some(c) = self.push_to_chunk_heap(chunk_idx)? {
+            if let Some(c) = self.push_to_chunk_heap(chunk_idx, None)? {
                 self.pending_completion = Some((c, chunk_idx));
             }
         }
 
         // No pending IO - safe to pop from heap
-        if let Some((next_record, chunk_idx)) = self.chunk_heap.pop() {
-            if let Some(c) = self.push_to_chunk_heap(chunk_idx)? {
-                self.pending_completion = Some((c, chunk_idx));
-            }
-            return Ok(IOResult::Done(Some(next_record.0)));
+        let Some((Reverse(head), chunk_idx)) = self.chunk_heap.pop() else {
+            // Heap empty and no pending IO - sorter exhausted
+            self.current = None;
+            return Ok(IOResult::Done(()));
+        };
+        if let Some(ref error) = head.deserialization_error {
+            return Err(error.clone().into());
         }
-
-        // Heap empty and no pending IO - sorter exhausted
-        Ok(IOResult::Done(None))
+        // The key values of the head point into the payload of its record, so they go before
+        // the record is used again.
+        let record = {
+            let BoxedSortableRecord { record, .. } = head;
+            record
+        };
+        let spare = match &mut self.current {
+            Some(current) => {
+                current.invalidate();
+                current.start_serialization(record.get_payload())?;
+                Some(record)
+            }
+            None => {
+                self.current = Some(record);
+                None
+            }
+        };
+        if let Some(c) = self.push_to_chunk_heap(chunk_idx, spare)? {
+            self.pending_completion = Some((c, chunk_idx));
+        }
+        Ok(IOResult::Done(()))
     }
 
-    /// Pushes the next record of chunk `chunk_idx` onto the heap. If the
-    /// chunk needs a read first, the read's completion is returned.
-    fn push_to_chunk_heap(&mut self, chunk_idx: usize) -> Result<Option<Completion>> {
+    /// Pushes the next record of chunk `chunk_idx` onto the heap. The record goes into the
+    /// buffer of `spare` when it is given, so that it needs no allocation. If the chunk needs
+    /// a read first, the read's completion is returned.
+    fn push_to_chunk_heap(
+        &mut self,
+        chunk_idx: usize,
+        spare: Option<ImmutableRecord>,
+    ) -> Result<Option<Completion>> {
         let chunk = &mut self.chunks[chunk_idx];
 
         match chunk.next()? {
-            ChunkNextResult::Done(Some(record)) => {
+            ChunkNextResult::Done(Some(range)) => {
+                let payload = &chunk.parsed[range];
+                let record = match spare {
+                    Some(mut record) => {
+                        record.invalidate();
+                        record.start_serialization(payload)?;
+                        record
+                    }
+                    None => {
+                        let mut record = ImmutableRecord::new(payload.len())?;
+                        record.start_serialization(payload)?;
+                        record
+                    }
+                };
                 self.chunk_heap.try_push((
                     Reverse(BoxedSortableRecord::new(
                         record,
@@ -678,9 +701,13 @@ struct SortedChunk {
     /// Amount of valid (unparsed) data in `buffer`, from index 0 to buffer_len.
     /// This is separate from buffer.len() because we reuse the same allocation.
     buffer_len: Arc<atomic::AtomicUsize>,
-    /// Records parsed from the buffer, waiting to be returned by `next()`.
-    /// Stored in reverse order so we can efficiently pop from the end.
-    records: Vec<ImmutableRecord>,
+    /// Records parsed from the buffer, waiting to be returned by `next()`, as ranges of
+    /// `parsed`. Stored in reverse order so we can efficiently pop from the end.
+    records: Vec<std::ops::Range<usize>>,
+    /// The bytes of the parsed records. A parse copies each complete record of `buffer` here,
+    /// so that the buffer has room for the next read. One buffer for all of them replaces an
+    /// allocation for each record.
+    parsed: Vec<u8>,
     /// Current async IO state (None, WaitingForRead, ReadComplete, ReadEOF, etc).
     io_state: Arc<RwLock<SortedChunkIOState>>,
     /// Cumulative bytes read from disk. When this equals `chunk_size`, we've read everything.
@@ -690,7 +717,9 @@ struct SortedChunk {
 }
 
 enum ChunkNextResult {
-    Done(Option<ImmutableRecord>),
+    /// The range of `parsed` with the payload of the next record, or None at the end of the
+    /// chunk.
+    Done(Option<std::ops::Range<usize>>),
     IO(Completion),
 }
 
@@ -703,6 +732,7 @@ impl SortedChunk {
             buffer: Arc::new(RwLock::new(try_vec![0; buffer_size]?)),
             buffer_len: Arc::new(atomic::AtomicUsize::new(0)),
             records: vec![],
+            parsed: vec![],
             io_state: Arc::new(RwLock::new(SortedChunkIOState::None)),
             total_bytes_read: Arc::new(atomic::AtomicUsize::new(0)),
             next_state: NextState::Start,
@@ -752,6 +782,11 @@ impl SortedChunk {
                         let mut buffer_ref = self.buffer.write();
                         let buffer = buffer_ref.as_mut_slice();
                         let mut buffer_offset = 0;
+                        // The caller copied the last record that `next` returned, so the
+                        // bytes of the earlier parse are not in use.
+                        self.parsed.clear();
+                        // The records of the buffer are fewer bytes than the buffer.
+                        self.parsed.try_reserve(buffer_len)?;
                         while buffer_offset < buffer_len {
                             // Extract records from the buffer until we run out of the buffer or we hit an incomplete record.
                             let (record_size, bytes_read) =
@@ -777,13 +812,13 @@ impl SortedChunk {
                             }
                             buffer_offset += bytes_read;
 
-                            let mut record = ImmutableRecord::new(record_size)?;
-                            record.start_serialization(
+                            let start = self.parsed.len();
+                            self.parsed.extend_from_slice(
                                 &buffer[buffer_offset..buffer_offset + record_size],
-                            )?;
+                            );
                             buffer_offset += record_size;
 
-                            self.records.try_push(record)?;
+                            self.records.try_push(start..start + record_size)?;
                         }
                         if buffer_offset < buffer_len {
                             buffer.copy_within(buffer_offset..buffer_len, 0);
