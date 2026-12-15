@@ -250,7 +250,7 @@ impl Sorter {
             .then_some(self.records.len()) as in_memory_rows,
         ensures: |out| !matches!(out, Ok(IOResult::Done(_))) || in_memory_rows.is_none_or(|rows| {
             self.records.len() + usize::from(self.current.is_some()) == rows
-                && records_in_order(self.records.iter().rev())
+                && records_in_order(self.records.iter().rev(), &self.index_key_info)
         }),
     )]
     pub fn sort(&mut self) -> IOResultOr<()> {
@@ -261,9 +261,7 @@ impl Sorter {
                         // Sort ascending then reverse - we pop from end so this gives ascending output.
                         // NOTE: We can't just sort descending because stable sort preserves insertion
                         // order for equal elements, and descending sort doesn't reverse equal elements.
-                        // SAFETY: All pointers in records are valid (arena hasn't been reset).
-                        self.records
-                            .sort_by(|a, b| unsafe { a.as_ref().cmp(b.as_ref()) });
+                        self.sort_records();
                         self.records.reverse();
                         self.sort_state = SortState::Next;
                     } else {
@@ -561,9 +559,7 @@ impl Sorter {
             return Ok(None);
         }
 
-        // SAFETY: All pointers are valid (arena not reset).
-        self.records
-            .sort_by(|a, b| unsafe { a.as_ref().cmp(b.as_ref()) });
+        self.sort_records();
 
         let chunk_file = match &self.temp_file {
             Some(temp_file) => temp_file.file.clone(),
@@ -606,6 +602,16 @@ impl Sorter {
         self.next_chunk_offset += chunk_size;
 
         Ok(Some(c))
+    }
+
+    /// Sorts the in-memory records by key. The sort is stable, so records
+    /// with equal keys keep the order of their inserts.
+    #[turso_macros::spec(ensures: records_in_order(self.records.iter(), &self.index_key_info))]
+    fn sort_records(&mut self) {
+        let key_info: &[KeyInfo] = &self.index_key_info;
+        // SAFETY: All pointers in records are valid (arena hasn't been reset).
+        self.records
+            .sort_by(|a, b| unsafe { a.as_ref().cmp_keys(b.as_ref(), key_info) });
     }
 }
 
@@ -865,8 +871,9 @@ impl SortedChunk {
         Ok(Some(c))
     }
 
+    /// Writes `records` to the chunk file in their order. [Sorter::flush]
+    /// sorts them before it calls this function.
     #[turso_macros::spec(requires: [
-        records_in_order(records.iter()),
         record_size_lengths.len() == records.len(),
         // SAFETY: the caller keeps the arena of `records` alive.
         chunk_size == records.iter().zip(&record_size_lengths)
@@ -929,9 +936,6 @@ struct ArenaSortableRecord {
     payload: NonNull<[u8]>,
     /// Pre-computed key values in arena. Points into `payload`.
     key_values: NonNull<[ValueRef<'static>]>,
-    /// Shared KeyInfo owned by Sorter. Avoids Rc refcount overhead that would
-    /// leak when arena.reset() skips Drop.
-    index_key_info: NonNull<[KeyInfo]>,
     /// Order-preserving prefix of the first key column; see [normalized_first_key].
     norm_key: u64,
     /// True when equal `norm_key`s prove the full keys are equal.
@@ -970,7 +974,6 @@ impl ArenaSortableRecord {
         Ok(Self {
             payload: NonNull::from(payload),
             key_values: NonNull::from(key_values),
-            index_key_info: NonNull::from(index_key_info),
             norm_key,
             norm_decisive,
         })
@@ -998,17 +1001,28 @@ impl ArenaSortableRecord {
 }
 
 impl ArenaSortableRecord {
+    /// Compares the keys of two records of one sorter. `key_info` is the key
+    /// info of that sorter. The records do not keep it, because it is the
+    /// same for all of them.
+    #[inline]
+    #[turso_macros::spec(ensures: |out| *out == self.full_cmp(other, key_info))]
+    fn cmp_keys(&self, other: &Self, key_info: &[KeyInfo]) -> Ordering {
+        match self.norm_key.cmp(&other.norm_key) {
+            Ordering::Equal if self.norm_decisive && other.norm_decisive => Ordering::Equal,
+            Ordering::Equal => self.full_cmp(other, key_info),
+            ord => ord,
+        }
+    }
+
     /// Full key comparison; only reached when the normalized keys tie.
-    fn full_cmp(&self, other: &Self) -> Ordering {
+    fn full_cmp(&self, other: &Self, key_info: &[KeyInfo]) -> Ordering {
         let self_values = self.key_values();
         let other_values = other.key_values();
-        // SAFETY: index_key_info points to Sorter-owned data that outlives all records.
-        let index_key_info = unsafe { self.index_key_info.as_ref() };
 
         for ((&self_val, &other_val), key_info) in self_values
             .iter()
             .zip(other_values.iter())
-            .zip(index_key_info.iter())
+            .zip(key_info.iter())
         {
             let cmp = cmp_in_column(&self_val, &other_val, key_info);
             if cmp != Ordering::Equal {
@@ -1020,41 +1034,18 @@ impl ArenaSortableRecord {
     }
 }
 
-impl Ord for ArenaSortableRecord {
-    #[inline]
-    #[turso_macros::spec(ensures: |out| *out == self.full_cmp(other))]
-    fn cmp(&self, other: &Self) -> Ordering {
-        match self.norm_key.cmp(&other.norm_key) {
-            Ordering::Equal if self.norm_decisive && other.norm_decisive => Ordering::Equal,
-            Ordering::Equal => self.full_cmp(other),
-            ord => ord,
-        }
-    }
-}
-
-impl PartialOrd for ArenaSortableRecord {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for ArenaSortableRecord {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for ArenaSortableRecord {}
-
 /// Returns true when each record is not greater than the next one by the full key comparison.
 /// Only the specs use this function.
 #[cfg(anodized_panic)]
-fn records_in_order<'a>(records: impl Iterator<Item = &'a NonNull<ArenaSortableRecord>>) -> bool {
+fn records_in_order<'a>(
+    records: impl Iterator<Item = &'a NonNull<ArenaSortableRecord>>,
+    key_info: &[KeyInfo],
+) -> bool {
     // SAFETY: the callers pass records whose arena is not reset.
     let records: Vec<&ArenaSortableRecord> = records.map(|r| unsafe { r.as_ref() }).collect();
     records
         .windows(2)
-        .all(|pair| pair[0].full_cmp(pair[1]) != Ordering::Greater)
+        .all(|pair| pair[0].full_cmp(pair[1], key_info) != Ordering::Greater)
 }
 
 /// Heap-allocated record for external merge sort. Used when records are read
