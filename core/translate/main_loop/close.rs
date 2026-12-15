@@ -724,15 +724,15 @@ fn emit_table_read_advance(
                     // A seek key with an IN column seeks again for the next
                     // IN value.
                     if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
-                        emit_in_seek_end(program, None, loop_start, meta);
+                        emit_in_seek_end(program, None, meta);
                     }
                 }
                 Search::InSeek { index, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
                         .as_ref()
                         .expect("InSeek must have metadata");
-                    let matching_rows_cursor_id = index.as_ref().map(|_| iteration_cursor_id);
-                    emit_in_seek_end(program, matching_rows_cursor_id, loop_start, meta);
+                    let matching_rows = index.as_ref().map(|_| (iteration_cursor_id, loop_start));
+                    emit_in_seek_end(program, matching_rows, meta);
                 }
             }
         }

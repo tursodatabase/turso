@@ -683,17 +683,28 @@ pub(super) fn emit_table_read_start(
                     }
                 }
                 Search::InSeek { index, source } => {
-                    let meta = emit_in_seek_start(
+                    let values = open_in_seek_source_cursor(
                         program,
                         table_references,
                         &t_ctx.resolver,
                         index.as_ref(),
                         source,
+                        0,
+                    )?;
+                    let index_cursor_id = index.as_ref().map(|_| {
+                        index_cursor_id.expect("an indexed IN search must have an index cursor")
+                    });
+                    let meta = values.emit_seek(
+                        program,
+                        table_references,
+                        &t_ctx.resolver,
                         table_cursor_id,
-                        index_cursor_id,
-                        loop_start,
+                        index_cursor_id.map(|cursor| (cursor, loop_start)),
                         loop_end,
                     )?;
+                    if let (Some(index), Some(table)) = (index_cursor_id, table_cursor_id) {
+                        program.emit_deferred_seek(index, table);
+                    }
                     t_ctx.meta_in_seeks[joined_table_index] = Some(meta);
                 }
             }
