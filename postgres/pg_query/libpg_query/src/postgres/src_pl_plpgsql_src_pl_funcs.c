@@ -38,6 +38,7 @@
 
 #include "postgres.h"
 
+#include "miscadmin.h"
 #include "plpgsql.h"
 #include "utils/memutils.h"
 
@@ -327,6 +328,13 @@ plpgsql_statement_tree_walker_impl(PLpgSQL_stmt *stmt,
 								   plpgsql_expr_walker_callback expr_callback,
 								   void *context)
 {
+	/*
+	 * Turso: guard against stack overflow due to deeply nested statements.
+	 * libpg_query runs in the threads of its host program, whose stacks can
+	 * be smaller than the stack of a PostgreSQL backend.
+	 */
+	check_stack_depth();
+
 #define S_WALK(st) stmt_callback(st, context)
 #define E_WALK(ex) expr_callback(ex, context)
 #define S_LIST_WALK(lst) foreach_ptr(PLpgSQL_stmt, st, lst) S_WALK(st)
@@ -658,9 +666,12 @@ static void free_expr(PLpgSQL_expr *expr, void *context);
 static void
 free_stmt(PLpgSQL_stmt *stmt, void *context)
 {
-	if (stmt == NULL)
-		return;
-	plpgsql_statement_tree_walker(stmt, free_stmt, free_expr, NULL);
+	/*
+	 * Turso: free_expr does nothing in libpg_query, so a walk of the tree
+	 * frees nothing. libpg_query calls this outside of PG_TRY, where the error
+	 * of check_stack_depth cannot be caught, and a walk of a deeply nested
+	 * tree can overflow the stack. So do not walk the tree.
+	 */
 }
 
 

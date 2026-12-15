@@ -594,6 +594,22 @@ expect error {
     UNIQUE predicate is not yet implemented
 }
 
+# PostgreSQL compiles a body with deeply nested statements. tursopg cannot
+# read the parse tree of such a body: the Protobuf decoder of pg_query has a
+# recursion limit, which 60 nested blocks pass. A Rust test checks deeper
+# bodies, which pass the depth limit of the Protobuf output of libpg_query.
+@compat-gap "syntax:plpgsql-nesting-depth"
+test plpgsql-body-with-60-nested-blocks {
+    CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN BEGIN RETURN NEW; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END; END $$;
+    SELECT proname FROM pg_proc WHERE proname = 'keep_row';
+}
+expect {
+    keep_row
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
 # PostgreSQL reads a type written with %TYPE before it looks for an existing
 # function. tursopg cannot read one.
 

@@ -60,6 +60,14 @@ The PostgreSQL version is the version in `postgres/version`. A test in
   Without the cast, a product can overflow before it becomes a `Size`, and
   CodeQL reports it (`cpp/integer-multiplication-cast-to-long`). Make this
   change again when you make the files again.
+- `libpg_query/src/postgres/src_pl_plpgsql_src_pl_funcs.c`: the walker of
+  PL/pgSQL statements checks the stack depth, and `free_stmt` does not walk
+  the statement tree. PostgreSQL does not check the stack depth there, because
+  a backend has a large stack. libpg_query runs on the threads of its host
+  program: in tursopg, a body with 3000 nested blocks overflowed a 2 MiB stack.
+  `free_expr` does nothing in libpg_query, so the walk of `free_stmt` freed
+  nothing. It runs outside of `PG_TRY`, where the error of the check cannot be
+  caught. Make this change again when you make the files again.
 
 ## How to make the files of `libpg_query/` again
 

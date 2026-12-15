@@ -30,11 +30,21 @@ use crate::ParseError;
 pub(crate) fn compile(sql: &str) -> Result<Result<PLpgSqlFunction, CompileError>, ParseError> {
     let result = match pg_query::parse_plpgsql_protobuf(sql) {
         Ok(result) => result,
+        Err(pg_query::Error::Parse(message)) if NESTING_ERRORS.contains(&message.as_str()) => {
+            return Ok(Err(CompileError::NestedTooDeeply));
+        }
         Err(pg_query::Error::Parse(message)) => {
             return match definition_error(&message) {
                 Some(error) => Err(error),
-                None => Ok(Err(CompileError(message))),
+                None => Ok(Err(CompileError::Compiler(message))),
             };
+        }
+        // prost refuses a message that is nested more deeply than its
+        // recursion limit, which a body with about 50 nested blocks reaches.
+        Err(pg_query::Error::Decode(error))
+            if error.to_string().contains("recursion limit reached") =>
+        {
+            return Ok(Err(CompileError::NestedTooDeeply));
         }
         Err(other) => return Err(ParseError::internal_error(other.to_string())),
     };
@@ -50,9 +60,14 @@ pub(crate) fn compile(sql: &str) -> Result<Result<PLpgSqlFunction, CompileError>
         .ok_or_else(|| ParseError::internal_error("the statement defines no PL/pgSQL function"))
 }
 
-/// An error of the PL/pgSQL compiler for the body of a function, with the
-/// message that libpg_query gives.
-pub(crate) struct CompileError(String);
+/// An error of the PL/pgSQL compiler for the body of a function.
+pub(crate) enum CompileError {
+    /// An error of the compiler, with the message that libpg_query gives.
+    Compiler(String),
+    /// The statements of the body are nested more deeply than libpg_query or
+    /// pg_query can give the parse tree. PostgreSQL compiles such a body.
+    NestedTooDeeply,
+}
 
 impl CompileError {
     /// The error of PostgreSQL for a function with the body `body` that the
@@ -76,7 +91,14 @@ impl CompileError {
     // holds its SQLSTATE, its hint and the step that raised it would replace
     // the tables.
     pub(crate) fn into_parse_error(self, body: &str, check_function_bodies: bool) -> ParseError {
-        let message = self.0;
+        let message = match self {
+            CompileError::Compiler(message) => message,
+            CompileError::NestedTooDeeply => {
+                return ParseError::not_supported(
+                    "a PL/pgSQL function whose statements are nested this deeply",
+                );
+            }
+        };
         // libpg_query cannot look up most objects of a database, and gives this
         // error where PostgreSQL would look one up. It also gives a variable
         // declared with %TYPE or %ROWTYPE a scalar type, so it finds no field
@@ -132,6 +154,14 @@ fn definition_error(message: &str) -> Option<ParseError> {
     }
     known_error(DEFINITION_ERRORS, message)
 }
+
+/// The messages of libpg_query for a body whose statements are nested too
+/// deeply: the check of the stack depth in the walkers of the parse tree,
+/// and the limit of the Protobuf output (pg_query_outfuncs_protobuf.c).
+const NESTING_ERRORS: &[&str] = &[
+    "stack depth limit exceeded",
+    "parse tree is nested too deeply to serialize to protobuf",
+];
 
 /// The message of the PL/pgSQL compiler for a qualified name that is not a
 /// variable, such as a field `r.a` of a variable `r` (pl_gram.y).
