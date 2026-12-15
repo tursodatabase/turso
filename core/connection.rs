@@ -3685,7 +3685,8 @@ impl Connection {
     }
 
     /// Statements prepared under the previous role are prepared again, because
-    /// privileges are checked when a statement is prepared.
+    /// a statement is compiled for one role: the checks that run when it is
+    /// prepared, and the row-level security that limits it, are of that role.
     pub fn set_current_role(&self, role: RoleId) {
         *self.current_role.write() = role;
         self.bump_prepare_context_generation();
@@ -4724,7 +4725,7 @@ impl Connection {
         callback: crate::ContextCollationFunction,
         context_destructor: Option<crate::ContextDestructor>,
     ) {
-        let normalized_name = crate::util::fold_ascii_case(&name);
+        let normalized_name = crate::util::fold_ascii_case(&name).into_owned();
         Arc::make_mut(&mut self.syms.write().collations).insert(
             normalized_name.clone(),
             function::ExternalCollation::new(
@@ -4739,7 +4740,7 @@ impl Connection {
 
     pub fn unregister_external_collation(&self, name: &str) {
         if Arc::make_mut(&mut self.syms.write().collations)
-            .remove(&crate::util::fold_ascii_case(name))
+            .remove(crate::util::fold_ascii_case(name).as_ref())
             .is_some()
         {
             self.bump_prepare_context_generation();
@@ -5625,14 +5626,15 @@ impl SymbolTable {
     /// The function with the name `name`, whatever number of arguments it
     /// takes.
     pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
-        self.functions
-            .get(name)
-            .or_else(|| self.functions.get(&crate::util::fold_ascii_case(name)))
+        self.functions.get(name).or_else(|| {
+            self.functions
+                .get(crate::util::fold_ascii_case(name).as_ref())
+        })
     }
 
     pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
         self.collations
-            .get(&crate::util::fold_ascii_case(name))
+            .get(crate::util::fold_ascii_case(name).as_ref())
             .map(|external| external.collation)
     }
 

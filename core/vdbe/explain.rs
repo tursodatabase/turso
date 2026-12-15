@@ -1097,6 +1097,15 @@ pub fn insn_to_row(
                 0,
                 "".to_string(),
             ),
+            Insn::CheckPermissions { relation } => (
+                "CheckPermissions",
+                0,
+                0,
+                0,
+                Value::build_text(relation.object.to_string()),
+                0,
+                format!("needs {:?}", relation.required),
+            ),
             Insn::Transaction { db, tx_mode, schema_cookie} => (
                 "Transaction",
                 *db as i64,

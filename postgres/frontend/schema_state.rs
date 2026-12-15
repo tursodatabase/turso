@@ -1,6 +1,7 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
-//! relation catalog of [`crate::classes`], the roles of [`crate::roles`]
+//! relation catalog of [`crate::classes`] with the policies of
+//! [`crate::policies`], the roles of [`crate::roles`]
 //! with their memberships of [`crate::auth_members`], the functions of
 //! [`crate::function_catalog`] and the privileges on schemas of
 //! [`crate::namespace::acl`], each loaded from its own table.
@@ -18,6 +19,7 @@ use crate::classes::{self, ClassCatalog};
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes;
 use crate::namespace::{self, acl::NamespaceAcls};
+use crate::policies;
 use crate::roles::{self, RoleCatalog};
 
 #[derive(Debug, Clone, Default)]
@@ -70,6 +72,8 @@ enum Table {
     Classes,
     /// `pg_index`, for the table of each index.
     Indexes,
+    /// `pg_policy`, for the policies of each table.
+    Policies,
     Roles,
     Memberships,
     Functions,
@@ -77,9 +81,10 @@ enum Table {
 }
 
 impl Table {
-    const ALL: [Table; 6] = [
+    const ALL: [Table; 7] = [
         Table::Classes,
         Table::Indexes,
+        Table::Policies,
         Table::Roles,
         Table::Memberships,
         Table::Functions,
@@ -92,6 +97,7 @@ impl Table {
         Ok(match self {
             Table::Classes => classes::schema_state_query(schema)?,
             Table::Indexes => indexes::schema_state_query(schema),
+            Table::Policies => policies::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
             Table::Functions => function_catalog::schema_state_query(schema),
@@ -134,6 +140,7 @@ impl LoadStep for SchemaStateRows {
         match table {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
             Table::Indexes => self.classes.set_index_tables(rows)?,
+            Table::Policies => self.classes.set_policies(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,

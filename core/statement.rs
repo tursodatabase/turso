@@ -1626,6 +1626,15 @@ impl Statement {
         if value.payload_bytes() > self.connection.value_limit() {
             return Err(LimboError::TooBig);
         }
+        // The first push to a Vec makes room for 4 values, also when the
+        // program has one parameter. Thus the first bind makes room for the
+        // parameters of the program only. A clear of the bindings keeps the
+        // room.
+        if self.state.parameters.capacity() == 0 {
+            self.state
+                .parameters
+                .reserve_exact(self.program.parameters.count());
+        }
         self.state.bind_at(index, value)?;
         Ok(())
     }

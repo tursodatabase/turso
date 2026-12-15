@@ -18,7 +18,7 @@ fn session_runs_as_the_role_it_was_opened_as() {
     assert_eq!(current_user(&alice), "alice");
     assert_eq!(session_user(&alice), "alice");
     assert!(!alice.inner().current_role_is_superuser());
-    let Err(error) = alice.query("SELECT x FROM t") else {
+    let Err(error) = alice.execute("SELECT x FROM t") else {
         panic!("a role without privileges read table t");
     };
     assert_eq!(error.to_string(), "permission denied for table t");
@@ -229,6 +229,31 @@ fn statement_prepared_as_role_without_privileges_runs_after_reset_role() {
 
     create.run_collect_rows().unwrap();
     conn.execute("SELECT x FROM t").unwrap();
+}
+
+/// As in PostgreSQL, a role can prepare a statement on a table that it has no
+/// privileges on, and the statement checks the privileges each time it runs.
+#[test]
+fn statement_checks_table_privileges_each_time_it_runs() {
+    let db = TempDatabase::builder().build();
+    let superuser = db.connect_postgres();
+    superuser.execute("CREATE ROLE alice").unwrap();
+    superuser.execute("CREATE TABLE t (x INT)").unwrap();
+    superuser.execute("INSERT INTO t VALUES (1)").unwrap();
+    let alice = connect_as(&db, "alice");
+    let mut read = alice.prepare("SELECT x FROM t").unwrap();
+
+    let error = read.run_collect_rows().unwrap_err();
+    assert_eq!(error.to_string(), "permission denied for table t");
+    read.reset().unwrap();
+
+    superuser.execute("GRANT SELECT ON t TO alice").unwrap();
+    assert_eq!(read.run_collect_rows().unwrap()[0][0].to_string(), "1");
+    read.reset().unwrap();
+
+    superuser.execute("REVOKE SELECT ON t FROM alice").unwrap();
+    let error = read.run_collect_rows().unwrap_err();
+    assert_eq!(error.to_string(), "permission denied for table t");
 }
 
 /// Foreign-key checks and actions need no privileges on the other table, as
@@ -778,7 +803,7 @@ fn database_without_the_membership_table_opens_read_only_without_memberships() {
 
     assert_eq!(memberships(&conn), vec![]);
     conn.execute("SET ROLE alice").unwrap();
-    let error = conn.query("SELECT x FROM t").err().unwrap();
+    let error = conn.execute("SELECT x FROM t").unwrap_err();
     assert_eq!(error.to_string(), "permission denied for table t");
     conn.execute("RESET ROLE").unwrap();
     assert!(conn.execute("GRANT readers TO alice").is_err());
@@ -1012,7 +1037,7 @@ fn logged_in_role_reads_through_a_policy_after_set_role() {
 
     let app_login = connect_as(&db, "app_login");
 
-    let error = app_login.query("SELECT id FROM todos").err().unwrap();
+    let error = app_login.execute("SELECT id FROM todos").unwrap_err();
     assert_eq!(error.to_string(), "permission denied for table todos");
     app_login.execute("SET ROLE guest").unwrap();
     assert_eq!(todo_ids(&app_login), Vec::<String>::new());
@@ -1297,7 +1322,7 @@ fn session_of_a_dropped_role_keeps_running_without_privileges() {
 
     let mut stmt = alice.query("SELECT 1").unwrap().unwrap();
     assert_eq!(stmt.run_collect_rows().unwrap()[0][0].to_string(), "1");
-    let Err(error) = alice.query("SELECT x FROM t") else {
+    let Err(error) = alice.execute("SELECT x FROM t") else {
         panic!("the session of a dropped role read table t");
     };
     assert_eq!(error.to_string(), "permission denied for table t");

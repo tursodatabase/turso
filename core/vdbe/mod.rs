@@ -1150,8 +1150,9 @@ pub struct ProgramState {
     pub pc: InsnReference,
     pub(crate) cursors: Vec<Option<Cursor>>,
     /// Database id associated with each opened cursor. Ephemeral and pseudo
-    /// cursors have no database id.
-    cursor_databases: Vec<Option<usize>>,
+    /// cursors have no database id. Most statements have one cursor, which
+    /// the list keeps inline with no allocation, in the size of a Vec.
+    cursor_databases: SmallVec<[Option<usize>; 1]>,
     /// Immutable execution/storage context captured when each index-method
     /// cursor is first opened for this statement.
     pub(crate) index_method_contexts:
@@ -1372,7 +1373,7 @@ impl ProgramState {
         nan_policy: NanPolicy,
     ) -> Self {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
-        let cursor_databases = vec![None; max_cursors];
+        let cursor_databases = smallvec::smallvec![None; max_cursors];
         let registers = registers::Registers::new(max_registers, nan_policy);
         Self {
             check_countdown: 1,
@@ -1751,7 +1752,15 @@ impl ProgramState {
         if self.mv_store(connection).is_some() {
             // MVCC keeps one tx id on the connection. A writer waits for
             // sibling readers, and a reader waits for sibling readers/writers.
-            return self.auto_txn_cleanup == TxnCleanup::RollbackTxn
+            // The last active statement also ends an attached MVCC
+            // transaction that is open in autocommit mode, like the rule for
+            // attached pagers below. A statement can leave one open: when the
+            // begin on the main database fails, the begin on the attached
+            // database has already run, and a sibling statement that is still
+            // active keeps the abort from ending the transaction.
+            let ends_txn = self.auto_txn_cleanup == TxnCleanup::RollbackTxn
+                || (connection.get_auto_commit() && connection.next_attached_mv_tx().is_some());
+            return ends_txn
                 && connection.n_active_root_statements.load(Ordering::SeqCst)
                     == i32::from(self_counted)
                 && (self.is_active_write || active_writers == 0);
