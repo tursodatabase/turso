@@ -1509,12 +1509,15 @@ fn emit_new_table_rows(
     crate::attrdefs::emit_new_table_defaults(program, rows.ctx, table_oid_reg, btree)?;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
+    // The rows of pg_constraint, which do not change while the statement is
+    // translated.
+    let constraint_rows = std::cell::OnceCell::new();
     let mut new_index = |program: &mut ProgramBuilder,
                          key: ConstraintKey<'_>,
                          engine_name: Option<&str>,
                          index: NewIndex|
      -> turso_core::Result<()> {
-        let name = constraint_index_name(rows.schema, table, key, &chosen_names)?;
+        let name = constraint_index_name(rows, &constraint_rows, table, key, &chosen_names)?;
         chosen_names.push(name.clone());
         rows.new_relation(
             program,
@@ -1651,9 +1654,13 @@ enum ConstraintKey<'a> {
 /// The name PostgreSQL gives the index of a constraint: the constraint's
 /// name when the statement wrote one, otherwise `<table>_pkey` or
 /// `<table>_<columns>_key`, followed by the first number that makes it
-/// unused in the namespace.
+/// unused in the namespace. As PostgreSQL's ChooseRelationName does for a
+/// constraint, the number also makes the name differ from the constraints of
+/// the namespace. `constraint_rows` keeps the rows of pg_constraint after the
+/// first read.
 fn constraint_index_name(
-    schema: &Schema,
+    rows: &ClassRowWriter<'_>,
+    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
     table: &CreateTable<'_>,
     key: ConstraintKey<'_>,
     chosen_names: &[String],
@@ -1686,8 +1693,20 @@ fn constraint_index_name(
     };
     let is_taken = |name: &str| {
         chosen_names.iter().any(|chosen| chosen == name)
-            || class_catalog(schema)
+            || class_catalog(rows.schema)
                 .is_some_and(|catalog| catalog.name_is_taken(table.namespace, name))
+    };
+    // pg_constraint lists the constraints of the main database only.
+    let is_constraint = |name: &str| {
+        rows.ctx.database_id == MAIN_DB_ID
+            && crate::catalog::pg_constraint_name_use(
+                rows.connection,
+                constraint_rows,
+                table.namespace,
+                table.name,
+                name,
+            )
+            .0
     };
     if let Some(name) = written {
         if is_taken(&name) {
@@ -1700,7 +1719,7 @@ fn constraint_index_name(
         return Ok(name);
     }
     available_object_name(table_name, columns.as_deref(), label, |name| {
-        Ok(is_taken(name))
+        Ok(is_taken(name) || is_constraint(name))
     })
 }
 
