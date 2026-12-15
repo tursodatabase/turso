@@ -124,9 +124,14 @@ fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorCho
     if has_network(&types) && is_operator_of_inet {
         return network_operator_choice(op, &types);
     }
+    // A parameter is sent as text, and is read as the type of the other
+    // operand as a string literal is.
     let (literal, ty) = match (operands, types.as_slice()) {
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
-        | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
+        | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (Some(literal), ty),
+        ([OperandType::Untyped, _], [_, Some(ty)]) | ([_, OperandType::Untyped], [Some(ty), _]) => {
+            (None, ty)
+        }
         _ => {
             let choice = implicit_cast_choice(op, &types)?;
             return Ok(choice.unwrap_or_else(|| operator_function_choice(op, &types)));
@@ -156,14 +161,26 @@ fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorCho
     let Some(row) = OPERATORS.iter().find(takes_two) else {
         return Ok(implicit_cast_choice(op, &types)?.unwrap_or(OperatorChoice::LeftToTheEngine));
     };
-    if is_spelling_left_to_the_engine(literal, ty) {
-        return Ok(OperatorChoice::LeftToTheEngine);
+    if let Some(literal) = literal {
+        if is_spelling_left_to_the_engine(literal, ty) {
+            return Ok(OperatorChoice::LeftToTheEngine);
+        }
+        check_number_literal(literal, ty)?;
     }
-    check_number_literal(literal, ty)?;
+    // The engine reads a string literal as the type of its operand; a
+    // parameter holds the text it was sent as, and is cast.
+    let cast_operands = if literal.is_some() {
+        vec![]
+    } else {
+        operands
+            .iter()
+            .map(|operand| matches!(operand, OperandType::Untyped))
+            .collect()
+    };
     Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
         operands: vec![ty.cast_to.clone(), ty.cast_to.clone()],
-        cast_operands: vec![],
+        cast_operands,
         function: operator_function(op, &[ty, ty]),
     }))
 }

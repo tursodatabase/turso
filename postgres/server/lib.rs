@@ -1060,26 +1060,12 @@ fn pg_bytes_to_value(
         return read(connection, text).map_err(|error| pg_error(error.into()));
     }
 
-    match *pg_type {
-        // FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
-        // UNKNOWN: try to infer type from text content (numeric-looking values
-        // should be bound as numbers so comparisons with COUNT/SUM etc. work)
-        Type::UNKNOWN => {
-            if let Ok(i) = text.parse::<i64>() {
-                Ok(Value::from_i64(i))
-            } else if let Ok(f) = text.parse::<f64>() {
-                Ok(Value::from_f64(f))
-            } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("t") {
-                Ok(Value::from_i64(1))
-            } else if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("f") {
-                Ok(Value::from_i64(0))
-            } else {
-                Ok(Value::from_text(text.to_owned()))
-            }
-        }
-        // TEXT, VARCHAR, and all other types → text
-        _ => Ok(Value::from_text(text.to_owned())),
-    }
+    // A parameter of unknown type, and of a type with no input function here,
+    // keeps its text, as PostgreSQL's unknown type does: the statement reads it
+    // as the type of the column it is written to or the operand it is compared
+    // with. Reading it as a number or a boolean here would write `007` to a
+    // text column as 7.
+    Ok(Value::from_text(text.to_owned()))
 }
 
 fn encode_value(
@@ -1907,11 +1893,10 @@ mod tests {
         );
     }
 
-    /// Known gap: PostgreSQL stores the text 'true' of an untyped parameter in
-    /// a jsonb column as the JSON value true. tursopg binds it as a boolean,
-    /// which the column stores as the number 1.
+    /// PostgreSQL stores the text 'true' of an untyped parameter in a jsonb
+    /// column as the JSON value true.
     #[test]
-    fn untyped_parameter_true_in_jsonb_is_a_known_gap() {
+    fn untyped_parameter_true_in_jsonb_is_json_true() {
         let conn = memory_connection();
         conn.execute("CREATE TABLE w (j jsonb)").unwrap();
         let mut portal = Portal::<String>::default();
@@ -1926,7 +1911,49 @@ mod tests {
         stmt.run_collect_rows().unwrap();
         let mut stmt = conn.prepare("SELECT j::text FROM w").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
-        assert_eq!(rows, [[Value::from_text("1")]]);
+        assert_eq!(rows, [[Value::from_text("true")]]);
+    }
+
+    /// An untyped parameter keeps its text in a text column, and is read as
+    /// the type of a number or boolean operand or column it meets.
+    #[test]
+    fn untyped_parameters_are_read_as_the_type_of_their_context() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE w (id int PRIMARY KEY, s text, n int, b boolean)")
+            .unwrap();
+        let bind = |sql: &str, texts: &[&str]| {
+            let mut portal = Portal::<String>::default();
+            portal.statement = Arc::new(StoredStatement::new(
+                String::new(),
+                String::new(),
+                vec![None; texts.len()],
+            ));
+            portal.parameters = texts
+                .iter()
+                .map(|text| Some(text.as_bytes().to_vec().into()))
+                .collect();
+            let mut stmt = conn.prepare(sql).unwrap();
+            bind_portal_parameters(&mut stmt, &portal).unwrap();
+            stmt.run_collect_rows().unwrap()
+        };
+        for (id, text) in ["007", "true", "f", "1.50", "1e3"].iter().enumerate() {
+            let id = id.to_string();
+            let rows = bind(
+                "INSERT INTO w (id, s) VALUES ($1, $2) RETURNING s",
+                &[&id, text],
+            );
+            assert_eq!(rows, [[Value::from_text(text.to_string())]], "{text}");
+        }
+        bind(
+            "INSERT INTO w (id, n, b) VALUES ($1, $2, $3)",
+            &["10", "5", "true"],
+        );
+        let rows = bind("SELECT id FROM w WHERE n = $1 AND b = $2", &["5", "true"]);
+        assert_eq!(rows, [[Value::from_i64(10)]]);
+        let rows = bind("SELECT count(*) > $1 FROM w", &["3"]);
+        assert_eq!(rows, [[Value::from_i64(1)]]);
+        let rows = bind("SELECT $1 + 1", &["2"]);
+        assert_eq!(rows, [[Value::from_i64(3)]]);
     }
 
     /// PostgreSQL reads the text '20240101' of an untyped parameter compared
@@ -2737,27 +2764,11 @@ mod tests {
     }
 
     #[test]
-    fn test_unknown_type_inference() {
-        // UNKNOWN type should infer integers from numeric-looking strings
-        let val = pg_bytes_to_value(b"42", &Type::UNKNOWN, None).unwrap();
-        assert!(matches!(
-            val,
-            Value::Numeric(turso_core::Numeric::Integer(42))
-        ));
-
-        // UNKNOWN type should infer floats
-        let val = pg_bytes_to_value(b"3.14", &Type::UNKNOWN, None).unwrap();
-        if let Value::Numeric(turso_core::Numeric::Float(f)) = val {
-            #[allow(clippy::approx_constant)]
-            let expected = 3.14;
-            assert!((f64::from(f) - expected).abs() < 0.001);
-        } else {
-            panic!("Expected Float");
+    fn untyped_parameter_keeps_its_text() {
+        for text in ["42", "3.14", "007", "true", "f", "hello"] {
+            let val = pg_bytes_to_value(text.as_bytes(), &Type::UNKNOWN, None).unwrap();
+            assert_eq!(val, Value::from_text(text.to_owned()), "{text}");
         }
-
-        // UNKNOWN type should keep text for non-numeric strings
-        let val = pg_bytes_to_value(b"hello", &Type::UNKNOWN, None).unwrap();
-        assert!(matches!(val, Value::Text(_)));
     }
 
     /// Known gap: PostgreSQL 18 describes `1.5::numeric` as numeric (oid
