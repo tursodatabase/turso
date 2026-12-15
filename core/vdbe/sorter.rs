@@ -616,18 +616,14 @@ impl Sorter {
         self.chunks.try_push(chunk)?;
 
         self.records.clear();
-        // A reset keeps the newest chunk of the arena, about half of its
-        // memory. A next run as large as this one would add a chunk twice as
-        // large as the kept one, and its arena would be 1.5 times the arena of
-        // this run. One chunk as large as all the chunks of this run holds such
-        // a run, and the next resets keep it.
-        let run_bytes = self.arena.allocated_bytes();
-        self.arena.reset();
-        if self.arena.allocated_bytes() < run_bytes {
-            // Free the kept chunk before the new one is allocated.
-            self.arena = Bump::new();
-            self.arena = Bump::try_with_capacity(run_bytes)?;
-        }
+        // Each chunk of an arena is two times as large as the chunk before it.
+        // A reset keeps only the newest chunk, about half of the memory of this
+        // run, so a next run as large as this one adds a chunk two times as
+        // large: 1.5 times the memory of this run. One chunk as large as this
+        // run adds a chunk two times as large as the run when the next run is a
+        // little larger. A new arena grows again from a small chunk, so a next
+        // run gets about as much memory as it needs, as this run did.
+        self.arena = Bump::new();
 
         self.current_buffer_size = 0;
         self.max_payload_size_in_buffer = 0;
