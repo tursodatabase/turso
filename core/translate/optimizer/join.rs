@@ -485,8 +485,9 @@ struct WhereTermInfo {
 /// What the join order search reads about the `WHERE` terms. The search does
 /// not change the terms, so this is built once for each search.
 struct WhereTermsInfo {
-    /// One entry for each `WHERE` term, in the same order.
-    terms: Vec<WhereTermInfo>,
+    /// One entry for each `WHERE` term, in the same order. Most searches have
+    /// one term, so the list keeps the entry of one term inline.
+    terms: SmallVec<[WhereTermInfo; 1]>,
     /// For each table, the union of the table masks of the terms that read it.
     /// Most searches have one table, so the list keeps one entry inline.
     table_connections: SmallVec<[TableMask; 1]>,
@@ -2459,10 +2460,10 @@ fn build_where_term_info(
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
     resolver: &Resolver,
-) -> Result<Vec<WhereTermInfo>> {
+) -> Result<SmallVec<[WhereTermInfo; 1]>> {
     // A collect into a `Result` does not know the number of terms, so its
     // list starts with room for 4 entries, also for one term.
-    let mut terms = Vec::with_capacity(where_clause.len());
+    let mut terms = SmallVec::with_capacity(where_clause.len());
     for term in where_clause {
         let equal_tables = if term.consumed {
             None

@@ -796,7 +796,9 @@ pub fn constraints_from_where_clause(
     // A term's collation is the same for every table it constrains, and
     // deciding it means working out the types of its operands, so each term's
     // collation is decided at most once, the first time a table needs it.
-    let mut term_collations: Vec<Option<CollationSeq>> = vec![None; where_clause.len()];
+    // Most WHERE clauses have a few terms, so the slots of 4 terms are inline.
+    let mut term_collations: SmallVec<[Option<CollationSeq>; 4]> =
+        smallvec::smallvec![None; where_clause.len()];
     // A collect into a `Result` does not know the number of tables, so its
     // list starts with room for 4 entries of 160 bytes, also for one table.
     let joined_tables = table_references.joined_tables();

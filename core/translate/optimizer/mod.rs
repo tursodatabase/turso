@@ -2975,13 +2975,16 @@ fn find_table_access_plan(
 
     let mut access_methods_arena = Vec::new();
 
-    // For multi-table queries, collect index method candidates to pass to the DP algorithm.
-    // This allows the optimizer to consider index methods at any position in the join order.
+    // Most queries read one table, so the list keeps the estimate of one table
+    // inline.
     let base_table_rows = table_references
         .joined_tables()
         .iter()
         .map(|t| base_row_estimate(schema, t, params))
-        .collect::<Vec<_>>();
+        .collect::<SmallVec<[RowCountEstimate; 1]>>();
+
+    // For multi-table queries, collect index method candidates to pass to the DP algorithm.
+    // This allows the optimizer to consider index methods at any position in the join order.
 
     let index_method_candidates = if !is_single_table {
         collect_index_method_candidates(
