@@ -7352,6 +7352,7 @@ impl BTreeTable {
         // The rank only orders the keys of this column among themselves.
         // renumber_foreign_keys gives the final numbers.
         let mut new_foreign_keys = vec![];
+
         for (rank, constraint) in references.enumerate() {
             let fk = ForeignKey::from_column_constraint(
                 column_name,
@@ -7395,6 +7396,7 @@ impl BTreeTable {
                 let (column_index, _) = self
                     .get_column(&fk.child_columns[0])
                     .expect("a REFERENCES clause is in the definition of a column of its table");
+
                 (0, column_index, fk.decl_order)
             }
             ConstraintPlacement::Table => (1, 0, fk.decl_order),

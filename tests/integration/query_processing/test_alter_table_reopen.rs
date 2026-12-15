@@ -256,6 +256,7 @@ fn test_alter_table_foreign_keys_match_reopen() {
     let before: Vec<ForeignKeyRow> = {
         let db = TempDatabase::new_with_existent(&path);
         let conn = db.connect_limbo();
+
         for sql in [
             "CREATE TABLE p(id INTEGER PRIMARY KEY)",
             "CREATE TABLE q(id INTEGER PRIMARY KEY)",
@@ -267,6 +268,7 @@ fn test_alter_table_foreign_keys_match_reopen() {
         ] {
             conn.execute(sql).unwrap();
         }
+
         let rows = conn.exec_rows(foreign_key_list);
         conn.close().unwrap();
         rows

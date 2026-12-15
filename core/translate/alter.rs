@@ -1084,6 +1084,7 @@ pub fn translate_alter_table(
                 &constraints,
                 resolver.catalog.dialect.supports_namespaces(),
             )?;
+
             for constraint in &constraints {
                 if let ast::ColumnConstraint::Check { expr, source } = &constraint.constraint {
                     btree.check_constraints.push(CheckConstraint::new(
