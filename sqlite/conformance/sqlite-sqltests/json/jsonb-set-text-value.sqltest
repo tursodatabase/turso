@@ -49,3 +49,48 @@ expect {
     8B7B685C7530303035
 }
 
+
+# A new object key created from an unquoted path label is stored as TEXTRAW,
+# like SQLite stores it. The key bytes stay valid JSONB when they hold a
+# quote or a control character.
+test jsonb_set_new_unquoted_key_is_textraw {
+    SELECT hex(jsonb_set('{}','$.a',1)), json_valid(jsonb_set('{}','$.a',1),8);
+}
+expect {
+    4C1A611331|1
+}
+
+test jsonb_insert_new_unquoted_key_is_textraw {
+    SELECT hex(jsonb_insert('{}','$.ab',1)), json_valid(jsonb_insert('{}','$.ab',1),8);
+}
+expect {
+    5C2A61621331|1
+}
+
+test jsonb_set_new_unquoted_key_raw_quote_is_textraw {
+    SELECT hex(jsonb_set('{}','$.a"b',1)), json_valid(jsonb_set('{}','$.a"b',1),8);
+}
+expect {
+    6C3A6122621331|1
+}
+
+test jsonb_set_new_unquoted_key_raw_tab_is_textraw {
+    SELECT hex(jsonb_set('{}','$.a'||char(9)||'b',1)), json_valid(jsonb_set('{}','$.a'||char(9)||'b',1),8);
+}
+expect {
+    6C3A6109621331|1
+}
+
+test jsonb_set_new_unquoted_key_control_character_is_textraw {
+    SELECT hex(jsonb_set('{}','$.k',char(5))), json_valid(jsonb_set('{}','$.k',char(5)),8);
+}
+expect {
+    4C1A6B1A05|1
+}
+
+test jsonb_set_quoted_key_is_textraw {
+    SELECT hex(jsonb_set('{}','$."a"',1)), json_valid(jsonb_set('{}','$."a"',1),8);
+}
+expect {
+    4C1A611331|1
+}

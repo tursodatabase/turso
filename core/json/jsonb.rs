@@ -141,65 +141,48 @@ fn push_text_with_escapes(
 /// escape at `first_escape`: segments of `text` as they are, with the bytes
 /// to escape replaced by their JSON escapes. This is the one escape table
 /// for JSON string output, used for JSON text and for JSONB payloads alike.
-/// The macro defines the function for the allocator type each cfg builds.
-macro_rules! append_escaped_bytes {
-    ($out:ident, $text:ident, $scanned:ident, $first_escape:ident, $escape_quote_and_backslash:ident) => {{
-        const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-        let mut pos = 0;
-        let mut len = $first_escape;
-        loop {
-            $out.extend_from_slice(&$text.as_bytes()[pos..pos + len]);
-            pos += len;
-            let Some(&b) = $text.as_bytes().get(pos) else {
-                break;
-            };
-            pos += 1;
-            match b {
-                b'"' => $out.extend_from_slice(b"\\\""),
-                b'\\' => $out.extend_from_slice(b"\\\\"),
-                0x08 => $out.extend_from_slice(b"\\b"),
-                0x0C => $out.extend_from_slice(b"\\f"),
-                b'\n' => $out.extend_from_slice(b"\\n"),
-                b'\r' => $out.extend_from_slice(b"\\r"),
-                b'\t' => $out.extend_from_slice(b"\\t"),
-                c => {
-                    // A control character without a short escape: \u00XX.
-                    $out.extend_from_slice(b"\\u00");
-                    $out.push(HEX_DIGITS[(c >> 4) as usize]);
-                    $out.push(HEX_DIGITS[(c & 0xF) as usize]);
-                }
+#[inline(never)]
+fn append_escaped_bytes<E: for<'a> Extend<&'a u8>>(
+    out: &mut E,
+    text: &str,
+    scanned: &[u8],
+    first_escape: usize,
+    escape_quote_and_backslash: bool,
+) {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut pos = 0;
+    let mut len = first_escape;
+    loop {
+        out.extend(&text.as_bytes()[pos..pos + len]);
+        pos += len;
+        let Some(&b) = text.as_bytes().get(pos) else {
+            break;
+        };
+        pos += 1;
+        match b {
+            b'"' => out.extend(b"\\\""),
+            b'\\' => out.extend(b"\\\\"),
+            0x08 => out.extend(b"\\b"),
+            0x0C => out.extend(b"\\f"),
+            b'\n' => out.extend(b"\\n"),
+            b'\r' => out.extend(b"\\r"),
+            b'\t' => out.extend(b"\\t"),
+            c => {
+                // A control character without a short escape: \u00XX.
+                out.extend(b"\\u00");
+                let digits = [
+                    HEX_DIGITS[(c >> 4) as usize],
+                    HEX_DIGITS[(c & 0xF) as usize],
+                ];
+                out.extend(digits.iter());
             }
-            len = escape_free_len(
-                &$scanned[pos..],
-                $text.len() - pos,
-                $escape_quote_and_backslash,
-            );
         }
-    }};
-}
-
-#[cfg(not(nightly))]
-#[inline(never)]
-fn append_escaped_bytes(
-    out: &mut Vec<u8>,
-    text: &str,
-    scanned: &[u8],
-    first_escape: usize,
-    escape_quote_and_backslash: bool,
-) {
-    append_escaped_bytes!(out, text, scanned, first_escape, escape_quote_and_backslash)
-}
-
-#[cfg(nightly)]
-#[inline(never)]
-fn append_escaped_bytes<A: crate::alloc::ApiAllocator>(
-    out: &mut std::vec::Vec<u8, A>,
-    text: &str,
-    scanned: &[u8],
-    first_escape: usize,
-    escape_quote_and_backslash: bool,
-) {
-    append_escaped_bytes!(out, text, scanned, first_escape, escape_quote_and_backslash)
+        len = escape_free_len(
+            &scanned[pos..],
+            text.len() - pos,
+            escape_quote_and_backslash,
+        );
+    }
 }
 
 /// The offset of the first of the first `limit` bytes of `rest` that `table`
@@ -4125,8 +4108,17 @@ pub(crate) fn plain_string_payload(element: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let payload = element.get(header_size..header_size.checked_add(len)?)?;
-    // ESCAPED_IN_TEXT marks the control characters, `"` and `\`.
-    (!payload.iter().any(|&byte| ESCAPED_IN_TEXT[byte as usize])).then_some(payload)
+    match element_type {
+        // TEXT and TEXTRAW store their bytes as they are, including raw
+        // control characters, quotes and backslashes.
+        ElementType::TEXT | ElementType::TEXTRAW => Some(payload),
+        // A TEXTJ payload holds escapes already; a byte needing escaping
+        // means the JSON text or SQL text differs from the stored bytes.
+        ElementType::TEXTJ => {
+            (!payload.iter().any(|&byte| ESCAPED_IN_TEXT[byte as usize])).then_some(payload)
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Whether the JSON text of the string `text` has an escape: `text` has a
@@ -4164,16 +4156,13 @@ fn read_text_payload(data: &[u8], start: usize, len: usize) -> Result<&[u8]> {
 /// Picks the element type for an object key created from a path label.
 /// A quoted label that contains a backslash carries escape sequences
 /// that must stay escape sequences, so it is stored as TEXT5 exactly
-/// like SQLite stores it; a quoted label without escapes is raw text
-/// (TEXTRAW). An unquoted label keeps the historical TEXT encoding,
-/// whose serialization also escapes the raw bytes.
+/// like SQLite stores it. Every other label is raw text (TEXTRAW):
+/// its bytes are stored as they are and escaped only on JSON output.
 fn new_key_element_type(path_key: &str, is_quoted: bool) -> ElementType {
     if is_quoted && path_key.contains('\\') {
         ElementType::TEXT5
-    } else if is_quoted {
-        ElementType::TEXTRAW
     } else {
-        ElementType::TEXT
+        ElementType::TEXTRAW
     }
 }
 

@@ -70,3 +70,11 @@ test json_each_fullkey_set_key_raw_double_quote {
 expect {
     242E2261226222
 }
+
+# An old blob with a raw quote in a TEXT key reads the same bytes as SQLite.
+test json_each_fullkey_legacy_text_raw_quote {
+    SELECT hex(fullkey), key, value FROM json_each(x'6C376122621331');
+}
+expect {
+    242E2261226222|a"b|1
+}

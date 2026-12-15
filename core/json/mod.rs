@@ -259,11 +259,9 @@ pub(crate) fn append_dbtype_as_jsonb(
             if matches!(strict, Conv::ToString)
                 || (text.subtype != TextSubtype::Json && !matches!(strict, Conv::Strict)) =>
         {
-            if matches!(strict, Conv::SetValue) {
-                jsonb::append_string_raw(data, text.as_str())?;
-            } else {
-                jsonb::append_string_literal(data, text.as_str())?;
-            }
+            // Constructors always store escaped text; SetValue goes through
+            // convert_ref_dbtype_to_jsonb and writes TEXTRAW.
+            jsonb::append_string_literal(data, text.as_str())?;
         }
         ValueRef::Numeric(Numeric::Integer(int)) if !matches!(strict, Conv::ToString) => {
             jsonb::append_i64(data, int)?;
