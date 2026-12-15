@@ -5,12 +5,16 @@
 //! show changes of that memory.
 
 use anyhow::Result;
-use turso::Database;
+use turso::{Connection, Database};
 
 use crate::workload::clean_db_files;
 
 /// Rows in the table of the fixture. The statements read them.
 const ROWS: usize = 100;
+
+/// Page cache size of [FootprintFixture::sort_rows_spilled], the smallest
+/// that a connection accepts.
+const SPILL_CACHE_PAGES: i64 = 200;
 
 /// A WAL database with one table of [ROWS] rows.
 pub struct FootprintFixture {
@@ -76,6 +80,20 @@ impl FootprintFixture {
     /// number of rows read.
     pub async fn sort_rows(&self) -> Result<usize> {
         let conn = self.db().connect()?;
+        Self::read_sorted_rows(&conn).await
+    }
+
+    /// As [Self::sort_rows], with a page cache of [SPILL_CACHE_PAGES] pages.
+    /// When the rows in the sorter reach the size of the page cache, the
+    /// sorter writes them to a file as one sorted run. At the end it merges
+    /// the runs.
+    pub async fn sort_rows_spilled(&self) -> Result<usize> {
+        let conn = self.db().connect()?;
+        conn.pragma_update("cache_size", SPILL_CACHE_PAGES).await?;
+        Self::read_sorted_rows(&conn).await
+    }
+
+    async fn read_sorted_rows(conn: &Connection) -> Result<usize> {
         let mut rows = conn
             .query("SELECT id, name, value FROM t ORDER BY name", ())
             .await?;

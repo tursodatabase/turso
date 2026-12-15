@@ -254,7 +254,9 @@ one connection that reads the table. The database files are made before the
 measurement, so the peak grows with N times the memory of one database,
 connection or statement. `sorted_rows[N]` reads a table of 1,000 or 10,000
 rows in the order of a column that has no index, so the sorter keeps all N
-rows in memory. The workloads are in `src/footprint.rs`.
+rows in memory. `spilled_sorted_rows[100000]` does the same sort with the
+smallest page cache (200 pages), so the sorter writes the rows to a file in
+three sorted runs and merges them. The workloads are in `src/footprint.rs`.
 
 ```bash
 cargo test -p memory-benchmark-codspeed --bench footprint -- --test

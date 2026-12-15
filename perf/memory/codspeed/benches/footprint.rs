@@ -17,6 +17,11 @@ const COUNTS: &[usize] = &[1, 8, 32];
 /// Row counts of the table that `sorted_rows` sorts.
 const SORTED_ROWS: &[usize] = &[1_000, 10_000];
 
+/// Row count of the table that `spilled_sorted_rows` sorts. The sorter writes
+/// about 35,000 of these rows to a file at a time, so it writes three sorted
+/// runs.
+const SPILLED_SORTED_ROWS: &[usize] = &[100_000];
+
 fn main() {
     divan::main();
 }
@@ -69,6 +74,24 @@ fn sorted_rows(bencher: Bencher, count: &usize) {
         })
         .bench_local_refs(|fixture| {
             black_box(rt.block_on(fixture.sort_rows()).unwrap());
+        });
+}
+
+#[turso_macros::divan_bench_single_call(args = SPILLED_SORTED_ROWS, sample_size = 1)]
+fn spilled_sorted_rows(bencher: Bencher, count: &usize) {
+    let count = *count;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    bencher
+        .with_inputs(|| {
+            let path = format!("{}.db", temp_path("spilled-sorted-rows"));
+            rt.block_on(FootprintFixture::with_rows(&path, count))
+                .unwrap()
+        })
+        .bench_local_refs(|fixture| {
+            black_box(rt.block_on(fixture.sort_rows_spilled()).unwrap());
         });
 }
 
