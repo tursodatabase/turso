@@ -243,6 +243,7 @@ fn validate_integrity_check_result(
                 LimboError::Busy
                     | LimboError::BusySnapshot
                     | LimboError::WriteWriteConflict
+                    | LimboError::RowLockConflict
                     | LimboError::CommitDependencyAborted
                     | LimboError::SchemaUpdated
                     | LimboError::SchemaConflict

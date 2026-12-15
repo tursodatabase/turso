@@ -67,6 +67,7 @@ impl ChaoticWorkload for BtreeRebalanceWorkload {
                     | LimboError::Busy
                     | LimboError::BusySnapshot
                     | LimboError::WriteWriteConflict
+                    | LimboError::RowLockConflict
                     | LimboError::CommitDependencyAborted
                     | LimboError::SchemaUpdated
                     | LimboError::SchemaConflict,

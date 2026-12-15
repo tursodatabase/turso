@@ -138,6 +138,7 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::Busy => "Busy",
         LimboError::BusySnapshot => "BusySnapshot",
         LimboError::WriteWriteConflict => "WriteWriteConflict",
+        LimboError::RowLockConflict => "RowLockConflict",
         LimboError::CommitDependencyAborted => "CommitDependencyAborted",
         LimboError::SchemaUpdated => "SchemaUpdated",
         LimboError::SchemaConflict => "SchemaConflict",
@@ -172,6 +173,7 @@ fn error_kind_to_limbo_error(kind: &str, message: &str) -> LimboError {
         "Busy" => LimboError::Busy,
         "BusySnapshot" => LimboError::BusySnapshot,
         "WriteWriteConflict" => LimboError::WriteWriteConflict,
+        "RowLockConflict" => LimboError::RowLockConflict,
         "CommitDependencyAborted" => LimboError::CommitDependencyAborted,
         "SchemaUpdated" => LimboError::SchemaUpdated,
         "SchemaConflict" => LimboError::SchemaConflict,
@@ -261,6 +263,9 @@ mod tests {
             }),
             (LimboError::WriteWriteConflict, |e| {
                 matches!(e, LimboError::WriteWriteConflict)
+            }),
+            (LimboError::RowLockConflict, |e| {
+                matches!(e, LimboError::RowLockConflict)
             }),
             (
                 LimboError::Corrupt("c".into()),
