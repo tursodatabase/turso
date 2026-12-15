@@ -6,4 +6,5 @@ require aeneas from git "https://github.com/AeneasVerif/aeneas" @ "7d2dc3990a594
 package turso_protocols
 
 @[default_target] lean_lib TursoProtocols where
-  roots := #[`TursoProtocols.Trusted.Dsl, `TursoProtocols.Trusted.DslTest, `TursoProtocols.CheckLib]
+  roots := #[`TursoProtocols.Extracted.Types, `TursoProtocols.Extracted.Funs,
+    `TursoProtocols.Trusted.Dsl, `TursoProtocols.Trusted.DslTest, `TursoProtocols.CheckLib]

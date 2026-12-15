@@ -65,6 +65,7 @@ use strum::EnumCount;
 use tracing::instrument;
 use tracing::Level;
 use turso_macros::spec;
+use turso_protocols::mvcc_exclusive as excl;
 
 pub mod checkpoint;
 #[cfg(not(nightly))]
@@ -92,7 +93,7 @@ use super::portable_logical::{
 pub mod tests;
 
 /// Sentinel value for `MvStore::exclusive_tx` indicating no exclusive transaction is active.
-const NO_EXCLUSIVE_TX: u64 = 0;
+const NO_EXCLUSIVE_TX: u64 = excl::NO_EXCLUSIVE_TX;
 
 /// Whether a caller already holds the blocking checkpoint read guard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1624,7 +1625,7 @@ impl<A: RowVersionAllocator> std::fmt::Display for Transaction<A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::result::Result<(), std::fmt::Error> {
         write!(
             f,
-            "{{ state: {}, id: {}, begin_ts: {}, write_set: ",
+            "{{ state: {:?}, id: {}, begin_ts: {}, write_set: ",
             self.state.load(),
             self.tx_id,
             self.begin_ts,
@@ -1648,26 +1649,43 @@ impl<A: RowVersionAllocator> std::fmt::Display for Transaction<A> {
     }
 }
 
-/// Transaction state.
-#[derive(Debug, Clone, PartialEq, Copy)]
-pub enum TransactionState {
-    Active,
-    /// Preparing state includes the end_ts so other transactions can compare
-    /// timestamps during validation to resolve races (first-committer-wins).
-    Preparing(u64),
-    Aborted,
-    Terminated,
-    Committed(u64),
+pub use turso_protocols::mvcc_exclusive::TransactionState;
+
+// Transaction state encoded into a single 64-bit atomic.
+#[derive(Debug)]
+pub(crate) struct AtomicTransactionState {
+    pub(crate) state: AtomicU64,
 }
 
-impl TransactionState {
+impl From<TransactionState> for AtomicTransactionState {
+    fn from(state: TransactionState) -> Self {
+        Self {
+            state: AtomicU64::new(Self::encode(state)),
+        }
+    }
+}
+
+impl From<AtomicTransactionState> for TransactionState {
+    fn from(state: AtomicTransactionState) -> Self {
+        let encoded = state.state.load(Ordering::Acquire);
+        AtomicTransactionState::decode(encoded)
+    }
+}
+
+impl std::cmp::PartialEq<TransactionState> for AtomicTransactionState {
+    fn eq(&self, other: &TransactionState) -> bool {
+        &self.load() == other
+    }
+}
+
+impl AtomicTransactionState {
     // Bit patterns for encoding states with timestamps
     const PREPARING_BIT: u64 = 0x4000_0000_0000_0000;
     const COMMITTED_BIT: u64 = 0x8000_0000_0000_0000;
     const TIMESTAMP_MASK: u64 = 0x3fff_ffff_ffff_ffff;
 
-    pub fn encode(&self) -> u64 {
-        match self {
+    fn encode(state: TransactionState) -> u64 {
+        match state {
             TransactionState::Active => 0,
             TransactionState::Preparing(ts) => {
                 // We only support 2^62 - 1 timestamps
@@ -1684,7 +1702,7 @@ impl TransactionState {
         }
     }
 
-    pub fn decode(v: u64) -> Self {
+    fn decode(v: u64) -> TransactionState {
         match v {
             0 => TransactionState::Active,
             1 => TransactionState::Aborted,
@@ -1698,55 +1716,14 @@ impl TransactionState {
             _ => panic!("Invalid transaction state"),
         }
     }
-}
 
-// Transaction state encoded into a single 64-bit atomic.
-#[derive(Debug)]
-pub(crate) struct AtomicTransactionState {
-    pub(crate) state: AtomicU64,
-}
-
-impl From<TransactionState> for AtomicTransactionState {
-    fn from(state: TransactionState) -> Self {
-        Self {
-            state: AtomicU64::new(state.encode()),
-        }
-    }
-}
-
-impl From<AtomicTransactionState> for TransactionState {
-    fn from(state: AtomicTransactionState) -> Self {
-        let encoded = state.state.load(Ordering::Acquire);
-        TransactionState::decode(encoded)
-    }
-}
-
-impl std::cmp::PartialEq<TransactionState> for AtomicTransactionState {
-    fn eq(&self, other: &TransactionState) -> bool {
-        &self.load() == other
-    }
-}
-
-impl std::fmt::Display for TransactionState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::result::Result<(), std::fmt::Error> {
-        match self {
-            TransactionState::Active => write!(f, "Active"),
-            TransactionState::Preparing(ts) => write!(f, "Preparing({ts})"),
-            TransactionState::Committed(ts) => write!(f, "Committed({ts})"),
-            TransactionState::Aborted => write!(f, "Aborted"),
-            TransactionState::Terminated => write!(f, "Terminated"),
-        }
-    }
-}
-
-impl AtomicTransactionState {
     #[spec(requires: transaction_state_transition_is_legal(self.load(), state))]
     fn store(&self, state: TransactionState) {
-        self.state.store(state.encode(), Ordering::Release);
+        self.state.store(Self::encode(state), Ordering::Release);
     }
 
     fn load(&self) -> TransactionState {
-        TransactionState::decode(self.state.load(Ordering::Acquire))
+        Self::decode(self.state.load(Ordering::Acquire))
     }
 }
 
@@ -3471,7 +3448,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
 
                     // First we check if there is exclusive conflict, if there is then we won't
                     // commit txn.
-                    if !mvcc_store.is_exclusive_tx(&self.tx_id) && mvcc_store.has_exclusive_tx() {
+                    if mvcc_store.exclusive_commit_conflict(&self.tx_id) {
                         // A non-CONCURRENT transaction is holding the exclusive lock, we must abort.
                         turso_assert_reachable!("commit aborted due to exclusive tx conflict");
                         exclusive_conflict = true;
@@ -3517,9 +3494,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         schema_conflict = true;
                     }
 
-                    let can_commit_tx = !(exclusive_conflict || schema_conflict);
-                    if can_commit_tx || read_only {
-                        tx.state.store(TransactionState::Preparing(ts));
+                    if let Some(state) =
+                        excl::prepare_state(exclusive_conflict, schema_conflict, read_only, ts)
+                    {
+                        tx.state.store(state);
                     }
                 });
                 // We allow reads from happening. Exlusive means there is a single writer.
@@ -7624,9 +7602,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // In such case, we should not let older commit to set lower value than previous.
         // This value is used in checkpointing as a watermark boundary, and an incorrect
         // lower value can cause data loss / corruption.
-        let last_committed_ts = self
+        let (Ok(last_committed_ts) | Err(last_committed_ts)) = self
             .last_committed_tx_ts
-            .fetch_max(end_ts, Ordering::AcqRel);
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                excl::publish(last, end_ts)
+            });
         if last_committed_ts <= end_ts {
             global_header.replace(tx_header);
         }
@@ -7967,13 +7947,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Returns true if the given transaction is the exclusive transaction.
     #[inline]
     pub fn is_exclusive_tx(&self, tx_id: &TxID) -> bool {
-        self.exclusive_tx.load(Ordering::Acquire) == *tx_id
+        excl::is_holder(self.exclusive_tx.load(Ordering::Acquire), *tx_id)
     }
 
-    /// Returns true if there is an exclusive transaction ongoing.
+    /// Returns true if a transaction other than `tx_id` holds the exclusive lock.
     #[inline]
-    fn has_exclusive_tx(&self) -> bool {
-        self.exclusive_tx.load(Ordering::Acquire) != NO_EXCLUSIVE_TX
+    fn exclusive_commit_conflict(&self, tx_id: &TxID) -> bool {
+        excl::commit_conflict(self.exclusive_tx.load(Ordering::Acquire), *tx_id)
     }
 
     /// Returns true if the exclusive transaction is committing a schema cookie other than
@@ -7994,14 +7974,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn has_committing_tx_other_than(&self, tx_id: TxID) -> bool {
         let begin_ts = self.txs.get(&tx_id).map(|tx| tx.value().begin_ts);
         self.txs.iter().any(|entry| {
-            *entry.key() != tx_id
-                && match entry.value().state.load() {
-                    TransactionState::Preparing(_) => true,
-                    TransactionState::Committed(end_ts) => {
-                        begin_ts.is_some_and(|begin_ts| end_ts > begin_ts)
-                    }
-                    _ => false,
-                }
+            excl::blocks_acquire(tx_id, begin_ts, *entry.key(), entry.value().state.load())
         })
     }
 
@@ -8013,7 +7986,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> Result<()> {
         #[cfg(not(any(test, injected_yields)))]
         let _ = yield_context;
-        if self.exclusive_tx.load(Ordering::Acquire) == *tx_id {
+        if self.is_exclusive_tx(tx_id) {
             // Re-entrant upgrade attempt for the same transaction.
             return Ok(());
         }
@@ -8029,7 +8002,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // txn gets exclusive txn status. check below after the CAS
         if let Some(tx) = self.txs.get(tx_id) {
             let tx = tx.value();
-            if tx.begin_ts < self.last_committed_tx_ts.load(Ordering::Acquire) {
+            if excl::committed_since_begin(
+                tx.begin_ts,
+                self.last_committed_tx_ts.load(Ordering::Acquire),
+            ) {
                 // Another transaction committed after this transaction's begin timestamp, do not allow exclusive lock.
                 // This mimics regular (non-CONCURRENT) sqlite transaction behavior.
                 return Err(LimboError::Busy);
@@ -8050,12 +8026,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 );
             }
         }
-        match self.exclusive_tx.compare_exchange(
-            NO_EXCLUSIVE_TX,
-            *tx_id,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match self
+            .exclusive_tx
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |holder| {
+                excl::acquire(holder, *tx_id)
+            }) {
             Ok(_) => {
                 if self.has_committing_tx_other_than(*tx_id) {
                     self.release_exclusive_tx(tx_id);
@@ -8080,7 +8055,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 // `CommitState::Initial`.
                 if let Some(tx) = self.txs.get(tx_id) {
                     let tx = tx.value();
-                    if tx.begin_ts < self.last_committed_tx_ts.load(Ordering::Acquire) {
+                    if excl::committed_since_begin(
+                        tx.begin_ts,
+                        self.last_committed_tx_ts.load(Ordering::Acquire),
+                    ) {
                         self.release_exclusive_tx(tx_id);
                         return Err(LimboError::Busy);
                     }
@@ -8097,8 +8075,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Release the exclusive transaction lock if held by the this transaction.
     fn release_exclusive_tx(&self, tx_id: &TxID) {
         tracing::trace!("release_exclusive_tx(tx_id={})", tx_id);
-        let prev = self.exclusive_tx.swap(NO_EXCLUSIVE_TX, Ordering::Release);
-        turso_assert_eq!(prev, *tx_id, "exclusive lock released by wrong tx", { "expected_tx_id": *tx_id, "actual_tx_id": prev });
+        let prev = self
+            .exclusive_tx
+            .fetch_update(Ordering::Release, Ordering::Acquire, |holder| {
+                excl::release(holder, *tx_id)
+            });
+        turso_assert!(prev.is_ok(), "exclusive lock released by wrong tx", { "expected_tx_id": *tx_id, "actual_tx_id": prev.unwrap_or_else(|holder| holder) });
     }
 
     /// Generates next unique transaction id

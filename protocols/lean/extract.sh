@@ -31,7 +31,12 @@ emit() {
 mkdir -p "$out/Extracted" "$out/Trusted"
 emit "$tmp/lean/Types.lean" "$out/Extracted/Types.lean"
 emit "$tmp/lean/Funs.lean" "$out/Extracted/Funs.lean"
-# The template declares the external functions as axioms. Keep them as axioms.
-emit "$tmp/lean/FunsExternal_Template.lean" "$out/Trusted/External.lean"
 grep -q '^public import TursoProtocols.Extracted.Types$' "$out/Extracted/Funs.lean"
-grep -q '^public import TursoProtocols.Trusted.External$' "$out/Extracted/Funs.lean"
+# Aeneas writes the template only when the crate calls functions that it cannot
+# translate. The template declares them as axioms. Keep them as axioms.
+if [ -f "$tmp/lean/FunsExternal_Template.lean" ]; then
+  emit "$tmp/lean/FunsExternal_Template.lean" "$out/Trusted/External.lean"
+  grep -q '^public import TursoProtocols.Trusted.External$' "$out/Extracted/Funs.lean"
+else
+  rm -f "$out/Trusted/External.lean"
+fi
