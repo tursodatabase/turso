@@ -1660,17 +1660,7 @@ fn emit_dropped_column_comments(
     else {
         return Ok(());
     };
-    let Some(table_before) = ctx.schema.get_btree_table(column.namespace, column.name) else {
-        return Ok(());
-    };
-    let remaining = column.table.columns();
-    let position = table_before
-        .columns()
-        .iter()
-        .zip(remaining)
-        .position(|(before, after)| before.name != after.name)
-        .unwrap_or(remaining.len());
-    let column_number = position as i64 + 1;
+    let column_number = column.column_index as i64 + 1;
     emit_delete_comments(
         program,
         ctx.schema,
