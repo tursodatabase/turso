@@ -12,7 +12,7 @@ use crate::{
     translate::{
         collate::CollationSeq,
         emitter::{MaterializedColumnRef, Resolver, TransactionMode},
-        plan::{ColumnMask, ResultSetColumn, TableReferences},
+        plan::{ColumnMask, NameSource, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
 };
@@ -294,7 +294,9 @@ pub struct ProgramBuilder {
     /// A span of instructions from (offset_start_inclusive, offset_end_exclusive),
     /// that are deemed to be compile-time constant and can be hoisted out of loops
     /// so that they get evaluated only once at the start of the program.
-    pub constant_spans: Vec<(usize, usize)>,
+    /// The list keeps four spans inline: a statement with a few parameters or
+    /// literals, such as a one-row INSERT, then needs no allocation for it.
+    pub constant_spans: smallvec::SmallVec<[(usize, usize); 4]>,
     /// Constant expressions that `resolve_expr` moved to the init section, with
     /// the register that holds the value of each. An equal constant reads that
     /// register instead of loading the value again, as SQLite's
@@ -426,6 +428,9 @@ pub struct ProgramBuilder {
     /// `PreparedProgram::has_materialized_views`), so this can't go stale
     /// while the built program runs.
     has_materialized_views: bool,
+    /// The privileges on relations that the statement checks each time it
+    /// starts to run. The epilogue emits an instruction for each of them.
+    required_permissions: Vec<crate::security::permission::RelationPermissions>,
     /// Nesting level of this program: 0 for the program of a statement, and one
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
@@ -859,7 +864,7 @@ impl ProgramBuilder {
             ast::ParameterKind::Numbered => {
                 self.parameters.push_numbered(index);
             }
-            ast::ParameterKind::Anonymous => {
+            ast::ParameterKind::Anonymous | ast::ParameterKind::Declared(_) => {
                 self.parameters.push_index(index);
             }
             ast::ParameterKind::CallerColumn { .. } => {
@@ -979,7 +984,7 @@ impl ProgramBuilder {
             next_hash_table_id: HASH_TABLE_ID_BASE,
             insns: Vec::with_capacity(opts.approx_num_insns),
             cursor_ref: Vec::with_capacity(opts.num_cursors),
-            constant_spans: Vec::new(),
+            constant_spans: smallvec::SmallVec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
             expr_depth: 0,
@@ -1023,6 +1028,7 @@ impl ProgramBuilder {
             next_subquery_eqp_id: 1,
             target_union_type: None,
             has_materialized_views: false,
+            required_permissions: Vec::new(),
             subprogram_depth,
         }
     }
@@ -1228,10 +1234,12 @@ impl ProgramBuilder {
     }
 
     /// Record that code emitted into this program may raise an ABORT: a call
-    /// to a trigger subprogram whose body may abort. `emit_insn` records the
-    /// halts that raise an error by itself (see [`Self::halt_may_abort`]).
-    /// Mirrors the sqlite3MayAbort() calls that SQLite makes while it codes
-    /// these, which set the flag on the top-level statement.
+    /// to a trigger subprogram whose body may abort, or a function such as
+    /// `nextval()` that compiles to custom bytecode instead of `Insn::Function`.
+    /// `emit_insn` records the halts that raise an error by itself (see
+    /// [`Self::halt_may_abort`]). Mirrors the sqlite3MayAbort() calls that
+    /// SQLite makes while it codes these, which set the flag on the top-level
+    /// statement.
     pub const fn mark_may_abort(&mut self) {
         self.emitted_abort = true;
     }
@@ -1408,7 +1416,7 @@ impl ProgramBuilder {
     }
 
     /// Get the index of the next constant span.
-    pub const fn constant_spans_next_idx(&self) -> usize {
+    pub fn constant_spans_next_idx(&self) -> usize {
         self.constant_spans.len()
     }
 
@@ -1653,6 +1661,7 @@ impl ProgramBuilder {
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
@@ -2638,6 +2647,14 @@ impl ProgramBuilder {
         self.flags.set_rollback(true);
     }
 
+    /// Makes the program check `relations` each time it starts to run.
+    pub(crate) fn require_permissions(
+        &mut self,
+        relations: Vec<crate::security::permission::RelationPermissions>,
+    ) {
+        self.required_permissions = relations;
+    }
+
     /// Clean up and finalize the program, resolving any remaining labels
     /// Note that although these are the final instructions, typically an SQLite
     /// query will jump to the Transaction instruction via init_label.
@@ -2698,6 +2715,15 @@ impl ProgramBuilder {
                         });
                     }
                 }
+            }
+
+            // The checks read the roles and the privileges, so they run
+            // after the transactions start, when the statement sees the
+            // schema that it runs with.
+            for relation in std::mem::take(&mut self.required_permissions) {
+                self.emit_insn(Insn::CheckPermissions {
+                    relation: Box::new(relation),
+                });
             }
 
             if !self.constant_spans.is_empty() {

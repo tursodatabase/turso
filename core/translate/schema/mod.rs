@@ -1893,6 +1893,10 @@ pub fn translate_create_table(
     for column in table.columns() {
         check_default_type(column, resolver)?;
     }
+    // The catalog command of the dialect reads the key columns of each
+    // constraint, so a key column that the table does not have must fail
+    // here, before the dialect sees the table.
+    check_key_columns_exist(&table, &normalized_tbl_name)?;
     let index_regs = collect_autoindexes(&table, program)?;
 
     // SQLite compiles `SELECT * FROM t` at the end of CREATE TABLE, after all other
@@ -2126,10 +2130,16 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
         crate::translate::expr::expr_type::column_modifiers(column),
         resolver.schema(),
     );
+    // A DEFAULT is written to the column as an assignment is, so a domain
+    // takes it as the type the domain is based on.
+    let cast_target =
+        crate::translate::expr::expr_type::cast_target_of(column_type.clone(), resolver.schema())?;
+
     resolver.catalog.dialect.checks().check_column_default(
-        column.name.as_deref().unwrap_or_default(),
+        column.name.as_str(),
         &source,
         &column_type,
+        &cast_target,
     )
 }
 
@@ -2270,6 +2280,18 @@ fn collect_autoindexes(
     } else {
         Ok(Some(regs))
     }
+}
+
+/// Fails when a PRIMARY KEY or UNIQUE constraint of `table` names a column
+/// that the table does not have. `name` is the name of the table as the
+/// statement wrote it.
+fn check_key_columns_exist(table: &BTreeTable, name: &str) -> Result<()> {
+    for column in table.unique_sets.iter().flat_map(|set| &set.columns) {
+        if table.get_column(&column.name).is_none() {
+            bail_parse_error!("Column {} not found in table {name}", column.name);
+        }
+    }
+    Ok(())
 }
 
 fn create_vtable_body_to_str(vtab: &ast::CreateVirtualTable, module: Arc<VTabImpl>) -> String {
@@ -2626,7 +2648,7 @@ pub fn translate_drop_table(
         let sqlite_schema_cursor_id_1 =
             program.alloc_cursor_id(CursorType::BTreeTable(schema_table));
         let columns = crate::alloc::try_vec![Column::new(
-            Some("rowid".to_string()),
+            "rowid".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -3007,10 +3029,11 @@ pub(crate) enum DroppedWithSequences<'a> {
 /// Describes the first object that still calls a sequence function on one
 /// of `sequences` of `namespace` once `dropped` is gone: a column default,
 /// generated column, CHECK constraint, row security policy, index, view or
-/// trigger. Objects of the namespace that the connection is dropping do not
-/// count.
-// FIXME: this walks every expression the schema stores. Replace it with the
-// dependency rows of pg_depend once they are stored.
+/// trigger. Objects of a relation in the connection's removal scope do not
+/// count, because the statement removes them too.
+// FIXME(pg-depend): This finds the users of the sequences by walking every
+// expression that the schema stores. The pg_depend rows of the sequences
+// replace this scan.
 pub(crate) fn find_object_using_sequence(
     resolver: &Resolver,
     connection: &Connection,
@@ -3021,8 +3044,9 @@ pub(crate) fn find_object_using_sequence(
     if sequences.is_empty() {
         return Ok(None);
     }
-    let namespace_being_dropped = (namespace.database_id == MAIN_DB_ID)
-        .then(|| connection.namespace_being_dropped())
+
+    let removal_scope = (namespace.database_id == MAIN_DB_ID)
+        .then(|| connection.removal_scope())
         .flatten();
     let is_dropped_table = |owner_namespace: NamespaceId, table_name: &str| {
         owner_namespace == namespace.id
@@ -3040,15 +3064,17 @@ pub(crate) fn find_object_using_sequence(
         if database_id != namespace.database_id {
             return false;
         }
-        if namespace_being_dropped == Some(owner_namespace) {
+
+        if removal_scope
+            .as_ref()
+            .is_some_and(|scope| scope.removes(owner_namespace, owner.relation_name()))
+        {
             return true;
         }
         match owner {
             SchemaExprOwner::ColumnDefault { table, column } => {
                 is_dropped_table(owner_namespace, &table.legacy_name())
-                    || column.name.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
-                    })
+                    || is_dropped_column(owner_namespace, &table.legacy_name(), &column.name)
             }
             SchemaExprOwner::CheckConstraint { table, constraint } => {
                 is_dropped_table(owner_namespace, &table.legacy_name())
@@ -3085,8 +3111,11 @@ pub(crate) fn find_object_using_sequence(
     for (database_id, _, _) in connection.list_all_databases() {
         resolver.with_schema(database_id, |schema| {
             walk_schema_expressions(schema, dialect, &mut |owner_namespace, owner, expr| {
-                if usage.is_none() && !is_dropped(database_id, owner_namespace, &owner) {
+                // Most nodes call no sequence, so the owner test, which scans
+                // the removal scope and allocates, runs only on a call.
+                if usage.is_none() {
                     usage = checked_sequence_called_by(expr)
+                        .filter(|_| !is_dropped(database_id, owner_namespace, &owner))
                         .map(|sequence| (owner.to_string(), sequence));
                 }
                 Ok(if usage.is_some() {
@@ -3596,6 +3625,30 @@ pub fn translate_create_domain(
     }
     if let Some(ref def) = default {
         validate_type_expr(def, "domain DEFAULT", &resolver.catalog)?;
+        // A column of the domain takes this DEFAULT as a value of the base
+        // type, so the dialect checks it as the DEFAULT of a column of that
+        // type, named as the domain (as PostgreSQL's DefineDomain does).
+        let source = || {
+            crate::translate::expr::expr_type::cast_source_of(
+                def,
+                &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
+                resolver.schema(),
+            )
+        };
+        let base = crate::translate::expr::expr_type::type_ref_of_name(
+            &base_normalized,
+            0,
+            Vec::new(),
+            resolver.schema(),
+        );
+        let cast_target =
+            crate::translate::expr::expr_type::cast_target_of(base.clone(), resolver.schema())?;
+        resolver.catalog.dialect.checks().check_column_default(
+            &shown,
+            &source,
+            &base,
+            &cast_target,
+        )?;
     }
     // A CAST to the domain from its own CHECK or DEFAULT would run that
     // expression again without end.
@@ -3893,7 +3946,7 @@ fn find_type_use(
                 if type_registry_key(&column.ty_str) == registry_key {
                     return Ok(Some(format!(
                         "column {} in table {}",
-                        column.name.as_deref().unwrap_or("?"),
+                        column.name.as_str(),
                         table.legacy_name()
                     )));
                 }

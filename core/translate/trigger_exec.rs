@@ -795,13 +795,24 @@ fn emit_trigger_program_call(
     Ok(())
 }
 
+/// The columns that an UPDATE assigns, by the names that its SET list
+/// wrote. UPDATE OF triggers match these names.
+#[derive(Clone, Copy)]
+pub(super) enum UpdatedColumns<'a> {
+    /// The names in a list, as the DO UPDATE of an UPSERT has them.
+    Names(&'a [ast::Name]),
+    /// The names of these SET clauses. The planner reads them in place, so
+    /// that each trigger lookup does not copy the names into a list.
+    SetClauses(&'a [crate::translate::plan::UpdateSetClause]),
+}
+
 /// Check if there are any triggers for a given event (regardless of time).
 /// This is used during plan preparation to determine if materialization is needed.
-pub fn has_relevant_triggers_type_only(
+fn has_relevant_triggers_type_only(
     schema: &crate::schema::Schema,
     namespace: NamespaceId,
     event: TriggerEvent,
-    updated_column_names: Option<&[ast::Name]>,
+    updated_column_names: Option<UpdatedColumns<'_>>,
     table: &BTreeTable,
 ) -> bool {
     let mut triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
@@ -812,12 +823,12 @@ pub fn has_relevant_triggers_type_only(
 
 /// Check if there are any triggers for a given event (regardless of time).
 /// This is used during plan preparation to determine if materialization is needed.
-pub fn get_relevant_triggers_type_and_time<'a>(
+fn get_relevant_triggers_type_and_time<'a>(
     schema: &'a crate::schema::Schema,
     namespace: NamespaceId,
     event: TriggerEvent,
     time: TriggerTime,
-    updated_column_names: Option<&'a [ast::Name]>,
+    updated_column_names: Option<UpdatedColumns<'a>>,
     table: &'a BTreeTable,
 ) -> impl Iterator<Item = Arc<Trigger>> + 'a + Clone {
     let triggers = schema.get_triggers_for_table(namespace, table.name.as_str());
@@ -838,25 +849,38 @@ pub fn get_relevant_triggers_type_and_time<'a>(
 fn any_trigger_column_updated(
     rules: &dyn crate::schema::ident::IdentRules,
     trigger_cols: &[ast::Name],
-    updated_cols: &[ast::Name],
+    updated_cols: UpdatedColumns<'_>,
 ) -> bool {
     trigger_cols.iter().any(|trigger_col| {
-        updated_cols.iter().any(|set_col| {
+        updated_cols.any(|set_col| {
             crate::schema::ident::same(rules, set_col.as_str(), trigger_col.as_str())
         })
     })
+}
+
+impl UpdatedColumns<'_> {
+    /// Whether `f` is true for one of the names.
+    fn any(self, f: impl FnMut(&ast::Name) -> bool) -> bool {
+        match self {
+            Self::Names(names) => names.iter().any(f),
+            Self::SetClauses(set_clauses) => set_clauses
+                .iter()
+                .flat_map(|set_clause| set_clause.column_names.iter())
+                .any(f),
+        }
+    }
 }
 
 /// Like [`get_relevant_triggers_type_and_time`], but also searches the temp
 /// schema when the table is not in the temp database. Temp triggers on a
 /// non-temp table are stored in the temp schema, so both schemas must be
 /// consulted for DML on any table. Returns a combined, de-duplicated list.
-pub fn get_triggers_including_temp(
+pub(super) fn get_triggers_including_temp(
     resolver: &Resolver,
     namespace: NamespaceRef,
     event: TriggerEvent,
     time: TriggerTime,
-    updated_column_names: Option<&[ast::Name]>,
+    updated_column_names: Option<UpdatedColumns<'_>>,
     table: &BTreeTable,
     connection: &crate::Connection,
 ) -> Vec<Arc<Trigger>> {
@@ -935,11 +959,11 @@ pub fn get_triggers_including_temp(
 /// Gated on `connection.triggers_enabled()` the same way as
 /// [`get_triggers_including_temp`], so the two agree on whether a table has
 /// triggers that will actually fire.
-pub fn has_triggers_including_temp(
+pub(super) fn has_triggers_including_temp(
     resolver: &Resolver,
     namespace: NamespaceRef,
     event: TriggerEvent,
-    updated_column_names: Option<&[ast::Name]>,
+    updated_column_names: Option<UpdatedColumns<'_>>,
     table: &BTreeTable,
     connection: &crate::Connection,
 ) -> bool {
@@ -992,7 +1016,7 @@ fn trigger_fires_on_event(
     rules: &dyn crate::schema::ident::IdentRules,
     trigger: &Trigger,
     event: &TriggerEvent,
-    updated_column_names: Option<&[ast::Name]>,
+    updated_column_names: Option<UpdatedColumns<'_>>,
 ) -> bool {
     match (&trigger.event, event) {
         (TriggerEvent::Delete, TriggerEvent::Delete) => true,
@@ -1168,6 +1192,7 @@ fn populate_trigger_row_register_columns(
         registers.len() == columns.len() + 1,
         "a trigger row has one register per column and one for the rowid"
     );
+    resolver.register_columns.reserve(registers.len());
     for (column, &register) in columns.iter().zip(registers) {
         let register_column =
             RegisterColumn::trigger_row_column(column, table.is_strict, resolver.schema());

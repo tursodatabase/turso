@@ -33,7 +33,6 @@ expect @tursopg error {
 
 # Schema dependency protection for objects that a foreign key depends on.
 
-@compat-gap "syntax:drop-index"
 test fk-drop-unique-index-referenced-by-fk {
     CREATE TABLE p (id int, code int);
     CREATE UNIQUE INDEX p_code_uq ON p (code);
@@ -44,10 +43,7 @@ test fk-drop-unique-index-referenced-by-fk {
 expect error {
     cannot drop index p_code_uq because other objects depend on it
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:alter-table"
 test fk-drop-referenced-parent-column {
     CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE);
     CREATE TABLE c (code int REFERENCES p (code));
@@ -57,9 +53,42 @@ test fk-drop-referenced-parent-column {
 expect error {
     cannot drop column code of table p because other objects depend on it
 }
-@sqlstate 42601
+
+# tursopg checks a foreign key only with a unique index that has the
+# referenced columns in the order of the key. It refuses to drop the last
+# such index, also when the key depends on another index.
+@compat-gap "syntax:drop-index"
+test fk-drop-last-unique-index-on-key-columns-in-key-order {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u2;
+    SELECT indexname FROM pg_indexes WHERE tablename = 'p';
+}
+expect {
+    u1
+}
+@sqlstate 0A000
 expect @tursopg error {
-    cannot drop column "code": UNIQUE
+    DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported
+}
+
+# PostgreSQL drops a foreign key with a column that is among its own
+# columns, also when the key references its own table and the column is in
+# its parent key too. tursopg cannot drop the key, so it refuses with 0A000.
+@compat-gap "syntax:alter-table"
+test fk-drop-column-on-both-sides-of-self-referencing-key {
+    CREATE TABLE s (t int, id int, parent int, PRIMARY KEY (t, id), FOREIGN KEY (t, parent) REFERENCES s (t, id));
+    ALTER TABLE s DROP COLUMN t;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 's'::regclass AND contype IN ('f', 'p');
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP COLUMN of a column on both sides of a foreign key of a table on itself is not supported
 }
 
 @compat-gap "syntax:truncate"

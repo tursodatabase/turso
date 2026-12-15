@@ -21,8 +21,8 @@ use crate::translate::expr::{
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
 use crate::translate::plan::{
-    Aggregate, Distinctness, JoinOrderMember, JoinedTable, QueryDestination, ResultSetColumn,
-    RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
+    Aggregate, Distinctness, JoinOrderMember, JoinedTable, NameSource, QueryDestination,
+    ResultSetColumn, RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::select::first_aggregate_without_over_clause;
@@ -272,6 +272,7 @@ fn split_window_layer(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
@@ -482,7 +483,22 @@ fn rewrite_terminal_expr(
                             crate::bail_parse_error!("misuse of aggregate: {}()", name);
                         }
                     }
-                    rewrite_expr_as_subquery_column(expr, ctx, false);
+                    // The whole expression moves into the source subquery. If an
+                    // aggregate of this query appears in it, e.g. as the left operand
+                    // of `max(x) IN (SELECT ...)`, the new column must be evaluated
+                    // after aggregation there, like any other aggregate expression.
+                    let mut contains_aggregates = false;
+                    walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
+                        if aggregates
+                            .iter()
+                            .any(|a| exprs_are_equivalent(&a.original_expr, e))
+                        {
+                            contains_aggregates = true;
+                            return Ok(WalkControl::SkipChildren);
+                        }
+                        Ok(WalkControl::Continue)
+                    })?;
+                    rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);
                     return Ok(WalkControl::SkipChildren);
                 }
                 _ => {}
@@ -686,6 +702,12 @@ fn push_new_subquery_column(
     };
     let subquery_expr = mem::replace(expr, subquery_ref);
     ctx.subquery_result_columns.push(ResultSetColumn {
+        // The planner makes this column. A column reference in it is named by
+        // the column that it reads at the time. Another expression gets
+        // NameSource::Text and so has no name: it keeps no name when a later
+        // layer of the rewrite replaces it with a column of its own subquery.
+        // NameSource::Expression would name it after that column.
+        name_source: NameSource::of(&subquery_expr, None),
         expr: subquery_expr,
         alias: None,
         implicit_column_name: None,

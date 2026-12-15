@@ -706,6 +706,11 @@ pub(super) fn emit_table_read_advance(
                             is_index: false,
                         });
                     }
+                    // A seek key with an IN column seeks again for the next
+                    // IN value.
+                    if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
+                        emit_in_seek_end(program, None, loop_start, meta);
+                    }
                 }
                 Search::InSeek { index, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
@@ -899,10 +904,14 @@ fn replace_subquery_output(
     fn replace_in_seek(
         seek: &mut SeekDef,
         subquery_id: TableInternalId,
+        old_query_type: &SubqueryType,
         new_query_type: &SubqueryType,
     ) -> Result<bool> {
         let mut found = false;
         for key in &mut seek.prefix {
+            if let Some(source) = &mut key.in_values {
+                found |= replace_in_source(source, subquery_id, old_query_type, new_query_type)?;
+            }
             for expr in [
                 key.eq.as_mut().map(|value| &mut value.1),
                 key.lower_bound.as_mut().map(|value| &mut value.1),
@@ -973,7 +982,8 @@ fn replace_subquery_output(
             operation_uses_subquery |= replace_in_expr(cmp_expr, subquery_id, new_query_type)?;
         }
         Operation::Search(Search::Seek { seek_def, .. }) => {
-            operation_uses_subquery |= replace_in_seek(seek_def, subquery_id, new_query_type)?;
+            operation_uses_subquery |=
+                replace_in_seek(seek_def, subquery_id, old_query_type, new_query_type)?;
         }
         Operation::Search(Search::InSeek { source, .. }) => {
             operation_uses_subquery |=
@@ -983,7 +993,7 @@ fn replace_subquery_output(
             for branch in &mut scan.branches {
                 operation_uses_subquery |= match &mut branch.access {
                     MultiIndexBranchAccess::Seek { seek_def } => {
-                        replace_in_seek(seek_def, subquery_id, new_query_type)?
+                        replace_in_seek(seek_def, subquery_id, old_query_type, new_query_type)?
                     }
                     MultiIndexBranchAccess::InSeek { source } => {
                         replace_in_source(source, subquery_id, old_query_type, new_query_type)?

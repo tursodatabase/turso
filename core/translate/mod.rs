@@ -58,7 +58,9 @@ mod window;
 
 use crate::alloc::{DynBox, StatementAllocationSite, TursoBoxExt};
 use crate::ast;
+use crate::namespace::NamespaceRef;
 use crate::schema::Schema;
+use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::storage::pager::Pager;
 use crate::sync::Arc;
 use crate::translate::delete::plan_delete;
@@ -139,6 +141,23 @@ pub fn translate(
         Ok(WalkControl::Continue)
     })?;
 
+    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
+    // a read-only transaction when the command starts, before it looks up
+    // the relation, checks privileges or looks at what depends on it. Other
+    // writes are refused after translation, so that their name errors come
+    // first.
+    let refuses_read_only_first = matches!(
+        stmt,
+        ast::Stmt::DropTable { .. }
+            | ast::Stmt::Delete { truncate: true, .. }
+            | ast::Stmt::DropIndex { .. }
+            | ast::Stmt::AlterTable { .. }
+    );
+
+    if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
+        check_tx_read_only(&connection)?;
+    }
+
     if matches!(origin, crate::statement::StatementOrigin::Root) {
         check_privileges(&stmt, &mut resolver, &connection)?;
     }
@@ -165,6 +184,16 @@ pub fn translate(
         )?,
     };
 
+    let required_permissions = resolver.required_permissions.take();
+    if !matches!(query_mode, QueryMode::Normal) {
+        // EXPLAIN does not run the statement, so the statement cannot check
+        // its privileges when it starts. As in PostgreSQL, a role may only
+        // explain a statement that it may run.
+        for relation in &required_permissions {
+            roles::check_relation_permissions(&connection, relation)?;
+        }
+    }
+    program.require_permissions(required_permissions);
     program.epilogue(schema);
 
     build_program(program, &connection, change_cnt_on, input)
@@ -208,6 +237,60 @@ pub(crate) fn create_table_if_not_exists_is_noop(
         if_not_exists,
         &resolver,
         connection,
+    )
+}
+
+/// Fails as DROP TABLE or DROP VIEW fails when the current role may not act
+/// as the owner of relation `name` of `namespace`. `object` names the
+/// relation in the refusal. The PostgreSQL frontend asks this for each
+/// relation of a DROP of several relations before any of them is dropped,
+/// as PostgreSQL checks them while it resolves the names.
+pub(crate) fn check_drop_privilege(
+    connection: &Arc<Connection>,
+    namespace: NamespaceRef,
+    name: &str,
+    object: Object,
+) -> Result<()> {
+    let schema = connection.schema.read().clone();
+    let syms = connection.syms.read();
+    let qualifiers = connection.qualifiers(&schema);
+    let origin = crate::statement::StatementOrigin::Root;
+    let mut resolver = new_resolver(&schema, connection, &qualifiers, &syms, origin);
+
+    if !set_role_is_not_superuser(&mut resolver, connection)
+        || roles::may_act_as_owner(&resolver, connection, Some(namespace), name)
+    {
+        return Ok(());
+    }
+
+    Err(crate::LimboError::PermissionDenied(Box::new(
+        PermissionDenied::owner(Action::Drop, object),
+    )))
+}
+
+/// Fails as TRUNCATE fails when the current role has no TRUNCATE privilege
+/// on table `name` of `namespace`. The PostgreSQL frontend asks this for
+/// each table of a TRUNCATE of several tables before any of them is
+/// truncated.
+pub(crate) fn check_truncate_privilege(
+    connection: &Arc<Connection>,
+    namespace: NamespaceRef,
+    name: &str,
+) -> Result<()> {
+    let schema = connection.schema.read().clone();
+    let syms = connection.syms.read();
+    let qualifiers = connection.qualifiers(&schema);
+    let origin = crate::statement::StatementOrigin::Root;
+    let mut resolver = new_resolver(&schema, connection, &qualifiers, &syms, origin);
+    set_role_is_not_superuser(&mut resolver, connection);
+
+    roles::check_privilege(
+        &resolver,
+        connection,
+        namespace,
+        name,
+        ast::Privilege::Truncate,
+        || Object::Table(name.to_string()),
     )
 }
 
@@ -1239,7 +1322,7 @@ mod tests {
             SQLITE_SEQUENCE_TABLE_NAME.to_string(),
             crate::alloc::vec![],
             crate::alloc::vec![Column::new(
-                Some("name".to_string()),
+                "name".to_string(),
                 String::new(),
                 None,
                 None,
@@ -1332,7 +1415,7 @@ mod tests {
     /// `CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`
     fn autoincrement_table_t() -> BTreeTable {
         let id = Column::new(
-            Some("id".to_string()),
+            "id".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -1343,7 +1426,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let v = Column::new_default_text(Some("v".to_string()), "TEXT".to_string(), None);
+        let v = Column::new_default_text("v".to_string(), "TEXT".to_string(), None);
         BTreeTable::new(
             crate::schema::ident::SqliteIdentRules::get(),
             2,

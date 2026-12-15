@@ -10,6 +10,7 @@ use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
+use crate::identifiers::PostgresIdentRules;
 use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_schema_usage};
 use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
@@ -22,13 +23,14 @@ use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
 use turso_core::dialect::Dialect;
 use turso_core::function::Func;
+use turso_core::schema::ident::Ident;
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
-    Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
+    Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
-use turso_core::{DependentObject, NamespaceId};
+use turso_core::{DependentObject, NamespaceId, NamespaceRef};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
@@ -46,7 +48,7 @@ use turso_pg_parser::translator::{
     unnamed_index_name, unqualified_create_table_name_location, unsupported_alter_enum,
     FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
     PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
-    PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
+    PgShowStmt, PgTruncateStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -640,7 +642,7 @@ fn translate_statement<'a>(
                             t.columns()
                                 .iter()
                                 .filter(|c| c.is_generated())
-                                .filter_map(|c| c.name.clone())
+                                .map(|c| c.name.clone())
                                 .collect::<Vec<_>>()
                         })
                     })
@@ -684,7 +686,7 @@ fn translate_statement<'a>(
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
-        .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
+        .with_type_modifier_check(crate::pg_type::check_written_modifiers)
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |schema, table, name| {
@@ -828,6 +830,20 @@ fn execute_prepared(
         }
     }
     Ok(stmt.with_executed_tag(tag))
+}
+
+/// Refuses the modifiers written after the types of a function, as
+/// PostgreSQL does before it ignores them.
+fn check_function_modifiers(
+    definition: &turso_pg_parser::translator::SqlFunctionDefinition,
+) -> std::result::Result<(), ParseError> {
+    for parameter in &definition.parameters {
+        crate::pg_type::check_written_modifiers(&parameter.type_name, &parameter.type_modifiers)?;
+    }
+    crate::pg_type::check_written_modifiers(
+        &definition.return_type,
+        &definition.return_type_modifiers,
+    )
 }
 
 /// Prepares the query of a `PREPARE`, so that an error in it comes when
@@ -992,14 +1008,25 @@ enum CommandContext {
     SchemaElement {
         schema: String,
     },
-    /// One statement of `DROP SCHEMA schema`.
+    /// One statement of `DROP SCHEMA schema`. `scope` is the namespace of
+    /// the schema.
     DropSchema {
         schema: String,
+        scope: RemovalScope,
     },
-    /// One statement of a DROP of tables or views with CASCADE.
-    Cascade,
+    /// One statement of a DROP of tables or views with CASCADE. `scope` has
+    /// all the relations that the DROP removes.
+    Cascade {
+        scope: RemovalScope,
+    },
     /// One statement of a DROP of several tables or views without CASCADE.
-    DropSeveral,
+    DropSeveral {
+        scope: RemovalScope,
+    },
+    /// One statement of a TRUNCATE of several tables.
+    TruncateSeveral {
+        scope: RemovalScope,
+    },
 }
 
 enum DeferredWork {
@@ -1118,29 +1145,50 @@ impl DeferredExecution {
                 set_search_path(&conn, setting.as_deref(), SettingScope::Session)?;
                 result
             }
-            CommandContext::DropSchema { schema } => {
+            CommandContext::DropSchema { schema, scope } => {
                 let schema = schema.clone();
-                let foreign_keys_enabled = conn.foreign_keys_enabled();
-                if foreign_keys_enabled {
-                    conn.set_foreign_keys_enabled(false);
-                }
-                conn.set_namespace_being_dropped(
-                    conn.qualifier(&schema).map(|namespace| namespace.target.id),
-                );
-                let result = self.run_phase_inner(inner);
-                conn.set_namespace_being_dropped(None);
-                if foreign_keys_enabled {
-                    conn.set_foreign_keys_enabled(true);
-                }
-                result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
+                let scope = scope.clone();
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade => self
-                .run_phase_inner(inner)
-                .map_err(unsupported_cascade_to_other_objects),
-            CommandContext::DropSeveral => self
-                .run_phase_inner(inner)
-                .map_err(crate::error::several_dropped_objects_have_dependents),
+            CommandContext::Cascade { scope } => {
+                let scope = scope.clone();
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(unsupported_cascade_to_other_objects)
+            }
+            CommandContext::DropSeveral { scope } => {
+                let scope = scope.clone();
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(crate::error::several_dropped_objects_have_dependents)
+            }
+            CommandContext::TruncateSeveral { scope } => {
+                let scope = scope.clone();
+                self.run_in_removal_scope(inner, scope)
+            }
         }
+    }
+
+    /// Runs one statement of a DROP or TRUNCATE that removes the objects of
+    /// `scope` together. As in PostgreSQL, a dependent object in `scope`
+    /// does not stop the removal, even in a cycle: the checks that refuse a
+    /// removal skip the objects of the connection's removal scope, and DROP
+    /// TABLE and TRUNCATE run no foreign key actions
+    /// (`table_removal_runs_foreign_key_actions`). A dependent object
+    /// outside `scope` still stops the statement, and the savepoint around
+    /// the statements undoes the ones that ran before the refusal.
+    fn run_in_removal_scope(
+        &mut self,
+        inner: &mut Statement,
+        scope: RemovalScope,
+    ) -> Result<IOResult<()>> {
+        let conn = Arc::clone(&self.pg_conn.conn);
+        conn.set_removal_scope(Some(scope));
+        let result = self.run_phase_inner(inner);
+        conn.set_removal_scope(None);
+        result
     }
 
     fn run_phase_inner(&mut self, inner: &mut Statement) -> Result<IOResult<()>> {
@@ -1522,6 +1570,13 @@ impl DeferredOperation {
                             .map(ast_statement)
                             .into_iter()
                             .collect()
+                    }
+                    FrontendStmt::Truncate(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+
+                        truncate_commands(conn, stmt)?
                     }
                     FrontendStmt::CopyFrom(stmt) => {
                         *active = Some(crate::Statement::new(prepare_copy_columns(
@@ -2415,6 +2470,10 @@ fn try_prepare_special(
     if let FrontendStmt::Prepare(prepare) = &stmt {
         check_prepare(pg_conn, prepare)?;
     }
+    if let FrontendStmt::CreateFunction(create) = &stmt {
+        check_function_modifiers(&create.definition)
+            .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
         FrontendStmt::SetTransaction => prepare_set_transaction(pg_conn, parse_result)?,
@@ -2432,6 +2491,7 @@ fn try_prepare_special(
         | FrontendStmt::DropRelations(_)
         | FrontendStmt::CreateFunction(_)
         | FrontendStmt::DropFunction(_)
+        | FrontendStmt::Truncate(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
@@ -2549,8 +2609,9 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::Grant(_) => return Ok(()),
         // Who may comment on an object is decided when the object is found.
         FrontendStmt::CommentOn(_) => return Ok(()),
-        // Core checks each DROP statement that the frontend runs for it.
-        FrontendStmt::DropRelations(_) => return Ok(()),
+        // Core checks each DROP or TRUNCATE statement that the frontend runs
+        // for it.
+        FrontendStmt::DropRelations(_) | FrontendStmt::Truncate(_) => return Ok(()),
         FrontendStmt::CreateSchema(_) => PermissionDenied::privilege(
             Action::Create,
             Object::Database(catalog::db_name_from_path(conn.db_file_path())),
@@ -3057,6 +3118,7 @@ fn drop_schema_commands(
             command: DeferredCommand::Postgres(sql),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                scope: RemovalScope::Namespace(namespace),
             },
         })
         .collect();
@@ -3069,6 +3131,7 @@ fn drop_schema_commands(
             command: object.drop_command(&name),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                scope: RemovalScope::Namespace(namespace),
             },
         }));
     if let Some(namespace) = conn.qualifier(&name) {
@@ -3082,7 +3145,10 @@ fn drop_schema_commands(
         command: DeferredCommand::Ast(ast::Stmt::DropSchema {
             name: ast::Name::exact(name.clone()),
         }),
-        context: CommandContext::DropSchema { schema: name },
+        context: CommandContext::DropSchema {
+            schema: name,
+            scope: RemovalScope::Namespace(namespace),
+        },
     });
     Ok(commands)
 }
@@ -3133,55 +3199,214 @@ fn drop_relations_commands(
 ) -> Result<Vec<DeferredStatement>> {
     let schema = conn.current_schema();
     let if_exists = if stmt.if_exists { "IF EXISTS " } else { "" };
-    let mut statements = Vec::new();
-    let mut targets: Vec<(Relation, String)> = Vec::new();
-    for name in &stmt.names {
-        let quoted: Vec<String> = name
-            .iter()
-            .map(|part| turso_pg_parser::quote_identifier(part))
-            .collect();
-        let sql = format!("DROP {} {if_exists}{}", stmt.kind, quoted.join("."));
-        match find_relation(conn, name) {
-            Some(relation) if targets.iter().any(|(target, _)| *target == relation) => {}
-            Some(relation) => targets.push((relation, sql)),
-            // The statement reports the missing relation, or does nothing
-            // with IF EXISTS.
-            None => statements.push(sql),
-        }
-    }
+    // Core drops tables with DropTable and views and materialized views with
+    // DropView, and names the relation the same way in its refusal.
+    let object = if stmt.kind == "TABLE" {
+        Object::Table
+    } else {
+        Object::View
+    };
+    let RelationTargets {
+        missing: mut statements,
+        found: targets,
+        names_found,
+    } = resolve_removal_targets(
+        conn,
+        &stmt.names,
+        |quoted| format!("DROP {} {if_exists}{quoted}", stmt.kind),
+        RemovalPrivilege::Owner(object),
+        if stmt.if_exists {
+            MissingName::Skipped
+        } else {
+            MissingName::Fails
+        },
+    )?;
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
     let dropped = in_drop_order(&schema, &relations, stmt.cascade);
-    if stmt.cascade {
-        if let Some((table, referenced)) = foreign_key_from_outside(&schema, &dropped) {
-            return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "DROP ... CASCADE is not supported when a foreign key of a table that is \
-                     not dropped references a dropped table: table {table} references table \
-                     {referenced}"
-                ),
-                None,
-            ));
-        }
-    }
-    for relation in dropped {
+
+    for relation in &dropped {
         let target_sql = targets
             .iter()
-            .find(|(target, _)| *target == relation)
+            .find(|(target, _)| target == relation)
             .map(|(_, sql)| sql.clone());
-        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, &relation)));
+        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
+
+    // PostgreSQL names the relation in its refusal when one name finds a
+    // relation, as when IF EXISTS skips the other names, so that DROP runs as
+    // a DROP of one relation. A relation named twice counts twice.
+    let removes_one = names_found == 1;
+    let scope = removal_scope_of(dropped);
+
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
-                CommandContext::Cascade
+                CommandContext::Cascade {
+                    scope: scope.clone(),
+                }
+            } else if removes_one {
+                CommandContext::Default
             } else {
-                CommandContext::DropSeveral
+                CommandContext::DropSeveral {
+                    scope: scope.clone(),
+                }
             },
         })
         .collect())
+}
+
+/// The TRUNCATE statements that `stmt` runs, one for each table.
+fn truncate_commands(
+    conn: &Arc<Connection>,
+    stmt: &PgTruncateStmt,
+) -> Result<Vec<DeferredStatement>> {
+    let RelationTargets {
+        missing: mut statements,
+        found: targets,
+        ..
+    } = resolve_removal_targets(
+        conn,
+        &stmt.names,
+        |quoted| format!("TRUNCATE {quoted}"),
+        RemovalPrivilege::Truncate,
+        MissingName::Fails,
+    )?;
+    let (relations, target_statements): (Vec<Relation>, Vec<String>) = targets.into_iter().unzip();
+    statements.extend(target_statements);
+    let scope = removal_scope_of(relations);
+
+    Ok(statements
+        .into_iter()
+        .map(|sql| DeferredStatement {
+            command: DeferredCommand::Postgres(sql),
+            context: CommandContext::TruncateSeveral {
+                scope: scope.clone(),
+            },
+        })
+        .collect())
+}
+
+/// What a DROP or TRUNCATE needs on each relation that it names.
+#[derive(Clone, Copy)]
+enum RemovalPrivilege {
+    /// The privileges of the owner, for DROP. The constructor names the
+    /// relation in the refusal.
+    Owner(fn(String) -> Object),
+    /// The TRUNCATE privilege.
+    Truncate,
+}
+
+/// What a DROP or TRUNCATE does at a name that finds no relation.
+#[derive(Clone, Copy)]
+enum MissingName {
+    /// The statement fails there.
+    Fails,
+    /// The statement skips the name, as with IF EXISTS.
+    Skipped,
+}
+
+/// The removal scope of a statement that removes `relations` together.
+fn removal_scope_of(relations: Vec<Relation>) -> RemovalScope {
+    RemovalScope::Relations(
+        relations
+            .into_iter()
+            .map(|(namespace, name)| {
+                (
+                    namespace,
+                    Ident::with_rules(name, PostgresIdentRules::get()),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The relations that the names of a DROP or TRUNCATE find.
+struct RelationTargets {
+    /// The SQL for each name that finds no relation, which runs first to
+    /// report the error, or to do nothing with IF EXISTS.
+    missing: Vec<String>,
+    /// Each relation found, once, with its SQL, in the order written.
+    found: Vec<(Relation, String)>,
+    /// How many names find a relation, counting a relation each time a name
+    /// finds it.
+    names_found: usize,
+}
+
+/// Resolves the names of a DROP or TRUNCATE, and checks the privileges as
+/// PostgreSQL checks them while it resolves the names, in the order
+/// written: USAGE on a schema that a name writes, then `needed` on the
+/// relation that the name finds, with core's own check of it. So a missing
+/// privilege on a later relation wins over a dependent of an earlier one,
+/// which the statements of the relations report. A name that finds nothing
+/// ends the checks, because its statement runs first and fails, unless the
+/// statement skips such names.
+fn resolve_removal_targets(
+    conn: &Arc<Connection>,
+    names: &[Vec<String>],
+    sql_for: impl Fn(&str) -> String,
+    needed: RemovalPrivilege,
+    missing_name: MissingName,
+) -> Result<RelationTargets> {
+    let mut checks = !conn.current_role_is_superuser();
+    let mut missing = Vec::new();
+    let mut found: Vec<(Relation, String)> = Vec::new();
+    let mut names_found = 0;
+
+    for name in names {
+        let quoted: Vec<String> = name
+            .iter()
+            .map(|part| turso_pg_parser::quote_identifier(part))
+            .collect();
+        let sql = sql_for(&quoted.join("."));
+
+        if let (true, [schema_name, _]) = (checks, name.as_slice()) {
+            check_schema_usage(conn, schema_name)?;
+        }
+
+        match find_relation(conn, name) {
+            Some(relation) => {
+                names_found += 1;
+
+                if checks {
+                    let namespace = NamespaceRef {
+                        database_id: turso_core::MAIN_DB_ID,
+                        id: relation.0,
+                    };
+
+                    match needed {
+                        RemovalPrivilege::Owner(object) => conn.check_drop_privilege(
+                            namespace,
+                            &relation.1,
+                            object(relation.1.clone()),
+                        )?,
+                        RemovalPrivilege::Truncate => {
+                            conn.check_truncate_privilege(namespace, &relation.1)?
+                        }
+                    }
+                }
+
+                if !found.iter().any(|(target, _)| *target == relation) {
+                    found.push((relation, sql));
+                }
+            }
+            None => {
+                match missing_name {
+                    MissingName::Fails => checks = false,
+                    MissingName::Skipped => {}
+                }
+
+                missing.push(sql);
+            }
+        }
+    }
+
+    Ok(RelationTargets {
+        missing,
+        found,
+        names_found,
+    })
 }
 
 /// A table or view: its namespace and its name.
@@ -3220,31 +3445,6 @@ fn namespace_with_relation(
         })
 }
 
-/// The names of a table that is not among `dropped` and of a table among
-/// `dropped` that a foreign key of the first one references. PostgreSQL
-/// drops such a foreign key with CASCADE, which is not supported.
-fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(String, String)> {
-    let is_dropped = |namespace: NamespaceId, name: &str| {
-        dropped
-            .iter()
-            .any(|relation| relation.0 == namespace && relation.1 == name)
-    };
-    schema.namespace_ids().find_map(|namespace| {
-        schema
-            .tables(namespace)
-            .filter(|table| !is_dropped(namespace, table.name()))
-            .find_map(|table| {
-                let foreign_key = table
-                    .btree()?
-                    .foreign_keys
-                    .iter()
-                    .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?
-                    .clone();
-                Some((table.legacy_name(), foreign_key.parent_table.key()))
-            })
-    })
-}
-
 /// `relations` in an order in which they can be dropped: each one after the
 /// views that depend on it in pg_depend. With `with_dependents` those views
 /// are all in the result; otherwise only the ones among `relations` are.
@@ -3252,8 +3452,14 @@ fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool)
     let mut order: Vec<Relation> = Vec::new();
     for relation in relations {
         for dependent in crate::catalog::relation_dependents(schema, relation.0, &relation.1) {
-            let DependentObject::View { namespace, name } = dependent.object;
-            let view = (namespace, name);
+            let view = match dependent.object {
+                DependentObject::View { namespace, name } => (namespace, name),
+                // A foreign key that references a dropped table is not
+                // dropped. It refuses the DROP of that table, also with
+                // CASCADE.
+                DependentObject::ForeignKey { .. } => continue,
+            };
+
             if (with_dependents || relations.contains(&view)) && !order.contains(&view) {
                 order.push(view);
             }

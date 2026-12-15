@@ -1,8 +1,9 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    Distinctness, InSeekSource, JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation,
-    OuterQueryReference, QueryDestination, Search, TableReferences, Window,
+    default_column_name, result_column_name_from_subquery, Distinctness, InSeekSource,
+    JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation, OuterQueryReference,
+    QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
@@ -25,7 +26,7 @@ use crate::translate::insert::expr_contains_subquery;
 use crate::translate::optimizer::{optimize_plan, Optimizable};
 use crate::translate::plan::SubqueryOrigin;
 use crate::translate::plan::{
-    GroupBy, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
+    GroupBy, NameSource, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
 };
 use crate::translate::planner::{
     append_vtab_predicates_to_where_clause, bind_join_conditions,
@@ -434,18 +435,21 @@ fn prepare_first_compound_arm(
     query_destination: &QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Box<SelectPlan>> {
-    prepare_one_select_plan(
-        first_arm,
-        resolver,
-        program,
-        None,
-        vec![],
-        scope,
-        outer_query_refs,
-        query_destination.clone(),
-        connection,
-        false,
-    )
+    // As in PostgreSQL, each arm is a query inside the compound SELECT.
+    resolver.required_permissions.in_query(|| {
+        prepare_one_select_plan(
+            first_arm,
+            resolver,
+            program,
+            None,
+            vec![],
+            scope,
+            outer_query_refs,
+            query_destination.clone(),
+            connection,
+            false,
+        )
+    })
 }
 
 /// Plans a compound SELECT: the plan of its first arm and the compound arms
@@ -475,18 +479,20 @@ fn prepare_compound_select_plan(
     } in compound_arms
     {
         push_compound_arm(&mut left, last, operator);
-        last = prepare_one_select_plan(
-            compound_select,
-            resolver,
-            program,
-            None,
-            vec![],
-            scope,
-            outer_query_refs,
-            query_destination.clone(),
-            connection,
-            false,
-        )?;
+        last = resolver.required_permissions.in_query(|| {
+            prepare_one_select_plan(
+                compound_select,
+                resolver,
+                program,
+                None,
+                vec![],
+                scope,
+                outer_query_refs,
+                query_destination.clone(),
+                connection,
+                false,
+            )
+        })?;
     }
 
     finish_compound_select_plan(
@@ -1171,7 +1177,7 @@ fn plan_bound_select(
                     .filter(|having| !having.is_empty()),
                     None => None,
                 };
-                plan.group_by = Some(GroupBy {
+                plan.group_by = Some(Box::new(GroupBy {
                     sort_order: Vec::new(),
                     nulls_order: Vec::new(),
                     exprs,
@@ -1179,10 +1185,10 @@ fn plan_bound_select(
                     having,
                     columns_read_by_group_subqueries: Vec::new(),
                     synthesized: false,
-                });
+                }));
             } else {
                 // HAVING without GROUP BY: treat as ungrouped aggregation with filter
-                plan.group_by = Some(GroupBy {
+                plan.group_by = Some(Box::new(GroupBy {
                     sort_order: Vec::new(),
                     nulls_order: Vec::new(),
                     sort_elided: false,
@@ -1190,7 +1196,7 @@ fn plan_bound_select(
                     having: having_predicates,
                     columns_read_by_group_subqueries: Vec::new(),
                     synthesized: false,
-                });
+                }));
             }
         }
     }
@@ -1537,12 +1543,26 @@ fn bind_result_columns(
                     Some(ast::As::ReplacedColumnName(name)) => {
                         (None, None, Some(name.into_string()))
                     }
-                    None => (None, None, written_name),
+                    None => {
+                        // A dialect can name a column without a name after a
+                        // scalar subquery in it. Binding the expression added
+                        // the subquery, with its plan, to the query.
+                        let alias = match (&written_name, scope.query) {
+                            (None, Some(query)) => result_column_name_from_subquery(
+                                &expr,
+                                &query.subqueries.borrow(),
+                                resolver,
+                            ),
+                            _ => None,
+                        };
+                        (alias, None, written_name)
+                    }
                 };
                 plan.result_columns.push(ResultSetColumn {
                     alias,
                     implicit_column_name,
                     written_name,
+                    name_source: NameSource::of(&expr, Some(&plan.table_references)),
                     expr: *expr,
                     contains_aggregates,
                     values_type: None,
@@ -1778,11 +1798,12 @@ fn prepare_values_plan(
         result_columns.push(ResultSetColumn {
             // these result_columns work as placeholders for the values, so the expr doesn't matter
             expr: ast::Expr::Literal(ast::Literal::Numeric(i.to_string())),
-            alias: Some(format!("column{}", i + 1)),
+            alias: Some(default_column_name(i)),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
@@ -1847,11 +1868,19 @@ fn prepare_values_plan(
     Ok(Box::new(plan))
 }
 
-fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
+/// Records the type of each column of a VALUES list in its result column,
+/// which holds only a placeholder. A step that casts the rows afterwards
+/// calls it again.
+pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
         let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
-        plan.result_columns[column].values_type = (is_condition || ty.is_array()).then_some(ty);
+        let is_registered = matches!(
+            ty,
+            crate::translate::expr::expr_type::ExprType::Custom { .. }
+        );
+        plan.result_columns[column].values_type =
+            (is_condition || is_registered || ty.is_array()).then(|| Box::new(ty));
     }
 }
 
@@ -2636,7 +2665,13 @@ fn estimate_num_instructions_for_simple_select(select: &SelectPlan) -> usize {
         })
         .sum();
 
-    20 + table_instructions
+    // The instructions that each SELECT has: Transaction, Goto, Halt and the
+    // ResultRow of its loop. The program has its Init before the estimate.
+    // `SELECT 1` has 5 instructions.
+    let select_instructions = 4;
+
+    select_instructions
+        + table_instructions
         + group_by_instructions
         + order_by_instructions
         + condition_instructions
@@ -2734,6 +2769,9 @@ pub fn emit_simple_count(
         .aggregates
         .first()
         .expect("simple count requires exactly one aggregate");
+    // An entry of the register cache is large, and the first push to a Vec
+    // makes room for 4 entries, so make room for this one only.
+    t_ctx.resolver.expr_to_reg_cache.reserve_exact(1);
     t_ctx
         .resolver
         .cache_aggregate_reg(Cow::Owned(agg.original_expr.clone()), target_reg);

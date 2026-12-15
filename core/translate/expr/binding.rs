@@ -1,5 +1,6 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
+use crate::dialect::SqlFunctionLookup;
 use crate::function::Deterministic;
 use crate::namespace::NamespaceRef;
 use crate::schema::{
@@ -7,6 +8,7 @@ use crate::schema::{
 };
 use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
+use crate::translate::expr::custom_type_operators::argument_types;
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
     alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
@@ -362,11 +364,11 @@ pub(super) fn resolve_qualified_on_ref(
     internal_id: TableInternalId,
     normalized_id: &str,
 ) -> Result<Option<QualifiedMatch>> {
-    if let Some(col_idx) = table.columns().iter().position(|c| {
-        c.name.as_ref().is_some_and(|name| {
-            crate::schema::ident::same(table.ident_rules(), name, normalized_id)
-        })
-    }) {
+    if let Some(col_idx) = table
+        .columns()
+        .iter()
+        .position(|c| crate::schema::ident::same(table.ident_rules(), &c.name, normalized_id))
+    {
         let col = table.columns().get(col_idx).unwrap();
         return Ok(Some(QualifiedMatch::Column {
             col_idx,
@@ -613,25 +615,119 @@ fn bind_names(
         planning,
         error: None,
         inlined_call: false,
+        has_call_of_sql_function: false,
+        binds_sql_function_body: false,
     };
     bind_expr(&mut binding, top_level_expr, scope, resolver)?;
     if binding.inlined_call {
         crate::translate::catalog::check_inlined_depth(top_level_expr)?;
     }
-    if let Some(error) = binding.error {
+    if let Some(error) = binding.error.take() {
         return Err(error);
     }
-    let context = BoundNames {
-        tables: binding.tables.as_deref(),
-        resolver,
-    };
-    resolver
-        .catalog
-        .dialect
-        .typing()
-        .type_expr(top_level_expr, &context)?;
+    type_bound_expr(top_level_expr, binding.tables.as_deref(), resolver)?;
+    if binding.has_call_of_sql_function {
+        choose_sql_functions(&mut binding, top_level_expr, scope, resolver)?;
+        crate::translate::catalog::check_inlined_depth(top_level_expr)?;
+        if let Some(error) = binding.error.take() {
+            return Err(error);
+        }
+        type_bound_expr(top_level_expr, binding.tables.as_deref(), resolver)?;
+    }
     read_literal_operands(top_level_expr, binding.tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)
+}
+
+fn type_bound_expr(
+    expr: &mut ast::Expr,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let context = BoundNames { tables, resolver };
+    resolver.catalog.dialect.typing().type_expr(expr, &context)
+}
+
+/// [choose_sql_functions] for `expr`, a bound expression that the dialect has
+/// not typed yet. Does nothing when the binding met no call of an SQL
+/// function.
+fn choose_sql_functions_of_typed_arguments(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    if !binding.has_call_of_sql_function {
+        return Ok(());
+    }
+    type_bound_expr(expr, binding.tables.as_deref(), resolver)?;
+    choose_sql_functions(binding, expr, scope, resolver)?;
+    // The query keeps `expr` apart from the expression that holds it, so
+    // bind_names does not check its depth.
+    crate::translate::catalog::check_inlined_depth(expr)
+}
+
+/// Puts the body of an SQL function in place of each call of one in `expr`.
+/// The dialect chooses the function from the types of the arguments. A call
+/// inside an argument is done before the call that takes the argument, so
+/// each call has arguments with types.
+///
+/// Returns the number of expressions that the bodies added to `expr`. The
+/// bodies that take the place of the calls in the arguments of a call count
+/// for that call, so one limit holds for a call with all the calls inside
+/// it.
+fn choose_sql_functions(
+    binding: &mut NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<usize> {
+    let mut added = 0usize;
+    for_each_child_mut(expr, &mut |child| {
+        added = added.saturating_add(choose_sql_functions(binding, child, scope, resolver)?);
+        Ok(())
+    })?;
+    let Expr::FunctionCall {
+        name,
+        distinctness,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        schema_expr: _,
+    } = &*expr
+    else {
+        return Ok(added);
+    };
+    let is_call_of_sql_function = !matches!(
+        resolver
+            .catalog
+            .find_sql_function(name.as_str(), args.len(), WrittenCall::ByStatement)?,
+        SqlFunctionLookup::None
+    );
+    if !is_call_of_sql_function || !within_group.is_empty() {
+        return Ok(added);
+    }
+    let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+    let types = argument_types(args, binding.tables.as_deref(), resolver);
+    let body = resolver.catalog.choose_sql_function(
+        name.as_str(),
+        args,
+        clauses,
+        &|| types.clone(),
+        &mut added,
+        &mut |body| {
+            let was_in_body = std::mem::replace(&mut binding.binds_sql_function_body, true);
+            let bound = bind_expr(binding, body, scope, resolver);
+            binding.binds_sql_function_body = was_in_body;
+            bound.map(|_stopped| ())
+        },
+    )?;
+    let Some(body) = body else {
+        unreachable!("the call of {name} is a call of an SQL function");
+    };
+    binding.inlined_call = true;
+    *expr = Expr::Parenthesized(vec![Box::new(body)]);
+    Ok(added)
 }
 
 /// What the dialect reads from the engine when it types an expression that
@@ -652,6 +748,13 @@ impl ast::TypingContext for BoundNames<'_, '_> {
         self.resolver
             .resolve_function_id(function, arg_count)
             .is_ok_and(|func| !func.is_aggregate())
+    }
+
+    fn is_sql_function_call(&self, name: &str, arg_count: usize) -> bool {
+        !matches!(
+            self.resolver.catalog.resolve_sql_function(name, arg_count),
+            Ok(None)
+        )
     }
 }
 
@@ -746,6 +849,21 @@ struct NameBinding<'t, 'p, 'c> {
     error: Option<LimboError>,
     /// Whether a call of an SQL function in the expression was inlined.
     inlined_call: bool,
+    /// Whether the expression has a call of an SQL function, which stays a
+    /// call until its arguments have types.
+    has_call_of_sql_function: bool,
+    /// Whether the binding binds the body of an SQL function, before the
+    /// arguments of the call take the place of its parameters.
+    binds_sql_function_body: bool,
+}
+
+/// What [inline_call] found an expression to be.
+enum SqlFunctionCall {
+    /// It is not a call of an SQL function, or it is one that stays a call.
+    No,
+    /// The types of the arguments choose the function, so the call stays
+    /// until the arguments are bound.
+    ChosenLater,
 }
 
 /// Binds the expression `expr` of `scope` as SQLite's sqlite3WalkExpr walks
@@ -770,11 +888,15 @@ fn bind_expr(
         if stopped {
             return Ok(WalkControl::SkipChildren);
         }
-        if inline_call(node, scope, resolver)? {
-            binding.inlined_call = true;
-            // The walk goes on with the children of the node it is at, so it
-            // binds the whole expression.
-            return Ok(WalkControl::Continue);
+        match inline_call(node, scope, resolver)? {
+            SqlFunctionCall::ChosenLater => {
+                binding.has_call_of_sql_function = true;
+                // The walk binds the arguments. choose_sql_functions puts the
+                // body of the function in place of the call once they have
+                // their types.
+                return Ok(WalkControl::Continue);
+            }
+            SqlFunctionCall::No => {}
         }
         if matches!(
             node,
@@ -819,7 +941,11 @@ fn bind_expr(
 /// call: a statement that evaluates it inlines the call with the definition
 /// that the function has then. Fails when the expression cannot have such a
 /// call.
-fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) -> Result<bool> {
+fn inline_call(
+    expr: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<SqlFunctionCall> {
     let Expr::FunctionCall {
         name,
         distinctness,
@@ -830,7 +956,7 @@ fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) 
         schema_expr: _,
     } = &*expr
     else {
-        return Ok(false);
+        return Ok(SqlFunctionCall::No);
     };
     // ALTER TABLE binds the new column of a table as an expression of the
     // stored schema, so this also checks an expression of that kind.
@@ -843,21 +969,40 @@ fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) 
             .refuse_sql_function_call(name.as_str(), args.len(), place)?;
     }
     if scope.stored_schema {
-        return Ok(false);
+        return Ok(SqlFunctionCall::No);
     }
     let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-    let Some(inlined) = resolver.catalog.inline_function_call(
+    if clauses.within_group == 0 {
+        // PostgreSQL chooses the function of a call from the types of its
+        // arguments (ParseFuncOrColumn), so the call stays until they are
+        // bound and typed.
+        return Ok(
+            match resolver.catalog.find_sql_function(
+                name.as_str(),
+                args.len(),
+                WrittenCall::ByStatement,
+            )? {
+                SqlFunctionLookup::None => SqlFunctionCall::No,
+                SqlFunctionLookup::Found(_) | SqlFunctionLookup::NeedsArgumentTypes(_) => {
+                    SqlFunctionCall::ChosenLater
+                }
+            },
+        );
+    }
+    // An SQL function is not an aggregate, so the engine refuses a call of
+    // one with WITHIN GROUP, whatever the types of its arguments are.
+    let inlined = resolver.catalog.inline_function_call(
         name.as_str(),
         args,
         clauses,
         0,
         WrittenCall::ByStatement,
-    )?
-    else {
-        return Ok(false);
-    };
-    *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
-    Ok(true)
+    )?;
+    crate::turso_assert!(
+        inlined.is_none(),
+        "a call of an SQL function with WITHIN GROUP is refused"
+    );
+    Ok(SqlFunctionCall::No)
 }
 
 /// Fails when `expr`, a call that the statement writes, calls nextval,
@@ -1086,7 +1231,7 @@ fn bind_window_call(
     if binding.error.is_some() {
         return Ok(());
     }
-    settle_call_before_listing(binding, expr, resolver)?;
+    settle_call_before_listing(binding, expr, scope, resolver)?;
     let mut linked = query.windows.borrow_mut();
     let (windows, named_windows) = &mut *linked;
     if let Err(error) = link_window_function(Some(windows), named_windows, resolver, expr) {
@@ -1139,6 +1284,7 @@ fn bind_named_window(
             .iter_mut()
             .chain(bound.order_by.iter_mut().map(|(expr, _, _)| expr))
         {
+            choose_sql_functions_of_typed_arguments(binding, expr, scope, resolver)?;
             read_literal_operands(expr, binding.tables.as_deref(), resolver)?;
             check_custom_types(expr, binding.tables.as_deref(), resolver)?;
         }
@@ -1189,7 +1335,7 @@ fn bind_aggregate_call(
     }
     let reads = reads.into_inner();
     let owner = reads.column_depth.unwrap_or(0);
-    settle_call_before_listing(binding, expr, resolver)?;
+    settle_call_before_listing(binding, expr, scope, resolver)?;
     // The aggregate is listed under the function the dialect chooses for it.
     choose_aggregate_function(expr, binding.tables.as_deref(), resolver)?;
     let owner_clause = match add_aggregate_of_query(expr, name, scope, owner, resolver) {
@@ -1248,11 +1394,13 @@ fn bind_aggregate_call(
 /// resolver's choices come first, because the typer then types the casts that
 /// they write.
 fn settle_call_before_listing(
-    binding: &NameBinding<'_, '_, '_>,
+    binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
+    scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     for_each_child_mut(expr, &mut |part| {
+        choose_sql_functions_of_typed_arguments(binding, part, scope, resolver)?;
         read_literal_operands(part, binding.tables.as_deref(), resolver)
     })?;
     resolver.catalog.dialect.typing().type_expr(
@@ -1321,14 +1469,18 @@ fn bind_node(
     resolver: &Resolver<'_>,
 ) -> Result<WalkControl> {
     let excluded = scope.hidden_tables;
+    // A parameter in the body of an SQL function stands for an argument of
+    // the call, and is not a parameter of the statement.
+    let is_parameter_of_function =
+        binding.binds_sql_function_body && matches!(expr, Expr::Parameter(_));
+    if let (Some(kind), false) = (scope.self_reference, is_parameter_of_function) {
+        check_schema_expr_node(expr, kind, scope.stored_schema, resolver)?;
+    }
     let NameBinding {
         tables: referenced_tables,
         planning,
         ..
     } = binding;
-    if let Some(kind) = scope.self_reference {
-        check_schema_expr_node(expr, kind, scope.stored_schema, resolver)?;
-    }
     match expr {
         Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
             let Some((program, connection)) = planning.as_mut() else {
@@ -1357,9 +1509,29 @@ fn bind_node(
         Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
+        Expr::Parameter(parameter) => check_declared_parameter_type(parameter, resolver)?,
         _ => {}
     }
     Ok(WalkControl::Continue)
+}
+
+/// The typer reads the type of a declared parameter from the registry, so a
+/// name that is not in it is an error here.
+fn check_declared_parameter_type(
+    parameter: &ast::Parameter,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let ast::ParameterKind::Declared(ty) = &parameter.kind else {
+        return Ok(());
+    };
+    if resolver.schema().get_type_def_unchecked(&ty.name).is_none() {
+        crate::bail_parse_error!(
+            "the type {} of parameter ${} is not a registered type",
+            ty.name,
+            parameter.index
+        );
+    }
+    Ok(())
 }
 
 /// Binds an unqualified name for [bind_node].
@@ -1712,13 +1884,11 @@ fn bind_doubly_qualified(
 
         if let Some(table) = table {
             let col_idx = table.columns().iter().position(|c| {
-                c.name.as_ref().is_some_and(|name| {
-                    crate::schema::ident::same(
-                        resolver.schema().ident_rules(),
-                        name,
-                        &normalized_col_name,
-                    )
-                })
+                crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    &c.name,
+                    &normalized_col_name,
+                )
             });
 
             if let Some(col_idx) = col_idx {
@@ -1759,9 +1929,11 @@ fn bind_doubly_qualified(
             .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
         if let Some((tbl_id, tbl)) = matching_tbl {
             let col_idx = tbl.columns().iter().position(|c| {
-                c.name.as_ref().is_some_and(|n| {
-                    crate::schema::ident::same(resolver.schema().ident_rules(), n, &normalized_col)
-                })
+                crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    &c.name,
+                    &normalized_col,
+                )
             });
             if let Some(col_idx) = col_idx {
                 let col = &tbl.columns()[col_idx];
@@ -2730,10 +2902,7 @@ fn record_of_named_row(
         if column.hidden() {
             continue;
         }
-        let name = table
-            .column_name_in_query(index)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("column{}", index + 1));
+        let name = table.column_name_in_query(index).to_string();
         fields.push((
             name,
             Box::new(Expr::Column {
@@ -2754,8 +2923,8 @@ fn name_in_query(table: &Table, name: &str) -> Option<String> {
     let index = table
         .columns()
         .iter()
-        .position(|column| column.name.as_deref() == Some(name))?;
-    table.column_name_in_query(index).map(str::to_string)
+        .position(|column| column.name == name)?;
+    Some(table.column_name_in_query(index).to_string())
 }
 
 /// An expression that is NULL exactly when an outer join left out the row of
@@ -3305,10 +3474,10 @@ fn outer_ref_merges_column(outer_ref: &OuterQueryReference, column_index: usize)
     let Some(join_info) = outer_ref.join_info.as_ref() else {
         return false;
     };
-    outer_ref.table.columns()[column_index]
-        .name
-        .as_deref()
-        .is_some_and(|name| join_info.merges_column(outer_ref.table.ident_rules(), name))
+    join_info.merges_column(
+        outer_ref.table.ident_rules(),
+        &outer_ref.table.columns()[column_index].name,
+    )
 }
 
 /// Match a qualified name against one table reference.
@@ -3571,9 +3740,7 @@ pub(super) fn find_custom_type_column<'a>(
         }
         let cols = joined_table.table.columns();
         if let Some(col_idx) = cols.iter().position(|c| {
-            c.name.as_ref().is_some_and(|n| {
-                crate::schema::ident::same(resolver.schema().ident_rules(), n, col_name)
-            })
+            crate::schema::ident::same(resolver.schema().ident_rules(), &c.name, col_name)
         }) {
             let col = &cols[col_idx];
             let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);
@@ -3726,8 +3893,9 @@ pub(super) fn validate_custom_type_function_call(
     args: &[Box<ast::Expr>],
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    let normalized = crate::util::normalize_ident(resolver.schema().ident_rules(), name);
-    match normalized.as_str() {
+    // The key borrows the name when the name is already in its key form.
+    let normalized = resolver.schema().ident_rules().key(name);
+    match normalized.as_ref() {
         // Arrays
         "array" | "array_element" | "array_set_element" | "array_length" | "cardinality"
         | "array_append" | "array_prepend" | "array_cat" | "array_remove" | "array_contains"

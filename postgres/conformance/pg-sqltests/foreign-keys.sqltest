@@ -1212,3 +1212,586 @@ expect {
     p_pkey
     p_y_x_key
 }
+
+# PostgreSQL drops the foreign key of the table outside the schema. tursopg
+# cannot drop a foreign key, so it refuses instead of leaving a foreign key
+# pointing to a dropped table.
+@skip-if postgres "PostgreSQL drops the foreign key that references the schema"
+test fk-drop-schema-referenced-from-other-schema {
+    DROP SCHEMA IF EXISTS fk_ref CASCADE;
+    CREATE SCHEMA fk_ref;
+    CREATE TABLE fk_ref.accounts (id int PRIMARY KEY);
+    CREATE TABLE settings (id int PRIMARY KEY REFERENCES fk_ref.accounts(id));
+    DROP SCHEMA fk_ref CASCADE;
+}
+@sqlstate 0A000
+expect error {}
+
+test fk-drop-schema-with-references-inside {
+    DROP SCHEMA IF EXISTS fk_inside CASCADE;
+    CREATE SCHEMA fk_inside;
+    CREATE TABLE fk_inside.parent (id int PRIMARY KEY);
+    CREATE TABLE fk_inside.child (pid int REFERENCES fk_inside.parent(id));
+    INSERT INTO fk_inside.parent VALUES (1);
+    INSERT INTO fk_inside.child VALUES (1);
+    DROP SCHEMA fk_inside CASCADE;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 'fk_inside';
+}
+expect {
+    0
+}
+
+test fk-drop-referenced-table {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id) ON DELETE CASCADE);
+    DROP TABLE parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop table parent because other objects depend on it}
+
+test fk-drop-referenced-table-if-exists {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    DROP TABLE IF EXISTS parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop table parent because other objects depend on it}
+
+test fk-truncate-referenced-table {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id) ON DELETE CASCADE);
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    TRUNCATE parent;
+}
+@sqlstate 0A000
+expect error {cannot truncate a table referenced in a foreign key constraint}
+
+test fk-drop-child-then-parent {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    DROP TABLE child;
+    DROP TABLE parent;
+    CREATE TABLE parent (id int);
+    SELECT count(*) FROM parent;
+}
+expect {
+    0
+}
+
+test fk-drop-parent-and-child-in-one-statement {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES parent(id));
+    CREATE TABLE grandchild (cid int REFERENCES child(id));
+    DROP TABLE parent, child, grandchild;
+    SELECT count(*) FROM pg_class WHERE relname IN ('parent', 'child', 'grandchild');
+}
+expect {
+    0
+}
+
+test fk-drop-several-tables-refuses-when-outside-fk-references-one {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    CREATE TABLE other (id int);
+    DROP TABLE other, parent;
+}
+@sqlstate 2BP01
+expect error {cannot drop desired object\(s\) because other objects depend on them}
+
+test fk-drop-tables-in-a-foreign-key-cycle-in-one-statement {
+    CREATE TABLE a (id int PRIMARY KEY, bid int);
+    CREATE TABLE b (id int PRIMARY KEY, aid int REFERENCES a(id));
+    ALTER TABLE a ADD CONSTRAINT a_bid_fkey FOREIGN KEY (bid) REFERENCES b(id);
+    DROP TABLE a, b;
+    SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b');
+}
+expect {
+    0
+}
+
+test fk-self-reference-truncate-and-drop {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t(id));
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    TRUNCATE t;
+    INSERT INTO t VALUES (1, NULL), (2, 1);
+    DROP TABLE t;
+    CREATE TABLE t (id int);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# PostgreSQL runs no foreign key action in TRUNCATE and DROP TABLE, so a key
+# of the table on itself does not stop them, even with RESTRICT.
+test fk-self-reference-restrict-truncate-and-drop {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t(id) ON DELETE RESTRICT);
+    INSERT INTO t VALUES (1, 1), (2, 1);
+    TRUNCATE t;
+    INSERT INTO t VALUES (1, 1), (2, 1);
+    DROP TABLE t;
+    CREATE TABLE t (id int);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test fk-drop-table-same-name-in-other-schema-is-not-blocked {
+    DROP SCHEMA IF EXISTS fk_other CASCADE;
+    CREATE SCHEMA fk_other;
+    CREATE TABLE fk_other.p (id int PRIMARY KEY);
+    CREATE TABLE fk_other.c (pid int REFERENCES fk_other.p(id));
+    CREATE TABLE p (id int PRIMARY KEY);
+    DROP TABLE p;
+    SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'fk_other' AND c.relname = 'p';
+}
+expect {
+    1
+}
+
+test fk-delete-all-still-allowed-when-truncate-refused {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    DELETE FROM parent;
+    SELECT count(*) FROM parent;
+}
+expect {
+    0
+}
+
+test fk-truncate-parent-and-child-in-one-statement {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (id int PRIMARY KEY, pid int REFERENCES parent(id));
+    CREATE TABLE grandchild (cid int REFERENCES child(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (10, 1);
+    INSERT INTO grandchild VALUES (10);
+    TRUNCATE parent, child, grandchild;
+    SELECT (SELECT count(*) FROM parent), (SELECT count(*) FROM child), (SELECT count(*) FROM grandchild);
+}
+expect {
+    0|0|0
+}
+
+test fk-truncate-several-refuses-when-outside-fk-references-one {
+    CREATE TABLE parent (id int PRIMARY KEY);
+    CREATE TABLE child (pid int REFERENCES parent(id));
+    CREATE TABLE extra (pid int REFERENCES parent(id));
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1);
+    INSERT INTO extra VALUES (1);
+    TRUNCATE parent, child;
+}
+@sqlstate 0A000
+expect error {cannot truncate a table referenced in a foreign key constraint}
+
+test fk-truncate-tables-in-a-foreign-key-cycle-in-one-statement {
+    CREATE TABLE a (id int PRIMARY KEY, bid int);
+    CREATE TABLE b (id int PRIMARY KEY, aid int REFERENCES a(id));
+    ALTER TABLE a ADD CONSTRAINT a_bid_fkey FOREIGN KEY (bid) REFERENCES b(id);
+    INSERT INTO a VALUES (1, NULL);
+    INSERT INTO b VALUES (1, 1);
+    UPDATE a SET bid = 1;
+    TRUNCATE a, b;
+    SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM b);
+}
+expect {
+    0|0
+}
+
+test fk-truncate-duplicate-table-in-list {
+    CREATE TABLE a (id int);
+    INSERT INTO a VALUES (1), (2);
+    TRUNCATE a, a;
+    SELECT count(*) FROM a;
+}
+expect {
+    0
+}
+
+test fk-truncate-several-fails-when-one-table-is-missing {
+    CREATE TABLE a (id int);
+    INSERT INTO a VALUES (1);
+    TRUNCATE a, nosuch;
+}
+@sqlstate 42P01
+expect error {}
+
+test fk-drop-index-fk-depends-on-after-duplicate-is-dropped {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE UNIQUE INDEX p_code_uq2 ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    DROP INDEX p_code_uq2;
+    DROP INDEX p_code_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index p_code_uq because other objects depend on it
+}
+
+test fk-drop-index-fk-depends-on-after-partial-index-is-dropped {
+    CREATE TABLE p (a int);
+    CREATE UNIQUE INDEX p_a_partial ON p (a) WHERE a > 0;
+    CREATE UNIQUE INDEX p_a_uq ON p (a);
+    CREATE TABLE c (a int REFERENCES p (a));
+    DROP INDEX p_a_partial;
+    DROP INDEX p_a_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index p_a_uq because other objects depend on it
+}
+
+# A foreign key depends on the index that pg_constraint.conindid names: the
+# oldest unique index on the referenced columns, in any order.
+test fk-drop-oldest-unique-index-on-key-columns-in-another-order {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u1;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index u1 because other objects depend on it
+}
+
+# A key depends only on the index that pg_constraint.conindid names.
+test fk-drop-unique-index-that-conindid-does-not-name {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE UNIQUE INDEX u3 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u2;
+    SELECT indexname FROM pg_indexes WHERE tablename = 'p' ORDER BY indexname;
+}
+expect {
+    u1
+    u3
+}
+
+# The key depends on the older primary key index, and Turso checks the key
+# with the rowid, so the unique index can be dropped.
+test fk-drop-unique-index-on-rowid-primary-key-column {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE UNIQUE INDEX u ON p (id);
+    CREATE TABLE c (x int REFERENCES p (id));
+    DROP INDEX u;
+    SELECT count(*) FROM pg_indexes WHERE indexname = 'u';
+}
+expect {
+    0
+}
+
+test fk-drop-unique-index-after-child-is-dropped {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    DROP TABLE c;
+    DROP INDEX p_code_uq;
+    SELECT count(*) FROM pg_indexes WHERE indexname = 'p_code_uq';
+}
+expect {
+    0
+}
+
+test fk-drop-implicitly-referenced-primary-key-column {
+    CREATE TABLE p (id int PRIMARY KEY, x int);
+    CREATE TABLE c (pid int REFERENCES p);
+    ALTER TABLE p DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table p because other objects depend on it
+}
+
+# PostgreSQL can drop the only column of a table, but not when a foreign key
+# references it.
+test fk-drop-only-column-of-parent {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p);
+    ALTER TABLE p DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table p because other objects depend on it
+}
+
+test fk-drop-self-referenced-column {
+    CREATE TABLE s (id int PRIMARY KEY, parent int REFERENCES s (id));
+    ALTER TABLE s DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table s because other objects depend on it
+}
+
+test fk-drop-second-column-of-referenced-composite-key {
+    CREATE TABLE p (a int, b int, UNIQUE (a, b));
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    ALTER TABLE p DROP COLUMN b;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column b of table p because other objects depend on it
+}
+
+test fk-drop-unique-index-of-self-referencing-key {
+    CREATE TABLE s (id int, code int, parent int);
+    CREATE UNIQUE INDEX s_code_uq ON s (code);
+    ALTER TABLE s ADD FOREIGN KEY (parent) REFERENCES s (code);
+    DROP INDEX s_code_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index s_code_uq because other objects depend on it
+}
+
+# An ON DELETE or ON UPDATE action finds the child rows with the parent key
+# as parameters. A date stores its day number (8766 for 2024-01-01), which is
+# not valid input of the date type, so each parameter must have the type of
+# its key column. Time and timestamp keys store numbers too.
+test fk-on-delete-cascade-date-key {
+    CREATE TABLE p (k date PRIMARY KEY);
+    CREATE TABLE c (k date REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01');
+    INSERT INTO c VALUES ('2024-01-01');
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+test fk-on-delete-cascade-time-key {
+    CREATE TABLE p (k time PRIMARY KEY);
+    CREATE TABLE c (k time REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('10:00');
+    INSERT INTO c VALUES ('10:00');
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+test fk-on-update-cascade-timestamp-key {
+    CREATE TABLE p (k timestamp PRIMARY KEY);
+    CREATE TABLE c (k timestamp REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01 10:00');
+    INSERT INTO c VALUES ('2024-01-01 10:00');
+    UPDATE p SET k = '2024-02-02 11:00';
+    SELECT k FROM c;
+}
+expect {
+    2024-02-02 11:00:00
+}
+
+test fk-on-delete-set-null-timestamptz-key {
+    CREATE TABLE p (k timestamptz PRIMARY KEY);
+    CREATE TABLE c (k timestamptz REFERENCES p ON DELETE SET NULL);
+    INSERT INTO p VALUES ('2024-01-01 10:00+00');
+    INSERT INTO c VALUES ('2024-01-01 10:00+00');
+    DELETE FROM p;
+    SELECT count(*) FROM c WHERE k IS NULL;
+}
+expect {
+    1
+}
+
+test fk-on-delete-set-default-date-key {
+    CREATE TABLE p (k date PRIMARY KEY);
+    CREATE TABLE c (k date DEFAULT '2000-01-01' REFERENCES p ON DELETE SET DEFAULT);
+    INSERT INTO p VALUES ('2000-01-01'), ('2024-01-01');
+    INSERT INTO c VALUES ('2024-01-01');
+    DELETE FROM p WHERE k = '2024-01-01';
+    SELECT k FROM c;
+}
+expect {
+    2000-01-01
+}
+
+# A numeric parent key and an int child key compare in the order of
+# numeric, which has no collation name.
+test fk-on-update-cascade-numeric-parent-int-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2;
+    SELECT k FROM c;
+}
+expect {
+    2
+}
+
+test fk-on-delete-set-null-numeric-parent-int-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON DELETE SET NULL);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DELETE FROM p;
+    SELECT count(*) FROM c WHERE k IS NULL;
+}
+expect {
+    1
+}
+
+test fk-on-delete-cascade-numeric-parent-bigint-child {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k bigint REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES (5), (6);
+    INSERT INTO c VALUES (5), (6);
+    DELETE FROM p WHERE k = 5;
+    SELECT k FROM c;
+}
+expect {
+    6
+}
+
+# ON UPDATE CASCADE assigns the new numeric key to the int child column with
+# the cast of an assignment, which rounds 2.5 to 3. No parent key is 3.
+test fk-on-update-cascade-numeric-parent-to-a-fraction-fails {
+    CREATE TABLE p (k numeric PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2.5;
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "c" violates foreign key constraint "c_k_fkey"
+}
+
+# The key (d, d2) has an unconverted column, d (a date child of a date
+# parent), and a converted column, d2 (a date child of a timestamp parent).
+# The action gets the OLD value of d with the parent type, and the OLD value
+# of d2 with the child type.
+test fk-on-update-and-delete-cascade-key-with-converted-and-unconverted-columns {
+    CREATE TABLE p (d date, ts timestamp, PRIMARY KEY (d, ts));
+    CREATE TABLE c (d date, d2 date, FOREIGN KEY (d, d2) REFERENCES p (d, ts) ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('2024-01-01', '2024-01-01 00:00'), ('2024-03-03', '2024-03-03 00:00');
+    INSERT INTO c VALUES ('2024-01-01', '2024-01-01'), ('2024-03-03', '2024-03-03');
+    UPDATE p SET d = '2024-02-02', ts = '2024-02-02 00:00' WHERE d = '2024-01-01';
+    DELETE FROM p WHERE d = '2024-03-03';
+    SELECT d, d2 FROM c;
+}
+expect {
+    2024-02-02|2024-02-02
+}
+
+# ON UPDATE CASCADE assigns the new float8 key to the int child column with
+# the cast of an assignment. The new key is a parameter of type float8, not
+# an untyped literal that the input function of int would read.
+test fk-on-update-cascade-float8-parent-int-child {
+    CREATE TABLE p (k float8 PRIMARY KEY);
+    CREATE TABLE c (k int REFERENCES p ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2;
+    SELECT k FROM c;
+}
+expect {
+    2
+}
+
+# A char(n) parent key compares in the order of bpchar, which ignores the
+# spaces at the end, so its text and varchar child keys 'ab' and 'ab ' both
+# reference the parent key 'ab'. The action casts the child key to bpchar,
+# as PostgreSQL does, because the dialect compares bpchar = text as text.
+test fk-on-delete-cascade-char-parent-text-child {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');
+    DELETE FROM p WHERE k = 'ab';
+    SELECT id FROM c;
+}
+expect {
+    3
+}
+
+# The new char(5) key goes to the text column with the cast of an
+# assignment, which removes its spaces.
+test fk-on-update-cascade-char-parent-text-child {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');
+    UPDATE p SET k = 'xy' WHERE k = 'ab';
+    SELECT id, '[' || k || ']' FROM c ORDER BY id;
+}
+expect {
+    1|[xy]
+    2|[xy]
+    3|[cd]
+}
+
+test fk-on-delete-set-null-char-parent-varchar-child {
+    CREATE TABLE p (k char(5) PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k varchar(5) REFERENCES p (k) ON DELETE SET NULL);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'ab  '), (3, 'cd');
+    DELETE FROM p WHERE k = 'ab';
+    SELECT id, coalesce(k, 'NULL') FROM c ORDER BY id;
+}
+expect {
+    1|NULL
+    2|NULL
+    3|cd
+}
+
+# A char(5) child key references a text parent key as text, without the
+# spaces that it stores.
+test fk-on-delete-cascade-text-parent-char-child {
+    CREATE TABLE p (k text PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k char(5) REFERENCES p (k) ON DELETE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'cd');
+    DELETE FROM p WHERE k = 'ab';
+    SELECT id FROM c;
+}
+expect {
+    2
+}
+
+test fk-on-update-cascade-text-parent-char-child {
+    CREATE TABLE p (k text PRIMARY KEY);
+    CREATE TABLE c (id int PRIMARY KEY, k char(5) REFERENCES p (k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES ('ab'), ('cd');
+    INSERT INTO c VALUES (1, 'ab'), (2, 'cd');
+    UPDATE p SET k = 'xy' WHERE k = 'ab';
+    SELECT id, '[' || k || ']' FROM c ORDER BY id;
+}
+expect {
+    1|[xy]
+    2|[cd]
+}
+
+# PostgreSQL checks a row that references its own table after the row is
+# inserted, with the equality of the key: in the order of bpchar and of
+# numeric, the reference is equal to the key of its own row.
+test fk-self-reference-char-key-text-reference {
+    CREATE TABLE t (k char(5) PRIMARY KEY, r text REFERENCES t (k));
+    INSERT INTO t VALUES ('ab', 'ab');
+    SELECT r FROM t;
+}
+expect {
+    ab
+}
+
+test fk-self-reference-numeric-key-int-reference {
+    CREATE TABLE t (k numeric PRIMARY KEY, r int REFERENCES t (k));
+    INSERT INTO t VALUES (1, 1);
+    SELECT r FROM t;
+}
+expect {
+    1
+}

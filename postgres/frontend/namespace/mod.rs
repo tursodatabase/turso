@@ -28,12 +28,10 @@ use turso_core::{
     Result, Row, SchemaLoad, Value,
 };
 use turso_pg_catalog::{CatalogTable, PgInitPrivs, PgNamespace};
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog::PostgresDialect;
 use crate::catalog_table::{catalog, TOMBSTONE_TABLE_NAME};
 use crate::catalog_writer::CatalogWriter;
-use crate::error::sqlstate_error;
 
 use acl::{emit_forget, replaces_builtin_row};
 
@@ -135,7 +133,7 @@ pub(crate) fn emit_create_schema(
     ctx: &CmdContext<'_>,
     schema: &CreateSchema<'_>,
 ) -> Result<()> {
-    let writer = open_writer(program, ctx.schema)?;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgNamespace>())?;
     let row = writer.alloc_row_with_oid(program, ctx)?;
     program.emit_insn(Insn::String8 {
         value: schema.name.to_string(),
@@ -191,7 +189,7 @@ fn emit_delete_row(
     oid: i64,
     name: &str,
 ) -> Result<()> {
-    let writer = open_writer(program, ctx.schema)?;
+    let writer = CatalogWriter::open_existing(program, ctx.schema, catalog::<PgNamespace>())?;
     let oid_reg = program.alloc_register();
     program.emit_int(oid, oid_reg);
     let row = writer.seek_row(
@@ -201,17 +199,4 @@ fn emit_delete_row(
     );
     writer.delete(program, &row);
     Ok(())
-}
-
-/// Opens the stored table of `pg_namespace` for writing. A database has no
-/// such table when the open functions of the frontend did not create it, as
-/// in a read-only open of a database without it.
-pub(crate) fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
-    CatalogWriter::open(program, schema, catalog::<PgNamespace>())?.ok_or_else(|| {
-        sqlstate_error(
-            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-            format!("the database has no {} table", PgNamespace::NAME),
-            None,
-        )
-    })
 }

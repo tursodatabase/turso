@@ -1,5 +1,7 @@
 use crate::acl::{acl_role_name, Privileges as AclPrivileges};
-use crate::catalog::{regclass_text, role_name_by_oid, role_oid, role_oid_by_name};
+use crate::catalog::{
+    regclass_text, role_name_by_oid, role_oid, role_oid_by_name, IndexDefinitionPart,
+};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::namespace::acl::{
     role_has_schema_privileges, schema_named, schema_of_oid, SchemaPrivilegeQuery,
@@ -77,6 +79,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_number_format_functions(options);
     let options = crate::pg_type::register_interval_operator_functions(options);
     let options = crate::pg_type::register_interval_aggregates(options);
+    let options = crate::proc_functions::register_proc_functions(options);
     let options = crate::pg_type::register_bytea_functions(options);
     let options = crate::text_functions::register_text_functions(options);
     let options = crate::pg_type::register_network_functions(options);
@@ -154,16 +157,6 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             )
             .returning_argument_type(0),
         )
-        .extension_function(
-            pg_scalar_function(
-                "date_trunc",
-                FunctionArity::OneOf(&[2, 3]),
-                true,
-                |_, args| exec_date_trunc(args),
-            )
-            .receiving_argument_types()
-            .returning_argument_type(1),
-        )
         .extension_function(pg_scalar_function(
             "age",
             FunctionArity::OneOf(&[1, 2]),
@@ -172,9 +165,6 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
         ))
 }
 
-/// Refuses date_trunc when its second argument is not timestamp or
-/// timestamptz. `types` are the argument type names, with a domain replaced by
-/// its base type, as PostgreSQL resolves it.
 /// `age(first, second)`, and `age(second)` as the age at midnight today. The
 /// arguments are stored timestamps: `choose_function` casts a date and a
 /// literal to one.
@@ -198,106 +188,6 @@ fn exec_age(context: &ScalarFuncContext<'_>, args: &[Register]) -> Result<Option
         return Ok(None);
     };
     crate::pg_type::timestamp_age(first, second).map(|age| Some(StoredInterval(age.to_value())))
-}
-
-/// date_trunc(field, timestamp), date_trunc(field, timestamptz) and
-/// date_trunc(field, interval). The result has the type of the second argument,
-/// which `choose_function` limits to those three. Only UTC is supported, so
-/// timestamptz is truncated like timestamp.
-fn exec_date_trunc(args: &[Register]) -> Result<Value> {
-    // Registered with arity 2 or 3; each argument is followed by its type.
-    if args.len() == 6 {
-        let message = "date_trunc with a time zone argument is not supported".to_string();
-        let zone_is_utc = matches!(
-            args[2].get_value(),
-            Value::Text(zone) if zone.as_str().eq_ignore_ascii_case("utc")
-        );
-        return Err(if zone_is_utc {
-            sqlstate_error_with_hint(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                message,
-                "Leave out the time zone argument; the session time zone is UTC.",
-            )
-        } else {
-            sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, message, None)
-        });
-    }
-    let (args, types) = args.split_at(args.len() / 2);
-    let argument_type = types[1].get_value().to_string();
-    // The name PostgreSQL uses for the type in its messages.
-    let type_name = match argument_type.as_str() {
-        "timestamp" => "timestamp without time zone",
-        "timestamptz" => "timestamp with time zone",
-        "interval" => "interval",
-        // A NULL of no type, which has no other value to refuse.
-        _ if matches!(args[1].get_value(), Value::Null) => return Ok(Value::Null),
-        other => {
-            return Err(undefined_function(
-                "date_trunc",
-                &[types[0].get_value().to_string().as_str(), other],
-            ))
-        }
-    };
-    let not_supported = |what: String| sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, what, None);
-    let field = match args[0].get_value() {
-        Value::Text(field) => field,
-        // A SQL NULL unit gives NULL. A typed NULL such as NULL::int is
-        // indistinguishable from it here, because the argument types are
-        // not available for a NULL value.
-        Value::Null => return Ok(Value::Null),
-        other => {
-            return Err(sqlstate_error(
-                SQLSTATE_UNDEFINED_FUNCTION,
-                format!(
-                    "function date_trunc({}, {type_name}) does not exist",
-                    types[0].get_value()
-                ),
-                Some(format!("Got a unit argument that is not text: {other}")),
-            ))
-        }
-    };
-    if argument_type == "interval" {
-        let lowered_field = field.as_str().to_ascii_lowercase();
-        let Some(unit) = DatetimeUnit::parse(field.as_str()) else {
-            return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
-                format!("unit \"{lowered_field}\" not recognized for type interval"),
-                None,
-            ));
-        };
-        return match args[1].get_value() {
-            Value::Null => Ok(Value::Null),
-            value => crate::pg_type::interval_truncate(
-                unit,
-                &lowered_field,
-                crate::pg_type::Interval::from_value(value)?,
-            )
-            .map(crate::pg_type::Interval::to_value),
-        };
-    }
-    let timestamp = match args[1].get_value() {
-        Value::Numeric(Numeric::Integer(timestamp)) => *timestamp,
-        Value::Null => return Ok(Value::Null),
-        other => {
-            return Err(not_supported(format!(
-                "date_trunc is not supported for the {argument_type} value {other}"
-            )))
-        }
-    };
-    let lowered_field = field.as_str().to_ascii_lowercase();
-    let Some(unit) = DatetimeUnit::parse(field.as_str()) else {
-        return Err(sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
-            format!("unit \"{lowered_field}\" not recognized for type {type_name}"),
-            None,
-        ));
-    };
-    match crate::pg_type::truncate_timestamp(unit, timestamp)? {
-        Some(truncated) => Ok(Value::from_i64(truncated)),
-        None => Err(not_supported(format!(
-            "unit \"{lowered_field}\" not supported for type {type_name}"
-        ))),
-    }
 }
 
 fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
@@ -367,10 +257,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             .map(|type_oid| format_type_in(connection, type_oid, typmod_arg(args, 1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
             .and_then(|oid| crate::catalog::pg_get_constraintdef(connection, oid)),
-        "pg_get_indexdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
-            .and_then(|oid| crate::catalog::pg_get_indexdef(connection, oid)),
+        "pg_get_indexdef"(FunctionArity::OneOf(&[1, 3]), false) => {
+            exec_pg_get_indexdef(connection, args)?
+        },
+        "pg_get_indexdef_ext"(FunctionArity::Exact(3), false) => {
+            exec_pg_get_indexdef(connection, args)?
+        },
         "pg_get_triggerdef"(FunctionArity::OneOf(&[1, 2]), false) => None::<String>,
-        "pg_get_expr"(FunctionArity::OneOf(&[2, 3]), true) => exec_pg_get_expr(args)?,
+        "pg_get_expr"(FunctionArity::OneOf(&[2, 3]), true) => exec_pg_get_expr(connection, args)?,
         "pg_input_is_valid"(FunctionArity::Exact(2), true) => {
             exec_pg_input_is_valid(connection, args[0].get_value(), args[1].get_value())?
         },
@@ -451,6 +345,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "now" | "transaction_timestamp"(FunctionArity::Exact(0), false) => {
             timestamptz_at(context.statement_times().transaction)
         },
+        // `timezone(zone, timestamp)`, which is `timestamp AT TIME ZONE zone`.
+        "timestamp_zone"(FunctionArity::Exact(2), true) => {
+            exec_zone(args, crate::pg_type::timestamp_at_zone)?.map(Timestamptz)
+        },
+        // `timezone(zone, timestamptz)`, which is `timestamptz AT TIME ZONE zone`.
+        "timestamptz_zone"(FunctionArity::Exact(2), true) => {
+            exec_zone(args, crate::pg_type::timestamptz_at_zone)?.map(Timestamp)
+        },
         "statement_timestamp"(FunctionArity::Exact(0), false) => {
             timestamptz_at(context.statement_times().statement)
         },
@@ -459,6 +361,17 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             timestamptz_at(context.current_time())
         },
     })
+}
+
+/// The result of a function of a zone and a stored timestamp, or `None` when
+/// either is NULL.
+fn exec_zone(args: &[Register], convert: fn(i64, &str) -> Result<i64>) -> Result<Option<i64>> {
+    let (Value::Text(zone), Value::Numeric(Numeric::Integer(stored))) =
+        (args[0].get_value(), args[1].get_value())
+    else {
+        return Ok(None);
+    };
+    convert(*stored, zone.as_str()).map(Some)
 }
 
 /// The timestamptz of `instant`, a reading of the system clock, with
@@ -1092,6 +1005,12 @@ fn exec_pg_get_user_by_id(conn: &Connection, oid: i64) -> String {
 }
 
 fn exec_pg_table_is_visible(conn: &Connection, oid: i64) -> Option<Boolean> {
+    table_is_visible(conn, oid).map(Boolean)
+}
+
+/// Whether the search path finds the relation with this oid by its name
+/// alone. None when no relation has this oid.
+pub(crate) fn table_is_visible(conn: &Connection, oid: i64) -> Option<bool> {
     let schema = conn.current_schema();
     let catalog = crate::classes::class_catalog(&schema)?;
     let relation = catalog.get_by_oid(oid)?;
@@ -1105,15 +1024,15 @@ fn exec_pg_table_is_visible(conn: &Connection, oid: i64) -> Option<Boolean> {
             qualifier.target.id
         };
         if namespace == relation.relnamespace {
-            return Some(Boolean(true));
+            return Some(true);
         }
         // Any earlier relation with the same SQL name hides this one, even
         // when the earlier relation has a different kind.
         if catalog.name_is_taken(namespace, &relation.relname) {
-            return Some(Boolean(false));
+            return Some(false);
         }
     }
-    Some(Boolean(false))
+    Some(false)
 }
 
 fn exec_pg_is_visible(_oid: i64) -> Boolean {
@@ -1180,7 +1099,7 @@ fn exec_json_strip_nulls(value: &Value) -> Result<Option<Json>> {
 /// unescaped and the text of its value as the input writes it, in the order of
 /// the input and with repeated keys kept. The engine's json_each() is SQLite's,
 /// which turns a number member into a SQL value and writes it again.
-pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Result<()> {
+pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<Vec<Value>>) -> Result<()> {
     let json = match value {
         Value::Null => return Ok(()),
         Value::Text(text) => text.as_str(),
@@ -1210,7 +1129,10 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Resul
     }
     walk_json_members(json, |key, value| {
         let key = key.expect("every member of an object has a key");
-        rows.push([Value::build_text(key), Value::build_text(value.to_string())]);
+        rows.push(vec![
+            Value::build_text(key),
+            Value::build_text(value.to_string()),
+        ]);
     })
 }
 
@@ -2892,7 +2814,32 @@ fn exec_pg_input_is_valid(
     Ok(Some(Boolean(error.is_none())))
 }
 
-fn exec_pg_get_expr(args: &[Register]) -> Result<Option<String>> {
+/// `pg_get_indexdef(index)` and `pg_get_indexdef(index, column, pretty)`.
+/// A column of 0 asks for the whole statement.
+fn exec_pg_get_indexdef(conn: &Connection, args: &[Register]) -> Result<Option<String>> {
+    let Some(oid) = oid_arg(args, 0)? else {
+        return Ok(None);
+    };
+    let part = match args {
+        [_] => IndexDefinitionPart::Statement { pretty: false },
+        [_, column, pretty] => {
+            let (Some(column), Some(pretty)) = (
+                column.get_value().as_int(),
+                pretty_argument(Some(pretty.get_value()))?,
+            ) else {
+                return Ok(None);
+            };
+            match column {
+                0 => IndexDefinitionPart::Statement { pretty },
+                column => IndexDefinitionPart::Key(column),
+            }
+        }
+        _ => unreachable!("pg_get_indexdef takes 1 or 3 arguments"),
+    };
+    Ok(crate::catalog::pg_get_indexdef(conn, oid, part))
+}
+
+fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<String>> {
     match args.first().map(Register::get_value) {
         Some(Value::Text(expression)) => {
             if args[1..]
@@ -2900,6 +2847,23 @@ fn exec_pg_get_expr(args: &[Register]) -> Result<Option<String>> {
                 .any(|arg| matches!(arg.get_value(), Value::Null))
             {
                 return Ok(None);
+            }
+            // The expressions and the predicate of an index are stored as
+            // the oid of the index. A user can write the same text, so the
+            // relation must be the table of that index.
+            if let Some(stored) = crate::indexes::index_expression(expression.as_str()) {
+                let Some(relation) = oid_arg(args, 1)? else {
+                    return Ok(None);
+                };
+                return Ok(crate::catalog::index_expression_text(
+                    conn, stored, relation,
+                ));
+            }
+            // A condition of a policy is stored in a form that only the
+            // frontend reads, as a pg_node_tree is. The form names the
+            // table of the policy, so the relation argument is not used.
+            if let Some(text) = crate::policies::stored_condition_text(conn, expression.as_str()) {
+                return Ok(Some(text));
             }
 
             // TursoPG stores adbin and conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
@@ -3105,19 +3069,26 @@ fn hand_written_input_error(
     })
 }
 
-/// The value of a PostgreSQL boolean literal such as 'yes', 'off' or 'tr',
-/// with the rules of PostgreSQL's boolean input: white space around the text
-/// and the case of the letters do not matter, and the start of true, false,
-/// yes or no is enough. For on and off, the first two letters are necessary.
+/// The value of a PostgreSQL boolean literal such as 'yes', ' off' or 'tr',
+/// as PostgreSQL's boolean input (boolin) reads it: white space around the
+/// text does not matter, and [`parse_bool`] reads the remaining text.
 /// None when the text is not a boolean literal.
 pub fn parse_pg_bool(text: &str) -> Option<bool> {
-    let word = text
-        .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}')
-        .to_ascii_lowercase();
-    let starts = |full: &str, min_len: usize| word.len() >= min_len && full.starts_with(&word);
-    if starts("true", 1) || starts("yes", 1) || starts("on", 2) || word == "1" {
+    // The white space is the white space of C's isspace, which includes the
+    // vertical tab. Rust's is_ascii_whitespace does not include it.
+    parse_bool(text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}'))
+}
+
+/// The value of `text` as PostgreSQL's parse_bool reads it: a prefix of true,
+/// false, yes or no, a prefix of on or off with two letters or more, 1 or 0,
+/// in any case. It does not remove white space. The input of the type boolean
+/// and the Boolean settings both use it.
+pub(crate) fn parse_bool(text: &str) -> Option<bool> {
+    let word = text.to_ascii_lowercase();
+    let is_prefix = |full: &str, min_len: usize| word.len() >= min_len && full.starts_with(&word);
+    if is_prefix("true", 1) || is_prefix("yes", 1) || is_prefix("on", 2) || word == "1" {
         Some(true)
-    } else if starts("false", 1) || starts("no", 1) || starts("off", 2) || word == "0" {
+    } else if is_prefix("false", 1) || is_prefix("no", 1) || is_prefix("off", 2) || word == "0" {
         Some(false)
     } else {
         None

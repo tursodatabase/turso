@@ -34,7 +34,7 @@ use crate::translate::plan::ColumnMask;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
     columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
-    has_triggers_including_temp, TriggerContext,
+    has_triggers_including_temp, TriggerContext, UpdatedColumns,
 };
 use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
@@ -619,7 +619,7 @@ pub fn emit_upsert(
             upsert_namespace,
             TriggerEvent::Update,
             TriggerTime::Before,
-            Some(set_column_names),
+            Some(UpdatedColumns::Names(set_column_names)),
             btree_table,
             connection,
         ),
@@ -845,7 +845,7 @@ pub fn emit_upsert(
                 resolver,
                 upsert_namespace,
                 TriggerEvent::Update,
-                Some(set_column_names),
+                Some(UpdatedColumns::Names(set_column_names)),
                 btree_table,
                 connection,
             );
@@ -873,7 +873,7 @@ pub fn emit_upsert(
                 resolver,
                 upsert_namespace,
                 TriggerEvent::Update,
-                Some(set_column_names),
+                Some(UpdatedColumns::Names(set_column_names)),
                 btree_table,
                 connection,
             );
@@ -1103,8 +1103,7 @@ pub fn emit_upsert(
                     .columns()
                     .iter()
                     .find(|c| c.is_rowid_alias())
-                    .and_then(|c| c.name.as_deref())
-                    .unwrap_or("rowid")
+                    .map_or("rowid", |c| c.name.as_str())
             ),
             on_error: constraint_on_error,
             description_reg: None,
@@ -1565,7 +1564,7 @@ pub fn emit_upsert(
             upsert_namespace,
             TriggerEvent::Update,
             TriggerTime::After,
-            Some(set_column_names),
+            Some(UpdatedColumns::Names(set_column_names)),
             &btree_table,
             connection,
         );
@@ -1714,7 +1713,7 @@ fn emit_set_value_notnull_check(
             constraint_info: None,
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: table.name().to_string() + "." + column.name.as_ref().unwrap(),
+            description: table.name().to_string() + "." + column.name.as_str(),
             on_error,
         });
     }
@@ -1764,11 +1763,7 @@ fn emit_generated_column_notnull_checks(
             constraint_info: None,
             target_reg: layout.to_register(new_start, idx),
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!(
-                "{}.{}",
-                ctx.table.name.as_str(),
-                column.name.as_deref().expect("table columns have names")
-            ),
+            description: format!("{}.{}", ctx.table.name.as_str(), column.name.as_str()),
             on_error,
         });
     }
@@ -1790,15 +1785,14 @@ fn collect_set_clauses_for_upsert(
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.name.as_ref().map(|n| (rules.key(n).into_owned(), i)))
+        .map(|(i, c)| (rules.key(&c.name).into_owned(), i))
         .collect();
 
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
 
     for set in set_items {
-        let values = split_update_set_values(set.expr.as_ref().clone(), set.col_names.len())?;
-        for (cn, e) in set.col_names.iter().zip(values) {
-            let mut e = Box::new(e);
+        let values = split_update_set_values(set.expr.clone(), set.col_names.len())?;
+        for (cn, mut e) in set.col_names.iter().zip(values) {
             let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
