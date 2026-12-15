@@ -12,6 +12,11 @@
 //! stores the state that [`prepare_state`] gives under the clock lock. It
 //! raises `last_committed_tx_ts` with [`publish`] and releases `exclusive_tx`
 //! with [`release`].
+//!
+//! [`step`] is the state machine of one transaction that uses these
+//! functions: it gives the events that a transaction can do in each [`Phase`]
+//! and their effect on the [`Shared`] state. `core` does not call [`step`]
+//! yet. The Lean model in `protocols/lean` runs it for each transaction.
 
 /// The state of an MVCC transaction. `core/mvcc/database/mod.rs` re-exports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,9 +123,387 @@ pub fn committed_since_begin(begin_ts: u64, last_committed: u64) -> bool {
     begin_ts < last_committed
 }
 
+/// The steps of one transaction in the protocol. Each step is one atomic
+/// action of `core/mvcc/database/mod.rs`. `core` does not call [`step`] yet:
+/// it runs the same actions with the functions above. The Lean model runs
+/// [`step`] for each transaction in each order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// The transaction did not begin. It is not in the transaction map.
+    NotStarted,
+    /// The transaction began. It reads and writes without exclusive access.
+    Active,
+    /// The CAS gave `exclusive_tx` to the transaction. The scan of the
+    /// transaction map runs.
+    AcquireScan,
+    /// The acquire is done: the transaction holds `exclusive_tx`.
+    Holding,
+    /// The commit prepare holds the clock lock. The check of `exclusive_tx`
+    /// gave `conflict`, and `end_ts` is the commit timestamp.
+    Prepared { conflict: bool, end_ts: u64 },
+    /// The state is `Preparing` at this end timestamp.
+    Committing(u64),
+    /// The state is `Committed` at this end timestamp. `last_committed_tx_ts`
+    /// is not raised yet.
+    Publishing(u64),
+    /// The transaction committed or aborted. It releases `exclusive_tx` if it
+    /// holds it.
+    Releasing,
+    /// The transaction is done. It is still in the transaction map.
+    Finished,
+    /// The transaction is not in the transaction map any more.
+    Removed,
+}
+
+/// The state that the transactions share.
+#[derive(Clone, Copy)]
+pub struct Shared {
+    /// The next timestamp of `MvccClock`.
+    pub clock: u64,
+    /// The transaction that holds the clock lock across two steps, if any.
+    pub clock_lock: Option<u64>,
+    /// `exclusive_tx`.
+    pub exclusive_tx: u64,
+    /// `last_committed_tx_ts`.
+    pub last_committed: u64,
+}
+
+/// The shared state at the start.
+pub const INITIAL_SHARED: Shared = Shared {
+    clock: 0,
+    clock_lock: None,
+    exclusive_tx: NO_EXCLUSIVE_TX,
+    last_committed: 0,
+};
+
+/// The state of one transaction.
+#[derive(Clone, Copy)]
+pub struct Tx {
+    pub phase: Phase,
+    pub state: TransactionState,
+    pub begin_ts: u64,
+    pub has_writes: bool,
+}
+
+/// A transaction before it begins.
+pub const INITIAL_TX: Tx = Tx {
+    phase: Phase::NotStarted,
+    state: TransactionState::Active,
+    begin_ts: 0,
+    has_writes: false,
+};
+
+/// The next atomic action of a transaction, with the values that the action
+/// reads from outside the shared state.
+#[derive(Clone, Copy)]
+pub enum Event {
+    /// `begin_tx` takes the begin timestamp and inserts the transaction in the
+    /// map.
+    Begin,
+    /// The transaction writes a row.
+    Write,
+    /// `acquire_exclusive_tx` does the CAS of `exclusive_tx` under the clock
+    /// lock.
+    Acquire,
+    /// The scan after the CAS reads the entry `other_id` of the transaction
+    /// map. `other` is its state, or `None` when it is not in the map.
+    ScanEntry {
+        other_id: u64,
+        other: Option<TransactionState>,
+    },
+    /// The scan is done. The acquire reads `last_committed_tx_ts`.
+    ScanDone,
+    /// `begin_exclusive_tx` does not get the pager commit lock and gives up
+    /// `exclusive_tx`.
+    GiveUp,
+    /// The commit prepare takes the commit timestamp and the clock lock, and
+    /// checks `exclusive_tx`.
+    PrepareCheck,
+    /// The end of the closure of the commit prepare. `schema_conflict` is the
+    /// result of the schema checks.
+    PrepareStore { schema_conflict: bool },
+    /// The state goes to `Committed`.
+    Commit,
+    /// A commit dependency aborted after `Preparing`.
+    AbortPrepared,
+    /// `publish_committed_tx` raises `last_committed_tx_ts`.
+    Publish,
+    /// The end of a commit or of a rollback releases `exclusive_tx`.
+    Release,
+    /// `rollback_tx` stores `Aborted`.
+    Rollback,
+    /// `finish_committed_tx` removes the transaction from the map.
+    Remove,
+}
+
+/// `exclusive_tx` after `tx_id` releases it. It does not change when `tx_id`
+/// does not hold it.
+fn released(holder: u64, tx_id: u64) -> u64 {
+    match release(holder, tx_id) {
+        Some(next) => next,
+        None => holder,
+    }
+}
+
+/// One step of the transaction `tx_id` in the state `tx`: the new shared state
+/// and the new state of the transaction, or `None` when the event cannot occur
+/// in this phase.
+pub fn step(shared: Shared, tx_id: u64, tx: Tx, event: Event) -> Option<(Shared, Tx)> {
+    let mut shared = shared;
+    let mut tx = tx;
+    match event {
+        Event::Begin => {
+            if !matches!(tx.phase, Phase::NotStarted)
+                || tx_id == NO_EXCLUSIVE_TX
+                || shared.clock_lock.is_some()
+            {
+                return None;
+            }
+            tx = Tx {
+                phase: Phase::Active,
+                state: TransactionState::Active,
+                begin_ts: shared.clock,
+                has_writes: false,
+            };
+            shared.clock += 1;
+        }
+        Event::Write => {
+            if !matches!(tx.phase, Phase::Active | Phase::Holding) {
+                return None;
+            }
+            tx.has_writes = true;
+        }
+        Event::Acquire => {
+            if !matches!(tx.phase, Phase::Active) || shared.clock_lock.is_some() {
+                return None;
+            }
+            shared.clock += 1;
+            if let Some(next) = acquire(shared.exclusive_tx, tx_id) {
+                shared.exclusive_tx = next;
+                tx.phase = Phase::AcquireScan;
+            }
+        }
+        Event::ScanEntry { other_id, other } => {
+            if !matches!(tx.phase, Phase::AcquireScan) {
+                return None;
+            }
+            let blocks = match other {
+                Some(state) => blocks_acquire(tx_id, Some(tx.begin_ts), other_id, state),
+                None => false,
+            };
+            if blocks {
+                shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
+                tx.phase = Phase::Active;
+            }
+        }
+        Event::ScanDone => {
+            if !matches!(tx.phase, Phase::AcquireScan) {
+                return None;
+            }
+            if committed_since_begin(tx.begin_ts, shared.last_committed) {
+                shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
+                tx.phase = Phase::Active;
+            } else {
+                tx.phase = Phase::Holding;
+            }
+        }
+        Event::GiveUp => {
+            if !matches!(tx.phase, Phase::Holding) {
+                return None;
+            }
+            shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
+            tx.phase = Phase::Active;
+        }
+        Event::PrepareCheck => {
+            if !matches!(tx.phase, Phase::Active | Phase::Holding)
+                || shared.clock_lock.is_some()
+            {
+                return None;
+            }
+            tx.phase = Phase::Prepared {
+                conflict: commit_conflict(shared.exclusive_tx, tx_id),
+                end_ts: shared.clock,
+            };
+            shared.clock += 1;
+            shared.clock_lock = Some(tx_id);
+        }
+        Event::PrepareStore { schema_conflict } => {
+            let Phase::Prepared { conflict, end_ts } = tx.phase else {
+                return None;
+            };
+            match prepare_state(conflict, schema_conflict, !tx.has_writes, end_ts) {
+                Some(state) => {
+                    tx.state = state;
+                    tx.phase = Phase::Committing(end_ts);
+                }
+                None => {
+                    tx.state = TransactionState::Aborted;
+                    tx.phase = Phase::Releasing;
+                }
+            }
+            shared.clock_lock = None;
+        }
+        Event::Commit => {
+            let Phase::Committing(end_ts) = tx.phase else {
+                return None;
+            };
+            tx.state = TransactionState::Committed(end_ts);
+            // A read-only commit does not raise `last_committed_tx_ts`.
+            tx.phase = if tx.has_writes {
+                Phase::Publishing(end_ts)
+            } else {
+                Phase::Releasing
+            };
+        }
+        Event::AbortPrepared => {
+            let Phase::Committing(_) = tx.phase else {
+                return None;
+            };
+            tx.state = TransactionState::Aborted;
+            tx.phase = Phase::Releasing;
+        }
+        Event::Publish => {
+            let Phase::Publishing(end_ts) = tx.phase else {
+                return None;
+            };
+            if let Some(next) = publish(shared.last_committed, end_ts) {
+                shared.last_committed = next;
+            }
+            tx.phase = Phase::Releasing;
+        }
+        Event::Release => {
+            if !matches!(tx.phase, Phase::Releasing) {
+                return None;
+            }
+            shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
+            tx.phase = Phase::Finished;
+        }
+        Event::Rollback => {
+            if !matches!(tx.phase, Phase::Active | Phase::Holding) {
+                return None;
+            }
+            tx.state = TransactionState::Aborted;
+            tx.phase = Phase::Releasing;
+        }
+        Event::Remove => {
+            if !matches!(tx.phase, Phase::Finished) {
+                return None;
+            }
+            tx.phase = Phase::Removed;
+        }
+    }
+    Some((shared, tx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the events of `tx_id` in order and gives the end states.
+    fn run(shared: Shared, tx_id: u64, tx: Tx, events: &[Event]) -> (Shared, Tx) {
+        events.iter().fold((shared, tx), |(shared, tx), event| {
+            step(shared, tx_id, tx, *event).expect("the event can occur")
+        })
+    }
+
+    #[test]
+    fn exclusive_commit_runs() {
+        let (shared, tx) = run(
+            INITIAL_SHARED,
+            1,
+            INITIAL_TX,
+            &[
+                Event::Begin,
+                Event::Acquire,
+                Event::ScanEntry {
+                    other_id: 2,
+                    other: None,
+                },
+                Event::ScanDone,
+                Event::Write,
+                Event::PrepareCheck,
+            ],
+        );
+        assert_eq!(shared.exclusive_tx, 1);
+        assert_eq!(shared.clock_lock, Some(1));
+        assert_eq!(
+            tx.phase,
+            Phase::Prepared {
+                conflict: false,
+                end_ts: 2
+            }
+        );
+        // The clock lock stops the begin of another transaction.
+        assert!(step(shared, 2, INITIAL_TX, Event::Begin).is_none());
+        let (shared, tx) = run(
+            shared,
+            1,
+            tx,
+            &[
+                Event::PrepareStore {
+                    schema_conflict: false,
+                },
+                Event::Commit,
+                Event::Publish,
+                Event::Release,
+                Event::Remove,
+            ],
+        );
+        assert_eq!(tx.state, TransactionState::Committed(2));
+        assert_eq!(tx.phase, Phase::Removed);
+        assert_eq!(shared.exclusive_tx, NO_EXCLUSIVE_TX);
+        assert_eq!(shared.last_committed, 2);
+        assert_eq!(shared.clock_lock, None);
+    }
+
+    #[test]
+    fn acquire_stops_on_preparing_tx() {
+        let (shared, tx) = run(INITIAL_SHARED, 1, INITIAL_TX, &[Event::Begin, Event::Acquire]);
+        let (shared, tx) = run(
+            shared,
+            1,
+            tx,
+            &[Event::ScanEntry {
+                other_id: 2,
+                other: Some(TransactionState::Preparing(5)),
+            }],
+        );
+        assert_eq!(tx.phase, Phase::Active);
+        assert_eq!(shared.exclusive_tx, NO_EXCLUSIVE_TX);
+        // A failed CAS moves the clock and keeps the phase.
+        let held = Shared {
+            exclusive_tx: 3,
+            ..shared
+        };
+        let (after, tx) = run(held, 1, tx, &[Event::Acquire]);
+        assert_eq!(tx.phase, Phase::Active);
+        assert_eq!(after.exclusive_tx, 3);
+        assert_eq!(after.clock, held.clock + 1);
+    }
+
+    #[test]
+    fn writer_aborts_on_exclusive_conflict() {
+        let held = Shared {
+            exclusive_tx: 3,
+            ..INITIAL_SHARED
+        };
+        let (shared, tx) = run(
+            held,
+            1,
+            INITIAL_TX,
+            &[
+                Event::Begin,
+                Event::Write,
+                Event::PrepareCheck,
+                Event::PrepareStore {
+                    schema_conflict: false,
+                },
+            ],
+        );
+        assert_eq!(tx.state, TransactionState::Aborted);
+        assert_eq!(tx.phase, Phase::Releasing);
+        assert_eq!(shared.clock_lock, None);
+    }
 
     #[test]
     fn acquires_and_releases() {

@@ -9,6 +9,6 @@ package turso_protocols
   roots := #[`TursoProtocols.Extracted.Types, `TursoProtocols.Extracted.Funs,
     `TursoProtocols.Trusted.Dsl, `TursoProtocols.Trusted.DslTest, `TursoProtocols.CheckLib,
     `TursoProtocols.Trusted.MvccExclModel, `TursoProtocols.Trusted.MvccExclProps,
-    `TursoProtocols.Proofs.MvccExclBase,
-    `TursoProtocols.Proofs.MvccExclSteps, `TursoProtocols.Proofs.MvccExcl,
+    `TursoProtocols.Proofs.MvccExclSpec, `TursoProtocols.Proofs.MvccExclBase,
+    `TursoProtocols.Proofs.MvccExclSteps, `TursoProtocols.Proofs.MvccExcl, `TursoProtocols.Proofs.MvccExclRefine,
     `TursoProtocols.MvccExclCheck]

@@ -3,7 +3,7 @@ import TursoProtocols.Proofs.MvccExclBase
 /-! # Each step keeps the invariant `Inv` -/
 
 namespace TursoProtocols.MvccExclProofs
-open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExcl
+open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExclSpec
 
 local notation "NX" => mvcc_exclusive.NO_EXCLUSIVE_TX
 

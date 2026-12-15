@@ -1,9 +1,9 @@
-import TursoProtocols.Trusted.MvccExclProps
+import TursoProtocols.Proofs.MvccExclSpec
 
 /-! # The base lemmas and the invariant of the exclusive transaction model -/
 
 namespace TursoProtocols.MvccExclProofs
-open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExcl
+open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExclSpec
 
 @[simp] theorem set_tx (s : Sys) (x : U64) (t : Tx) (y : U64) :
     (s.set x t).tx y = if y = x then t else s.tx y := by

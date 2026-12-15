@@ -22,7 +22,7 @@ set_option maxRecDepth 2048
 namespace turso_protocols
 
 /-- [turso_protocols::mvcc_exclusive::TransactionState]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 18:0-25:1
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 23:0-30:1
     Visibility: public -/
 @[discriminant isize]
 inductive mvcc_exclusive.TransactionState where
@@ -31,5 +31,62 @@ inductive mvcc_exclusive.TransactionState where
 | Aborted : mvcc_exclusive.TransactionState
 | Terminated : mvcc_exclusive.TransactionState
 | Committed : Std.U64 → mvcc_exclusive.TransactionState
+
+/-- [turso_protocols::mvcc_exclusive::Phase]
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 131:0-156:1
+    Visibility: public -/
+@[discriminant isize]
+inductive mvcc_exclusive.Phase where
+| NotStarted : mvcc_exclusive.Phase
+| Active : mvcc_exclusive.Phase
+| AcquireScan : mvcc_exclusive.Phase
+| Holding : mvcc_exclusive.Phase
+| Prepared : Bool → Std.U64 → mvcc_exclusive.Phase
+| Committing : Std.U64 → mvcc_exclusive.Phase
+| Publishing : Std.U64 → mvcc_exclusive.Phase
+| Releasing : mvcc_exclusive.Phase
+| Finished : mvcc_exclusive.Phase
+| Removed : mvcc_exclusive.Phase
+
+/-- [turso_protocols::mvcc_exclusive::Shared]
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 160:0-169:1
+    Visibility: public -/
+structure mvcc_exclusive.Shared where
+  clock : Std.U64
+  clock_lock : Option Std.U64
+  exclusive_tx : Std.U64
+  last_committed : Std.U64
+
+/-- [turso_protocols::mvcc_exclusive::Tx]
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 181:0-186:1
+    Visibility: public -/
+structure mvcc_exclusive.Tx where
+  phase : mvcc_exclusive.Phase
+  state : mvcc_exclusive.TransactionState
+  begin_ts : Std.U64
+  has_writes : Bool
+
+/-- [turso_protocols::mvcc_exclusive::Event]
+    Source: 'protocols/src/mvcc_exclusive.rs', lines 199:0-237:1
+    Visibility: public -/
+@[discriminant isize]
+inductive mvcc_exclusive.Event where
+| Begin : mvcc_exclusive.Event
+| Write : mvcc_exclusive.Event
+| Acquire : mvcc_exclusive.Event
+| ScanEntry :
+  Std.U64 →
+  Option mvcc_exclusive.TransactionState →
+  mvcc_exclusive.Event
+| ScanDone : mvcc_exclusive.Event
+| GiveUp : mvcc_exclusive.Event
+| PrepareCheck : mvcc_exclusive.Event
+| PrepareStore : Bool → mvcc_exclusive.Event
+| Commit : mvcc_exclusive.Event
+| AbortPrepared : mvcc_exclusive.Event
+| Publish : mvcc_exclusive.Event
+| Release : mvcc_exclusive.Event
+| Rollback : mvcc_exclusive.Event
+| Remove : mvcc_exclusive.Event
 
 end turso_protocols

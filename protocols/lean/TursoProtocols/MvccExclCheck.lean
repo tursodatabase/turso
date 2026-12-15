@@ -1,4 +1,4 @@
-import TursoProtocols.Proofs.MvccExcl
+import TursoProtocols.Proofs.MvccExclRefine
 import TursoProtocols.CheckLib
 
 /-! # The check of the top theorems of the exclusive transaction model
