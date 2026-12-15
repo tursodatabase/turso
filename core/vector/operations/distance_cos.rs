@@ -218,32 +218,10 @@ mod tests {
         );
     }
 
-    /// Cosine distance of the dense f32 path and of the sparse f32 path.
-    fn dense_and_sparse_cos(v1: Vector<'static>, v2: Vector<'static>) -> (f64, f64) {
-        let v1 = vector_convert(v1, VectorType::Float32Dense).unwrap();
-        let v2 = vector_convert(v2, VectorType::Float32Dense).unwrap();
-        let dense = vector_distance_cos(&v1, &v2).unwrap();
-        let sparse1 = vector_convert(v1, VectorType::Float32Sparse).unwrap();
-        let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
-        let sparse =
-            vector_f32_sparse_distance_cos(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
-        (dense, sparse)
-    }
-
-    /// Builds a Float8 vector from the 100 quantized bytes, alpha and shift
-    /// that `ArbitraryVector<100>` prints.
-    fn f8_vector(data: &[u8; 108]) -> Vector<'static> {
-        let mut quantized = crate::alloc::vec![];
-        quantized.extend_from_slice(&data[..100]);
-        let alpha = f32::from_le_bytes(data[100..104].try_into().unwrap());
-        let shift = f32::from_le_bytes(data[104..108].try_into().unwrap());
-        Vector::from_f8(100, quantized, alpha, shift).unwrap()
-    }
-
     /// Inputs for which prop_vector_distance_cos_dense_vs_sparse failed on
-    /// x86_64 CI with a tolerance of 1e-6.
+    /// x86_64 CI: the sparse path summed in f32 and was 1.2e-6 from simsimd.
     #[test]
-    fn test_vector_distance_cos_dense_vs_sparse_ci_failure() {
+    fn test_vector_distance_cos_f8_inputs_from_ci() {
         let v1 = f8_vector(&[
             124, 191, 191, 124, 124, 191, 124, 124, 221, 124, 191, 191, 191, 191, 191, 191, 17,
             124, 87, 124, 191, 191, 124, 191, 191, 0, 124, 191, 124, 124, 124, 124, 124, 191, 191,
@@ -261,11 +239,15 @@ mod tests {
             211, 211, 211, 211, 211, 93, 93, 211, 93, 93, 211, 211, 93, 93, 211, 211, 211, 211, 93,
             211, 229, 211, 211, 211, 211, 83, 83, 11, 60, 0, 144, 229, 191,
         ]);
-        let (dense, sparse) = dense_and_sparse_cos(v1, v2);
+        let d = f32_cos_paths(v1, v2);
+        assert_eq!(d.sparse, d.reference);
+        assert_eq!(d.fallback, d.reference);
         assert!(
-            (dense - sparse).abs() < 1e-6,
-            "dense {dense:e} sparse {sparse:e} delta {:e}",
-            (dense - sparse).abs()
+            (d.dense - d.sparse).abs() < 1e-6,
+            "dense {:e} sparse {:e} delta {:e}",
+            d.dense,
+            d.sparse,
+            (d.dense - d.sparse).abs()
         );
     }
 
@@ -274,13 +256,70 @@ mod tests {
         v1: ArbitraryVector<100>,
         v2: ArbitraryVector<100>,
     ) -> bool {
-        let (d1, d2) = dense_and_sparse_cos(
+        let d = f32_cos_paths(
             v1.try_into().expect("generated vector must be valid"),
             v2.try_into().expect("generated vector must be valid"),
         );
-        (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-6
+        (d.dense.is_nan() && d.sparse.is_nan()) || (d.dense - d.sparse).abs() < 1e-6
     }
 
+    /// The f32 Rust paths add the same f64 terms in the same order as the f64
+    /// Rust path, so they give the same result. This does not depend on which
+    /// simsimd kernel the CPU uses.
+    #[quickcheck]
+    fn prop_vector_distance_cos_f32_rust_paths_vs_f64(
+        v1: ArbitraryVector<100>,
+        v2: ArbitraryVector<100>,
+    ) -> bool {
+        let d = f32_cos_paths(
+            v1.try_into().expect("generated vector must be valid"),
+            v2.try_into().expect("generated vector must be valid"),
+        );
+        d.sparse == d.reference && d.fallback == d.reference
+    }
+
+    /// Cosine distances of the same values through each f32 path, and through
+    /// the f64 Rust path as the reference.
+    struct F32CosPaths {
+        /// `vector_distance_cos` on Float32Dense: simsimd, or the fallback.
+        dense: f64,
+        fallback: f64,
+        sparse: f64,
+        reference: f64,
+    }
+
+    fn f32_cos_paths(v1: Vector<'static>, v2: Vector<'static>) -> F32CosPaths {
+        let v1 = vector_convert(v1, VectorType::Float32Dense).unwrap();
+        let v2 = vector_convert(v2, VectorType::Float32Dense).unwrap();
+        let dense = vector_distance_cos(&v1, &v2).unwrap();
+        let fallback = vector_f32_distance_cos_rust(v1.as_f32_slice(), v2.as_f32_slice());
+        let f64_1: Vec<f64> = v1.as_f32_slice().iter().map(|&x| x as f64).collect();
+        let f64_2: Vec<f64> = v2.as_f32_slice().iter().map(|&x| x as f64).collect();
+        let reference = vector_f64_distance_cos_rust(&f64_1, &f64_2);
+        let sparse1 = vector_convert(v1, VectorType::Float32Sparse).unwrap();
+        let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
+        let sparse =
+            vector_f32_sparse_distance_cos(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
+        F32CosPaths {
+            dense,
+            fallback,
+            sparse,
+            reference,
+        }
+    }
+
+    /// Builds a Float8 vector from the 100 quantized bytes, alpha and shift
+    /// that `ArbitraryVector<100>` prints.
+    fn f8_vector(data: &[u8; 108]) -> Vector<'static> {
+        let mut quantized = crate::alloc::vec![];
+        quantized.extend_from_slice(&data[..100]);
+        let alpha = f32::from_le_bytes(data[100..104].try_into().unwrap());
+        let shift = f32::from_le_bytes(data[104..108].try_into().unwrap());
+        Vector::from_f8(100, quantized, alpha, shift).unwrap()
+    }
+
+    /// simsimd sums f32 in f32 lanes and, without AVX-512, normalizes from an
+    /// approximate reciprocal square root, so it differs from the f64 fallback.
     #[quickcheck]
     fn prop_vector_distance_cos_rust_vs_simsimd_f32(
         v1: ArbitraryVector<100>,
@@ -299,7 +338,7 @@ mod tests {
         let d1 = vector_f32_distance_cos_rust(v1.as_f32_slice(), v2.as_f32_slice());
         let d2 = vector_f32_distance_cos_simsimd(v1.as_f32_slice(), v2.as_f32_slice());
         println!("d1 vs d2: {d1} vs {d2}");
-        (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-6
+        (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-4
     }
 
     #[quickcheck]
