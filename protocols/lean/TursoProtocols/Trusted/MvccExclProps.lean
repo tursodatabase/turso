@@ -9,27 +9,30 @@ They are not properties of all of MVCC. -/
 namespace TursoProtocols.MvccExclProps
 open Aeneas Aeneas.Std turso_protocols TursoProtocols.MvccExcl TursoProtocols.Mvcc
 
-/-- An exclusive transaction runs alone among the writers. `x` calls
-`acquire_exclusive_tx` at step `a` (the event `CallAcquireExclusiveTx`), and this call returns
-`Ok` at step `i`: the first reply of `x` after the call. After this, and until `x` gives up
-or releases `exclusive_tx`, each commit with writes of another transaction `y`
-at step `k` has a commit timestamp `ey` below the begin timestamp of `x`. The
-commit can be before or after the `Ok`. Thus no other writer commits after the
-begin of `x` while `x` has exclusive access. This holds over each run. -/
-property exclusive_alone (run : Run) (x y ey : U64) (a i k : Nat)
+/-- An exclusive transaction runs alone among the writers. The transaction
+`holder` calls `acquire_exclusive_tx` at step `callStep`, and the call returns `Ok`
+at step `okStep`. After this, and until `holder` gives up or releases
+`exclusive_tx`, each commit with writes of another transaction `writer` at step
+`commitStep` has a commit timestamp `writerCommitTs` below the begin timestamp of
+`holder`. The commit can be before or after the `Ok`. Thus no other writer
+commits after the begin of `holder` while `holder` has exclusive access. This
+holds over each run. -/
+property exclusive_alone (run : Run) (holder writer writerCommitTs : U64)
+    (callStep okStep commitStep : Nat)
   requires
-    run.acquireReturns x a i .Ok
-    run.writeCommit y k ey
-    x ≠ y
-    run.keepsExclusive x i k
+    run.acquireReturns holder callStep okStep .Ok
+    run.writeCommit writer commitStep writerCommitTs
+    holder ≠ writer
+    run.keepsExclusive holder okStep commitStep
   ensures
-    ey < ((run.state i).tx x).begin_ts
+    writerCommitTs < ((run.state okStep).tx holder).begin_ts
 
 /-- The assumptions of `exclusive_alone` are not always false: 2 writes and
 commits, and then 1 calls `acquire_exclusive_tx` and the call returns `Ok`. -/
 property nonvacuous_exclusive
   ensures
-    ∃ (run : Run) (a i k : Nat) (ey : U64),
-      run.acquireReturns 1#u64 a i .Ok ∧ run.writeCommit 2#u64 k ey
+    ∃ (run : Run) (callStep okStep commitStep : Nat) (writerCommitTs : U64),
+      run.acquireReturns 1#u64 callStep okStep .Ok ∧
+        run.writeCommit 2#u64 commitStep writerCommitTs
 
 end TursoProtocols.MvccExclProps

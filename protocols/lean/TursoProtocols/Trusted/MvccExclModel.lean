@@ -126,27 +126,31 @@ structure Run where
 
 namespace Run
 
-/-- At step `k`, the transaction `x` does the event `ev`. -/
-def does (run : Run) (k : Nat) (x : U64) (ev : mvcc.Event) : Prop :=
-  k < run.len ∧ run.txId k = x ∧ run.event k = ev
+/-- At step `step`, the transaction `tx` does the event `ev`. -/
+def does (run : Run) (step : Nat) (tx : U64) (ev : mvcc.Event) : Prop :=
+  step < run.len ∧ run.txId step = tx ∧ run.event step = ev
 
-/-- `x` calls `acquire_exclusive_tx` at step `a`, and this call returns `r` at
-step `i`: the reply of step `i` is the first reply of `x` from step `a`. -/
-def acquireReturns (run : Run) (x : U64) (a i : Nat) (r : mvcc.AcquireResult) : Prop :=
-  run.does a x .CallAcquireExclusiveTx ∧ a ≤ i ∧ i < run.len ∧ run.txId i = x ∧
-    run.reply i = some r ∧ ∀ j, a ≤ j → j < i → run.txId j = x → run.reply j = none
+/-- `tx` calls `acquire_exclusive_tx` at step `callStep`, and this call returns
+`result` at step `replyStep`: the first reply of `tx` from step `callStep`. -/
+def acquireReturns (run : Run) (tx : U64) (callStep replyStep : Nat)
+    (result : mvcc.AcquireResult) : Prop :=
+  run.does callStep tx .CallAcquireExclusiveTx ∧ callStep ≤ replyStep ∧
+    replyStep < run.len ∧ run.txId replyStep = tx ∧ run.reply replyStep = some result ∧
+    ∀ step, callStep ≤ step → step < replyStep → run.txId step = tx →
+      run.reply step = none
 
-/-- At step `k`, `y` commits with writes, and its commit timestamp is `ey`. -/
-def writeCommit (run : Run) (y : U64) (k : Nat) (ey : U64) : Prop :=
-  run.does k y .CommitMarkCommitted ∧
-    ((run.state (k + 1)).tx y).state = .Committed ey ∧
-    ((run.state (k + 1)).tx y).has_writes = true
+/-- At step `step`, `tx` commits with writes, and its commit timestamp is
+`commitTs`. -/
+def writeCommit (run : Run) (tx : U64) (step : Nat) (commitTs : U64) : Prop :=
+  run.does step tx .CommitMarkCommitted ∧
+    ((run.state (step + 1)).tx tx).state = .Committed commitTs ∧
+    ((run.state (step + 1)).tx tx).has_writes = true
 
-/-- Between the steps `i` and `k`, `x` does not give up or release
+/-- Between the steps `fromStep` and `toStep`, `tx` does not give up or release
 `exclusive_tx`. -/
-def keepsExclusive (run : Run) (x : U64) (i k : Nat) : Prop :=
-  ∀ j, i < j → j < k →
-    ¬run.does j x .GiveUpExclusiveTx ∧ ¬run.does j x .ReleaseExclusiveTx
+def keepsExclusive (run : Run) (tx : U64) (fromStep toStep : Nat) : Prop :=
+  ∀ step, fromStep < step → step < toStep →
+    ¬run.does step tx .GiveUpExclusiveTx ∧ ¬run.does step tx .ReleaseExclusiveTx
 
 end Run
 
