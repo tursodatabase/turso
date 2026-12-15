@@ -88,6 +88,7 @@ fn main() -> Result<()> {
             let result_rows = execute(&database, &mut statement)?;
             let elapsed = start.elapsed();
             let metrics = statement.metrics();
+            let hash_join = metrics.hash_join.as_deref().cloned().unwrap_or_default();
             println!(
                 "{}",
                 json!({
@@ -107,9 +108,9 @@ fn main() -> Result<()> {
                     "btree_next": metrics.btree_next,
                     "btree_prev": metrics.btree_prev,
                     "sort_operations": metrics.sort_operations,
-                    "hash_spill_bytes": metrics.hash_join.spill_bytes_written,
-                    "hash_load_bytes": metrics.hash_join.load_bytes_read,
-                    "hash_probe_calls": metrics.hash_join.probe_calls,
+                    "hash_spill_bytes": hash_join.spill_bytes_written,
+                    "hash_load_bytes": hash_join.load_bytes_read,
+                    "hash_probe_calls": hash_join.probe_calls,
                 })
             );
             statement.reset()?;

@@ -18551,7 +18551,7 @@ pub fn op_hash_build(
             values: std::mem::replace(&mut op_state.values, crate::alloc::vec![]),
             rowid,
         };
-        match ht.insert_pending(pending, Some(&mut state.metrics.hash_join))? {
+        match ht.insert_pending(pending, Some(state.metrics.hash_join_mut()?))? {
             HashInsertResult::Done => {}
             HashInsertResult::IO { io, pending } => {
                 op_state.values = pending.values;
@@ -18615,7 +18615,7 @@ pub fn op_hash_distinct(
     let mut key_refs: SmallVec<[ValueRef; 2]> = SmallVec::with_capacity(data.num_keys);
     key_refs.extend(key_values.iter().map(|v| v.as_ref()));
     let inserted =
-        hash_table.insert_distinct(key_values, &key_refs, Some(&mut state.metrics.hash_join))?;
+        hash_table.insert_distinct(key_values, &key_refs, Some(state.metrics.hash_join_mut()?))?;
     drop(key_refs);
     match inserted {
         IOResult::Done(inserted) => {
@@ -18640,7 +18640,7 @@ pub fn op_hash_build_finalize(
     load_insn!(HashBuildFinalize { hash_table_id }, insn);
     if let Some(ht) = state.hash_tables.get_mut(hash_table_id) {
         // Finalize the build phase, may flush remaining partitions to disk if spilled
-        match ht.finalize_build(Some(&mut state.metrics.hash_join))? {
+        match ht.finalize_build(Some(state.metrics.hash_join_mut()?))? {
             crate::types::IOResult::Done(()) => {}
             crate::types::IOResult::IO(io) => {
                 return Ok(state.suspend_on_io(io));
@@ -18744,7 +18744,7 @@ pub fn op_hash_probe<C, P>(
                 match hash_table.buffer_probe_row(
                     probe_keys,
                     probe_rowid,
-                    Some(&mut state.metrics.hash_join),
+                    Some(state.metrics.hash_join_mut()?),
                 )? {
                     IOResult::Done(()) => {}
                     IOResult::IO(io) => {
@@ -18762,9 +18762,8 @@ pub fn op_hash_probe<C, P>(
                 return Ok(InsnFunctionStepResult::Step);
             }
             // Partition is in memory: probe immediately (fast path)
-            state.metrics.hash_join.grace_probe_rows_streamed = state
-                .metrics
-                .hash_join
+            let hash_join_metrics = state.metrics.hash_join_mut()?;
+            hash_join_metrics.grace_probe_rows_streamed = hash_join_metrics
                 .grace_probe_rows_streamed
                 .saturating_add(1);
         } else if unlikely(!hash_table.is_partition_loaded(partition_idx)) {
@@ -18777,7 +18776,7 @@ pub fn op_hash_probe<C, P>(
         match hash_table.probe_partition(
             partition_idx,
             &probe_keys,
-            Some(&mut state.metrics.hash_join),
+            Some(state.metrics.hash_join_mut()?),
         )? {
             Some(entry) => {
                 state.registers.set_int(dest_reg, entry.rowid);
@@ -18799,7 +18798,7 @@ pub fn op_hash_probe<C, P>(
         }
     } else {
         // Non-spilled hash table, use normal probe
-        match hash_table.probe(probe_keys, Some(&mut state.metrics.hash_join))? {
+        match hash_table.probe(probe_keys, Some(state.metrics.hash_join_mut()?))? {
             Some(entry) => {
                 state.registers.set_int(dest_reg, entry.rowid);
                 write_hash_payload_to_registers(
@@ -18995,7 +18994,7 @@ pub fn op_hash_scan_unmatched(
         target_pc.as_offset_int(),
         *payload_dest_reg,
         *num_payload,
-        &mut state.metrics.hash_join,
+        state.metrics.hash_join_mut()?,
         &mut state.io_completions,
     )
 }
@@ -19030,7 +19029,7 @@ pub fn op_hash_next_unmatched(
         target_pc.as_offset_int(),
         *payload_dest_reg,
         *num_payload,
-        &mut state.metrics.hash_join,
+        state.metrics.hash_join_mut()?,
         &mut state.io_completions,
     )
 }
@@ -19120,7 +19119,7 @@ pub fn op_hash_grace_init(
     }
 
     // Finalize probe spill
-    match hash_table.finalize_probe_spill(Some(&mut state.metrics.hash_join))? {
+    match hash_table.finalize_probe_spill(Some(state.metrics.hash_join_mut()?))? {
         IOResult::Done(()) => {}
         IOResult::IO(io) => {
             return Ok(state.suspend_on_io(io));
@@ -19157,7 +19156,7 @@ pub fn op_hash_grace_load_partition(
         LimboError::InternalError(format!("Hash table not found with ID: {hash_table_id}"))
     })?;
 
-    match hash_table.grace_load_current_partition(Some(&mut state.metrics.hash_join))? {
+    match hash_table.grace_load_current_partition(Some(state.metrics.hash_join_mut()?))? {
         IOResult::Done(true) => {
             state.pc += 1;
             Ok(InsnFunctionStepResult::Step)
