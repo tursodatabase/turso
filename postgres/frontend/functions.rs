@@ -6,8 +6,7 @@ use crate::namespace::acl::{
 };
 use crate::pg_type::StoredInterval;
 use crate::pg_type::{
-    built_in_type_named, char_text, lookup_type_name, regtype_text, type_input, IntegerType,
-    NamedTypeKind,
+    built_in_type_named, char_text, lookup_type_name, regtype_text, type_input, NamedTypeKind,
 };
 use crate::settings::{find_parameter, Parameter, SettingScope};
 use std::collections::HashSet;
@@ -313,15 +312,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "pg_function_is_visible" | "pg_type_is_visible"(
             FunctionArity::Exact(1), true
         ) => oid_arg(args, 0)?.map(exec_pg_is_visible),
-        "pg_encoding_to_char"(FunctionArity::Exact(1), true) => match args[0].get_value() {
+        "PG_encoding_to_char"(FunctionArity::Exact(1), true) => match args[0].get_value() {
             Value::Null => None,
-            // FIXME(pg-catalog): PostgreSQL reads a quoted argument, such as '6', as int4
-            // because the pg_proc row of the function takes int4. Resolving the call
-            // through that row would replace this parse.
-            Value::Text(text) => Some(exec_pg_encoding_to_char(
-                IntegerType::Int4.parse(text.as_str())?,
-            )),
-            _ => Some(exec_pg_encoding_to_char(int_arg(args, 0, -1))),
+            Value::Numeric(Numeric::Integer(encoding)) => Some(exec_pg_encoding_to_char(*encoding)),
+            other => {
+                return Err(LimboError::InternalError(format!(
+                    "PG_encoding_to_char got {other}, which is not an integer"
+                )))
+            }
         },
         "pg_get_function_result"
         | "pg_get_function_arguments"

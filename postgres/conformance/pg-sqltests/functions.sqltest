@@ -4067,7 +4067,7 @@ expect {
 # PostgreSQL gives the name of each encoding ID, and an empty name for an ID
 # that is not an encoding.
 test pg-encoding-to-char-names-each-encoding {
-    SELECT string_agg(i || '=' || pg_encoding_to_char(i), ',' ORDER BY i) FROM generate_series(0, 41) i;
+    WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM ids WHERE i < 41) SELECT string_agg(i || '=' || pg_encoding_to_char(i), ',' ORDER BY i) FROM ids;
     SELECT '[' || pg_encoding_to_char(-1) || ']', '[' || pg_encoding_to_char(42) || ']', '[' || pg_encoding_to_char(999) || ']';
     SELECT pg_encoding_to_char(NULL) IS NULL;
 }
@@ -4097,4 +4097,27 @@ test pg-encoding-to-char-refuses-a-quoted-argument-out-of-the-range-of-int4 {
 }
 expect error {
     value "2147483648" is out of range for type integer
+}
+
+# The function takes only int4, so PostgreSQL finds no function for an
+# argument of another type.
+test pg-encoding-to-char-refuses-a-boolean-argument {
+    SELECT pg_encoding_to_char(true);
+}
+expect error {
+    function pg_encoding_to_char\(boolean\) does not exist
+}
+
+test pg-encoding-to-char-refuses-a-bigint-argument {
+    SELECT pg_encoding_to_char(3000000000);
+}
+expect error {
+    function pg_encoding_to_char\(bigint\) does not exist
+}
+
+test pg-encoding-to-char-refuses-a-text-argument {
+    SELECT pg_encoding_to_char('6'::text);
+}
+expect error {
+    function pg_encoding_to_char\(text\) does not exist
 }
