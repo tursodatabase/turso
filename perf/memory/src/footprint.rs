@@ -1,8 +1,8 @@
-//! Workloads that keep many databases, connections, prepared statements or
-//! sorted rows in memory at the same time. The peak memory of such a workload
-//! grows with the memory that one database, connection, statement or sorted
-//! row keeps, so the CodSpeed benchmarks in `codspeed/benches/footprint.rs`
-//! show changes of that memory.
+//! Workloads that keep many databases, connections, prepared statements,
+//! sorted rows or joined rows in memory at the same time. The peak memory of
+//! such a workload grows with the memory that one database, connection,
+//! statement, sorted row or joined row keeps, so the CodSpeed benchmarks in
+//! `codspeed/benches/footprint.rs` show changes of that memory.
 
 use anyhow::Result;
 use turso::{Connection, Database};
@@ -40,6 +40,18 @@ impl FootprintFixture {
         })
     }
 
+    /// As [Self::with_rows], with a second table `u` that has the `id` and the
+    /// `value` of each row of `t`, for [Self::join_rows].
+    pub async fn with_join_tables(path: &str, rows: usize) -> Result<Self> {
+        let fixture = Self::with_rows(path, rows).await?;
+        let conn = fixture.db().connect()?;
+        conn.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, value REAL)", ())
+            .await?;
+        conn.execute("INSERT INTO u SELECT id, value FROM t", ())
+            .await?;
+        Ok(fixture)
+    }
+
     /// Opens `count` connections and reads the table with each of them, so
     /// that each connection has started its pager and its WAL. All the
     /// connections stay open until the end. Returns the number of rows read.
@@ -48,11 +60,7 @@ impl FootprintFixture {
         let mut rows_read = 0;
         for _ in 0..count {
             let conn = self.db().connect()?;
-            let mut rows = conn.query("SELECT count(*) FROM t", ()).await?;
-            while rows.next().await?.is_some() {
-                rows_read += 1;
-            }
-            drop(rows);
+            rows_read += read_rows(&conn, "SELECT count(*) FROM t").await?;
             connections.push(conn);
         }
         Ok(rows_read)
@@ -94,14 +102,19 @@ impl FootprintFixture {
     }
 
     async fn read_sorted_rows(conn: &Connection) -> Result<usize> {
-        let mut rows = conn
-            .query("SELECT id, name, value FROM t ORDER BY name", ())
-            .await?;
-        let mut rows_read = 0;
-        while rows.next().await?.is_some() {
-            rows_read += 1;
-        }
-        Ok(rows_read)
+        read_rows(conn, "SELECT id, name, value FROM t ORDER BY name").await
+    }
+
+    /// Joins the tables `t` and `u` of [Self::with_join_tables] on a column
+    /// that has no index. The join keeps the rows of `u` in a hash table, and
+    /// probes it once for each row of `t`. Returns the number of rows read.
+    pub async fn join_rows(&self) -> Result<usize> {
+        let conn = self.db().connect()?;
+        read_rows(
+            &conn,
+            "SELECT t.name, u.id FROM t JOIN u ON t.value = u.value",
+        )
+        .await
     }
 
     fn db(&self) -> &Database {
@@ -146,11 +159,7 @@ impl DatabaseFiles {
         for path in &self.paths {
             let db = turso::Builder::new_local(path).build().await?;
             let conn = db.connect()?;
-            let mut rows = conn.query("SELECT count(*) FROM t", ()).await?;
-            while rows.next().await?.is_some() {
-                rows_read += 1;
-            }
-            drop(rows);
+            rows_read += read_rows(&conn, "SELECT count(*) FROM t").await?;
             open.push((db, conn));
         }
         Ok(rows_read)
@@ -187,4 +196,15 @@ async fn create_database(path: &str, rows: usize) -> Result<Database> {
     }
     conn.execute("COMMIT", ()).await?;
     Ok(db)
+}
+
+/// Runs the query `sql` on `conn` and reads all its rows. Returns the number
+/// of rows.
+async fn read_rows(conn: &Connection, sql: &str) -> Result<usize> {
+    let mut rows = conn.query(sql, ()).await?;
+    let mut count = 0;
+    while rows.next().await?.is_some() {
+        count += 1;
+    }
+    Ok(count)
 }

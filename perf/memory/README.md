@@ -243,7 +243,7 @@ or transaction sequence and dropped after measurement. The same boundaries apply
 under CodSpeed instrumentation.
 Existing Criterion profiles retain their separate harness and measurement rules.
 
-# Memory of databases, connections, statements and sorted rows
+# Memory of databases, connections, statements, sorted rows and joined rows
 
 `codspeed/benches/footprint.rs` measures the memory that open databases,
 connections and prepared statements keep. A benchmark keeps 1, 8 or 32
@@ -256,7 +256,10 @@ connection or statement. `sorted_rows[N]` reads a table of 1,000 or 10,000
 rows in the order of a column that has no index, so the sorter keeps all N
 rows in memory. `spilled_sorted_rows[100000]` does the same sort with the
 smallest page cache (200 pages), so the sorter writes the rows to a file in
-three sorted runs and merges them. The workloads are in `src/footprint.rs`.
+three sorted runs and merges them. `joined_rows[10000]` joins two tables of
+10,000 rows on a column that has no index, so the join keeps the rows of one
+table in a hash table and probes it once for each row of the other table. The
+workloads are in `src/footprint.rs`.
 
 ```bash
 cargo test -p memory-benchmark-codspeed --bench footprint -- --test
