@@ -25,12 +25,10 @@ use crate::translate::expr::expr_type::column_custom_type_names;
 use crate::translate::expr::BindScope;
 use crate::translate::plan::QueryDestination;
 use crate::translate::select::translate_select;
-use crate::translate::{
-    build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
-};
+use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
+use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
-use crate::vdbe::PreparedProgram;
 use crate::{Connection, QueryMode, Result};
 
 use super::{new_row_column, resolve_row_reference, TriggerContext, TriggerRow};
@@ -331,36 +329,30 @@ impl<'a> TriggerBodyBuilder<'a> {
             ..
         } = *self;
         program.epilogue(resolver.schema());
-        let built = build_program(program, connection, true, "trigger subprogram")?;
+        // The flag of the program holds only the analysis of the last
+        // operation, so the body gives the flag of all its operations.
         Ok(CompiledTriggerBody {
-            program: built.prepared().clone(),
+            subprogram: build_subprogram(program, may_abort, connection, "trigger subprogram")?,
             reads: RowReads(inputs.reads),
-            may_abort,
         })
     }
 }
 
-/// A compiled trigger body and what it does. Only [TriggerBodyBuilder::build]
-/// makes one.
+/// A compiled trigger body and the columns of NEW and OLD that it reads.
+/// Only [TriggerBodyBuilder::build] makes one.
 pub(super) struct CompiledTriggerBody {
-    program: Arc<PreparedProgram>,
+    subprogram: BuiltSubprogram,
     /// The columns of NEW and OLD that the body reads: its inputs.
     reads: RowReads,
-    /// Whether the body can raise an error that undoes the firing statement.
-    may_abort: bool,
 }
 
 impl CompiledTriggerBody {
-    pub(super) fn program(&self) -> &Arc<PreparedProgram> {
-        &self.program
+    pub(super) fn subprogram(&self) -> &BuiltSubprogram {
+        &self.subprogram
     }
 
     pub(super) fn reads(&self) -> &RowReads {
         &self.reads
-    }
-
-    pub(super) fn may_abort(&self) -> bool {
-        self.may_abort
     }
 }
 

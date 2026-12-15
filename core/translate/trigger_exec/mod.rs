@@ -5,6 +5,7 @@ use crate::sync::Arc;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::ColumnMask;
+use crate::translate::subprogram::emit_subprogram_call;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
@@ -19,7 +20,7 @@ use crate::translate::{
 };
 use crate::turso_assert;
 use crate::util::{rewrite_select_expressions, single_value_of};
-use crate::vdbe::insn::{Insn, Subprogram};
+use crate::vdbe::insn::Insn;
 use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, Dialect, Result};
 
@@ -346,10 +347,9 @@ pub(crate) fn assigned_column<'a>(
     Ok(found)
 }
 
-/// Emits the Program instruction that runs a compiled trigger body, for
-/// [execute_trigger_commands]. It also starts the transactions that the
-/// body needs, gives the body the registers of the NEW and OLD columns that it
-/// reads, and marks `program` when the body may abort.
+/// Emits the call of a compiled trigger body, for [execute_trigger_commands].
+/// Each parameter of the body reads the register of its column of NEW or OLD.
+/// [emit_subprogram_call] adds the needs of the body to `program`.
 ///
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [execute_trigger_commands], which is on the recursive path of nested
@@ -362,29 +362,6 @@ fn emit_trigger_program_call(
     body: &CompiledTriggerBody,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
-    // SQLite codes a trigger body with the firing statement as its top-level
-    // parse, so the sqlite3MayAbort() calls made for the body set the mayAbort
-    // flag of the firing statement (trigger.c codeRowTrigger). A trigger whose
-    // body cannot abort does not make the firing statement use a statement
-    // journal.
-    if body.may_abort() {
-        program.mark_may_abort();
-    }
-
-    // Trigger subprograms do not emit Transaction opcodes, so the parent statement
-    // must acquire any attached/temp database transactions the trigger body needs
-    // before OP_Program enters the subprogram.
-    let subprogram = body.program();
-    for db_id in &subprogram.write_databases {
-        program.begin_write_on_database(db_id, resolver)?;
-    }
-    for db_id in &subprogram.read_databases {
-        if !subprogram.write_databases.get(db_id) {
-            program.begin_read_on_database(db_id, resolver)?;
-        }
-    }
-
-    // Each parameter reads the register of its column in the row.
     let param_registers: Vec<usize> = body
         .reads()
         .iter()
@@ -393,13 +370,13 @@ fn emit_trigger_program_call(
                 .expect("a trigger body reads only a row that the statement has")[column.slot]
         })
         .collect();
-
-    program.emit_insn(Insn::Program {
-        param_registers: param_registers.into(),
-        program: Subprogram::PreparedProgram(subprogram.clone()),
+    emit_subprogram_call(
+        program,
+        resolver,
+        body.subprogram(),
+        param_registers,
         ignore_jump_target,
-    });
-    Ok(())
+    )
 }
 
 /// The columns that an UPDATE assigns, by the names that its SET list
