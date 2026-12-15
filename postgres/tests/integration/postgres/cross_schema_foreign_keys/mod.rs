@@ -1,6 +1,12 @@
 //! Foreign keys between tables of different schemas of one database, for
 //! example from `public.profiles` to `auth.users`.
 //!
+//! The tests here need what a `.sqltest` file cannot do: a statement after a
+//! failed statement, a database reopen, two connections, MVCC, bound
+//! parameters, or COPY from a file. The other tests are in
+//! `postgres/conformance/pg-sqltests/foreign-keys-cross-schema/` and
+//! `postgres/conformance/pg-sqltests/gaps/foreign-keys-cross-schema.sqltest`.
+//!
 //! Each test has three parts. `GIVEN` is the state before the statement under
 //! test, `WHEN` is that statement, and `THEN` is its result.
 //!
@@ -19,7 +25,6 @@
 //! Run the tests with
 //! `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.
 
-mod catalog;
 mod child_writes;
 mod connections;
 mod declarations;

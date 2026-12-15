@@ -1,0 +1,142 @@
+# Known tursopg gaps against PostgreSQL: foreign keys between tables of
+# different schemas
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current wrong answer. When tursopg
+# gives the PostgreSQL answer, the tursopg run fails with "gap fixed": then
+# delete only `@compat-gap` and the `expect @tursopg` block, and keep the
+# test. A test without an `expect @tursopg` block matches PostgreSQL and
+# guards against regressions. The `# X-NN` comments are the IDs from the
+# audit that found each gap.
+
+@database :memory:
+
+setup users_and_profiles {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY, email text);
+    CREATE TABLE profiles (id int PRIMARY KEY, user_id int REFERENCES auth.users (id));
+    INSERT INTO auth.users VALUES (1, 'ada@example.com'), (2, 'bob@example.com');
+    INSERT INTO profiles VALUES (10, 1);
+}
+
+setup memberships_with_no_action_then_cascade {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE memberships (
+        id int PRIMARY KEY,
+        owner_id int REFERENCES auth.users (id),
+        member_id int REFERENCES auth.users (id) ON DELETE CASCADE
+    );
+    INSERT INTO auth.users VALUES (1);
+    INSERT INTO memberships VALUES (10, 1, 1);
+}
+
+# D-55: ON DELETE CASCADE after a NO ACTION key of the same child row
+# The NO ACTION key is older, so PostgreSQL runs its check first, and the
+# check finds the membership. tursopg runs the CASCADE of the second key,
+# which deletes the membership.
+@compat-gap "syntax:foreign-key"
+@setup memberships_with_no_action_then_cascade
+test on-delete-cascade-after-a-no-action-key-of-the-same-row {
+    DELETE FROM auth.users WHERE id = 1;
+    SELECT count(*) FROM auth.users;
+    SELECT count(*) FROM memberships;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "users" violates foreign key constraint "memberships_owner_id_fkey" on table "memberships"
+}
+expect @tursopg {
+    0
+    0
+}
+
+setup posts_with_no_action_then_cascade {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE posts (
+        id int PRIMARY KEY,
+        author_id int REFERENCES auth.users (id),
+        FOREIGN KEY (author_id) REFERENCES auth.users (id) ON UPDATE CASCADE
+    );
+    INSERT INTO auth.users VALUES (1);
+    INSERT INTO posts VALUES (10, 1);
+}
+
+# D-56: ON UPDATE CASCADE after a NO ACTION key of the same child row
+# The NO ACTION key is older, so PostgreSQL runs its check first, and the
+# check finds the post. tursopg runs the CASCADE of the second key, which
+# gives the post the new key.
+@compat-gap "syntax:foreign-key"
+@setup posts_with_no_action_then_cascade
+test on-update-cascade-after-a-no-action-key-of-the-same-row {
+    UPDATE auth.users SET id = 2 WHERE id = 1;
+    SELECT id FROM auth.users;
+    SELECT id, author_id FROM posts;
+}
+@sqlstate 23503
+expect error {
+    update or delete on table "users" violates foreign key constraint "posts_author_id_fkey" on table "posts"
+}
+expect @tursopg {
+    2
+    10|2
+}
+
+# E-119: DROP TABLE of the parent and the child in one statement
+@setup users_and_profiles
+test drop-of-parent-and-child-in-one-statement {
+    DROP TABLE auth.users, profiles;
+    SELECT count(*) FROM pg_class WHERE relname IN ('users', 'profiles');
+}
+expect {
+    0
+}
+
+setup profiles_renamed_to_members {
+    ALTER TABLE profiles RENAME TO members;
+}
+
+# E-121: name of a foreign key after its table is renamed
+# PostgreSQL keeps the name "profiles_user_id_fkey". tursopg names the
+# foreign key after the new name of the table. The two errors have the same
+# SQLSTATE, and the gap lints refuse `@compat-gap` for two such blocks. Thus
+# this test has no `@compat-gap`, and its `expect @tursopg` block gives only
+# the message of tursopg. When tursopg keeps the name, delete that block.
+@setup users_and_profiles
+@setup profiles_renamed_to_members
+test foreign-key-keeps-its-name-when-the-child-table-is-renamed {
+    INSERT INTO members VALUES (11, 99);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "members" violates foreign key constraint "profiles_user_id_fkey"
+}
+@sqlstate 23503
+expect @tursopg error {
+    insert or update on table "members" violates foreign key constraint "members_user_id_fkey"
+}
+
+setup user_id_renamed_to_owner_id {
+    ALTER TABLE profiles RENAME COLUMN user_id TO owner_id;
+}
+
+# E-121: name of a foreign key after a column of its table is renamed
+# PostgreSQL keeps the name "profiles_user_id_fkey". tursopg names the
+# foreign key after the new name of the column. As for the renamed table
+# above, the test has no `@compat-gap`. When tursopg keeps the name, delete
+# the `expect @tursopg` block.
+@setup users_and_profiles
+@setup user_id_renamed_to_owner_id
+test foreign-key-keeps-its-name-when-its-child-column-is-renamed {
+    INSERT INTO profiles VALUES (11, 99);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
+}
+@sqlstate 23503
+expect @tursopg error {
+    insert or update on table "profiles" violates foreign key constraint "profiles_owner_id_fkey"
+}
