@@ -9,12 +9,12 @@ CAS under the clock lock). Then the invariant of the spec gives
 `exclusive_serial` for the model. -/
 
 namespace TursoProtocols.MvccExclRefine
-open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExcl
+open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExcl TursoProtocols.Mvcc
 open TursoProtocols.MvccExclProofs (acquire_ok release_ok prepare_state_ok publish_ok
   commit_conflict_ok committed_since_begin_ok)
 
 /-- The phase of the model as a `Pc` of the spec. -/
-def absPc : mvcc_exclusive.Phase → MvccExclSpec.Pc
+def absPc : mvcc.Phase → MvccExclSpec.Pc
   | .NotStarted => .notStarted
   | .Active => .active
   | .AcquireScan next => .acqScan next.val
@@ -26,7 +26,7 @@ def absPc : mvcc_exclusive.Phase → MvccExclSpec.Pc
   | .Finished => .finished
   | .Removed => .removed
 
-def absTx (t : mvcc_exclusive.Tx) : MvccExclSpec.Tx :=
+def absTx (t : mvcc.Tx) : MvccExclSpec.Tx :=
   ⟨absPc t.phase, t.state, t.begin_ts, t.has_writes⟩
 
 def abs (s : Sys) : MvccExclSpec.Sys :=
@@ -34,10 +34,10 @@ def abs (s : Sys) : MvccExclSpec.Sys :=
     fun y => absTx (s.tx y)⟩
 
 theorem abs_init : abs init = MvccExclSpec.init := by
-  simp only [abs, init, MvccExclSpec.init, absTx, mvcc_exclusive.INITIAL_SHARED,
-    mvcc_exclusive.INITIAL_TX, absPc]
+  simp only [abs, init, MvccExclSpec.init, absTx, mvcc.INITIAL_SHARED,
+    mvcc.INITIAL_TX, absPc]
 
-theorem abs_after (s : Sys) (x : U64) (sh : mvcc_exclusive.Shared) (t : mvcc_exclusive.Tx) :
+theorem abs_after (s : Sys) (x : U64) (sh : mvcc.Shared) (t : mvcc.Tx) :
     abs (s.after x sh t) =
       { (abs s).set x (absTx t) with
         clock := sh.clock, lock := sh.clock_lock, excl := sh.exclusive_tx,
@@ -74,7 +74,7 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
     rw [abs_after]
     cases ev with
     | Begin =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       cases hl : s.shared.clock_lock <;> simp [hl] at h
       split_ifs at h with h1 <;> try (simp at h; done)
       obtain ⟨i, hi, h⟩ := add_one_bind h
@@ -84,7 +84,7 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
         (by simp [abs, absTx, absPc, hp]) (by simpa [abs] using hl) hi) ?_
       simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hl]
     | Write =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Active =>
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq (MvccExclSpec.Step.write (abs s) x
@@ -96,24 +96,24 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
           (Or.inr (by simp [abs, absTx, absPc, hp]))) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp]
     | Acquire =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       cases hl : s.shared.clock_lock <;> simp [hl] at h
       obtain ⟨i, hi, h⟩ := add_one_bind h
-      by_cases he : s.shared.exclusive_tx = mvcc_exclusive.NO_EXCLUSIVE_TX
-      · simp [mvcc_exclusive.acquire, he] at h
+      by_cases he : s.shared.exclusive_tx = mvcc.NO_EXCLUSIVE_TX
+      · simp [mvcc.acquire, he] at h
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq (MvccExclSpec.Step.cas (abs s) x i x
           (by simp [abs, absTx, absPc, hp]) (by simp [acquire_ok, abs, he])
           (by simpa [abs] using hl) hi) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hl]
-      · simp [mvcc_exclusive.acquire, he] at h
+      · simp [mvcc.acquire, he] at h
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq (MvccExclSpec.Step.casFail (abs s) x i
           (by simp [abs, absTx, absPc, hp]) (by simp [acquire_ok, abs, he])
           (by simpa [abs] using hl) hi) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hl]
     | ScanEntry y o =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case AcquireScan next =>
       obtain ⟨rfl, hskip⟩ := hal
       have hskip' : ∀ e ∈ txIds, next.val ≤ e.val → e.val < y.val → ¬(abs s).inMap e :=
@@ -122,14 +122,14 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
       · simp [hlt] at h
       have hny : next.val ≤ y.val := by omega
       rw [if_neg hlt] at h
-      obtain ⟨b, hb⟩ : ∃ b, mvcc_exclusive.blocks_acquire x (some (s.tx x).begin_ts) y
+      obtain ⟨b, hb⟩ : ∃ b, mvcc.blocks_acquire x (some (s.tx x).begin_ts) y
           (s.tx y).state = ok b := by
-        unfold mvcc_exclusive.blocks_acquire
+        unfold mvcc.blocks_acquire
         split
         · exact ⟨_, rfl⟩
         · cases (s.tx y).state <;> simp
       have hsc := MvccExclSpec.Step.scan (txIds := txIds) (abs s) x y next.val b
-        (if s.shared.exclusive_tx = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none)
+        (if s.shared.exclusive_tx = x then some mvcc.NO_EXCLUSIVE_TX else none)
         (by simp [abs, absTx, absPc, hp]) hny hskip' (by simpa [abs, absTx] using hb)
         ((release_ok _ _ _).2 rfl)
       by_cases hblk : s.inMap y ∧ b = true
@@ -137,11 +137,11 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
         rw [ite_eq_left ⟨(inMap_abs s y).2 hlv, rfl⟩] at hsc
         simp [Sys.mapEntry, hlv, hb] at h
         by_cases he : s.shared.exclusive_tx = x
-        · simp [mvcc_exclusive.released, mvcc_exclusive.release, he] at h
+        · simp [mvcc.released, mvcc.release, he] at h
           obtain ⟨rfl, rfl⟩ := h
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, he]
-        · simp [mvcc_exclusive.released, mvcc_exclusive.release, he] at h
+        · simp [mvcc.released, mvcc.release, he] at h
           obtain ⟨rfl, rfl⟩ := h
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, he]
@@ -162,62 +162,62 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hi]
     | ScanDone =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case AcquireScan next =>
       have hsc := MvccExclSpec.Step.check (txIds := txIds) (abs s) x next.val
         (decide ((s.tx x).begin_ts.val < s.shared.last_committed.val))
-        (if s.shared.exclusive_tx = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none)
+        (if s.shared.exclusive_tx = x then some mvcc.NO_EXCLUSIVE_TX else none)
         (by simp [abs, absTx, absPc, hp])
         (fun e he h1 hm => hal next hp e he h1 ((inMap_abs s e).1 hm)) (by simp [abs, absTx])
         ((release_ok _ _ _).2 rfl)
       by_cases hlt : (s.tx x).begin_ts.val < s.shared.last_committed.val
       · by_cases he : s.shared.exclusive_tx = x
-        · simp [mvcc_exclusive.committed_since_begin, mvcc_exclusive.released,
-            mvcc_exclusive.release, hlt, he] at h
+        · simp [mvcc.committed_since_begin, mvcc.released,
+            mvcc.release, hlt, he] at h
           obtain ⟨rfl, rfl⟩ := h
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hlt, he]
-        · simp [mvcc_exclusive.committed_since_begin, mvcc_exclusive.released,
-            mvcc_exclusive.release, hlt, he] at h
+        · simp [mvcc.committed_since_begin, mvcc.released,
+            mvcc.release, hlt, he] at h
           obtain ⟨rfl, rfl⟩ := h
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hlt, he]
-      · simp [mvcc_exclusive.committed_since_begin, hlt] at h
+      · simp [mvcc.committed_since_begin, hlt] at h
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq hsc ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hlt]
     | GiveUp =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       have hsc := MvccExclSpec.Step.giveUp (txIds := txIds) (abs s) x
-        (if s.shared.exclusive_tx = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none)
+        (if s.shared.exclusive_tx = x then some mvcc.NO_EXCLUSIVE_TX else none)
         (by simp [abs, absTx, absPc, hp]) ((release_ok _ _ _).2 rfl)
       by_cases he : s.shared.exclusive_tx = x
-      · simp [mvcc_exclusive.released, mvcc_exclusive.release, he] at h
+      · simp [mvcc.released, mvcc.release, he] at h
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq hsc ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, he]
-      · simp [mvcc_exclusive.released, mvcc_exclusive.release, he] at h
+      · simp [mvcc.released, mvcc.release, he] at h
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq hsc ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, he]
     | Release =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       have hsc := MvccExclSpec.Step.release (txIds := txIds) (abs s) x
-        (if s.shared.exclusive_tx = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none)
+        (if s.shared.exclusive_tx = x then some mvcc.NO_EXCLUSIVE_TX else none)
         (by simp [abs, absTx, absPc, hp]) ((release_ok _ _ _).2 rfl)
       by_cases he : s.shared.exclusive_tx = x
-      · simp [mvcc_exclusive.released, mvcc_exclusive.release, he] at h
+      · simp [mvcc.released, mvcc.release, he] at h
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq hsc ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, he]
-      · simp [mvcc_exclusive.released, mvcc_exclusive.release, he] at h
+      · simp [mvcc.released, mvcc.release, he] at h
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq hsc ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, he]
     | PrepareCheck =>
-      obtain ⟨c, hc⟩ : ∃ c, mvcc_exclusive.commit_conflict s.shared.exclusive_tx x = ok c := by
-        unfold mvcc_exclusive.commit_conflict; split <;> simp
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      obtain ⟨c, hc⟩ : ∃ c, mvcc.commit_conflict s.shared.exclusive_tx x = ok c := by
+        unfold mvcc.commit_conflict; split <;> simp
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       all_goals
         cases hl : s.shared.clock_lock <;> simp [hl, hc] at h
         obtain ⟨i, hi, h⟩ := add_one_bind h
@@ -228,18 +228,18 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
           (by simpa [abs] using hc)) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hl]
     | PrepareStore sc =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Prepared c ts =>
         have hr := (prepare_state_ok c sc (!(s.tx x).has_writes) ts _).2 rfl
         have hsc := MvccExclSpec.Step.prepStore (txIds := txIds) (abs s) x ts c sc _
           (by simp [abs, absTx, absPc, hp]) (by simpa [abs, absTx] using hr)
         cases c <;> cases sc <;> cases hw : (s.tx x).has_writes <;>
-          simp [mvcc_exclusive.prepare_state, hw] at h <;>
+          simp [mvcc.prepare_state, hw] at h <;>
           obtain ⟨rfl, rfl⟩ := h <;>
           refine step_of_eq hsc ?_ <;>
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hw]
     | Commit =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Committing ts =>
         have hsc := MvccExclSpec.Step.commit (txIds := txIds) (abs s) x ts (s.tx x).has_writes
           (by simp [abs, absTx, absPc, hp]) (fun hw => by simpa [abs, absTx] using hw)
@@ -248,29 +248,29 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
           refine step_of_eq hsc ?_ <;>
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hw]
     | AbortPrepared =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Committing ts =>
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq (MvccExclSpec.Step.abortPrepared (abs s) x ts
           (by simp [abs, absTx, absPc, hp])) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp]
     | Publish =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Publishing ts =>
         have hsc := MvccExclSpec.Step.publish (txIds := txIds) (abs s) x ts
           (if s.shared.last_committed < ts then some ts else none)
           (by simp [abs, absTx, absPc, hp]) ((publish_ok _ _ _).2 rfl)
         by_cases hlt : s.shared.last_committed < ts
-        · simp [mvcc_exclusive.publish, hlt] at h
+        · simp [mvcc.publish, hlt] at h
           obtain ⟨rfl, rfl⟩ := h
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hlt]
-        · simp [mvcc_exclusive.publish, hlt] at h
+        · simp [mvcc.publish, hlt] at h
           obtain ⟨rfl, rfl⟩ := h
           refine step_of_eq hsc ?_
           simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp, hlt]
     | Rollback =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       case Active =>
         obtain ⟨rfl, rfl⟩ := h
         refine step_of_eq (MvccExclSpec.Step.rollback (abs s) x
@@ -282,7 +282,7 @@ theorem step_refines {txIds : List U64} {s s' : Sys} (hs : Step txIds s s') :
           (Or.inr (by simp [abs, absTx, absPc, hp]))) ?_
         simp [MvccExclSpec.Sys.set, abs, absTx, absPc, hp]
     | Remove =>
-      cases hp : (s.tx x).phase <;> simp [mvcc_exclusive.step, hp] at h
+      cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       obtain ⟨rfl, rfl⟩ := h
       refine step_of_eq (MvccExclSpec.Step.remove (abs s) x
         (by simp [abs, absTx, absPc, hp])) ?_
@@ -322,17 +322,17 @@ theorem add_4 : 4#u64 + 1#u64 = ok 5#u64 := add_one_ok (by decide)
 
 /-- Computes one step of a concrete trace: `step` gives `ok (some (sh, t))`. -/
 macro "step_ok" : tactic => `(tactic| (
-  simp [mvcc_exclusive.step, Sys.after, Sys.mapEntry, Sys.inMap, init,
-    mvcc_exclusive.INITIAL_SHARED, mvcc_exclusive.INITIAL_TX, TursoProtocols.MvccExclProofs.noex_val,
-    add_0, add_1, add_2, add_3, add_4, mvcc_exclusive.acquire, mvcc_exclusive.release,
-    mvcc_exclusive.released, mvcc_exclusive.commit_conflict, mvcc_exclusive.prepare_state,
-    mvcc_exclusive.publish, mvcc_exclusive.blocks_acquire,
-    mvcc_exclusive.committed_since_begin, Function.update]
+  simp [mvcc.step, Sys.after, Sys.mapEntry, Sys.inMap, init,
+    mvcc.INITIAL_SHARED, mvcc.INITIAL_TX, TursoProtocols.MvccExclProofs.noex_val,
+    add_0, add_1, add_2, add_3, add_4, mvcc.acquire, mvcc.release,
+    mvcc.released, mvcc.commit_conflict, mvcc.prepare_state,
+    mvcc.publish, mvcc.blocks_acquire,
+    mvcc.committed_since_begin, Function.update]
   exact ⟨rfl, rfl⟩))
 
 /-- Computes a fact of the state at the end of a concrete trace. -/
 macro "state_ok" : tactic => `(tactic| (
-  simp [Sys.after, Sys.scanAgreesWithMap, init, mvcc_exclusive.INITIAL_SHARED, mvcc_exclusive.INITIAL_TX, TursoProtocols.MvccExclProofs.noex_val,
+  simp [Sys.after, scanAgreesWithMap, init, mvcc.INITIAL_SHARED, mvcc.INITIAL_TX, TursoProtocols.MvccExclProofs.noex_val,
     Function.update]))
 
 /-- 2 writes and commits, and then 1 takes `exclusive_tx` and commits without

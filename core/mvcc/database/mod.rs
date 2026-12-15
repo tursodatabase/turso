@@ -65,7 +65,7 @@ use strum::EnumCount;
 use tracing::instrument;
 use tracing::Level;
 use turso_macros::spec;
-use turso_protocols::mvcc_exclusive as excl;
+use turso_protocols::mvcc as excl;
 
 pub mod checkpoint;
 #[cfg(not(nightly))]
@@ -1649,7 +1649,7 @@ impl<A: RowVersionAllocator> std::fmt::Display for Transaction<A> {
     }
 }
 
-pub use turso_protocols::mvcc_exclusive::TransactionState;
+pub use turso_protocols::mvcc::TransactionState;
 
 // Transaction state encoded into a single 64-bit atomic.
 #[derive(Debug)]

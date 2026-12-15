@@ -1,5 +1,6 @@
 import TursoProtocols.Extracted.Funs
 import TursoProtocols.Trusted.Dsl
+import TursoProtocols.Trusted.MvccModel
 
 /-! # A small model of the exclusive transaction of MVCC
 
@@ -25,7 +26,7 @@ The model trusts these facts about the Rust code. Each one has a cite below:
 ## The model
 
 The transactions of the list `txIds` run in parallel. Each step is one atomic
-event of one transaction. The extracted Rust function `mvcc_exclusive::step`
+event of one transaction. The extracted Rust function `mvcc::step`
 gives each step: which events a transaction can do in each phase, its next
 phase, and the next shared state. This file gives only what is outside of
 `step`:
@@ -47,52 +48,21 @@ or an error, so the model has more behaviors than the Rust code:
 - the commit dependencies, apart from an abort after `Preparing`. -/
 
 namespace TursoProtocols.MvccExcl
-open Aeneas Aeneas.Std Result turso_protocols
-
-deriving instance DecidableEq for mvcc_exclusive.Phase
-
-/-- The system: the shared state and the transactions. -/
-structure Sys where
-  /-- The shared state of MVCC, as `mvcc_exclusive::Shared` gives it. -/
-  shared : mvcc_exclusive.Shared
-  /-- `tx txId` is the state of the transaction `txId`. -/
-  tx : U64 → mvcc_exclusive.Tx
-
-/-- The start: no transaction began. -/
-def init : Sys :=
-  ⟨mvcc_exclusive.INITIAL_SHARED, fun _ => mvcc_exclusive.INITIAL_TX⟩
-
-/-- The transaction `y` is in the map `txs`. -/
-def Sys.inMap (s : Sys) (y : U64) : Prop :=
-  (s.tx y).phase ≠ .NotStarted ∧ (s.tx y).phase ≠ .Removed
-
-instance (s : Sys) (y : U64) : Decidable (s.inMap y) := by
-  unfold Sys.inMap; infer_instance
-
-/-- What the scan reads in the map for the entry `y`. -/
-def Sys.mapEntry (s : Sys) (y : U64) : Option mvcc_exclusive.TransactionState :=
-  if s.inMap y then some (s.tx y).state else none
+open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.Mvcc
 
 /-- The event `ev` of the transaction `txId` agrees with the map. The scan sees
 the real value of the entry that it reads. The map is a `SkipMap`, so the scan
 reads the IDs in increasing order: when the scan is at `next`, it does not skip
 an entry of the map with an ID from `next`, and it ends only when the map has no
 entry with an ID from `next`. Only the transactions of `txIds` are in the map. -/
-def Sys.scanAgreesWithMap (s : Sys) (txIds : List U64) (txId : U64) :
-    mvcc_exclusive.Event → Prop
+def scanAgreesWithMap (s : Sys) (txIds : List U64) (txId : U64) :
+    mvcc.Event → Prop
   | .ScanEntry entry seen => seen = s.mapEntry entry ∧
       ∀ next, (s.tx txId).phase = .AcquireScan next →
         ∀ e ∈ txIds, next.val ≤ e.val → e.val < entry.val → ¬s.inMap e
   | .ScanDone => ∀ next, (s.tx txId).phase = .AcquireScan next →
       ∀ e ∈ txIds, next.val ≤ e.val → ¬s.inMap e
   | _ => True
-
-/-- `s` after a step of `txId`, when `step` gives the shared state `newShared`
-and the transaction `newTx`. -/
-def Sys.after (s : Sys) (txId : U64) (newShared : mvcc_exclusive.Shared)
-    (newTx : mvcc_exclusive.Tx) : Sys where
-  shared := newShared
-  tx := Function.update s.tx txId newTx
 
 /-- One step of the transaction `txId`. -/
 @[rust "core/mvcc/database/mod.rs:5027 tx_ids"
@@ -124,10 +94,10 @@ def Sys.after (s : Sys) (txId : U64) (newShared : mvcc_exclusive.Shared)
   "core/mvcc/database/mod.rs:7216-7217 remove_tx"]
 inductive Step (txIds : List U64) : Sys → Sys → Prop where
   /-- `step` accepts the event `ev` of `txId`. -/
-  | step (s : Sys) (txId : U64) (ev : mvcc_exclusive.Event) (newShared : mvcc_exclusive.Shared)
-      (newTx : mvcc_exclusive.Tx) :
-      txId ∈ txIds → s.scanAgreesWithMap txIds txId ev →
-      mvcc_exclusive.step s.shared txId (s.tx txId) ev = ok (some (newShared, newTx)) →
+  | step (s : Sys) (txId : U64) (ev : mvcc.Event) (newShared : mvcc.Shared)
+      (newTx : mvcc.Tx) :
+      txId ∈ txIds → scanAgreesWithMap s txIds txId ev →
+      mvcc.step s.shared txId (s.tx txId) ev = ok (some (newShared, newTx)) →
       Step txIds s (s.after txId newShared newTx)
 
 /-- The states that the steps reach from `init`. -/

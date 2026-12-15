@@ -21,72 +21,69 @@ set_option maxRecDepth 2048
 
 namespace turso_protocols
 
-/-- [turso_protocols::mvcc_exclusive::TransactionState]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 23:0-30:1
+/-- [turso_protocols::mvcc::TransactionState]
+    Source: 'protocols/src/mvcc.rs', lines 24:0-31:1
     Visibility: public -/
 @[discriminant isize]
-inductive mvcc_exclusive.TransactionState where
-| Active : mvcc_exclusive.TransactionState
-| Preparing : Std.U64 → mvcc_exclusive.TransactionState
-| Aborted : mvcc_exclusive.TransactionState
-| Terminated : mvcc_exclusive.TransactionState
-| Committed : Std.U64 → mvcc_exclusive.TransactionState
+inductive mvcc.TransactionState where
+| Active : mvcc.TransactionState
+| Preparing : Std.U64 → mvcc.TransactionState
+| Aborted : mvcc.TransactionState
+| Terminated : mvcc.TransactionState
+| Committed : Std.U64 → mvcc.TransactionState
 
-/-- [turso_protocols::mvcc_exclusive::Phase]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 131:0-158:1
+/-- [turso_protocols::mvcc::Phase]
+    Source: 'protocols/src/mvcc.rs', lines 132:0-159:1
     Visibility: public -/
 @[discriminant isize]
-inductive mvcc_exclusive.Phase where
-| NotStarted : mvcc_exclusive.Phase
-| Active : mvcc_exclusive.Phase
-| AcquireScan : Std.U64 → mvcc_exclusive.Phase
-| Holding : mvcc_exclusive.Phase
-| Prepared : Bool → Std.U64 → mvcc_exclusive.Phase
-| Committing : Std.U64 → mvcc_exclusive.Phase
-| Publishing : Std.U64 → mvcc_exclusive.Phase
-| Releasing : mvcc_exclusive.Phase
-| Finished : mvcc_exclusive.Phase
-| Removed : mvcc_exclusive.Phase
+inductive mvcc.Phase where
+| NotStarted : mvcc.Phase
+| Active : mvcc.Phase
+| AcquireScan : Std.U64 → mvcc.Phase
+| Holding : mvcc.Phase
+| Prepared : Bool → Std.U64 → mvcc.Phase
+| Committing : Std.U64 → mvcc.Phase
+| Publishing : Std.U64 → mvcc.Phase
+| Releasing : mvcc.Phase
+| Finished : mvcc.Phase
+| Removed : mvcc.Phase
 
-/-- [turso_protocols::mvcc_exclusive::Shared]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 162:0-171:1
+/-- [turso_protocols::mvcc::Shared]
+    Source: 'protocols/src/mvcc.rs', lines 163:0-172:1
     Visibility: public -/
-structure mvcc_exclusive.Shared where
+structure mvcc.Shared where
   clock : Std.U64
   clock_lock : Option Std.U64
   exclusive_tx : Std.U64
   last_committed : Std.U64
 
-/-- [turso_protocols::mvcc_exclusive::Tx]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 183:0-188:1
+/-- [turso_protocols::mvcc::Tx]
+    Source: 'protocols/src/mvcc.rs', lines 184:0-189:1
     Visibility: public -/
-structure mvcc_exclusive.Tx where
-  phase : mvcc_exclusive.Phase
-  state : mvcc_exclusive.TransactionState
+structure mvcc.Tx where
+  phase : mvcc.Phase
+  state : mvcc.TransactionState
   begin_ts : Std.U64
   has_writes : Bool
 
-/-- [turso_protocols::mvcc_exclusive::Event]
-    Source: 'protocols/src/mvcc_exclusive.rs', lines 201:0-240:1
+/-- [turso_protocols::mvcc::Event]
+    Source: 'protocols/src/mvcc.rs', lines 202:0-241:1
     Visibility: public -/
 @[discriminant isize]
-inductive mvcc_exclusive.Event where
-| Begin : mvcc_exclusive.Event
-| Write : mvcc_exclusive.Event
-| Acquire : mvcc_exclusive.Event
-| ScanEntry :
-  Std.U64 →
-  Option mvcc_exclusive.TransactionState →
-  mvcc_exclusive.Event
-| ScanDone : mvcc_exclusive.Event
-| GiveUp : mvcc_exclusive.Event
-| PrepareCheck : mvcc_exclusive.Event
-| PrepareStore : Bool → mvcc_exclusive.Event
-| Commit : mvcc_exclusive.Event
-| AbortPrepared : mvcc_exclusive.Event
-| Publish : mvcc_exclusive.Event
-| Release : mvcc_exclusive.Event
-| Rollback : mvcc_exclusive.Event
-| Remove : mvcc_exclusive.Event
+inductive mvcc.Event where
+| Begin : mvcc.Event
+| Write : mvcc.Event
+| Acquire : mvcc.Event
+| ScanEntry : Std.U64 → Option mvcc.TransactionState → mvcc.Event
+| ScanDone : mvcc.Event
+| GiveUp : mvcc.Event
+| PrepareCheck : mvcc.Event
+| PrepareStore : Bool → mvcc.Event
+| Commit : mvcc.Event
+| AbortPrepared : mvcc.Event
+| Publish : mvcc.Event
+| Release : mvcc.Event
+| Rollback : mvcc.Event
+| Remove : mvcc.Event
 
 end turso_protocols

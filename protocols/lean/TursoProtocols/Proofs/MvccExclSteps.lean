@@ -5,7 +5,7 @@ import TursoProtocols.Proofs.MvccExclBase
 namespace TursoProtocols.MvccExclProofs
 open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExclSpec
 
-local notation "NX" => mvcc_exclusive.NO_EXCLUSIVE_TX
+local notation "NX" => mvcc.NO_EXCLUSIVE_TX
 
 /-- Splits each field of `Inv` on whether the transactions are the one that
 steps, and closes the cases. -/
@@ -58,7 +58,7 @@ theorem inv_drop {txIds : List U64} {s : Sys} {x : U64} (h : Inv txIds s)
 theorem inv_scanKeep {txIds : List U64} {s : Sys} {x y : U64} {next : Nat} {b : Bool}
     (h : Inv txIds s) (hpc : (s.tx x).pc = .acqScan next) (hny : next ≤ y.val)
     (hskip : ∀ e ∈ txIds, next ≤ e.val → e.val < y.val → ¬s.inMap e)
-    (hb : mvcc_exclusive.blocks_acquire x (some (s.tx x).begin) y (s.tx y).st = ok b)
+    (hb : mvcc.blocks_acquire x (some (s.tx x).begin) y (s.tx y).st = ok b)
     (hnb : ¬(s.inMap y ∧ b = true)) :
     Inv txIds (s.set x { s.tx x with pc := .acqScan (y.val + 1) }) := by
   have hx0 : (s.tx x).pc ≠ .notStarted := by simp [hpc]

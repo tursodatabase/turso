@@ -1,7 +1,8 @@
-//! The exclusive transaction of MVCC. An exclusive transaction is the only
-//! writer: no other transaction commits writes between its begin timestamp and
-//! its commit. `MvStore::exclusive_tx` holds the ID of the exclusive
-//! transaction, or `NO_EXCLUSIVE_TX`.
+//! The protocol decisions of MVCC. For now, it has only the exclusive
+//! transaction. An exclusive transaction is the only writer: no other
+//! transaction commits writes between its begin timestamp and its commit.
+//! `MvStore::exclusive_tx` holds the ID of the exclusive transaction, or
+//! `NO_EXCLUSIVE_TX`.
 //!
 //! `core/mvcc/database/mod.rs` calls these functions inside its atomic
 //! actions. A function gets the values that the action reads and gives the

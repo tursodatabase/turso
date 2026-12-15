@@ -55,8 +55,8 @@ theorem step_inv {txIds : List U64} {s s' : Sys} (h : Inv txIds s) (hs : Step tx
   | release x r hpc hr =>
     rw [release_ok] at hr
     subst hr
-    have e : (if s.excl = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none).getD s.excl =
-        if s.excl = x then mvcc_exclusive.NO_EXCLUSIVE_TX else s.excl := by split <;> rfl
+    have e : (if s.excl = x then some mvcc.NO_EXCLUSIVE_TX else none).getD s.excl =
+        if s.excl = x then mvcc.NO_EXCLUSIVE_TX else s.excl := by split <;> rfl
     rw [e]
     exact inv_release h hpc
   | rollback x hpc => exact inv_rollback h hpc

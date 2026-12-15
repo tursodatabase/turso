@@ -6,4 +6,4 @@
 //! The crate has no dependencies and no interior mutability, so that Aeneas
 //! can translate it to Lean (`protocols/lean/extract.sh`).
 #![cfg_attr(not(test), no_std)]
-pub mod mvcc_exclusive;
+pub mod mvcc;

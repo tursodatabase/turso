@@ -16,50 +16,50 @@ open Aeneas Aeneas.Std Result turso_protocols TursoProtocols.MvccExclSpec
     (s.set x t).lastCommitted = s.lastCommitted := rfl
 
 theorem commit_conflict_ok (h x : U64) (c : Bool) :
-    mvcc_exclusive.commit_conflict h x = ok c ↔
-      (c = true ↔ h ≠ x ∧ h ≠ mvcc_exclusive.NO_EXCLUSIVE_TX) := by
-  unfold mvcc_exclusive.commit_conflict
-  by_cases h1 : h = x <;> by_cases h2 : h = mvcc_exclusive.NO_EXCLUSIVE_TX <;> cases c <;>
+    mvcc.commit_conflict h x = ok c ↔
+      (c = true ↔ h ≠ x ∧ h ≠ mvcc.NO_EXCLUSIVE_TX) := by
+  unfold mvcc.commit_conflict
+  by_cases h1 : h = x <;> by_cases h2 : h = mvcc.NO_EXCLUSIVE_TX <;> cases c <;>
     simp_all
 
 theorem acquire_ok (h x : U64) (r : Option U64) :
-    mvcc_exclusive.acquire h x = ok r ↔
-      r = if h = mvcc_exclusive.NO_EXCLUSIVE_TX then some x else none := by
-  unfold mvcc_exclusive.acquire; split <;> simp_all [eq_comm]
+    mvcc.acquire h x = ok r ↔
+      r = if h = mvcc.NO_EXCLUSIVE_TX then some x else none := by
+  unfold mvcc.acquire; split <;> simp_all [eq_comm]
 
 theorem release_ok (h x : U64) (r : Option U64) :
-    mvcc_exclusive.release h x = ok r ↔
-      r = if h = x then some mvcc_exclusive.NO_EXCLUSIVE_TX else none := by
-  unfold mvcc_exclusive.release; split <;> simp_all [eq_comm]
+    mvcc.release h x = ok r ↔
+      r = if h = x then some mvcc.NO_EXCLUSIVE_TX else none := by
+  unfold mvcc.release; split <;> simp_all [eq_comm]
 
 theorem prepare_state_ok (c sc ro : Bool) (ts : U64)
-    (r : Option mvcc_exclusive.TransactionState) :
-    mvcc_exclusive.prepare_state c sc ro ts = ok r ↔
+    (r : Option mvcc.TransactionState) :
+    mvcc.prepare_state c sc ro ts = ok r ↔
       r = if (!(c || sc)) || ro then some (.Preparing ts) else none := by
-  unfold mvcc_exclusive.prepare_state
+  unfold mvcc.prepare_state
   cases c <;> cases sc <;> cases ro <;> simp [eq_comm]
 
 theorem publish_ok (lc ts : U64) (r : Option U64) :
-    mvcc_exclusive.publish lc ts = ok r ↔ r = if lc < ts then some ts else none := by
-  unfold mvcc_exclusive.publish; split <;> simp_all [eq_comm]
+    mvcc.publish lc ts = ok r ↔ r = if lc < ts then some ts else none := by
+  unfold mvcc.publish; split <;> simp_all [eq_comm]
 
 @[simp] theorem committed_since_begin_ok (b lc : U64) (r : Bool) :
-    mvcc_exclusive.committed_since_begin b lc = ok r ↔ r = decide (b.val < lc.val) := by
-  unfold mvcc_exclusive.committed_since_begin; constructor <;> intro h2 <;> simp_all
+    mvcc.committed_since_begin b lc = ok r ↔ r = decide (b.val < lc.val) := by
+  unfold mvcc.committed_since_begin; constructor <;> intro h2 <;> simp_all
 
 /-- When `blocks_acquire` gives false for another transaction, its state is not
 `Preparing`, and a `Committed` state is not after `b`. -/
-theorem blocks_false {x b y : U64} {st : mvcc_exclusive.TransactionState}
-    (h : mvcc_exclusive.blocks_acquire x (some b) y st = ok false) (hy : y ≠ x) :
+theorem blocks_false {x b y : U64} {st : mvcc.TransactionState}
+    (h : mvcc.blocks_acquire x (some b) y st = ok false) (hy : y ≠ x) :
     (∀ t, st ≠ .Preparing t) ∧ (∀ e, st = .Committed e → e.val ≤ b.val) := by
-  unfold mvcc_exclusive.blocks_acquire at h
+  unfold mvcc.blocks_acquire at h
   cases st <;> simp_all
 
-theorem noex_val : mvcc_exclusive.NO_EXCLUSIVE_TX = 0#u64 := by
-  unfold mvcc_exclusive.NO_EXCLUSIVE_TX; rfl
+theorem noex_val : mvcc.NO_EXCLUSIVE_TX = 0#u64 := by
+  unfold mvcc.NO_EXCLUSIVE_TX; rfl
 
 /-- The state holds the commit timestamp `t`. -/
-def prepd (st : mvcc_exclusive.TransactionState) (t : U64) : Prop :=
+def prepd (st : mvcc.TransactionState) (t : U64) : Prop :=
   st = .Preparing t ∨ st = .Committed t
 
 /-- The transaction did not store a commit result yet. -/
@@ -77,14 +77,14 @@ def Pc.early : Pc → Bool
 
 /-- The inductive invariant of the model with the CAS under the clock lock. -/
 structure Inv (txIds : List U64) (s : Sys) : Prop where
-  started : ∀ y, (s.tx y).pc ≠ .notStarted → y ∈ txIds ∧ y ≠ mvcc_exclusive.NO_EXCLUSIVE_TX
+  started : ∀ y, (s.tx y).pc ≠ .notStarted → y ∈ txIds ∧ y ≠ mvcc.NO_EXCLUSIVE_TX
   early : ∀ y, Pc.early (s.tx y).pc = true → (s.tx y).st = .Active
   prepdClock : ∀ y t, prepd (s.tx y).st t → t.val < s.clock.val
   beginClock : ∀ y, (s.tx y).pc ≠ .notStarted → (s.tx y).begin.val < s.clock.val
   preparedClock : ∀ y c ts, (s.tx y).pc = .prepared c ts → ts.val < s.clock.val
   preparedLock : ∀ y c ts, (s.tx y).pc = .prepared c ts → s.lock = some y
   preparedFree : ∀ y ts, (s.tx y).pc = .prepared false ts →
-    s.excl = mvcc_exclusive.NO_EXCLUSIVE_TX ∨ s.excl = y
+    s.excl = mvcc.NO_EXCLUSIVE_TX ∨ s.excl = y
   published : ∀ y t, (s.tx y).ws = true → (s.tx y).st = .Committed t →
     (s.tx y).pc = .publishing t ∨ t.val ≤ s.lastCommitted.val
   preparingPc : ∀ y t, (s.tx y).st = .Preparing t → (s.tx y).pc = .committing t
@@ -96,7 +96,7 @@ structure Inv (txIds : List U64) (s : Sys) : Prop where
     (s.tx x).begin.val < ts.val
   holderScan : ∀ z r, (s.tx z).pc = .acqScan r → s.excl = z
   holderHold : ∀ z, (s.tx z).pc = .holding → s.excl = z
-  exclPc : ∀ z, s.excl = z → z ≠ mvcc_exclusive.NO_EXCLUSIVE_TX →
+  exclPc : ∀ z, s.excl = z → z ≠ mvcc.NO_EXCLUSIVE_TX →
     (s.tx z).pc ≠ .notStarted ∧ (s.tx z).pc ≠ .active
   scan : ∀ x next, (s.tx x).pc = .acqScan next → ∀ y t, y ≠ x → (s.tx y).ws = true →
     prepd (s.tx y).st t →

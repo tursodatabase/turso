@@ -7,7 +7,7 @@ looks at `exclusive_tx` only. Read its section "Scope" before you use them.
 They are not properties of all of MVCC. -/
 
 namespace TursoProtocols.MvccExclProps
-open Aeneas Aeneas.Std turso_protocols TursoProtocols.MvccExcl
+open Aeneas Aeneas.Std turso_protocols TursoProtocols.MvccExcl TursoProtocols.Mvcc
 
 /-- An exclusive transaction runs alone among the writers. When `x` committed at
 `ex` and still holds `exclusive_tx`, each other transaction with writes that
