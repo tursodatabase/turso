@@ -57,15 +57,17 @@ fn vector_f8_distance_jaccard(v1: &Vector, v2: &Vector) -> f64 {
 }
 
 fn vector_f32_distance_jaccard(v1: &[f32], v2: &[f32]) -> f64 {
-    let (mut min_sum, mut max_sum) = (0.0, 0.0);
+    // Accumulate in f64: an f32 sum over many elements loses about 1e-6 of
+    // precision.
+    let (mut min_sum, mut max_sum) = (0.0f64, 0.0f64);
     for (&a, &b) in v1.iter().zip(v2.iter()) {
-        min_sum += a.min(b);
-        max_sum += a.max(b);
+        min_sum += a.min(b) as f64;
+        max_sum += a.max(b) as f64;
     }
     if max_sum == 0.0 {
         return f64::NAN;
     }
-    1. - (min_sum / max_sum) as f64
+    1. - min_sum / max_sum
 }
 
 fn vector_f64_distance_jaccard(v1: &[f64], v2: &[f64]) -> f64 {
@@ -83,37 +85,38 @@ fn vector_f64_distance_jaccard(v1: &[f64], v2: &[f64]) -> f64 {
 fn vector_f32_sparse_distance_jaccard(v1: VectorSparse<f32>, v2: VectorSparse<f32>) -> f64 {
     let mut v1_pos = 0;
     let mut v2_pos = 0;
-    let (mut min_sum, mut max_sum) = (0.0, 0.0);
+    // Accumulate in f64 like the dense path.
+    let (mut min_sum, mut max_sum) = (0.0f64, 0.0f64);
     while v1_pos < v1.idx.len() && v2_pos < v2.idx.len() {
         if v1.idx[v1_pos] == v2.idx[v2_pos] {
-            min_sum += v1.values[v1_pos].min(v2.values[v2_pos]);
-            max_sum += v1.values[v1_pos].max(v2.values[v2_pos]);
+            min_sum += v1.values[v1_pos].min(v2.values[v2_pos]) as f64;
+            max_sum += v1.values[v1_pos].max(v2.values[v2_pos]) as f64;
             v1_pos += 1;
             v2_pos += 1;
         } else if v1.idx[v1_pos] < v2.idx[v2_pos] {
-            min_sum += v1.values[v1_pos].min(0.);
-            max_sum += v1.values[v1_pos].max(0.);
+            min_sum += v1.values[v1_pos].min(0.) as f64;
+            max_sum += v1.values[v1_pos].max(0.) as f64;
             v1_pos += 1;
         } else {
-            min_sum += v2.values[v2_pos].min(0.);
-            max_sum += v2.values[v2_pos].max(0.);
+            min_sum += v2.values[v2_pos].min(0.) as f64;
+            max_sum += v2.values[v2_pos].max(0.) as f64;
             v2_pos += 1;
         }
     }
     while v1_pos < v1.idx.len() {
-        min_sum += v1.values[v1_pos].min(0.);
-        max_sum += v1.values[v1_pos].max(0.);
+        min_sum += v1.values[v1_pos].min(0.) as f64;
+        max_sum += v1.values[v1_pos].max(0.) as f64;
         v1_pos += 1;
     }
     while v2_pos < v2.idx.len() {
-        min_sum += v2.values[v2_pos].min(0.);
-        max_sum += v2.values[v2_pos].max(0.);
+        min_sum += v2.values[v2_pos].min(0.) as f64;
+        max_sum += v2.values[v2_pos].max(0.) as f64;
         v2_pos += 1;
     }
     if max_sum == 0.0 {
         return f64::NAN;
     }
-    1. - (min_sum / max_sum) as f64
+    1. - min_sum / max_sum
 }
 
 #[cfg(test)]
@@ -192,6 +195,47 @@ mod tests {
 
         println!("d1: {}, d2: {}, delta: {}", d1, d2, (d1 - d2).abs());
         (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-6
+    }
+
+    /// Dense and sparse f32 Jaccard distance match an f64 sum over the same
+    /// f32 values.
+    #[quickcheck]
+    fn prop_vector_distance_jaccard_f32_vs_f64_reference(
+        v1: ArbitraryVector<100>,
+        v2: ArbitraryVector<100>,
+    ) -> bool {
+        let v1 = vector_convert(
+            v1.try_into().expect("generated vector must be valid"),
+            VectorType::Float32Dense,
+        )
+        .unwrap();
+        let v2 = vector_convert(
+            v2.try_into().expect("generated vector must be valid"),
+            VectorType::Float32Dense,
+        )
+        .unwrap();
+        let (mut min_sum, mut max_sum) = (0.0f64, 0.0f64);
+        for (&a, &b) in v1.as_f32_slice().iter().zip(v2.as_f32_slice()) {
+            min_sum += (a as f64).min(b as f64);
+            max_sum += (a as f64).max(b as f64);
+        }
+        let reference = if max_sum == 0.0 {
+            f64::NAN
+        } else {
+            1.0 - min_sum / max_sum
+        };
+        let dense = vector_distance_jaccard(&v1, &v2).unwrap();
+
+        let sparse1 = vector_convert(v1, VectorType::Float32Sparse).unwrap();
+        let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
+        let sparse =
+            vector_f32_sparse_distance_jaccard(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
+
+        let close = |d: f64| {
+            (d.is_nan() && reference.is_nan())
+                || (d - reference).abs() < 1e-12 * reference.abs().max(1.0)
+        };
+        close(dense) && close(sparse)
     }
 
     // FIXME: flaky
