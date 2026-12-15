@@ -18,7 +18,7 @@ use crate::translate::{
     ProgramBuilder,
 };
 use crate::turso_assert;
-use crate::util::{normalize_ident, rewrite_select_expressions, single_value_of};
+use crate::util::{rewrite_select_expressions, single_value_of};
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, Dialect, Result};
@@ -84,7 +84,8 @@ enum TriggerRow {
 }
 
 impl TriggerRow {
-    /// The row that a normalized qualifier `new` or `old` names.
+    /// The row that the qualifier `new` or `old` names, in any case of its
+    /// ASCII letters.
     fn from_qualifier(qualifier: &str) -> Option<Self> {
         if qualifier.eq_ignore_ascii_case("new") {
             Some(Self::New)
@@ -92,13 +93,6 @@ impl TriggerRow {
             Some(Self::Old)
         } else {
             None
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::New => "NEW",
-            Self::Old => "OLD",
         }
     }
 
@@ -859,15 +853,13 @@ fn rewrite_trigger_expr_single_for_when_clause(
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
         Expr::Id(name) if !allow_non_trigger_qualified => {
-            if table.get_column(name.as_str()).is_some()
+            let name = name.as_str();
+            if table.get_column(name).is_some()
                 || ROWID_STRS
                     .iter()
-                    .any(|s| crate::schema::ident::same(table.name.rules(), s, name.as_str()))
+                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, name))
             {
-                crate::bail_parse_error!(
-                    "no such column: {}",
-                    normalize_ident(table.name.rules(), name.as_str())
-                );
+                crate::bail_parse_error!("no such column: {}", name);
             }
             return Ok(());
         }
@@ -884,43 +876,27 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let rules = table.name.rules();
-            if let Some(row) = TriggerRow::from_qualifier(ns.as_str()) {
-                let Some(registers) = ctx.row_registers(row) else {
-                    return Err(row.not_available_error());
-                };
+            let reference =
+                resolve_row_reference(table, ns, col, |row| ctx.row_registers(row).is_some())?;
+            if let Some((row, column)) = reference {
+                let registers = ctx
+                    .row_registers(row)
+                    .expect("resolve_row_reference refuses a row that the trigger does not have");
                 let rowid_register = *registers
                     .last()
                     .expect("a trigger row has a rowid register");
-                if let Some((idx, col_def)) = table.get_column(col.as_str()) {
+                *expr = match column {
                     // NEW of a rowid alias column reads the rowid register.
-                    *expr = if row == TriggerRow::New && col_def.is_rowid_alias() {
+                    Some((_, col_def)) if row == TriggerRow::New && col_def.is_rowid_alias() => {
                         Expr::register(rowid_register)
-                    } else {
-                        decoded_column(registers[idx], idx)
-                    };
-                    return Ok(());
-                }
-                if ROWID_STRS
-                    .iter()
-                    .any(|s| crate::schema::ident::same(rules, s, col.as_str()))
-                {
-                    *expr = Expr::register(rowid_register);
-                    return Ok(());
-                }
-                bail_parse_error!(
-                    "no such column in {}: {}",
-                    row.name(),
-                    normalize_ident(rules, col.as_str())
-                );
+                    }
+                    Some((idx, _)) => decoded_column(registers[idx], idx),
+                    None => Expr::register(rowid_register),
+                };
+                return Ok(());
             }
-
             if !allow_non_trigger_qualified {
-                bail_parse_error!(
-                    "no such column: {}.{}",
-                    normalize_ident(rules, ns.as_str()),
-                    normalize_ident(rules, col.as_str())
-                );
+                bail_parse_error!("no such column: {}.{}", ns.as_str(), col.as_str());
             }
         }
         _ => {}
@@ -928,3 +904,42 @@ fn rewrite_trigger_expr_single_for_when_clause(
 
     Ok(())
 }
+
+/// Resolves the reference `ns.col` in a trigger on `table`, for the body and
+/// the WHEN clause of the trigger. None if `ns` is not NEW or OLD: then the
+/// reference names a table of the statement. Otherwise the row, and the
+/// index and the definition of the column that `col` names, or None in place
+/// of the column for a name of the rowid that is not a column of the table.
+/// Fails if `has_row` says that the trigger does not have the row, or if
+/// `col` names neither. The lookups compare the names by the rules of the
+/// dialect, and an error names them as the statement writes them, as in
+/// SQLite.
+fn resolve_row_reference<'a>(
+    table: &'a BTreeTable,
+    ns: &ast::Name,
+    col: &ast::Name,
+    has_row: impl FnOnce(TriggerRow) -> bool,
+) -> Result<Option<RowReference<'a>>> {
+    let (ns, col) = (ns.as_str(), col.as_str());
+    let Some(row) = TriggerRow::from_qualifier(ns) else {
+        return Ok(None);
+    };
+    if !has_row(row) {
+        return Err(row.not_available_error());
+    }
+    if let Some(column) = table.get_column(col) {
+        return Ok(Some((row, Some(column))));
+    }
+    if ROWID_STRS
+        .iter()
+        .any(|s| crate::schema::ident::same(table.name.rules(), s, col))
+    {
+        return Ok(Some((row, None)));
+    }
+    bail_parse_error!("no such column: {ns}.{col}");
+}
+
+/// A reference to NEW or OLD, as [resolve_row_reference] resolves it: the
+/// row, and the index and the definition of the column that the reference
+/// names, or None in place of the column for a name of the rowid.
+type RowReference<'a> = (TriggerRow, Option<(usize, &'a Column)>);

@@ -24,17 +24,16 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr::expr_type::column_custom_type_names;
 use crate::translate::expr::BindScope;
 use crate::translate::plan::QueryDestination;
-use crate::translate::planner::ROWID_STRS;
 use crate::translate::select::translate_select;
 use crate::translate::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
-use crate::util::{normalize_ident, visit_expr_with_subqueries_mut, visit_stmt_mut};
+use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
 use crate::vdbe::PreparedProgram;
-use crate::{bail_parse_error, Connection, QueryMode, Result};
+use crate::{Connection, QueryMode, Result};
 
-use super::{new_row_column, TriggerContext, TriggerRow};
+use super::{new_row_column, resolve_row_reference, TriggerContext, TriggerRow};
 
 /// Writes the body of one trigger into a subprogram. Each `append_` call adds
 /// code after the code that is already there, so the order of the calls is
@@ -439,35 +438,23 @@ impl BodyInputs {
         table: &BTreeTable,
         column_types: &[Option<Box<ast::Type>>],
     ) -> Result<()> {
-        if let Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) = e {
-            let ns = normalize_ident(table.name.rules(), ns.as_str());
-            let col = normalize_ident(table.name.rules(), col.as_str());
-
-            if let Some(row) = TriggerRow::from_qualifier(&ns) {
-                if !self.has_row(row) {
-                    return Err(row.not_available_error());
-                }
-                if let Some((idx, col_def)) = table.get_column(&col) {
-                    // A rowid alias column reads the rowid parameter.
-                    let column = (!col_def.is_rowid_alias()).then_some(idx);
-                    *e = parameter_from_index(
-                        self.param(row, column),
-                        Some((col_def, column_types[idx].as_deref())),
-                    );
-                    return Ok(());
-                }
-                if ROWID_STRS
-                    .iter()
-                    .any(|s| crate::schema::ident::same(table.name.rules(), s, &col))
-                {
-                    *e = parameter_from_index(self.param(row, None), None);
-                    return Ok(());
-                }
-                bail_parse_error!("no such column: {}.{}", ns, col);
-            }
-            // Any other qualifier names a table of the statement, which the
-            // binding of the statement finds.
-        }
+        let (Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col)) = e else {
+            return Ok(());
+        };
+        // Any other qualifier than NEW and OLD names a table of the statement,
+        // which the binding of the statement finds.
+        let Some((row, column)) = resolve_row_reference(table, ns, col, |row| self.has_row(row))?
+        else {
+            return Ok(());
+        };
+        *e = match column {
+            // A rowid alias column reads the rowid parameter.
+            Some((idx, col_def)) => parameter_from_index(
+                self.param(row, (!col_def.is_rowid_alias()).then_some(idx)),
+                Some((col_def, column_types[idx].as_deref())),
+            ),
+            None => parameter_from_index(self.param(row, None), None),
+        };
         Ok(())
     }
 }
