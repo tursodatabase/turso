@@ -647,26 +647,40 @@ pub fn translate_alter_table(
             // Tables always have at least one column.
             turso_assert_ne!(btree.columns().len(), 0);
 
+            let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
+                LimboError::ParseError(format!("no such column: \"{column_name}\""))
+            })?;
+
+            // PostgreSQL can drop the only column of a table, but it refuses
+            // to drop a column that a foreign key references. That refusal
+            // must come before the refusal below.
+            resolver.with_schema(database_id, |schema| {
+                connection.dialect().checks().check_column_removal(
+                    connection,
+                    schema,
+                    namespace.id,
+                    &btree,
+                    dropped_index,
+                )
+            })?;
+
             if btree.columns().len() == 1 {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": no other columns exist"
                 )));
             }
 
-            let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
-                LimboError::ParseError(format!("no such column: \"{column_name}\""))
-            })?;
-
             // Column cannot be dropped if:
-            // The column is a PRIMARY KEY or part of one.
-            // The column has a UNIQUE constraint.
-            // The column is indexed.
-            // The column is referenced in an expression index.
-            // The column is named in the WHERE clause of a partial index.
-            // The column is named in a table or column CHECK constraint not associated with the column being dropped.
-            // The column is named in a table-level foreign key constraint.
-            // The column is used in the expression of a generated column.
-            // The column appears in a trigger or view.
+            // - The column is a PRIMARY KEY or part of one.
+            // - The column has a UNIQUE constraint.
+            // - The column is indexed.
+            // - The column is referenced in an expression index.
+            // - The column is named in the WHERE clause of a partial index.
+            // - The column is named in a table or column CHECK constraint not
+            //   associated with the column being dropped.
+            // - The column is named in a table-level foreign key constraint.
+            // - The column is used in the expression of a generated column.
+            // - The column appears in a trigger or view.
 
             if column.primary_key() {
                 return Err(LimboError::ParseError(format!(

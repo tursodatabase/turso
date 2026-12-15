@@ -141,13 +141,17 @@ pub fn translate(
         Ok(WalkControl::Continue)
     })?;
 
-    // PostgreSQL refuses DROP TABLE and TRUNCATE in a read-only transaction
-    // when the command starts, before it looks up the table, checks
-    // privileges or looks at what depends on the table. Other writes are
-    // refused after translation, so that their name errors come first.
+    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
+    // a read-only transaction when the command starts, before it looks up
+    // the relation, checks privileges or looks at what depends on it. Other
+    // writes are refused after translation, so that their name errors come
+    // first.
     let refuses_read_only_first = matches!(
         stmt,
-        ast::Stmt::DropTable { .. } | ast::Stmt::Delete { truncate: true, .. }
+        ast::Stmt::DropTable { .. }
+            | ast::Stmt::Delete { truncate: true, .. }
+            | ast::Stmt::DropIndex { .. }
+            | ast::Stmt::AlterTable { .. }
     );
 
     if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
