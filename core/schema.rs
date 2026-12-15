@@ -7027,8 +7027,10 @@ impl BTreeTable {
 
             push_generated_clause(&mut sql, column);
 
-            // Add column-level CHECK constraints inline
-            for check_constraint in &self.check_constraints {
+            // Add column-level CHECK constraints inline. The copy of a
+            // CHECK of a domain is not in the definition of the table: a
+            // load of the definition copies it again from the domain.
+            for check_constraint in self.own_check_constraints() {
                 if check_constraint.column.as_deref() == Some(column_name) {
                     sql.push(' ');
                     if let Some(name) = &check_constraint.name {
