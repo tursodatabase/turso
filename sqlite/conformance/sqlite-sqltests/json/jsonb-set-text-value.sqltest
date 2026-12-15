@@ -1,0 +1,51 @@
+@database :memory:
+
+# A text value that jsonb_set, jsonb_insert or jsonb_replace stores is
+# TEXTRAW in SQLite: the bytes as they are, even control characters and
+# double quotes. A constructed value (jsonb_object, jsonb_array) is
+# escaped TEXTJ instead.
+test jsonb_set_text_value_is_textraw {
+    SELECT hex(jsonb_set('[]','$[0]','abc'));
+}
+expect {
+    4B3A616263
+}
+
+test jsonb_set_text_value_control_character_is_textraw {
+    SELECT hex(jsonb_set('[]','$[0]',char(5)));
+}
+expect {
+    2B1A05
+}
+
+test jsonb_set_text_value_with_control_character_length {
+    SELECT length(jsonb_set('[]','$[0]',char(5))), jsonb_set('[]','$[0]',char(1)) = jsonb('["\u0001"]');
+}
+expect {
+    3|0
+}
+
+test jsonb_object_text_value_control_character_is_textj {
+    SELECT hex(jsonb_object('k',char(5)));
+}
+expect {
+    9C176B685C7530303035
+}
+
+# A JSONB argument to jsonb_array is turned into JSON text and parsed again,
+# as SQLite does, so a TEXTRAW set value or a TEXT5 string takes the escaped
+# TEXTJ form in the constructed array.
+test jsonb_array_of_set_text_value_is_normalized {
+    SELECT hex(jsonb_array(jsonb_set('[]','$[0]','q"')));
+}
+expect {
+    5B4B38715C22
+}
+
+test jsonb_array_of_set_control_value_is_normalized {
+    SELECT hex(jsonb_array(jsonb_set('[]','$[0]',char(5))));
+}
+expect {
+    8B7B685C7530303035
+}
+

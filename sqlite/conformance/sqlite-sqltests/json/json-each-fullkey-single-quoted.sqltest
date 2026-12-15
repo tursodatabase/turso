@@ -1,0 +1,72 @@
+@database :memory:
+
+# The fullkey of a single-quoted key copies the stored bytes as they are,
+# as SQLite does, a raw double quote or control character included. A key
+# built by jsonb_object() holds its escapes in the stored bytes already,
+# so its fullkey is the escaped form either way.
+test json_each_fullkey_single_quoted_raw_double_quote {
+    SELECT hex(fullkey) FROM json_each('{''a"b'':1}');
+}
+expect {
+    242E2261226222
+}
+
+test json_tree_fullkey_single_quoted_raw_double_quote_nested {
+    SELECT hex(fullkey) FROM json_tree('{''a"'':{''b'':1}}');
+}
+expect {
+    24
+    242E22612222
+    242E226122222E62
+}
+
+test json_each_fullkey_single_quoted_escape_and_raw_double_quote {
+    SELECT hex(fullkey) FROM json_each('{''a\n"b'':1}');
+}
+expect {
+    242E22615C6E226222
+}
+
+test json_each_fullkey_single_quoted_only_double_quote {
+    SELECT hex(fullkey) FROM json_each('{''a"'':1}');
+}
+expect {
+    242E22612222
+}
+
+test json_each_fullkey_jsonb_object_control_character {
+    SELECT hex(fullkey) FROM json_each(jsonb_object('a'||char(9)||'b',1));
+}
+expect {
+    242E22615C746222
+}
+
+test json_each_fullkey_single_quoted_raw_tab {
+    SELECT hex(fullkey) FROM json_each('{'||char(39)||'a'||char(9)||'b'||char(39)||':1}');
+}
+expect {
+    242E2261096222
+}
+
+test json_each_fullkey_single_quoted_raw_tab_and_double_quote {
+    SELECT hex(fullkey) FROM json_each('{'||char(39)||'a'||char(9)||'"b'||char(39)||':1}');
+}
+expect {
+    242E226109226222
+}
+
+# A key that jsonb_set adds from a quoted path label is stored as TEXTRAW,
+# and its fullkey copies those bytes too.
+test json_each_fullkey_set_key_raw_tab {
+    SELECT hex(fullkey) FROM json_each(jsonb_set('{}','$."a'||char(9)||'"',1));
+}
+expect {
+    242E22610922
+}
+
+test json_each_fullkey_set_key_raw_double_quote {
+    SELECT hex(fullkey) FROM json_each(jsonb_set('{}','$.a"b',1));
+}
+expect {
+    242E2261226222
+}

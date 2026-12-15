@@ -126,33 +126,80 @@ fn push_text_with_escapes(
     first_escape: usize,
     escape_quote_and_backslash: bool,
 ) {
-    let mut pos = 0;
-    let mut len = first_escape;
-    loop {
-        string.push_str(&text[pos..pos + len]);
-        pos += len;
-        let Some(&b) = text.as_bytes().get(pos) else {
-            return;
-        };
-        pos += 1;
-        match b {
-            b'"' => string.push_str("\\\""),
-            b'\\' => string.push_str("\\\\"),
-            0x08 => string.push_str("\\b"),
-            0x0C => string.push_str("\\f"),
-            b'\n' => string.push_str("\\n"),
-            b'\r' => string.push_str("\\r"),
-            b'\t' => string.push_str("\\t"),
-            c => {
-                let _ = write!(string, "\\u{c:04x}");
+    // SAFETY: the helper writes only slices of `text` and ASCII escapes, so
+    // the string stays valid UTF-8.
+    append_escaped_bytes(
+        unsafe { string.as_mut_vec() },
+        text,
+        scanned,
+        first_escape,
+        escape_quote_and_backslash,
+    );
+}
+
+/// Appends the escaped form of `text` to `out`, starting from the byte to
+/// escape at `first_escape`: segments of `text` as they are, with the bytes
+/// to escape replaced by their JSON escapes. This is the one escape table
+/// for JSON string output, used for JSON text and for JSONB payloads alike.
+/// The macro defines the function for the allocator type each cfg builds.
+macro_rules! append_escaped_bytes {
+    ($out:ident, $text:ident, $scanned:ident, $first_escape:ident, $escape_quote_and_backslash:ident) => {{
+        const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut pos = 0;
+        let mut len = $first_escape;
+        loop {
+            $out.extend_from_slice(&$text.as_bytes()[pos..pos + len]);
+            pos += len;
+            let Some(&b) = $text.as_bytes().get(pos) else {
+                break;
+            };
+            pos += 1;
+            match b {
+                b'"' => $out.extend_from_slice(b"\\\""),
+                b'\\' => $out.extend_from_slice(b"\\\\"),
+                0x08 => $out.extend_from_slice(b"\\b"),
+                0x0C => $out.extend_from_slice(b"\\f"),
+                b'\n' => $out.extend_from_slice(b"\\n"),
+                b'\r' => $out.extend_from_slice(b"\\r"),
+                b'\t' => $out.extend_from_slice(b"\\t"),
+                c => {
+                    // A control character without a short escape: \u00XX.
+                    $out.extend_from_slice(b"\\u00");
+                    $out.push(HEX_DIGITS[(c >> 4) as usize]);
+                    $out.push(HEX_DIGITS[(c & 0xF) as usize]);
+                }
             }
+            len = escape_free_len(
+                &$scanned[pos..],
+                $text.len() - pos,
+                $escape_quote_and_backslash,
+            );
         }
-        len = escape_free_len(
-            &scanned[pos..],
-            text.len() - pos,
-            escape_quote_and_backslash,
-        );
-    }
+    }};
+}
+
+#[cfg(not(nightly))]
+#[inline(never)]
+fn append_escaped_bytes(
+    out: &mut Vec<u8>,
+    text: &str,
+    scanned: &[u8],
+    first_escape: usize,
+    escape_quote_and_backslash: bool,
+) {
+    append_escaped_bytes!(out, text, scanned, first_escape, escape_quote_and_backslash)
+}
+
+#[cfg(nightly)]
+#[inline(never)]
+fn append_escaped_bytes<A: crate::alloc::ApiAllocator>(
+    out: &mut std::vec::Vec<u8, A>,
+    text: &str,
+    scanned: &[u8],
+    first_escape: usize,
+    escape_quote_and_backslash: bool,
+) {
+    append_escaped_bytes!(out, text, scanned, first_escape, escape_quote_and_backslash)
 }
 
 /// The offset of the first of the first `limit` bytes of `rest` that `table`
@@ -2732,12 +2779,20 @@ impl Jsonb {
     /// Makes the JSONB string element for `text` used as a JSON string.
     ///
     /// The result is the element that the parser makes for `text` with each
-    /// `\` and `"` escaped and with quotes around it, without that text: the
-    /// payload is the escaped text, and the element is TEXT5 when `text` has a
-    /// control character, TEXTJ when it has an escape, and TEXT otherwise.
+    /// `\`, `"` and control character escaped and with quotes around it,
+    /// without that text: the payload is the escaped text, and the element
+    /// is TEXTJ when `text` has an escape, and TEXT otherwise.
     pub fn from_string_literal(text: &str) -> PResult<Self> {
         let mut jsonb = Self::empty();
         append_string_literal(&mut jsonb.data, text)?;
+        Ok(jsonb)
+    }
+
+    /// Makes the TEXTRAW JSONB string element for `text`: the payload is
+    /// the text as it is. SQLite stores a `jsonb_set` value this way.
+    pub(super) fn from_string_raw(text: &str) -> PResult<Self> {
+        let mut jsonb = Self::empty();
+        append_string_raw(&mut jsonb.data, text)?;
         Ok(jsonb)
     }
 
@@ -3734,33 +3789,48 @@ pub(crate) fn append_string_literal(
     text: &str,
 ) -> std::result::Result<(), TryReserveError> {
     let bytes = text.as_bytes();
-    let mut element_type = ElementType::TEXT;
-    let mut escapes = 0;
+    // The payload escapes `\`, `"` and the control characters, as SQLite
+    // writes a constructed string: TEXTJ when anything is escaped, TEXT
+    // otherwise. Never TEXT5: the payload holds no JSON5 syntax.
+    let mut payload_size = bytes.len();
     for &byte in bytes {
-        if byte == b'\\' || byte == b'"' {
-            escapes += 1;
-            if element_type == ElementType::TEXT {
-                element_type = ElementType::TEXTJ;
-            }
-        } else if byte <= 0x1F {
-            element_type = ElementType::TEXT5;
-        }
+        payload_size += match byte {
+            b'\\' | b'"' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D => 1,
+            0..=0x1F => 5,
+            _ => 0,
+        };
     }
-    let payload_size = bytes.len() + escapes;
+    let element_type = if payload_size == bytes.len() {
+        ElementType::TEXT
+    } else {
+        ElementType::TEXTJ
+    };
     let header = JsonbHeader::new(element_type, payload_size).into_bytes();
     let header = header.as_bytes();
     data.try_reserve(header.len() + payload_size)?;
     data.extend_from_slice(header);
-    if escapes == 0 {
+    if payload_size == bytes.len() {
         data.extend_from_slice(bytes);
     } else {
-        for &byte in bytes {
-            if byte == b'\\' || byte == b'"' {
-                data.push(b'\\');
-            }
-            data.push(byte);
-        }
+        let first_escape = escape_free_len(bytes, bytes.len(), true);
+        append_escaped_bytes(data, text, bytes, first_escape, true);
     }
+    Ok(())
+}
+
+/// Appends to `data` the TEXTRAW JSONB string element for `text`: the
+/// header for [ElementType::TEXTRAW] and the bytes of `text` as they are.
+#[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
+pub(super) fn append_string_raw(
+    data: &mut ValueBlob,
+    text: &str,
+) -> std::result::Result<(), TryReserveError> {
+    let bytes = text.as_bytes();
+    let header = JsonbHeader::new(ElementType::TEXTRAW, bytes.len()).into_bytes();
+    let header = header.as_bytes();
+    data.try_reserve(header.len() + bytes.len())?;
+    data.extend_from_slice(header);
+    data.extend_from_slice(bytes);
     Ok(())
 }
 
@@ -5392,7 +5462,23 @@ mod tests {
 
     /// The element that the parser makes for `text` quoted as a JSON string.
     fn parse_string_literal(text: &str) -> Jsonb {
-        let quoted = format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+        let mut quoted = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' | '\\' => {
+                    quoted.push('\\');
+                    quoted.push(c);
+                }
+                '\u{8}' => quoted.push_str("\\b"),
+                '\t' => quoted.push_str("\\t"),
+                '\n' => quoted.push_str("\\n"),
+                '\u{c}' => quoted.push_str("\\f"),
+                '\r' => quoted.push_str("\\r"),
+                c if c <= '\u{1f}' => quoted.push_str(&format!("\\u{:04x}", c as u32)),
+                c => quoted.push(c),
+            }
+        }
+        quoted.push('"');
         Jsonb::from_str(&quoted).unwrap()
     }
 

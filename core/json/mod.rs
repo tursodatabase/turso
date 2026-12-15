@@ -210,6 +210,9 @@ pub fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> crate::Re
                     sqlite_text_prefix(str)
                 };
                 Jsonb::from_str_with_mode(str, strict)
+            } else if matches!(strict, Conv::SetValue) {
+                // A json_set value is stored as TEXTRAW, as SQLite does.
+                Jsonb::from_string_raw(text.as_str())
             } else {
                 // Handle as a string literal otherwise
                 Jsonb::from_string_literal(text.as_str())
@@ -256,7 +259,11 @@ pub(crate) fn append_dbtype_as_jsonb(
             if matches!(strict, Conv::ToString)
                 || (text.subtype != TextSubtype::Json && !matches!(strict, Conv::Strict)) =>
         {
-            jsonb::append_string_literal(data, text.as_str())?;
+            if matches!(strict, Conv::SetValue) {
+                jsonb::append_string_raw(data, text.as_str())?;
+            } else {
+                jsonb::append_string_literal(data, text.as_str())?;
+            }
         }
         ValueRef::Numeric(Numeric::Integer(int)) if !matches!(strict, Conv::ToString) => {
             jsonb::append_i64(data, int)?;
@@ -266,7 +273,19 @@ pub(crate) fn append_dbtype_as_jsonb(
                 .map_err(malformed_json_error)?;
         }
         _ => {
-            let json = convert_ref_dbtype_to_jsonb(val, strict)?.data();
+            let json = convert_ref_dbtype_to_jsonb(val, strict)?;
+            // SQLite turns a JSONB argument into JSON text and parses it
+            // again when it appends it to a constructed array or object,
+            // so a TEXTRAW or TEXT5 string element takes the type the
+            // parser chooses for its JSON text instead of keeping its
+            // stored bytes.
+            let json = if matches!(val, ValueRef::Blob(_)) {
+                let text = json.to_string()?;
+                Jsonb::from_str(&text).map_err(malformed_json_error)?
+            } else {
+                json
+            };
+            let json = json.data();
             data.try_reserve(json.len())?;
             data.extend_from_slice(&json);
         }
