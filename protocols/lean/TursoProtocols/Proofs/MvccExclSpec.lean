@@ -37,14 +37,14 @@ inductive Pc where
   | removed
   deriving DecidableEq
 
-/-- One transaction. `exclPrep` is ghost: it is true when the transaction held
+/-- One transaction. `heldExclusiveAtPrepare` is ghost: it is true when the transaction held
 `exclusive_tx` at the check of its commit prepare. -/
 structure Tx where
   pc : Pc := .notStarted
   st : mvcc_exclusive.TransactionState := .Active
   begin : U64 := 0#u64
   ws : Bool := false
-  exclPrep : Bool := false
+  heldExclusiveAtPrepare : Bool := false
 
 /-- The system. `clock` is the next timestamp of `MvccClock`. `lock` is the
 transaction that holds the clock lock across steps. `excl` is `exclusive_tx`,
@@ -61,11 +61,11 @@ def init : Sys :=
   ⟨0#u64, none, mvcc_exclusive.NO_EXCLUSIVE_TX, 0#u64, fun _ => {}⟩
 
 /-- The transaction is in the map `txs`. -/
-def Sys.live (s : Sys) (y : U64) : Prop :=
+def Sys.inMap (s : Sys) (y : U64) : Prop :=
   (s.tx y).pc ≠ .notStarted ∧ (s.tx y).pc ≠ .removed
 
-instance (s : Sys) (y : U64) : Decidable (s.live y) := by
-  unfold Sys.live; infer_instance
+instance (s : Sys) (y : U64) : Decidable (s.inMap y) := by
+  unfold Sys.inMap; infer_instance
 
 /-- `s` where the transaction `x` is `t`. -/
 def Sys.set (s : Sys) (x : U64) (t : Tx) : Sys :=
@@ -106,7 +106,7 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
       mvcc_exclusive.blocks_acquire x (some (s.tx x).begin) y (s.tx y).st = ok b →
       mvcc_exclusive.release s.excl x = ok r →
       Step txIds s
-        (if s.live y ∧ b = true then
+        (if s.inMap y ∧ b = true then
           { s.set x { s.tx x with pc := .active } with excl := r.getD s.excl }
         else s.set x { s.tx x with pc := .acqScan (rest.erase y) })
   /-- The check of `last_committed_tx_ts` after the scan. -/
@@ -131,7 +131,7 @@ inductive Step (txIds : List U64) : Sys → Sys → Prop where
       s.lock = none → s.clock.val + 1 = next.val →
       mvcc_exclusive.commit_conflict s.excl x = ok c →
       Step txIds s
-        { s.set x { s.tx x with pc := .prepared c s.clock, exclPrep := decide (s.excl = x) }
+        { s.set x { s.tx x with pc := .prepared c s.clock, heldExclusiveAtPrepare := decide (s.excl = x) }
           with clock := next, lock := some x }
   /-- The end of the closure of the commit prepare stores the state that
   `prepare_state` gives. When it gives no state, the commit fails and the

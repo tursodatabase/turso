@@ -14,7 +14,7 @@ property exclusive_serial (txIds : List U64) (s : Sys) (x y ex ey : U64)
   requires
     Reach txIds s
     x ≠ y
-    s.exclPrep x = true
+    s.heldExclusiveAtPrepare x = true
     (s.tx x).state = .Committed ex
     (s.tx y).state = .Committed ey
     (s.tx y).has_writes = true
@@ -25,7 +25,7 @@ property exclusive_serial (txIds : List U64) (s : Sys) (x y ex ey : U64)
 `exclusive_tx` and commits, and then 2 writes and commits. -/
 property nonvacuous_exclusive
   ensures
-    ∃ s, Reach [1#u64, 2#u64] s ∧ s.exclPrep 1#u64 = true ∧
+    ∃ s, Reach [1#u64, 2#u64] s ∧ s.heldExclusiveAtPrepare 1#u64 = true ∧
       (∃ c, (s.tx 1#u64).state = .Committed c) ∧
       (∃ c, (s.tx 2#u64).state = .Committed c) ∧ (s.tx 2#u64).has_writes = true
 

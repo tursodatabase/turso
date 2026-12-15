@@ -11,7 +11,7 @@ phase, and the next shared state. This file gives only what is outside of
 - the scheduler: each transaction of `txIds` can do its next event at each point;
 - the map `txs`: the scan of the acquire reads the state of each entry one
   time, or nothing when the transaction is not in the map;
-- the ghost `exclPrep`, which the property `exclusive_serial` needs.
+- the ghost `heldExclusiveAtPrepare`, which the property `exclusive_serial` needs.
 
 The clock lock is explicit. `get_timestamp` (core/mvcc/clock.rs:101-107) holds
 it while its closure runs. A commit checks `exclusive_tx` and stores
@@ -29,15 +29,19 @@ open Aeneas Aeneas.Std Result turso_protocols
 
 deriving instance DecidableEq for mvcc_exclusive.Phase
 
-/-- The system. `sh` is the shared state and `tx y` is the transaction `y`.
-`rest y` is ghost: the entries of the map that the scan of `y` did not read
-yet. `exclPrep y` is ghost: it is true when `y` held `exclusive_tx` at the
-check of its commit prepare. -/
+/-- The system: the shared state, the transactions and two ghost fields that
+only the model and the properties use. -/
 structure Sys where
-  sh : mvcc_exclusive.Shared
+  /-- The shared state of MVCC, as `mvcc_exclusive::Shared` gives it. -/
+  shared : mvcc_exclusive.Shared
+  /-- `tx txId` is the state of the transaction `txId`. -/
   tx : U64 → mvcc_exclusive.Tx
-  rest : U64 → List U64
-  exclPrep : U64 → Bool
+  /-- Ghost. `unscanned txId` holds the entries of the transaction map that the
+  acquire scan of `txId` did not read yet. -/
+  unscanned : U64 → List U64
+  /-- Ghost. `heldExclusiveAtPrepare txId` is true when `txId` held
+  `exclusive_tx` at the check of its commit prepare. -/
+  heldExclusiveAtPrepare : U64 → Bool
 
 /-- The start: no transaction began. -/
 def init : Sys :=
@@ -45,39 +49,40 @@ def init : Sys :=
     fun _ => false⟩
 
 /-- The transaction `y` is in the map `txs`. -/
-def Sys.live (s : Sys) (y : U64) : Prop :=
+def Sys.inMap (s : Sys) (y : U64) : Prop :=
   (s.tx y).phase ≠ .NotStarted ∧ (s.tx y).phase ≠ .Removed
 
-instance (s : Sys) (y : U64) : Decidable (s.live y) := by
-  unfold Sys.live; infer_instance
+instance (s : Sys) (y : U64) : Decidable (s.inMap y) := by
+  unfold Sys.inMap; infer_instance
 
 /-- What the scan reads in the map for the entry `y`. -/
-def Sys.observe (s : Sys) (y : U64) : Option mvcc_exclusive.TransactionState :=
-  if s.live y then some (s.tx y).state else none
+def Sys.mapEntry (s : Sys) (y : U64) : Option mvcc_exclusive.TransactionState :=
+  if s.inMap y then some (s.tx y).state else none
 
-/-- The event `ev` of `x` reads the map correctly: the scan reads each entry
-one time, and it ends when it read all the entries. -/
-def Sys.allows (s : Sys) (x : U64) : mvcc_exclusive.Event → Prop
-  | .ScanEntry y o => y ∈ s.rest x ∧ o = s.observe y
-  | .ScanDone => s.rest x = []
+/-- The event `ev` of the transaction `txId` agrees with the map: the scan
+reads each entry one time and sees its real value, and it ends only when it
+read all the entries. -/
+def Sys.scanAgreesWithMap (s : Sys) (txId : U64) : mvcc_exclusive.Event → Prop
+  | .ScanEntry entry seen => entry ∈ s.unscanned txId ∧ seen = s.mapEntry entry
+  | .ScanDone => s.unscanned txId = []
   | _ => True
 
-/-- `s` after the event `ev` of `x`, which gives the shared state `sh` and the
-transaction `t`. The CAS of the acquire starts a scan of all of `txIds`. -/
-def Sys.after (s : Sys) (txIds : List U64) (x : U64) (ev : mvcc_exclusive.Event)
-    (sh : mvcc_exclusive.Shared) (t : mvcc_exclusive.Tx) : Sys where
-  sh := sh
-  tx := Function.update s.tx x t
-  rest := match ev with
-    | .Acquire => Function.update s.rest x txIds
-    | .ScanEntry y _ => Function.update s.rest x ((s.rest x).erase y)
-    | _ => s.rest
-  exclPrep := match ev with
-    | .Begin => Function.update s.exclPrep x false
-    | .PrepareCheck => Function.update s.exclPrep x (decide (s.sh.exclusive_tx = x))
-    | _ => s.exclPrep
+/-- `s` after the event `ev` of `txId`, when `step` gives the shared state
+`newShared` and the transaction `newTx`. The CAS of the acquire starts a scan of all of `txIds`. -/
+def Sys.after (s : Sys) (txIds : List U64) (txId : U64) (ev : mvcc_exclusive.Event)
+    (newShared : mvcc_exclusive.Shared) (newTx : mvcc_exclusive.Tx) : Sys where
+  shared := newShared
+  tx := Function.update s.tx txId newTx
+  unscanned := match ev with
+    | .Acquire => Function.update s.unscanned txId txIds
+    | .ScanEntry entry _ => Function.update s.unscanned txId ((s.unscanned txId).erase entry)
+    | _ => s.unscanned
+  heldExclusiveAtPrepare := match ev with
+    | .Begin => Function.update s.heldExclusiveAtPrepare txId false
+    | .PrepareCheck => Function.update s.heldExclusiveAtPrepare txId (decide (s.shared.exclusive_tx = txId))
+    | _ => s.heldExclusiveAtPrepare
 
-/-- One step of the transaction `x`. -/
+/-- One step of the transaction `txId`. -/
 @[rust "core/mvcc/database/mod.rs:5027 tx_ids"
   "core/mvcc/clock.rs:101-107 get_timestamp"
   "core/mvcc/database/mod.rs:6982 begin_ts"
@@ -104,12 +109,12 @@ def Sys.after (s : Sys) (txIds : List U64) (x : U64) (ev : mvcc_exclusive.Event)
   "core/mvcc/database/mod.rs:7443-7445 release_exclusive_tx"
   "core/mvcc/database/mod.rs:7216-7217 remove_tx"]
 inductive Step (txIds : List U64) : Sys → Sys → Prop where
-  /-- `step` accepts the event `ev` of `x`. -/
-  | step (s : Sys) (x : U64) (ev : mvcc_exclusive.Event) (sh : mvcc_exclusive.Shared)
-      (t : mvcc_exclusive.Tx) :
-      x ∈ txIds → s.allows x ev →
-      mvcc_exclusive.step s.sh x (s.tx x) ev = ok (some (sh, t)) →
-      Step txIds s (s.after txIds x ev sh t)
+  /-- `step` accepts the event `ev` of `txId`. -/
+  | step (s : Sys) (txId : U64) (ev : mvcc_exclusive.Event) (newShared : mvcc_exclusive.Shared)
+      (newTx : mvcc_exclusive.Tx) :
+      txId ∈ txIds → s.scanAgreesWithMap txId ev →
+      mvcc_exclusive.step s.shared txId (s.tx txId) ev = ok (some (newShared, newTx)) →
+      Step txIds s (s.after txIds txId ev newShared newTx)
 
 /-- The states that the steps reach from `init`. -/
 inductive Reach (txIds : List U64) : Sys → Prop where

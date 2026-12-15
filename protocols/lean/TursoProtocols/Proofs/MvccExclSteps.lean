@@ -49,16 +49,16 @@ theorem inv_drop {txIds : List U64} {s : Sys} {x : U64} (h : Inv txIds s)
 theorem inv_scanKeep {txIds : List U64} {s : Sys} {x y : U64} {rest : List U64} {b : Bool}
     (h : Inv txIds s) (hpc : (s.tx x).pc = .acqScan rest)
     (hb : mvcc_exclusive.blocks_acquire x (some (s.tx x).begin) y (s.tx y).st = ok b)
-    (hnb : ¬(s.live y ∧ b = true)) :
+    (hnb : ¬(s.inMap y ∧ b = true)) :
     Inv txIds (s.set x { s.tx x with pc := .acqScan (rest.erase y) }) := by
-  have hy : y ≠ x → s.live y →
+  have hy : y ≠ x → s.inMap y →
       (∀ t, (s.tx y).st ≠ .Preparing t) ∧
         (∀ e, (s.tx y).st = .Committed e → e.val ≤ (s.tx x).begin.val) := by
     intro hyx hl
     have : b = false := by cases b <;> simp_all
     subst this
     exact blocks_false hb hyx
-  simp only [Sys.live] at hy
+  simp only [Sys.inMap] at hy
   cases h
   inv_tac
 
@@ -72,7 +72,7 @@ theorem inv_prepCheck {txIds : List U64} {s : Sys} {x next : U64} {c : Bool} (h 
     (hpc : (s.tx x).pc = .active ∨ (s.tx x).pc = .holding) (hl : s.lock = none)
     (hn : s.clock.val + 1 = next.val)
     (hc : c = true ↔ s.excl ≠ x ∧ s.excl ≠ NX) :
-    Inv txIds { s.set x { s.tx x with pc := .prepared c s.clock, exclPrep := decide (s.excl = x) }
+    Inv txIds { s.set x { s.tx x with pc := .prepared c s.clock, heldExclusiveAtPrepare := decide (s.excl = x) }
       with clock := next, lock := some x } := by
   cases h
   inv_tac

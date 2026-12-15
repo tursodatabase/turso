@@ -96,7 +96,7 @@ structure Inv (txIds : List U64) (s : Sys) : Prop where
     (s.tx x).begin.val < ts.val
   holderScan : ∀ z r, (s.tx z).pc = .acqScan r → s.excl = z
   holderHold : ∀ z, (s.tx z).pc = .holding → s.excl = z
-  exclPrepHolder : ∀ z c ts, (s.tx z).exclPrep = true → (s.tx z).pc = .prepared c ts →
+  exclPrepHolder : ∀ z c ts, (s.tx z).heldExclusiveAtPrepare = true → (s.tx z).pc = .prepared c ts →
     s.excl = z
   exclPc : ∀ z, s.excl = z → z ≠ mvcc_exclusive.NO_EXCLUSIVE_TX →
     (s.tx z).pc ≠ .notStarted ∧ (s.tx z).pc ≠ .active
@@ -105,11 +105,11 @@ structure Inv (txIds : List U64) (s : Sys) : Prop where
     y ∈ rest ∨ t.val < (s.tx x).begin.val ∨ (s.tx x).begin.val < s.lastCommitted.val
   heldHold : ∀ x, (s.tx x).pc = .holding →
     ∀ y t, y ≠ x → (s.tx y).ws = true → prepd (s.tx y).st t → t.val < (s.tx x).begin.val
-  heldPrep : ∀ x c ts, (s.tx x).pc = .prepared c ts → (s.tx x).exclPrep = true →
+  heldPrep : ∀ x c ts, (s.tx x).pc = .prepared c ts → (s.tx x).heldExclusiveAtPrepare = true →
     ∀ y t, y ≠ x → (s.tx y).ws = true → prepd (s.tx y).st t → t.val < (s.tx x).begin.val
   preparedAfter : ∀ y c ts x ex, (s.tx y).pc = .prepared c ts → prepd (s.tx x).st ex →
     ex.val < ts.val
-  serial : ∀ x y ex t, x ≠ y → (s.tx x).exclPrep = true → prepd (s.tx x).st ex →
+  serial : ∀ x y ex t, x ≠ y → (s.tx x).heldExclusiveAtPrepare = true → prepd (s.tx x).st ex →
     (s.tx y).ws = true → prepd (s.tx y).st t →
     t.val < (s.tx x).begin.val ∨ ex.val < t.val
 
