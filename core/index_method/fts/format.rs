@@ -318,17 +318,43 @@ impl SegmentDescriptor {
 /// one. The code builds it once per segment load and caches it with the
 /// segment bytes, because a segment never changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SegmentIdentities {
-    by_position: Vec<DocumentIdentity>,
-    /// Positions sorted by their identity, for binary search. Empty when
-    /// `by_position` is sorted, because a binary search of `by_position` then
-    /// gives the position. The identities of a segment from one build are
-    /// sorted: the build gives consecutive identities to its documents.
-    positions_by_identity: Vec<u32>,
+pub(super) enum SegmentIdentities {
+    /// The identities of a segment from one build, which gives consecutive
+    /// identities to its documents: position `p` has the identity
+    /// `first.plus(p)`, for each of the `len` positions.
+    Consecutive { first: DocumentIdentity, len: u32 },
+    /// Any other identities, such as those of a merged segment.
+    Listed {
+        by_position: Vec<DocumentIdentity>,
+        /// Positions sorted by their identity, for binary search. Empty when
+        /// `by_position` is sorted, because a binary search of `by_position`
+        /// then gives the position.
+        positions_by_identity: Vec<u32>,
+    },
 }
 
 impl SegmentIdentities {
+    /// The identities of the positions of `by_position`. Consecutive
+    /// identities keep only the first one.
     pub fn new(by_position: Vec<DocumentIdentity>) -> Self {
+        if let Some(&first) = by_position.first() {
+            let consecutive = by_position
+                .iter()
+                .zip(0u32..)
+                .all(|(identity, position)| *identity == first.plus(position));
+            if consecutive {
+                return Self::Consecutive {
+                    first,
+                    len: by_position.len() as u32,
+                };
+            }
+        }
+        Self::listed(by_position)
+    }
+
+    /// The identities of the positions of `by_position` as a list, for a
+    /// caller that knows that they are not consecutive.
+    pub(super) fn listed(by_position: Vec<DocumentIdentity>) -> Self {
         let positions_by_identity = if by_position.is_sorted() {
             Vec::new()
         } else {
@@ -336,53 +362,75 @@ impl SegmentIdentities {
             positions.sort_unstable_by_key(|position| by_position[*position as usize]);
             positions
         };
-        Self {
+        Self::Listed {
             by_position,
             positions_by_identity,
         }
     }
 
-    /// The bytes that the byte cache of the segments counts for the
-    /// identities. It counts a position for each document also when
-    /// `positions_by_identity` is empty, so that the cache keeps the same
-    /// segments and the cost estimate of an FTS scan, which reads this count,
-    /// does not change.
-    pub fn resident_bytes(&self) -> usize {
-        self.by_position.len() * (size_of::<DocumentIdentity>() + size_of::<u32>())
+    /// The number of documents of the segment.
+    fn len(&self) -> u32 {
+        match self {
+            Self::Consecutive { len, .. } => *len,
+            Self::Listed { by_position, .. } => by_position.len() as u32,
+        }
+    }
+
+    /// The size that the byte cache of the segments counts for the
+    /// identities, which is not the memory that they use: an identity and a
+    /// position for each document, also when the identities keep less. Thus
+    /// the cache keeps the same segments, and the cost estimate of an FTS
+    /// scan, which reads this count, does not change.
+    fn counted_bytes(&self) -> usize {
+        self.len() as usize * (size_of::<DocumentIdentity>() + size_of::<u32>())
     }
 
     pub fn identity_of(&self, position: u32) -> Option<DocumentIdentity> {
-        self.by_position.get(position as usize).copied()
+        match self {
+            Self::Consecutive { first, len } => (position < *len).then(|| first.plus(position)),
+            Self::Listed { by_position, .. } => by_position.get(position as usize).copied(),
+        }
     }
 
     pub fn position_of(&self, identity: DocumentIdentity) -> Option<u32> {
-        if self.positions_by_identity.is_empty() {
-            return self
-                .by_position
+        match self {
+            Self::Consecutive { first, len } => {
+                // `plus` wraps, so the offset of an identity of the segment
+                // also wraps.
+                let offset = identity.raw().wrapping_sub(first.raw());
+                (offset < u128::from(*len)).then_some(offset as u32)
+            }
+            Self::Listed {
+                by_position,
+                positions_by_identity,
+            } if positions_by_identity.is_empty() => by_position
                 .binary_search(&identity)
                 .ok()
-                .map(|position| position as u32);
+                .map(|position| position as u32),
+            Self::Listed {
+                by_position,
+                positions_by_identity,
+            } => positions_by_identity
+                .binary_search_by_key(&identity, |position| by_position[*position as usize])
+                .ok()
+                .map(|index| positions_by_identity[index]),
         }
-        self.positions_by_identity
-            .binary_search_by_key(&identity, |position| self.by_position[*position as usize])
-            .ok()
-            .map(|index| self.positions_by_identity[index])
     }
 
     /// The positions of every document whose identity is in `tombstones`.
     /// Walks whichever side is smaller: the tombstone set or the segment.
     pub fn tombstoned_positions(&self, tombstones: &HashSet<DocumentIdentity>) -> BTreeSet<u32> {
-        if tombstones.len() < self.by_position.len() {
+        if tombstones.len() < self.len() as usize {
             tombstones
                 .iter()
                 .filter_map(|identity| self.position_of(*identity))
                 .collect()
         } else {
-            self.by_position
-                .iter()
-                .enumerate()
-                .filter(|(_, identity)| tombstones.contains(identity))
-                .map(|(position, _)| position as u32)
+            (0..self.len())
+                .filter(|position| {
+                    self.identity_of(*position)
+                        .is_some_and(|identity| tombstones.contains(&identity))
+                })
                 .collect()
         }
     }
@@ -402,7 +450,7 @@ pub(super) struct SegmentData {
 impl SegmentData {
     pub fn new(files: HashMap<String, FileBytes>, identities: SegmentIdentities) -> Self {
         let total_bytes =
-            files.values().map(|data| data.capacity()).sum::<usize>() + identities.resident_bytes();
+            files.values().map(|data| data.capacity()).sum::<usize>() + identities.counted_bytes();
         Self {
             files,
             identities,
@@ -740,28 +788,64 @@ mod tests {
                 BTreeSet::from([0])
             );
         }
-        assert_eq!(identities.resident_bytes(), 40);
+        assert_eq!(identities.counted_bytes(), 40);
+    }
+
+    #[test]
+    fn consecutive_identities_keep_only_the_first_one() {
+        // A carry into the high 64 bits, and a wrap at the largest identity.
+        for first in [u128::from(u64::MAX) - 1, u128::MAX - 1] {
+            let first = DocumentIdentity::new(first);
+            let identities =
+                SegmentIdentities::new((0..4).map(|position| first.plus(position)).collect());
+            assert_eq!(identities, SegmentIdentities::Consecutive { first, len: 4 });
+            assert_eq!(identities.counted_bytes(), 80);
+            for position in 0..4 {
+                assert_eq!(identities.identity_of(position), Some(first.plus(position)));
+                assert_eq!(identities.position_of(first.plus(position)), Some(position));
+            }
+            assert_eq!(identities.identity_of(4), None);
+            assert_eq!(identities.position_of(first.plus(4)), None);
+            assert_eq!(identities.position_of(first.plus(u32::MAX)), None);
+            assert_eq!(identities.position_of(DocumentIdentity::new(7)), None);
+
+            let few = HashSet::from_iter([first.plus(1), first.plus(3), DocumentIdentity::new(7)]);
+            assert_eq!(
+                identities.tombstoned_positions(&few),
+                BTreeSet::from([1, 3])
+            );
+            let many = HashSet::from_iter((0..6).map(|position| first.plus(position)));
+            assert_eq!(
+                identities.tombstoned_positions(&many),
+                BTreeSet::from([0, 1, 2, 3])
+            );
+        }
     }
 
     #[test]
     fn sorted_identities_map_both_ways_without_a_position_list() {
-        // The identities of one build cross a carry into the high 64 bits.
-        let base = DocumentIdentity::new(u128::from(u64::MAX) - 1);
-        let identities =
-            SegmentIdentities::new((0..4).map(|position| base.plus(position)).collect());
-        for position in 0..4 {
-            assert_eq!(identities.identity_of(position), Some(base.plus(position)));
-            assert_eq!(identities.position_of(base.plus(position)), Some(position));
-        }
-        assert_eq!(identities.position_of(base.plus(4)), None);
-        assert_eq!(identities.position_of(DocumentIdentity::new(7)), None);
+        let identity = DocumentIdentity::new;
+        let identities = SegmentIdentities::new(vec![
+            identity(3),
+            identity(20),
+            identity(500),
+            identity(9_000),
+        ]);
+        assert!(matches!(
+            &identities,
+            SegmentIdentities::Listed { positions_by_identity, .. }
+                if positions_by_identity.is_empty()
+        ));
+        assert_eq!(identities.counted_bytes(), 80);
+        assert_eq!(identities.identity_of(2), Some(identity(500)));
+        assert_eq!(identities.identity_of(4), None);
+        assert_eq!(identities.position_of(identity(3)), Some(0));
+        assert_eq!(identities.position_of(identity(9_000)), Some(3));
+        assert_eq!(identities.position_of(identity(42)), None);
 
-        let tombstones = HashSet::from_iter([base.plus(1), base.plus(3), DocumentIdentity::new(7)]);
-        assert_eq!(
-            identities.tombstoned_positions(&tombstones),
-            BTreeSet::from([1, 3])
-        );
-        let many = HashSet::from_iter((0..6).map(|position| base.plus(position)));
+        let few = HashSet::from_iter([identity(20), identity(42)]);
+        assert_eq!(identities.tombstoned_positions(&few), BTreeSet::from([1]));
+        let many = HashSet::from_iter([3, 20, 500, 9_000, 1, 2].map(identity));
         assert_eq!(
             identities.tombstoned_positions(&many),
             BTreeSet::from([0, 1, 2, 3])

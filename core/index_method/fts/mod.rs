@@ -2392,11 +2392,10 @@ impl FtsCursor {
             .segment_builds
             .fetch_add(1, Ordering::Relaxed);
 
-        let identities = SegmentIdentities::new(
-            (0..max_doc)
-                .map(|position| identity_base.plus(position))
-                .collect(),
-        );
+        let identities = SegmentIdentities::Consecutive {
+            first: identity_base,
+            len: max_doc,
+        };
         let captured = build_dir.captured_files();
         segment_rows_from_files(segment_id, max_doc, captured, identities)
     }
@@ -2891,13 +2890,8 @@ fn read_segment_identities(
             segment_id.uuid_string()
         ))
     })?;
-    // A `collect` into a `Result` cannot reserve the exact number of
-    // documents, so the list grew by doubling.
-    let mut by_position = Vec::new();
-    by_position.try_reserve_exact(max_doc as usize)?;
-    for position in 0..max_doc {
-        let identity = hi
-            .first(position)
+    let identity_at = |position: u32| {
+        hi.first(position)
             .zip(lo.first(position))
             .map(|(hi, lo)| DocumentIdentity::new((u128::from(hi) << 64) | u128::from(lo)))
             .ok_or_else(|| {
@@ -2905,10 +2899,34 @@ fn read_segment_identities(
                     "FTS segment {} document {position} has no identity",
                     segment_id.uuid_string()
                 ))
-            })?;
-        by_position.push(identity);
+            })
+    };
+    // A segment from one build has consecutive identities, which need no
+    // list. Read them without a list, up to the first identity that is not
+    // the next one.
+    if max_doc == 0 {
+        return Ok(SegmentIdentities::new(Vec::new()));
     }
-    Ok(SegmentIdentities::new(by_position))
+    let first = identity_at(0)?;
+    let mut position = 1;
+    while position < max_doc && identity_at(position)? == first.plus(position) {
+        position += 1;
+    }
+    if position == max_doc {
+        return Ok(SegmentIdentities::Consecutive {
+            first,
+            len: max_doc,
+        });
+    }
+    // A `collect` into a `Result` cannot reserve the exact number of
+    // documents, so the list grew by doubling.
+    let mut by_position = Vec::new();
+    by_position.try_reserve_exact(max_doc as usize)?;
+    by_position.extend((0..position).map(|position| first.plus(position)));
+    for position in position..max_doc {
+        by_position.push(identity_at(position)?);
+    }
+    Ok(SegmentIdentities::listed(by_position))
 }
 
 /// Assemble one segment's files from its scanned chunk rows, validating
