@@ -171,11 +171,16 @@ pub(crate) fn sqlite_text_prefix(s: &str) -> &str {
     }
 }
 
-/// The offset of the first NUL byte, a machine word at a time. LIKE and GLOB
-/// ask this of their pattern and their text on every row, and a byte-at-a-time
-/// scan of a short value costs more than the match that follows it.
+/// The offset of the first NUL byte. LIKE and GLOB ask this of their pattern
+/// and their text on every row, and a byte-at-a-time scan of a short value
+/// costs more than the match that follows it, so short values are tested a
+/// machine word at a time. Long values go through `memchr`, which tests
+/// wider vectors at a time.
 #[inline(always)]
 pub(crate) fn first_nul(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() > FIRST_NUL_SHORT_BYTES {
+        return memchr::memchr(0, bytes);
+    }
     const WORD_BYTES: usize = size_of::<usize>();
     const LOW_BITS: usize = usize::from_ne_bytes([0x01; WORD_BYTES]);
     const HIGH_BITS: usize = usize::from_ne_bytes([0x80; WORD_BYTES]);
@@ -1941,6 +1946,10 @@ fn find_text(haystack: &str, needle: &str) -> Option<usize> {
 
 /// The longest text that `find_text` searches byte by byte.
 const SHORT_TEXT_BYTES: usize = 64;
+
+/// The longest value that `first_nul` tests a machine word at a time before
+/// it switches to `memchr`.
+const FIRST_NUL_SHORT_BYTES: usize = 64;
 
 /// `lhs` followed by `rhs`, as a TEXT value.
 #[inline]
@@ -3729,13 +3738,20 @@ mod tests {
 
     #[test]
     fn first_nul_finds_each_position_across_word_boundaries() {
-        let len = 2 * std::mem::size_of::<usize>() + 3;
-        let mut bytes = vec![0x80; len];
-        assert_eq!(super::first_nul(&bytes), None);
-        for index in 0..len {
-            bytes[index] = 0;
-            assert_eq!(super::first_nul(&bytes), Some(index));
-            bytes[index] = 0x80;
+        // Lengths on both sides of the switch from the word loop to memchr.
+        for len in [
+            2 * std::mem::size_of::<usize>() + 3,
+            super::FIRST_NUL_SHORT_BYTES,
+            super::FIRST_NUL_SHORT_BYTES + 1,
+            200,
+        ] {
+            let mut bytes = vec![0x80; len];
+            assert_eq!(super::first_nul(&bytes), None, "len {len}");
+            for index in 0..len {
+                bytes[index] = 0;
+                assert_eq!(super::first_nul(&bytes), Some(index), "len {len}");
+                bytes[index] = 0x80;
+            }
         }
         assert_eq!(super::sqlite_text_prefix("é🙂\0tail"), "é🙂");
     }
