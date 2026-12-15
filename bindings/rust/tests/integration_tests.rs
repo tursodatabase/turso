@@ -2710,6 +2710,85 @@ async fn test_failed_returning_cursor_stays_finished_after_statement_reuse() {
 }
 
 #[tokio::test]
+async fn test_busy_retry_preserves_pending_insert_rowid() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("busy-rowid.db");
+    let db = Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let writer = db.connect().unwrap();
+    let reader = db.connect().unwrap();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)", ())
+        .await
+        .unwrap();
+    writer.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+    writer
+        .execute("INSERT INTO t VALUES (1, 'writer')", ())
+        .await
+        .unwrap();
+
+    let mut stmt = reader
+        .prepare("INSERT INTO t (id, value) VALUES (?1, ?2) RETURNING id")
+        .await
+        .unwrap();
+    let mut rows = stmt.query((2, "reader")).await.unwrap();
+    let error = rows.next().await.unwrap_err();
+    assert!(matches!(error, Error::Busy(_)), "{error:?}");
+    assert_eq!(rows.last_insert_rowid(), None);
+
+    writer.execute("COMMIT", ()).await.unwrap();
+    let row = rows.next().await.unwrap().expect("row after retry");
+    assert_eq!(row.get::<i64>(0).unwrap(), 2);
+    assert!(rows.next().await.unwrap().is_none());
+    assert_eq!(rows.last_insert_rowid(), Some(2));
+
+    writer.execute("DROP TABLE t", ()).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_mvcc_batch_and_returning_report_statement_insert_rowid() {
+    let (db, _dir) = setup_mvcc_db("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)").await;
+    let conn = db.connect().unwrap();
+    let results = conn
+        .batch([
+            "INSERT INTO notes VALUES (0, 'zero')",
+            "INSERT INTO notes VALUES (0, 'updated') ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            "INSERT INTO notes VALUES (2, 'new'), (0, 'mixed') ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING id",
+            "INSERT INTO notes VALUES (3, 'three')",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.last_insert_rowid())
+            .collect::<Vec<_>>(),
+        [Some(0), None, Some(2), Some(3)],
+    );
+
+    let mut stmt = conn
+        .prepare(
+            "INSERT INTO notes VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING body",
+        )
+        .await
+        .unwrap();
+    let mut inserted = stmt.query((4, "four")).await.unwrap();
+    assert!(inserted.next().await.unwrap().is_some());
+    assert_eq!(inserted.last_insert_rowid(), None);
+    assert!(inserted.next().await.unwrap().is_none());
+    assert_eq!(inserted.last_insert_rowid(), Some(4));
+
+    let mut updated = stmt.query((4, "updated")).await.unwrap();
+    assert!(updated.next().await.unwrap().is_some());
+    assert!(updated.next().await.unwrap().is_none());
+    assert_eq!(updated.last_insert_rowid(), None);
+    assert_eq!(inserted.last_insert_rowid(), Some(4));
+    assert_eq!(conn.last_insert_rowid(), 4);
+}
+
+#[tokio::test]
 async fn test_batch_accepts_strings_and_pairs() {
     let conn = memory_connection().await;
     conn.execute("CREATE TABLE t (x INTEGER)", ())

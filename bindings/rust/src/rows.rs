@@ -50,7 +50,9 @@ impl Rows {
 
     /// Return the last row ID inserted by this statement after it completes.
     ///
-    /// Returns `None` before completion or if the statement did not insert a row.
+    /// The statement completes only when [`Rows::next`] returns `Ok(None)`.
+    /// Until then this returns `None`; it also returns `None` if the statement
+    /// fails or did not insert a row.
     pub fn last_insert_rowid(&self) -> Option<i64> {
         self.last_insert_rowid
     }
