@@ -470,9 +470,11 @@ fn failed_wal_fsync_in_commit_panics(schema: &str) {
         let Err(panic) = result else {
             panic!("{schema} {failure:?}: the commit did not panic: it returned {result:?}");
         };
+        // The commit core panics with a literal message, so the payload is a &str and not a String.
         let message = panic
             .downcast_ref::<String>()
             .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
             .unwrap_or_default();
         assert!(
             message.contains("fsync error (data_sync_retry=off)"),
@@ -509,4 +511,48 @@ fn aborted_wal_fsync_in_commit_returns_error_with_data_sync_retry_off() {
 
     conn.execute("INSERT INTO t VALUES (2)").unwrap();
     assert_eq!(query_rows(&conn, "SELECT x FROM t").unwrap(), vec!["2"]);
+}
+
+/// RESTART resets the WAL generation after it copies the frames to the
+/// database file. If the database fsync after the copy fails, the copied pages
+/// are not durable, so the old WAL frames are the only durable copy of the
+/// committed data. The next commit must not write a new WAL generation over
+/// them: a power loss then must keep every `synchronous=FULL` commit.
+#[test]
+fn restart_checkpoint_db_fsync_error_then_commit_survives_power_loss() -> anyhow::Result<()> {
+    let db_path_sim = "restart-db-fsync-error-then-commit.db";
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        db_path_sim,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA synchronous=FULL")?;
+    conn.execute("CREATE TABLE t(x)")?;
+    conn.execute("INSERT INTO t VALUES (1)")?;
+    conn.execute("INSERT INTO t VALUES (2)")?;
+
+    io.fail_next_sync(db_path_sim, SyncFailure::Completion);
+    let checkpoint = conn.execute("PRAGMA wal_checkpoint(RESTART)");
+    assert!(
+        io.has_unsynced_writes(db_path_sim),
+        "the checkpoint must copy frames to the database file before its fsync fails \
+         (checkpoint result: {checkpoint:?})"
+    );
+
+    conn.execute("INSERT INTO t VALUES (3)")?;
+
+    let (_dir, recovered) = io.crash_now_and_recover(db_path_sim)?;
+    let rows = query_rows(&recovered, "SELECT x FROM t ORDER BY x")?;
+    assert_eq!(
+        rows,
+        vec!["1".to_string(), "2".to_string(), "3".to_string()],
+        "synchronous=FULL commits were lost after a failed database fsync \
+         during a RESTART checkpoint"
+    );
+    Ok(())
 }

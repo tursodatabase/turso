@@ -1097,6 +1097,36 @@ impl Workload for ScanSimWriteWorkload {
     }
 }
 
+/// The number of rows of `SCAN_SIM_TABLE` that `HotRowWriteWorkload` writes.
+const HOT_ROW_COUNT: i64 = 4;
+
+/// Update or delete one of a few rows of `SCAN_SIM_TABLE` in a `BEGIN CONCURRENT`
+/// transaction. The other write workloads pick from many rows, so two concurrent
+/// transactions almost never write the same row and the MVCC write-write conflict
+/// checks do not run. With few rows, overlapping transactions often write the same row.
+pub struct HotRowWriteWorkload;
+
+impl Workload for HotRowWriteWorkload {
+    fn generate(&self, ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        if *ctx.fiber_state != FiberState::InConcurrentTx {
+            return None;
+        }
+        let id = rng.random_range(0..HOT_ROW_COUNT);
+        let sql = if rng.random_bool(0.2) {
+            format!("DELETE FROM {SCAN_SIM_TABLE} WHERE id = {id}")
+        } else {
+            let k = rng.random_range(0..SCAN_SIM_MAX_KEY);
+            let v = rng.random_range(0..1000);
+            let u = id + SCAN_SIM_UNIQUE_OFFSET;
+            format!(
+                "INSERT INTO {SCAN_SIM_TABLE} VALUES ({id}, {k}, {v}, {u}) \
+                 ON CONFLICT(id) DO UPDATE SET v = v + 1"
+            )
+        };
+        Some(Operation::Execute { sql })
+    }
+}
+
 /// Compare the rows of `SCAN_SIM_TABLE` that several access paths return, using
 /// [`Operation::CompareScans`].
 pub struct ScanSimCompareWorkload;
