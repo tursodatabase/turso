@@ -11,8 +11,8 @@ use crate::translate::expr::{process_returning_clause, BindScope, QueryBindConte
 use crate::translate::fkeys::{emit_fk_restrict_halt, open_read_table};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
-    DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
-    QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
+    DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, NameSource,
+    Operation, Plan, QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
 };
 use crate::translate::planner::parse_where;
 use crate::translate::stmt_journal::table_has_fks;
@@ -519,7 +519,12 @@ pub fn prepare_delete_plan(
     target.identifier = alias;
     target.has_alias = has_alias;
 
-    let result_columns = process_returning_clause(&mut returning, &mut table_references)?;
+    let result_columns = process_returning_clause(
+        &mut returning,
+        &mut table_references,
+        &non_from_clause_subqueries,
+        resolver,
+    )?;
 
     // Check if there are DELETE triggers. If so, we need to materialize the write set into a RowSet first.
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact
@@ -742,6 +747,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         }],
         where_clause: std::mem::take(&mut plan.where_clause),
         group_by: None,

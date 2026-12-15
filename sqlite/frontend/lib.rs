@@ -17,7 +17,7 @@ use turso_core::dialect::{
     OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
 };
 use turso_core::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
 };
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::{
@@ -51,6 +51,14 @@ impl Dialect for SqliteDialect {
 
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
+    }
+
+    fn foreign_key_comparison_lookup(&self) -> turso_core::dialect::ForeignKeyComparisonLookup {
+        |_, _| turso_core::dialect::ForeignKeyComparison::StoredValues
+    }
+
+    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
+        turso_core::dialect::UnchangedChildKeyCheck::Always
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -214,6 +222,14 @@ impl Dialect for SqliteDialect {
 
     fn returning_uses_table_name(&self) -> bool {
         true
+    }
+
+    fn result_column_name_from_subquery(
+        &self,
+        _expr: &ast::Expr,
+        _first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        None
     }
 
     fn binds_names_at_create(&self) -> bool {
@@ -565,6 +581,7 @@ impl DialectChecks for SqliteDialect {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }
@@ -611,6 +628,27 @@ impl DialectChecks for SqliteDialect {
         _namespace: NamespaceId,
         _table: &str,
         _dependents: &[Dependent],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _index: &Index,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _column_index: usize,
     ) -> Result<()> {
         Ok(())
     }

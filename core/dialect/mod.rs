@@ -188,6 +188,7 @@ impl dyn Dialect {
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
             .foreign_key_order(self.foreign_key_order())
+            .foreign_key_comparison_lookup(self.foreign_key_comparison_lookup())
             .build())
     }
 }
@@ -449,6 +450,25 @@ pub trait Dialect: Send + Sync + 'static {
     /// entry, and without an alias `public.t.a` works.
     fn returning_uses_table_name(&self) -> bool;
 
+    /// The name that a result column without a name takes from a scalar
+    /// subquery in `expr`, the bound expression of the column. None leaves
+    /// the column without a name. `first_column_name` gives the name of the
+    /// first result column of the subquery with an id.
+    ///
+    /// SQLite gives each result column a name in its parser: the text of an
+    /// expression without an alias is its name (sqlite3ExprListSetSpan).
+    /// PostgreSQL names a scalar subquery after the first result column of
+    /// the subquery, which it names after it expands a `*` there. A cast, a
+    /// COLLATE, a subscript and the ELSE of a CASE pass the name of the
+    /// subquery through (parse_target.c, FigureColnameInternal). The
+    /// PostgreSQL translator does not know the columns of a `*`, so it gives
+    /// such a column no name.
+    fn result_column_name_from_subquery(
+        &self,
+        expr: &ast::Expr,
+        first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String>;
+
     /// The rules that say when two names are the same name.
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
@@ -642,6 +662,17 @@ pub trait Dialect: Send + Sync + 'static {
     /// fails. PostgreSQL refuses such a removal earlier, with 55006, because
     /// the table has pending trigger events.
     fn table_removal_runs_foreign_key_actions(&self) -> bool;
+
+    /// How a foreign key compares a value of a child key column with a value
+    /// of the parent key column that it references, when the two columns
+    /// have different types (see [ForeignKeyComparisonLookup]). The schema
+    /// keeps the lookup and calls it when it resolves a foreign key. SQLite
+    /// compares the stored values of every key.
+    fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup;
+
+    /// Which UPDATE checks a child key that it assigns without changing it
+    /// (see [UnchangedChildKeyCheck]).
+    fn unchanged_child_key_check(&self) -> UnchangedChildKeyCheck;
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
@@ -1268,6 +1299,80 @@ pub enum ForeignKeyOrder {
     /// The oldest key comes first, as in PostgreSQL.
     OldestFirst,
 }
+
+/// Which UPDATE of a child row checks the foreign key of the row when the
+/// UPDATE assigns the child key columns, and the new child key is equal to
+/// the old one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnchangedChildKeyCheck {
+    /// Every such UPDATE checks the key, as SQLite does.
+    Always,
+    /// Only an UPDATE of a row that the current transaction inserted checks
+    /// the key, as PostgreSQL does (RI_FKey_fk_upd_check_required). Turso
+    /// does not record which transaction inserted a row, so a check of an
+    /// unchanged key that finds no parent row fails with
+    /// [crate::LimboError::NotSupported].
+    RowsOfThisTransaction,
+}
+
+/// Decides how a foreign key compares a value of a child key column with a
+/// value of the parent key column that it references, from the types of the
+/// two columns. The schema calls it when it resolves a foreign key, for two
+/// columns of STRICT tables whose declared types differ.
+pub type ForeignKeyComparisonLookup =
+    fn(child: &KeyColumnTypes, parent: &KeyColumnTypes) -> ForeignKeyComparison;
+
+/// The types of a key column of a foreign key (see [column_type_refs]).
+#[derive(Debug)]
+pub struct KeyColumnTypes {
+    /// The declared type, which can be a domain.
+    pub declared: TypeRef,
+    /// The type of the values: the declared type without its domains.
+    pub without_domains: TypeRef,
+}
+
+/// How a foreign key compares a value of a child key column with a value of
+/// the parent key column that it references (see
+/// [ForeignKeyComparisonLookup]). The two values compare with the collation
+/// of the parent column, unless the variant says otherwise.
+#[derive(Debug, Clone)]
+pub enum ForeignKeyComparison {
+    /// The stored values compare as they are. Every key of SQLite compares so.
+    StoredValues,
+    /// The two types store equal values differently. A search converts the
+    /// key value to the stored form of the column whose rows it searches,
+    /// so it can seek an index of that column. A search of child rows
+    /// compares with the collation of the child column.
+    Converted(ForeignKeyConversion),
+    /// The child value is cast to the type named `to`, without type
+    /// modifiers, before it compares with a parent value. A search of child
+    /// rows casts the value of each row, so it cannot seek an index of the
+    /// child key.
+    CastChild { to: &'static str },
+}
+
+/// The scalar functions that convert a key value of a foreign key between the
+/// stored forms of the types of its child and parent key columns (see
+/// [ForeignKeyComparison::Converted]). Each function takes one stored value of
+/// one type and gives the stored value of the other type that is equal to it,
+/// or NULL when no value of the other type is equal to it. NULL gives NULL,
+/// because NULL is equal to no value. A function fails when its argument is
+/// not a stored value of its type. A dialect gives the functions themselves,
+/// so SQL cannot call them by name.
+///
+/// Both types must read their stored values unchanged (see
+/// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because an
+/// ON DELETE or ON UPDATE action gets the stored key values as parameters of
+/// these types. An action fails with an error when a type of one of its
+/// parameters does not.
+#[derive(Debug, Clone)]
+pub struct ForeignKeyConversion {
+    /// From the type of the child key column to that of the parent key column.
+    pub to_parent: crate::function::Func,
+    /// From the type of the parent key column to that of the child key column.
+    pub to_child: crate::function::Func,
+}
+
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
 /// constraint that names the dropped column. A `REFERENCES` clause in the
 /// definition of the column always goes away with the column.

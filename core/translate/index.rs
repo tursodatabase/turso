@@ -1328,11 +1328,7 @@ fn resolve_index_column<'a>(
         } => table.get_rowid_alias_column()?,
         _ => return None,
     };
-    let column_name = column
-        .name
-        .as_ref()
-        .expect("column name must exist for indexed column")
-        .clone();
+    let column_name = column.name.clone();
     Some((pos, column_name, column))
 }
 
@@ -1467,6 +1463,13 @@ pub fn translate_drop_index(
                     .to_string(),
             ));
         }
+
+        resolver.with_schema(database_id, |schema| {
+            connection
+                .dialect()
+                .checks()
+                .check_index_removal(connection, schema, namespace.id, idx)
+        })?;
     }
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);

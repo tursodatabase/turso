@@ -393,9 +393,9 @@ struct DiskTempFile {
 #[cfg(not(target_family = "wasm"))]
 struct CreatedTempFile {
     file: Arc<dyn File>,
-    /// Removes the directory when dropped. Declared after `file` so the file
-    /// closes before Windows removes its directory.
-    #[cfg_attr(not(test), allow(dead_code, reason = "held for its Drop side effect"))]
+    path: String,
+    /// Removes the directory when dropped, which `DiskTempFile::drop` does
+    /// after it closes and removes the file.
     dir: tempfile::TempDir,
 }
 
@@ -418,10 +418,29 @@ impl DiskTempFile {
             crate::LimboError::InternalError("temp file path is not valid UTF-8".to_string())
         })?;
         let file = self.io.open_file(path, OpenFlags::Create, false)?;
+        let path = path.to_string();
         Ok(&self
             .created
-            .get_or_init(|| CreatedTempFile { file, dir })
+            .get_or_init(|| CreatedTempFile { file, path, dir })
             .file)
+    }
+}
+
+/// An IO that keeps its files by path, such as `MemoryIO`, frees the data of
+/// a file only on `remove_file`. Without this, each spill of a hash table or
+/// sorter on such an IO keeps its bytes until the IO is dropped.
+#[cfg(not(target_family = "wasm"))]
+impl Drop for DiskTempFile {
+    fn drop(&mut self) {
+        let Some(CreatedTempFile { file, path, dir }) = self.created.take() else {
+            return;
+        };
+        // Close the file first: Windows cannot remove an open file.
+        drop(file);
+        if let Err(e) = self.io.remove_file(&path) {
+            tracing::warn!("failed to remove temp file {path}: {e}");
+        }
+        drop(dir);
     }
 }
 
@@ -492,6 +511,23 @@ mod temp_file_tests {
 
         drop(temp_file);
         assert!(!temp_dir.exists());
+    }
+
+    #[test]
+    fn removes_the_file_from_an_in_memory_io_on_drop() {
+        let io: Arc<dyn IO> = Arc::new(crate::MemoryIO::new());
+        let temp_file = DiskTempFile::new(io.clone());
+        let buffer = Arc::new(Buffer::new(vec![7; 512]));
+        let c = temp_file.pwrite(0, buffer, Completion::new_write(|_| {}));
+        io.wait_for_completion(c.unwrap()).unwrap();
+        let path = temp_file.created.get().unwrap().path.clone();
+        assert!(io.open_file(&path, OpenFlags::None, false).is_ok());
+
+        drop(temp_file);
+        assert!(
+            io.open_file(&path, OpenFlags::None, false).is_err(),
+            "MemoryIO keeps the data of a file until remove_file"
+        );
     }
 }
 

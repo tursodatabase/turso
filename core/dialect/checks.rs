@@ -2,8 +2,8 @@
 
 use super::{CastSource, Dependent, TypeRef};
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, TypeDef};
-use crate::{ast, Result};
+use crate::schema::{BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, TypeDef};
+use crate::{ast, Connection, Result};
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
@@ -63,13 +63,16 @@ pub trait DialectChecks {
     fn check_string_literal_comparison(&self, type_name: &str) -> Result<()>;
 
     /// Fails when the DEFAULT of the column `column_name` cannot be written to
-    /// a column of the type `column_type`. `source` gives the type of the
-    /// DEFAULT.
+    /// a column of the type `column_type`. `cast_target` is the type that the
+    /// DEFAULT is cast to: `column_type`, or the type it is based on when it
+    /// is a domain. An error names `column_type`. `source` gives the type of
+    /// the DEFAULT.
     fn check_column_default(
         &self,
         column_name: &str,
         source: &dyn Fn() -> CastSource,
         column_type: &TypeRef,
+        cast_target: &TypeRef,
     ) -> Result<()>;
 
     /// Refuses a foreign key of a new table whose target cannot be its
@@ -145,5 +148,36 @@ pub trait DialectChecks {
         namespace: NamespaceId,
         table: &str,
         dependents: &[Dependent],
+    ) -> Result<()>;
+
+    /// Refuses `DROP INDEX` of `index` in `namespace` when a foreign key
+    /// needs the index.
+    ///
+    /// PostgreSQL refuses with 2BP01 to drop the index that a foreign key
+    /// depends on (`pg_constraint.conindid`). The PostgreSQL frontend also
+    /// refuses with 0A000 to drop the last index with which Turso can check a
+    /// foreign key. SQLite drops the index, and each later statement that
+    /// checks the foreign key fails with "foreign key mismatch".
+    fn check_index_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        index: &Index,
+    ) -> Result<()>;
+
+    /// Refuses `ALTER TABLE ... DROP COLUMN` of the column at position
+    /// `column_index` of `table` in `namespace` when the parent key of a
+    /// foreign key includes the column.
+    ///
+    /// PostgreSQL refuses it with 2BP01. SQLite does not look at the foreign
+    /// keys that reference the table.
+    fn check_column_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        column_index: usize,
     ) -> Result<()>;
 }

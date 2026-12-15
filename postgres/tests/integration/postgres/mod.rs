@@ -6,6 +6,7 @@ mod cross_schema_foreign_keys;
 mod descriptions;
 mod dialect;
 mod domain;
+mod foreign_key_types;
 mod functions;
 mod gaps;
 mod namespace;

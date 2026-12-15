@@ -16,7 +16,7 @@ use crate::dialect::{
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
 };
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
@@ -42,6 +42,14 @@ impl Dialect for DialectThatCannotParse {
 
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
+    }
+
+    fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
+        |_, _| super::ForeignKeyComparison::StoredValues
+    }
+
+    fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
+        super::UnchangedChildKeyCheck::Always
     }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
@@ -198,6 +206,14 @@ impl Dialect for DialectThatCannotParse {
 
     fn returning_uses_table_name(&self) -> bool {
         true
+    }
+
+    fn result_column_name_from_subquery(
+        &self,
+        _expr: &ast::Expr,
+        _first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        None
     }
 
     fn binds_names_at_create(&self) -> bool {
@@ -555,6 +571,7 @@ impl DialectChecks for DialectThatCannotParse {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }
@@ -597,6 +614,27 @@ impl DialectChecks for DialectThatCannotParse {
         _namespace: NamespaceId,
         _table: &str,
         _dependents: &[Dependent],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _index: &Index,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _column_index: usize,
     ) -> Result<()> {
         Ok(())
     }

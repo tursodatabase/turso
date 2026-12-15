@@ -134,7 +134,10 @@ use crate::ast::{
     SortOrder, TypeOperator,
 };
 use crate::ast::{Cmd, CreateTableBody, Stmt};
-use crate::dialect::{identity_table_sql_marker, ForeignKeyColumnCountCheck, ForeignKeyOrder};
+use crate::dialect::{
+    identity_table_sql_marker, ForeignKeyColumnCountCheck, ForeignKeyComparison,
+    ForeignKeyComparisonLookup, ForeignKeyOrder,
+};
 use crate::storage::btree::{BTreeCursor, CursorTrait};
 use crate::sync::Arc;
 use crate::sync::Mutex;
@@ -209,12 +212,15 @@ use crate::util::quote_identifier as quote_ident;
 
 pub mod alter_table;
 pub mod builtin;
+mod foreign_key_columns;
 pub mod ident;
 mod indexes;
 pub(crate) mod load;
 pub mod type_key;
 pub mod type_registry;
 pub mod view;
+
+pub use foreign_key_columns::{ForeignKeyColumn, ParentKeyColumn};
 
 /// Recursively rewrite `Expr::Id("value")` (case-insensitive) to `Expr::Id(col_name)`.
 pub fn rewrite_value_to_column(expr: &ast::Expr, col_name: &str) -> Box<ast::Expr> {
@@ -1332,6 +1338,10 @@ pub struct Schema {
     /// as the dialect of the database says.
     foreign_key_order: ForeignKeyOrder,
 
+    /// Decides how a foreign key compares the values of two key columns, as
+    /// the dialect of the database says.
+    foreign_key_comparison_lookup: ForeignKeyComparisonLookup,
+
     /// The views met before the names of the namespaces were
     /// loaded, built once they are. A view body names tables by their
     /// namespace, so a view cannot be built until the names are known.
@@ -1442,6 +1452,7 @@ impl SchemaBuilder {
                 namespace_names_loaded: true,
                 last_table_schema_order: 0,
                 foreign_key_order: ForeignKeyOrder::NewestFirst,
+                foreign_key_comparison_lookup: |_, _| ForeignKeyComparison::StoredValues,
                 pending_views: None,
                 dialect_schema: None,
                 enum_ranks: Arc::default(),
@@ -1481,6 +1492,16 @@ impl SchemaBuilder {
     /// The order in which the foreign keys that reference a row apply to it.
     pub(crate) fn foreign_key_order(mut self, order: ForeignKeyOrder) -> Self {
         self.schema.foreign_key_order = order;
+        self
+    }
+
+    /// Sets the lookup that decides how a foreign key compares the values of
+    /// two key columns.
+    pub(crate) fn foreign_key_comparison_lookup(
+        mut self,
+        lookup: ForeignKeyComparisonLookup,
+    ) -> Self {
+        self.schema.foreign_key_comparison_lookup = lookup;
         self
     }
 
@@ -2318,7 +2339,7 @@ impl Schema {
         {
             crate::bail_parse_error!(
                 "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as their ids, not in the order of the enum",
-                column.name.as_deref().unwrap_or_default(),
+                column.name.as_str(),
                 type_key::display_name_of_key(&column.ty_str)
             );
         }
@@ -2326,7 +2347,7 @@ impl Schema {
             return Ok(());
         }
         let brackets = "[]".repeat(column.array_dimensions() as usize);
-        let name = column.name.as_deref().unwrap_or_default();
+        let name = column.name.as_str();
         // A type that cannot be resolved counts as lossy and has no primitive,
         // so the hint falls back to the type's name.
         let primitive = match self.resolve_type_unchecked(&column.ty_str) {
@@ -2533,7 +2554,7 @@ impl Schema {
         if !resolved.is_domain() {
             return Ok((false, checks));
         }
-        let col_name = column.name.as_deref().unwrap_or("").to_string();
+        let col_name = column.name.clone();
         for td in &resolved.chain {
             for (i, dc) in td.domain_checks.iter().enumerate() {
                 let rewritten = rewrite_value_to_column(&dc.check, &col_name);
@@ -4663,7 +4684,7 @@ impl Schema {
                 return Err(LimboError::ParseError(format!(
                     "column {}.{} has a custom type. {CUSTOM_TYPES_REMOVED_ADVICE}",
                     btree.name.key(),
-                    column.name.as_deref().unwrap_or_default()
+                    column.name.as_str()
                 )));
             }
         }
@@ -5169,7 +5190,7 @@ impl Schema {
         for fk in &child_tbl.foreign_keys {
             match self.resolve_child_fk(namespace, fk, child_tbl) {
                 Ok(resolved) => {
-                    out.push_within_capacity((Arc::clone(fk), resolved.map(|(fk_ref, _)| fk_ref)))
+                    out.push_within_capacity((Arc::clone(fk), resolved))
                         .expect("dropped child FK vector was preallocated");
                 }
                 Err(LimboError::ForeignKeyConstraint(_)) => continue,
@@ -5258,7 +5279,8 @@ impl Schema {
                     continue;
                 }
             }
-            let (resolved, _) = self
+
+            let resolved = self
                 .resolve_child_fk(namespace, fk, &child)?
                 .ok_or_else(|| {
                     fk_mismatch_err(
@@ -5273,14 +5295,14 @@ impl Schema {
     }
 
     /// Resolves `fk`, which `child` declares, as `resolved_fks_for_child`
-    /// does, and returns it with the parent table. Returns `None` when no
-    /// table, view or materialized view has the name of the parent table.
+    /// does. Returns `None` when no table, view or materialized view has the
+    /// name of the parent table.
     pub fn resolve_child_fk(
         &self,
         namespace: NamespaceId,
         fk: &Arc<ForeignKey>,
         child: &Arc<BTreeTable>,
-    ) -> crate::Result<Option<(ResolvedFkRef, Arc<BTreeTable>)>> {
+    ) -> crate::Result<Option<ResolvedFkRef>> {
         let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
         let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, &parent_name) else {
             if self.get_table(fk.parent_namespace, &parent_name).is_some()
@@ -5300,7 +5322,8 @@ impl Schema {
             &parent_tbl,
             /*require_unique=*/ true,
         )?;
-        Ok(Some((resolved, parent_tbl)))
+
+        Ok(Some(resolved))
     }
 
     pub fn resolved_fks_for_check(
@@ -5313,7 +5336,7 @@ impl Schema {
 
         let mut out = Vec::try_with_capacity_ext(foreign_keys.len())?;
         for (fkid, fk) in foreign_keys.into_iter().enumerate() {
-            let Some((resolved, parent_tbl)) = self.resolve_child_fk(namespace, fk, child)? else {
+            let Some(resolved) = self.resolve_child_fk(namespace, fk, child)? else {
                 let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
@@ -5330,14 +5353,28 @@ impl Schema {
                 })?;
                 continue;
             };
+
+            let child_pos = resolved
+                .columns
+                .iter()
+                .map(|c| c.child_pos)
+                .try_collect::<Vec<_>>()?
+                .into_boxed_slice();
             let parent = match resolved.parent_unique_index {
-                Some(index) => FkCheckParent::Index { parent_tbl, index },
-                None => FkCheckParent::Rowid { parent_tbl },
+                Some(index) => FkCheckParent::Index {
+                    parent_tbl: resolved.parent_table,
+                    index,
+                    columns: resolved.columns,
+                },
+                None => FkCheckParent::Rowid {
+                    parent_tbl: resolved.parent_table,
+                    columns: resolved.columns,
+                },
             };
             out.try_push(FkCheckItem {
                 fkid,
                 parent_table: fk.parent_table.as_str().to_string(),
-                child_pos: resolved.child_pos,
+                child_pos,
                 parent,
             })?;
         }
@@ -5389,60 +5426,54 @@ impl Schema {
             return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
         }
 
-        let mut parent_pos: Vec<usize> = Vec::try_with_capacity_ext(parent_cols.len())?;
-        let mut parent_collations: Vec<CollationSeq> =
-            Vec::try_with_capacity_ext(parent_cols.len())?;
-        let mut key_affinities: Vec<Affinity> = Vec::try_with_capacity_ext(parent_cols.len())?;
-        let mut parent_is_rowid: Vec<bool> = Vec::try_with_capacity_ext(parent_cols.len())?;
-        for (pc, &cpos) in parent_cols.iter().zip(child_pos.iter()) {
-            let (p, collation, parent_affinity, is_rowid) = match parent_tbl.get_column(pc) {
-                Some((i, column)) if column.is_rowid_alias() => {
-                    (i, CollationSeq::BINARY, column.affinity(), true)
-                }
-                Some((i, column)) => (i, column.collation(), column.affinity(), false),
-                None => return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key())),
+        let mut columns: Vec<ForeignKeyColumn> = Vec::try_with_capacity_ext(parent_cols.len())?;
+
+        for (pc, &child_pos) in parent_cols.iter().zip(child_pos.iter()) {
+            let Some((parent_pos, parent_column)) = parent_tbl.get_column(pc) else {
+                return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
             };
-            key_affinities
-                .push_within_capacity(crate::translate::expr::do_comparison_affinity(
-                    parent_affinity,
-                    child.columns[cpos].affinity(),
-                ))
-                .expect("FK key affinity vector was preallocated to parent_cols.len()");
-            parent_pos
-                .push_within_capacity(p)
-                .expect("parent FK position vector was preallocated to parent_cols.len()");
-            parent_collations
-                .push_within_capacity(collation)
-                .expect("parent FK collation vector was preallocated to parent_cols.len()");
-            parent_is_rowid
-                .push_within_capacity(is_rowid)
-                .expect("parent FK rowid vector was preallocated to parent_cols.len()");
+
+            let child_column = &child.columns[child_pos];
+            let parent_is_rowid = parent_column.is_rowid_alias();
+            let column = ForeignKeyColumn {
+                child_pos,
+                parent: ParentKeyColumn {
+                    pos: parent_pos,
+                    is_rowid: parent_is_rowid,
+                    collation: if parent_is_rowid {
+                        CollationSeq::BINARY
+                    } else {
+                        parent_column.collation()
+                    },
+                },
+                child_collation: child_column.collation(),
+                comparison_affinity: crate::translate::expr::do_comparison_affinity(
+                    parent_column.affinity(),
+                    child_column.affinity(),
+                ),
+                comparison: self.key_column_comparison(
+                    child,
+                    child_column,
+                    parent_tbl,
+                    parent_column,
+                ),
+            };
+            columns
+                .push_within_capacity(column)
+                .expect("FK column vector was preallocated to parent_cols.len()");
         }
 
         // A single-column parent key is the rowid when its column is the
         // INTEGER PRIMARY KEY alias. As in SQLite, a parent key names only real
         // columns, so a table's own rowid cannot be one.
-        let parent_uses_rowid = parent_cols.len() == 1 && parent_is_rowid[0];
+        let parent_uses_rowid = columns.len() == 1 && columns[0].parent.is_rowid;
 
         let parent_unique_index = if parent_uses_rowid {
             None
         } else {
             let found = self
                 .get_indices(fk.parent_namespace, parent_tbl.name.as_str())
-                .find(|idx| {
-                    idx.unique
-                        && idx.where_clause.is_none()
-                        && idx.columns.len() == parent_cols.len()
-                        && idx
-                            .columns
-                            .iter()
-                            .zip(parent_cols.iter())
-                            .zip(parent_collations.iter())
-                            .all(|((ic, pc), collation)| {
-                                ident::same(self.ident_rules, &ic.name, pc)
-                                    && ic.collation == *collation
-                            })
-                })
+                .find(|idx| self.index_enforces_parent_key(idx, &parent_cols, &columns))
                 .cloned();
             if require_unique && found.is_none() {
                 return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
@@ -5453,16 +5484,37 @@ impl Schema {
         Ok(ResolvedFkRef {
             child_namespace,
             child_table: Arc::clone(child),
+            parent_table: Arc::clone(parent_tbl),
             fk: Arc::clone(fk),
             parent_cols,
-            child_pos: child_pos.into_boxed_slice(),
-            parent_pos: parent_pos.into_boxed_slice(),
-            parent_collations: parent_collations.into_boxed_slice(),
-            key_affinities: key_affinities.into_boxed_slice(),
-            parent_is_rowid: parent_is_rowid.into_boxed_slice(),
+            columns: columns.into_boxed_slice(),
             parent_uses_rowid,
             parent_unique_index,
         })
+    }
+
+    /// Whether `index` can enforce a parent key with the columns
+    /// `parent_cols`, compared as `columns` say: it is a UNIQUE index without
+    /// a WHERE clause on exactly those columns, in that order, with their
+    /// collations.
+    pub fn index_enforces_parent_key(
+        &self,
+        index: &Index,
+        parent_cols: &[String],
+        columns: &[ForeignKeyColumn],
+    ) -> bool {
+        index.unique
+            && index.where_clause.is_none()
+            && index.columns.len() == parent_cols.len()
+            && index
+                .columns
+                .iter()
+                .zip(parent_cols.iter())
+                .zip(columns.iter())
+                .all(|((ic, pc), column)| {
+                    ident::same(self.ident_rules, &ic.name, pc)
+                        && ic.collation == column.parent.collation
+                })
     }
 
     /// Returns true if `table_name` is the parent or the child of any FOREIGN KEY.
@@ -5844,6 +5896,7 @@ impl TryClone for Schema {
             namespace_names_loaded: self.namespace_names_loaded,
             last_table_schema_order: self.last_table_schema_order,
             foreign_key_order: self.foreign_key_order,
+            foreign_key_comparison_lookup: self.foreign_key_comparison_lookup,
             pending_views: self.pending_views.clone(),
             dialect_schema: self.dialect_schema.clone(),
             dropped_root_pages: self.dropped_root_pages.try_clone()?,
@@ -6133,32 +6186,28 @@ impl Table {
     pub fn get_column_by_name(&self, name: &str) -> Option<(usize, &Column)> {
         match self {
             Self::BTree(table) => table.get_column(name),
-            Self::Virtual(table) => table.columns.iter().enumerate().find(|(_, col)| {
-                col.name
-                    .as_ref()
-                    .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
-            }),
+            Self::Virtual(table) => {
+                table.columns.iter().enumerate().find(|(_, col)| {
+                    crate::schema::ident::same(self.ident_rules(), &col.name, name)
+                })
+            }
             Self::FromClauseSubquery(from_clause_subquery) => from_clause_subquery
                 .columns
                 .iter()
                 .enumerate()
-                .find(|(_, col)| {
-                    col.name
-                        .as_ref()
-                        .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
-                }),
-            Self::RecursiveCteInput(input) => input.columns.iter().enumerate().find(|(_, col)| {
-                col.name
-                    .as_ref()
-                    .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
-            }),
+                .find(|(_, col)| crate::schema::ident::same(self.ident_rules(), &col.name, name)),
+            Self::RecursiveCteInput(input) => {
+                input.columns.iter().enumerate().find(|(_, col)| {
+                    crate::schema::ident::same(self.ident_rules(), &col.name, name)
+                })
+            }
         }
     }
 
     /// The name that the query gave column `index`. It differs from the name
     /// of the column when the column is one of two columns of a subquery with
     /// the same name: the later one is renamed, to `a:1` for `a`.
-    pub(crate) fn column_name_in_query(&self, index: usize) -> Option<&str> {
+    pub(crate) fn column_name_in_query(&self, index: usize) -> &str {
         let renamed_columns = match self {
             Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
             Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),
@@ -6167,8 +6216,10 @@ impl Table {
         renamed_columns
             .iter()
             .find(|renamed| renamed.index == index)
-            .map(|renamed| renamed.name_in_query.as_str())
-            .or_else(|| self.columns()[index].name.as_deref())
+            .map_or_else(
+                || self.columns()[index].name.as_str(),
+                |renamed| renamed.name_in_query.as_str(),
+            )
     }
 
     pub(crate) fn parenthesized_join_columns(&self) -> Option<&[ParenthesizedJoinColumn]> {
@@ -6392,7 +6443,7 @@ impl GeneratedColGraph {
             if direct.get(j) {
                 bail_parse_error!(
                     "generated column \"{}\" cannot reference itself",
-                    col.name.as_deref().unwrap_or("?")
+                    col.name.as_str()
                 );
             }
             let direct_mask: ColumnMask = ColumnMask::try_from_iter(direct.iter())?;
@@ -6426,7 +6477,7 @@ impl GeneratedColGraph {
         if topological_sort.len() != n {
             let cycle_names: Vec<&str> = (0..n)
                 .filter(|i| in_degree[*i] > 0)
-                .filter_map(|i| columns[i].name.as_deref())
+                .map(|i| columns[i].name.as_str())
                 .try_collect()?;
             bail_parse_error!(
                 "circular dependency in generated columns: {}",
@@ -6721,9 +6772,7 @@ impl BTreeTable {
     /// Whether `column` is part of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
     /// table.
     pub(crate) fn is_key_column(&self, column: &Column) -> bool {
-        let Some(name) = column.name.as_deref() else {
-            return false;
-        };
+        let name = column.name.as_str();
         let unique_columns = self
             .unique_sets
             .iter()
@@ -6930,12 +6979,10 @@ impl BTreeTable {
     /// E.g. if table is CREATE TABLE t (a, b, c)
     /// then get_column("b") returns (1, &Column { .. })
     pub fn get_column(&self, name: &str) -> Option<(usize, &Column)> {
-        self.columns.iter().enumerate().find(|(_, column)| {
-            column
-                .name
-                .as_ref()
-                .is_some_and(|n| crate::schema::ident::same(self.name.rules(), n, name))
-        })
+        self.columns
+            .iter()
+            .enumerate()
+            .find(|(_, column)| crate::schema::ident::same(self.name.rules(), &column.name, name))
     }
 
     /// Finds the column and unique set for a stored quoted integer key whose
@@ -7034,7 +7081,7 @@ impl BTreeTable {
                 sql.push_str(", ");
             }
 
-            let column_name = column.name.as_ref().expect("column name is None");
+            let column_name = column.name.as_str();
             sql.push_str(&quote_ident(column_name));
 
             let written_ty_str = column.written_ty_str.as_deref().unwrap_or(&column.ty_str);
@@ -7341,11 +7388,11 @@ impl BTreeTable {
 
         if !has_rowid {
             for (pk_name, _) in primary_key_columns {
-                let Some((pk_idx, col)) = columns.iter().enumerate().find(|(_, col)| {
-                    col.name
-                        .as_ref()
-                        .is_some_and(|name| crate::schema::ident::same(rules, name, pk_name))
-                }) else {
+                let Some((pk_idx, col)) = columns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, col)| crate::schema::ident::same(rules, &col.name, pk_name))
+                else {
                     continue;
                 };
                 if col.is_virtual_generated() || map[pk_idx] != usize::MAX {
@@ -8006,12 +8053,9 @@ fn find_column_index_by_name(
     columns: &[Column],
     col_name: &str,
 ) -> Option<usize> {
-    columns.iter().enumerate().find_map(|(i, col)| {
-        col.name
-            .as_ref()
-            .filter(|name| ident::same(rules, name, col_name))
-            .map(|_| i)
-    })
+    columns
+        .iter()
+        .position(|col| ident::same(rules, &col.name, col_name))
 }
 
 /// Peel an optional `COLLATE` wrapper off a PRIMARY KEY / UNIQUE table
@@ -8379,7 +8423,7 @@ pub fn create_table(
 
                 let gen_type = generated.map(|expr| GeneratedType::new(expr, generated_stored));
                 let mut col = Column::new(
-                    Some(name),
+                    name,
                     ty_str,
                     default,
                     gen_type,
@@ -8427,11 +8471,9 @@ pub fn create_table(
         }
 
         let pk_col_name = &primary_key_columns[0].0;
-        let pk_col = cols.iter().find(|c| {
-            c.name
-                .as_deref()
-                .is_some_and(|n| ident::same(rules, n, pk_col_name))
-        });
+        let pk_col = cols
+            .iter()
+            .find(|c| ident::same(rules, &c.name, pk_col_name));
 
         if let Some(col) = pk_col {
             if col.ty() != Type::Integer {
@@ -8465,7 +8507,7 @@ pub fn create_table(
                     && crate::schema::ident::same(
                         rules,
                         &us.columns.first().unwrap().name,
-                        col.name.as_ref().unwrap(),
+                        col.name.as_str(),
                     )
             });
             if let Some(u) = unique_set_w_only_rowid_alias {
@@ -8859,29 +8901,17 @@ pub struct ResolvedFkRef {
     pub child_namespace: NamespaceId,
     /// Child table that owns the FK.
     pub child_table: Arc<BTreeTable>,
+    /// The table that `fk.parent_table` names, as resolved.
+    pub(crate) parent_table: Arc<BTreeTable>,
     /// The FK as declared on the child table.
     pub fk: Arc<ForeignKey>,
 
     /// Resolved parent columns: either `fk.parent_columns` or, when that is
     /// empty, the parent table's PRIMARY KEY columns. Always non-empty.
     pub parent_cols: Box<[String]>,
-    /// Column positions in the child/parent tables (pos_in_table)
-    pub child_pos: BoxedSlice<usize>,
-    pub parent_pos: BoxedSlice<usize>,
-    /// The collation of each parent key column, BINARY for the rowid. A child
-    /// key matches a parent key when they compare equal under these
-    /// collations (SQLite's `fkScanChildren` and `fkActionTrigger` compare
-    /// with the parent column's collation), and only an index with these
-    /// collations can enforce the parent key or find the child rows.
-    pub parent_collations: BoxedSlice<CollationSeq>,
-    /// The affinity applied when a child key is compared with a parent key,
-    /// as SQLite compares `parent_col = child_col`.
-    pub key_affinities: BoxedSlice<Affinity>,
-    /// For each parent key column, whether it is the rowid or its INTEGER
-    /// PRIMARY KEY alias. An FK action finds the child rows by comparing them
-    /// with the old parent key, and as in SQLite's `fkActionTrigger` a rowid
-    /// parent column gives that comparison INTEGER affinity.
-    pub parent_is_rowid: BoxedSlice<bool>,
+    /// The key columns, in the order of `fk.child_columns`, and how the
+    /// values of each compare.
+    pub columns: BoxedSlice<ForeignKeyColumn>,
 
     /// If the parent key is rowid or a rowid-alias (single-column only)
     pub parent_uses_rowid: bool,
@@ -8903,10 +8933,14 @@ pub enum FkCheckParent {
     Missing,
     Rowid {
         parent_tbl: Arc<BTreeTable>,
+        /// The key column.
+        columns: BoxedSlice<ForeignKeyColumn>,
     },
     Index {
         parent_tbl: Arc<BTreeTable>,
         index: Arc<Index>,
+        /// The key columns, in the order of the child key columns.
+        columns: BoxedSlice<ForeignKeyColumn>,
     },
 }
 
@@ -8915,6 +8949,20 @@ impl ResolvedFkRef {
     pub fn is_self_referencing(&self) -> bool {
         self.child_namespace == self.fk.parent_namespace
             && self.child_table.name.is(self.fk.parent_table.as_str())
+    }
+
+    /// The parent key: the parent key column of each key column, in order.
+    pub(crate) fn parent_key(&self) -> impl ExactSizeIterator<Item = &ParentKeyColumn> {
+        self.columns.iter().map(|column| &column.parent)
+    }
+
+    /// Whether a search of child rows converts the parent key to the stored
+    /// form of the child key columns (see
+    /// [ForeignKeyColumn::key_to_child_form]).
+    pub(crate) fn converts_key_to_child_form(&self) -> bool {
+        self.columns
+            .iter()
+            .any(|column| column.key_to_child_form().is_some())
     }
 
     /// Returns if any referenced parent column can change when these column positions are updated.
@@ -8958,9 +9006,10 @@ impl ResolvedFkRef {
             // Without a rowid alias, a direct rowid update is represented separately with ROWID_SENTINEL
             return true;
         }
-        self.parent_pos
+
+        self.columns
             .iter()
-            .any(|p| affected_parent_positions.get(*p))
+            .any(|column| affected_parent_positions.get(column.parent.pos))
     }
 
     /// Returns if any child column of this FK is in `updated_child_positions`
@@ -8970,9 +9019,9 @@ impl ResolvedFkRef {
         child_tbl: &BTreeTable,
     ) -> bool {
         if self
-            .child_pos
+            .columns
             .iter()
-            .any(|p| updated_child_positions.get(*p))
+            .any(|column| updated_child_positions.get(column.child_pos))
         {
             return true;
         }
@@ -8989,7 +9038,7 @@ impl ResolvedFkRef {
 
 #[derive(Debug, Clone)]
 pub struct Column {
-    pub name: Option<String>,
+    pub name: String,
     pub ty_str: String,
     /// The type name as written in the CREATE TABLE statement, when it is not
     /// the same as `ty_str`, which has its quotes removed and may not be
@@ -9109,8 +9158,8 @@ impl Column {
         self.info.affinity()
     }
 
-    pub fn new_default_text(
-        name: Option<String>,
+    pub(crate) fn new_default_text(
+        name: String,
         ty_str: String,
         default: Option<Box<Expr>>,
     ) -> Self {
@@ -9124,8 +9173,8 @@ impl Column {
             Default::default(),
         )
     }
-    pub fn new_default_integer(
-        name: Option<String>,
+    pub(crate) fn new_default_integer(
+        name: String,
         ty_str: String,
         default: Option<Box<Expr>>,
     ) -> Self {
@@ -9141,7 +9190,7 @@ impl Column {
     }
     #[inline]
     pub fn new(
-        name: Option<String>,
+        name: String,
         ty_str: String,
         default: Option<Box<Expr>>,
         generated: Option<GeneratedType>,
@@ -9272,7 +9321,7 @@ impl Column {
 
         let gen_type = generated.map(|expr| GeneratedType::new(expr, generated_stored));
         let mut col = Column::new(
-            Some(name.to_string()),
+            name.to_string(),
             ty_str,
             default,
             gen_type,
@@ -9338,7 +9387,7 @@ impl Column {
         if self.identity == Some(ast::IdentityKind::Always) {
             bail_parse_error!(
                 "cannot insert a non-DEFAULT value into column \"{}\"",
-                self.name.as_deref().unwrap_or_default()
+                self.name.as_str()
             );
         }
         Ok(())
@@ -9626,7 +9675,7 @@ impl Column {
             LimboError::InternalError(format!(
                 "STRICT column {}.{} has type {}, which is not INTEGER, REAL, TEXT, BLOB or ANY",
                 table_name.key(),
-                self.name.as_deref().unwrap_or(""),
+                self.name.as_str(),
                 self.ty_str
             ))
         })
@@ -9700,11 +9749,11 @@ fn shared_schema_table() -> Result<&'static (Arc<str>, Arc<Table>)> {
 
 pub fn sqlite_schema_table() -> Result<BTreeTable> {
     let columns = try_vec![
-        Column::new_default_text(Some("type".to_string()), "TEXT".to_string(), None),
-        Column::new_default_text(Some("name".to_string()), "TEXT".to_string(), None),
-        Column::new_default_text(Some("tbl_name".to_string()), "TEXT".to_string(), None),
-        Column::new_default_integer(Some("rootpage".to_string()), "INT".to_string(), None),
-        Column::new_default_text(Some("sql".to_string()), "TEXT".to_string(), None),
+        Column::new_default_text("type".to_string(), "TEXT".to_string(), None),
+        Column::new_default_text("name".to_string(), "TEXT".to_string(), None),
+        Column::new_default_text("tbl_name".to_string(), "TEXT".to_string(), None),
+        Column::new_default_integer("rootpage".to_string(), "INT".to_string(), None),
+        Column::new_default_text("sql".to_string(), "TEXT".to_string(), None),
     ]?;
     let logical_to_physical_map = BTreeTable::try_build_logical_to_physical_map(
         SqliteIdentRules::get(),
@@ -10121,7 +10170,7 @@ impl Index {
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
             unique_cols
                 .push_within_capacity(IndexColumn {
-                    name: normalize_ident(table.name.rules(), col.name.as_ref().unwrap()),
+                    name: normalize_ident(table.name.rules(), col.name.as_str()),
                     order: *sort_order,
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
@@ -10393,11 +10442,8 @@ mod tests {
     #[test]
     fn stateless_materialized_view_requires_current_version_marker() -> Result<()> {
         fn add_marker(schema: &mut Schema, name: &str, root_page: i64) -> Result<()> {
-            let version = Column::new_default_integer(
-                Some("version".to_string()),
-                "INTEGER".to_string(),
-                None,
-            );
+            let version =
+                Column::new_default_integer("version".to_string(), "INTEGER".to_string(), None);
             schema.add_btree_table(
                 NamespaceId::ROOT,
                 Arc::new(BTreeTable::new(
@@ -10500,7 +10546,7 @@ mod tests {
                 continue;
             };
             let column = Column::new(
-                Some("a".to_string()),
+                "a".to_string(),
                 "ANY".to_string(),
                 None,
                 None,
@@ -10557,7 +10603,7 @@ mod tests {
     fn test_automatic_index_nonexistent_column() {
         // Create a table with a primary key column that doesn't exist in the table
         let columns = vec![Column::new_default_integer(
-            Some("a".to_string()),
+            "a".to_string(),
             "INT".to_string(),
             None,
         )];
@@ -10892,7 +10938,7 @@ mod tests {
     /// A column without a declared type, like `a` in `CREATE TABLE t(a)`.
     fn stored_column(name: &str) -> Column {
         Column::new(
-            Some(name.to_string()),
+            name.to_string(),
             String::new(),
             None,
             None,
@@ -10911,7 +10957,7 @@ mod tests {
             .reduce(|sum, next| Expr::Binary(Box::new(sum), ast::Operator::Add, Box::new(next)))
             .expect("a generated column needs at least one source column");
         Column::new(
-            Some(name.to_string()),
+            name.to_string(),
             String::new(),
             None,
             Some(GeneratedType::new(Box::new(expr), false)),
@@ -10976,7 +11022,7 @@ mod tests {
             Affinity::None,
         ] {
             let mut col = Column::new(
-                Some("x".to_string()),
+                "x".to_string(),
                 "BLOB".to_string(),
                 None,
                 None,
@@ -11005,7 +11051,7 @@ mod tests {
             Affinity::None,
         ] {
             let mut col = Column::new(
-                Some("x".to_string()),
+                "x".to_string(),
                 "BLOB".to_string(),
                 None,
                 None,

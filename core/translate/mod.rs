@@ -141,13 +141,17 @@ pub fn translate(
         Ok(WalkControl::Continue)
     })?;
 
-    // PostgreSQL refuses DROP TABLE and TRUNCATE in a read-only transaction
-    // when the command starts, before it looks up the table, checks
-    // privileges or looks at what depends on the table. Other writes are
-    // refused after translation, so that their name errors come first.
+    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
+    // a read-only transaction when the command starts, before it looks up
+    // the relation, checks privileges or looks at what depends on it. Other
+    // writes are refused after translation, so that their name errors come
+    // first.
     let refuses_read_only_first = matches!(
         stmt,
-        ast::Stmt::DropTable { .. } | ast::Stmt::Delete { truncate: true, .. }
+        ast::Stmt::DropTable { .. }
+            | ast::Stmt::Delete { truncate: true, .. }
+            | ast::Stmt::DropIndex { .. }
+            | ast::Stmt::AlterTable { .. }
     );
 
     if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
@@ -1318,7 +1322,7 @@ mod tests {
             SQLITE_SEQUENCE_TABLE_NAME.to_string(),
             crate::alloc::vec![],
             crate::alloc::vec![Column::new(
-                Some("name".to_string()),
+                "name".to_string(),
                 String::new(),
                 None,
                 None,
@@ -1411,7 +1415,7 @@ mod tests {
     /// `CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`
     fn autoincrement_table_t() -> BTreeTable {
         let id = Column::new(
-            Some("id".to_string()),
+            "id".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -1422,7 +1426,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let v = Column::new_default_text(Some("v".to_string()), "TEXT".to_string(), None);
+        let v = Column::new_default_text("v".to_string(), "TEXT".to_string(), None);
         BTreeTable::new(
             crate::schema::ident::SqliteIdentRules::get(),
             2,

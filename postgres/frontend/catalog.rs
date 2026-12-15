@@ -18,14 +18,14 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyComparisonLookup, ForeignKeyOrder, FunctionInfo, ResultAliases,
+        ScalarFuncContext, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, IndexColumn, Schema, Sequence,
-        Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, Index, IndexColumn, Schema,
+        Sequence, Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -538,6 +538,40 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    fn result_column_name_from_subquery(
+        &self,
+        expr: &ast::Expr,
+        first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        // The translator gives a column no name only when this chain ends in
+        // a scalar subquery with a `*` target (`ColumnName::OfStarSubquery`).
+        // It writes a subscript as a call of array_element or array_slice on
+        // the array.
+        let name_from =
+            |expr: &ast::Expr| self.result_column_name_from_subquery(expr, first_column_name);
+        match expr {
+            ast::Expr::SubqueryResult {
+                subquery_id,
+                lhs: None,
+                query_type: ast::SubqueryType::RowValue { .. },
+                ..
+            } => Some(first_column_name(*subquery_id).unwrap_or_else(|| "?column?".to_string())),
+            ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => name_from(expr),
+            ast::Expr::Case {
+                else_expr: Some(else_expr),
+                ..
+            } => name_from(else_expr),
+            ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => name_from(&exprs[0]),
+            ast::Expr::FunctionCall { name, args, .. }
+                if name.as_str().eq_ignore_ascii_case("array_element")
+                    || name.as_str().eq_ignore_ascii_case("array_slice") =>
+            {
+                name_from(args.first()?)
+            }
+            _ => None,
+        }
+    }
+
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: match clause {
@@ -647,6 +681,14 @@ impl Dialect for PostgresDialect {
 
     fn table_removal_runs_foreign_key_actions(&self) -> bool {
         false
+    }
+
+    fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup {
+        crate::foreign_keys::foreign_key_comparison
+    }
+
+    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
+        turso_core::dialect::UnchangedChildKeyCheck::RowsOfThisTransaction
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -992,8 +1034,9 @@ impl DialectChecks for PostgresDialect {
         column_name: &str,
         source: &dyn Fn() -> turso_core::dialect::CastSource,
         column_type: &turso_core::dialect::TypeRef,
+        cast_target: &turso_core::dialect::TypeRef,
     ) -> Result<()> {
-        crate::cast_planning::check_column_default(column_name, source, column_type)
+        crate::cast_planning::check_column_default(column_name, source, column_type, cast_target)
     }
 
     fn check_foreign_key_target<'a>(
@@ -1163,6 +1206,196 @@ impl DialectChecks for PostgresDialect {
             )),
         })))
     }
+
+    fn check_index_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        index: &Index,
+    ) -> Result<()> {
+        // Neither PostgreSQL nor Turso uses a non-unique or partial index for
+        // a foreign key.
+        if !index.unique || index.where_clause.is_some() {
+            return Ok(());
+        }
+
+        let referencing = foreign_keys_referencing(schema, namespace, &index.table_name);
+
+        if referencing.is_empty() {
+            return Ok(());
+        }
+
+        let parent = schema
+            .get_btree_table(namespace, &index.table_name)
+            .expect("an index belongs to a B-tree table");
+        let parent_oid =
+            stored_relation_oid(schema, namespace, parent.name.as_str()).unwrap_or(PG_INVALID_OID);
+        let parent_indexes = catalog_indexes_of(schema, namespace, &parent, parent_oid);
+        let index_oid = stored_relation_oid(schema, namespace, index.name.as_str());
+        let (depending, others): (Vec<_>, Vec<_>) = referencing.into_iter().partition(|key| {
+            foreign_key_index(&parent_indexes, parent_oid, key.fk, &parent)
+                .is_some_and(|used| Some(used.oid) == index_oid)
+        });
+        let target = format!(
+            "index {}",
+            relation_name(connection, schema, namespace, index.name.as_str())
+        );
+
+        if !depending.is_empty() {
+            let dependents = foreign_key_detail_lines(
+                connection,
+                schema,
+                &depending,
+                &format!("depends on {target}"),
+            );
+            return Err(LimboError::dependent_objects(target, dependents));
+        }
+
+        let mut needing = Vec::new();
+
+        for key in others {
+            if is_only_index_checking_key(schema, index, &key)? {
+                needing.push(key);
+            }
+        }
+
+        if needing.is_empty() {
+            return Ok(());
+        }
+
+        Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported",
+            Some(
+                foreign_key_detail_lines(
+                    connection,
+                    schema,
+                    &needing,
+                    &format!("is checked with {target}"),
+                )
+                .join("\n"),
+            ),
+        ))
+    }
+
+    fn check_column_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        column_index: usize,
+    ) -> Result<()> {
+        let mut referencing = foreign_keys_referencing(schema, namespace, table.name.as_str());
+        referencing.retain(|key| {
+            referenced_columns(key.fk, Some(table))
+                .into_iter()
+                .any(|name| {
+                    table
+                        .get_column(name)
+                        .is_some_and(|(pos, _)| pos == column_index)
+                })
+        });
+
+        if referencing.is_empty() {
+            return Ok(());
+        }
+
+        let column_name = table.columns()[column_index].name.as_str();
+        // PostgreSQL drops a key of the table on itself that has the column
+        // among its own columns together with the column. Turso cannot drop
+        // a key, so it refuses the statement when only such keys depend on
+        // the column.
+        let (own_keys, others): (Vec<_>, Vec<_>) = referencing.into_iter().partition(|key| {
+            key.child_namespace == namespace
+                && key.child.name.is(table.name.as_str())
+                && key.fk.child_columns.iter().any(|name| {
+                    table
+                        .get_column(name)
+                        .is_some_and(|(pos, _)| pos == column_index)
+                })
+        });
+
+        if others.is_empty() {
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "DROP COLUMN of a column on both sides of a foreign key of a table on itself is not supported",
+                Some(
+                    foreign_key_detail_lines(
+                        connection,
+                        schema,
+                        &own_keys,
+                        &format!("depends on column {column_name}"),
+                    )
+                    .join("\n"),
+                ),
+            ));
+        }
+
+        let target = format!(
+            "column {column_name} of table {}",
+            relation_name(connection, schema, namespace, table.name.as_str())
+        );
+        let dependents =
+            foreign_key_detail_lines(connection, schema, &others, &format!("depends on {target}"));
+
+        Err(LimboError::dependent_objects(target, dependents))
+    }
+}
+
+/// Whether `index` is the only index of the parent table with which Turso can
+/// check the foreign key `key`.
+///
+/// Turso checks a foreign key only with a unique index that has the
+/// referenced columns in the order of the key (`Schema::resolve_fk`), where
+/// PostgreSQL takes any order. Without such an index, each later write to
+/// the child table fails with "foreign key mismatch".
+fn is_only_index_checking_key(
+    schema: &Schema,
+    index: &Index,
+    key: &ReferencingKey,
+) -> Result<bool> {
+    let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child) {
+        Ok(Some(resolved)) if !resolved.parent_uses_rowid => resolved,
+        // No index checks a key on the rowid, or a key whose parent key has
+        // no index in key order, so dropping an index cannot break such a key.
+        Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let checks_key = |candidate: &Index| {
+        schema.index_enforces_parent_key(candidate, &resolved.parent_cols, &resolved.columns)
+    };
+
+    Ok(checks_key(index)
+        && !schema
+            .get_indices(key.fk.parent_namespace, &index.table_name)
+            .any(|other| other.name.as_str() != index.name.as_str() && checks_key(other)))
+}
+
+/// The DETAIL lines that name the foreign keys `keys`, each followed by
+/// `dependency`, such as `depends on index p_uq`.
+fn foreign_key_detail_lines(
+    connection: &Connection,
+    schema: &Schema,
+    keys: &[ReferencingKey],
+    dependency: &str,
+) -> Vec<String> {
+    keys.iter()
+        .map(|key| {
+            let child = relation_name(
+                connection,
+                schema,
+                key.child_namespace,
+                key.child.name.as_str(),
+            );
+
+            format!(
+                "constraint {} on table {child} {dependency}",
+                key.constraint_name(schema)
+            )
+        })
+        .collect()
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
@@ -2260,7 +2493,7 @@ impl SnapshotRows for PgAttributeTable {
         for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
             let columns = table.columns();
             for (i, col) in columns.iter().enumerate() {
-                let col_name = col.name.clone().unwrap_or_default();
+                let col_name = col.name.clone();
                 let type_oid = attribute_type_oid(&schema, col, table.is_strict());
                 let storage = if col.is_array() {
                     "x"
@@ -2354,7 +2587,7 @@ impl SnapshotRows for PgAttributeTable {
                 } else {
                     table.columns()[indexed.position].clone()
                 };
-                column.name = Some(indexed.name.clone());
+                column.name.clone_from(&indexed.name);
                 // FIXME(pg-catalog): PostgreSQL index attributes have no NOT NULL
                 // constraint. A stored pg_attribute should own this flag.
                 column.set_notnull(false);
@@ -2386,7 +2619,7 @@ fn simple_attribute_row(
 ) -> Vec<Value> {
     vec![
         Value::from_i64(oid),
-        Value::build_text(column.name.clone().unwrap_or_default()),
+        Value::build_text(column.name.clone()),
         Value::from_i64(attribute_type_oid(schema, column, true)),
         Value::from_i64(-1),
         Value::from_i64(-1),
@@ -4658,14 +4891,11 @@ impl SnapshotRows for PgDependTable {
         );
         for (namespace, table_name, table, table_oid) in user_tables_with_oids(&schema) {
             for (index, column) in table.columns().iter().enumerate() {
-                let Some(column_name) = column.name.as_deref() else {
-                    continue;
-                };
                 for sequence_name in crate::classes::owned_sequences(
                     &schema,
                     namespace,
                     &table_name,
-                    Some(column_name),
+                    Some(column.name.as_str()),
                 ) {
                     let Some(sequence_oid) =
                         stored_relation_oid(&schema, namespace, &sequence_name)
@@ -4791,15 +5021,21 @@ pub(crate) fn relation_dependents(
         &mut seen,
         &mut dependents,
     );
-    // A foreign key depends on the relation alone. The keys come last, the
+    // A foreign key depends on the relation alone, and a key of a table on
+    // itself does not stop a DROP of the table. The keys come last, the
     // latest table first, so that DROP, which reports the list from its end,
     // names them in the order of their tables.
     dependents.extend(
-        foreign_keys_referencing(schema, classes, namespace, name)
+        foreign_keys_referencing(schema, namespace, name)
             .into_iter()
+            .filter(|key| !(key.child_namespace == namespace && key.child.name.is(name)))
             .rev()
-            .map(|object| Dependent {
-                object,
+            .map(|key| Dependent {
+                object: DependentObject::ForeignKey {
+                    namespace: key.child_namespace,
+                    table: key.child.name.as_str().to_string(),
+                    constraint: key.constraint_name(schema),
+                },
                 depends_on: (relation.relnamespace, relation.relname.clone()),
             }),
     );
@@ -4807,17 +5043,35 @@ pub(crate) fn relation_dependents(
     dependents
 }
 
-/// The foreign keys of tables other than table `table` of `namespace` that
-/// reference it, in the order of their tables in pg_class and then of the
-/// keys in each table.
+/// A foreign key that references a table, with the table that declares it.
+struct ReferencingKey<'a> {
+    child_namespace: NamespaceId,
+    child: &'a Arc<BTreeTable>,
+    fk: &'a Arc<ForeignKey>,
+}
+
+impl ReferencingKey<'_> {
+    /// The name of the key as PostgreSQL shows it.
+    fn constraint_name(&self, schema: &Schema) -> String {
+        self.fk.constraint_name.clone().unwrap_or_else(|| {
+            crate::error::default_fk_constraint_name(
+                &declared_relation_name(schema, self.child_namespace, self.child.name.as_str()),
+                &self.fk.child_columns,
+            )
+        })
+    }
+}
+
+/// The foreign keys that reference table `table` of `namespace`, also those
+/// of the table on itself, in the order of their tables in pg_class and then
+/// of the keys in each table.
 // FIXME(pg-depend): This finds the keys by reading every table. The
 // pg_depend rows of `table` replace this scan.
-fn foreign_keys_referencing(
-    schema: &Schema,
-    classes: &crate::classes::ClassCatalog,
+fn foreign_keys_referencing<'a>(
+    schema: &'a Schema,
     namespace: NamespaceId,
     table: &str,
-) -> Vec<DependentObject> {
+) -> Vec<ReferencingKey<'a>> {
     let mut keys = Vec::new();
 
     for child_namespace in schema.namespace_ids() {
@@ -4826,48 +5080,39 @@ fn foreign_keys_referencing(
                 continue;
             };
 
-            if child_namespace == namespace && btree.name.is(table) {
-                continue;
-            }
-
             keys.extend(
                 btree
                     .foreign_keys
                     .iter()
                     .filter(|fk| fk.parent_namespace == namespace && fk.parent_table.is(table))
-                    .map(|fk| (child_namespace, btree.as_ref(), fk.as_ref())),
+                    .map(|fk| ReferencingKey {
+                        child_namespace,
+                        child: btree,
+                        fk,
+                    }),
             );
         }
     }
 
-    let class_oid = |namespace: NamespaceId, name: &str| {
-        classes.get_by_name(namespace, name).map(|class| class.oid)
-    };
-    keys.sort_by(|(a_ns, a_table, a_fk), (b_ns, b_table, b_fk)| {
-        class_oid(*a_ns, a_table.name.as_str())
-            .cmp(&class_oid(*b_ns, b_table.name.as_str()))
-            .then_with(|| a_ns.cmp(b_ns))
-            .then_with(|| a_table.name.as_str().cmp(b_table.name.as_str()))
-            .then_with(|| a_fk.decl_order.cmp(&b_fk.decl_order))
+    // FIXME(pg-constraint): PostgreSQL reports the keys in the order in which
+    // it made them (the oids of their pg_constraint rows). That order is
+    // different for a key that ALTER TABLE ADD CONSTRAINT adds to an older
+    // table, and for a REFERENCES column constraint that comes after a
+    // FOREIGN KEY table constraint, because Turso numbers the column
+    // constraints first. A pg_constraint oid stored with each key would
+    // replace this sort.
+    keys.sort_by_cached_key(|key| {
+        let child = key.child;
+
+        (
+            stored_relation_oid(schema, key.child_namespace, child.name.as_str()),
+            key.child_namespace,
+            child.name.as_str(),
+            key.fk.decl_order,
+        )
     });
 
-    keys.into_iter()
-        .map(|(child_namespace, child, fk)| {
-            let child_name = child.name.as_str();
-            let constraint = fk.constraint_name.clone().unwrap_or_else(|| {
-                crate::error::default_fk_constraint_name(
-                    &declared_relation_name(schema, child_namespace, child_name),
-                    &fk.child_columns,
-                )
-            });
-
-            DependentObject::ForeignKey {
-                namespace: child_namespace,
-                table: child_name.to_string(),
-                constraint,
-            }
-        })
-        .collect()
+    keys
 }
 
 /// Fixed PostgreSQL OID of pg_rewrite, which has the rewrite rules of views.
@@ -5741,12 +5986,7 @@ pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option
         names
             .map(|name| {
                 let (_, column) = btree.get_column(name).expect("constraint columns exist");
-                quote_identifier(
-                    column
-                        .name
-                        .as_deref()
-                        .expect("constraint columns have names"),
-                )
+                quote_identifier(&column.name)
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -6115,8 +6355,7 @@ fn constraint_column_list<'a>(
         .map(|name| {
             let declared_name = table
                 .and_then(|table| table.get_column(name))
-                .and_then(|(_, column)| column.name.as_deref())
-                .unwrap_or(name);
+                .map_or(name, |(_, column)| column.name.as_str());
             quote_identifier(declared_name)
         })
         .collect::<Vec<_>>()
@@ -6521,7 +6760,7 @@ fn catalog_index(
             table: btree.clone(),
             name: class.relname.clone(),
             columns: vec![CatalogIndexColumn {
-                name: column.name.clone().expect("primary key columns have names"),
+                name: column.name.clone(),
                 position,
                 expression: None,
                 order: SortOrder::Asc,
@@ -6566,10 +6805,7 @@ fn catalog_index(
                     name: if expression.is_some() {
                         column.name.clone()
                     } else {
-                        btree.columns()[column.pos_in_table]
-                            .name
-                            .clone()
-                            .expect("index columns have names")
+                        btree.columns()[column.pos_in_table].name.clone()
                     },
                     position: column.pos_in_table,
                     expression: expression.cloned().map(Box::new),

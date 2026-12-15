@@ -2099,10 +2099,16 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
         crate::translate::expr::expr_type::column_modifiers(column),
         resolver.schema(),
     );
+    // A DEFAULT is written to the column as an assignment is, so a domain
+    // takes it as the type the domain is based on.
+    let cast_target =
+        crate::translate::expr::expr_type::cast_target_of(column_type.clone(), resolver.schema())?;
+
     resolver.catalog.dialect.checks().check_column_default(
-        column.name.as_deref().unwrap_or_default(),
+        column.name.as_str(),
         &source,
         &column_type,
+        &cast_target,
     )
 }
 
@@ -2611,7 +2617,7 @@ pub fn translate_drop_table(
         let sqlite_schema_cursor_id_1 =
             program.alloc_cursor_id(CursorType::BTreeTable(schema_table));
         let columns = crate::alloc::try_vec![Column::new(
-            Some("rowid".to_string()),
+            "rowid".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -3037,9 +3043,7 @@ pub(crate) fn find_object_using_sequence(
         match owner {
             SchemaExprOwner::ColumnDefault { table, column } => {
                 is_dropped_table(owner_namespace, &table.legacy_name())
-                    || column.name.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
-                    })
+                    || is_dropped_column(owner_namespace, &table.legacy_name(), &column.name)
             }
             SchemaExprOwner::CheckConstraint { table, constraint } => {
                 is_dropped_table(owner_namespace, &table.legacy_name())
@@ -3590,6 +3594,30 @@ pub fn translate_create_domain(
     }
     if let Some(ref def) = default {
         validate_type_expr(def, "domain DEFAULT", &resolver.catalog)?;
+        // A column of the domain takes this DEFAULT as a value of the base
+        // type, so the dialect checks it as the DEFAULT of a column of that
+        // type, named as the domain (as PostgreSQL's DefineDomain does).
+        let source = || {
+            crate::translate::expr::expr_type::cast_source_of(
+                def,
+                &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
+                resolver.schema(),
+            )
+        };
+        let base = crate::translate::expr::expr_type::type_ref_of_name(
+            &base_normalized,
+            0,
+            Vec::new(),
+            resolver.schema(),
+        );
+        let cast_target =
+            crate::translate::expr::expr_type::cast_target_of(base.clone(), resolver.schema())?;
+        resolver.catalog.dialect.checks().check_column_default(
+            &shown,
+            &source,
+            &base,
+            &cast_target,
+        )?;
     }
     // A CAST to the domain from its own CHECK or DEFAULT would run that
     // expression again without end.
@@ -3887,7 +3915,7 @@ fn find_type_use(
                 if type_registry_key(&column.ty_str) == registry_key {
                     return Ok(Some(format!(
                         "column {} in table {}",
-                        column.name.as_deref().unwrap_or("?"),
+                        column.name.as_str(),
                         table.legacy_name()
                     )));
                 }

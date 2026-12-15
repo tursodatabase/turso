@@ -664,16 +664,7 @@ fn emit_notnull_constraint_check(
     skip_row_label: BranchOffset,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let description = || {
-        format!(
-            "{}.{}",
-            table_name,
-            table_column
-                .name
-                .as_ref()
-                .expect("Column name must be present")
-        )
-    };
+    let description = || format!("{}.{}", table_name, table_column.name);
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
@@ -706,7 +697,7 @@ fn emit_notnull_constraint_check(
         // (non-null) value or the substituted default: a column may declare
         // DEFAULT (NULL), so substituting the default does not resolve the
         // violation and SQLite aborts.
-        let col_name = table_column.name.as_deref().unwrap_or("").to_string();
+        let col_name = table_column.name.clone();
         program.emit_insn(Insn::HaltIfNull {
             constraint_info: Some(Box::new(ConstraintInfo::not_null(table_name, col_name))),
             target_reg,
@@ -921,7 +912,7 @@ fn emit_update_column_values<'a>(
                     program.mark_last_insn_constant();
                     let mut updated = false;
                     if let Some(ddl_query_for_cdc_update) = column_ctx.cdc_update_alter_statement {
-                        if table_column.name.as_deref() == Some("sql") {
+                        if table_column.name == "sql" {
                             program.emit_string8(ddl_query_for_cdc_update.to_string(), new_value);
                             updated = true;
                         }
@@ -941,13 +932,11 @@ fn emit_update_column_values<'a>(
                 GeneratedType::NotGenerated | GeneratedType::Stored { .. } => {
                     let column_idx_in_index = column_ctx.index.as_ref().and_then(|(idx, _)| {
                         idx.columns.iter().position(|c| {
-                            table_column.name.as_ref().is_some_and(|tc_name| {
-                                crate::schema::ident::same(
-                                    table_references.ident_rules(),
-                                    &c.name,
-                                    tc_name,
-                                )
-                            })
+                            crate::schema::ident::same(
+                                table_references.ident_rules(),
+                                &c.name,
+                                &table_column.name,
+                            )
                         })
                     });
 
@@ -1672,11 +1661,7 @@ fn emit_update_insns<'a>(
         let virtual_col_names: HashSet<String> = cols
             .iter()
             .filter(|c| c.is_virtual_generated())
-            .filter_map(|c| {
-                c.name
-                    .as_ref()
-                    .map(|n| normalize_ident(connection.ident_rules(), n))
-            })
+            .map(|c| normalize_ident(connection.ident_rules(), &c.name))
             .collect();
         let expr_references_virtual = |expr: &ast::Expr| {
             !virtual_col_names.is_empty()
@@ -2953,16 +2938,7 @@ fn emit_rowid_conflict_halt(
 ) {
     let table_name = target_table.table.name();
     let raw_desc = if let Some(idx) = rowid_alias_index {
-        table_name.to_string()
-            + "."
-            + target_table
-                .table
-                .columns()
-                .get(idx)
-                .unwrap()
-                .name
-                .as_ref()
-                .map_or("", |v| v)
+        table_name.to_string() + "." + target_table.table.columns().get(idx).unwrap().name.as_str()
     } else {
         table_name.to_string() + ".rowid"
     };
@@ -2977,7 +2953,7 @@ fn emit_rowid_conflict_halt(
                 .clone(),
             vec![rowid_alias_index.map_or_else(
                 || "rowid".to_string(),
-                |idx| target_table.table.columns()[idx].name.clone().unwrap(),
+                |idx| target_table.table.columns()[idx].name.clone(),
             )],
             vec![target_reg],
         ))),

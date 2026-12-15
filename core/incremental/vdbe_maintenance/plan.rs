@@ -1069,7 +1069,7 @@ fn refuse_custom_types_in_select(plan: &SelectPlan, schema: &crate::schema::Sche
                 {
                     return Err(LimboError::ParseError(format!(
                         "materialized views over custom types are not supported: column {} of {} has type {}",
-                        column.name.as_deref().unwrap_or("?"),
+                        column.name.as_str(),
                         btree.name.as_str(),
                         column.ty_str
                     )));

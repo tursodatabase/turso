@@ -1130,6 +1130,24 @@ expect {
     a
 }
 
+# An ON DELETE CASCADE action compares the child key with the collation of the
+# parent key column, BINARY when the column declares none, as SQLite's
+# fkActionTrigger does. The NOCASE collation of the child column does not
+# apply, so deleting 'abc' keeps the child row of 'ABC'.
+@cross-check-integrity
+test fk-on-delete-cascade-uses-default-collation-of-parent {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k TEXT PRIMARY KEY);
+    CREATE TABLE c(k TEXT COLLATE NOCASE REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('abc'), ('ABC');
+    INSERT INTO c VALUES ('ABC');
+    DELETE FROM p WHERE k = 'abc';
+    SELECT k FROM c;
+}
+expect {
+    ABC
+}
+
 @cross-check-integrity
 test fk-self-unique-mismatch {
     PRAGMA foreign_keys=ON;

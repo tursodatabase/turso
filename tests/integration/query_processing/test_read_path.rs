@@ -1227,6 +1227,57 @@ fn test_parameter_column_names(tmp_db: TempDatabase) {
     }
 }
 
+/// The planner replaces some result columns with a column of a subquery: the
+/// window rewrite and the unnesting of a correlated subquery do this. A
+/// result column keeps the name that SQLite gives it before such a rewrite.
+#[turso_macros::test(mvcc, init_sql = "CREATE TABLE t(a, c);")]
+fn test_rewritten_result_column_names(tmp_db: TempDatabase) {
+    let queries = [
+        "SELECT a, (SELECT max(c) FROM t u WHERE u.a = t.a) FROM t",
+        "SELECT lead(c) OVER (), SUM(c) OVER (ORDER BY c), sum(c) OVER (ORDER BY c) FROM t",
+        "SELECT a, max(c), lead(max(c)) OVER (), sum(max(c)) OVER (ORDER BY a) FROM t GROUP BY a",
+        "SELECT (SELECT 1), lead(c) OVER (), (lag(c) OVER (ORDER BY a)) FROM t",
+        "SELECT t.a, u.a, max(t.c) OVER () FROM t, t AS u",
+        "SELECT sum(a), max(a) OVER (), column1 FROM s GROUP BY column1",
+        "SELECT rowid, max(c) OVER () FROM t",
+    ];
+
+    let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+    sqlite_conn
+        .execute_batch("CREATE TABLE t(a, c); CREATE TABLE s(a, column1);")
+        .unwrap();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE s(a, column1)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10), (1, 20), (2, 30)")
+        .unwrap();
+    let assert_sqlite_names = |sql: &str| {
+        let sqlite_stmt = sqlite_conn.prepare(sql).unwrap();
+        let expected: Vec<String> = sqlite_stmt
+            .column_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let stmt = conn.prepare(sql).unwrap();
+        let names: Vec<String> = (0..stmt.num_columns())
+            .map(|i| stmt.get_column_name(i).to_string())
+            .collect();
+        assert_eq!(names, expected, "Turso column names mismatch for: {sql}");
+    };
+    for sql in queries {
+        assert_sqlite_names(sql);
+    }
+
+    // full_column_names names a column reference `table.column`, after the
+    // table that it read before a rewrite moved it.
+    sqlite_conn
+        .execute_batch("PRAGMA full_column_names = ON")
+        .unwrap();
+    conn.execute("PRAGMA full_column_names = ON").unwrap();
+    for sql in queries {
+        assert_sqlite_names(sql);
+    }
+}
+
 /// Parameters in expressions that produce no bytecode must still be counted,
 /// as SQLite counts every parameter in the SQL text.
 #[turso_macros::test(mvcc, init_sql = "CREATE TABLE t (x INTEGER);")]
