@@ -1,0 +1,57 @@
+# A bare NULL column constraint does nothing in SQLite (parse.y:
+# `ccons ::= NULL onconf.`). A NOT NULL before it, and the ON CONFLICT clause
+# of that NOT NULL, stay in effect.
+
+@database :memory:
+
+test create-table-null-after-not-null-keeps-not-null {
+    CREATE TABLE t(a NOT NULL NULL);
+    INSERT INTO t VALUES(NULL);
+}
+expect error {
+    ^NOT NULL constraint failed: t\.a$
+}
+
+test create-table-null-on-conflict-after-not-null-keeps-not-null {
+    CREATE TABLE t(a INTEGER NOT NULL NULL ON CONFLICT IGNORE, b);
+    INSERT INTO t VALUES(NULL, 1);
+}
+expect error {
+    ^NOT NULL constraint failed: t\.a$
+}
+
+test create-table-null-keeps-not-null-on-conflict-clause {
+    CREATE TABLE t(a INTEGER NOT NULL ON CONFLICT IGNORE NULL ON CONFLICT ABORT, b);
+    INSERT INTO t VALUES(NULL, 1);
+    INSERT INTO t VALUES(2, 2);
+    SELECT a, b FROM t;
+}
+expect {
+    2|2
+}
+
+test create-table-null-before-not-null {
+    CREATE TABLE t(a NULL NOT NULL);
+    INSERT INTO t VALUES(NULL);
+}
+expect error {
+    ^NOT NULL constraint failed: t\.a$
+}
+
+test create-table-null-after-not-null-table-info {
+    CREATE TABLE t(a NOT NULL NULL, b NULL);
+    SELECT name, "notnull" FROM pragma_table_info('t');
+}
+expect {
+    a|1
+    b|0
+}
+
+test alter-add-column-null-after-not-null-keeps-not-null {
+    CREATE TABLE t(x);
+    ALTER TABLE t ADD COLUMN a NOT NULL DEFAULT 1 NULL;
+    INSERT INTO t VALUES(1, NULL);
+}
+expect error {
+    ^NOT NULL constraint failed: t\.a$
+}
