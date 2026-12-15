@@ -7,6 +7,7 @@ use crate::error::LimboError;
 use crate::io::{Buffer, Completion, CompletionGroup, WriteBatch as IOWriteBatch};
 use crate::schema::{BTreeTable, Schema, SequencesByNamespace, TypeDef};
 use crate::security::roles::SessionRole;
+use crate::statement::StatementOrigin;
 use crate::storage::pager::{AutoVacuumMode, Page, PageRef, Pager};
 use crate::storage::sqlite3_ondisk::{
     CacheSize, DatabaseHeader, PageSize, RawVersion, TextEncoding, WAL_FRAME_HEADER_SIZE,
@@ -629,7 +630,9 @@ pub(crate) fn vacuum_target_build_step(
 
                 // Enable MVCC on targets that should persist as MVCC.
                 if config.target_mvcc_enabled {
-                    state.target_conn.execute("PRAGMA journal_mode = 'mvcc'")?;
+                    state
+                        .target_conn
+                        .execute_sqlite("PRAGMA journal_mode = 'mvcc'")?;
                 }
 
                 // Performance optimizations for the target database (matches SQLite vacuum.c):
@@ -649,7 +652,7 @@ pub(crate) fn vacuum_target_build_step(
                 // Wrap all operations in a single write transaction so helper
                 // statements share one durable target build and cleanup can
                 // roll it back reliably on error.
-                state.target_conn.execute("BEGIN IMMEDIATE")?;
+                state.target_conn.execute_sqlite("BEGIN IMMEDIATE")?;
 
                 // Query sqlite_schema with rootpage, ordered by rowid.
                 // Decide whether schema replay should include the internal MVCC metadata table.
@@ -792,7 +795,10 @@ pub(crate) fn vacuum_target_build_step(
 
                 let entry_ordinal = state.tables_to_create[idx];
                 let entry = &state.schema_entries[entry_ordinal];
-                let sql = table_sql_for_vacuum_replay(&state.target_conn, &entry.sql)?;
+                let (sql, text) = state
+                    .target_conn
+                    .dialect()
+                    .table_sql_for_replay(&entry.sql)?;
 
                 // Temporarily mark the target connection as nested during prepare()
                 // so that checks for new user SQL do not reject a table the database
@@ -802,7 +808,10 @@ pub(crate) fn vacuum_target_build_step(
                 // would make this CREATE TABLE look nested, so its Transaction
                 // opcode would skip write setup.
                 state.target_conn.start_nested();
-                let target_stmt = state.target_conn.prepare(&sql);
+                let target_stmt =
+                    state
+                        .target_conn
+                        .prepare_with_text(&sql, StatementOrigin::Root, text);
                 state.target_conn.end_nested();
                 let target_stmt = target_stmt?;
                 state.phase = VacuumTargetBuildPhase::RunOnTarget {
@@ -1033,8 +1042,9 @@ pub(crate) fn vacuum_target_build_step(
                 // check and the one rejecting qualified columns, do not reject
                 // an index the database already has. As for system tables, the
                 // guard is only for prepare.
+                // The stored SQL of an index is SQLite text in every dialect.
                 state.target_conn.start_nested();
-                let target_stmt = state.target_conn.prepare(&entry.sql);
+                let target_stmt = state.target_conn.prepare_sqlite(&entry.sql);
                 state.target_conn.end_nested();
                 let target_stmt = target_stmt?;
                 state.phase = VacuumTargetBuildPhase::RunOnTarget {
@@ -1077,7 +1087,7 @@ pub(crate) fn vacuum_target_build_step(
 
             VacuumTargetBuildPhase::Done => {
                 // Commit the target transaction started in Init phase.
-                state.target_conn.execute("COMMIT")?;
+                state.target_conn.execute_sqlite("COMMIT")?;
                 state.target_conn.publish_schema_if_newer();
                 return Ok(crate::IOResult::Done(()));
             }
@@ -1085,6 +1095,9 @@ pub(crate) fn vacuum_target_build_step(
     }
 }
 
+/// Prepares `sql` on the target. `sql` is SQLite text: the stored SQL of a view
+/// or a trigger, or a statement that VACUUM builds.
+///
 /// System tables (sqlite_stat1, sqlite_sequence, __turso_internal_*, etc.)
 /// have reserved names that user SQL may not create or modify. Mark the target
 /// connection as nested during prepare() so those checks are bypassed at
@@ -1100,15 +1113,11 @@ fn prepare_on_target(
     if is_system {
         target_conn.start_nested();
     }
-    let stmt = target_conn.prepare(sql);
+    let stmt = target_conn.prepare_sqlite(sql);
     if is_system {
         target_conn.end_nested();
     }
     stmt
-}
-
-fn table_sql_for_vacuum_replay(target_conn: &Arc<Connection>, sql: &str) -> Result<String> {
-    target_conn.dialect().table_sql_for_replay(sql)
 }
 
 // Build the SELECT and INSERT SQL strings for copying a table's data.

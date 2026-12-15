@@ -189,7 +189,7 @@ impl Dialect for TestDialect {
         turso_core::dialect::parse_table_sql_ast(self, sql)
     }
 
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, turso_core::dialect::SqlText)> {
         let sql = sql.strip_prefix("/* test */ ").unwrap_or(sql);
         turso_core::dialect::table_sql_for_replay(self, sql)
     }
@@ -470,7 +470,7 @@ impl Dialect for StrictTestDialect {
         turso_core::dialect::parse_table_sql_ast(self, sql)
     }
 
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, turso_core::dialect::SqlText)> {
         let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
         turso_core::dialect::table_sql_for_replay(self, sql)
     }
@@ -841,7 +841,7 @@ impl Dialect for NoFunctionsDialect {
         turso_core::dialect::parse_table_sql_ast(self, sql)
     }
 
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, turso_core::dialect::SqlText)> {
         turso_core::dialect::table_sql_for_replay(self, sql)
     }
 
@@ -893,7 +893,7 @@ impl Dialect for ShoutingUpperDialect {
         turso_core::dialect::parse_table_sql_ast(self, sql)
     }
 
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, turso_core::dialect::SqlText)> {
         turso_core::dialect::table_sql_for_replay(self, sql)
     }
 
@@ -991,7 +991,7 @@ impl Dialect for NoMinusForTextDialect {
         turso_core::dialect::parse_table_sql_ast(self, sql)
     }
 
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, turso_core::dialect::SqlText)> {
         turso_core::dialect::table_sql_for_replay(self, sql)
     }
 

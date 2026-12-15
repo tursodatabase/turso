@@ -298,6 +298,189 @@ fn test_postgres_arithmetic_expression(db: TempDatabase) {
     assert_eq!(*result, 5);
 }
 
+/// The parser of PostgreSQL reads all the SQL text that the core API of a
+/// PostgreSQL database gets. Text that it refuses is an error: the parser of
+/// SQLite does not read it.
+#[turso_macros::test]
+fn core_api_refuses_sql_that_postgres_refuses(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a int PRIMARY KEY, b text)")
+        .unwrap();
+    for (sql, sqlstate) in [
+        // Not the syntax of PostgreSQL.
+        ("PRAGMA table_info(t)", "42601"),
+        ("SELECT 'a' GLOB 'a'", "42601"),
+        ("INSERT OR IGNORE INTO t VALUES (1, 'x')", "42601"),
+        // The second statement is not the syntax of PostgreSQL.
+        ("SELECT a FROM t; SELECT 'a' GLOB 'a'", "42601"),
+        // The syntax of PostgreSQL, but tursopg does not support it.
+        ("SELECT value FROM json_tree('[1]')", "0A000"),
+    ] {
+        let error = conn.inner().prepare(sql).unwrap_err();
+        assert_eq!(
+            turso_pg::ErrorReport::from(&error).sqlstate,
+            sqlstate,
+            "{sql}: {error}"
+        );
+    }
+    assert!(conn.inner().execute("PRAGMA table_info(t)").is_err());
+}
+
+/// Tests with the multi-process WAL. On Windows it needs an IO backend that
+/// these tests do not use.
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod multiprocess_wal {
+    use turso_core::Value;
+
+    const TABLE_CREATING_CHILD_TEST: &str =
+        "postgres::dialect::multiprocess_wal::another_process_creates_a_table";
+    const MULTIPROCESS_DB_PATH: &str = "TURSO_PG_MULTIPROCESS_DB_PATH";
+
+    /// Opens a database with the PostgreSQL dialect that several processes can
+    /// open. It opens through the engine alone, because the open functions of
+    /// the frontend turn MVCC on, and MVCC refuses access from several processes.
+    fn connect_with_multiprocess_wal(
+        path: &std::path::Path,
+    ) -> std::sync::Arc<turso_core::Connection> {
+        let db = turso_core::Database::open_file_with_flags(
+            std::sync::Arc::new(turso_core::PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new().with_multiprocess_wal(true),
+            None,
+            std::sync::Arc::new(turso_pg::PostgresDialect::default()),
+        )
+        .unwrap();
+        db.connect(turso_core::ConnectOpts::new(
+            turso_core::SessionRole::Superuser,
+        ))
+        .unwrap()
+    }
+
+    /// When a statement names a table that another process created, core reads
+    /// the schema again and parses the statement again. The parser of SQLite
+    /// reads the SQLite text of `prepare_sqlite` both times.
+    #[test]
+    fn sqlite_text_names_a_table_that_another_process_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multiprocess.db");
+        let conn = connect_with_multiprocess_wal(&path);
+        // The first write makes the database file, which the other process opens.
+        conn.execute("CREATE TABLE first (x int)").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(TABLE_CREATING_CHILD_TEST)
+            .arg("--exact")
+            .env(MULTIPROCESS_DB_PATH, &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}; stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // In SQLite text, `$2` and `$1` are names: the first one in the text is
+        // parameter 1. In PostgreSQL text, `$2` is parameter 2.
+        let mut stmt = conn.prepare_sqlite("SELECT $2, $1 FROM t").unwrap();
+        stmt.bind_at(1.try_into().unwrap(), Value::from_i64(42))
+            .unwrap();
+        stmt.bind_at(2.try_into().unwrap(), Value::from_i64(7))
+            .unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(42), Value::from_i64(7)]]
+        );
+    }
+
+    /// The other process of `sqlite_text_names_a_table_that_another_process_created`.
+    /// It does nothing when the test runner runs it as a test of its own.
+    #[test]
+    fn another_process_creates_a_table() {
+        let Some(path) = std::env::var_os(MULTIPROCESS_DB_PATH) else {
+            return;
+        };
+        let conn = connect_with_multiprocess_wal(std::path::Path::new(&path));
+        conn.execute("CREATE TABLE t (x int)").unwrap();
+        conn.execute("INSERT INTO t VALUES (7)").unwrap();
+    }
+}
+
+/// Opens `path` with the PostgreSQL dialect through the engine alone, with
+/// VACUUM on.
+fn connect_with_vacuum(path: &std::path::Path) -> std::sync::Arc<turso_core::Connection> {
+    let db = turso_core::Database::open_file_with_flags(
+        std::sync::Arc::new(turso_core::PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new().with_vacuum(true),
+        None,
+        std::sync::Arc::new(turso_pg::PostgresDialect::default()),
+    )
+    .unwrap();
+    db.connect(turso_core::ConnectOpts::new(
+        turso_core::SessionRole::Superuser,
+    ))
+    .unwrap()
+}
+
+fn rows_of_t(conn: &std::sync::Arc<turso_core::Connection>) -> Vec<Vec<Value>> {
+    conn.prepare("SELECT a, b FROM t ORDER BY a")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+}
+
+/// VACUUM runs statements of the engine, in SQLite text, on the database and
+/// on the copy that it builds. The parser of SQLite reads them, also in a
+/// PostgreSQL database.
+#[test]
+fn vacuum_and_vacuum_into_work_with_the_postgres_dialect() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = connect_with_vacuum(&dir.path().join("source.db"));
+    conn.execute("CREATE TABLE t (a int PRIMARY KEY, b text)")
+        .unwrap();
+    conn.execute("CREATE INDEX t_b ON t (b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+        .unwrap();
+    let expected = vec![
+        vec![Value::from_i64(1), Value::build_text("x")],
+        vec![Value::from_i64(2), Value::build_text("y")],
+    ];
+
+    let copy = dir.path().join("copy.db");
+    conn.prepare_sqlite(format!("VACUUM INTO '{}'", copy.display()))
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    let copy_conn = connect_with_vacuum(&copy);
+    assert_eq!(rows_of_t(&copy_conn), expected);
+    // The copy keeps the stored text of each object, also the PostgreSQL text
+    // of the table.
+    let schema_sql = |conn: &std::sync::Arc<turso_core::Connection>| {
+        conn.prepare_sqlite(
+            "SELECT name, sql FROM sqlite_schema WHERE tbl_name = 't' ORDER BY name",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+    };
+    assert_eq!(schema_sql(&copy_conn), schema_sql(&conn));
+    assert_eq!(
+        copy_conn
+            .prepare_sqlite("PRAGMA integrity_check")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::build_text("ok")]]
+    );
+
+    conn.prepare_sqlite("VACUUM")
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    assert_eq!(rows_of_t(&conn), expected);
+}
+
 #[turso_macros::test(mvcc)]
 fn test_postgres_parser_integration(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -696,7 +879,9 @@ fn checkpoint_keeps_the_table_index_and_sequence_of_a_schema(db: TempDatabase) {
     // The checkpoint moves the objects of the schema from the log into the
     // database file, which is where a reopened database reads them from.
     conn.inner()
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
 
     let path = db.path.clone();
@@ -722,7 +907,10 @@ fn checkpoint_keeps_the_table_index_and_sequence_of_a_schema(db: TempDatabase) {
     );
     assert!(plan.contains("INDEX t_v"), "{plan}");
     assert_eq!(rows_of(&conn, "SELECT nextval('app.s')"), ["3"]);
-    let mut rows = conn.inner().prepare("PRAGMA integrity_check").unwrap();
+    let mut rows = conn
+        .inner()
+        .prepare_sqlite("PRAGMA integrity_check")
+        .unwrap();
     let StepResult::Row = rows.step().unwrap() else {
         panic!("expected a row");
     };
