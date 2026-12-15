@@ -40,7 +40,8 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod builder;
-use builder::{CompiledTriggerBody, TriggerBodyBuilder};
+use builder::CompiledTriggerBody;
+pub use builder::TriggerBodyBuilder;
 
 /// A statement that fires triggers.
 pub(crate) struct FiringStatement<'a> {
