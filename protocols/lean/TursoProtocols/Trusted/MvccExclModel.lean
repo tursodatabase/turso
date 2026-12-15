@@ -3,6 +3,27 @@ import TursoProtocols.Trusted.Dsl
 
 /-! # A small model of the exclusive transaction of MVCC
 
+## Scope
+
+This model looks at one part of MVCC only: how a transaction takes and
+releases `exclusive_tx`, and how the commit prepare checks it. The proofs on
+this model say nothing about the other parts of MVCC. They do not prove
+snapshot isolation, serializability, durability or recovery.
+
+The model leaves out:
+- the row versions, and the rows that a transaction reads and writes. A
+  transaction has only the flag `has_writes`;
+- the logical log, the checkpoint, the recovery and all I/O;
+- the schema checks and the commit dependencies (see below).
+
+The model trusts these facts about the Rust code. Each one has a cite below:
+- a scan of the map `txs` (a `SkipMap`) reads the IDs in increasing order and
+  does not skip an ID that is in the map for all of the scan;
+- `get_timestamp` holds the clock lock while its closure runs;
+- each event of `step` is atomic: no other transaction runs in the middle of it.
+
+## The model
+
 The transactions of the list `txIds` run in parallel. Each step is one atomic
 event of one transaction. The extracted Rust function `mvcc_exclusive::step`
 gives each step: which events a transaction can do in each phase, its next

@@ -1,6 +1,10 @@
 import TursoProtocols.Trusted.MvccExclModel
 
-/-! # The properties of the exclusive transaction model -/
+/-! # The properties of the exclusive transaction model
+
+These properties are true only for the model in `MvccExclModel.lean`, which
+looks at `exclusive_tx` only. Read its section "Scope" before you use them.
+They are not properties of all of MVCC. -/
 
 namespace TursoProtocols.MvccExclProps
 open Aeneas Aeneas.Std turso_protocols TursoProtocols.MvccExcl
