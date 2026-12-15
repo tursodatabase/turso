@@ -1,3 +1,30 @@
 # The hash of each range of Rust lines that protocols/lean/TursoProtocols/Trusted cites.
 # protocols/tests/cites.rs writes this file. Do not edit it.
+core/mvcc/clock.rs:101-107 20bec2e4d67a1454
+core/mvcc/database/mod.rs:3442 f19aaef4867664ee
+core/mvcc/database/mod.rs:3449 b08655df2e45f788
+core/mvcc/database/mod.rs:3457 2457d6c9cde97b40
+core/mvcc/database/mod.rs:3511-3515 8b03c70f31fb08d2
+core/mvcc/database/mod.rs:3518-3523 8b9d02100e24b465
+core/mvcc/database/mod.rs:3609 333b1678e62997d8
+core/mvcc/database/mod.rs:3632 8b1e6846095c1ddc
+core/mvcc/database/mod.rs:3634-3636 992ecc26745ddc2c
+core/mvcc/database/mod.rs:3985 f75004dc176096fd
+core/mvcc/database/mod.rs:4015 c747660dd56079f0
+core/mvcc/database/mod.rs:4032-4034 6467f6aaa3395238
+core/mvcc/database/mod.rs:5027 852fb06c560dd27c
+core/mvcc/database/mod.rs:5032 bfda6c8dcb14ff42
+core/mvcc/database/mod.rs:5044 fce9c37e197c6678
+core/mvcc/database/mod.rs:6829-6839 84d54531ad5b12f1
+core/mvcc/database/mod.rs:6982 b928ae20aaed4941
+core/mvcc/database/mod.rs:7216-7217 66cb2aafdddcab98
+core/mvcc/database/mod.rs:7431 60d28cf1971e25cd
+core/mvcc/database/mod.rs:7443-7445 eb81b7e71b1fee3a
+core/mvcc/database/mod.rs:7618-7623 38de83ed933dc0e6
+core/mvcc/database/mod.rs:7988-7993 5a3d39e17317760a
+core/mvcc/database/mod.rs:8049-8054 33e41ca3a089e332
+core/mvcc/database/mod.rs:8056-8061 d364a81ff3e0f9b4
+core/mvcc/database/mod.rs:8058-8060 20e51f75ccf9a8d8
+core/mvcc/database/mod.rs:8081-8087 84031449638627e6
+core/mvcc/database/mod.rs:8097-8104 ba2716768b9b8304
 protocols/src/lib.rs:8 483c7d349218cddf

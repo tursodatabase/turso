@@ -7,4 +7,8 @@ package turso_protocols
 
 @[default_target] lean_lib TursoProtocols where
   roots := #[`TursoProtocols.Extracted.Types, `TursoProtocols.Extracted.Funs,
-    `TursoProtocols.Trusted.Dsl, `TursoProtocols.Trusted.DslTest, `TursoProtocols.CheckLib]
+    `TursoProtocols.Trusted.Dsl, `TursoProtocols.Trusted.DslTest, `TursoProtocols.CheckLib,
+    `TursoProtocols.Trusted.MvccExclModel, `TursoProtocols.Trusted.MvccExclProps,
+    `TursoProtocols.Proofs.MvccExclBase,
+    `TursoProtocols.Proofs.MvccExclSteps, `TursoProtocols.Proofs.MvccExcl,
+    `TursoProtocols.MvccExclCheck]
