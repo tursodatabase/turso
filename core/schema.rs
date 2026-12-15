@@ -6755,184 +6755,108 @@ pub fn create_table(
             // Issue: https://github.com/tursodatabase/turso/issues/3665
             let mut primary_key_desc_columns_constraint = false;
 
-            for ast::ColumnDefinition {
-                col_name,
-                col_type,
-                constraints,
-            } in columns
-            {
-                let name = col_name.as_str().to_string();
-                // Regular sqlite tables have an integer rowid that uniquely identifies a row.
-                // Even if you create a table with a column e.g. 'id INT PRIMARY KEY', there will still
-                // be a separate hidden rowid, and the 'id' column will have a separate index built for it.
-                //
-                // However:
-                // A column defined as exactly INTEGER PRIMARY KEY is a rowid alias, meaning that the rowid
-                // and the value of this column are the same.
-                // https://www.sqlite.org/lang_createtable.html#rowids_and_the_integer_primary_key
-                let ty_str = col_type
-                    .as_ref()
-                    .map(|t| column_declared_type(&t.name))
-                    .unwrap_or_default();
-
-                let ty_params: std::vec::Vec<Box<Expr>> = match col_type {
-                    Some(ast::Type {
-                        size: Some(ast::TypeSize::MaxSize(ref expr)),
-                        ..
-                    }) => std::vec![expr.clone()],
-                    Some(ast::Type {
-                        size: Some(ast::TypeSize::TypeSize(ref e1, ref e2)),
-                        ..
-                    }) => std::vec![e1.clone(), e2.clone()],
-                    Some(ast::Type {
-                        size: Some(ast::TypeSize::Modifiers(ref modifiers)),
-                        ..
-                    }) => modifiers.clone(),
-                    _ => std::vec::Vec::new(),
-                };
-
-                let ty = match col_type {
-                    Some(_) => type_from_name(&ty_str).0,
-                    None => Type::Null,
-                };
-
-                let mut default = None;
-                let mut generated: Option<Box<Expr>> = None;
-                let mut generated_stored = false;
-                let mut identity_col = None;
+            for definition in columns {
+                let name = definition.col_name.as_str();
                 let mut primary_key = false;
-                let mut notnull = false;
-                let mut explicit_notnull = false;
-                let mut notnull_conflict_clause = None;
                 let mut order = SortOrder::Asc;
-                let mut unique = false;
-                let mut collation = None;
-                // Type the column first. The constraint loop skips COLLATE for a typed column.
-                let value_type = declared_value_type(
-                    col_name.as_str(),
-                    col_type.as_ref(),
-                    constraints,
-                    is_strict,
+                let mut col = Column::from_definition_with(
+                    definition,
+                    FromDefinitionFlags::empty()
+                        .with(FromDefinitionFlags::InStrictTable, is_strict),
                     typing,
+                    |c_def| {
+                        match &c_def.constraint {
+                            ast::ColumnConstraint::Check { expr, source } => {
+                                check_constraints.try_push(CheckConstraint::new(
+                                    c_def.name.as_ref(),
+                                    expr,
+                                    source.as_deref(),
+                                    Some(name),
+                                ))?;
+                            }
+                            ast::ColumnConstraint::PrimaryKey {
+                                order: o,
+                                auto_increment,
+                                conflict_clause,
+                                ..
+                            } => {
+                                if !primary_key_columns.is_empty() {
+                                    crate::bail_parse_error!(
+                                        "table \"{}\" has more than one primary key",
+                                        tbl_name
+                                    );
+                                }
+                                primary_key = true;
+                                primary_key_placement = Some(ConstraintPlacement::Column);
+                                if *auto_increment {
+                                    has_autoincrement = true;
+                                }
+                                if let Some(o) = o {
+                                    order = *o;
+                                }
+                                unique_sets_columns.try_push(UniqueSet {
+                                    columns: try_vec![UniqueSetColumn {
+                                        name: name.to_owned(),
+                                        sort_order: order,
+                                        collation: None,
+                                        nulls_order: None,
+                                    }]?,
+                                    is_primary_key: true,
+                                    placement: ConstraintPlacement::Column,
+                                    conflict_clause: *conflict_clause,
+                                    constraint_name: c_def
+                                        .name
+                                        .as_ref()
+                                        .map(|n| n.as_str().to_owned()),
+                                })?;
+                            }
+                            ast::ColumnConstraint::Unique(conflict) => {
+                                unique_sets_columns.try_push(UniqueSet {
+                                    columns: try_vec![UniqueSetColumn {
+                                        name: name.to_owned(),
+                                        sort_order: order,
+                                        collation: None,
+                                        nulls_order: None,
+                                    }]?,
+                                    is_primary_key: false,
+                                    placement: ConstraintPlacement::Column,
+                                    conflict_clause: *conflict,
+                                    constraint_name: c_def
+                                        .name
+                                        .as_ref()
+                                        .map(|n| n.as_str().to_owned()),
+                                })?;
+                            }
+                            ast::ColumnConstraint::ForeignKey { .. } => {
+                                let fk = ForeignKey::from_column_constraint(
+                                    name,
+                                    c_def,
+                                    // Ranks the REFERENCES clauses of one column
+                                    // among themselves; renumber_foreign_keys gives
+                                    // the final numbers.
+                                    foreign_keys.len(),
+                                    supports_namespaces,
+                                    rules,
+                                    fk_column_count_check,
+                                )?;
+                                foreign_keys.try_push(Arc::new(fk))?;
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    },
                 )?;
-                for c_def in constraints {
-                    match &c_def.constraint {
-                        ast::ColumnConstraint::Check { expr, source } => {
-                            check_constraints.try_push(CheckConstraint::new(
-                                c_def.name.as_ref(),
-                                expr,
-                                source.as_deref(),
-                                Some(&name),
-                            ))?;
-                        }
-                        ast::ColumnConstraint::Generated { expr, typ, .. } => {
-                            generated = Some(expr.clone());
-                            generated_stored = typ
-                                .as_ref()
-                                .is_some_and(|t| matches!(t, ast::GeneratedColumnType::Stored));
-                        }
-                        ast::ColumnConstraint::PrimaryKey {
-                            order: o,
-                            auto_increment,
-                            conflict_clause,
-                            ..
-                        } => {
-                            if !primary_key_columns.is_empty() {
-                                crate::bail_parse_error!(
-                                    "table \"{}\" has more than one primary key",
-                                    tbl_name
-                                );
-                            }
-                            primary_key = true;
-                            primary_key_placement = Some(ConstraintPlacement::Column);
-                            if *auto_increment {
-                                has_autoincrement = true;
-                            }
-                            if let Some(o) = o {
-                                order = *o;
-                            }
-                            unique_sets_columns.try_push(UniqueSet {
-                                columns: try_vec![UniqueSetColumn {
-                                    name: name.clone(),
-                                    sort_order: order,
-                                    collation: None,
-                                    nulls_order: None,
-                                }]?,
-                                is_primary_key: true,
-                                placement: ConstraintPlacement::Column,
-                                conflict_clause: *conflict_clause,
-                                constraint_name: c_def.name.as_ref().map(|n| n.as_str().to_owned()),
-                            })?;
-                        }
-                        ast::ColumnConstraint::NotNull {
-                            nullable,
-                            conflict_clause,
-                            ..
-                        } => {
-                            notnull = !nullable;
-                            explicit_notnull = !nullable;
-                            notnull_conflict_clause = *conflict_clause;
-                        }
-                        ast::ColumnConstraint::Default(ref expr) => {
-                            default = Some(
-                                translate_ident_to_string_literal(expr)
-                                    .unwrap_or_else(|| expr.clone()),
-                            );
-                        }
-                        ast::ColumnConstraint::Unique(conflict) => {
-                            unique = true;
-                            unique_sets_columns.try_push(UniqueSet {
-                                columns: try_vec![UniqueSetColumn {
-                                    name: name.clone(),
-                                    sort_order: order,
-                                    collation: None,
-                                    nulls_order: None,
-                                }]?,
-                                is_primary_key: false,
-                                placement: ConstraintPlacement::Column,
-                                conflict_clause: *conflict,
-                                constraint_name: c_def.name.as_ref().map(|n| n.as_str().to_owned()),
-                            })?;
-                        }
-                        // The typer already read the collation with the type.
-                        ast::ColumnConstraint::Collate { .. } if value_type.is_some() => {}
-                        ast::ColumnConstraint::Collate { ref collation_name } => {
-                            let collation_seq = TextCollation::new(collation_name.as_str())?;
-                            if collation_seq.is_custom() {
-                                crate::bail_parse_error!(
-                                    "custom collations are not supported in schema definitions"
-                                );
-                            }
-                            collation = Some(collation_seq);
-                        }
-                        ast::ColumnConstraint::ForeignKey { .. } => {
-                            let fk = ForeignKey::from_column_constraint(
-                                &name,
-                                c_def,
-                                // Ranks the REFERENCES clauses of one column
-                                // among themselves; renumber_foreign_keys gives
-                                // the final numbers.
-                                foreign_keys.len(),
-                                supports_namespaces,
-                                rules,
-                                fk_column_count_check,
-                            )?;
-                            foreign_keys.try_push(Arc::new(fk))?;
-                        }
-                        ast::ColumnConstraint::Identity(kind) => {
-                            identity_col = Some(*kind);
-                        }
-                    }
-                }
+                // HIDDEN marks a column only in the schema of a virtual table.
+                col.set_hidden(false);
 
-                if let Some(ref gen_expr) = generated {
+                if let Some(gen_expr) = col.generated_expr() {
                     if primary_key {
                         bail_parse_error!(
                             "generated column \"{}\" cannot be part of the PRIMARY KEY",
                             name
                         );
                     }
-                    if default.is_some() {
+                    if col.default.is_some() {
                         bail_parse_error!(
                             "generated column \"{}\" cannot have a DEFAULT value",
                             name
@@ -6940,7 +6864,7 @@ pub fn create_table(
                     }
 
                     let referenced_cols = collect_column_dependencies_of_expr(rules, gen_expr);
-                    let current_col_name = normalize_ident(rules, &name);
+                    let current_col_name = normalize_ident(rules, name);
 
                     if referenced_cols.iter().any(|c| c == &current_col_name) {
                         bail_parse_error!("generated column \"{}\" cannot reference itself", name);
@@ -6948,66 +6872,36 @@ pub fn create_table(
                 }
 
                 if primary_key {
-                    primary_key_columns.try_push((name.clone(), order))?;
+                    primary_key_columns.try_push((name.to_owned(), order))?;
                     if order == SortOrder::Desc {
                         primary_key_desc_columns_constraint = true;
                     }
                 } else if primary_key_columns
                     .iter()
-                    .any(|(col_name, _)| ident::same(rules, col_name, &name))
+                    .any(|(col_name, _)| ident::same(rules, col_name, name))
                 {
-                    if generated.is_some() {
+                    if col.is_generated() {
                         crate::bail_parse_error!(
                             "generated column \"{}\" cannot be part of the PRIMARY KEY",
                             name
                         );
                     }
                     primary_key = true;
+                    col.set_primary_key(true);
                 }
 
-                let flags = ColDefFlags::empty()
-                    .with(ColDefFlags::InStrictTable, is_strict)
-                    .with(ColDefFlags::PrimaryKey, primary_key)
-                    .with(
-                        ColDefFlags::RowIdAlias,
-                        primary_key
-                            && !primary_key_desc_columns_constraint
-                            && primary_key_is_row_id(col_type.as_ref(), value_type, typing.typer)?,
-                    )
-                    .with(ColDefFlags::NotNull, notnull)
-                    .with(ColDefFlags::ExplicitNotNull, explicit_notnull)
-                    .with(ColDefFlags::Unique, unique);
-
-                let gen_type = generated.map(|expr| GeneratedType::new(expr, generated_stored));
-                let mut col = Column::new(
-                    name,
-                    ty_str,
-                    default,
-                    gen_type,
-                    ty,
-                    collation,
-                    ColDef {
-                        flags,
-                        notnull_conflict_clause,
-                    },
+                // A column whose type is exactly INTEGER and that is the PRIMARY KEY
+                // is a rowid alias: the rowid and the value of the column are the same.
+                // https://www.sqlite.org/lang_createtable.html#rowids_and_the_integer_primary_key
+                col.set_rowid_alias(
+                    primary_key
+                        && !primary_key_desc_columns_constraint
+                        && primary_key_is_row_id(
+                            definition.col_type.as_ref(),
+                            col.value_type(),
+                            typing.typer,
+                        )?,
                 );
-                col.generated_always = constraints.iter().any(|c| {
-                    matches!(
-                        c.constraint,
-                        ast::ColumnConstraint::Generated {
-                            generated_always: true,
-                            ..
-                        }
-                    )
-                });
-                col.identity = identity_col;
-                col.ty_params = ty_params.into_boxed_slice();
-                if let Some(t) = col_type.as_ref() {
-                    col.apply_written_type(t);
-                }
-                if let Some(value_type) = value_type {
-                    col.set_value_type(value_type);
-                }
                 cols.try_push(col)?;
             }
         }
@@ -7850,6 +7744,19 @@ impl Column {
         flags: FromDefinitionFlags,
         typing: ColumnTyping<'_>,
     ) -> Result<Self> {
+        Self::from_definition_with(value, flags, typing, |_| Ok(()))
+    }
+
+    /// Like [Self::from_definition], and calls `on_constraint` with each
+    /// constraint of the column, in the order of the definition. CREATE TABLE
+    /// uses it to collect the constraints that belong to the table, so that it
+    /// reports the first error in the SQL text.
+    fn from_definition_with(
+        value: &ColumnDefinition,
+        flags: FromDefinitionFlags,
+        typing: ColumnTyping<'_>,
+        mut on_constraint: impl FnMut(&ast::NamedColumnConstraint) -> Result<()>,
+    ) -> Result<Self> {
         let name = value.col_name.as_str();
 
         let mut default = None;
@@ -7870,21 +7777,23 @@ impl Column {
             typing,
         )?;
 
-        for ast::NamedColumnConstraint { constraint, .. } in &value.constraints {
-            match constraint {
+        for named_constraint in &value.constraints {
+            on_constraint(named_constraint)?;
+            match &named_constraint.constraint {
                 ast::ColumnConstraint::PrimaryKey { order, .. } => {
                     coldef.flags.insert(ColDefFlags::PrimaryKey);
                     primary_key_order = order.unwrap_or(SortOrder::Asc);
                 }
+                // A bare NULL constraint does nothing, as in SQLite
+                // (parse.y: `ccons ::= NULL onconf.`), so it keeps an earlier
+                // NOT NULL and its ON CONFLICT clause.
                 ast::ColumnConstraint::NotNull {
-                    nullable,
+                    nullable: false,
                     conflict_clause,
-                    ..
                 } => {
-                    coldef.flags.set(
-                        ColDefFlags::NotNull | ColDefFlags::ExplicitNotNull,
-                        !nullable,
-                    );
+                    coldef
+                        .flags
+                        .insert(ColDefFlags::NotNull | ColDefFlags::ExplicitNotNull);
                     coldef.notnull_conflict_clause = *conflict_clause;
                 }
                 ast::ColumnConstraint::Unique(..) => coldef.flags.insert(ColDefFlags::Unique),
