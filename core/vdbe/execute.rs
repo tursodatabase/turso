@@ -13728,6 +13728,27 @@ pub fn op_not_exists(
     Ok(InsnFunctionStepResult::Step)
 }
 
+pub(super) fn op_lock_row(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(LockRow { cursor_id, mode }, insn);
+    let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "LockRow");
+    let cursor = cursor.as_btree_mut();
+    if cursor.is_mvcc() {
+        let cursor = cursor as &mut dyn Any;
+        let Some(mvcc_cursor) = cursor.downcast_mut::<MvCursor>() else {
+            unreachable!("an MVCC cursor on a table or an index is an MvCursor");
+        };
+        mvcc_cursor.lock_current_row(*mode)?;
+    }
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
 pub fn op_offset_limit(
     _program: &Program,
     state: &mut ProgramState,
