@@ -177,7 +177,7 @@ pub fn choose_stored_pg_literal(
 /// the family when the parent's is unknown. A foreign key copies parent
 /// values into the child, and a wider child keeps keys of different
 /// widths.
-pub fn foreign_key_child_type_name(
+pub(super) fn foreign_key_child_type_name(
     ctx: &mut Context,
     policy: &Policy,
     data_type: DataType,
@@ -185,6 +185,7 @@ pub fn foreign_key_child_type_name(
     parent: Option<&'static str>,
 ) -> Option<&'static str> {
     let gap = KnownGap::TursopgChecksValuesOnlyWhenWriting;
+
     if !policy.avoids(gap) || holds_every_value(PgValueLimit::of(drawn), PgValueLimit::of(parent)) {
         return drawn;
     }

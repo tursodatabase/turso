@@ -692,6 +692,7 @@ fn no_index_drop_leaves_a_permuted_parent_key_while_the_gap_is_avoided() {
         .index(Index::new("p_ba", "p", vec!["b".to_string(), "a".to_string()]).unique())
         .index(Index::new("c_x", "c", vec!["x".to_string()]))
         .build();
+
     for (dialect, gap) in [
         (Dialect::Sqlite, KnownGap::PermutedParentKeyIsMismatch),
         (
@@ -713,6 +714,7 @@ fn no_index_drop_leaves_a_permuted_parent_key_while_the_gap_is_avoided() {
                 .iter()
                 .filter(|stmt| matches!(stmt, Stmt::DropIndex(drop) if drop.name == "p_ba"))
                 .count();
+
             (dropped, count)
         };
         let (dropped_permuted_key, count) = dropped(AvoidedGaps::all());

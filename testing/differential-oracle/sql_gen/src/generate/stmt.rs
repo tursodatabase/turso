@@ -1748,6 +1748,7 @@ pub fn generate_drop_index<C: Capabilities>(
     let ident_config = &policy.identifier_config;
 
     let mut indexes: Vec<&Index> = schema.indexes.iter().collect();
+
     // A drop that leaves a foreign key only a key in another column order
     // shows a different gap in each dialect.
     for gap in [
@@ -1757,11 +1758,13 @@ pub fn generate_drop_index<C: Capabilities>(
         if policy.avoids(gap) {
             let count = indexes.len();
             indexes.retain(|index| !leaves_permuted_parent_key(schema, index));
+
             if indexes.len() < count {
                 ctx.record_avoided_gap(gap);
             }
         }
     }
+
     // Try to use an existing index, or generate a plausible name
     let index_name = if let Some(index) = ctx.choose(&indexes) {
         index.qualified_name()
@@ -2628,6 +2631,7 @@ mod tests {
         let parent_drops = |dialect| {
             let generator: SqlGen<Full> =
                 SqlGen::new(schema.clone(), Policy::default().with_dialect(dialect));
+
             (0..300)
                 .filter(|&seed| {
                     let mut ctx = Context::new_with_seed(seed);

@@ -365,6 +365,7 @@ pub(super) fn declare_foreign_key<C: Capabilities>(
                     let drawn = choose_pg_type_name(ctx, data_type, policy);
                     let parent_type_name =
                         parent_type_name(ctx, policy, parent, parent_column, table);
+
                     foreign_key_child_type_name(ctx, policy, data_type, drawn, parent_type_name)
                 }
             };
@@ -546,7 +547,9 @@ fn parent_type_name(
             .find(|c| c.name == column)
             .and_then(|c| c.type_name);
     }
+
     let parent_table = table_literal_key(policy, parent.database.as_deref(), &parent.table);
+
     ctx.column_type_name(&parent_table, column)
         .and_then(known_pg_type_name)
 }
@@ -848,6 +851,7 @@ fn cross_child_type<C: Capabilities>(
             };
             let type_name =
                 foreign_key_child_type_name(ctx, policy, parent_type, drawn, parent_name);
+
             (parent_type, type_name)
         }
     }

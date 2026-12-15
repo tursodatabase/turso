@@ -41,6 +41,7 @@ impl GapStatements {
     /// names.
     fn cover(self, sql: &str) -> bool {
         let sql = sql.trim_start();
+
         match self {
             GapStatements::DropIndex => sql.starts_with("DROP INDEX "),
         }
@@ -347,9 +348,11 @@ mod tests {
             "22000",
             &AvoidedGaps::all(),
         );
+
         let Verdict::KnownGap(gap) = verdict else {
             panic!("42704 vs 22000 of DROP INDEX must be a known gap, got {verdict:?}");
         };
+
         assert_eq!(gap.gap, KnownGap::TursopgReportsMissingIndexAs22000);
     }
 
@@ -394,6 +397,7 @@ mod tests {
     fn sqlstate_pairs_of_gaps_not_avoided_mismatch() {
         let mut all_but_missing_index = AvoidedGaps::all();
         all_but_missing_index.remove(KnownGap::TursopgReportsMissingIndexAs22000);
+
         for avoided in [all_but_missing_index, AvoidedGaps::none()] {
             let verdict = compare_errors("DROP INDEX missing_index", "42704", "22000", &avoided);
             assert!(matches!(verdict, Verdict::Mismatch(_)), "{verdict:?}");
