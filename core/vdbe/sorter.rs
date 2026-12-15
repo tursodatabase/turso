@@ -6,6 +6,7 @@ use branches::mark_unlikely;
 use crate::sync::RwLock;
 use crate::sync::{atomic, Arc};
 use bumpalo::Bump;
+use smallvec::SmallVec;
 use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd, Reverse};
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -1066,7 +1067,10 @@ fn records_in_order<'a>(
 /// back from chunk files. Normal Drop semantics apply.
 struct BoxedSortableRecord {
     record: ImmutableRecord,
-    key_values: Vec<ValueRef<'static>>,
+    /// The values of the key, which point into `record`. Most sort keys have one
+    /// or two columns (an index key has its column and the rowid), and the
+    /// values of such a key need no allocation.
+    key_values: SmallVec<[ValueRef<'static>; 2]>,
     index_key_info: Rc<Vec<KeyInfo>>,
     deserialization_error: Option<LimboError>,
     /// Order-preserving prefix of the first key column; see [normalized_first_key].
@@ -1082,7 +1086,10 @@ impl BoxedSortableRecord {
         index_key_info: Rc<Vec<KeyInfo>>,
     ) -> Result<Self> {
         let mut value_iterator = record.iter()?;
-        let mut key_values = Vec::try_with_capacity_ext(key_len)?;
+        let mut key_values = SmallVec::new();
+        key_values
+            .try_reserve_exact(key_len)
+            .map_err(|_| LimboError::OutOfMemory)?;
         let mut deserialization_error = None;
 
         for _ in 0..key_len {
@@ -1090,9 +1097,8 @@ impl BoxedSortableRecord {
                 Some(Ok(value)) => {
                     // SAFETY: value points into record which lives as long as this struct
                     let value: ValueRef<'static> = unsafe { std::mem::transmute(value) };
-                    key_values
-                        .push_within_capacity(value)
-                        .expect("sort key vector was preallocated");
+                    // The room for all the values was reserved above.
+                    key_values.push(value);
                 }
                 Some(Err(err)) => {
                     mark_unlikely();
