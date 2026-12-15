@@ -488,7 +488,8 @@ struct WhereTermsInfo {
     /// One entry for each `WHERE` term, in the same order.
     terms: Vec<WhereTermInfo>,
     /// For each table, the union of the table masks of the terms that read it.
-    table_connections: Vec<TableMask>,
+    /// Most searches have one table, so the list keeps one entry inline.
+    table_connections: SmallVec<[TableMask; 1]>,
     /// The unconsumed terms that do more work than one simple condition.
     terms_with_extra_work: Vec<ExtraWorkTerm>,
 }
@@ -1444,7 +1445,9 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
 
     // The search does not change the WHERE terms, so the multi-index planning
     // work that depends only on a table and the terms is done once per table.
-    let multi_index_work: Vec<MultiIndexTableWork> = joined_tables
+    // Most searches have one table, so this list and the list of table row
+    // estimates keep the entry of one table inline.
+    let multi_index_work: SmallVec<[MultiIndexTableWork; 1]> = joined_tables
         .iter()
         .map(|_| MultiIndexTableWork::default())
         .collect();
@@ -1460,7 +1463,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         resolver,
         num_tables,
     )?;
-    let table_rows: Vec<TableRows> = base_table_rows
+    let table_rows: SmallVec<[TableRows; 1]> = base_table_rows
         .iter()
         .map(|rows| TableRows::new(*rows, params))
         .collect();
@@ -2051,8 +2054,12 @@ fn compute_greedy_join_order(
 }
 
 /// For each table, the union of the table masks of the WHERE terms that read it.
-fn table_connections(num_tables: usize, where_terms: &[WhereTermInfo]) -> Result<Vec<TableMask>> {
-    let mut connections = vec![TableMask::default(); num_tables];
+fn table_connections(
+    num_tables: usize,
+    where_terms: &[WhereTermInfo],
+) -> Result<SmallVec<[TableMask; 1]>> {
+    let mut connections: SmallVec<[TableMask; 1]> =
+        smallvec::smallvec![TableMask::default(); num_tables];
     for term in where_terms {
         for table in term.table_mask.iter() {
             if let Some(connected) = connections.get_mut(table) {
