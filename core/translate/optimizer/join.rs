@@ -1498,7 +1498,8 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // table is in the order. The search builds many join orders, so it copies
     // the members from here, and does not read them from the joined tables
     // each time. In this order, they are also the naive left-to-right plan.
-    let members: Vec<JoinOrderMember> = joined_tables
+    // Most queries join few tables, so the list keeps them inline.
+    let members: SmallVec<[JoinOrderMember; JOIN_TABLES_INLINE]> = joined_tables
         .iter()
         .enumerate()
         .map(|(i, t)| JoinOrderMember {
