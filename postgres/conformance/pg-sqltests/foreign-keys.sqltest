@@ -1795,3 +1795,29 @@ test fk-self-reference-numeric-key-int-reference {
 expect {
     1
 }
+
+# A foreign key without a name gets the name <table>_<columns>_fkey, with
+# the first number that no other constraint of the table has. It keeps the
+# name when the table gets a new name.
+test fk-without-a-name-gets-the-default-name {
+    CREATE TABLE fkn_p (id int PRIMARY KEY, u int UNIQUE, UNIQUE (id, u));
+    CREATE TABLE fkn_c (
+        a int REFERENCES fkn_p,
+        b int REFERENCES fkn_p (u),
+        FOREIGN KEY (a) REFERENCES fkn_p (u),
+        CONSTRAINT fkn_c_b_fkey1 FOREIGN KEY (b) REFERENCES fkn_p,
+        FOREIGN KEY (b) REFERENCES fkn_p,
+        FOREIGN KEY (a, b) REFERENCES fkn_p (id, u)
+    );
+    ALTER TABLE fkn_c RENAME TO fkn_d;
+    SELECT conname FROM pg_constraint
+    WHERE contype = 'f' AND conrelid = 'fkn_d'::regclass ORDER BY conname;
+}
+expect {
+    fkn_c_a_b_fkey
+    fkn_c_a_fkey
+    fkn_c_a_fkey1
+    fkn_c_b_fkey
+    fkn_c_b_fkey1
+    fkn_c_b_fkey2
+}
