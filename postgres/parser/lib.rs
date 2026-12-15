@@ -5,6 +5,7 @@ pub mod copy;
 mod create_function;
 pub mod datetime_unit;
 pub mod functions;
+mod grammar_error;
 mod identifier_list;
 mod names;
 mod policy_condition;
@@ -165,7 +166,7 @@ pub use type_name::{parse_type_name, WrittenTypeName};
 
 /// Parse a PostgreSQL SQL statement using pg_query
 pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
-    pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
+    pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(|error| parse_error(sql, error))
 }
 
 /// Parses a CREATE TABLE or ALTER TABLE statement, but does not truncate the
@@ -212,23 +213,15 @@ fn restore_engine_name(
 }
 
 /// The error for SQL that pg_query refuses. pg_query gives only the message
-/// of PostgreSQL's error, not its SQLSTATE, so the errors that PostgreSQL
-/// does not report as syntax errors are recognized by their message.
-fn parse_error(error: pg_query::Error) -> ParseError {
-    match &error {
-        pg_query::Error::Parse(message) if is_reserved_role_name_error(message) => {
-            ParseError::sqlstate(sqlstate::SQLSTATE_RESERVED_NAME, message.clone())
+/// of PostgreSQL's error, not its SQLSTATE and its hint, so the errors of the
+/// grammar that are not plain syntax errors are recognized by their message.
+fn parse_error(sql: &str, error: pg_query::Error) -> ParseError {
+    if let pg_query::Error::Parse(message) = &error {
+        if let Some(error) = grammar_error::grammar_error(sql, message) {
+            return error;
         }
-        _ => ParseError::PgQuery(error.into()),
     }
-}
-
-/// Whether the message is PostgreSQL's error for a role name that the
-/// grammar refuses, such as `role name "none" is reserved` or
-/// `CURRENT_USER cannot be used as a role name here`.
-fn is_reserved_role_name_error(message: &str) -> bool {
-    (message.starts_with("role name \"") && message.ends_with("\" is reserved"))
-        || message.ends_with(" cannot be used as a role name here")
+    ParseError::PgQuery(error.into())
 }
 
 /// Whether the first statement in `parsed` sends rows to the client.
@@ -267,7 +260,11 @@ fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
 /// FUNCTION do not end the statement. Text with a syntax error is an error,
 /// because PostgreSQL runs none of the statements in it.
 pub fn split_statements(sql: &str) -> Result<Vec<String>, ParseError> {
-    let parts = pg_query::split_with_parser(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
+    let parts = pg_query::split_with_parser(sql).map_err(|error| match error {
+        pg_query::Error::Split(message) => grammar_error::grammar_error(sql, &message)
+            .unwrap_or_else(|| ParseError::PgQuery(pg_query::Error::Split(message).into())),
+        error => ParseError::PgQuery(error.into()),
+    })?;
     Ok(parts
         .into_iter()
         .map(|s| s.trim().to_string())

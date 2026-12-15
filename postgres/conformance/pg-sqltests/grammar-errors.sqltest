@@ -1,0 +1,91 @@
+# Errors of the grammar and the scanner of PostgreSQL that do not have the
+# SQLSTATE syntax_error. pg_query gives only the message of such an error,
+# so tursopg finds the SQLSTATE from the message.
+
+@database :memory:
+
+test frame-start-unbounded-following-is-a-windowing-error {
+    SELECT count(*) OVER (ROWS UNBOUNDED FOLLOWING) FROM (VALUES (1)) v(a);
+}
+@sqlstate 42P20
+expect error {
+    frame start cannot be UNBOUNDED FOLLOWING
+}
+
+test unique-predicate-is-not-implemented {
+    SELECT 1 WHERE UNIQUE (SELECT 1);
+}
+@sqlstate 0A000
+expect error {
+    UNIQUE predicate is not yet implemented
+}
+
+test alter-constraint-not-valid-is-not-supported {
+    ALTER TABLE t ALTER CONSTRAINT c NOT VALID;
+}
+@sqlstate 0A000
+expect error {
+    constraints cannot be altered to be NOT VALID
+}
+
+test json-table-path-that-is-not-a-string-is-not-supported {
+    SELECT * FROM json_table('{}', 1 COLUMNS (a int PATH '$.a'));
+}
+@sqlstate 0A000
+expect error {
+    only string constants are supported in JSON_TABLE path specification
+}
+
+# The scanner checks that the bytes that the escapes of a string give are
+# valid UTF-8.
+test invalid-byte-in-an-escape-string {
+    SELECT E'\xff';
+}
+@sqlstate 22021
+expect error {
+    invalid byte sequence for encoding "UTF8": 0xff
+}
+
+test float-precision-below-one-bit-is-an-invalid-parameter-value {
+    CREATE TABLE fp (a float(0));
+}
+@sqlstate 22023
+expect error {
+    precision for type float must be at least 1 bit
+}
+
+# The two errors below have the same message. The scanner gives the first,
+# and the parser gives the second.
+test bad-unicode-escape-in-an-escape-string {
+    SELECT E'\u00zz';
+}
+@sqlstate 22025
+expect error {
+    invalid Unicode escape
+}
+
+test bad-unicode-escape-in-a-unicode-string {
+    SELECT U&'\00zz';
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode escape
+}
+
+# The first error in the text wins.
+test bad-unicode-escape-in-a-unicode-string-before-one-in-an-escape-string {
+    SELECT U&'\00zz', E'\u00zz';
+}
+@sqlstate 42601
+expect error {
+    invalid Unicode escape
+}
+
+# This error has the SQLSTATE syntax_error and a hint.
+test limit-with-a-comma-is-a-syntax-error {
+    SELECT 1 LIMIT 1, 2;
+}
+@sqlstate 42601
+expect error {
+    LIMIT #,# syntax is not supported
+}
