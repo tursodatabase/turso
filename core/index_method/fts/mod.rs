@@ -1422,9 +1422,12 @@ pub struct FtsCursor {
     /// in `segments[..].deleted`, which this transaction's own reads use.
     pending_tombstone_rows: Vec<DocumentIdentity>,
     /// Row publication in flight (statement flush, control row, or merge).
-    publish: Option<PendingPublish>,
+    /// Boxed, because only a write makes one, and a query cursor keeps no
+    /// room for it.
+    publish: Option<Box<PendingPublish>>,
     /// A merge that is still claiming its input segments.
-    merge_claim: Option<SegmentClaimer>,
+    /// Boxed for the reason of `publish`.
+    merge_claim: Option<Box<SegmentClaimer>>,
     optimize_state: OptimizeState,
     statement_commit_state: StatementCommitState,
     /// Segment ids this transaction published into the shared byte cache;
@@ -2325,11 +2328,11 @@ impl FtsCursor {
         if inserts.is_empty() && new_segment.is_none() {
             return Ok(());
         }
-        self.publish = Some(PendingPublish {
+        self.publish = Some(Box::new(PendingPublish {
             inserter: Some(RowInserter::new(inserts)),
             deleter: None,
             apply: PublishApply::AppendSegment(new_segment),
-        });
+        }));
         Ok(())
     }
 
@@ -2434,7 +2437,7 @@ impl FtsCursor {
             return_if_io!(inserter.step(cursor.as_mut()));
             publish.inserter = None;
         }
-        let publish = self.publish.take().expect("publication checked above");
+        let publish = *self.publish.take().expect("publication checked above");
         match publish.apply {
             PublishApply::Nothing => {}
             PublishApply::AppendSegment(new_segment) => {
@@ -2466,7 +2469,7 @@ impl FtsCursor {
             .iter()
             .map(LoadedSegment::id)
             .filter(|id| candidates.contains(id));
-        self.merge_claim = Some(SegmentClaimer::new(ordered));
+        self.merge_claim = Some(Box::new(SegmentClaimer::new(ordered)));
     }
 
     /// Finish the claim staged by `stage_merge_claim`, then build one
@@ -2483,7 +2486,7 @@ impl FtsCursor {
             .as_mut()
             .ok_or_else(|| LimboError::InternalError("cursor not initialized".into()))?;
         return_if_io!(claimer.step(cursor.as_mut()));
-        let claimer = self.merge_claim.take().expect("claim checked above");
+        let claimer = *self.merge_claim.take().expect("claim checked above");
         let (claimed, taken) = claimer.into_outcome();
         self.shared
             .stats
@@ -2635,11 +2638,11 @@ impl FtsCursor {
             );
             new_segments.push(segment);
         }
-        self.publish = Some(PendingPublish {
+        self.publish = Some(Box::new(PendingPublish {
             inserter: Some(RowInserter::new(inserts)),
             deleter: Some(RowDeleter::new(deletes)),
             apply: PublishApply::ReplaceSegments(new_segments),
-        });
+        }));
         Ok(())
     }
 
@@ -3223,7 +3226,7 @@ impl IndexMethodCursor for FtsCursor {
         self.open_cursor(&conn, database_id)?;
         self.claim_writer_slot()?;
         let control = FtsControl::new(self.mint_index_incarnation());
-        self.publish = Some(PendingPublish {
+        self.publish = Some(Box::new(PendingPublish {
             inserter: Some(RowInserter::new(vec![PendingRow {
                 path: FTS2_CONTROL_PATH.to_string(),
                 chunk_no: 0,
@@ -3231,7 +3234,7 @@ impl IndexMethodCursor for FtsCursor {
             }])),
             deleter: None,
             apply: PublishApply::Nothing,
-        });
+        }));
         self.control = Some(control);
         // A fresh index has an empty visible set; the CREATE INDEX
         // statement's population inserts can proceed without a scan.
