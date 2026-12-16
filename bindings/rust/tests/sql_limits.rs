@@ -332,6 +332,45 @@ async fn strict_type_check_validates_after_affinity_conversion() -> turso::Resul
         .query("SELECT count(*) FROM t INDEXED BY idx_t_k WHERE k = 2", ())
         .await?;
     assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 0);
+
+    // A STRICT ANY column skips type conversion, but its plain value still
+    // counts toward the value limit. An older row reads the added column's
+    // default when it is updated.
+    conn.execute(
+        "CREATE TABLE t_any(id INTEGER PRIMARY KEY, k INTEGER) STRICT",
+        (),
+    )
+    .await?;
+    conn.execute("CREATE INDEX idx_t_any_k ON t_any(k)", ())
+        .await?;
+    conn.execute("INSERT INTO t_any VALUES (1, 1)", ()).await?;
+    conn.execute("ALTER TABLE t_any ADD COLUMN v ANY DEFAULT 'abc'", ())
+        .await?;
+    conn.execute("BEGIN", ()).await?;
+    conn.set_sql_limits(limits(Some(2), None, None))?;
+    let result = conn
+        .execute("UPDATE t_any SET k = 2 WHERE id = 1", ())
+        .await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+    conn.execute("COMMIT", ()).await?;
+    conn.set_sql_limits(SqlLimits::new())?;
+    let mut rows = conn.query("SELECT k, v FROM t_any", ()).await?;
+    let row = rows.next().await?.unwrap();
+    assert_eq!(row.get::<i64>(0)?, 1);
+    assert_eq!(row.get::<String>(1)?, "abc");
+    assert!(rows.next().await?.is_none());
+    let mut rows = conn
+        .query("SELECT v FROM t_any INDEXED BY idx_t_any_k WHERE k = 1", ())
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "abc");
+    assert!(rows.next().await?.is_none());
+    let mut rows = conn
+        .query(
+            "SELECT count(*) FROM t_any INDEXED BY idx_t_any_k WHERE k = 2",
+            (),
+        )
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 0);
     Ok(())
 }
 

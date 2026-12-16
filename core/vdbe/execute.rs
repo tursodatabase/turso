@@ -2768,11 +2768,11 @@ pub fn op_type_check(
                             col.name.as_deref().unwrap_or("")
                         )));
                     }
-                    if let Register::Value(value) = reg {
-                        limits.check_value(value)?;
-                    }
                 }
                 StrictType::Any => {}
+            }
+            if let Register::Value(value) = reg {
+                limits.check_value(value)?;
             }
             Ok(())
         },
