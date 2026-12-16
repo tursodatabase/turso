@@ -186,7 +186,7 @@ impl PgWireServerHandlers for TursoPgFactory {
 }
 
 /// Accepts a connection like `NoopHandler`, except when the startup packet
-/// asks for a session time zone other than UTC.
+/// asks for a session time zone that the session cannot have.
 struct UtcOnlyStartupHandler;
 
 #[async_trait]
@@ -204,7 +204,7 @@ impl StartupHandler for UtcOnlyStartupHandler {
         if let PgWireFrontendMessage::Startup(startup) = &message {
             // PostgreSQL gives the TimeZone parameter priority over `options`.
             // Refusing any non-UTC zone needs no precedence rule.
-            let non_utc = startup
+            let refused = startup
                 .parameters
                 .iter()
                 .flat_map(|(name, value)| -> Vec<&str> {
@@ -216,20 +216,19 @@ impl StartupHandler for UtcOnlyStartupHandler {
                         Vec::new()
                     }
                 })
-                .find(|zone| !is_utc(zone));
-            if let Some(zone) = non_utc {
+                .find_map(|zone| turso_pg::check_time_zone(zone).err());
+            if let Some(error) = refused {
                 let mut info = ErrorInfo::new(
                     "FATAL".to_owned(),
-                    SQLSTATE_FEATURE_NOT_SUPPORTED.to_owned(),
-                    format!(
-                        "time zone \"{}\" is not supported; tursopg supports only UTC",
-                        error_field_value(zone)
-                    ),
+                    error.sqlstate.to_owned(),
+                    error_field_value(&error.message),
                 );
-                info.hint = Some(
-                    "Set the TimeZone connection parameter to UTC (in psql, PGTZ=UTC). Times with time zone are then shown in UTC."
-                        .to_owned(),
-                );
+                if error.sqlstate == SQLSTATE_FEATURE_NOT_SUPPORTED {
+                    info.hint = Some(
+                        "Set the TimeZone connection parameter to UTC (in psql, PGTZ=UTC). Times with time zone are then shown in UTC."
+                            .to_owned(),
+                    );
+                }
                 return Err(PgWireError::UserError(Box::new(info)));
             }
         }
@@ -255,25 +254,6 @@ fn time_zones_in_options(options: &str) -> Vec<&str> {
         }
     }
     zones
-}
-
-/// Whether `zone` names UTC exactly.
-fn is_utc(zone: &str) -> bool {
-    const UTC_NAMES: [&str; 11] = [
-        "utc",
-        "etc/utc",
-        "gmt",
-        "etc/gmt",
-        "uct",
-        "universal",
-        "zulu",
-        "+00",
-        "+00:00",
-        "00:00",
-        "0",
-    ];
-    let zone = zone.trim();
-    UTC_NAMES.iter().any(|name| zone.eq_ignore_ascii_case(name))
 }
 
 #[async_trait]
@@ -2432,12 +2412,9 @@ mod tests {
         )
         .unwrap();
         let conn = PgConnection::connect(&db).unwrap();
-        conn.execute("SELECT set_config('request.jwt.claim.sub', '11111111-2222-3333-4444-555555555555', false)")
-            .unwrap();
         for (sql, expected_type) in [
             ("SELECT booleq(true, true)", Type::BOOL),
             ("SELECT now()", Type::TIMESTAMPTZ),
-            ("SELECT auth.uid()", Type::UUID),
             (
                 "SELECT CAST('2024-01-05 10:00:00+00' AS timestamptz)",
                 Type::TIMESTAMPTZ,

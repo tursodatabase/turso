@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 use turso_core::{LimboError, OpenFlags};
+use turso_parser::complete::CompletionScanner;
 
 #[derive(Copy, Clone)]
 pub enum DbLocation {
@@ -235,23 +236,29 @@ impl<'a> ApplyWriter<'a> {
         }
     }
 
-    // Find the next statement terminator ;\n or ;\r\n in a byte buffer.
-    // Returns (end_idx_inclusive, drain_len), where drain_len includes the newline(s).
+    // Find the next statement end in a byte buffer.
+    // Returns (end_idx_inclusive, drain_len), where drain_len includes the
+    // trailing newline(s) when present.
+    //
+    // A semicolon only ends a statement when the parser's completion scanner
+    // counts it as a finished statement. Semicolons inside strings, quoted
+    // identifiers, and comments do not count, and a CREATE TRIGGER body only
+    // finishes at its closing END;. This keeps .clone from cutting a dumped
+    // statement at a semicolon inside a text value or a trigger body.
     fn find_stmt_end(buf: &[u8]) -> Option<(usize, usize)> {
-        let mut i = 0;
-        while i < buf.len() {
-            // Look for ';'
-            if buf[i] == b';' {
-                // Accept ;\n
-                if i + 1 < buf.len() && buf[i + 1] == b'\n' {
-                    return Some((i, 2));
+        let mut scanner = CompletionScanner::default();
+        for (i, byte) in buf.iter().enumerate() {
+            let finished = scanner.statements();
+            scanner.feed(std::slice::from_ref(byte));
+            if scanner.statements() > finished {
+                let mut drain_len = 1;
+                if buf.get(i + 1) == Some(&b'\n') {
+                    drain_len = 2;
+                } else if buf.get(i + 1) == Some(&b'\r') && buf.get(i + 2) == Some(&b'\n') {
+                    drain_len = 3;
                 }
-                // Accept ;\r\n
-                if i + 2 < buf.len() && buf[i + 1] == b'\r' && buf[i + 2] == b'\n' {
-                    return Some((i, 3));
-                }
+                return Some((i, drain_len));
             }
-            i += 1;
         }
         None
     }
@@ -405,3 +412,78 @@ pub const AFTER_HELP_MSG: &str = r#"Usage Examples:
 Note:
 - All SQL commands must end with a semicolon (;).
 - Special commands start with a dot (.) and are not required to end with a semicolon."#;
+
+#[cfg(test)]
+mod stmt_end_tests {
+    use super::ApplyWriter;
+
+    fn end(buf: &[u8]) -> Option<(usize, usize)> {
+        ApplyWriter::<'_>::find_stmt_end(buf)
+    }
+
+    #[test]
+    fn plain_statement_end() {
+        let buf = b"SELECT 1;\nSELECT 2;\n";
+        assert_eq!(end(buf), Some((8, 2)));
+    }
+
+    #[test]
+    fn semicolon_newline_inside_string_is_not_a_boundary() {
+        let buf = b"INSERT INTO t VALUES('x;\ny');\n";
+        assert_eq!(end(buf), Some((28, 2)));
+    }
+
+    #[test]
+    fn escaped_quote_inside_string() {
+        let buf = b"INSERT INTO t VALUES('it''s;\nfine');\n";
+        assert_eq!(end(buf), Some((35, 2)));
+    }
+
+    #[test]
+    fn semicolon_newline_inside_quoted_identifier() {
+        let buf = b"SELECT \"a;\nb\" FROM t;\n";
+        assert_eq!(end(buf), Some((20, 2)));
+    }
+
+    #[test]
+    fn semicolon_newline_inside_comments() {
+        let buf = b"SELECT 1 -- a;\nb\n;\n";
+        assert_eq!(end(buf), Some((17, 2)));
+        let buf = b"SELECT /* ;\n */ 1;\n";
+        assert_eq!(end(buf), Some((17, 2)));
+    }
+
+    #[test]
+    fn crlf_terminator() {
+        let buf = b"SELECT 1;\r\n";
+        assert_eq!(end(buf), Some((8, 3)));
+    }
+
+    #[test]
+    fn semicolon_terminates_without_newline() {
+        let buf = b"SELECT 1;SELECT 2;\n";
+        assert_eq!(end(buf), Some((8, 1)));
+    }
+
+    #[test]
+    fn unterminated_string_hides_terminator() {
+        let buf = b"INSERT INTO t VALUES('x;\ny);\n";
+        assert_eq!(end(buf), None);
+    }
+
+    #[test]
+    fn semicolons_inside_trigger_body_are_not_boundaries() {
+        let buf = b"CREATE TRIGGER trg AFTER INSERT ON t BEGIN\nINSERT INTO log VALUES(1);\nEND;\nSELECT 1;\n";
+        let (end, _) = end(buf).expect("trigger should complete at END;");
+        assert!(buf[..=end].ends_with(b"END;"));
+        assert!(!buf[..=end].windows(8).any(|w| w == b"SELECT 1"));
+    }
+
+    #[test]
+    fn create_temp_trigger_is_not_a_boundary_either() {
+        let buf =
+            b"create temp trigger trg after insert on t begin\ninsert into log values(1);\nend;\n";
+        let (end, _) = end(buf).expect("trigger should complete at end;");
+        assert!(buf[..=end].ends_with(b"end;"));
+    }
+}

@@ -97,6 +97,33 @@ fn policies_are_visible_to_another_connection_and_kept_after_reopening() {
     assert_eq!(rows(&alice, listed_policies), policies);
 }
 
+/// The stored text of this condition parses to a tree that is not the tree
+/// that `CREATE POLICY` compiled. The session must use the tree that a
+/// reopen reads.
+#[test]
+fn a_policy_limits_the_same_rows_before_and_after_reopening() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE numbers (n bigint)").unwrap();
+    conn.execute("INSERT INTO numbers VALUES (-9223372036854775808), (1)")
+        .unwrap();
+    conn.execute("GRANT SELECT ON numbers TO alice").unwrap();
+    conn.execute("ALTER TABLE numbers ENABLE ROW LEVEL SECURITY")
+        .unwrap();
+    conn.execute("CREATE POLICY smallest ON numbers USING (n = -9223372036854775808)")
+        .unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    let visible = rows(&conn, "SELECT n FROM numbers");
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("SET ROLE alice").unwrap();
+    assert_eq!(rows(&conn, "SELECT n FROM numbers"), visible);
+}
+
 #[test]
 fn policy_is_dropped_when_its_statement_rolls_back() {
     let db = TempDatabase::builder().build();

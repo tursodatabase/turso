@@ -460,3 +460,40 @@ expect {
     123456790.123|246913578.246|[123456790.123]
     123456790.123|10000000001
 }
+
+test a-numeric-constant-above-the-range-of-float8-is-refused {
+    SELECT 1e400::float8;
+}
+@sqlstate 22003
+expect error {}
+
+test a-numeric-above-the-range-of-float8-is-refused {
+    SELECT (1e400::numeric)::float8;
+}
+@sqlstate 22003
+expect error {}
+
+test a-numeric-below-the-range-of-float8-is-refused {
+    SELECT (1e-400::numeric)::float8;
+}
+@sqlstate 22003
+expect error {}
+
+test a-numeric-above-the-range-of-float4-is-refused {
+    SELECT (1e40::numeric)::float4;
+}
+@sqlstate 22003
+expect error {}
+
+test a-numeric-below-the-range-of-float4-is-refused {
+    SELECT (1e-50::numeric)::float4;
+}
+@sqlstate 22003
+expect error {}
+
+test a-numeric-that-is-not-a-number-casts-to-a-float {
+    SELECT ('NaN'::numeric)::float8, ('Infinity'::numeric)::float4;
+}
+expect {
+    NaN|Infinity
+}

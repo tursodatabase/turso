@@ -486,6 +486,7 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
             conn.execute("CREATE TABLE app.docs (id int PRIMARY KEY)")
                 .unwrap();
             conn.execute("ALTER TABLE app.docs OWNER TO alice").unwrap();
+            conn.execute("GRANT USAGE ON SCHEMA app TO alice").unwrap();
             if matches!(stored_as, StoredAs::MvccCheckpointed) {
                 conn.inner()
                     .execute("PRAGMA wal_checkpoint(TRUNCATE)")

@@ -262,6 +262,48 @@ where
     }
 }
 
+/// The comments of the instructions in the rows of `EXPLAIN`.
+trait ProgramComments {
+    fn program_comments(&self) -> Vec<String>;
+}
+
+impl ProgramComments for Vec<Vec<rusqlite::types::Value>> {
+    fn program_comments(&self) -> Vec<String> {
+        let comment = turso_core::vdbe::explain::EXPLAIN_COLUMNS
+            .iter()
+            .position(|&name| name == "comment")
+            .expect("EXPLAIN has a comment column");
+        self.iter()
+            .filter_map(|row| match row.get(comment) {
+                Some(rusqlite::types::Value::Text(text)) if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+pub(crate) trait AssertProgram {
+    fn has_comment_containing(self, text: &str) -> Self;
+}
+
+impl<S, D, R> AssertProgram for Spec<'_, S, D, R>
+where
+    S: ProgramComments,
+    R: FailingStrategy,
+{
+    fn has_comment_containing(mut self, text: &str) -> Self {
+        let comments = self.subject().program_comments();
+        if !comments.iter().any(|c| c.contains(text)) {
+            let expression = self.expression().to_string();
+            let program = comments.join("\n            ");
+            self.do_fail_with_message(format!(
+                "expected {expression} to have an instruction comment that contains {text:?}\n  comments: {program}"
+            ));
+        }
+        self
+    }
+}
+
 fn plan_target<'d>(detail: &'d str, keyword: &str) -> Option<&'d str> {
     detail
         .strip_prefix(keyword)

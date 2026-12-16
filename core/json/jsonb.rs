@@ -161,10 +161,11 @@ fn push_text_with_escapes(
 /// the length of `rest`, and without `BOUNDED` it is the length of `rest`.
 ///
 /// On x86_64, each step tests 16 bytes with SSE2, which is part of the x86_64
-/// baseline. With `BOUNDED`, a step can read bytes of `rest` after `limit`, and
-/// ignores them, so a short string followed by more of the document is tested
-/// in one step. The last bytes, and the bytes on other targets, are tested one
-/// at a time with `table`.
+/// baseline. On aarch64, each step tests 16 bytes with NEON, which is part of
+/// the AArch64 baseline. With `BOUNDED`, a step can read bytes of `rest` after
+/// `limit`, and ignores them, so a short string followed by more of the
+/// document is tested in one step. The last bytes, and the bytes on other
+/// targets, are tested one at a time with `table`.
 ///
 /// The parser scans to the end of `rest`, and stops at the closing quote. The
 /// checks of `limit` cost the parser about 4% with Rust 1.88, so its copy of
@@ -218,8 +219,15 @@ fn first_marked_byte<const QUOTE_AND_BACKSLASH: bool, const BOUNDED: bool>(
         }
         offset
     };
-    // Only the x86_64 loop reads `quote`. Other targets scan with `table` alone.
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let start = if rest.len() >= 16 {
+        first_marked_byte_neon::<QUOTE_AND_BACKSLASH, BOUNDED>(rest, limit, quote)
+    } else {
+        0
+    };
+    // Only the x86_64 and aarch64 loops read `quote`. Other targets scan
+    // with `table` alone.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let start = {
         let _ = quote;
         0
@@ -237,6 +245,61 @@ fn first_marked_byte<const QUOTE_AND_BACKSLASH: bool, const BOUNDED: bool>(
             .iter()
             .position(|&c| table[c as usize])
             .unwrap_or(tail.len())
+}
+
+/// The NEON loop of `first_marked_byte`: the offset of the first marked
+/// byte in whole 16-byte steps, or `limit` when `BOUNDED` and the first
+/// marked byte is at or after `limit`. Out of line, so that the loop does
+/// not grow the stack frames of the recursive parser that calls it.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+fn first_marked_byte_neon<const QUOTE_AND_BACKSLASH: bool, const BOUNDED: bool>(
+    rest: &[u8],
+    limit: usize,
+    quote: u8,
+) -> usize {
+    use std::arch::aarch64::{
+        vandq_u8, vceqq_u8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vorrq_u8, vpaddlq_u16,
+        vpaddlq_u32, vpaddlq_u8, vst1q_u8,
+    };
+    let mut offset = 0;
+    // SAFETY: NEON is part of the AArch64 baseline, so the intrinsics are
+    // available, and the loop condition keeps each unaligned 16-byte load
+    // inside `rest`.
+    unsafe {
+        let quotes = vdupq_n_u8(quote);
+        let backslashes = vdupq_n_u8(b'\\');
+        let top_bits = vdupq_n_u8(0xE0);
+        let zero = vdupq_n_u8(0);
+        while (!BOUNDED || offset < limit) && offset + 16 <= rest.len() {
+            let chunk = vld1q_u8(rest.as_ptr().add(offset));
+            // A byte is a control character when it is at most 0x1F: its
+            // top three bits are then all zero.
+            let mut marked = vceqq_u8(vandq_u8(chunk, top_bits), zero);
+            if QUOTE_AND_BACKSLASH {
+                marked = vorrq_u8(
+                    marked,
+                    vorrq_u8(vceqq_u8(chunk, quotes), vceqq_u8(chunk, backslashes)),
+                );
+            }
+            // The widening adds fold the sixteen marked bytes into two
+            // 64-bit sums; either sum is nonzero only when a byte is
+            // marked. This tests the whole chunk without a store.
+            let sums = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(marked)));
+            if vgetq_lane_u64(sums, 0) | vgetq_lane_u64(sums, 1) != 0 {
+                let mut buf = [0u8; 16];
+                vst1q_u8(buf.as_mut_ptr(), marked);
+                // The chunk has a marked byte, so this finds one.
+                let found = buf.iter().position(|&b| b != 0).unwrap();
+                if BOUNDED && offset + found >= limit {
+                    return limit;
+                }
+                return offset + found;
+            }
+            offset += 16;
+        }
+    }
+    offset
 }
 
 /// The 1-byte headers of TEXT elements with a payload of 0 to 11 bytes. The
@@ -6032,6 +6095,57 @@ world""#,
             parsed.to_string().unwrap(),
             r#"{"key1":"value1","key2":[1,2,3],"key3":{"nested":true}}"#
         );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn first_marked_byte_neon_agrees_with_the_table_scan() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255] {
+            for _ in 0..50 {
+                let mut buf = vec![0u8; len];
+                for b in &mut buf {
+                    *b = (next() & 0xFF) as u8;
+                }
+                if len > 0 {
+                    buf[(next() as usize) % len] = b'"';
+                    buf[(next() as usize) % len] = b'\\';
+                    buf[(next() as usize) % len] = 0x07;
+                }
+                for limit in [0, len / 2, len] {
+                    let expected = (0..limit)
+                        .find(|&i| ESCAPED_IN_TEXT[buf[i] as usize])
+                        .unwrap_or(limit);
+                    assert_eq!(
+                        first_marked_byte::<true, true>(&buf, limit, b'"', &ESCAPED_IN_TEXT),
+                        expected,
+                        "bounded len={len} limit={limit} buf={buf:?}"
+                    );
+                    let expected = (0..limit)
+                        .find(|&i| ESCAPED_IN_TEXTJ[buf[i] as usize])
+                        .unwrap_or(limit);
+                    assert_eq!(
+                        first_marked_byte::<false, true>(&buf, limit, 0, &ESCAPED_IN_TEXTJ),
+                        expected,
+                        "bounded plain len={len} limit={limit} buf={buf:?}"
+                    );
+                    let expected = (0..len)
+                        .find(|&i| ESCAPED_IN_TEXT[buf[i] as usize])
+                        .unwrap_or(len);
+                    assert_eq!(
+                        first_marked_byte::<true, false>(&buf, len, b'"', &ESCAPED_IN_TEXT),
+                        expected,
+                        "unbounded len={len} buf={buf:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

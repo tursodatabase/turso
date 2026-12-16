@@ -3756,7 +3756,7 @@ fn limbo_err_code(err: &LimboError) -> i32 {
         LimboError::ForeignKeyConstraint(_) | LimboError::Raise(..) => SQLITE_CONSTRAINT,
         err if err.is_constraint_failure() => SQLITE_CONSTRAINT,
         LimboError::DatatypeMismatch => SQLITE_MISMATCH,
-        LimboError::DatabaseFull | LimboError::SequenceExhausted { .. } => SQLITE_FULL,
+        LimboError::DatabaseFull | LimboError::SequenceExhausted(_) => SQLITE_FULL,
         LimboError::TableLocked => SQLITE_LOCKED,
         LimboError::ReadOnly => SQLITE_READONLY,
         LimboError::Busy => SQLITE_BUSY,

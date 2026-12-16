@@ -119,6 +119,25 @@ pub struct DependentObjects {
     pub dependents: Vec<String>,
 }
 
+/// A sequence that `nextval` could not move, because it reached a bound.
+#[derive(Debug, Clone)]
+pub struct SequenceExhausted {
+    pub name: String,
+    pub ascending: bool,
+    /// The bound that the sequence reached.
+    pub limit: i64,
+}
+
+impl LimboError {
+    pub fn sequence_exhausted(name: String, ascending: bool, limit: i64) -> Self {
+        Self::SequenceExhausted(Box::new(SequenceExhausted {
+            name,
+            ascending,
+            limit,
+        }))
+    }
+}
+
 /// A DROP of one kind of object that named an object of another kind.
 #[derive(Debug, Clone)]
 pub struct WrongObjectType {
@@ -161,8 +180,13 @@ pub enum LimboError {
     CacheError(#[from] CacheError),
     #[error("database or disk is full")]
     DatabaseFull,
-    #[error("nextval: reached {} value of sequence \"{name}\"", sequence_bound(.ascending))]
-    SequenceExhausted { name: String, ascending: bool },
+    #[error(
+        "nextval: reached {} value of sequence \"{}\" ({})",
+        sequence_bound(&.0.ascending),
+        .0.name,
+        .0.limit
+    )]
+    SequenceExhausted(Box<SequenceExhausted>),
     #[error("{0}")]
     ParseError(String),
     /// A statement names a column that its table does not have. The message
@@ -408,7 +432,7 @@ impl LimboError {
             Self::ReadOnly => 8,
             Self::Interrupt => 9,
             Self::Corrupt(_) => 11,
-            Self::DatabaseFull | Self::SequenceExhausted { .. } => 13,
+            Self::DatabaseFull | Self::SequenceExhausted(_) => 13,
             Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,

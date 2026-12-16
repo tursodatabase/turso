@@ -2747,7 +2747,7 @@ pub fn op_type_check(
                             value_type,
                             col.ty_str,
                             table_reference.name.as_str(),
-                            col.name.as_deref().unwrap_or("")
+                            col.name.as_str()
                         )));
                     }
                 }
@@ -4509,6 +4509,30 @@ pub fn op_row_security_violation(
 ) -> InsnResult {
     load_insn!(RowSecurityViolation { denial }, insn);
     Err(LimboError::PermissionDenied(denial.clone()).into())
+}
+
+pub fn op_check_permissions(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(CheckPermissions { relation }, insn);
+    crate::translate::roles::check_relation_permissions(connection, relation)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_not_supported(
+    _program: &Program,
+    _state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(NotSupported { message }, insn);
+    Err(LimboError::NotSupported(message.clone()).into())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -14628,10 +14652,16 @@ pub fn op_sequence_compute_next(
                     // autoinc path.
                     return Err(crate::LimboError::DatabaseFull.into());
                 } else {
-                    return Err(crate::LimboError::SequenceExhausted {
-                        name: seq.name.clone(),
-                        ascending: seq.increment_by > 0,
-                    }
+                    let ascending = seq.increment_by > 0;
+                    return Err(crate::LimboError::sequence_exhausted(
+                        seq.name.clone(),
+                        ascending,
+                        if ascending {
+                            seq.max_value
+                        } else {
+                            seq.min_value
+                        },
+                    )
                     .into());
                 }
             } else {
@@ -17521,8 +17551,6 @@ pub fn op_drop_column(
             .get_column_at(*column_index)
             .expect("column being ALTERed should be in schema")
             .name
-            .as_ref()
-            .expect("column being ALTERed should be named")
             .clone()
     });
 
@@ -17633,20 +17661,22 @@ fn views_broken_by_dropped_column(
         .relation_dependents(schema, namespace, table)
         .iter()
         .rev()
-        .filter(|dependent| {
-            let DependentObject::View { namespace, name } = &dependent.object;
-            let view_select_sql = select_from_view_sql(conn, db, schema, *namespace, name);
+        .filter_map(|dependent| match &dependent.object {
+            DependentObject::View { namespace, name } => Some((dependent, *namespace, name)),
+            // The foreign keys that reference the table do not read its
+            // columns.
+            DependentObject::ForeignKey { .. } => None,
+        })
+        .filter(|(_, view_namespace, name)| {
+            let view_select_sql = select_from_view_sql(conn, db, schema, *view_namespace, name);
             conn.prepare_sqlite(view_select_sql.as_str()).is_err()
         })
-        .map(|dependent| {
-            let DependentObject::View {
-                namespace: view_namespace,
-                name,
-            } = &dependent.object;
+        .map(|(dependent, view_namespace, name)| {
             if dependent.depends_on.0 == namespace && dependent.depends_on.1 == table {
                 let view_name =
                     conn.dialect()
-                        .relation_name_in_messages(conn, schema, *view_namespace, name);
+                        .relation_name_in_messages(conn, schema, view_namespace, name);
+
                 format!("view {view_name} depends on {dropped}")
             } else {
                 crate::translate::view::describe_dependent(conn, schema, dependent)
@@ -17748,8 +17778,6 @@ pub fn op_alter_column(
             .get_column_at(*column_index)
             .expect("column being ALTERed should be in schema")
             .name
-            .as_ref()
-            .expect("column being ALTERed should be named")
             .clone();
         let new_column = table
             .btree()
@@ -17864,7 +17892,9 @@ pub fn op_alter_column(
                     }
                 }
                 if *rename {
-                    btree.columns_mut()[*column_index].name = Some(new_name.clone());
+                    btree.columns_mut()[*column_index]
+                        .name
+                        .clone_from(&new_name);
                 } else {
                     btree.columns_mut()[*column_index] = new_column.clone();
                 }
@@ -17891,9 +17921,7 @@ pub fn op_alter_column(
                                 .columns()
                                 .get(ic.pos_in_table)
                                 .expect("indexed column position should exist");
-                            if let Some(name) = &table_column.name {
-                                ic.name.clone_from(name);
-                            }
+                            ic.name.clone_from(&table_column.name);
                             ic.default.clone_from(&table_column.default);
                             ic.expr = table_column
                                 .generated_expr()
@@ -17968,6 +17996,18 @@ pub fn op_alter_column(
                     if domain_not_null {
                         btree.columns_mut()[*column_index].set_notnull(true);
                     }
+
+                    // The REFERENCES clauses of the new definition replace
+                    // those of the old one, as in the stored SQL. Do this
+                    // before the loop below. A new clause can name the old
+                    // column of this table, as in `a TO a2 REFERENCES c(a)`,
+                    // and the loop renames that column to a2, as ALTER COLUMN
+                    // does in the stored SQL.
+                    btree.replace_column_foreign_keys(
+                        &new_name,
+                        &definition.constraints,
+                        conn.dialect().supports_namespaces(),
+                    )?;
                 }
 
                 // Update this table's OWN foreign keys: if self-referencing, rename the

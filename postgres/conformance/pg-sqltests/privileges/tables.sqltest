@@ -797,6 +797,33 @@ test role-without-references-gets-no-key-of-the-referenced-table {
 @sqlstate 42501
 expect error {permission denied for table rf_probed}
 
+# ALTER TABLE checks the REFERENCES privilege before the types of the key
+# columns, as PostgreSQL does. So a role without the privilege does not
+# learn the type of a column of the referenced table from a 42804 error.
+test role-without-references-gets-no-type-error-for-the-referenced-table {
+    CREATE ROLE rf_no_references_types;
+    CREATE TABLE rf_typed (id int PRIMARY KEY, secret int UNIQUE);
+    CREATE TABLE rf_typed_prober (s text);
+    ALTER TABLE rf_typed_prober OWNER TO rf_no_references_types;
+    SET ROLE rf_no_references_types;
+    ALTER TABLE rf_typed_prober ADD FOREIGN KEY (s) REFERENCES rf_typed (secret);
+}
+@sqlstate 42501
+expect error {permission denied for table rf_typed}
+
+# CREATE TABLE also checks the REFERENCES privilege before the types of the
+# key columns, as PostgreSQL does.
+test create-table-without-references-gets-no-type-error-for-the-referenced-table {
+    CREATE ROLE rf_no_references_create;
+    CREATE SCHEMA rf_types;
+    CREATE TABLE public.rf_typed_parent (id int PRIMARY KEY);
+    GRANT CREATE, USAGE ON SCHEMA rf_types TO rf_no_references_create;
+    SET ROLE rf_no_references_create;
+    CREATE TABLE rf_types.child (s text REFERENCES public.rf_typed_parent (id));
+}
+@sqlstate 42501
+expect error {permission denied for table rf_typed_parent}
+
 test role-with-references-adds-a-foreign-key {
     CREATE ROLE rf_with_references;
     CREATE TABLE rf_granted (id int PRIMARY KEY);

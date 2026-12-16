@@ -23,9 +23,11 @@ use crate::schema::{
 };
 use crate::sync::Arc;
 use crate::translate::expression_index::selected_expression_index;
-use crate::translate::plan::{ColumnMask, Operation, ResultSetColumn, Search};
+use crate::translate::plan::{ColumnMask, NameSource, Operation, ResultSetColumn, Search};
 use crate::translate::planner::parse_row_id;
-use crate::util::{exprs_are_equivalent, normalize_ident, parse_numeric_literal};
+use crate::util::{
+    exprs_are_equivalent, normalize_ident, parse_negated_numeric_literal, parse_numeric_literal,
+};
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::{CursorKey, DmlColumnContext, DmlRowForm, SelfTableContext};
 use crate::vdbe::{
@@ -44,7 +46,7 @@ mod binary;
 mod binding;
 pub(crate) use binding::{
     bind_column_default, bind_self_reference, bind_stored_self_reference, bound_to_table,
-    QueryBindContext, SelfReference,
+    check_sequence_namespace_usage, QueryBindContext, SelfReference,
 };
 pub(crate) use binding::{
     column_dialect_type, expr_dialect_type, pure_call_place, refused_clause, typing_context,
@@ -108,9 +110,8 @@ pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;
 pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
 pub(crate) use custom_type_operators::{
-    check_custom_operator, check_in_subquery_operator, choose_aggregate_function,
-    common_type_input, custom_operator_call, emit_operator_call_on_registers,
-    read_literal_operands,
+    check_custom_operator, choose_aggregate_function, common_type_input, custom_operator_call,
+    emit_operator_call_on_registers, in_subquery_operator_casts, read_literal_operands,
 };
 pub(crate) use custom_types::read_untyped_operand_as;
 pub(crate) use custom_types::{

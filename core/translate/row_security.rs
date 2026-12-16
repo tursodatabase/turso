@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use crate::ast::{self, TableInternalId};
-use crate::translate::catalog::AggregateClauses;
+use crate::translate::catalog::{AggregateClauses, WrittenCall};
 
 use crate::{
     bail_parse_error,
@@ -467,7 +467,9 @@ fn combine(left: Option<ast::Expr>, operator: ast::Operator, right: ast::Expr) -
 }
 
 /// Binds a policy condition to `table`, the table it protects. The condition
-/// sees only that table, whatever the statement around it has in scope.
+/// sees only that table, whatever the statement around it has in scope. As
+/// in PostgreSQL, which keeps the objects that a policy names, the condition
+/// needs no USAGE on the namespaces of those objects.
 fn bind_policy_expr(
     expr: &ast::Expr,
     table: &JoinedTable,
@@ -475,22 +477,24 @@ fn bind_policy_expr(
     program: &mut ProgramBuilder,
 ) -> Result<ast::Expr> {
     let mut expr = expr.clone();
-    compute_scalar_selects_once(&mut expr, table, resolver, program)?;
-    bind_self_reference(
-        &mut expr,
-        &table.table,
-        table.internal_id,
-        table.namespace,
-        SelfReference::RowSecurityPolicy,
-        resolver,
-    )?;
+    resolver.catalog.without_usage_checks(|| {
+        compute_scalar_selects_once(&mut expr, table, resolver, program)?;
+        bind_self_reference(
+            &mut expr,
+            &table.table,
+            table.internal_id,
+            table.namespace,
+            SelfReference::RowSecurityPolicy,
+            resolver,
+        )
+    })?;
     Ok(expr)
 }
 
 /// Replaces each `(SELECT <expr>)` of a policy condition by the register that
 /// holds its value, computed once when the statement starts, as PostgreSQL
-/// computes such a subquery once per query. `auth.uid()` is then called once
-/// instead of for every row. A `<expr>` that reads a column of the row is
+/// computes such a subquery once per query. A function in `<expr>` is then
+/// called once instead of for every row. A `<expr>` that reads a column of the row is
 /// computed for every row, as in PostgreSQL.
 fn compute_scalar_selects_once(
     expr: &mut ast::Expr,
@@ -853,7 +857,13 @@ fn prepare_policy_expr(
                 // definition at that time.
                 let inlines = resolver
                     .catalog
-                    .inline_function_call(name.as_str(), args, clauses, 0)?
+                    .inline_function_call(
+                        name.as_str(),
+                        args,
+                        clauses,
+                        0,
+                        WrittenCall::ByStatement,
+                    )?
                     .is_some();
                 if !inlines {
                     check_policy_function(name.as_str(), args.len(), resolver)?;

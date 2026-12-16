@@ -55,6 +55,12 @@ pub fn emit_ungrouped_aggregation<'a>(
     // we now have the agg results in (agg_start_reg..agg_start_reg + aggregates.len() - 1)
     // we need to call translate_expr on each result column, but replace the expr with a register copy in case any part of the
     // result column expression matches a) a group by column or b) an aggregation result.
+    // An entry of the cache is large, and the first push to a Vec makes room
+    // for 4 entries, so make room for the aggregates first.
+    t_ctx
+        .resolver
+        .expr_to_reg_cache
+        .reserve_exact(plan.aggregates.len());
     for (i, agg) in plan.aggregates.iter().enumerate() {
         t_ctx.resolver.cache_aggregate_reg(
             std::borrow::Cow::Borrowed(&agg.original_expr),

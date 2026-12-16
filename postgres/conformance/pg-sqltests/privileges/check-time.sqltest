@@ -1,0 +1,232 @@
+# When a statement checks the privileges on the tables it uses, and which
+# table the error names when a role lacks privileges on several.
+# As in PostgreSQL, a statement checks them each time it starts to run, after
+# the statement is analyzed. So another error of the statement comes first,
+# and a role without the privileges can prepare the statement.
+# PostgreSQL roles belong to the whole server, not to one database, so every
+# test uses its own role names.
+
+@database :memory:
+
+test error-of-the-statement-comes-before-the-missing-privilege {
+    CREATE ROLE ct_typed;
+    CREATE TABLE ct_typed_t (id int, s text);
+    SET ROLE ct_typed;
+    SELECT id FROM ct_typed_t WHERE s = 1;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text = integer
+}
+
+test missing-column-comes-before-the-missing-privilege {
+    CREATE ROLE ct_column;
+    CREATE TABLE ct_column_t (id int);
+    SET ROLE ct_column;
+    UPDATE ct_column_t SET id = ct_nosuch;
+}
+@sqlstate 42703
+expect error {
+    column "ct_nosuch" does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: ct_nosuch
+}
+
+test role-without-privileges-cannot-run-the-statement-it-prepared {
+    CREATE ROLE ct_prepare;
+    CREATE TABLE ct_prepare_t (id int);
+    SET ROLE ct_prepare;
+    PREPARE ct_prepare_read AS SELECT id FROM ct_prepare_t;
+    EXECUTE ct_prepare_read;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_prepare_t
+}
+
+test statement-prepared-without-privileges-runs-after-a-grant {
+    CREATE ROLE ct_late;
+    CREATE TABLE ct_late_t (id int);
+    INSERT INTO ct_late_t VALUES (1);
+    SET ROLE ct_late;
+    PREPARE ct_late_read AS SELECT id FROM ct_late_t;
+    PREPARE ct_late_write AS INSERT INTO ct_late_t VALUES (2);
+    RESET ROLE;
+    GRANT SELECT, INSERT ON ct_late_t TO ct_late;
+    SET ROLE ct_late;
+    EXECUTE ct_late_write;
+    EXECUTE ct_late_read;
+}
+expect {
+    1
+    2
+}
+
+test statement-prepared-with-privileges-does-not-run-after-a-revoke {
+    CREATE ROLE ct_revoked;
+    CREATE TABLE ct_revoked_t (id int);
+    GRANT SELECT ON ct_revoked_t TO ct_revoked;
+    SET ROLE ct_revoked;
+    PREPARE ct_revoked_read AS SELECT id FROM ct_revoked_t;
+    EXECUTE ct_revoked_read;
+    RESET ROLE;
+    REVOKE SELECT ON ct_revoked_t FROM ct_revoked;
+    SET ROLE ct_revoked;
+    EXECUTE ct_revoked_read;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_revoked_t
+}
+
+test statement-prepared-by-a-superuser-is-checked-for-the-role-that-runs-it {
+    CREATE ROLE ct_other;
+    CREATE TABLE ct_other_t (id int);
+    PREPARE ct_other_read AS SELECT id FROM ct_other_t;
+    SET ROLE ct_other;
+    EXECUTE ct_other_read;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_other_t
+}
+
+test explain-needs-the-privileges-of-the-statement {
+    CREATE ROLE ct_explain;
+    CREATE TABLE ct_explain_t (id int);
+    SET ROLE ct_explain;
+    EXPLAIN SELECT id FROM ct_explain_t;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_explain_t
+}
+
+# Which table the error names. PostgreSQL checks the table that the statement
+# writes first, and the tables of a query before the tables of the queries
+# inside it.
+
+test update-names-the-table-it-writes-before-a-table-it-reads {
+    CREATE ROLE ct_update;
+    CREATE TABLE ct_update_a (id int, x text);
+    CREATE TABLE ct_update_b (id int, x text);
+    SET ROLE ct_update;
+    UPDATE ct_update_a SET x = b.x FROM ct_update_b b WHERE ct_update_a.id = b.id;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_update_a
+}
+
+test update-names-the-table-it-writes-before-the-table-of-a-subquery {
+    CREATE ROLE ct_update_sub;
+    CREATE TABLE ct_update_sub_a (id int, x text);
+    CREATE TABLE ct_update_sub_b (id int, x text);
+    SET ROLE ct_update_sub;
+    UPDATE ct_update_sub_a SET x = (SELECT x FROM ct_update_sub_b);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_update_sub_a
+}
+
+test delete-names-the-table-it-writes-before-the-table-of-a-subquery {
+    CREATE ROLE ct_delete;
+    CREATE TABLE ct_delete_a (id int);
+    CREATE TABLE ct_delete_b (id int);
+    SET ROLE ct_delete;
+    DELETE FROM ct_delete_a WHERE id IN (SELECT id FROM ct_delete_b);
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_delete_a
+}
+
+test insert-names-the-table-it-writes-before-the-table-it-selects-from {
+    CREATE ROLE ct_insert;
+    CREATE TABLE ct_insert_a (id int);
+    CREATE TABLE ct_insert_b (id int);
+    SET ROLE ct_insert;
+    INSERT INTO ct_insert_a SELECT id FROM ct_insert_b;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_insert_a
+}
+
+test write-with-a-cte-names-the-table-it-writes-first {
+    CREATE ROLE ct_cte_write;
+    CREATE TABLE ct_cte_write_a (id int);
+    CREATE TABLE ct_cte_write_b (id int);
+    SET ROLE ct_cte_write;
+    WITH w AS (SELECT id FROM ct_cte_write_b) INSERT INTO ct_cte_write_a SELECT id FROM w;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_cte_write_a
+}
+
+test query-names-its-tables-in-the-order-of-from {
+    CREATE ROLE ct_from;
+    CREATE TABLE ct_from_a (id int);
+    CREATE TABLE ct_from_b (id int);
+    SET ROLE ct_from;
+    SELECT 1 FROM ct_from_b, ct_from_a;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_from_b
+}
+
+test query-names-its-own-table-before-the-table-of-a-subquery-in-from {
+    CREATE ROLE ct_nested;
+    CREATE TABLE ct_nested_a (id int);
+    CREATE TABLE ct_nested_b (id int);
+    SET ROLE ct_nested;
+    SELECT 1 FROM (SELECT id FROM ct_nested_a) s, ct_nested_b;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_nested_b
+}
+
+test query-names-its-own-table-before-the-table-of-a-cte {
+    CREATE ROLE ct_cte;
+    CREATE TABLE ct_cte_a (id int);
+    CREATE TABLE ct_cte_b (id int);
+    SET ROLE ct_cte;
+    WITH w AS (SELECT id FROM ct_cte_a) SELECT 1 FROM w, ct_cte_b;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_cte_b
+}
+
+test subquery-names-its-own-table-before-the-table-of-its-subquery {
+    CREATE ROLE ct_deep;
+    CREATE TABLE ct_deep_a (id int);
+    CREATE TABLE ct_deep_b (id int);
+    CREATE TABLE ct_deep_c (id int);
+    SET ROLE ct_deep;
+    SELECT 1 FROM (SELECT 1 FROM (SELECT id FROM ct_deep_a) s1, ct_deep_b) s2, (SELECT id FROM ct_deep_c) s3;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_deep_b
+}
+
+test union-names-the-tables-of-an-arm-before-the-tables-of-the-next-arm {
+    CREATE ROLE ct_union;
+    CREATE TABLE ct_union_open (id int);
+    CREATE TABLE ct_union_a (id int);
+    CREATE TABLE ct_union_b (id int);
+    GRANT SELECT ON ct_union_open TO ct_union;
+    SET ROLE ct_union;
+    SELECT id FROM ct_union_open UNION SELECT id FROM (SELECT id FROM ct_union_a) s UNION SELECT id FROM ct_union_b;
+}
+@sqlstate 42501
+expect error {
+    permission denied for table ct_union_a
+}

@@ -9,65 +9,54 @@
 use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
 use crate::common::TempDatabase;
 
-// E-116: DROP TABLE of a table that a foreign key references
-// tursopg: SQLSTATE 23503 with the message of SQLite.
-// PostgreSQL: SQLSTATE 2BP01 with the message
-// cannot drop table auth.users because other objects depend on it
-// the DETAIL
-// constraint profiles_user_id_fkey on table profiles depends on table auth.users
-// and the HINT
-// Use DROP ... CASCADE to drop the dependent objects too.
 #[turso_macros::test]
-fn gap_e_116_tursopg_returns_wrong_result_drop_of_a_table_that_another_schema_references(
-    db: TempDatabase,
-) {
+fn gap_e_116_drop_of_a_table_that_another_schema_references(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
 
     // WHEN: `auth.users` is dropped.
     let error = conn.execute("DROP TABLE auth.users").unwrap_err();
 
-    // THEN: the drop fails and the table stays. The SQLSTATE is the one of
-    // a row that is still referenced.
-    assert_eq!(error.sqlstate, "23503");
+    // THEN: the drop fails with PostgreSQL's error and the table stays.
+    assert_eq!(error.sqlstate, "2BP01");
+    assert_eq!(
+        error.message,
+        "cannot drop table auth.users because other objects depend on it"
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("constraint profiles_user_id_fkey on table profiles depends on table auth.users")
+    );
+    assert_eq!(
+        error.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
     assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
 }
 
-// E-117: DROP TABLE of a referenced table that no row references
-// tursopg: drops the table and keeps the foreign key. After that, an insert
-// into `profiles` fails with SQLSTATE 23503 and the message
-// foreign key mismatch - "profiles" referencing "users"
-// PostgreSQL: the DROP fails with SQLSTATE 2BP01 and the message
-// cannot drop table auth.users because other objects depend on it
-// The table stays, and the insert of a profile of user 2 is accepted.
 #[turso_macros::test]
-fn gap_e_117_tursopg_returns_wrong_result_drop_of_a_referenced_table_that_no_row_references(
-    db: TempDatabase,
-) {
+fn gap_e_117_drop_of_a_referenced_table_that_no_row_references(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and a `profiles` table in `public`
     // that references `auth.users` and has no rows.
     let conn = connect_to_users_and_profiles(&db);
     conn.execute("DELETE FROM profiles").unwrap();
 
     // WHEN: `auth.users` is dropped.
-    conn.execute("DROP TABLE auth.users").unwrap();
+    let error = conn.execute("DROP TABLE auth.users").unwrap_err();
 
-    // THEN: the table is gone, and `profiles` accepts no row with a user.
-    assert_eq!(
-        rows(
-            &conn,
-            "SELECT count(*) FROM pg_class WHERE relname = 'users'"
-        ),
-        "0"
-    );
-    let error = conn
-        .execute("INSERT INTO profiles VALUES (11, 2)")
-        .unwrap_err();
-    assert_eq!(error.sqlstate, "23503");
+    // THEN: the drop fails, the table stays, and `profiles` accepts a row
+    // referencing user 2.
+    assert_eq!(error.sqlstate, "2BP01");
     assert_eq!(
         error.message,
-        r#"foreign key mismatch - "profiles" referencing "users""#
+        "cannot drop table auth.users because other objects depend on it"
     );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("constraint profiles_user_id_fkey on table profiles depends on table auth.users")
+    );
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
+    conn.execute("INSERT INTO profiles VALUES (11, 2)").unwrap();
 }
 
 // E-118: DROP TABLE CASCADE of a table that a foreign key references
@@ -97,28 +86,22 @@ fn gap_e_118_tursopg_returns_wrong_result_drop_cascade_of_a_table_that_another_s
     );
 }
 
-// E-119: DROP TABLE of the parent and the child in one statement
-// tursopg: SQLSTATE 23503 with the message of SQLite, and no table is dropped.
-// PostgreSQL: drops the two tables.
 #[turso_macros::test]
-fn gap_e_119_tursopg_returns_wrong_result_drop_of_parent_and_child_in_one_statement(
-    db: TempDatabase,
-) {
+fn gap_e_119_drop_of_parent_and_child_in_one_statement(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
 
     // WHEN: `auth.users` and `profiles` are dropped in one statement, the
     // parent first.
-    let error = conn.execute("DROP TABLE auth.users, profiles").unwrap_err();
+    conn.execute("DROP TABLE auth.users, profiles").unwrap();
 
-    // THEN: the statement fails and the two tables stay.
-    assert_eq!(error.sqlstate, "23503");
+    // THEN: the two tables are gone.
     assert_eq!(
         rows(
             &conn,
             "SELECT count(*) FROM pg_class WHERE relname IN ('users', 'profiles')"
         ),
-        "2"
+        "0"
     );
 }
 
@@ -143,9 +126,9 @@ fn drop_of_the_parent_table_is_accepted_after_drop_of_the_child_table(db: TempDa
 }
 
 // E-120: DROP SCHEMA CASCADE of the schema of a referenced table
-// tursopg: drops `auth.users` and keeps the foreign key. After that, an
-// insert into `profiles` fails with SQLSTATE 23503 and the message
-// foreign key mismatch - "profiles" referencing "users"
+// tursopg: SQLSTATE 0A000, DROP SCHEMA ... CASCADE is not supported when an
+// object of another schema depends on an object of the schema: the DROP TABLE
+// of `auth.users` is refused because of the foreign key of `profiles`.
 // PostgreSQL: drops the foreign key with the table. `profiles` keeps its
 // rows, accepts the insert, and `pg_constraint` has no foreign key.
 #[turso_macros::test]
@@ -156,10 +139,12 @@ fn gap_e_120_tursopg_returns_wrong_result_drop_schema_cascade_of_the_schema_of_t
     let conn = connect_to_users_and_profiles(&db);
 
     // WHEN: the schema `auth` is dropped with `CASCADE`.
-    conn.execute("DROP SCHEMA auth CASCADE").unwrap();
+    let error = conn.execute("DROP SCHEMA auth CASCADE").unwrap_err();
 
-    // THEN: `profiles` keeps its row, but its foreign key stays and refuses
-    // new rows.
+    // THEN: the statement is refused, and the schema, its table and the
+    // foreign key stay.
+    assert_eq!(error.sqlstate, "0A000");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
     assert_eq!(
         rows(
@@ -168,14 +153,7 @@ fn gap_e_120_tursopg_returns_wrong_result_drop_schema_cascade_of_the_schema_of_t
         ),
         "1"
     );
-    let error = conn
-        .execute("INSERT INTO profiles VALUES (11, 99)")
-        .unwrap_err();
-    assert_eq!(error.sqlstate, "23503");
-    assert_eq!(
-        error.message,
-        r#"foreign key mismatch - "profiles" referencing "users""#
-    );
+    conn.execute("INSERT INTO profiles VALUES (11, 2)").unwrap();
 }
 
 #[turso_macros::test]
@@ -204,6 +182,39 @@ fn drop_schema_cascade_of_the_schema_of_the_child_frees_the_parent(db: TempDatab
     );
     conn.execute("DELETE FROM customers WHERE id = 1").unwrap();
     assert_eq!(rows(&conn, "SELECT count(*) FROM customers"), "0");
+}
+
+#[turso_macros::test]
+fn drop_schema_cascade_runs_no_foreign_key_action_inside_the_schema(db: TempDatabase) {
+    // GIVEN: employee 1 in `org.employees`, who manages employee 1 and
+    // employee 2 through a key with ON DELETE RESTRICT, and a review in
+    // `org.reviews` of employee 2, also through a key with ON DELETE RESTRICT.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA org;
+         CREATE TABLE org.employees (
+             id int PRIMARY KEY,
+             manager_id int REFERENCES org.employees (id) ON DELETE RESTRICT
+         );
+         INSERT INTO org.employees VALUES (1, 1), (2, 1);
+         CREATE TABLE org.reviews (
+             employee_id int REFERENCES org.employees (id) ON DELETE RESTRICT
+         );
+         INSERT INTO org.reviews VALUES (2);",
+    )
+    .unwrap();
+
+    // WHEN: the schema `org` is dropped with `CASCADE`.
+    conn.execute("DROP SCHEMA org CASCADE").unwrap();
+
+    // THEN: as in PostgreSQL, no key stops the drop, and both tables are gone.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_class WHERE relname IN ('employees', 'reviews')"
+        ),
+        "0"
+    );
 }
 
 #[turso_macros::test]

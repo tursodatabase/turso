@@ -1,0 +1,62 @@
+---
+source: trigger-bytecode.sqltest
+expression: INSERT INTO t VALUES (1, 3);
+info:
+  statement_type: INSERT
+  tables:
+  - t
+  setup_blocks:
+  - update_from_in_body
+  database: ':memory:'
+---
+QUERY PLAN
+
+
+BYTECODE
+addr  opcode         p1  p2  p3  p4                  p5  comment
+   0  Init            0  13   0                       0  Start at 13
+   1  OpenWrite       0   2   0                       0  root=2; iDb=0
+   2  Integer         1   3   0                       0  r[3]=1
+   3  Integer         3   4   0                       0  r[4]=3
+   4  NewRowid        0   2   0                       0  r[2]=rowid
+   5  Affinity        3   2   0                       0  r[3..5] = D, D
+   6  MakeRecord      3   2   5                       0  r[5]=mkrec(r[3..4])
+   7  Insert          0   5   2  t                    8  intkey=r[2] data=r[5]
+   8  ResetOnce      10   0   0                       0  clear once flags before 10
+   9  Program         4  10   2  trigger subprogram   0  subprogram=trigger subprogram
+  10  Goto            0  11   0                       0
+  11  Goto            0  12   0                       0
+  12  Halt            0   0   0                       0
+  13  Transaction     0   2   4                       0  iDb=0 tx_mode=Write
+  14  Goto            0   1   0                       0
+   0  Init            0   1   0                       0  Start at 1
+   1  OpenEphemeral   0   1   0                       0  cursor=0 is_table=true
+   2  OpenRead        1   3   0  k(2,B,B)             0  table=prices, root=3, iDb=0
+   3  OpenRead        2   4   0  k(2,B,B)             0  table=totals, root=4, iDb=0
+   4    Param         2   3   0                       0  r[3]=caller_parameter(2)
+   5    SeekRowid     1   3  17                       0  if (r[3]!=cursor 1 for table prices.rowid) goto 17
+   6    RowId         1   4   0                       0  r[4]=prices.rowid
+   7    SeekRowid     2   4  17                       0  if (r[4]!=cursor 2 for table totals.rowid) goto 17
+   8    Column        2   1   5                       0  r[5]=totals.total
+   9    Column        1   1   7                       0  r[7]=prices.price
+  10    Param         1   8   0                       0  r[8]=caller_parameter(1)
+  11    Multiply      7   8   6                       0  r[6]=r[7]*r[8]
+  12    Add           5   6   1                       0  r[1]=r[5]+r[6]
+  13    RowId         2   2   0                       0  r[2]=totals.rowid
+  14    IsNull        2  17   0                       0  if (r[2]==NULL) goto 17
+  15    MakeRecord    1   1   9                       0  r[9]=mkrec(r[1..1]); for ephemeral_scratch
+  16    Insert        0   9   2  ephemeral_scratch    6  intkey=r[2] data=r[9]
+  17    OpenWrite     2   4   0                       0  root=4; iDb=0
+  18    Rewind        0  29   0                       0  Rewind table ephemeral(ephemeral_scratch)
+  19    RowId         0  10   0                       0  r[10]=ephemeral(ephemeral_scratch).rowid
+  20    NotExists     2  28  10                       0
+  21    Null          0  11   0                       0  r[11]=NULL
+  22    Column        0   0  12                       0  r[12]=ephemeral(ephemeral_scratch).__update_from_0
+  23    Affinity     11   2   0                       0  r[11..13] = D, D
+  24    MakeRecord   11   2  13                       0  r[13]=mkrec(r[11..12])
+  25    NotExists     2  28  10                       0
+  26    Delete        2   0   0  totals               0
+  27    Insert        2  13  10  totals               3  intkey=r[10] data=r[13]
+  28  Next            0  19   0                       1
+  29  ResetCount      0   0   0                       0
+  30  Halt            0   0   0  trigger              0

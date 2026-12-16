@@ -31,132 +31,8 @@ expect @tursopg error {
     column constraint REFERENCES in ALTER TABLE is not supported
 }
 
-# Foreign key column type compatibility (PostgreSQL rejects incompatible types
-# at DDL time with 42804; tursopg does not check column types on foreign keys).
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-text-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid text REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-inet-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid inet REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-# int implicitly promotes to numeric, so int -> numeric is valid, but the
-# reverse (numeric -> int) is rejected by PostgreSQL.
-@compat-gap "syntax:foreign-key"
-test fk-rejects-numeric-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid numeric REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-# int implicitly promotes to real, so int -> real is valid, but real -> int
-# is rejected by PostgreSQL.
-@compat-gap "syntax:foreign-key"
-test fk-rejects-real-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid real REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-bool-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid bool REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-text-referencing-uuid {
-    CREATE TABLE p (id uuid PRIMARY KEY);
-    CREATE TABLE c (pid text REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-different-enum-types {
-    CREATE TYPE fk_enum_a AS ENUM ('red', 'blue');
-    CREATE TYPE fk_enum_b AS ENUM ('red', 'blue');
-    CREATE TABLE p (id fk_enum_a PRIMARY KEY);
-    CREATE TABLE c (pid fk_enum_b REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-composite-swapped-column-types {
-    CREATE TABLE p (a int, b text, PRIMARY KEY (a, b));
-    CREATE TABLE c (x int, y text, FOREIGN KEY (y, x) REFERENCES p);
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_y_x_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-self-reference-swapped-column-types {
-    CREATE TABLE t (
-        p1 int,
-        p2 text,
-        p3 int,
-        p4 text,
-        PRIMARY KEY (p1, p2),
-        FOREIGN KEY (p4, p3) REFERENCES t
-    );
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "t_p4_p3_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
 # Schema dependency protection for objects that a foreign key depends on.
 
-@compat-gap "syntax:drop-index"
 test fk-drop-unique-index-referenced-by-fk {
     CREATE TABLE p (id int, code int);
     CREATE UNIQUE INDEX p_code_uq ON p (code);
@@ -167,10 +43,7 @@ test fk-drop-unique-index-referenced-by-fk {
 expect error {
     cannot drop index p_code_uq because other objects depend on it
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:alter-table"
 test fk-drop-referenced-parent-column {
     CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE);
     CREATE TABLE c (code int REFERENCES p (code));
@@ -180,9 +53,42 @@ test fk-drop-referenced-parent-column {
 expect error {
     cannot drop column code of table p because other objects depend on it
 }
-@sqlstate 42601
+
+# tursopg checks a foreign key only with a unique index that has the
+# referenced columns in the order of the key. It refuses to drop the last
+# such index, also when the key depends on another index.
+@compat-gap "syntax:drop-index"
+test fk-drop-last-unique-index-on-key-columns-in-key-order {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u2;
+    SELECT indexname FROM pg_indexes WHERE tablename = 'p';
+}
+expect {
+    u1
+}
+@sqlstate 0A000
 expect @tursopg error {
-    cannot drop column "code": UNIQUE
+    DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported
+}
+
+# PostgreSQL drops a foreign key with a column that is among its own
+# columns, also when the key references its own table and the column is in
+# its parent key too. tursopg cannot drop the key, so it refuses with 0A000.
+@compat-gap "syntax:alter-table"
+test fk-drop-column-on-both-sides-of-self-referencing-key {
+    CREATE TABLE s (t int, id int, parent int, PRIMARY KEY (t, id), FOREIGN KEY (t, parent) REFERENCES s (t, id));
+    ALTER TABLE s DROP COLUMN t;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 's'::regclass AND contype IN ('f', 'p');
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP COLUMN of a column on both sides of a foreign key of a table on itself is not supported
 }
 
 @compat-gap "syntax:truncate"
@@ -321,16 +227,19 @@ expect @tursopg error {
     domain constraint REFERENCES is not supported
 }
 
-# PostgreSQL refuses a foreign key if it cannot compare the key columns with the
-# columns that the key references. tursopg does not check the types of the key
-# columns, in CREATE TABLE or in ALTER TABLE.
-@compat-gap "syntax:foreign-key"
-test add-foreign-key-with-key-columns-of-incompatible-types {
-    CREATE TABLE owners (id int PRIMARY KEY);
-    CREATE TABLE pets (owner_email text);
-    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (id);
+# In tursopg, a primary key that names a column that the table does not
+# have fails with 42601 and a message that differs from PostgreSQL's.
+# PostgreSQL checks the key before the foreign key, so the foreign key that
+# references the key must not fail first with 42804 about its column types.
+@compat-gap "syntax:primary-key"
+test fk-self-reference-to-primary-key-with-missing-column {
+    CREATE TABLE t (a int, b text REFERENCES t, PRIMARY KEY (a, zz));
 }
-@sqlstate 42804
-expect error {foreign key constraint "pets_owner_email_fkey" cannot be implemented}
-expect @tursopg {
+@sqlstate 42703
+expect error {
+    column "zz" named in key does not exist
+}
+@sqlstate 42601
+expect @tursopg error {
+    Column zz not found in table t
 }

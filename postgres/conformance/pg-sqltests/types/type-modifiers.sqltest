@@ -175,3 +175,112 @@ test modifier-on-text-alter-column {
 expect error {
     type modifier is not allowed for type "text"
 }
+
+test a-cast-to-a-varchar-of-length-zero-is-refused {
+    SELECT 'a'::varchar(0);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-a-char-of-length-zero-is-refused {
+    SELECT 'a'::char(0);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-a-varchar-longer-than-the-limit-is-refused {
+    SELECT 'a'::varchar(10485761);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-a-numeric-precision-above-the-limit-is-refused {
+    SELECT 1::numeric(1001);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-a-numeric-scale-above-the-limit-is-refused {
+    SELECT 1::numeric(10, 1001);
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-an-array-of-a-varchar-of-length-zero-is-refused {
+    SELECT ARRAY['a']::varchar(0)[];
+}
+@sqlstate 22023
+expect error {}
+
+test a-cast-to-the-longest-varchar-is-allowed {
+    SELECT 'a'::varchar(10485760);
+}
+expect {
+    a
+}
+
+test a-column-of-a-varchar-of-length-zero-is-refused {
+    CREATE TABLE refused_varchar_zero (a varchar(0));
+}
+@sqlstate 22023
+expect error {}
+
+test a-column-of-a-numeric-precision-above-the-limit-is-refused {
+    CREATE TABLE refused_numeric_precision (a numeric(1001));
+}
+@sqlstate 22023
+expect error {}
+
+test a-column-of-an-array-of-a-char-of-length-zero-is-refused {
+    CREATE TABLE refused_char_zero_array (a char(0)[]);
+}
+@sqlstate 22023
+expect error {}
+
+test a-column-added-with-a-varchar-of-length-zero-is-refused {
+    CREATE TABLE refused_added_column (a int);
+    ALTER TABLE refused_added_column ADD COLUMN b varchar(0);
+}
+@sqlstate 22023
+expect error {}
+
+test a-domain-over-a-varchar-of-length-zero-is-refused {
+    CREATE DOMAIN refused_domain AS varchar(0);
+}
+@sqlstate 22023
+expect error {}
+
+test a-table-whose-modifiers-are-allowed-takes-rows {
+    CREATE TABLE allowed_modifiers (a varchar(5), b numeric(10, 2));
+    INSERT INTO allowed_modifiers VALUES ('abc', 1.005);
+    SELECT a, b FROM allowed_modifiers;
+}
+expect {
+    abc|1.01
+}
+
+test a-cast-with-three-modifiers-for-numeric-is-refused {
+    SELECT 1::numeric(1, 2, 3);
+}
+@sqlstate 22023
+expect error {}
+
+test a-function-parameter-with-a-numeric-precision-above-the-limit-is-refused {
+    CREATE FUNCTION refused_numeric_parameter(a numeric(1001)) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 22023
+expect error {}
+
+test a-function-result-of-a-varchar-of-length-zero-is-refused {
+    CREATE FUNCTION refused_varchar_result() RETURNS varchar(0) LANGUAGE sql AS $$SELECT 'a'::varchar$$;
+}
+@sqlstate 22023
+expect error {}
+
+test a-function-parameter-with-modifiers-that-are-allowed-ignores-them {
+    CREATE FUNCTION keeps_the_text(a varchar(3)) RETURNS varchar(2) LANGUAGE sql AS 'SELECT a';
+    SELECT keeps_the_text('abcdef');
+}
+expect {
+    abcdef
+}

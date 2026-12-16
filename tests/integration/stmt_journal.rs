@@ -381,6 +381,52 @@ fn drop_table_fk_violation_in_tx_restores_deleted_rows(tmp_db: TempDatabase) -> 
     Ok(())
 }
 
+#[turso_macros::test(mvcc)]
+fn drop_table_fk_violation_keeps_index_entries_of_deleted_rows(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    // GIVEN a parent with an index over many pages, and a NO ACTION child row
+    // that references the last parent row
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    conn.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY, v TEXT)")?;
+    conn.execute("CREATE INDEX parent_v ON parent(v)")?;
+    conn.execute("CREATE TABLE child (pid REFERENCES parent(id))")?;
+    conn.execute(
+        "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) \
+         INSERT INTO parent SELECT i, printf('%0300d', i) FROM s",
+    )?;
+    conn.execute("INSERT INTO child VALUES (2000)")?;
+
+    // WHEN DROP TABLE in a transaction deletes every row and then fails on
+    // the child row
+    conn.execute("BEGIN")?;
+    let err = conn
+        .execute("DROP TABLE parent")
+        .expect_err("DROP TABLE must fail on the row that `child` references");
+    assert!(
+        format!("{err}").contains("FOREIGN KEY constraint failed"),
+        "unexpected error: {err}"
+    );
+    conn.execute("COMMIT")?;
+
+    // THEN the rows are back in the table, and the index still has an entry
+    // for each of them
+    assert_eq!(
+        query_rows(&conn, "SELECT count(*), sum(id) FROM parent"),
+        vec!["2000|2001000"]
+    );
+    assert_eq!(
+        query_rows(
+            &conn,
+            "SELECT count(*), sum(id) FROM parent INDEXED BY parent_v WHERE v >= ''"
+        ),
+        vec!["2000|2001000"]
+    );
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
 // ──────────────────────────────────────────────────────────
 // SELECT (read-only) — never needs stmt journal
 // ──────────────────────────────────────────────────────────
@@ -886,6 +932,208 @@ fn upsert_or_replace_do_update_unique_failure_no_index_corruption(
     assert_eq!(
         query_rows(&conn, "SELECT id, u, a FROM t ORDER BY id"),
         vec!["1|u1|a1", "2|u2|a2"]
+    );
+    Ok(())
+}
+
+// ──────────────────────────────────────────────────────────
+// Regression: issue #13659 — nextval() exhaustion must roll back statement
+// ──────────────────────────────────────────────────────────
+
+/// `nextval()` compiles to custom bytecode (`SequenceComputeNext`) instead of
+/// `Insn::Function`, so it must taint `may_abort` explicitly. Every multi-write
+/// statement that calls `nextval()` — directly, through a column DEFAULT, or
+/// inside a trigger — must require a statement journal, while a single-row
+/// INSERT without triggers still skips it (matching `Insn::Function`).
+#[turso_macros::test(mvcc)]
+fn nextval_multi_write_statements_need_stmt_journal(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE SEQUENCE s MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t(a)")?;
+    conn.execute("CREATE TABLE src(x)")?;
+    conn.execute("CREATE TABLE t_def(a DEFAULT (nextval('s')), b)")?;
+    conn.execute("CREATE TABLE t_trig(a)")?;
+    conn.execute("CREATE TABLE t_log(x)")?;
+    conn.execute(
+        "CREATE TRIGGER tr_after AFTER INSERT ON t_trig \
+         BEGIN INSERT INTO t_log VALUES (nextval('s')); END",
+    )?;
+
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t VALUES (nextval('s')), (nextval('s'))"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT OR IGNORE INTO t VALUES (nextval('s')), (nextval('s'))"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t SELECT nextval('s') FROM src"
+    ));
+    assert!(needs_stmt_journal(
+        &conn,
+        "INSERT INTO t_def(b) VALUES (1), (2)"
+    ));
+    assert!(needs_stmt_journal(&conn, "UPDATE t SET a = nextval('s')"));
+    assert!(needs_stmt_journal(
+        &conn,
+        "DELETE FROM t WHERE nextval('s') > 0"
+    ));
+    assert!(needs_stmt_journal(&conn, "INSERT INTO t_trig VALUES (1)"));
+    assert!(!needs_stmt_journal(
+        &conn,
+        "INSERT INTO t VALUES (nextval('s'))"
+    ));
+    Ok(())
+}
+
+/// End-to-end regression for issue #13659: inside an explicit transaction, a
+/// statement that writes some rows and then fails in `nextval()` must undo all
+/// rows it wrote before the error (while keeping earlier statements in the
+/// same transaction).
+#[turso_macros::test(mvcc)]
+fn nextval_exhaustion_rolls_back_statement_changes(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+
+    // 1. INSERT ... VALUES
+    conn.execute("CREATE TABLE t_vals(a)")?;
+    conn.execute("CREATE SEQUENCE s_vals MAXVALUE 2")?;
+    conn.execute("BEGIN")?;
+    conn.execute("INSERT INTO t_vals VALUES (99)")?;
+    assert!(conn
+        .execute("INSERT INTO t_vals VALUES (nextval('s_vals')), (nextval('s_vals')), (nextval('s_vals'))")
+        .is_err());
+    assert_eq!(query_rows(&conn, "SELECT a FROM t_vals"), vec!["99"]);
+    conn.execute("COMMIT")?;
+    assert_eq!(query_rows(&conn, "SELECT a FROM t_vals"), vec!["99"]);
+
+    // 2. INSERT OR IGNORE ... VALUES
+    conn.execute("CREATE TABLE t_ign(a)")?;
+    conn.execute("CREATE SEQUENCE s_ign MAXVALUE 2")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("INSERT OR IGNORE INTO t_ign VALUES (nextval('s_ign')), (nextval('s_ign')), (nextval('s_ign'))")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert!(query_rows(&conn, "SELECT a FROM t_ign").is_empty());
+
+    // 3. INSERT ... SELECT
+    conn.execute("CREATE TABLE src(x)")?;
+    conn.execute("INSERT INTO src VALUES (1), (2), (3)")?;
+    conn.execute("CREATE TABLE t_sel(a)")?;
+    conn.execute("CREATE SEQUENCE s_sel MAXVALUE 2")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("INSERT INTO t_sel SELECT nextval('s_sel') FROM src")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert!(query_rows(&conn, "SELECT a FROM t_sel").is_empty());
+
+    // 4. INSERT with column DEFAULT (nextval(...))
+    conn.execute("CREATE SEQUENCE s_def MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_def(a DEFAULT (nextval('s_def')), b)")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("INSERT INTO t_def(b) VALUES (1), (2), (3)")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert!(query_rows(&conn, "SELECT a, b FROM t_def").is_empty());
+
+    // 5. UPDATE
+    conn.execute("CREATE SEQUENCE s_upd MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_upd(a)")?;
+    conn.execute("INSERT INTO t_upd VALUES (0), (0), (0)")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("UPDATE t_upd SET a = nextval('s_upd')")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_upd ORDER BY rowid"),
+        vec!["0", "0", "0"]
+    );
+
+    // 6. DELETE
+    conn.execute("CREATE SEQUENCE s_del MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_del(a)")?;
+    conn.execute("INSERT INTO t_del VALUES (1), (2), (3)")?;
+    conn.execute("BEGIN")?;
+    assert!(conn
+        .execute("DELETE FROM t_del WHERE nextval('s_del') > 0")
+        .is_err());
+    conn.execute("COMMIT")?;
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_del ORDER BY a"),
+        vec!["1", "2", "3"]
+    );
+
+    // 7. Single-row INSERT whose AFTER INSERT trigger fails in nextval()
+    conn.execute("CREATE SEQUENCE s_trig MAXVALUE 2")?;
+    conn.execute("SELECT nextval('s_trig')")?;
+    conn.execute("SELECT nextval('s_trig')")?;
+    conn.execute("CREATE TABLE t_trig(a)")?;
+    conn.execute("CREATE TABLE t_log(x)")?;
+    conn.execute(
+        "CREATE TRIGGER tr_after AFTER INSERT ON t_trig \
+         BEGIN INSERT INTO t_log VALUES (nextval('s_trig')); END",
+    )?;
+    conn.execute("BEGIN")?;
+    assert!(conn.execute("INSERT INTO t_trig VALUES (100)").is_err());
+    conn.execute("COMMIT")?;
+    assert!(query_rows(&conn, "SELECT a FROM t_trig").is_empty());
+    assert!(query_rows(&conn, "SELECT x FROM t_log").is_empty());
+
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check"), vec!["ok"]);
+    Ok(())
+}
+
+/// Under MVCC `BEGIN CONCURRENT`, `nextval()` wraps its backing-table update in
+/// an autonomous inner transaction. A failing `nextval()` mid-statement must
+/// still roll back the outer transaction's statement savepoint and keep
+/// earlier statements in the concurrent transaction intact.
+#[test]
+fn nextval_exhaustion_rolls_back_in_begin_concurrent() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_with_mvcc("nextval_begin_concurrent.db");
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(a)")?;
+    conn.execute("CREATE SEQUENCE s MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_upd(a)")?;
+    conn.execute("INSERT INTO t_upd VALUES (0), (0), (0)")?;
+    conn.execute("CREATE SEQUENCE s_upd MAXVALUE 2")?;
+    conn.execute("CREATE TABLE t_del(a)")?;
+    conn.execute("INSERT INTO t_del VALUES (1), (2), (3)")?;
+    conn.execute("CREATE SEQUENCE s_del MAXVALUE 2")?;
+
+    conn.execute("BEGIN CONCURRENT")?;
+    conn.execute("INSERT INTO t VALUES (99)")?;
+    assert!(conn
+        .execute("INSERT INTO t VALUES (nextval('s')), (nextval('s')), (nextval('s'))")
+        .is_err());
+    assert!(conn
+        .execute("UPDATE t_upd SET a = nextval('s_upd')")
+        .is_err());
+    assert!(conn
+        .execute("DELETE FROM t_del WHERE nextval('s_del') > 0")
+        .is_err());
+    assert_eq!(query_rows(&conn, "SELECT a FROM t"), vec!["99"]);
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_upd ORDER BY rowid"),
+        vec!["0", "0", "0"]
+    );
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_del ORDER BY a"),
+        vec!["1", "2", "3"]
+    );
+    conn.execute("COMMIT")?;
+    assert_eq!(query_rows(&conn, "SELECT a FROM t"), vec!["99"]);
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_upd ORDER BY rowid"),
+        vec!["0", "0", "0"]
+    );
+    assert_eq!(
+        query_rows(&conn, "SELECT a FROM t_del ORDER BY a"),
+        vec!["1", "2", "3"]
     );
     Ok(())
 }
