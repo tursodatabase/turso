@@ -1154,9 +1154,9 @@ pub struct ProgramState {
     /// the list keeps inline with no allocation, in the size of a Vec.
     cursor_databases: SmallVec<[Option<usize>; 1]>,
     /// Immutable execution/storage context captured when each index-method
-    /// cursor is first opened for this statement.
-    pub(crate) index_method_contexts:
-        Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
+    /// cursor is first opened for this statement. Empty until the first
+    /// index-method cursor opens, because most programs have none.
+    index_method_contexts: Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
     /// Index-method cursors explicitly closed by bytecode after their
     /// statement work was prepared (CREATE INDEX closes its backfill cursor
     /// this way). Retain them until commit/rollback decides whether prepared
@@ -1181,6 +1181,8 @@ pub struct ProgramState {
     pre_op_registers: Option<Box<[String]>>,
     pub(crate) result_row: Option<Row>,
     last_compare: Option<std::cmp::Ordering>,
+    /// The DeferredSeek that waits on each table cursor. Empty until the
+    /// first DeferredSeek instruction runs, because most programs have none.
     deferred_seeks: Vec<Option<DeferredSeekState>>,
     /// Indicate whether a coroutine has ended for a given yield register.
     /// If an element is present, it means the coroutine with the given register number has ended.
@@ -1385,7 +1387,7 @@ impl ProgramState {
             pc: 0,
             cursors,
             cursor_databases,
-            index_method_contexts: vec![None; max_cursors],
+            index_method_contexts: Vec::new(),
             closed_index_method_cursors: Vec::new(),
             index_method_finalize_cursor: 0,
             index_method_finalize_subprogram_keys: None,
@@ -1397,7 +1399,7 @@ impl ProgramState {
             pre_op_registers: None,
             result_row: None,
             last_compare: None,
-            deferred_seeks: vec![None; max_cursors],
+            deferred_seeks: Vec::new(),
             ended_coroutine: vec![],
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
@@ -1568,11 +1570,15 @@ impl ProgramState {
         if let Some(max_cursors) = max_cursors {
             self.cursors.resize_with(max_cursors, || None);
             self.cursor_databases.resize(max_cursors, None);
-            self.index_method_contexts.resize_with(max_cursors, || None);
+            if !self.index_method_contexts.is_empty() {
+                self.index_method_contexts.resize_with(max_cursors, || None);
+            }
             if !self.cursor_seqs.is_empty() {
                 self.cursor_seqs.resize(max_cursors, 0);
             }
-            self.deferred_seeks.resize(max_cursors, None);
+            if !self.deferred_seeks.is_empty() {
+                self.deferred_seeks.resize(max_cursors, None);
+            }
         }
         self.result_row = None;
         if let Some(max_registers) = max_registers {
@@ -1581,11 +1587,11 @@ impl ProgramState {
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
         self.cursor_databases.fill(None);
-        for (cursor, context) in self
-            .cursors
-            .iter_mut()
-            .zip(self.index_method_contexts.iter_mut())
-        {
+        for (cursor_id, cursor) in self.cursors.iter_mut().enumerate() {
+            let context = self
+                .index_method_contexts
+                .get_mut(cursor_id)
+                .and_then(Option::take);
             if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
                 (cursor.as_mut(), context.as_ref())
             {
@@ -1598,7 +1604,6 @@ impl ProgramState {
                 Some(Cursor::Dyn(cursor, ..)) => cursor.recycle(),
                 _ => {}
             }
-            *context = None;
         }
         if !self.closed_index_method_cursors.is_empty() {
             // for performance reasons
@@ -1684,6 +1689,65 @@ impl ProgramState {
         self.cursor_seqs
             .get_mut(cursor_id)
             .expect("cursor_id should be valid")
+    }
+
+    /// The DeferredSeek that waits on the table cursor `cursor_id`.
+    #[inline]
+    fn deferred_seek(&self, cursor_id: CursorID) -> Option<&DeferredSeekState> {
+        self.deferred_seeks.get(cursor_id).and_then(Option::as_ref)
+    }
+
+    /// Removes the DeferredSeek that waits on the table cursor `cursor_id`.
+    #[inline]
+    fn take_deferred_seek(&mut self, cursor_id: CursorID) -> Option<DeferredSeekState> {
+        self.deferred_seeks
+            .get_mut(cursor_id)
+            .and_then(Option::take)
+    }
+
+    /// Records a DeferredSeek on the table cursor `cursor_id`. The first call
+    /// makes an entry for each cursor of the program.
+    fn set_deferred_seek(&mut self, cursor_id: CursorID, seek: DeferredSeekState) {
+        if self.deferred_seeks.is_empty() {
+            self.deferred_seeks.resize(self.cursors.len(), None);
+        }
+        self.deferred_seeks[cursor_id] = Some(seek);
+    }
+
+    /// The context of the index-method cursor `cursor_id`.
+    #[inline]
+    fn index_method_context(
+        &self,
+        cursor_id: CursorID,
+    ) -> Option<&std::sync::Arc<crate::index_method::IndexMethodContext>> {
+        self.index_method_contexts
+            .get(cursor_id)
+            .and_then(Option::as_ref)
+    }
+
+    /// Removes the context of the index-method cursor `cursor_id`.
+    #[inline]
+    fn take_index_method_context(
+        &mut self,
+        cursor_id: CursorID,
+    ) -> Option<std::sync::Arc<crate::index_method::IndexMethodContext>> {
+        self.index_method_contexts
+            .get_mut(cursor_id)
+            .and_then(Option::take)
+    }
+
+    /// Keeps `context` for the index-method cursor `cursor_id`. The first call
+    /// makes an entry for each cursor of the program.
+    fn set_index_method_context(
+        &mut self,
+        cursor_id: CursorID,
+        context: std::sync::Arc<crate::index_method::IndexMethodContext>,
+    ) {
+        if self.index_method_contexts.is_empty() {
+            self.index_method_contexts
+                .resize_with(self.cursors.len(), || None);
+        }
+        self.index_method_contexts[cursor_id] = Some(context);
     }
 
     /// Removes this statement from the connection's counts of reading and
