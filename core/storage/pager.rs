@@ -6228,14 +6228,22 @@ impl Pager {
                     return Ok(IOResult::Done(leaf_page));
                 }
                 AllocatePageState::AllocateNewPage { current_db_size } => {
+                    // As in SQLite's allocateBtreePage, the pending-byte page is skipped
+                    // before and after a pointer map page. A pointer map page is only
+                    // created when the file grows: if the next page is a pointer map
+                    // page, it is allocated too and the page after it is returned.
                     let pending_byte_page_id = self.pending_byte_page_id();
                     let mut new_db_size = *current_db_size + 1;
+                    let skipped_pending_byte_page =
+                        (Some(new_db_size) == pending_byte_page_id).then_some(new_db_size);
+                    if skipped_pending_byte_page.is_some() {
+                        new_db_size += 1;
+                    }
 
-                    // As in SQLite's allocateBtreePage, a pointer map page is only created
-                    // when the file grows: if the next page is a pointer map page, it is
-                    // allocated too and the page after it is returned.
                     #[cfg(feature = "autovacuum")]
                     let mut ptrmap_page_id = None;
+                    #[cfg(feature = "autovacuum")]
+                    let mut skipped_pending_byte_page = skipped_pending_byte_page;
                     #[cfg(feature = "autovacuum")]
                     if AutoVacuumMode::from_header(header) != AutoVacuumMode::None
                         && is_ptrmap_page(
@@ -6246,12 +6254,14 @@ impl Pager {
                     {
                         ptrmap_page_id = Some(new_db_size);
                         new_db_size += 1;
-                    }
-
-                    // if new_db_size reaches the pending page, we need to allocate a new one
-                    let skips_pending_byte_page = Some(new_db_size) == pending_byte_page_id;
-                    if skips_pending_byte_page {
-                        new_db_size += 1;
+                        if Some(new_db_size) == pending_byte_page_id {
+                            turso_assert!(
+                                skipped_pending_byte_page.is_none(),
+                                "the pending-byte page is skipped once"
+                            );
+                            skipped_pending_byte_page = Some(new_db_size);
+                            new_db_size += 1;
+                        }
                     }
 
                     // Check if allocating a new page would exceed the maximum page count
@@ -6260,23 +6270,23 @@ impl Pager {
                         return Err(LimboError::DatabaseFull.into());
                     }
 
+                    if let Some(pending_byte_page) = skipped_pending_byte_page {
+                        // HIPP special page is assumed to zeroed and should never be read or written to by the BTREE
+                        let richard_hipp_special_page =
+                            allocate_new_page(pending_byte_page as i64, &self.buffer_pool);
+                        self.add_dirty(&richard_hipp_special_page)?;
+                        let page_key = PageCacheKey::new(richard_hipp_special_page.get().id());
+                        self.page_cache
+                            .write()
+                            .force_insert_page(page_key, richard_hipp_special_page)?;
+                    }
+
                     #[cfg(feature = "autovacuum")]
                     if let Some(ptrmap_page_id) = ptrmap_page_id {
                         let page = allocate_new_page(ptrmap_page_id as i64, &self.buffer_pool);
                         self.add_dirty(&page)?;
                         let page_key = PageCacheKey::new(ptrmap_page_id as usize);
                         self.page_cache.write().force_insert_page(page_key, page)?;
-                    }
-
-                    if skips_pending_byte_page {
-                        // HIPP special page is assumed to zeroed and should never be read or written to by the BTREE
-                        let richard_hipp_special_page =
-                            allocate_new_page((new_db_size - 1) as i64, &self.buffer_pool);
-                        self.add_dirty(&richard_hipp_special_page)?;
-                        let page_key = PageCacheKey::new(richard_hipp_special_page.get().id());
-                        self.page_cache
-                            .write()
-                            .force_insert_page(page_key, richard_hipp_special_page)?;
                     }
 
                     // FIXME: should reserve page cache entry before modifying the database
