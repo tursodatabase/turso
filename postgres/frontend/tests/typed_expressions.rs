@@ -793,6 +793,15 @@ fn ordered_fraction_uses_the_selected_aggregate_signature() {
 }
 
 #[test]
+fn scalar_array_comparisons_require_a_common_element_type() {
+    let conn = connect();
+    for operator in ["= ANY", "<> ALL"] {
+        let sql = format!("SELECT 1 {operator} (ARRAY[1, 'a'::text])");
+        assert_eq!(conn.prepare(&sql).err().expect(&sql).sqlstate, "42804");
+    }
+}
+
+#[test]
 fn parameter_gaps_precede_storage_type_checks() {
     let conn = connect();
     let sql = "SELECT ARRAY[$2::inet]::inet[]";
@@ -1247,6 +1256,19 @@ fn row_null_tests_are_typed_before_expansion() {
     ] {
         assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, code, "{sql}");
     }
+}
+
+#[test]
+fn all_preserves_the_operator_and_quantifier() {
+    let conn = connect();
+    let sql = "SELECT DISTINCT 1 <> ALL(ARRAY[1]) ORDER BY NOT (1 = ANY(ARRAY[1]))";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42P10");
+    let sql = "SELECT 1 <> ALL(ARRAY[generate_series(1,2)])";
+    let direct = "SELECT generate_series(1,2)";
+    assert_eq!(
+        conn.prepare(sql).err().expect(sql).sqlstate,
+        conn.prepare(direct).err().expect(direct).sqlstate,
+    );
 }
 
 #[test]

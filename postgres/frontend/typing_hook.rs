@@ -1191,6 +1191,20 @@ fn lower_operator(expr: &mut ast::Expr) {
     else {
         unreachable!()
     };
+    if let Some(ast::CallSyntax::ScalarArray(_, quantifier)) = schema_expr.syntax.as_deref() {
+        let negated = matches!(quantifier, ast::Quantifier::All);
+        if let Some(list) = scalar_array_list(args, negated) {
+            *expr = list;
+        } else {
+            args.swap(0, 1);
+            *name = ast::Name::exact("array_contains".into());
+            schema_expr.syntax = None;
+            if negated {
+                *expr = Expr::Unary(ast::UnaryOperator::Not, Box::new(std::mem::take(expr)));
+            }
+        }
+        return;
+    }
     // NOT ILIKE is a single operator. A boolean NOT would reject
     // a set-valued operand and change which ORDER BY keys match.
     if schema_expr.operator.as_deref() == Some("!~~*") {
@@ -1218,6 +1232,29 @@ fn lower_operator(expr: &mut ast::Expr) {
         let [left, right]: [Box<Expr>; 2] = std::mem::take(args).try_into().unwrap();
         *expr = Expr::Binary(right, ast::Operator::ArrayContains, left);
     }
+}
+
+// Keep the executor's scalar comparison rules for a one-dimensional
+// constructor. The array has already coerced each element to its common type.
+fn scalar_array_list(args: &mut [Box<ast::Expr>], not: bool) -> Option<ast::Expr> {
+    use crate::cast_planning::is_array_constructor;
+    let [value, array] = args else { return None };
+    let ast::Expr::FunctionCall {
+        name,
+        args: elements,
+        ..
+    } = &mut **array
+    else {
+        return None;
+    };
+    if name.as_str() != "array" || elements.iter().any(|e| is_array_constructor(e)) {
+        return None;
+    }
+    Some(ast::Expr::InList {
+        lhs: std::mem::take(value),
+        not,
+        rhs: std::mem::take(elements),
+    })
 }
 
 pub(crate) fn type_name(conn: &Connection, oid: u32) -> Result<ast::Type> {

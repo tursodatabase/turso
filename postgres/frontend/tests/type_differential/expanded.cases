@@ -781,6 +781,10 @@ SELECT DISTINCT ROW(1,2) IS NULL ORDER BY (1 IS NULL AND 2 IS NULL)
 SELECT ROW(1,2) IS NOT NULL AS z, (1 IS NOT NULL AND 2 IS NOT NULL) AS z ORDER BY z
 SELECT ROW(generate_series(1,2),2) IS NOT NULL
 SELECT ROW(1,2) IS NULL AS z, (1,2) IS NULL AS z ORDER BY z
+SELECT DISTINCT 1 <> ALL(ARRAY[1]) ORDER BY NOT (1 = ANY(ARRAY[1]))
+SELECT 1 <> ALL(ARRAY[1]) AS z, NOT (1 = ANY(ARRAY[1])) AS z ORDER BY z
+SELECT 1 <> ALL(ARRAY[generate_series(1,2)])
+SELECT 1 = ANY(ARRAY[generate_series(1,2)])
 SELECT j || j FROM ty
 SELECT coalesce(j, j || j) FROM ty
 SELECT least(j, j || j), greatest(j, j || j) FROM ty
@@ -820,3 +824,4 @@ SELECT interval '1 day' - (time '01:00' - NULL)
 SELECT json_object(ARRAY['x','y'])
 SELECT jsonb_object(NULL::text[])
 SELECT jsonb_object(ARRAY['x'],ARRAY['y'])
+SELECT coalesce(array_agg(i), ARRAY[]) FROM ty

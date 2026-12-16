@@ -4,7 +4,7 @@
 
 mod arrays;
 
-pub(crate) use arrays::convert_array;
+pub(crate) use arrays::{convert_array, is_array_constructor};
 
 use crate::casts::{convert, modifier_coercion_function, resolve, CastType, CastType::*};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};

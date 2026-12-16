@@ -31,6 +31,7 @@ use pg_query::{NodeRef, ParseResult};
 use turso_ast as ast;
 use turso_ast::GroupBy;
 
+mod syntax;
 mod type_names;
 pub use type_names::TypeResolution;
 use type_names::{cast_target_type, check_type_is_supported, takes_modifier_in_cast};
@@ -5030,17 +5031,15 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::AExprKind;
 
         match &a_expr.kind() {
-            AExprKind::AexprOp => {
-                // Regular binary operators
-                self.translate_binary_expr(a_expr)
+            AExprKind::AexprOp => self.translate_binary_expr(a_expr),
+            AExprKind::AexprOpAny | AExprKind::AexprOpAll => {
+                self.translate_array_comparison(a_expr)
             }
             AExprKind::AexprIn => {
                 // IN operator
                 self.translate_in_expr(a_expr)
             }
             AExprKind::AexprLike | AExprKind::AexprIlike => self.translate_like_expr(a_expr),
-            AExprKind::AexprOpAny => self.translate_any_all_expr(a_expr, false),
-            AExprKind::AexprOpAll => self.translate_any_all_expr(a_expr, true),
             AExprKind::AexprBetween => self.translate_between_expr(a_expr, false),
             AExprKind::AexprNotBetween => self.translate_between_expr(a_expr, true),
             AExprKind::AexprBetweenSym | AExprKind::AexprNotBetweenSym => {
@@ -5341,6 +5340,68 @@ impl PostgreSQLTranslator {
         Ok(ast::Expr::Binary(left, binary_op, right))
     }
 
+    fn translate_array_comparison(
+        &self,
+        expr: &pg_query::protobuf::AExpr,
+    ) -> Result<ast::Expr, ParseError> {
+        let names = extract_key_columns(&expr.name)?;
+        let is_all = expr.kind() == pg_query::protobuf::AExprKind::AexprOpAll;
+        let kw = if is_all { "ALL" } else { "ANY" };
+        if names.is_empty() {
+            return Err(ParseError::internal_error(format!(
+                "{kw}: missing operator name"
+            )));
+        }
+        let Some(op_name) = unqualified_name(&names, is_pg_catalog) else {
+            return Err(ParseError::not_supported(
+                "an operator qualified with a schema other than pg_catalog",
+            ));
+        };
+
+        // The PG lexer rewrites != to <>.
+        let not = match (op_name.as_str(), is_all) {
+            ("=", false) => false,
+            ("<>", true) => true,
+            _ => {
+                let hint = if is_all {
+                    "Write NOT EXISTS (SELECT 1 FROM unnest(array) AS v(x) WHERE (expr op x) IS NOT TRUE). It returns false where ALL returns NULL, so the result differs under NOT and in a select list."
+                } else {
+                    "Write EXISTS (SELECT 1 FROM unnest(array) AS v(x) WHERE expr op x). It returns false where ANY returns NULL, so the result differs under NOT and in a select list."
+                };
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("{op_name} {kw} (array) is not supported"),
+                )
+                .with_hint(hint));
+            }
+        };
+
+        let (Some(lhs), Some(array)) = (expr.lexpr.as_deref(), expr.rexpr.as_deref()) else {
+            return Err(ParseError::internal_error(
+                "missing operand of an array comparison",
+            ));
+        };
+        let lhs = self.translate_operand(lhs)?;
+        let array = self.translate_expr(array)?;
+        if self.translating_index.get() || self.translating_table_definition.get() {
+            let call = function_call("array_contains", vec![array, lhs]);
+            return Ok(if not {
+                ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
+            } else {
+                call
+            });
+        }
+        let quantifier = if is_all {
+            ast::Quantifier::All
+        } else {
+            ast::Quantifier::Any
+        };
+        Ok(self.syntax_expr(
+            ast::CallSyntax::ScalarArray(names, quantifier),
+            vec![lhs, array],
+        ))
+    }
+
     fn translate_in_expr(
         &self,
         a_expr: &pg_query::protobuf::AExpr,
@@ -5385,98 +5446,6 @@ impl PostgreSQLTranslator {
             .unwrap_or(false);
 
         Ok(ast::Expr::InList { lhs, not, rhs })
-    }
-
-    /// Translate `<lhs> <op> ANY(<array>)` / `<lhs> <op> ALL(<array>)`.
-    /// Only the membership forms are supported: `= ANY` (IN) and `<> ALL`
-    /// (NOT IN); other operators error as not supported. A literal ARRAY[...]
-    /// operand lowers to IN/NOT IN. Any other operand (bound parameter, column,
-    /// expression) lowers to array_contains(array, elem). `= ANY(<subquery>)`
-    /// parses as a SubLink and lowers to InSelect, so it never reaches here.
-    fn translate_any_all_expr(
-        &self,
-        a_expr: &pg_query::protobuf::AExpr,
-        is_all: bool,
-    ) -> Result<ast::Expr, ParseError> {
-        let kw = if is_all { "ALL" } else { "ANY" };
-        let names = extract_key_columns(&a_expr.name)?;
-        if names.is_empty() {
-            return Err(ParseError::internal_error(format!(
-                "{kw}: missing operator name"
-            )));
-        }
-        let Some(op_name) = unqualified_name(&names, is_pg_catalog) else {
-            return Err(ParseError::not_supported(
-                "an operator qualified with a schema other than pg_catalog",
-            ));
-        };
-
-        // The PG lexer rewrites != to <>.
-        let not = match (op_name.as_str(), is_all) {
-            ("=", false) => false,
-            ("<>", true) => true,
-            _ => {
-                let hint = if is_all {
-                    "Write NOT EXISTS (SELECT 1 FROM unnest(array) AS v(x) WHERE (expr op x) IS NOT TRUE). It returns false where ALL returns NULL, so the result differs under NOT and in a select list."
-                } else {
-                    "Write EXISTS (SELECT 1 FROM unnest(array) AS v(x) WHERE expr op x). It returns false where ANY returns NULL, so the result differs under NOT and in a select list."
-                };
-                return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    format!("{op_name} {kw} (array) is not supported"),
-                )
-                .with_hint(hint));
-            }
-        };
-
-        let lhs_node = a_expr
-            .lexpr
-            .as_ref()
-            .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing lhs")))?;
-        let rhs_node = a_expr
-            .rexpr
-            .as_ref()
-            .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing rhs")))?;
-        let lhs = self.translate_operand(lhs_node)?;
-
-        let is_array_constructor = |element: &pg_query::protobuf::Node| {
-            matches!(
-                element.node,
-                Some(pg_query::protobuf::node::Node::AArrayExpr(_))
-            )
-        };
-        if let Some(pg_query::protobuf::node::Node::AArrayExpr(arr)) = &rhs_node.node {
-            if arr.elements.iter().any(is_array_constructor) {
-                return self.translate_array_membership(lhs, rhs_node, not);
-            }
-            let rhs = arr
-                .elements
-                .iter()
-                .map(|e| Ok(Box::new(self.translate_expr(e)?)))
-                .collect::<Result<Vec<_>, ParseError>>()?;
-            return Ok(ast::Expr::InList {
-                lhs: Box::new(lhs),
-                not,
-                rhs,
-            });
-        }
-
-        self.translate_array_membership(lhs, rhs_node, not)
-    }
-
-    fn translate_array_membership(
-        &self,
-        lhs: ast::Expr,
-        rhs_node: &pg_query::protobuf::Node,
-        not: bool,
-    ) -> Result<ast::Expr, ParseError> {
-        let array = self.translate_expr(rhs_node)?;
-        let call = operator_call("=", "array_contains", vec![array, lhs]);
-        Ok(if not {
-            ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
-        } else {
-            call
-        })
     }
 
     fn translate_like_expr(
@@ -6323,7 +6292,10 @@ impl PostgreSQLTranslator {
                 filter_clause: None,
                 over_clause: None,
             },
-            schema_expr: Default::default(),
+            schema_expr: ast::CallBinding {
+                lowered: name == "array",
+                ..Default::default()
+            },
         };
 
         ast::Expr::Subquery(Box::new(ast::Select {
@@ -6984,8 +6956,11 @@ impl PostgreSQLTranslator {
     /// grouping is lost when the expression is written back as SQL, for example
     /// `(1+2)*3` in a DEFAULT stored in the table SQL would become `1 + 2 * 3`.
     fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
-        let expr = self.translate_expr(node)?;
-        Ok(match expr {
+        Ok(Self::operand(self.translate_expr(node)?))
+    }
+
+    fn operand(expr: ast::Expr) -> ast::Expr {
+        match expr {
             ast::Expr::Binary(..)
             | ast::Expr::Unary(..)
             | ast::Expr::Between { .. }
@@ -6995,8 +6970,17 @@ impl PostgreSQLTranslator {
             | ast::Expr::InList { .. }
             | ast::Expr::InSelect { .. }
             | ast::Expr::InTable { .. } => ast::Expr::Parenthesized(vec![Box::new(expr)]),
+            ast::Expr::FunctionCall {
+                ref schema_expr, ..
+            } if matches!(
+                schema_expr.syntax.as_deref(),
+                Some(ast::CallSyntax::ScalarArray(..))
+            ) =>
+            {
+                ast::Expr::Parenthesized(vec![Box::new(expr)])
+            }
             _ => expr,
-        })
+        }
     }
 
     fn translate_create_sequence(
@@ -15430,50 +15414,64 @@ mod tests {
     }
 
     #[test]
-    fn test_eq_any_array_literal_becomes_in_list() {
+    fn test_eq_any_preserves_array_elements() {
         let wc = where_clause_of("SELECT id FROM t WHERE id = ANY(ARRAY[1, 2, 3])");
-        let ast::Expr::InList { not, rhs, .. } = wc else {
-            panic!("Expected InList for = ANY(array literal), got: {wc:?}");
-        };
-        assert!(!not);
-        assert_eq!(rhs.len(), 3);
+        assert_array_membership(&wc, "=", 3);
     }
 
-    #[test]
-    fn test_eq_any_param_becomes_array_contains() {
-        let wc = where_clause_of("SELECT id FROM t WHERE id = ANY($1)");
-        let ast::Expr::FunctionCall { name, args, .. } = wc else {
-            panic!("Expected FunctionCall for = ANY(param), got: {wc:?}");
+    fn assert_array_membership(expr: &ast::Expr, op: &str, count: usize) {
+        let ast::Expr::FunctionCall {
+            name,
+            args,
+            schema_expr,
+            ..
+        } = expr
+        else {
+            panic!("expected a scalar array comparison, got {expr:?}");
         };
-        assert_eq!(name.as_str(), "array_contains");
-        assert_eq!(args.len(), 2);
+        assert_eq!(name.as_str(), op);
         assert!(
-            matches!(&*args[0], ast::Expr::Parameter(_)),
-            "array argument must come first, got: {:?}",
-            args[0]
+            matches!(schema_expr.syntax.as_deref(), Some(ast::CallSyntax::ScalarArray(names, _)) if names==&[op])
+        );
+        assert_eq!(args.len(), 2);
+        assert!(matches!(&*args[0],ast::Expr::Id(id) if id.as_str()=="id"));
+        assert!(
+            matches!(&*args[1],ast::Expr::FunctionCall{name,args,..} if name.as_str()=="array" && args.len()==count)
         );
     }
 
     #[test]
-    fn test_ne_all_array_literal_becomes_not_in_list() {
-        let wc = where_clause_of("SELECT id FROM t WHERE id <> ALL(ARRAY[1, 2])");
-        let ast::Expr::InList { not, rhs, .. } = wc else {
-            panic!("Expected InList for != ALL(array literal), got: {wc:?}");
+    fn test_eq_any_keeps_the_parameter_on_the_right() {
+        let wc = where_clause_of("SELECT id FROM t WHERE id = ANY($1)");
+        let ast::Expr::FunctionCall {
+            args, schema_expr, ..
+        } = wc
+        else {
+            panic!()
         };
-        assert!(not);
-        assert_eq!(rhs.len(), 2);
+        assert!(matches!(
+            schema_expr.syntax.as_deref(),
+            Some(ast::CallSyntax::ScalarArray(_, ast::Quantifier::Any))
+        ));
+        assert!(matches!(&*args[0], ast::Expr::Id(_)));
+        assert!(matches!(&*args[1], ast::Expr::Parameter(_)));
     }
 
     #[test]
-    fn test_ne_all_param_becomes_not_array_contains() {
+    fn test_ne_all_preserves_array_elements() {
+        let wc = where_clause_of("SELECT id FROM t WHERE id <> ALL(ARRAY[1, 2])");
+        assert_array_membership(&wc, "<>", 2);
+    }
+
+    #[test]
+    fn test_ne_all_param_preserves_the_operator() {
         let wc = where_clause_of("SELECT id FROM t WHERE id != ALL($1)");
-        let ast::Expr::Unary(ast::UnaryOperator::Not, inner) = wc else {
-            panic!("Expected NOT(...) for != ALL(param), got: {wc:?}");
+        let ast::Expr::FunctionCall { schema_expr, .. } = wc else {
+            panic!("expected a scalar array comparison, got {wc:?}");
         };
-        let ast::Expr::FunctionCall { name, .. } = &*inner else {
-            panic!("Expected FunctionCall under NOT, got: {inner:?}");
-        };
-        assert_eq!(name.as_str(), "array_contains");
+        assert!(
+            matches!(schema_expr.syntax.as_deref(),Some(ast::CallSyntax::ScalarArray(names,ast::Quantifier::All)) if names==&["<>"])
+        );
     }
 
     #[test]
