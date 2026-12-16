@@ -97,6 +97,21 @@ impl Catalog for Builtins {
     fn returns_set(&self, function: u32) -> bool {
         PgProc::by_oid(function).is_some_and(|p| p.proretset)
     }
+    fn output_parameters(&self, function: u32) -> Vec<(String, u32)> {
+        let Some(row) = PgProc::by_oid(function) else {
+            return vec![];
+        };
+        let (Some(types), Some(modes)) = (row.proallargtypes, row.proargmodes) else {
+            return vec![];
+        };
+        types
+            .iter()
+            .zip(modes)
+            .enumerate()
+            .filter(|(_, (_, mode))| matches!(mode, 'o' | 'b' | 't'))
+            .map(|(i, (&oid, _))| (row.proargnames.map_or("", |names| names[i]).into(), oid))
+            .collect()
+    }
     fn aggregate(&self, function: u32) -> Option<(char, usize)> {
         turso_pg_catalog::PgAggregate::by_aggfnoid(function)
             .map(|a| (a.aggkind, a.aggnumdirectargs as usize))

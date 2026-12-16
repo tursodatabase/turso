@@ -19,6 +19,8 @@ pub trait Catalog: resolve::Catalog {
     fn range_offsets(&self, input: i64) -> Vec<i64>;
     fn negator(&self, operator: u32) -> u32;
     fn returns_set(&self, function: u32) -> bool;
+    /// OUT, INOUT and TABLE parameters in declaration order.
+    fn output_parameters(&self, function: u32) -> Vec<(String, u32)>;
     /// Aggregate kind and number of direct arguments.
     fn aggregate(&self, function: u32) -> Option<(char, usize)>;
 

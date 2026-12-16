@@ -699,6 +699,49 @@ impl Typer<'_> {
         Ok(())
     }
 
+    /// Resolve a table function against the types of the arguments that
+    /// core bound before adding the function to the join.
+    pub fn project_call(&self, rel: &mut Relation, args: Vec<TypedExpr>) -> Result<TypedExpr> {
+        let call = self.function_call(std::slice::from_ref(&rel.name), args, Default::default())?;
+        let label = rel.name.clone();
+        self.project_function(rel, &call, label)?;
+        Ok(call)
+    }
+
+    fn project_function(&self, rel: &mut Relation, call: &TypedExpr, label: String) -> Result<()> {
+        if let Kind::Function { oid, .. } = call.kind {
+            if call.oid() == RECORDOID {
+                let outputs = self.catalog.output_parameters(oid);
+                if outputs.is_empty() {
+                    return Err(reject("42601", "record column definition list"));
+                }
+                for (i, (name, field_oid)) in outputs.into_iter().enumerate() {
+                    let field = i64::from(field_oid);
+                    rel.columns.push(Column {
+                        name: if name.is_empty() {
+                            format!("column{}", i + 1)
+                        } else {
+                            name
+                        },
+                        ty: ty(field),
+                        collation: self.type_row(field)?.collation,
+                    });
+                }
+                return Ok(());
+            }
+        }
+        if let Some(composite) = self.relations.iter().find(|r| r.row_type == call.ty.id.0) {
+            rel.columns.extend(composite.columns.clone());
+        } else {
+            rel.columns.push(Column {
+                name: label,
+                ty: call.ty,
+                collation: call.collation,
+            });
+        }
+        Ok(())
+    }
+
     pub fn order_target(&self, value: TypedExpr) -> Result<()> {
         self.require_comparison(&self.output(value)?, true)?;
         self.check_sort_collations()
