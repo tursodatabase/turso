@@ -1246,6 +1246,10 @@ impl WriteSql for Expr {
                 query.write_sql(s, context)?;
                 s.punct(")")
             }
+            Self::Unary(op @ UnaryOperator::TruthTest { .. }, sub_expr) => {
+                sub_expr.write_sql(s, context)?;
+                op.write_sql(s, context)
+            }
             Self::Unary(op, sub_expr) => {
                 op.write_sql(s, context)?;
                 sub_expr.write_sql(s, context)
@@ -1347,6 +1351,17 @@ impl_display_for_write_sql!(UnaryOperator);
 impl WriteSql for UnaryOperator {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, _: &C) -> fmt::Result {
         match self {
+            Self::TruthTest { value, negated } => {
+                s.keyword("IS")?;
+                if *negated {
+                    s.keyword("NOT")?;
+                }
+                s.keyword(match value {
+                    Some(true) => "TRUE",
+                    Some(false) => "FALSE",
+                    None => "UNKNOWN",
+                })
+            }
             Self::BitwiseNot => s.punct("~"),
             Self::Negative => s.punct("-"),
             Self::Not => s.keyword("NOT"),

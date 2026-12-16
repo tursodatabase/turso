@@ -664,7 +664,7 @@ pub enum Expr {
         within_group: Vec<SortedColumn>,
         /// `FILTER`
         filter_over: FunctionTail,
-        /// The schema expression that holds the call. Name binding sets it.
+        /// The result of statement analysis and the schema context set by name binding.
         #[cfg_attr(feature = "serde", serde(default))]
         schema_expr: CallBinding,
     },
@@ -674,7 +674,7 @@ pub enum Expr {
         name: Name,
         /// `FILTER`
         filter_over: FunctionTail,
-        /// The schema expression that holds the call. Name binding sets it.
+        /// The result of statement analysis and the schema context set by name binding.
         #[cfg_attr(feature = "serde", serde(default))]
         schema_expr: CallBinding,
     },
@@ -1280,6 +1280,8 @@ impl Operator {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UnaryOperator {
+    /// A truth test requires a boolean even when it tests for UNKNOWN.
+    TruthTest { value: Option<bool>, negated: bool },
     /// bitwise negation (`~`)
     BitwiseNot,
     /// negative-sign
@@ -2976,19 +2978,63 @@ pub enum SchemaExprKind {
     ColumnDefault,
 }
 
-/// The [SchemaExprKind] of a function call, or None for a call that is not in
-/// a schema expression. Two calls that differ only here are equal, as
-/// SQLite's sqlite3ExprCompare does not compare `op2` of a function, so an
-/// index expression still matches the same call in a query.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Quantifier {
+    Any,
+    All,
+}
+
+/// Written syntax whose operands use the normal call traversal. The
+/// binder compares it before replacing a call with its implementation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CallSyntax {
+    Function { name: Vec<String>, variadic: bool },
+    ScalarArray(Vec<String>, Quantifier),
+    Subscripts { slice: bool, dimensions: usize },
+}
+
+/// The binding of a function call. SQLite ignores the schema context when
+/// it matches a call in a query to the same call in an index.
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CallBinding {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub syntax: Option<Box<CallSyntax>>,
+    /// The source selected a field of the first argument with (value).name.
+    pub field_notation: bool,
+    /// The operator written by the user when the dialect runs it as a call.
+    pub operator: Option<Box<str>>,
+    /// The selected operator. Its function can implement more than one operator.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub operator_id: Option<u32>,
+    /// Whether the statement qualified this call with the system catalog.
+    pub catalog_qualified: bool,
     pub schema: Option<SchemaExprKind>,
+    /// The function selected before name binding or inlining.
+    pub function: Option<FunctionId>,
+    /// The resolved result before the call is mapped to a storage function.
+    pub result: Option<DialectType>,
+    /// The call already names its implementation and has its argument casts.
+    pub lowered: bool,
 }
 
 impl PartialEq for CallBinding {
-    fn eq(&self, _other: &Self) -> bool {
-        true
+    fn eq(&self, other: &Self) -> bool {
+        self.syntax == other.syntax
+            && self.field_notation == other.field_notation
+            && self.catalog_qualified == other.catalog_qualified
+            && self.operator == other.operator
+            && self.operator_id == other.operator_id
+            && self.function == other.function
+            && self.result == other.result
     }
 }
 

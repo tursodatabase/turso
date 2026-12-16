@@ -2336,7 +2336,7 @@ fn translate_function_call_star_expr(
         filter_over: filter_over.clone(),
         order_by: vec![],
         within_group: vec![],
-        schema_expr: *schema_expr,
+        schema_expr: schema_expr.clone(),
     };
     translate_expr(
         program,
@@ -3272,6 +3272,9 @@ fn translate_unary_expr(
                 dest: target_register,
             });
             Ok(target_register)
+        }
+        (UnaryOperator::TruthTest { .. }, _) => {
+            crate::bail_parse_error!("a truth test must be lowered before execution")
         }
         (UnaryOperator::Not, _) => {
             let reg = program.alloc_register();

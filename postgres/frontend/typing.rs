@@ -38,7 +38,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             ..
         } => cast_type(type_name, typer.schema()),
         ast::Expr::Unary(op, inner) => match op {
-            ast::UnaryOperator::Not => registered(typer, "bool"),
+            ast::UnaryOperator::Not | ast::UnaryOperator::TruthTest{..} => registered(typer, "bool"),
             ast::UnaryOperator::BitwiseNot => {
                 custom_operator_type(expr, &[typer.type_of(inner)], typer)
                     .unwrap_or(ExprType::Builtin(BuiltinType::Integer))

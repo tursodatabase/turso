@@ -23,7 +23,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             ..
         } => cast_type(type_name, typer.schema()),
         ast::Expr::Unary(op, inner) => match op {
-            ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Boolean),
+            ast::UnaryOperator::Not | ast::UnaryOperator::TruthTest{..} => ExprType::Builtin(BuiltinType::Boolean),
             ast::UnaryOperator::BitwiseNot => ExprType::Builtin(BuiltinType::Integer),
             ast::UnaryOperator::Negative => negated_type(typer.type_of(inner)),
             ast::UnaryOperator::Positive => {

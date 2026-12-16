@@ -239,7 +239,7 @@ fn resolve_check_expr_type(
                 Ok(inner_ty)
             }
             UnaryOperator::BitwiseNot => Ok(CheckExprType::Integer),
-            UnaryOperator::Not => Ok(CheckExprType::Integer),
+            UnaryOperator::Not | UnaryOperator::TruthTest { .. } => Ok(CheckExprType::Integer),
         },
         ast::Expr::Binary(lhs, op, rhs) => {
             match op {

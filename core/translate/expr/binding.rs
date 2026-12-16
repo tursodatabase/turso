@@ -2056,7 +2056,7 @@ fn expand_star_arguments(
                         filter_over: filter_over.clone(),
                         order_by: vec![],
                         within_group: vec![],
-                        schema_expr: *schema_expr,
+                        schema_expr: schema_expr.clone(),
                     };
                 }
             }

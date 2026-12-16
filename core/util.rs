@@ -341,7 +341,7 @@ pub fn try_substitute_parameters(
                 order_by: order_by.clone(),
                 within_group: within_group.clone(),
                 filter_over: filter_over.clone(),
-                schema_expr: *schema_expr,
+                schema_expr: schema_expr.clone(),
             }))
         }
         Expr::Parameter(parameter) => {

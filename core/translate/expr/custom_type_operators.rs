@@ -873,7 +873,9 @@ fn prefix_symbol(op: &ast::UnaryOperator) -> Option<&'static str> {
     match op {
         ast::UnaryOperator::Negative => Some("-"),
         ast::UnaryOperator::BitwiseNot => Some("~"),
-        ast::UnaryOperator::Positive | ast::UnaryOperator::Not => None,
+        ast::UnaryOperator::Positive
+        | ast::UnaryOperator::Not
+        | ast::UnaryOperator::TruthTest { .. } => None,
     }
 }
 

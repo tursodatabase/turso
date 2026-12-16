@@ -381,7 +381,7 @@ fn prefix_operator_name(op: &ast::UnaryOperator) -> Option<&'static str> {
         ast::UnaryOperator::Negative => Some("-"),
         ast::UnaryOperator::Positive => Some("+"),
         ast::UnaryOperator::BitwiseNot => Some("~"),
-        ast::UnaryOperator::Not => None,
+        ast::UnaryOperator::Not | ast::UnaryOperator::TruthTest { .. } => None,
     }
 }
 
