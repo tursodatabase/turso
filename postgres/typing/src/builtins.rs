@@ -57,6 +57,14 @@ impl Catalog for Builtins {
             })
             .collect()
     }
+    fn default_opclass_types(&self, method: &str) -> Vec<i64> {
+        let method = access_method(method);
+        turso_pg_catalog::PG_OPCLASS
+            .iter()
+            .filter(|o| o.opcdefault && o.opcmethod == method)
+            .map(|o| i64::from(o.opcintype))
+            .collect()
+    }
     fn negator(&self, operator: u32) -> u32 {
         PgOperator::by_oid(operator).map_or(0, |o| o.oprnegate)
     }

@@ -385,7 +385,12 @@ impl Typer<'_> {
         self.construct("row comparison", 16, ops)
     }
 
-    fn signature(&self, actual: &[i64], declared: &[i64], result: i64) -> Result<(Vec<i64>, i64)> {
+    pub(super) fn signature(
+        &self,
+        actual: &[i64],
+        declared: &[i64],
+        result: i64,
+    ) -> Result<(Vec<i64>, i64)> {
         let sig = resolve::generic::signature(self.catalog, actual, declared, Some(result))?
             .ok_or_else(|| reject("42804", "polymorphic arguments"))?;
         if declared.contains(&INTERNALOID) || result == INTERNALOID {

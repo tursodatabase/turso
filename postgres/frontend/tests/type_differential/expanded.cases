@@ -11,6 +11,7 @@ SELECT jsonb_build_object(VARIADIC 1)
 SELECT 1::missingtype + missing FROM ty
 SELECT (generate_series(1,2), 1) IS DISTINCT FROM (1, 1)
 SELECT ('1 day'::interval - '12:30:00+02')
+SELECT 'a'::text ORDER BY 'a'::json
 SELECT (NULL::point IS NULL)
 SELECT CASE generate_series(1,2) WHEN 1 THEN true END
 SELECT i(ty), (ty).i FROM ty
@@ -19,6 +20,7 @@ SELECT t.coalesce FROM (SELECT coalesce(NULL,1)) t
 SELECT 'hi' COLLATE pg_catalog."C"
 SELECT (row(1,'3'::text,now(), 'hi', '{}'::jsonb)::ty).i
 SELECT row(1,2)::ty
+SELECT 1 FROM ty ORDER BY 1::jsonb
 SELECT 1/(1-1)
 SELECT (CASE WHEN 1 THEN 2 END)
 SELECT (ARRAY['1','2']::int[])[2:3]
@@ -36,6 +38,15 @@ SELECT NULL::record
 SELECT (row(1,'')).f2
 SELECT (row(1,'')).f2::text
 SELECT array[(row(1,'')).f2]::text[]
+SELECT NULL::json AS j ORDER BY j
+SELECT NULL::json ORDER BY 1
+SELECT DISTINCT NULL::json
+SELECT DISTINCT NULL::xid
+SELECT NULL::xid AS x ORDER BY x
+SELECT NULL::xid AS x GROUP BY x
+SELECT row_number() OVER (PARTITION BY NULL::xid)
+SELECT NULL::json AS j GROUP BY j
+SELECT NULL::json GROUP BY 1
 SELECT array_agg(pg_advisory_unlock_all())
 SELECT array_agg(tsvector_update_trigger())
 SELECT COALESCE(tsvector_update_trigger(), NULL)
@@ -81,6 +92,18 @@ SELECT i AS z, sum(i) AS z FROM ty GROUP BY z
 SELECT i AS z, x AS z FROM ty GROUP BY 1,2
 SELECT i AS z, x AS z FROM ty ORDER BY z
 SELECT i AS z, i AS z FROM ty ORDER BY z
+SELECT sum(i ORDER BY ROW(i,x) USING >) FROM ty
+SELECT 1 FROM ty ORDER BY ROW(i,x) USING <
+SELECT 1 FROM ty ORDER BY ROW(i,x) USING =
+SELECT 1 FROM ty ORDER BY ROW(i,j) USING >
+SELECT 1 FROM ty ORDER BY ROW(i,j) USING <>
+SELECT 1 FROM ty ORDER BY ARRAY[i] USING >
+SELECT 1 FROM ty ORDER BY ARRAY[i] USING =
+SELECT 1 FROM ty ORDER BY ty USING >
+SELECT 1 FROM ty ORDER BY i USING >
+SELECT 1 FROM ty ORDER BY i USING =
+SELECT row_number() OVER (ORDER BY ROW(i,x) USING <) FROM ty
+SELECT ROW(i,j) > ROW(i,j) FROM ty
 SELECT DISTINCT i IS NULL FROM ty ORDER BY i IS NOT NULL
 SELECT DISTINCT (i=1) IS TRUE FROM ty ORDER BY (i=1) IS FALSE
 SELECT DISTINCT (i=1) IS NOT TRUE FROM ty ORDER BY (i=1) IS TRUE

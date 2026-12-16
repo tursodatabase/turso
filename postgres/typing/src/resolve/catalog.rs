@@ -143,7 +143,7 @@ pub fn get_element_type(catalog: &dyn Catalog, typid: i64) -> i64 {
     }
 }
 
-pub(super) fn is_complex(catalog: &dyn Catalog, type_id: i64) -> Result<bool, Reason> {
+pub(crate) fn is_complex(catalog: &dyn Catalog, type_id: i64) -> Result<bool, Reason> {
     let type_tuple = catalog.pg_type(type_id).ok_or(Reason::MissingType)?;
     Ok(type_tuple.kind == TypeKind::Composite)
 }

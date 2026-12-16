@@ -6,8 +6,12 @@ use crate::{
     resolve::{self, catalog::*, ResolveError},
     Catalog, Coercion, Error, Unsupported,
 };
-use std::sync::Arc;
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    sync::Arc,
+};
 use turso_ast::{self as ast, DialectType, Expr, Literal, TypeId, TypeMod, TypingContext};
 use turso_ast::{CallSyntax as Syntax, Quantifier};
 
@@ -272,7 +276,9 @@ pub fn analyze_expr(expr: &Expr, catalog: &dyn Catalog, inputs: Inputs<'_>) -> R
     let params = inputs.parameter_types();
     let empty = RefCell::default();
     let level = Typer::new(catalog, inputs, &params, &empty);
-    level.typed(&mut expr.clone())
+    let value = level.typed(&mut expr.clone())?;
+    level.check_sort_collations()?;
+    Ok(value)
 }
 
 /// Metadata for table and subquery ids assigned by the core binder.
@@ -291,6 +297,8 @@ struct Typer<'a> {
     relations: &'a [Relation],
     params: &'a RefCell<BTreeMap<u32, u32>>,
     bound: &'a RefCell<BoundStatement>,
+    // Share deferred sort errors with expressions at this query level.
+    sort_conflict: Rc<Cell<bool>>,
 }
 impl<'a> Typer<'a> {
     fn new(
@@ -306,6 +314,7 @@ impl<'a> Typer<'a> {
             relations: inputs.relations,
             params,
             bound,
+            sort_conflict: Rc::default(),
         }
     }
     fn node(&self, kind: Kind, oid: i64, children: Vec<TypedExpr>) -> Result<TypedExpr> {
