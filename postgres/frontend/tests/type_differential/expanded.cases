@@ -479,6 +479,13 @@ SELECT 1 IN (i::text, 'x') FROM ty
 SELECT 1 NOT IN ('x', i::text) FROM ty
 SELECT 1 IN ('x', i::text, false) FROM ty
 SELECT 1 IN (false, i::text, 'x') FROM ty
+SELECT EXISTS (SELECT 'a' * '(1,2)'::point)
+SELECT EXISTS (SELECT 'bad'::point)
+SELECT EXISTS (SELECT 'bad'::point[])
+SELECT EXISTS (SELECT 'x'::int4range)
+SELECT EXISTS (SELECT '(1,2)'::point)
+SELECT EXISTS (SELECT 'bad'::int)
+SELECT EXISTS (SELECT '42'::int)
 SELECT $1, (SELECT $1::int)
 SELECT $1 + 1, (SELECT $1::bigint)
 SELECT $1 = 1, (SELECT $1::bigint)
