@@ -1333,7 +1333,13 @@ fn bind_call(
         None if !window => aggregate_call_name(expr, resolver).map(str::to_string),
         _ => None,
     };
-    let (Expr::FunctionCall { name, .. } | Expr::FunctionCallStar { name, .. }) = &*expr else {
+    let (Expr::FunctionCall {
+        name, schema_expr, ..
+    }
+    | Expr::FunctionCallStar {
+        name, schema_expr, ..
+    }) = &*expr
+    else {
         unreachable!("bind_call binds a function call");
     };
     let has_over_clause = matches!(
@@ -1347,10 +1353,14 @@ fn bind_call(
             name.as_str()
         )));
     } else if aggregate.is_some() && !scope.allows_aggregates {
-        error = Some(LimboError::ParseError(format!(
-            "misuse of aggregate function {}()",
-            name.as_str()
-        )));
+        error = Some(if schema_expr.function.is_some() {
+            LimboError::NotSupported(format!(
+                "aggregate {}() in this expression is not supported",
+                name.as_str()
+            ))
+        } else {
+            LimboError::ParseError(format!("misuse of aggregate function {}()", name.as_str()))
+        });
     }
     if let Some(error) = error {
         let (arguments, _) = function_call_parts(expr);
@@ -2380,7 +2390,6 @@ fn function_call_error(
         return None;
     }
     match resolver.resolve_function(name.as_str(), args.len()) {
-        Err(error) => Some(error),
         Ok(None)
             if resolver
                 .catalog
@@ -2399,6 +2408,18 @@ fn function_call_error(
             name: name.as_str().to_string(),
             clause,
         }),
+        // Name and arity have already matched the signature on the call.
+        // The engine may implement fewer overloads than the dialect.
+        Ok(None) | Err(LimboError::ParseError(_))
+            if matches!(expr, Expr::FunctionCall { schema_expr, .. }
+            | Expr::FunctionCallStar { schema_expr, .. } if schema_expr.function.is_some()) =>
+        {
+            Some(LimboError::NotSupported(format!(
+                "the selected overload of {}() is not supported",
+                name.as_str()
+            )))
+        }
+        Err(error) => Some(error),
         Ok(None) => Some(LimboError::ParseError(format!(
             "no such function: {}",
             name.as_str()

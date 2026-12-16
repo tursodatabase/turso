@@ -485,6 +485,12 @@ fn add_aggregate_if_not_exists(
     filter_expr: Option<Box<ast::Expr>>,
 ) -> Result<()> {
     if distinctness.is_distinct() && args.len() != 1 {
+        if matches!(expr, Expr::FunctionCall { schema_expr, .. } if schema_expr.function.is_some())
+        {
+            return Err(crate::LimboError::NotSupported(
+                "DISTINCT with multiple arguments is not supported".into(),
+            ));
+        }
         crate::bail_parse_error!("DISTINCT aggregate functions must have exactly one argument");
     }
     if aggs

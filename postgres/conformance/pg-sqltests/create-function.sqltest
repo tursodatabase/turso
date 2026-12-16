@@ -3894,9 +3894,9 @@ test has-function-privilege-of-a-sql-function {
 expect {
     t|t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    no such function: has_function_privilege
+    the selected overload of has_function_privilege\(\) is not supported
 }
 
 # Transactions
@@ -4227,9 +4227,9 @@ test to-regproc-of-a-sql-function {
 expect {
     t|t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    no such function: to_regproc
+    the selected overload of to_regproc\(\) is not supported
 }
 
 @compat-gap "function:pg_get_function_arguments"
@@ -4252,9 +4252,9 @@ test pg-get-function-identity-arguments-of-a-sql-function {
 expect {
     id integer, name text
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    no such function: pg_get_function_identity_arguments
+    the selected overload of pg_get_function_identity_arguments\(\) is not supported
 }
 
 @compat-gap "function:pg_get_function_result"
@@ -4277,9 +4277,9 @@ test pg-get-functiondef-of-a-sql-function {
 expect {
     CREATE OR REPLACE FUNCTION public.label(id integer, name text)
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    no such function: pg_get_functiondef
+    the selected overload of pg_get_functiondef\(\) is not supported
 }
 
 @compat-gap "function:pg_function_is_visible"

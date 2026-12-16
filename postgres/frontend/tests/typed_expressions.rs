@@ -1138,6 +1138,20 @@ fn not_ilike_keeps_the_negated_operator() {
 }
 
 #[test]
+fn a_resolved_call_can_lack_an_implementation() {
+    let conn = connect();
+    for (sql, code) in [
+        ("SELECT float84ge(1::float8, 2::float4)", "0A000"),
+        ("SELECT float84ge(true, false)", "42883"),
+        ("SELECT no_such_function(1)", "42883"),
+        ("SELECT hashchar($2)", "42P18"),
+        ("SELECT n, bit_xor(n) FROM t", "42803"),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, code, "{sql}");
+    }
+}
+
+#[test]
 fn update_binds_the_right_hand_side_before_rejecting_a_duplicate() {
     let conn = connect();
     conn.execute("CREATE TABLE p(v int)").unwrap();

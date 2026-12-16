@@ -1374,6 +1374,17 @@ fn translate_function_call_expr(
         )
     };
 
+    // The dialect already accepted this window call. Reaching scalar
+    // emission means the plan cannot compute it in this position.
+    if schema_expr.function.is_some()
+        && filter_over.over_clause.is_some()
+        && (func_ctx.func.is_aggregate() || matches!(func_ctx.func, Func::Window(_)))
+    {
+        return Err(crate::LimboError::NotSupported(format!(
+            "window function {}() in this expression is not supported",
+            name.as_str()
+        )));
+    }
     match &func_ctx.func {
         // An aggregate that no query computes, as SQLite's TK_AGG_FUNCTION
         // with no AggInfo (expr.c).
