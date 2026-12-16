@@ -1839,10 +1839,7 @@ pub fn translate_create_table(
         table.resolve_types_and_domains(schema)
     })?;
     for column in table.columns_mut().iter_mut() {
-        column.bind_default(resolver)?;
-    }
-    for column in table.columns() {
-        check_default_type(column, resolver)?;
+        column.bind_default(resolver, Some(connection))?;
     }
     // The catalog command of the dialect reads the key columns of each
     // constraint, so a key column that the table does not have must fail
@@ -2057,40 +2054,6 @@ pub(crate) fn table_name_is_taken(
             }
         }
     }
-}
-
-/// Asks the dialect whether the DEFAULT of `column` can be written to it.
-pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result<()> {
-    let Some(default) = column.bound_default() else {
-        return Ok(());
-    };
-    if column.ty_str.is_empty() {
-        return Ok(());
-    }
-    let source = || {
-        crate::translate::expr::expr_type::cast_source_of(
-            default,
-            &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-            resolver.schema(),
-        )
-    };
-    let column_type = crate::translate::expr::expr_type::type_ref_of_name(
-        &column.ty_str,
-        column.array_dimensions(),
-        crate::translate::expr::expr_type::column_modifiers(column),
-        resolver.schema(),
-    );
-    // A DEFAULT is written to the column as an assignment is, so a domain
-    // takes it as the type the domain is based on.
-    let cast_target =
-        crate::translate::expr::expr_type::cast_target_of(column_type.clone(), resolver.schema())?;
-
-    resolver.catalog.dialect.checks().check_column_default(
-        column.name.as_str(),
-        &source,
-        &column_type,
-        &cast_target,
-    )
 }
 
 /// Translates `CREATE SCHEMA name`: a new namespace of the main
@@ -3572,26 +3535,21 @@ pub fn translate_create_domain(
         // A column of the domain takes this DEFAULT as a value of the base
         // type, so the dialect checks it as the DEFAULT of a column of that
         // type, named as the domain (as PostgreSQL's DefineDomain does).
-        let source = || {
-            crate::translate::expr::expr_type::cast_source_of(
-                def,
-                &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-                resolver.schema(),
-            )
-        };
-        let base = crate::translate::expr::expr_type::type_ref_of_name(
-            &base_normalized,
-            0,
-            Vec::new(),
-            resolver.schema(),
+        let column = Column::new(
+            shown.clone(),
+            base_normalized.clone(),
+            None,
+            None,
+            crate::util::type_from_name(&base_normalized).0,
+            None,
+            ColDef::default(),
         );
-        let cast_target =
-            crate::translate::expr::expr_type::cast_target_of(base.clone(), resolver.schema())?;
-        resolver.catalog.dialect.checks().check_column_default(
-            &shown,
-            &source,
-            &base,
-            &cast_target,
+        resolver.catalog.dialect.typing().bind_column_default(
+            &mut def.clone(),
+            &column,
+            Some(connection),
+            resolver.schema(),
+            resolver.catalog.symbol_table,
         )?;
     }
     // A CAST to the domain from its own CHECK or DEFAULT would run that

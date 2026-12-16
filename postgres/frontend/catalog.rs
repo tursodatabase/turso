@@ -989,6 +989,17 @@ impl DialectTyping for PostgresDialect {
         crate::typing_hook::check_constraint(connection, expr, table)
     }
 
+    fn bind_column_default(
+        &self,
+        expr: &mut turso_core::ast::Expr,
+        column: &turso_core::schema::Column,
+        connection: Option<&std::sync::Arc<turso_core::Connection>>,
+        schema: &turso_core::schema::Schema,
+        syms: &turso_core::SymbolTable,
+    ) -> turso_core::Result<()> {
+        crate::typing_hook::bind_column_default(expr, column, connection, schema, syms)
+    }
+
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
         // The typer takes each function of a typed call from
         // pg_operator.oprcode or pg_cast.castfunc, so pg_proc has it.
@@ -1160,16 +1171,6 @@ impl DialectChecks for PostgresDialect {
             ),
             format!("Write the literal as '...'::{type_name}."),
         ))
-    }
-
-    fn check_column_default(
-        &self,
-        column_name: &str,
-        source: &dyn Fn() -> turso_core::dialect::CastSource,
-        column_type: &turso_core::dialect::TypeRef,
-        cast_target: &turso_core::dialect::TypeRef,
-    ) -> Result<()> {
-        crate::cast_planning::check_column_default(column_name, source, column_type, cast_target)
     }
 
     fn check_foreign_key_target<'a>(

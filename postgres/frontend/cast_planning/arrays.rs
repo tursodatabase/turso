@@ -2,7 +2,7 @@
 
 use super::{
     cannot_cast, cast_rule, check_enum_cast, coerce_to_modifier, conversion_call_by_name,
-    default_type_mismatch, modifier_typmod, needs_conversion, type_in_message, CastRule,
+    modifier_typmod, needs_conversion, type_in_message, CastRule,
 };
 use crate::casts::{convert, resolve, CastType};
 use crate::error::not_supported;
@@ -11,7 +11,6 @@ use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
 use turso_core::{read_text_array_of_texts, ArrayValue, Connection, LimboError, Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
 
 /// The decision about a cast with an array on either side, or None when the
 /// cast has none or the registered I/O functions suffice.
@@ -39,36 +38,6 @@ pub(super) fn plan(
         (true, false) => from_array(operand, source, target, context),
         (false, true) => to_array(operand, source, target, context),
         (true, true) => between_arrays(operand, source, target, context, analyzed),
-    }
-}
-
-/// Fails as PostgreSQL does when the DEFAULT of the column `column_name` is an
-/// array, or the column is one, and there is no assignment cast between them.
-pub(super) fn check_default(
-    column_name: &str,
-    source: &dyn Fn() -> CastSource,
-    column_type: &TypeRef,
-) -> Result<()> {
-    let CastSource::Typed(default_type, _) = source() else {
-        return Ok(());
-    };
-    let unused_operand = ast::Expr::Literal(ast::Literal::Null);
-    let planned = plan(
-        &unused_operand,
-        &CastSource::Typed(default_type.clone(), None),
-        column_type,
-        CastContext::Assignment,
-    );
-    match planned {
-        Err(LimboError::Dialect(error)) if error.code == SQLSTATE_DATATYPE_MISMATCH => {
-            Err(default_type_mismatch(
-                column_name,
-                &type_in_message(column_type),
-                &type_in_message(&default_type),
-            ))
-        }
-        Err(error) => Err(error),
-        Ok(_) => Ok(()),
     }
 }
 

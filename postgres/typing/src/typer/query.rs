@@ -758,7 +758,15 @@ impl Typer<'_> {
         if default && input.contains(|k| matches!(k, Kind::Column { .. })) {
             return Err(reject("0A000", "default column reference"));
         }
-        self.assign(input, col)
+        self.assign_to(
+            input,
+            col,
+            if default {
+                "default expression"
+            } else {
+                "expression"
+            },
+        )
     }
 
     pub fn order_target(&self, value: TypedExpr) -> Result<()> {
@@ -767,13 +775,17 @@ impl Typer<'_> {
     }
 
     pub fn assign(&self, input: TypedExpr, column: &Column) -> Result<TypedExpr> {
+        self.assign_to(input, column, "expression")
+    }
+
+    fn assign_to(&self, input: TypedExpr, column: &Column, what: &str) -> Result<TypedExpr> {
         let source = input.oid();
         self.convert(input, column.ty, Coercion::Assignment)
             .map_err(|e| match e {
                 Error::Rejected(ref reason) if reason.sqlstate() == "42804" => reject(
                     "42804",
                     format!(
-                        "column \"{}\" is of type {} but expression is of type {}",
+                        "column \"{}\" is of type {} but {what} is of type {}",
                         column.name,
                         self.catalog.format_type_name(i64::from(column.ty.id.0)),
                         self.catalog.format_type_name(source)

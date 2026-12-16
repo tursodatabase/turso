@@ -4615,10 +4615,6 @@ test default-that-calls-a-function-that-does-not-exist-errors {
 expect error {
     function g\(\) does not exist
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: g
-}
 
 test language-name-in-quotes-and-in-uppercase-and-a-tagged-body {
     CREATE FUNCTION one() RETURNS int LANGUAGE 'sql' AS 'SELECT 1';
@@ -6452,10 +6448,6 @@ test add-column-with-a-default-that-calls-a-missing-function-errors {
 @sqlstate 42883
 expect error {
     function nosuch\(\) does not exist
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: nosuch
 }
 
 test add-column-with-a-default-that-calls-nextval-in-an-argument {

@@ -110,6 +110,34 @@ fn bound_table(
     Ok(bound)
 }
 
+/// Resolve written calls before core inlines them. The schema stores SQL,
+/// so recover its annotations on load using the stored qualified names.
+pub(crate) fn bind_column_default(
+    expr: &mut ast::Expr,
+    column: &turso_core::schema::Column,
+    conn: Option<&Arc<Connection>>,
+    schema: &Schema,
+    syms: &SymbolTable,
+) -> Result<()> {
+    let catalog = match conn {
+        Some(conn) => SessionCatalog::new(conn)?,
+        None => SessionCatalog::from_schema(
+            CatalogSource::Stored(schema),
+            Builtins.search_path().to_vec(),
+        )?,
+    };
+    // The table and its serial sequences do not have catalog rows yet.
+    // Resolve the assignment here and leave input to the bound default.
+    let target = catalog.column("DEFAULT", column)?;
+    let params = RefCell::default();
+    let bound = RefCell::default();
+    let typer = Typer::new(&catalog, Inputs::default(), &params, &bound);
+    typer
+        .assigned(expr, &target, true)
+        .map_err(analysis_error)?;
+    lower_expression(schema, syms, expr, &params.into_inner())
+}
+
 /// The type that a column declared as `name` has: the built-in type that
 /// tursopg registers under that name.
 pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {
@@ -520,6 +548,28 @@ impl StatementTyping for Statement {
         }
         Ok(())
     }
+    fn insert_default(&self, position: usize) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let State {
+            insert,
+            returning,
+            queries,
+            ..
+        } = &mut *state;
+        let col = insert
+            .get(position)
+            .ok_or_else(|| crate::sqlstate_error("42601", "too many INSERT values", None))?;
+        let value = self
+            .typer()
+            .assigned(&mut ast::Expr::Default, col, false)
+            .map_err(analysis_error)?;
+        match queries.last_mut() {
+            Some(q) => q.arm.query.targets.push(value),
+            None => returning.query.clauses.push(value),
+        }
+        Ok(())
+    }
+
     fn update_column(
         &self,
         table: &turso_core::schema::Table,

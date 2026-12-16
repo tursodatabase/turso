@@ -367,6 +367,11 @@ An argument is cast to the type of its parameter, also where PostgreSQL
 finds no function for the types of the arguments: `add_one(1.5)` for
 `add_one(x int)` rounds the argument, and PostgreSQL reports `42883`.
 
+`CREATE TABLE` and `ALTER TABLE … ADD COLUMN` resolve functions in a
+column default against the PostgreSQL catalog and the session's SQL
+functions. A function available only to the storage engine gives
+`42883`. The default is evaluated when a row needs it.
+
 A default, a `CHECK` constraint or a view that calls a function without a
 schema keeps the function that the name finds when it is created, as in
 PostgreSQL. A later change of the search path does not change it.

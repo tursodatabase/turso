@@ -3055,10 +3055,6 @@ pub enum SchemaExprKind {
     PartialIndexWhere,
     IndexExpression,
     GeneratedColumn,
-    /// The DEFAULT of a column, which an INSERT writes into a row for the
-    /// keyword DEFAULT. The definition was checked when it was created, so
-    /// the call needs no check of the names it uses. It may read the clock.
-    ColumnDefault,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

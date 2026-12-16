@@ -1045,8 +1045,7 @@ pub fn translate_alter_table(
             }
 
             check_column_type(&col_def, table_name, btree.is_strict, &resolver.catalog)?;
-            column.bind_default(resolver)?;
-            crate::translate::schema::check_default_type(&column, resolver)?;
+            column.bind_default(resolver, Some(connection))?;
             let default_type_mismatch = btree.is_strict && strict_default_type_mismatch(&column)?;
             if btree.is_strict {
                 column.resolve_custom_type(resolver.schema())?;
@@ -1064,7 +1063,7 @@ pub fn translate_alter_table(
                 {
                     if let Some(type_default) = resolved.default_expr() {
                         column.default = Some(Box::new(type_default.clone()));
-                        column.bind_default(resolver)?;
+                        column.bind_default(resolver, Some(connection))?;
                     }
                 }
             }

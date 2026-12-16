@@ -4375,8 +4375,11 @@ impl Schema {
                 )?;
                 Ok(expr)
             };
-            let bind_default = |expr: &Expr, name: &str| -> Result<Expr> {
+            let bind_default = |column: &Column, expr: &Expr, name: &str| -> Result<Expr> {
                 let mut expr = expr.clone();
+                dialect
+                    .typing()
+                    .bind_column_default(&mut expr, column, None, self, syms)?;
                 crate::translate::expr::bind_column_default(&mut expr, true, &resolver).map_err(
                     |err| {
                         LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
@@ -4416,9 +4419,11 @@ impl Schema {
                             .iter()
                             .enumerate()
                             .filter(|(_, column)| column.default_bound.is_none())
-                            .filter_map(|(pos, column)| Some((pos, column.default.as_deref()?)))
-                            .map(|(pos, expr)| {
-                                bind_default(expr, btree.name.as_str()).map(|e| (pos, e))
+                            .filter_map(|(pos, column)| {
+                                Some((pos, column, column.default.as_deref()?))
+                            })
+                            .map(|(pos, column, expr)| {
+                                bind_default(column, expr, btree.name.as_str()).map(|e| (pos, e))
                             })
                             .try_collect::<Result<Vec<_>>>()??;
                         if !defaults.is_empty() {
@@ -7442,7 +7447,7 @@ impl BTreeTable {
         let self_table = Table::BTree(Arc::new(self.clone()));
         for column in &mut self.columns {
             if column.default_bound.is_none() {
-                column.bind_default(resolver)?;
+                column.bind_default(resolver, None)?;
             }
             if let GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound } =
                 &mut column.generated_type
@@ -9318,11 +9323,19 @@ impl Column {
     pub(crate) fn bind_default(
         &mut self,
         resolver: &crate::translate::emitter::Resolver,
+        connection: Option<&Arc<crate::Connection>>,
     ) -> Result<()> {
         if let Some(default) = self.default.as_deref() {
+            let mut default = default.clone();
+            resolver.catalog.dialect.typing().bind_column_default(
+                &mut default,
+                self,
+                connection,
+                resolver.schema(),
+                resolver.catalog.symbol_table,
+            )?;
             let mut checked = default.clone();
             crate::translate::expr::bind_column_default(&mut checked, false, resolver)?;
-            let mut default = default.clone();
             crate::translate::expr::bind_column_default(&mut default, true, resolver)?;
             self.default_bound = Some(Box::new(default));
         }

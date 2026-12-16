@@ -170,9 +170,6 @@ pub(crate) fn pure_call_place(kind: ast::SchemaExprKind) -> &'static str {
         ast::SchemaExprKind::Check => "a CHECK constraint",
         ast::SchemaExprKind::GeneratedColumn => "a generated column",
         ast::SchemaExprKind::IndexExpression | ast::SchemaExprKind::PartialIndexWhere => "an index",
-        ast::SchemaExprKind::ColumnDefault => {
-            unreachable!("a call in a column default may read the clock")
-        }
     }
 }
 
@@ -1291,27 +1288,16 @@ fn inline_call(
 /// call names, and the role of the statement lacks USAGE on that namespace.
 /// PostgreSQL reads the text as a regclass when it analyzes the statement,
 /// and that lookup needs USAGE. A definition that is stored keeps the
-/// sequence it found, so the call in a column default needs no USAGE: the
-/// caller does not check one, and neither does the call of a DEFAULT that an
-/// INSERT writes into a row. The text may not be the stored name of a
-/// sequence either: PostgreSQL has no such name, and it would get past the
-/// check of USAGE.
+/// sequence it found. A client may not supply the stored name of a
+/// sequence either, since that would bypass the USAGE check.
 pub(crate) fn check_sequence_namespace_usage(
     expr: &Expr,
     catalog: &CatalogContext<'_>,
 ) -> Result<()> {
-    let Expr::FunctionCall {
-        name,
-        args,
-        schema_expr,
-        ..
-    } = expr
-    else {
+    let Expr::FunctionCall { name, args, .. } = expr else {
         return Ok(());
     };
-    if !is_sequence_function(name.as_str())
-        || schema_expr.schema == Some(ast::SchemaExprKind::ColumnDefault)
-    {
+    if !is_sequence_function(name.as_str()) {
         return Ok(());
     }
     let Some(Expr::Literal(ast::Literal::String(text))) = args.first().map(AsRef::as_ref) else {
@@ -1802,8 +1788,7 @@ fn bind_node(
         Expr::DoublyQualified(..) => {
             return bind_doubly_qualified(expr, referenced_tables, excluded, scope, resolver);
         }
-        // INSERT replaces a DEFAULT in VALUES with the column's default
-        // before binding, so any DEFAULT left is misplaced.
+        // INSERT handles a top-level DEFAULT without binding it.
         Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }

@@ -99,3 +99,12 @@ expect {
     1|10|1
     2|2|20
 }
+
+test default-with-subquery-uses-bound-column {
+    CREATE TABLE t (a INTEGER DEFAULT 10, b INTEGER DEFAULT 20);
+    INSERT INTO t (b, a) VALUES (DEFAULT, (SELECT 1));
+    SELECT * FROM t;
+}
+expect {
+    1|20
+}

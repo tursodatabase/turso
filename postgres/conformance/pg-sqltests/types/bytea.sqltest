@@ -596,3 +596,14 @@ expect {
     17|23|6371|e|f
     17|20|6372|e|f
 }
+
+test bytea-default-uses-the-result-type-of-the-call {
+    CREATE TABLE d (b bytea DEFAULT length('a')::bytea);
+    INSERT INTO d DEFAULT VALUES;
+    INSERT INTO d VALUES (DEFAULT);
+    SELECT b FROM d;
+}
+expect {
+    \x00000001
+    \x00000001
+}

@@ -9,7 +9,7 @@ use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
 use crate::dialect::{ClauseKind, ExistsQuery, ResultAliases};
-use crate::schema::{Column, Table};
+use crate::schema::Table;
 use crate::stack::trace_stack;
 use crate::sync::Arc;
 use crate::translate::collate::{compound_order_by_collation, CollationSeq, TextCollation};
@@ -73,7 +73,7 @@ pub(super) fn emit_bound_select(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
-    insert_value_columns: Option<&[Option<&Column>]>,
+    insert_target: Option<(&Table, &[ast::Name])>,
 ) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
     plan_subqueries_of_query(program, &mut plan, resolver)?;
     if program.trigger.is_some() {
@@ -81,8 +81,12 @@ pub(super) fn emit_bound_select(
             crate::bail_parse_error!("unsafe use of virtual table \"{}\"", virtual_table);
         }
     }
-    let sources = match insert_value_columns {
-        Some(value_columns) => insert_value_sources(&mut plan, value_columns, resolver)?,
+    let sources = match insert_target {
+        Some((table, columns)) => {
+            let cast = matches!(table, Table::BTree(t) if t.is_strict)
+                && !program.flags.writes_stored_values();
+            insert_value_sources(&mut plan, table, columns, cast, resolver)?
+        }
         None => Vec::new(),
     };
     let num_result_cols = emit_select_plan(plan, resolver, program, connection)?;
@@ -91,16 +95,17 @@ pub(super) fn emit_bound_select(
 
 /// The source type of each value of the rows that `plan` gives an INSERT.
 /// The rows of a VALUES list can differ in type, so each of their values is
-/// converted here to its column in `value_columns`, and has no source type
-/// left.
+/// converted here to its target column, and has no source type left.
 fn insert_value_sources(
     plan: &mut Plan,
-    value_columns: &[Option<&Column>],
+    table: &Table,
+    columns: &[ast::Name],
+    cast: bool,
     resolver: &Resolver,
 ) -> Result<Vec<crate::dialect::CastSource>> {
     if let Plan::Select(select) = plan {
         if !select.values.is_empty() {
-            cast_values_rows_to_columns(select, value_columns, resolver)?;
+            prepare_insert_values(select, table, columns, cast, resolver)?;
             return Ok(vec![
                 crate::dialect::CastSource::Unnamed;
                 select.result_columns.len()
@@ -141,18 +146,44 @@ fn insert_value_sources(
         .collect())
 }
 
-fn cast_values_rows_to_columns(
+fn prepare_insert_values(
     select: &mut SelectPlan,
-    value_columns: &[Option<&Column>],
+    table: &Table,
+    columns: &[ast::Name],
+    cast: bool,
     resolver: &Resolver,
 ) -> Result<()> {
     let env =
         crate::translate::expr::expr_type::TypeEnv::new(Some(&select.table_references), resolver);
+    // A non-strict table also needs the bound default, even though it
+    // does not cast values to the declared type of each column.
+    if !cast
+        && !select
+            .values
+            .iter()
+            .flatten()
+            .any(|e| matches!(**e, ast::Expr::Default))
+    {
+        return Ok(());
+    }
+    let targets: Vec<_> = (0..select.result_columns.len())
+        .map(|i| crate::translate::insert::insert_target_column(table, columns, i))
+        .collect();
     for row in &mut select.values {
-        for (value, column) in row.iter_mut().zip(value_columns) {
+        for (value, column) in row.iter_mut().zip(&targets) {
             let Some(column) = column else {
                 continue;
             };
+            if matches!(**value, ast::Expr::Default) {
+                *value = crate::translate::insert::column_default_expr(
+                    column,
+                    table.is_strict(),
+                    resolver,
+                )?;
+            }
+            if !cast {
+                continue;
+            }
             let source = || {
                 crate::translate::expr::expr_type::cast_source_of(value, &env, resolver.schema())
             };
@@ -2042,6 +2073,7 @@ fn prepare_values_plan(
         program,
         &mut plan.table_references,
         &mut plan.values,
+        is_insert_source,
         &scope,
         resolver,
         connection,

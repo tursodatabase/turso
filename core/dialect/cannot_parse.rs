@@ -579,6 +579,17 @@ impl DialectTyping for DialectThatCannotParse {
         Ok(())
     }
 
+    fn bind_column_default(
+        &self,
+        _expr: &mut crate::ast::Expr,
+        _column: &crate::schema::Column,
+        _connection: Option<&std::sync::Arc<crate::Connection>>,
+        _schema: &crate::schema::Schema,
+        _syms: &crate::SymbolTable,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+
     fn function(&self, _function: crate::ast::FunctionId) -> crate::dialect::FunctionInfo {
         unreachable!("DialectThatCannotParse writes no typed calls")
     }
@@ -645,16 +656,6 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_default(
-        &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-        _cast_target: &TypeRef,
-    ) -> Result<()> {
         Ok(())
     }
 

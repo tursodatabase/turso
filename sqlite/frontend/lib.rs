@@ -590,6 +590,17 @@ impl DialectTyping for SqliteDialect {
         Ok(())
     }
 
+    fn bind_column_default(
+        &self,
+        _expr: &mut turso_core::ast::Expr,
+        _column: &turso_core::schema::Column,
+        _connection: Option<&std::sync::Arc<turso_core::Connection>>,
+        _schema: &turso_core::schema::Schema,
+        _syms: &turso_core::SymbolTable,
+    ) -> turso_core::Result<()> {
+        Ok(())
+    }
+
     fn function(&self, _function: ast::FunctionId) -> turso_core::dialect::FunctionInfo {
         unreachable!("SqliteDialect writes no typed calls")
     }
@@ -655,16 +666,6 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_default(
-        &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-        _cast_target: &TypeRef,
-    ) -> Result<()> {
         Ok(())
     }
 

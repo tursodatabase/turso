@@ -13,7 +13,7 @@ use crate::text::output_function_call;
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
-use turso_core::{Connection, DialectError, LimboError, Register, Result, Value};
+use turso_core::{Connection, LimboError, Register, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
 };
@@ -211,44 +211,6 @@ pub(crate) fn type_in_message(ty: &TypeRef) -> String {
     } else {
         element
     }
-}
-
-/// Fails as PostgreSQL does when the DEFAULT of the column `column_name` has a
-/// type with no assignment cast to `cast_target`, the type that a column of
-/// the type `column_type` casts it to.
-pub(crate) fn check_column_default(
-    column_name: &str,
-    source: &dyn Fn() -> CastSource,
-    column_type: &TypeRef,
-    cast_target: &TypeRef,
-) -> Result<()> {
-    arrays::check_default(column_name, source, column_type)?;
-    let Some(cast) = table_cast(&source(), cast_target, CastContext::Assignment)? else {
-        return Ok(());
-    };
-    if resolve(cast.source, cast.target, cast.context).is_ok() {
-        return Ok(());
-    }
-    let type_oid = |name: &str| {
-        crate::catalog::pg_type_oid(name).expect("a type with casts has a pg_type oid")
-    };
-    Err(default_type_mismatch(
-        column_name,
-        &type_in_message(column_type),
-        &format_type(type_oid(cast.source.name()), None),
-    ))
-}
-
-/// The error for a DEFAULT whose type cannot be assigned to the column.
-fn default_type_mismatch(column_name: &str, column_type: &str, default_type: &str) -> LimboError {
-    LimboError::Dialect(Box::new(DialectError {
-        code: SQLSTATE_DATATYPE_MISMATCH,
-        message: format!(
-            "column \"{column_name}\" is of type {column_type} but default expression is of type {default_type}"
-        ),
-        detail: None,
-        hint: Some("You will need to rewrite or cast the expression.".to_string()),
-    }))
 }
 
 /// Fails as PostgreSQL does when `condition` has a type with no assignment cast

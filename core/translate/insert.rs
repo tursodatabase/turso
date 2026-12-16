@@ -5,7 +5,6 @@ use crate::ast::{
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
-use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -13,7 +12,6 @@ use crate::translate::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
-use crate::translate::sequence::sequence_called_by;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
 use crate::{
@@ -34,8 +32,7 @@ use crate::{
             emit_constraint_values_output, emit_returning_results, emit_returning_scan_back,
             process_returning_clause, restore_returning_row_image_in_cache,
             seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
-            walk_expr, walk_expr_mut, BindScope, NoConstantOptReason, ReturningBufferCtx,
-            WalkControl,
+            walk_expr, BindScope, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -2360,89 +2357,8 @@ fn ensure_value_allowed_at(table: &Table, columns: &[ast::Name], position: usize
     }
 }
 
-/// Resolve `Expr::Default` in a VALUES row by replacing it with the column's
-/// default expression from the schema.
-fn resolve_defaults_in_row(
-    row: &mut [Box<Expr>],
-    table: &Table,
-    columns: &[ast::Name],
-    resolver: &Resolver,
-) -> Result<()> {
-    let is_strict = table.is_strict();
-    for (i, expr) in row.iter_mut().enumerate() {
-        if !matches!(expr.as_ref(), Expr::Default) {
-            continue;
-        }
-        *expr = match insert_target_column(table, columns, i) {
-            Some(col) => {
-                let mut default = written_default_expr(col, is_strict, resolver);
-                name_objects_of_definition(&mut default, resolver)?;
-                default
-            }
-            None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
-        };
-    }
-    Ok(())
-}
-
-/// Writes the names in `default`, a DEFAULT as written, so that binding it
-/// with the row of the statement does not check USAGE on the namespaces of
-/// the objects it names: a call of an SQL function becomes the body of the
-/// function, and a call of a sequence names it by the name it is stored under
-/// and is marked as the call of a column default, which needs no USAGE.
-/// PostgreSQL keeps the objects that a DEFAULT names, so a statement that
-/// writes the DEFAULT needs no USAGE on their namespaces.
-fn name_objects_of_definition(default: &mut Expr, resolver: &Resolver) -> Result<()> {
-    walk_expr_mut(default, &mut |expr| {
-        if let Some((namespace, sequence)) = sequence_called_by(expr, resolver) {
-            let stored_name = resolver.mangle_name(namespace, &sequence);
-            let text = resolver
-                .schema()
-                .ident_rules()
-                .text_of_names(&[&stored_name]);
-            if let Expr::FunctionCall {
-                args, schema_expr, ..
-            } = expr
-            {
-                args[0] = Box::new(Expr::Literal(ast::Literal::String(format!(
-                    "'{}'",
-                    text.replace('\'', "''")
-                ))));
-                schema_expr.schema = Some(ast::SchemaExprKind::ColumnDefault);
-            }
-            return Ok(WalkControl::Continue);
-        }
-        let Expr::FunctionCall {
-            name,
-            distinctness,
-            args,
-            order_by,
-            within_group,
-            filter_over,
-            ..
-        } = &*expr
-        else {
-            return Ok(WalkControl::Continue);
-        };
-        let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-        let inlined = resolver.catalog.inline_function_call(
-            name.as_str(),
-            args,
-            clauses,
-            0,
-            WrittenCall::InDefinition,
-        )?;
-        if let Some(inlined) = inlined {
-            *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
-            return Ok(WalkControl::SkipChildren);
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(())
-}
-
 /// The column that the value at `position` of an INSERT row is written to.
-fn insert_target_column<'a>(
+pub(super) fn insert_target_column<'a>(
     table: &'a Table,
     columns: &[ast::Name],
     position: usize,
@@ -2471,20 +2387,6 @@ pub(crate) fn column_default_expr(
         bound_column_default(column, is_strict, resolver)?
             .map_or(Expr::Literal(ast::Literal::Null), Cow::into_owned),
     ))
-}
-
-/// The value that a column takes when a statement writes DEFAULT to it, for a
-/// statement that binds its expressions later: the DEFAULT as written, which
-/// the statement binds as it binds the rest of its row.
-fn written_default_expr(column: &Column, is_strict: bool, resolver: &Resolver) -> Box<Expr> {
-    let default = column.default.as_deref().cloned().or_else(|| {
-        let resolved = resolver
-            .schema()
-            .resolve_type(&column.ty_str, is_strict)
-            .ok()??;
-        resolved.default_expr().cloned()
-    });
-    Box::new(default.unwrap_or(Expr::Literal(ast::Literal::Null)))
 }
 
 /// The bound DEFAULT that a statement stores in `column`: the one of the
@@ -2540,13 +2442,6 @@ fn bind_insert(
         }
         InsertBody::Select(select, upsert_opt) => {
             if select.body.compounds.is_empty() {
-                // DEFAULT is a value only in a VALUES list that is the source
-                // itself. In a compound SELECT it stays, and binding refuses it.
-                if let OneSelect::Values(values_expr) = &mut select.body.select {
-                    for row in values_expr.iter_mut() {
-                        resolve_defaults_in_row(row, table, columns, resolver)?;
-                    }
-                }
                 match &mut select.body.select {
                     // TODO see how to avoid clone
                     OneSelect::Values(values_expr) if values_expr.len() <= 1 => {
@@ -2564,7 +2459,17 @@ fn bind_insert(
                             // No tables are in scope, so a double-quoted name is a
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
-                            for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
+                            for (i, expr) in values_expr[0].iter_mut().enumerate() {
+                                if matches!(**expr, Expr::Default) {
+                                    if let Some(typing) = resolver.statement {
+                                        typing.insert_default(i)?;
+                                    }
+                                    if let Some(col) = insert_target_column(table, columns, i) {
+                                        *expr =
+                                            column_default_expr(col, table.is_strict(), resolver)?;
+                                    }
+                                    continue;
+                                }
                                 crate::translate::expr::bind_names_and_subqueries(
                                     expr,
                                     Some(&mut no_tables),
@@ -2669,30 +2574,13 @@ fn init_source_emission<'a>(
             ),
         ),
         InsertSource::Select(select) => {
-            let value_columns: Vec<Option<&Column>> =
-                match ctx.table.is_strict && !program.flags.writes_stored_values() {
-                    true => {
-                        let value_count = match columns.is_empty() {
-                            true => table
-                                .columns()
-                                .iter()
-                                .filter(|c| !c.hidden() && !c.is_generated())
-                                .count(),
-                            false => columns.len(),
-                        };
-                        (0..value_count)
-                            .map(|position| insert_target_column(table, columns, position))
-                            .collect()
-                    }
-                    false => Vec::new(),
-                };
             let (yield_reg, num_result_cols, value_sources) = emit_insert_select_coroutine(
                 program,
                 select,
                 ctx.halt_label,
                 resolver,
                 connection,
-                &value_columns,
+                (table, columns),
                 scope,
             )?;
             ctx.value_sources = value_sources;
@@ -3909,7 +3797,7 @@ fn translate_virtual_table_insert(
             halt_label,
             resolver,
             connection,
-            &[],
+            (&table, &columns),
             scope,
         )?;
         // As in SQLite, the rows are copied into a temporary table first when
@@ -4224,8 +4112,8 @@ fn bind_insert_select(
 }
 
 /// Emits a coroutine that yields the rows of the SELECT, or of the multi-row
-/// VALUES, that an INSERT reads. `value_columns` has the column that each
-/// value of a row is written to. `scope` is the scope of the INSERT, which has
+/// VALUES, that an INSERT reads. `target` identifies the columns that receive
+/// each row. `scope` is the scope of the INSERT, which has
 /// its CTEs. Returns the coroutine's yield register, the number of columns in
 /// each row, and the source type of each value of a row.
 fn emit_insert_select_coroutine(
@@ -4234,7 +4122,7 @@ fn emit_insert_select_coroutine(
     halt_label: BranchOffset,
     resolver: &Resolver,
     connection: &Arc<Connection>,
-    value_columns: &[Option<&Column>],
+    target: (&Table, &[ast::Name]),
     scope: &BindScope,
 ) -> Result<(usize, usize, Vec<crate::dialect::CastSource>)> {
     let yield_reg = program.alloc_register();
@@ -4268,7 +4156,7 @@ fn emit_insert_select_coroutine(
                 plan
             }
         };
-        emit_bound_select(plan, resolver, program, connection, Some(value_columns))
+        emit_bound_select(plan, resolver, program, connection, Some(target))
     })?;
 
     program.emit_insn(Insn::EndCoroutine { yield_reg });
