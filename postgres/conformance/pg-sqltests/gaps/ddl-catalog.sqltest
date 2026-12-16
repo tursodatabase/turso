@@ -20,11 +20,6 @@ setup t_id {
     CREATE TABLE t (id int);
 }
 
-setup t_id_view_v {
-    CREATE TABLE t (id int);
-    CREATE VIEW v AS SELECT id FROM t;
-}
-
 setup type_mood {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
 }
@@ -43,14 +38,12 @@ setup p_a_b_c_x_y_fkey {
     CREATE TABLE c (x int, y int, CONSTRAINT c_xy_fkey FOREIGN KEY (x, y) REFERENCES p (a, b));
 }
 
-@backend postgres
-setup auth_uid_on_postgres {
+setup auth_uid {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 }
 
-@backend postgres
-setup auth_uid_from_claims_on_postgres {
+setup auth_uid_from_claims {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'))::uuid $$;
 }
@@ -95,7 +88,7 @@ test alter-column-set-default {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-05: ALTER COLUMN DROP DEFAULT
@@ -106,7 +99,7 @@ test alter-column-drop-default {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-06: ALTER COLUMN SET NOT NULL
@@ -117,7 +110,7 @@ test alter-column-set-not-null {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-07: ALTER COLUMN DROP NOT NULL
@@ -128,7 +121,7 @@ test alter-column-drop-not-null {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-08: ALTER COLUMN TYPE
@@ -144,17 +137,13 @@ expect @tursopg error {}
 
 # E-09: ADD CONSTRAINT UNIQUE
 @setup t_id_s_with_rows
-@compat-gap "syntax:alter-table"
 test add-constraint-unique {
     ALTER TABLE t ADD CONSTRAINT t_s_key UNIQUE (s);
 }
 expect {
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 # E-10: ADD CONSTRAINT FOREIGN KEY
-@compat-gap "syntax:alter-table"
 test add-constraint-foreign-key {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE t (id int, pid int);
@@ -162,19 +151,14 @@ test add-constraint-foreign-key {
 }
 expect {
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 # E-11: ADD CONSTRAINT CHECK
 @setup t_id_s_with_rows
-@compat-gap "syntax:alter-table"
 test add-constraint-check {
     ALTER TABLE t ADD CONSTRAINT t_s_check CHECK (s <> '');
 }
 expect {
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 # E-12: DROP CONSTRAINT
 @compat-gap "syntax:alter-table"
@@ -184,7 +168,109 @@ test drop-constraint {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-126: ADD CONSTRAINT PRIMARY KEY
+@compat-gap "syntax:alter-table"
+test add-constraint-primary-key {
+    CREATE TABLE t (id int, s text);
+    ALTER TABLE t ADD CONSTRAINT t_pkey PRIMARY KEY (id);
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-127: ADD CONSTRAINT ... NOT VALID
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-check-not-valid {
+    ALTER TABLE t ADD CONSTRAINT t_s_check CHECK (s <> 'a') NOT VALID;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-128: ADD CONSTRAINT EXCLUDE
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-exclude {
+    ALTER TABLE t ADD CONSTRAINT t_s_excl EXCLUDE USING btree (s WITH =);
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-129: ADD CONSTRAINT UNIQUE USING INDEX
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-unique-using-index {
+    CREATE UNIQUE INDEX t_s_idx ON t (s);
+    ALTER TABLE t ADD CONSTRAINT t_s_key UNIQUE USING INDEX t_s_idx;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-130: ADD CONSTRAINT UNIQUE on the columns of another UNIQUE constraint
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-unique-on-the-columns-of-another-unique-constraint {
+    ALTER TABLE t ADD UNIQUE (s);
+    ALTER TABLE t ADD UNIQUE (s);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'u' ORDER BY conname;
+}
+expect {
+    t_s_key
+    t_s_key1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-130: ADD CONSTRAINT UNIQUE on the column of an int PRIMARY KEY
+@setup t_id_s_with_rows
+@compat-gap "syntax:alter-table"
+test add-constraint-unique-on-the-column-of-the-primary-key {
+    ALTER TABLE t ADD UNIQUE (id);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'u';
+}
+expect {
+    t_id_key
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-131: a string constant that is a boolean as the condition of CHECK
+@setup t_id_s_with_rows
+@compat-gap "syntax:check"
+test add-constraint-check-of-a-boolean-string-constant {
+    ALTER TABLE t ADD CHECK ('t');
+    INSERT INTO t VALUES (2, 'b');
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# E-131: a string constant that is a boolean as an argument of NOT, AND or OR
+# in a CHECK
+@setup t_id_s_with_rows
+@compat-gap "syntax:check"
+test add-constraint-check-with-a-boolean-string-constant-argument {
+    ALTER TABLE t ADD CHECK (id > 1 OR 'yes');
+    INSERT INTO t VALUES (2, 'b');
+    SELECT count(*) FROM t;
+}
+expect {
+    2
+}
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-13: ALTER TABLE RENAME TO
@@ -250,58 +336,54 @@ expect {
 
 # E-19: 't'::regclass resolves
 @setup t_id
-@compat-gap "type:regclass"
 test t-regclass-resolves {
     SELECT 't'::regclass::oid = (SELECT oid FROM pg_class WHERE relname = 't');
 }
 expect {
     t
 }
-expect @tursopg {
-    0
-}
 
 # E-20: view in pg_class relkind v
-@setup t_id_view_v
-@compat-gap "syntax:catalog"
+@compat-gap "syntax:create-view"
 test view-in-pg-class-relkind-v {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT relname, relkind FROM pg_class WHERE relname IN ('t', 'v') ORDER BY relname;
 }
 expect {
     t|r
     v|v
 }
-expect @tursopg {
-    t|r
-}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-21: pg_views
-@setup t_id_view_v
 @compat-gap "syntax:catalog"
 test pg-views {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT schemaname, viewname FROM pg_views WHERE schemaname = 'public';
 }
 expect {
     public|v
 }
-@sqlstate 42P01
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-22: view columns in pg_attribute
-@setup t_id_view_v
-@compat-gap "syntax:catalog"
+@compat-gap "syntax:create-view"
 test view-columns-in-pg-attribute {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'v' AND a.attnum > 0;
 }
 expect {
     id|integer
 }
-expect @tursopg {
-}
-
+@sqlstate 0A000
+expect @tursopg error {}
 # E-23: pg_enum
 @setup type_mood
-@compat-gap "syntax:catalog"
 test pg-enum {
     SELECT enumlabel FROM pg_enum ORDER BY enumsortorder;
 }
@@ -309,8 +391,6 @@ expect {
     happy
     sad
 }
-@sqlstate 42P01
-expect @tursopg error {}
 
 # E-24: enum in pg_type typtype e
 @setup type_mood
@@ -322,7 +402,6 @@ expect {
 }
 
 # E-25: enum column atttypid/format_type
-@compat-gap "function:format_type"
 test enum-column-atttypid-format-type {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
     CREATE TABLE t (m mood);
@@ -330,9 +409,6 @@ test enum-column-atttypid-format-type {
 }
 expect {
     mood
-}
-expect @tursopg {
-    unknown
 }
 
 # E-26: domain in pg_type typtype d
@@ -345,7 +421,6 @@ expect {
 }
 
 # E-27: domain column format_type
-@compat-gap "function:format_type"
 test domain-column-format-type {
     CREATE DOMAIN posint AS integer CHECK (VALUE > 0);
     CREATE TABLE t (n posint);
@@ -354,26 +429,18 @@ test domain-column-format-type {
 expect {
     posint
 }
-expect @tursopg {
-    unknown
-}
 
 # E-28: serial column default in pg_attrdef
 @setup t_id_serial
-@compat-gap "function:pg_get_expr"
 test serial-column-default-in-pg-attrdef {
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
 }
 expect {
     nextval('t_id_seq'::regclass)
 }
-expect @tursopg {
-    nextval ('__turso_ns1_t_id_seq')
-}
 
 # E-29: serial internal tables visible
 @setup t_id_serial
-@compat-gap "syntax:catalog"
 test serial-internal-tables-visible {
     SELECT relname, relkind FROM pg_class WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public') ORDER BY relname;
 }
@@ -382,14 +449,8 @@ expect {
     t_id_seq|S
     t_pkey|i
 }
-expect @tursopg {
-    __turso_internal_pk_index_t|i
-    t|r
-    t_id_seq|S
-}
 
 # E-30: format_type with typmod
-@compat-gap "function:format_type"
 test format-type-with-typmod {
     CREATE TABLE t (n numeric(10,2), v varchar(5), ts timestamptz, j jsonb, u uuid, a text[]);
     SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 't') AND attnum > 0 ORDER BY attnum;
@@ -402,35 +463,61 @@ expect {
     u|uuid
     a|text[]
 }
-expect @tursopg {
-    n|numeric
-    v|character varying
-    ts|timestamp with time zone
-    j|jsonb
-    u|uuid
-    a|text
-}
 
 # E-31: information_schema.columns
 @setup t_id
-@compat-gap "syntax:information-schema"
 test information-schema-columns {
     SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 't';
 }
 expect {
     id|integer
 }
-@sqlstate 42P01
-expect @tursopg error {}
 
 # E-32: information_schema.tables
 @setup t_id
-@compat-gap "syntax:information-schema"
 test information-schema-tables {
     SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public';
 }
 expect {
     t|BASE TABLE
+}
+
+# information_schema.table_constraints
+@compat-gap "syntax:information-schema"
+test information-schema-table-constraints {
+    CREATE TABLE t (id int PRIMARY KEY);
+    SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = 't' AND constraint_type = 'PRIMARY KEY';
+}
+expect {
+    t_pkey|PRIMARY KEY
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
+# information_schema.referential_constraints
+@compat-gap "syntax:information-schema"
+test information-schema-referential-constraints {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON DELETE CASCADE);
+    SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule FROM information_schema.referential_constraints;
+}
+expect {
+    c_pid_fkey|p_pkey|NONE|NO ACTION|CASCADE
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
+# information_schema.key_column_usage of a foreign key whose columns are in
+# another order than the columns of the table
+@compat-gap "syntax:information-schema"
+test information-schema-key-column-usage-of-a-foreign-key {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, y int, FOREIGN KEY (y, x) REFERENCES p (a, b));
+    SELECT constraint_name, column_name, ordinal_position, position_in_unique_constraint FROM information_schema.key_column_usage WHERE table_name = 'c' ORDER BY ordinal_position;
+}
+expect {
+    c_y_x_fkey|y|1|1
+    c_y_x_fkey|x|2|2
 }
 @sqlstate 42P01
 expect @tursopg error {}
@@ -466,6 +553,7 @@ expect {
     items_pkey|p
 }
 expect @tursopg {
+    items_pkey|p
 }
 
 # E-37: cross-schema FK (public -> auth)
@@ -481,8 +569,6 @@ expect {
 }
 
 # E-38: cross-schema FK rejects orphan
-# Fails while foreign keys are off, see D-01.
-@compat-gap "syntax:foreign-key"
 test cross-schema-fk-rejects-orphan {
     CREATE SCHEMA IF NOT EXISTS auth;
     CREATE TABLE auth.users (id uuid PRIMARY KEY);
@@ -491,8 +577,6 @@ test cross-schema-fk-rejects-orphan {
 }
 @sqlstate 23503
 expect error {}
-expect @tursopg {
-}
 
 # E-39: FK in pg_constraint confrelid/conkey/confkey
 @compat-gap "syntax:catalog"
@@ -505,7 +589,87 @@ expect {
     c_pid_fkey|t|{2}|{1}
 }
 expect @tursopg {
-    c_pid_fkey|1|2|1
+    c_pid_fkey|t|2|1
+}
+
+# FK without parent columns: confkey holds the parent primary key columns
+@compat-gap "syntax:catalog"
+test fk-without-parent-columns-confkey-is-parent-primary-key {
+    CREATE TABLE p1 (a int, id int PRIMARY KEY);
+    CREATE TABLE c1 (r int REFERENCES p1);
+    CREATE TABLE p2 (x int, a int, b int, PRIMARY KEY (b, a));
+    CREATE TABLE c2 (r int, s int, FOREIGN KEY (r, s) REFERENCES p2);
+    SELECT conname, conkey::text, confkey::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' ORDER BY conname;
+}
+expect {
+    c1_r_fkey|{1}|{2}|FOREIGN KEY (r) REFERENCES p1(id)
+    c2_r_s_fkey|{1,2}|{3,2}|FOREIGN KEY (r, s) REFERENCES p2(b, a)
+}
+expect @tursopg {
+    c1_r_fkey|1|2|FOREIGN KEY (r) REFERENCES p1(id)
+    c2_r_s_fkey|1 2|3 2|FOREIGN KEY (r, s) REFERENCES p2(b, a)
+}
+
+# CHECK conkey lists every column that the CHECK expression uses
+@compat-gap "syntax:catalog"
+test check-conkey-is-columns-of-expression {
+    CREATE TABLE t (a int, b int CHECK (b > a), CHECK (a > 0 AND a < 10), c int CHECK (c > 0), CHECK (1 > 0), CONSTRAINT t_bc CHECK (t.c > b + a));
+    SELECT conname, conkey::text FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY conname;
+}
+expect {
+    t_a_check|{1}
+    t_bc|{3,2,1}
+    t_c_check|{3}
+    t_check|{2,1}
+    t_check1|
+}
+expect @tursopg {
+    t_a_check|1
+    t_bc|3 2 1
+    t_c_check|3
+    t_check|2 1
+    t_check1|
+}
+
+# PostgreSQL turns a row =, <>, IS [NOT] DISTINCT FROM and IN into one
+# comparison per pair of fields (make_row_comparison_op), so conkey lists
+# the columns pair by pair. A row < keeps the rows as written, and so does
+# a row inside a pair.
+@compat-gap "syntax:catalog"
+test check-conkey-of-row-comparison {
+    CREATE TABLE r (a int, b int, c int, d int,
+        CONSTRAINT eq CHECK ((a, b) = (c, d)),
+        CONSTRAINT ne CHECK ((a, b) <> (c, d)),
+        CONSTRAINT dis CHECK ((a, b) IS DISTINCT FROM (c, d)),
+        CONSTRAINT ndis CHECK ((a, b) IS NOT DISTINCT FROM (c, d)),
+        CONSTRAINT lt CHECK ((a, b) < (c, d)),
+        CONSTRAINT inn CHECK ((a, b) IN ((c, d), (d, 1))),
+        CONSTRAINT nin CHECK ((a, b) NOT IN ((c, d))),
+        CONSTRAINT rowkw CHECK (ROW(a, b) = ROW(c, d)),
+        CONSTRAINT nest CHECK ((a, (b, c)) = (a, (d, b))));
+    SELECT conname, conkey::text FROM pg_constraint WHERE conrelid = 'r'::regclass ORDER BY conname;
+}
+expect {
+    dis|{1,3,2,4}
+    eq|{1,3,2,4}
+    inn|{1,3,2,4}
+    lt|{1,2,3,4}
+    ndis|{1,3,2,4}
+    ne|{1,3,2,4}
+    nest|{1,2,3,4}
+    nin|{1,3,2,4}
+    rowkw|{1,3,2,4}
+}
+expect @tursopg {
+    dis|1 3 2 4
+    eq|1 3 2 4
+    inn|1 3 2 4
+    lt|1 2 3 4
+    ndis|1 3 2 4
+    ne|1 3 2 4
+    nest|1 2 3 4
+    nin|1 3 2 4
+    rowkw|1 3 2 4
 }
 
 # E-40: COMMENT ON TABLE + obj_description
@@ -565,14 +729,11 @@ expect {
 }
 
 # E-46: CREATE FUNCTION language sql
-@compat-gap "syntax:create-function"
 test create-function-language-sql {
     CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-47: CREATE TRIGGER
 @setup t_id
@@ -614,17 +775,13 @@ expect {
 }
 
 # E-51: pg_get_indexdef
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef {
     CREATE TABLE t (id int, s text);
     CREATE UNIQUE INDEX t_s_idx ON t (s) WHERE id > 0;
-    SELECT pg_get_indexdef((SELECT oid FROM pg_class WHERE relname = 't_s_idx'));
+    SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = 't_s_idx';
 }
 expect {
     CREATE UNIQUE INDEX t_s_idx ON public.t USING btree (s) WHERE (id > 0)
-}
-expect @tursopg {
-    CREATE UNIQUE INDEX t_s_idx ON public.t USING btree (s) WHERE id > 0
 }
 
 # E-52: pg_get_constraintdef FK
@@ -638,6 +795,7 @@ expect {
 }
 
 # E-53: DROP TABLE CASCADE with dependent view
+@compat-gap "syntax:create-view"
 test drop-table-cascade-with-dependent-view {
     CREATE TABLE t (id int);
     CREATE VIEW v AS SELECT id FROM t;
@@ -647,14 +805,20 @@ test drop-table-cascade-with-dependent-view {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-54: DROP TABLE without CASCADE blocked by view
-@setup t_id_view_v
+@compat-gap "syntax:create-view"
 test drop-table-without-cascade-blocked-by-view {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     DROP TABLE t;
 }
 @sqlstate 2BP01
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-55: SAVEPOINT / ROLLBACK TO
 test savepoint-rollback-to {
@@ -770,15 +934,12 @@ expect error {}
 expect @tursopg error {}
 
 # E-65: ALTER TYPE ADD VALUE
-@compat-gap "syntax:alter-type"
 test alter-type-add-value {
     CREATE TYPE mood AS ENUM ('happy');
     ALTER TYPE mood ADD VALUE 'sad';
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-66: CHECK constraint on smallint column
 test check-constraint-on-smallint-column {
@@ -790,7 +951,7 @@ expect {
 }
 
 # E-67: DEFAULT auth.uid() column read back
-@setup auth_uid_on_postgres
+@setup auth_uid
 test default-auth-uid-column-read-back {
     CREATE TABLE t (id int, owner uuid DEFAULT auth.uid());
     INSERT INTO t (id, owner) VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
@@ -828,20 +989,6 @@ test schema-qualified-public-table-outside-search-path {
 }
 expect {
     1
-}
-
-# E-73: omitted nullable uuid column stays NULL
-@compat-gap "type:uuid"
-test omitted-nullable-uuid-column-stays-null {
-    CREATE TABLE t (id int PRIMARY KEY, u uuid);
-    INSERT INTO t (id) VALUES (1);
-    SELECT id, u IS NULL FROM t;
-}
-expect {
-    1|t
-}
-expect @tursopg {
-    1|1
 }
 
 # E-74: quoted identifier keeps its case in pg_class
@@ -882,7 +1029,6 @@ expect {
 expect @tursopg error {}
 
 # E-81: quoted schema name keeps its case
-@compat-gap "syntax:catalog"
 test quoted-schema-name-keeps-its-case {
     CREATE SCHEMA "Api";
     SELECT nspname FROM pg_namespace WHERE nspname IN ('Api', 'api');
@@ -890,48 +1036,25 @@ test quoted-schema-name-keeps-its-case {
 expect {
     Api
 }
-expect @tursopg {
-    api
-}
 
 # E-82: CREATE TYPE in a non-public schema
-@compat-gap "syntax:create-type"
 test create-type-in-a-non-public-schema {
     CREATE SCHEMA api;
     CREATE TYPE api.mood AS ENUM ('sad', 'happy');
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-85: table in a quoted non-ASCII schema
-@compat-gap "syntax:create-schema"
 test table-in-a-quoted-non-ascii-schema {
     CREATE SCHEMA "ÄPP";
     CREATE TABLE "ÄPP".t (id int);
 }
 expect {
 }
-@sqlstate 3F000
-expect @tursopg error {}
-
-# E-86: DEFAULT auth.uid() in pg_attrdef
-@setup auth_uid_from_claims_on_postgres
-@compat-gap "function:pg_get_expr"
-test default-auth-uid-in-pg-attrdef {
-    CREATE TABLE t (owner uuid DEFAULT auth.uid());
-    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
-}
-expect {
-    auth.uid()
-}
-expect @tursopg {
-    "auth.uid" ()
-}
 
 # E-87: CHECK calling auth.uid()
-@setup auth_uid_from_claims_on_postgres
+@setup auth_uid_from_claims
 test check-calling-auth-uid {
     CREATE TABLE t (owner uuid CHECK (owner = auth.uid()));
 }
@@ -1031,6 +1154,28 @@ expect error {}
 expect @tursopg {
 }
 
+# PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
+# before it resolves a regclass constant in a column default.
+test create-table-if-not-exists-skips-unknown-regclass-default {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x regclass DEFAULT 'nosuch'::regclass);
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# PostgreSQL checks CREATE on the schema before it skips CREATE TABLE IF NOT
+# EXISTS of a table that exists.
+test create-table-if-not-exists-with-unknown-regclass-default-without-create-privilege {
+    CREATE TABLE c (x int);
+    CREATE ROLE ine_regclass_role;
+    SET ROLE ine_regclass_role;
+    CREATE TABLE IF NOT EXISTS c (x int DEFAULT 'nosuch'::regclass::int);
+}
+@sqlstate 42501
+expect error {permission denied for schema public}
+
 # E-98: pg_policies
 @setup t_id_s_policy_p
 test pg-policies {
@@ -1052,17 +1197,12 @@ expect {
 expect @tursopg error {}
 
 # E-100: pg_indexes names of PRIMARY KEY and UNIQUE indexes
-# The primary key index name has the same cause as E-29.
-@compat-gap "syntax:catalog"
 test pg-indexes-names-of-primary-key-and-unique-indexes {
     CREATE TABLE u (id text PRIMARY KEY, e text UNIQUE);
     SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname IN ('u_e_key', 'u_pkey');
 }
 expect {
     2
-}
-expect @tursopg {
-    0
 }
 
 # E-101: conkey of a two-column UNIQUE constraint as text
@@ -1095,21 +1235,15 @@ expect @tursopg {
 }
 
 # E-103: indkey cast to int2[]
-# Fails because tursopg returns int2vector columns as text, see E-39.
 @setup p_a_b_c_x_y_fkey
-@compat-gap "syntax:catalog"
 test indkey-cast-to-int2-array {
     SELECT indkey::int2[] FROM pg_index WHERE indrelid = (SELECT oid FROM pg_class WHERE relname = 'p');
 }
 expect {
     [0:1]={1,2}
 }
-@sqlstate 23000
-expect @tursopg error {}
 
 # E-104: unquoted name does not find a quoted mixed-case schema
-# Fails because tursopg folds the quoted schema name to lower case, see E-81.
-@compat-gap "syntax:quoted-identifier"
 test unquoted-name-does-not-find-a-quoted-mixed-case-schema {
     CREATE SCHEMA "Api";
     CREATE TABLE "Api".t (id int);
@@ -1117,20 +1251,13 @@ test unquoted-name-does-not-find-a-quoted-mixed-case-schema {
 }
 @sqlstate 42P01
 expect error {}
-expect @tursopg {
-}
 
 # E-105: regclass cast of an unknown name
-# Fails because every regclass cast returns 0, see E-19.
-@compat-gap "type:regclass"
 test regclass-cast-of-an-unknown-name {
     SELECT 'nosuch'::regclass;
 }
 @sqlstate 42P01
 expect error {}
-expect @tursopg {
-    0
-}
 
 # E-106: pg_class row level security flags
 test pg-class-row-level-security-flags {
@@ -1252,3 +1379,161 @@ expect {
 }
 @sqlstate 42P01
 expect @tursopg error {}
+
+# DROP TYPE and DROP DOMAIN on an array type never drop its element type.
+# Turso has no array types for user-defined types, so it refuses them.
+@compat-gap "syntax:drop-type"
+test drop-type-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE gap_dn[];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE IF EXISTS gap_dn[][];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-on-the-array-of-an-enum {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE gap_e[3];
+}
+@sqlstate 2BP01
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-on-the-array-of-a-missing-type {
+    DROP TYPE IF EXISTS gap_missing[];
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-domain"
+test drop-domain-on-the-array-of-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP DOMAIN gap_dn[];
+}
+@sqlstate 42809
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# PostgreSQL refuses a type modifier in DROP TYPE and DROP DOMAIN only after
+# it finds the type, so a missing type is skipped with IF EXISTS. Turso
+# refuses the modifier before it looks the type up.
+@compat-gap "syntax:drop-type"
+test drop-type-with-a-modifier-on-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP TYPE gap_dn(5);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-with-a-modifier-on-an-enum {
+    CREATE TYPE gap_e AS ENUM ('a');
+    DROP TYPE gap_e(1);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-type"
+test drop-type-if-exists-with-a-modifier-on-a-missing-type {
+    DROP TYPE IF EXISTS gap_missing(5);
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:drop-domain"
+test drop-domain-with-a-modifier-on-a-domain {
+    CREATE DOMAIN gap_dn AS int;
+    DROP DOMAIN gap_dn(3);
+}
+@sqlstate 42601
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# DROP SCHEMA ... CASCADE drops the columns of other schemas that use its types
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-with-a-type-that-a-column-of-another-schema-uses {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('a');
+    CREATE TABLE public.t (c s.color);
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 't' AND a.attnum > 0 AND NOT a.attisdropped;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# DROP SCHEMA ... CASCADE drops the views of other schemas that cast to its types
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-with-a-type-that-a-view-of-another-schema-uses {
+    CREATE SCHEMA s;
+    CREATE TYPE s.color AS ENUM ('a');
+    CREATE VIEW public.v AS SELECT 'a'::s.color AS c;
+    DROP SCHEMA s CASCADE;
+    SELECT count(*) FROM pg_views WHERE viewname = 'v';
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# A quoted type name keeps its case, so two names that differ in case are two types
+@compat-gap "syntax:create-type"
+test type-names-that-differ-in-case-are-two-types {
+    CREATE TYPE color AS ENUM ('a');
+    CREATE TYPE "Color" AS ENUM ('b');
+    SELECT count(*) FROM pg_type WHERE typtype = 'e';
+}
+expect {
+    2
+}
+@sqlstate 42710
+expect @tursopg error {}
+
+# A built-in type is a type of pg_catalog and no other schema
+test a-built-in-type-is-not-a-type-of-public {
+    SELECT 1::public.int4;
+}
+@sqlstate 42704
+expect error {
+    type "public.int4" does not exist
+}
+
+test sequence-declared-type-in-pg-sequences {
+    CREATE SEQUENCE gap_typed_seq AS integer;
+    SELECT data_type, max_value FROM pg_sequences WHERE sequencename = 'gap_typed_seq';
+}
+expect {
+    integer|2147483647
+}

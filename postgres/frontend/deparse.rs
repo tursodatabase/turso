@@ -3,7 +3,7 @@
 //! `pg_policies.qual`, `pg_constraint.conbin` and `pg_attrdef.adbin`.
 //!
 //! The catalog stores what the engine compiled the condition into, so this
-//! turns the engine's forms back into PostgreSQL's: `GLOB 'a*'` is printed
+//! turns the engine's forms back into PostgreSQL's: `LIKE 'a%'` and `GLOB 'a*'` are printed
 //! as `~~ 'a%'::text`, `CAST (1 AS boolean)` as `true`. PostgreSQL prints the
 //! condition after resolving types, with every operator in parentheses and
 //! the casts PostgreSQL adds where types meet, such as `'x'::text`,
@@ -13,16 +13,25 @@
 
 use turso_core::ast;
 use turso_core::schema::BTreeTable;
+use turso_core::Connection;
+use turso_core::{walk_expr_mut, WalkControl};
 use turso_pg_parser::quote_identifier;
-use turso_pg_parser::translator::role_keyword;
+use turso_pg_parser::role_keyword::RoleKeyword;
 
-use crate::catalog::pg_type_oid;
+use crate::catalog::{pg_type_oid, regclass_text};
 use crate::functions::quote_literal;
+use crate::pg_type::{parse_regclass, regtype_text, RegClassInput};
+use turso_pg_parser::RegKind;
 
 /// PostgreSQL's text of `condition`, a condition on the columns of `table`,
 /// or None when it has a form this module does not print.
-pub(crate) fn condition_text(condition: &ast::Expr, table: &BTreeTable) -> Option<String> {
-    let printed = Printer { table }.expr(condition)?;
+pub(crate) fn condition_text(
+    conn: &Connection,
+    condition: &ast::Expr,
+    table: &BTreeTable,
+) -> Option<String> {
+    let condition = name_reg_constants(conn, condition);
+    let printed = Printer { conn, table }.expr(&condition)?;
     Some(printed.typed_text(None))
 }
 
@@ -32,22 +41,44 @@ pub(crate) fn condition_text(condition: &ast::Expr, table: &BTreeTable) -> Optio
 /// cast of the whole expression to the column's type, so `7` stays `7` in a
 /// `bigint` column, but a quoted literal takes the column's type.
 pub(crate) fn default_text(
+    conn: &Connection,
     default: &ast::Expr,
     table: &BTreeTable,
     declared_type: &str,
 ) -> Option<String> {
-    let printed = Printer { table }.expr(default)?;
+    if let Some(kind) = reg_kind(declared_type) {
+        if let ast::Expr::Literal(ast::Literal::String(quoted)) = default {
+            let oid = unquote(quoted)?.parse().ok()?;
+            return Some(format!(
+                "{}::{}",
+                quote_literal(&reg_constant_text(conn, kind, oid)),
+                kind.type_name()
+            ));
+        }
+    }
+    let default = name_reg_constants(conn, default);
+    let printed = Printer { conn, table }.expr(&default)?;
     if printed.ty != PgType::UnknownLiteral {
         return Some(printed.text);
     }
     let type_name = match PgType::of_column(declared_type) {
-        PgType::Text => "text",
-        PgType::Varchar => "character varying",
-        _ => return None,
+        PgType::Text => "text".to_string(),
+        PgType::Varchar => "character varying".to_string(),
+        _ => enum_type_name(conn, declared_type)?,
     };
     Some(format!("{}::{type_name}", printed.text))
 }
 
+/// The name that PostgreSQL prints for the enum type `declared_type`, or
+/// None when `declared_type` is not an enum.
+fn enum_type_name(conn: &Connection, declared_type: &str) -> Option<String> {
+    let schema = conn.current_schema();
+    let type_def = schema.get_type_def_unchecked(declared_type)?;
+    type_def.enum_values()?;
+    crate::catalog::custom_type_name(conn, crate::catalog::user_type_oid(type_def.stored_name()))
+}
+
+/// FIXME(pg-catalog): This recomputes the PostgreSQL type of each printed expression by hand: it hand-codes the implicit pg_cast entries among smallint, integer, bigint and numeric (`number_rank`), and finds a boolean constant by the shape `CAST(1 AS boolean)` that the translator lowers `true` to. The typed expression tree of the binder, with its implicit casts from pg_cast, replaces this.
 /// The types that decide how PostgreSQL prints an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PgType {
@@ -76,7 +107,11 @@ impl PgType {
         ) {
             return Self::Other;
         }
-        match pg_type_oid(declared) {
+        Self::of_oid(pg_type_oid(declared).and_then(|oid| u32::try_from(oid).ok()))
+    }
+
+    fn of_oid(oid: Option<u32>) -> Self {
+        match oid {
             Some(16) => Self::Boolean,
             Some(21) => Self::Smallint,
             Some(23) => Self::Integer,
@@ -212,7 +247,135 @@ fn operands(lhs: &Printed, rhs: &Printed) -> Option<(String, String, PgType)> {
     None
 }
 
+const REGCLASS_OID: u32 = 2205;
+
+/// The row of `pg_proc` of the built-in function `name` called with
+/// `argument_count` arguments, when that is the only row and it has a regclass
+/// parameter.
+// FIXME(pg-catalog): PostgreSQL chooses the row of an overloaded function by
+// the types of the arguments. Here a function with more than one row of that
+// name and argument count is not found.
+fn regclass_function(
+    name: &str,
+    argument_count: usize,
+) -> Option<&'static turso_pg_catalog::PgProc> {
+    let mut rows = turso_pg_catalog::PG_PROC.iter().filter(|row| {
+        row.pronamespace == crate::procs::PG_CATALOG
+            && row.proargtypes.len() == argument_count
+            && row.proname.eq_ignore_ascii_case(name)
+    });
+    let row = rows.next()?;
+    (rows.next().is_none() && row.proargtypes.contains(&REGCLASS_OID)).then_some(row)
+}
+
+/// The oids of the relations that `expr` names with a regclass constant or
+/// passes to a regclass parameter, in the order of the references, as
+/// PostgreSQL records the dependencies of a stored expression.
+pub(crate) fn relations_referenced(conn: &Connection, expr: &ast::Expr) -> Vec<i64> {
+    let mut oids = Vec::new();
+    turso_core::walk_expr(expr, &mut |expr| {
+        match expr {
+            ast::Expr::FunctionCall { name, args, .. } => {
+                if let Some(row) = regclass_function(name.as_str(), args.len()) {
+                    for (arg, &parameter) in args.iter().zip(row.proargtypes) {
+                        if parameter == REGCLASS_OID {
+                            oids.extend(regclass_argument(conn, arg));
+                        }
+                    }
+                }
+            }
+            ast::Expr::Cast { .. } => oids.extend(regclass_argument(conn, expr)),
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("collecting relations does not fail");
+    let mut seen = std::collections::HashSet::new();
+    oids.retain(|oid| seen.insert(*oid));
+    oids
+}
+
+/// The oid of the relation that `arg` names, a string literal or one that is
+/// cast to regclass.
+// FIXME(pg-catalog): The typer does not type the arguments of a call, so this
+// finds a regclass argument by its form. A typed argument that holds the
+// oid would replace it.
+fn regclass_argument(conn: &Connection, arg: &ast::Expr) -> Option<i64> {
+    let name = match arg {
+        ast::Expr::Cast {
+            expr,
+            type_name: Some(type_name),
+        } if reg_kind(&type_name.name) == Some(RegKind::Class) => expr.as_ref(),
+        ast::Expr::Cast { .. } => return None,
+        name => name,
+    };
+    let ast::Expr::Literal(ast::Literal::String(quoted)) = name else {
+        return None;
+    };
+    relation_oid(conn, &unquote(quoted)?)
+}
+
+/// The oid of the relation that the stored text `name` names: an oid, a
+/// mangled name, or a name qualified with a schema.
+fn relation_oid(conn: &Connection, name: &str) -> Option<i64> {
+    let (schema, name) = match parse_regclass(name).ok()? {
+        RegClassInput::Oid(oid) => return Some(oid),
+        RegClassInput::Name { schema, name } => (schema, name),
+    };
+    let (namespace, bare) = match schema {
+        Some(schema) => (conn.qualifier(&schema)?.target.id, name.as_str()),
+        None if turso_core::namespace::has_mangled_prefix(&name) => {
+            turso_core::namespace::demangle_name(true, &name)
+        }
+        None => return None,
+    };
+    crate::catalog::stored_relation_oid(&conn.current_schema(), namespace, bare)
+}
+
+/// The reg type that `type_name` names, when it is regclass or regtype.
+fn reg_kind(type_name: &str) -> Option<RegKind> {
+    [RegKind::Class, RegKind::Type]
+        .into_iter()
+        .find(|kind| type_name.eq_ignore_ascii_case(kind.type_name()))
+}
+
+/// The name that PostgreSQL prints for the oid `oid` of a reg type of `kind`.
+fn reg_constant_text(conn: &Connection, kind: RegKind, oid: i64) -> String {
+    match kind {
+        RegKind::Class => regclass_text(conn, oid),
+        RegKind::Type => regtype_text(conn, oid),
+    }
+}
+
+/// `expr` with each regclass or regtype constant written as the name of its
+/// relation or type. A statement stores such a constant as the oid, which
+/// PostgreSQL prints as the name, in the form the search path of the session
+/// finds it by.
+pub(crate) fn name_reg_constants(conn: &Connection, expr: &ast::Expr) -> ast::Expr {
+    let mut expr = expr.clone();
+    walk_expr_mut(&mut expr, &mut |expr| {
+        if let ast::Expr::Cast {
+            expr: operand,
+            type_name: Some(type_name),
+        } = expr
+        {
+            if let Some(kind) = reg_kind(&type_name.name) {
+                if let ast::Expr::Literal(ast::Literal::String(quoted)) = operand.as_mut() {
+                    if let Some(oid) = unquote(quoted).and_then(|text| text.parse().ok()) {
+                        let name = reg_constant_text(conn, kind, oid);
+                        *quoted = format!("'{}'", name.replace('\'', "''"));
+                    }
+                }
+            }
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("naming reg constants does not fail");
+    expr
+}
+
 struct Printer<'a> {
+    conn: &'a Connection,
     table: &'a BTreeTable,
 }
 
@@ -225,6 +388,33 @@ impl Printer<'_> {
             },
             ast::Expr::Id(name) | ast::Expr::Qualified(_, name) => self.column(name),
             ast::Expr::Literal(literal) => literal_text(literal),
+            ast::Expr::Cast {
+                expr,
+                type_name: Some(type_name),
+            } if reg_kind(&type_name.name).is_some() => match expr.as_ref() {
+                ast::Expr::Literal(literal @ ast::Literal::String(_)) => Some(Printed::new(
+                    format!(
+                        "{}::{}",
+                        literal_text(literal)?.text,
+                        reg_kind(&type_name.name)?.type_name()
+                    ),
+                    PgType::Other,
+                )),
+                _ => None,
+            },
+            ast::Expr::Cast {
+                expr,
+                type_name: Some(type_name),
+            } if type_name.name.eq_ignore_ascii_case("numeric") => match expr.as_ref() {
+                ast::Expr::Literal(ast::Literal::String(quoted)) => {
+                    let text = unquote(quoted)?;
+                    match text.strip_prefix('-') {
+                        Some(positive) => signed_number_text(true, positive),
+                        None => signed_number_text(false, &text),
+                    }
+                }
+                _ => None,
+            },
             ast::Expr::Cast {
                 expr,
                 type_name: Some(type_name),
@@ -268,10 +458,17 @@ impl Printer<'_> {
             ast::Expr::Like {
                 lhs,
                 not,
-                op: ast::LikeOperator::Glob,
+                op: ast::LikeOperator::Like,
                 rhs,
                 escape: None,
             } => self.like(lhs, *not, rhs),
+            ast::Expr::Like {
+                lhs,
+                not,
+                op: ast::LikeOperator::Glob,
+                rhs,
+                escape: None,
+            } => self.glob(lhs, *not, rhs),
             ast::Expr::FunctionCall {
                 name,
                 distinctness: None,
@@ -279,6 +476,7 @@ impl Printer<'_> {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } if order_by.is_empty()
                 && within_group.is_empty()
                 && filter_over.filter_clause.is_none()
@@ -480,9 +678,19 @@ impl Printer<'_> {
         ))
     }
 
-    /// The engine runs PostgreSQL's case-sensitive LIKE with a literal
-    /// pattern as GLOB, with `%` and `_` turned into `*` and `?`.
+    /// A LIKE with a literal pattern, which PostgreSQL prints as `~~`.
     fn like(&self, lhs: &ast::Expr, not: bool, pattern: &ast::Expr) -> Option<Printed> {
+        let ast::Expr::Literal(ast::Literal::String(pattern)) = pattern else {
+            return None;
+        };
+        self.like_text(lhs, not, &unquote(pattern)?)
+    }
+
+    /// A GLOB, which an index holds in place of a LIKE with a literal pattern,
+    /// and which a database from before LIKE stopped being lowered to GLOB
+    /// holds in a policy, a CHECK or a default. The `%` and `_` of the LIKE
+    /// are `*` and `?`.
+    fn glob(&self, lhs: &ast::Expr, not: bool, pattern: &ast::Expr) -> Option<Printed> {
         let ast::Expr::Literal(ast::Literal::String(pattern)) = pattern else {
             return None;
         };
@@ -490,12 +698,15 @@ impl Printer<'_> {
         if glob.contains(['%', '_', '[', ']', '\\']) {
             return None;
         }
-        let like_pattern = glob.replace('*', "%").replace('?', "_");
+        self.like_text(lhs, not, &glob.replace('*', "%").replace('?', "_"))
+    }
+
+    fn like_text(&self, lhs: &ast::Expr, not: bool, like_pattern: &str) -> Option<Printed> {
         let lhs = self.expr(lhs)?;
         if !matches!(lhs.ty, PgType::Text | PgType::Varchar) {
             return None;
         }
-        let pattern = Printed::new(quote_literal(&like_pattern), PgType::UnknownLiteral);
+        let pattern = Printed::new(quote_literal(like_pattern), PgType::UnknownLiteral);
         let symbol = if not { "!~~" } else { "~~" };
         Some(Printed::new(
             format!(
@@ -507,12 +718,15 @@ impl Printer<'_> {
         ))
     }
 
-    /// A role keyword, or one of the functions whose argument types this
-    /// module knows. PostgreSQL casts the arguments of other functions to
-    /// their parameter types, which are not known here.
+    /// A function that a user defined, or one of the functions whose
+    /// argument types this module knows. PostgreSQL casts the arguments of
+    /// other functions to their parameter types, which are not known here.
     fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Option<Printed> {
-        if args.is_empty() {
-            return role_keyword(name).map(|keyword| Printed::new(keyword, PgType::Name));
+        if let Some(function) = regclass_function(name, args.len()) {
+            return self.regclass_call(function, args);
+        }
+        if let Some(function) = crate::sql_functions::printed_call(self.conn, name, args.len()) {
+            return self.sql_function_call(&function, args);
         }
         let args = args
             .iter()
@@ -536,6 +750,76 @@ impl Printer<'_> {
             _ => return None,
         };
         Some(Printed::new(format!("{name}({arg_text})"), ty))
+    }
+
+    /// A call of a built-in function that has a regclass parameter, such as
+    /// `nextval('schema.sequence'::regclass)`: PostgreSQL prints the argument
+    /// of that parameter as the name of the relation, and an argument of
+    /// another number type cast to the type of its parameter.
+    fn regclass_call(
+        &self,
+        function: &turso_pg_catalog::PgProc,
+        args: &[Box<ast::Expr>],
+    ) -> Option<Printed> {
+        let args = args
+            .iter()
+            .zip(function.proargtypes)
+            .map(|(arg, &parameter)| {
+                if parameter == REGCLASS_OID {
+                    return match arg.as_ref() {
+                        ast::Expr::Cast { .. } => Some(self.expr(arg)?.text),
+                        _ => {
+                            let oid = regclass_argument(self.conn, arg)?;
+                            Some(format!(
+                                "{}::regclass",
+                                quote_literal(&regclass_text(self.conn, oid))
+                            ))
+                        }
+                    };
+                }
+                let arg = self.expr(arg)?;
+                let parameter = PgType::of_oid(Some(parameter));
+                match (arg.ty.number_rank(), parameter.number_rank()) {
+                    (Some(_), Some(_)) => Some(arg.cast_text(parameter)),
+                    _ if arg.ty == parameter && arg.ty != PgType::Other => Some(arg.text),
+                    _ => None,
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Printed::new(
+            format!("{}({})", function.proname, args.join(", ")),
+            PgType::of_oid(Some(function.prorettype)),
+        ))
+    }
+
+    /// A call of `function` when each argument has the type of its
+    /// parameter, or is a quoted literal for a `text` parameter.
+    // FIXME(pg-catalog): PostgreSQL prints the cast of an argument to the
+    // type of its parameter, such as `f((a)::bigint)`, from the cast that
+    // pg_cast has for the two types. A lookup there, with the oids of the
+    // types, would print the calls that this refuses.
+    fn sql_function_call(
+        &self,
+        function: &crate::sql_functions::PrintedCall,
+        args: &[Box<ast::Expr>],
+    ) -> Option<Printed> {
+        let args = args
+            .iter()
+            .zip(&function.parameter_types)
+            .map(|(arg, parameter_type)| {
+                let arg = self.expr(arg)?;
+                match (arg.ty, PgType::of_column(parameter_type)) {
+                    (PgType::UnknownLiteral, PgType::Text) => Some(arg.typed_text(None)),
+                    (PgType::UnknownLiteral | PgType::Other, _) => None,
+                    (ty, parameter) if ty == parameter => Some(arg.text),
+                    _ => None,
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Printed::new(
+            format!("{}({})", function.name, args.join(", ")),
+            PgType::of_column(&function.return_type),
+        ))
     }
 
     /// A subquery without FROM that computes one value, such as `(SELECT
@@ -617,6 +901,9 @@ fn literal_text(literal: &ast::Literal) -> Option<Printed> {
         )),
         ast::Literal::True => Some(Printed::constant("true", PgType::Boolean)),
         ast::Literal::False => Some(Printed::constant("false", PgType::Boolean)),
+        ast::Literal::Keyword(word) => {
+            RoleKeyword::from_word(word).map(|keyword| Printed::new(keyword.as_str(), PgType::Name))
+        }
         _ => None,
     }
 }
@@ -679,7 +966,7 @@ fn signed_number_text(negative: bool, value: &str) -> Option<Printed> {
 }
 
 /// The text of an engine string literal, which keeps its quotes.
-fn unquote(quoted: &str) -> Option<String> {
+pub(crate) fn unquote(quoted: &str) -> Option<String> {
     let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
     Some(inner.replace("''", "'"))
 }
@@ -691,17 +978,33 @@ mod tests {
 
     fn table() -> BTreeTable {
         BTreeTable::from_stored_sql(
-            &crate::catalog::PostgresDialect,
-            "CREATE TABLE t (id INT, owner TEXT, published BOOLEAN, n BIGINT, \
-             v VARCHAR(10), \"Weird Col\" INT, price NUMERIC)",
+            &crate::catalog::PostgresDialect::default(),
+            "CREATE TABLE t (id int4, owner TEXT, published BOOLEAN, n BIGINT, \
+             v VARCHAR(10), \"Weird Col\" int4, price NUMERIC)",
             2,
             false,
         )
         .unwrap()
     }
 
+    fn connection() -> crate::PgConnection {
+        let (io, db) = crate::open_database(
+            ":memory:",
+            None,
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new(),
+        )
+        .unwrap();
+        drop(io);
+        crate::PgConnection::connect(&db).unwrap()
+    }
+
     fn text(stored: &str) -> Option<String> {
-        condition_text(&parse_condition(stored).unwrap(), &table())
+        condition_text(
+            connection().inner(),
+            &parse_condition(stored).unwrap(),
+            &table(),
+        )
     }
 
     /// The pairs are what the engine stores for a condition and what
@@ -709,9 +1012,9 @@ mod tests {
     #[test]
     fn conditions_print_as_postgres_prints_them() {
         for (stored, expected) in [
-            ("\"owner\" = current_user ()", "(owner = CURRENT_USER)"),
+            ("\"owner\" = `CURRENT_USER`", "(owner = CURRENT_USER)"),
             (
-                "\"owner\" = (SELECT current_user () current_user)",
+                "\"owner\" = (SELECT `CURRENT_USER` \"current_user\")",
                 "(owner = ( SELECT CURRENT_USER AS \"current_user\"))",
             ),
             ("CAST (1 AS boolean)", "true"),
@@ -733,11 +1036,15 @@ mod tests {
                 "((\"Weird Col\" IS NULL) OR (id IS NOT NULL))",
             ),
             (
-                "((\"id\" + (1 * 2)) > 3) AND (lower (\"owner\") != 'x') AND (\"owner\" GLOB 'a*')",
+                "((\"id\" + (1 * 2)) > 3) AND (lower (\"owner\") != 'x') AND (\"owner\" LIKE 'a%')",
                 "(((id + (1 * 2)) > 3) AND (lower(owner) <> 'x'::text) AND (owner ~~ 'a%'::text))",
             ),
             (
-                "(session_user () = \"owner\") AND (\"id\" BETWEEN 1 AND 3) AND (\"price\" > 1.5)",
+                "(\"owner\" GLOB 'a*') AND (\"owner\" NOT GLOB 'b?')",
+                "((owner ~~ 'a%'::text) AND (owner !~~ 'b_'::text))",
+            ),
+            (
+                "(`SESSION_USER` = \"owner\") AND (\"id\" BETWEEN 1 AND 3) AND (\"price\" > 1.5)",
                 "((SESSION_USER = owner) AND ((id >= 1) AND (id <= 3)) AND (price > 1.5))",
             ),
             (
@@ -748,7 +1055,7 @@ mod tests {
                 "(COALESCE (\"id\", 0) = 0) AND (\"owner\" IN ('a', 'b')) AND (\"id\" NOT IN (1))",
                 "((COALESCE(id, 0) = 0) AND (owner = ANY (ARRAY['a'::text, 'b'::text])) AND (id <> 1))",
             ),
-            ("current_user () = 'x'", "(CURRENT_USER = 'x'::name)"),
+            ("`CURRENT_USER` = 'x'", "(CURRENT_USER = 'x'::name)"),
             ("\"id\" = 2147483648", "(id = '2147483648'::bigint)"),
             ("\"id\" > - 0", "(id > 0)"),
             ("\"price\" > - 0.0", "(price > 0.0)"),
@@ -778,18 +1085,18 @@ mod tests {
             ("'a''b'", "VARCHAR(10)", "'a''b'::character varying"),
             ("7", "BIGINT", "7"),
             ("7", "NUMERIC(10, 2)", "7"),
-            ("-1", "INT", "'-1'::integer"),
+            ("-1", "int4", "'-1'::integer"),
             ("1.5", "NUMERIC(10, 2)", "1.5"),
             ("3000000000", "BIGINT", "'3000000000'::bigint"),
             ("CAST (1 AS boolean)", "BOOLEAN", "true"),
-            ("1 + 2", "INT", "(1 + 2)"),
-            ("current_user ()", "TEXT", "CURRENT_USER"),
+            ("1 + 2", "int4", "(1 + 2)"),
+            ("`CURRENT_USER`", "TEXT", "CURRENT_USER"),
             ("\"id\" - (1 - \"n\")", "BIGINT", "(id - (1 - n))"),
             ("\"v\"", "TEXT", "v"),
         ] {
             let default = parse_condition(stored).unwrap();
             assert_eq!(
-                default_text(&default, &table(), declared_type).as_deref(),
+                default_text(connection().inner(), &default, &table(), declared_type).as_deref(),
                 Some(expected),
                 "{stored}"
             );
@@ -814,7 +1121,7 @@ mod tests {
         ] {
             let default = ast::Expr::Literal(ast::Literal::Numeric(stored.to_string()));
             assert_eq!(
-                default_text(&default, &table(), "INT").as_deref(),
+                default_text(connection().inner(), &default, &table(), "INT").as_deref(),
                 Some(expected),
                 "{stored}"
             );
@@ -832,7 +1139,7 @@ mod tests {
         ] {
             let default = parse_condition(stored).unwrap();
             assert_eq!(
-                default_text(&default, &table(), declared_type),
+                default_text(connection().inner(), &default, &table(), declared_type),
                 None,
                 "{stored}"
             );
@@ -843,7 +1150,9 @@ mod tests {
     fn conditions_postgres_prints_differently_give_none() {
         for stored in [
             "\"id\" = '1'",
+            "\"id\" LIKE 'a%'",
             "\"owner\" GLOB 'a[bc]'",
+            "\"id\" GLOB 'a*'",
             "\"missing\" = 1",
             "CAST (\"owner\" AS INTEGER) = 1",
             "abs ('1') = 1",

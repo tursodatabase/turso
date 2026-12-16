@@ -1,0 +1,282 @@
+@database :memory:
+
+# Issue #12807: Immediate CASCADE, SET NULL, and SET DEFAULT actions must still
+# count child rows referencing the old parent key so that if the action fails to
+# remove or update a child (for example due to affinity mismatch or a BEFORE
+# trigger calling RAISE(IGNORE)), the statement fails with FOREIGN KEY
+# constraint failed instead of leaving an orphan child.
+
+test delete-cascade-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test delete-set-null-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON DELETE SET NULL);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test delete-set-default-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r DEFAULT NULL REFERENCES p(k) ON DELETE SET DEFAULT);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test update-cascade-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    UPDATE p SET k = 2;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test update-set-null-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON UPDATE SET NULL);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    UPDATE p SET k = 2;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test update-set-default-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r DEFAULT NULL REFERENCES p(k) ON UPDATE SET DEFAULT);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    UPDATE p SET k = 2;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test delete-cascade-before-trigger-ignore-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r INTEGER REFERENCES p(k) ON DELETE CASCADE);
+    CREATE TRIGGER tc BEFORE DELETE ON c BEGIN SELECT RAISE(IGNORE); END;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test update-cascade-before-trigger-ignore-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r INTEGER REFERENCES p(k) ON UPDATE CASCADE);
+    CREATE TRIGGER tc BEFORE UPDATE ON c BEGIN SELECT RAISE(IGNORE); END;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    UPDATE p SET k = 2;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test delete-cascade-multiple-children-succeeds {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c1(r INTEGER REFERENCES p(k) ON DELETE CASCADE);
+    CREATE TABLE c2(r INTEGER REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c1 VALUES (1);
+    INSERT INTO c2 VALUES (1);
+    DELETE FROM p;
+    SELECT count(*) FROM p;
+    SELECT count(*) FROM c1;
+    SELECT count(*) FROM c2;
+}
+expect {
+    0
+    0
+    0
+}
+
+test delete-cascade-multiple-children-second-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c1(r INTEGER REFERENCES p(k) ON DELETE CASCADE);
+    CREATE TABLE c2(r REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c1 VALUES (1);
+    INSERT INTO c2 VALUES ('1');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test insert-or-replace-same-parent-key-cascade-mismatch-succeeds {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    INSERT OR REPLACE INTO p VALUES (1);
+    SELECT k FROM p;
+    SELECT r, typeof(r) FROM c;
+    PRAGMA foreign_key_check;
+}
+expect {
+    1
+    1|text
+}
+
+test insert-or-replace-different-parent-key-cascade-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, 1);
+    INSERT INTO c VALUES ('1');
+    INSERT OR REPLACE INTO p VALUES (1, 2);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test update-or-replace-same-parent-key-cascade-mismatch-succeeds {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, 10), (2, 20);
+    INSERT INTO c VALUES ('20');
+    UPDATE OR REPLACE p SET k = 20 WHERE id = 1;
+    SELECT id, k FROM p;
+    SELECT r, typeof(r) FROM c;
+    PRAGMA foreign_key_check;
+}
+expect {
+    1|20
+    20|text
+}
+
+test upsert-update-cascade-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON UPDATE CASCADE);
+    INSERT INTO p VALUES (1, 1);
+    INSERT INTO c VALUES ('1');
+    INSERT INTO p VALUES (1, 99) ON CONFLICT(id) DO UPDATE SET k = 2;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test multilevel-delete-cascade-leaf-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE gp(k INTEGER UNIQUE);
+    CREATE TABLE p(k INTEGER UNIQUE REFERENCES gp(k) ON DELETE CASCADE);
+    CREATE TABLE c(r REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO gp VALUES (1);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    DELETE FROM gp;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test self-ref-cascade-delete-and-update-matching-succeeds {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES t(id) ON DELETE CASCADE ON UPDATE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2);
+    UPDATE t SET id = 10 WHERE id = 1;
+    SELECT id, pid FROM t ORDER BY id;
+    DELETE FROM t WHERE id = 10;
+    SELECT count(*) FROM t;
+}
+expect {
+    2|10
+    3|2
+    10|
+    0
+}
+
+test self-ref-delete-cascade-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE t(k INTEGER UNIQUE, p REFERENCES t(k) ON DELETE CASCADE);
+    INSERT INTO t VALUES (1, NULL), (2, '1');
+    DELETE FROM t WHERE k = 1;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test composite-fk-delete-cascade-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(a INTEGER, b INTEGER, UNIQUE(a, b));
+    CREATE TABLE c(x INTEGER, y, FOREIGN KEY(x, y) REFERENCES p(a, b) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1, 2);
+    INSERT INTO c VALUES (1, '2');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test after-delete-trigger-repairs-cascade-mismatch {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON DELETE CASCADE);
+    CREATE TRIGGER tp AFTER DELETE ON p BEGIN
+        DELETE FROM c WHERE CAST(r AS INTEGER) = OLD.k;
+    END;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p;
+    SELECT count(*) FROM p;
+    SELECT count(*) FROM c;
+    PRAGMA foreign_key_check;
+}
+expect {
+    0
+    0
+}
+
+test delete-cascade-returning-affinity-mismatch-fails {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k INTEGER UNIQUE);
+    CREATE TABLE c(r REFERENCES p(k) ON DELETE CASCADE);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p RETURNING k;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}

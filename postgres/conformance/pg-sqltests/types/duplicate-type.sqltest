@@ -1,0 +1,19 @@
+@database :memory:
+
+test create-type-of-a-name-that-a-type-has-fails-with-42710 {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE TYPE mood AS ENUM ('b');
+}
+@sqlstate 42710
+expect error {
+    type "?mood"? already exists
+}
+
+test create-domain-of-a-name-that-a-type-has-fails-with-42710 {
+    CREATE TYPE mood AS ENUM ('a');
+    CREATE DOMAIN mood AS int;
+}
+@sqlstate 42710
+expect error {
+    type "?mood"? already exists
+}

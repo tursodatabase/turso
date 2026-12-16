@@ -1,0 +1,173 @@
+# Pulls on WAL databases while the app commits on other connections of the same client.
+# `init ungated` makes connections that do not check the sync busy gate of the SDK, as in
+# the JavaScript binding. Without the gate, the app can commit in the middle of a pull.
+#
+# Expected in every order of the tasks: a step succeeds or fails with busy, and no local
+# change is lost or left unpushed.
+
+# A pull that records the synced change id after its commit of the remote pages marks a
+# local change that commits in between as synced. The push then skips that change.
+test local-insert-during-pull-is-pushed {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init ungated
+    # A pushed local change creates turso_cdc. A pull then recreates it and records the
+    # synced change id.
+    a.w exec INSERT INTO t VALUES (0, 'pushed');
+    a push
+    server exec INSERT INTO t VALUES (1, 'remote');
+    interleave {
+        a pull &pull
+        a.w exec INSERT INTO t VALUES (2, 'local'); &insert
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait insert
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    a pull
+    a.w exec INSERT OR IGNORE INTO t VALUES (2, 'local');
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed
+        1|remote
+        2|local
+    }
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed
+        1|remote
+        2|local
+    }
+}
+
+test local-transaction-during-pull-is-pushed {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init ungated
+    a.w exec INSERT INTO t VALUES (0, 'pushed');
+    a push
+    server exec INSERT INTO t VALUES (1, 'remote');
+    server exec INSERT INTO t VALUES (2, 'remote');
+    interleave {
+        a pull &pull
+        a.w exec BEGIN;
+            INSERT INTO t VALUES (3, 'local');
+            UPDATE t SET y = 'local' WHERE x = 1;
+            COMMIT; &tx
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait tx
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    # A failed statement leaves the transaction open: close the connection to roll it back.
+    a.w close
+    a pull
+    a exec INSERT OR IGNORE INTO t VALUES (3, 'local');
+    a exec UPDATE t SET y = 'local' WHERE x = 1 AND y <> 'local';
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed
+        1|local
+        2|remote
+        3|local
+    }
+}
+
+# The app can commit DDL between the commit of a pull and the publish of the pull's schema.
+# The publish must not replace the newer schema: new connections must see the new table.
+test local-ddl-during-pull-stays-visible {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init ungated
+    a.w exec INSERT INTO t VALUES (0, 'pushed');
+    a push
+    server exec CREATE TABLE r(x);
+    server exec INSERT INTO t VALUES (1, 'remote');
+    interleave {
+        a pull &pull
+        a.w exec CREATE TABLE u(x); &ddl
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait ddl
+    expect {
+    }
+    or error {
+        busy|locked
+    }
+    a pull
+    a.w exec CREATE TABLE IF NOT EXISTS u(x);
+    a.fresh exec SELECT count(*) FROM u;
+    expect {
+        0
+    }
+    a.fresh exec SELECT count(*) FROM r;
+    expect {
+        0
+    }
+    a.fresh exec INSERT INTO u VALUES (1);
+    a push
+    server exec SELECT * FROM u;
+    expect {
+        1
+    }
+}
+
+# Reads on the app's connections see either all or none of a pull.
+test read-transaction-during-pull-sees-all-or-none {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'old');
+    a init ungated
+    a.r exec INSERT INTO t VALUES (0, 'pushed');
+    a push
+    server exec INSERT INTO t VALUES (2, 'new');
+    server exec UPDATE t SET y = 'changed' WHERE x = 1;
+    interleave {
+        a pull &pull
+        a.r exec BEGIN;
+            SELECT count(*), group_concat(y) FROM t;
+            SELECT count(*), group_concat(y) FROM t;
+            COMMIT; &read
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked
+    }
+    wait read
+    expect {
+        2|pushed,old
+        2|pushed,old
+    }
+    or {
+        3|pushed,changed,new
+        3|pushed,changed,new
+    }
+    or error {
+        busy|locked
+    }
+}

@@ -15,10 +15,6 @@ name = "printf_fuzzer"
 path = "printf_fuzzer.rs"
 
 [[bin]]
-name = "custom_types_fuzzer"
-path = "custom_types_fuzzer.rs"
-
-[[bin]]
 name = "differential_probe"
 path = "probe.rs"
 
@@ -29,10 +25,12 @@ path = "lib.rs"
 turso_sqlite = { workspace = true }
 turso_core = { workspace = true, features = ["simulator", "test_helper"] }
 turso_parser = { workspace = true }
+turso_pg = { workspace = true }
+turso_pg_client = { workspace = true }
 sql_gen_prop = { path = "../sql_gen_prop" }
 sql_gen = { path = "../sql_gen", features = ["serde"] }
 query-result-oracle = { path = "../../query-result-oracle" }
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["column_metadata"] }
 rand.workspace = true
 rand_chacha.workspace = true
 anyhow.workspace = true

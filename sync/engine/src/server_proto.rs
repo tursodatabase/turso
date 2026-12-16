@@ -447,7 +447,7 @@ mod i64_as_str {
     }
 }
 
-pub(crate) mod bytes_as_base64 {
+mod bytes_as_base64 {
     use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
     use bytes::Bytes;
     use serde::{de, ser};
@@ -525,7 +525,7 @@ mod option_i64_as_str {
     }
 }
 
-pub(crate) mod bytes_as_base64_pad {
+mod bytes_as_base64_pad {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use bytes::Bytes;
     use serde::{de, ser};

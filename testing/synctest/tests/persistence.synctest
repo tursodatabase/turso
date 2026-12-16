@@ -1,0 +1,152 @@
+# Local data across reopen and close: unpushed and pushed rows survive a reopen, and a close
+# releases the connection.
+
+# Ported from promise.test.ts 'persistence-push': unpushed changes survive two reopens and a
+# push from a reopened client.
+test persistence-push {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'v1');
+    a exec INSERT INTO q VALUES ('k2', 'v2');
+    a reopen
+    a exec INSERT INTO q VALUES ('k3', 'v3');
+    a exec INSERT INTO q VALUES ('k4', 'v4');
+    a exec SELECT * FROM q;
+    expect {
+        k1|v1
+        k2|v2
+        k3|v3
+        k4|v4
+    }
+    a reopen
+    a push
+    a reopen
+    a exec SELECT * FROM q;
+    expect {
+        k1|v1
+        k2|v2
+        k3|v3
+        k4|v4
+    }
+}
+
+# Ported from promise.test.ts 'persistence-offline': pushed rows are readable after a reopen.
+# (JS reopens with an invalid URL; the runner reopens with the server URL, and the SELECT uses
+# no network.)
+test persistence-offline {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'v1');
+    a exec INSERT INTO q VALUES ('k2', 'v2');
+    a push
+    a reopen
+    a exec SELECT * FROM q;
+    expect unordered {
+        k1|v1
+        k2|v2
+    }
+}
+
+# Ported from promise.test.ts 'persistence-pull-push': two file-backed clients push and pull;
+# both have all rows. (The JS check that the revision changed uses stats, which synctest
+# cannot read.)
+test persistence-pull-push {
+    seed init
+    seed exec CREATE TABLE IF NOT EXISTS q(x TEXT PRIMARY KEY, y); DELETE FROM q;
+    seed push
+    a init
+    a exec INSERT INTO q VALUES ('k1', 'v1');
+    a exec INSERT INTO q VALUES ('k2', 'v2');
+    b init
+    b exec INSERT INTO q VALUES ('k3', 'v3');
+    b exec INSERT INTO q VALUES ('k4', 'v4');
+    a push
+    b push
+    a pull
+    b pull
+    a exec SELECT * FROM q;
+    expect unordered {
+        k1|v1
+        k2|v2
+        k3|v3
+        k4|v4
+    }
+    b exec SELECT * FROM q;
+    expect unordered {
+        k1|v1
+        k2|v2
+        k3|v3
+        k4|v4
+    }
+}
+
+# Ported from promise.test.ts 'close releases the connection, so the next open of the same
+# path can write': a close with an open transaction rolls it back and does not keep the write
+# lock.
+test close-releases-the-connection {
+    a init
+    a exec CREATE TABLE t(x);
+    a exec BEGIN;
+    a exec INSERT INTO t VALUES (1);
+    a reopen
+    a exec INSERT INTO t VALUES (2);
+    a exec SELECT x FROM t;
+    expect {
+        2
+    }
+}
+
+# Ported from wasm/promise.test.ts 'reconnect-db': turso_cdc of a new client is empty, also
+# after a reopen.
+test reconnect-db {
+    a init
+    a exec SELECT * FROM turso_cdc;
+    expect {
+    }
+    a reopen
+    a exec SELECT * FROM turso_cdc;
+    expect {
+    }
+}
+
+# Ported from driver_sync_test.go TestSyncRollbackReadTxnAfterCommit (issue 7677): a read-only transaction
+# that rolls back after a committed one must not panic. (Go opens with BootstrapIfEmpty=false and
+# no server; here the client bootstraps from an empty server.)
+test rollback-read-txn-after-commit {
+    a init
+    a exec CREATE TABLE lists (id INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+    a exec INSERT INTO lists VALUES (1, 3);
+    a exec BEGIN;
+    a exec SELECT version FROM lists WHERE id = 1;
+    expect {
+        3
+    }
+    a exec COMMIT;
+    a exec BEGIN;
+    a exec SELECT version FROM lists WHERE id = 999;
+    expect {
+    }
+    a exec ROLLBACK;
+    a exec INSERT INTO lists VALUES (2, 5);
+}
+
+test changes-persist-after-reopen {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a exec INSERT INTO t VALUES (1, 'kept');
+    a checkpoint
+    a reopen
+    a exec SELECT * FROM t;
+    expect {
+        1|kept
+    }
+    a push
+    server exec SELECT * FROM t;
+    expect {
+        1|kept
+    }
+}

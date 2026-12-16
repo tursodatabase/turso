@@ -1,0 +1,85 @@
+# The oid of an enum label is its own, as PostgreSQL gives it when the label
+# is created. A column stores it, and it does not change when other labels
+# are added or when a label is renamed.
+
+@database :memory:
+
+setup two_types {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TYPE size AS ENUM ('s', 'm', 'l');
+}
+
+@setup two_types
+test enum-labels-have-distinct-oids-of-normal-objects {
+    SELECT count(*), count(DISTINCT oid), min(oid) >= 16384 FROM pg_enum;
+}
+expect {
+    6|6|t
+}
+
+@setup two_types
+test enum-oids-stay-when-a-label-is-added-or-renamed {
+    CREATE TABLE before AS SELECT enumlabel::text AS enumlabel, oid FROM pg_enum WHERE enumtypid = 'mood'::regtype;
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    ALTER TYPE mood RENAME VALUE 'sad' TO 'blue';
+    SELECT count(*) FROM pg_enum e JOIN before b ON b.oid = e.oid
+        WHERE e.enumlabel = b.enumlabel OR (b.enumlabel = 'sad' AND e.enumlabel = 'blue');
+    SELECT count(*) FROM pg_enum e WHERE e.enumtypid = 'mood'::regtype AND e.oid NOT IN (SELECT oid FROM before);
+    SELECT count(DISTINCT oid), count(*) FROM pg_enum;
+}
+expect {
+    3
+    1
+    7|7
+}
+
+@setup two_types
+test enum-added-label-sorts-where-it-was-put-and-keeps-its-own-oid {
+    CREATE TABLE t (id int, m mood);
+    INSERT INTO t VALUES (1, 'happy'), (2, 'sad'), (3, 'ok');
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO t VALUES (4, 'meh');
+    SELECT id FROM t ORDER BY m;
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder;
+}
+expect {
+    2
+    4
+    3
+    1
+    sad
+    meh
+    ok
+    happy
+}
+
+@setup two_types
+test enum-type-created-in-a-rolled-back-transaction-leaves-no-labels {
+    BEGIN;
+    CREATE TYPE gone AS ENUM ('p', 'q');
+    ROLLBACK;
+    ALTER TYPE mood ADD VALUE 'great' AFTER 'happy';
+    SELECT count(*) FROM pg_enum WHERE enumlabel IN ('p', 'q');
+    SELECT enumlabel FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder;
+}
+expect {
+    0
+    sad
+    ok
+    happy
+    great
+}
+
+test labels-of-a-type-with-capital-letters-follow-alter-and-drop {
+    CREATE TYPE "Odd Type" AS ENUM ('a', 'c');
+    ALTER TYPE "Odd Type" ADD VALUE 'b' AFTER 'a';
+    SELECT enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'Odd Type' ORDER BY enumsortorder;
+    DROP TYPE "Odd Type";
+    SELECT count(*) FROM pg_enum;
+}
+expect {
+    a
+    b
+    c
+    0
+}

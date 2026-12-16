@@ -1,0 +1,123 @@
+@database :memory:
+
+# LIKE and GLOB read a BLOB operand as UTF-8 text the way SQLite's
+# sqlite3Utf8Read does: a lead byte at or above 0xC0 takes every continuation
+# byte that follows it and is one character, and a lone continuation byte is
+# one character.
+
+@cross-check-integrity
+test like-glob-blob-lead-byte-takes-continuation-bytes {
+    SELECT x'ff80' GLOB '?', x'ff80' LIKE '_', x'ff80ff80' LIKE '__', x'41ff8042' LIKE 'a_b', x'41ff8042' GLOB 'A?B';
+}
+expect {
+    1|1|1|1|1
+}
+
+@cross-check-integrity
+test like-glob-blob-truncated-sequence-is-one-character {
+    SELECT x'e282' LIKE '_', x'c3' GLOB '?', x'f09f98' LIKE '_';
+}
+expect {
+    1|1|1
+}
+
+@cross-check-integrity
+test like-glob-blob-invalid-sequences-compare-equal {
+    SELECT x'ff80' LIKE x'fe80', x'ff' LIKE x'ff80', x'e08181' LIKE 'A', x'ff80' LIKE 'a';
+}
+expect {
+    1|1|0|0
+}
+
+@cross-check-integrity
+test like-glob-blob-lone-continuation-byte-is-its-code-point {
+    SELECT x'80' LIKE x'c280', x'80' GLOB x'5bc2802dc3bf5d', x'80' GLOB '[^a]';
+}
+expect {
+    1|1|1
+}
+
+@cross-check-integrity
+test like-blob-escape-is-one-character {
+    SELECT x'ff80' LIKE '_' ESCAPE x'ff80', 'a%' LIKE x'61ff8025' ESCAPE x'ff80', 'ab' LIKE x'61ff8025' ESCAPE x'ff80';
+}
+expect {
+    1|1|0
+}
+
+# A decoded value above U+10FFFF stays as it is, so it is not U+FFFD and not
+# equal to another such value.
+@cross-check-integrity
+test like-glob-blob-code-point-above-max-is-distinct {
+    SELECT x'f4908080' GLOB char(65533), x'f4908080' LIKE char(65533), x'f4908080' LIKE x'f4908081', x'f4908080' LIKE '_', x'41f4908080' LIKE x'61f4908080';
+}
+expect {
+    0|0|0|1|1
+}
+
+@cross-check-integrity
+test glob-blob-set-with-code-point-above-max {
+    SELECT x'f4908080' GLOB x'5bf49080805d', x'f4908081' GLOB x'5bf49080805d', char(65533) GLOB x'5bf49080805d', x'f4908080' GLOB x'5b5ef49080805d', x'f4908080' GLOB x'5bf48f80802df49080815d', x'f4908082' GLOB x'5b412df49080815d';
+}
+expect {
+    1|0|0|0|1|0
+}
+
+@cross-check-integrity
+test like-blob-escape-above-max-is-not-replacement-character {
+    SELECT 'a%' LIKE x'61f490808025' ESCAPE x'f4908080', 'ab' LIKE x'61f490808025' ESCAPE x'f4908080', 'a' || char(65533) || 'x' LIKE 'a' || char(65533) || '%' ESCAPE x'f4908080';
+}
+expect {
+    1|0|1
+}
+
+# An ESCAPE character that is not a BLOB is read like the pattern, so
+# U+FFFF in a TEXT ESCAPE is the same character as U+FFFF in a TEXT pattern.
+@cross-check-integrity
+test like-escape-noncharacter-matches-text-pattern {
+    SELECT 'a%' LIKE 'a' || char(65535) || '%' ESCAPE char(65535), 'ab' LIKE 'a' || char(65535) || '%' ESCAPE char(65535), 'a%' LIKE 'a' || char(65534) || '%' ESCAPE char(65534);
+}
+expect {
+    1|0|1
+}
+
+# SQLite 3.50.4 reads U+FFFE and U+FFFF as U+FFFD in every operand, also in
+# TEXT that is valid UTF-8. SQLite 3.54.1 keeps them distinct.
+@cross-check-integrity
+test like-glob-noncharacter-is-replacement-character {
+    SELECT x'efbfbf' LIKE x'efbfbd', char(65535) LIKE char(65533), char(65534) LIKE char(65535), char(65535) GLOB char(65533), 'x' || char(65535) || 'y' LIKE '%' || char(65533) || 'y', 'x' || char(65535) || 'y' GLOB '*[' || char(65533) || ']y', char(65535) || 'é' GLOB char(65533) || '*', 'é' || char(65534) LIKE '%' || char(65533);
+}
+expect {
+    1|1|1|1|1|1|1|1
+}
+
+@cross-check-integrity
+test like-escape-noncharacter-is-replacement-character {
+    SELECT 'a%' LIKE 'a' || char(65535) || '%' ESCAPE char(65533), 'a%' LIKE 'a' || char(65533) || '%' ESCAPE char(65535);
+}
+expect {
+    1|1
+}
+
+# SQLite counts the characters of ESCAPE only up to the first NUL.
+@cross-check-integrity
+test like-escape-ends-at-nul {
+    SELECT 'a' LIKE 'a' ESCAPE x'ff00', 'a' LIKE 'a' ESCAPE x'6100', 'a%' LIKE 'a\%' ESCAPE '\' || char(0) || 'zz';
+}
+expect {
+    1|0|1
+}
+
+test like-escape-nul-is-error {
+    SELECT 'a' LIKE 'a' ESCAPE x'00';
+}
+expect error {
+    ESCAPE expression must be a single character
+}
+
+test like-escape-char-zero-is-error {
+    SELECT 'a' LIKE 'a' ESCAPE char(0);
+}
+expect error {
+    ESCAPE expression must be a single character
+}

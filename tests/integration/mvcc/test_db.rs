@@ -16,6 +16,8 @@ pub struct MvccTestDbNoConn {
     opts: DatabaseOpts,
     enc_opts: Option<EncryptionOpts>,
     in_memory: bool,
+    /// The IO that each open uses, if the test gives one.
+    io: Option<Arc<dyn IO>>,
     _temp_dir: tempfile::TempDir,
 }
 
@@ -39,6 +41,12 @@ impl MvccTestDbNoConn {
 
     pub fn new_with_random_db_with_opts(opts: DatabaseOpts) -> Self {
         Self::create(opts, None, false)
+    }
+
+    /// Opens a database at a random path through `io`, so that a test controls where its
+    /// files are and when its IO requests complete.
+    pub fn new_with_random_db_and_io(io: Arc<dyn IO>, opts: DatabaseOpts) -> Self {
+        Self::create_with_io(opts, None, false, Some(io))
     }
 
     /// Opens a database that is encrypted with a randomly picked cipher when `encrypted` is true.
@@ -78,6 +86,15 @@ impl MvccTestDbNoConn {
     }
 
     fn create(opts: DatabaseOpts, enc_opts: Option<EncryptionOpts>, in_memory: bool) -> Self {
+        Self::create_with_io(opts, enc_opts, in_memory, None)
+    }
+
+    fn create_with_io(
+        opts: DatabaseOpts,
+        enc_opts: Option<EncryptionOpts>,
+        in_memory: bool,
+        io: Option<Arc<dyn IO>>,
+    ) -> Self {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let path = if in_memory {
             ":memory:".to_string()
@@ -95,6 +112,7 @@ impl MvccTestDbNoConn {
             opts,
             enc_opts,
             in_memory,
+            io,
             _temp_dir: temp_dir,
         };
         db.open().unwrap();
@@ -117,7 +135,9 @@ impl MvccTestDbNoConn {
     }
 
     fn open(&mut self) -> turso_core::Result<()> {
-        let io: Arc<dyn IO> = if self.in_memory {
+        let io: Arc<dyn IO> = if let Some(io) = &self.io {
+            io.clone()
+        } else if self.in_memory {
             Arc::new(MemoryIO::new())
         } else {
             Arc::new(PlatformIO::new().unwrap())

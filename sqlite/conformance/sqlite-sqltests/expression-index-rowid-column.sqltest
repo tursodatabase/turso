@@ -1,0 +1,73 @@
+@database :memory:
+
+# A table can have a real column named "rowid". In an index expression,
+# rowid names that column (SQLite's lookupName does not let an index
+# expression name the rowid). In a query, oid and _rowid_ still name the
+# rowid. So the index i below stores "rowid"+b, and must not serve oid+b or
+# _rowid_+b. Each expected result comes from SQLite 3.50.4.
+
+setup rowid_column {
+    CREATE TABLE t(a INT, "rowid" INT, b INT);
+    CREATE INDEX i ON t(rowid+b);
+    INSERT INTO t(oid, a, "rowid", b) VALUES (1, 10, 100, 5), (2, 20, 1, 7);
+}
+
+@setup rowid_column
+test expression-index-rowid-column-where-oid {
+    SELECT a FROM t WHERE oid+b = 6;
+}
+expect {
+    10
+}
+
+@setup rowid_column
+test expression-index-rowid-column-where-column {
+    SELECT a FROM t WHERE rowid+b = 105;
+}
+expect {
+    10
+}
+
+@setup rowid_column
+test expression-index-rowid-column-where-rowid-alias {
+    SELECT a FROM t WHERE _rowid_+b = 6;
+}
+expect {
+    10
+}
+
+@setup rowid_column
+test expression-index-rowid-column-result {
+    SELECT oid+b FROM t ORDER BY 1;
+}
+expect {
+    6
+    9
+}
+
+@setup rowid_column
+test expression-index-rowid-column-order-by {
+    SELECT _rowid_+b FROM t ORDER BY oid+b;
+}
+expect {
+    6
+    9
+}
+
+@setup rowid_column
+test expression-index-rowid-column-order-by-column {
+    SELECT rowid+b FROM t ORDER BY rowid+b;
+}
+expect {
+    8
+    105
+}
+
+@setup rowid_column
+test expression-index-rowid-column-group-by {
+    SELECT oid+b, count(*) FROM t GROUP BY oid+b;
+}
+expect {
+    6|1
+    9|1
+}

@@ -34,11 +34,11 @@ expect {
 test role-cannot-read-the-engine-catalog-tables {
     CREATE ROLE gs_catalog_reader;
     SET ROLE gs_catalog_reader;
-    SELECT * FROM pg_catalog.__turso_internal_classes;
+    SELECT * FROM pg_catalog.__turso_internal_authid;
 }
 @sqlstate 42501
 expect error {
-    permission denied for table __turso_internal_classes
+    permission denied for table __turso_internal_authid
 }
 
 @skip-if postgres "PostgreSQL has no __turso_internal_* tables"
@@ -50,13 +50,13 @@ expect {
     gs_catalog_listed
 }
 
-@skip-if postgres "PostgreSQL has no sqlite_sequence table"
-test role-cannot-read-sqlite-sequence {
-    CREATE ROLE gs_sequence_reader;
-    SET ROLE gs_sequence_reader;
-    SELECT * FROM pg_catalog.sqlite_sequence;
+@skip-if postgres "PostgreSQL keeps its oid counter in the control file, not in a sequence"
+test role-cannot-take-an-oid-from-the-oid-counter {
+    CREATE ROLE gs_oid_taker;
+    SET ROLE gs_oid_taker;
+    SELECT nextval('__turso_internal_oids');
 }
 @sqlstate 42501
 expect error {
-    permission denied for table sqlite_sequence
+    permission denied for sequence __turso_internal_oids
 }

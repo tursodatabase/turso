@@ -16,7 +16,6 @@ These features extend Turso beyond SQLite compatibility:
 
 | Feature | Description |
 |---------|-------------|
-| [CREATE TYPE](/docs/sql-reference/statements/create-type) | User-defined types for STRICT tables |
 | [CREATE MATERIALIZED VIEW](/docs/sql-reference/statements/create-materialized-view) | Live materialized views with incremental maintenance |
 | [BEGIN CONCURRENT](/docs/sql-reference/statements/transactions#begin-concurrent) | Optimistic concurrent write transactions (MVCC) |
 | [Vector functions](/docs/sql-reference/functions/vector) | Vector storage, distance calculations, similarity search |
@@ -68,21 +67,27 @@ The PostgreSQL opening functions initialize the relation catalog before returnin
 the database, including for asynchronous server opens. Relations receive stable,
 persisted OIDs when created, and column `attrelid` values identify those relations.
 
-`pg_catalog.pg_description` is a table in the database file. `COMMENT ON`
+`pg_catalog.pg_description` has the 3,675 built-in comments of PostgreSQL 18,
+which come from the running binary and are not stored in the database file,
+and the comments that statements wrote, which are stored in the file. `COMMENT ON`
 stores the comment of a table, view, materialized view, index, sequence, table
-column or schema in it, in the transaction of the statement, and `COMMENT ON
-... IS NULL` deletes it. Dropping the relation, the column or the schema
+column, schema or function, in the transaction of the statement, and `COMMENT ON
+... IS NULL` removes it. `COMMENT ON SCHEMA public` replaces or removes the
+built-in comment of `public`. `COMMENT ON` any other built-in object, such as the
+schema `pg_catalog` or the schema `information_schema`, fails with SQLSTATE
+0A000, so its built-in comment stays. PostgreSQL stores the comment. Dropping the relation, the column,
+the function or the schema
 deletes its comments. `obj_description(oid, 'pg_class')`,
-`obj_description(oid, 'pg_namespace')` and `col_description(table_oid,
-column_number)` read them. `COMMENT ON` any other kind of object, such as a
-type, a function or a constraint, on a column of a view, and on a catalog
+`obj_description(oid, 'pg_namespace')`, `obj_description(oid, 'pg_proc')` and
+`col_description(table_oid, column_number)` read them. `COMMENT ON` any other kind of object, such as a
+type or a constraint, on a column of a view, and on a catalog
 relation such as `pg_class`, fails with SQLSTATE 0A000. So does `COMMENT ON
 INDEX` for the index of a `PRIMARY KEY` or `UNIQUE` constraint, such as
 `t_pkey`. A call of `obj_description` or `col_description` fails with SQLSTATE
 0A000 in a column `DEFAULT`, in a `CHECK` constraint, in an index, and with an
 aggregate or window function in an argument, such as `obj_description(max(oid),
-'pg_class')`; an aggregate inside a subquery in the argument works. Only the owner of a relation or a superuser comments on it,
-and only a superuser comments on a schema. A new database has the default
+'pg_class')`; an aggregate inside a subquery in the argument works. Only the owner of a relation or a function, or a superuser, comments on it,
+and only a superuser comments on a schema. A new database has the built-in
 `standard public schema` comment of `public`, so `pg_dump` does not emit an
 empty `COMMENT ON SCHEMA` statement for it. Every role reads `pg_description`,
 and no statement of a user writes it other than `COMMENT ON`.
@@ -91,6 +96,11 @@ The public schema reports `pg_database_owner` as its owner, with `CREATE` and
 `USAGE` for that role and `USAGE` for `PUBLIC`, matching PostgreSQL's defaults.
 The catalogs and role-name lookup expose this built-in role alongside `turso`.
 This metadata does not implement role management or permission enforcement.
+
+In PostgreSQL mode, a name in double quotes keeps its case, and two names that
+differ only in case are two names. The parser puts an unquoted name in lower
+case, and after that the names of schemas, tables, columns, indexes and
+sequences are compared exactly, so `"Api"` and `api` are two schemas.
 
 PostgreSQL schema catalogs preserve mixed-case table and column names, including
 declared primary-key, unique, and foreign-key constraint names, in dumps.
@@ -103,6 +113,14 @@ as one operation, including its schema elements or cascading drops.
 An error or cancellation before commit rolls back the whole operation.
 Cancellation after commit does not undo the changes.
 
+A schema is a row of `pg_namespace`, and the oid of the row identifies the schema.
+A new database has `public` with oid 2200. `DROP SCHEMA public` drops it like any
+other schema, and `CREATE SCHEMA public` then creates a schema with a new oid, as
+in PostgreSQL. `CREATE SCHEMA` with the name of a built-in schema fails with
+SQLSTATE 42P06. `DROP SCHEMA pg_catalog` and `DROP SCHEMA pg_toast` fail with
+SQLSTATE 2BP01, as in PostgreSQL. `DROP SCHEMA information_schema` fails with
+SQLSTATE 0A000, where PostgreSQL drops the schema.
+
 ## See Also
 
 - [Experimental Features](/docs/sql-reference/experimental-features) for how to enable experimental features
@@ -113,13 +131,17 @@ Cancellation after commit does not undo the changes.
 `SET`, `SET LOCAL`, `set_config`, `SHOW`, and `current_setting` use the same
 built-in parameter validation. `RESET`, `SET ... TO DEFAULT`, and a NULL value
 passed to `set_config` restore the parameter's default. `RESET ALL` and
-`DISCARD ALL` also reset `application_name`, `search_path`, and custom parameters.
+`DISCARD ALL` also reset `application_name`, `check_function_bodies`,
+`search_path`, and custom parameters.
 Session changes inside a transaction roll back with the transaction; local
 changes last until its end. An implicit-transaction `set_config(..., true)`
 returns the validated value without changing the next statement's settings.
 
-`application_name` stores text per connection (default: empty). `search_path`
-and dotted custom parameter names retain their existing transaction behavior.
+`application_name` stores text per connection (default: empty).
+`check_function_bodies` stores a boolean per connection (default: `on`). A
+function in SQL gets the errors of its body also when the setting is off, where
+PostgreSQL accepts the function. `search_path` and dotted custom parameter names
+retain their existing transaction behavior.
 `current_setting(name, true)` returns NULL for unknown parameters.
 
 Other supported parameters describe fixed engine modes. Their effective value
@@ -133,7 +155,7 @@ is returned consistently, including after reset:
 | `standard_conforming_strings` | `on` | PostgreSQL true spellings |
 | `extra_float_digits` | `1` | `2`, `3` (the same shortest-precise output mode) |
 | `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, `transaction_timeout` | `0` | None; timeouts are disabled |
-| `row_security`, `quote_all_identifiers`, `check_function_bodies`, `synchronize_seqscans` | `off` | PostgreSQL false spellings |
+| `row_security`, `quote_all_identifiers`, `synchronize_seqscans` | `off` | PostgreSQL false spellings |
 | `default_tablespace` | Empty string | None |
 | `default_table_access_method` | `heap` | None |
 | `xmloption` | `content` | Case insensitive |
@@ -142,6 +164,5 @@ is returned consistently, including after reset:
 Unsupported values raise an error. In particular, accepting ISO date output
 does not enable other date formats or date input orders; non-ISO date input
 remains unsupported. These settings do not add timeout enforcement, row-level
-security, function-body validation, synchronized scans, or additional diagnostic
-message levels. Previously accepted no-op requests for unsupported modes now
-raise an error rather than reporting that those modes took effect.
+security, synchronized scans, or additional diagnostic message levels.
+Previously accepted no-op requests for unsupported modes now raise an error rather than reporting that those modes took effect.

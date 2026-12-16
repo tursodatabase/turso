@@ -464,7 +464,7 @@ test('persistence-push', async () => {
         await db.push();
         await db.close();
     }
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${crypto.randomUUID()}.db`;
     {
         const db1 = await connect({ path: path, url: process.env.VITE_TURSO_DB_URL });
         await db1.exec(`INSERT INTO q VALUES ('k1', 'v1')`);
@@ -507,7 +507,7 @@ test('persistence-offline', async () => {
         await db.push();
         await db.close();
     }
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${crypto.randomUUID()}.db`;
     {
         const db = await connect({ path: path, url: process.env.VITE_TURSO_DB_URL });
         await db.exec(`INSERT INTO q VALUES ('k1', 'v1')`);
@@ -532,8 +532,8 @@ test('persistence-pull-push', async () => {
         await db.push();
         await db.close();
     }
-    const path1 = `test-${(Math.random() * 10000) | 0}.db`;
-    const path2 = `test-${(Math.random() * 10000) | 0}.db`;
+    const path1 = `test-${crypto.randomUUID()}.db`;
+    const path2 = `test-${crypto.randomUUID()}.db`;
     const db1 = await connect({ path: path1, url: process.env.VITE_TURSO_DB_URL });
     await db1.exec(`INSERT INTO q VALUES ('k1', 'v1')`);
     await db1.exec(`INSERT INTO q VALUES ('k2', 'v2')`);

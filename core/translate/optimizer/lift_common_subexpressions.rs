@@ -3,7 +3,7 @@ use crate::{turso_assert, turso_assert_greater_than};
 
 use crate::{
     translate::{
-        expr::{unwrap_parens, unwrap_parens_owned},
+        expr::{as_comparison, unwrap_parens, unwrap_parens_owned},
         plan::WhereTerm,
     },
     util::exprs_are_equivalent,
@@ -238,19 +238,31 @@ fn sole_indexed_column(
 /// The column can be on either side of `=`.
 /// The value must be a numeric, text, BLOB, or Boolean literal.
 fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
-    let Expr::Binary(lhs, Operator::Equals, rhs) = unwrap_parens(expr).ok()? else {
+    let (lhs, Operator::Equals, rhs) = as_comparison(unwrap_parens(expr).ok()?)? else {
         return None;
     };
 
     let lhs_expr = unwrap_parens(lhs).ok()?;
     let rhs_expr = unwrap_parens(rhs).ok()?;
     match (lhs_expr, rhs_expr) {
-        (column @ Expr::Column { .. }, value) if literal_expr_can_be_copied(value) => {
-            Some((column, rhs))
-        }
-        (value, column @ Expr::Column { .. }) if literal_expr_can_be_copied(value) => {
-            Some((column, lhs))
-        }
+        (
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+            value,
+        ) if literal_expr_can_be_copied(value) => Some((column, rhs)),
+        (
+            value,
+            column @ Expr::Column {
+                database: _database,
+                table: _table,
+                column: _column,
+                is_rowid_alias: _is_rowid_alias,
+            },
+        ) if literal_expr_can_be_copied(value) => Some((column, lhs)),
         _ => None,
     }
 }
@@ -258,6 +270,10 @@ fn column_literal_equality(expr: &Expr) -> Option<(&Expr, &Expr)> {
 fn literal_expr_can_be_copied(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(literal) => literal_can_be_copied(literal),
+        Expr::TypedConst {
+            value: literal,
+            ty: _ty,
+        } => literal_can_be_copied(literal),
         Expr::Unary(UnaryOperator::Negative | UnaryOperator::Positive, value) => {
             matches!(
                 unwrap_parens(value),

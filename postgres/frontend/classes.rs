@@ -1,14 +1,8 @@
-//! The relation catalog: one row per user relation, in the
-//! `__turso_internal_classes` table of the main database.
+//! The relation catalog: stored user rows and binary-defined built-in rows.
 //!
-//! `sqlite_schema` stays the source of truth for storage: type, name, root
-//! page and SQL text. The catalog holds what `sqlite_schema` does not: a
-//! stable `oid` that survives creating and dropping other relations, the
-//! owning role, the privileges `GRANT` gave, and row-level security with
-//! its policies. The columns use
-//! PostgreSQL's `pg_class` names and value conventions, because when
-//! `sqlite_schema` itself moves behind the engine's dialect hooks, this
-//! table becomes `pg_class`, by renaming and adding columns.
+//! `sqlite_schema` describes the engine's storage: type, name, root page
+//! and SQL. A private table stores user relations and hidden fields for
+//! engine names, ownership dependencies and row-level security policies.
 //!
 //! Core knows nothing of this table. [`crate::catalog::PostgresDialect`]
 //! maintains it through the engine's catalog hooks: every statement that
@@ -19,82 +13,119 @@
 //! whenever it loads the schema.
 //!
 //! The PostgreSQL opening functions create these tables before
-//! returning the database. Every relation receives its catalog row when created.
+//! returning the database. Every user relation receives a row when created.
 //!
-//! Oids start at 16384, PostgreSQL's `FirstNormalObjectId`, and are never
-//! reused inside one database, even after the relation is dropped: the
-//! highest oid ever used is kept in `sqlite_sequence` under the catalog's
-//! own name, like an AUTOINCREMENT table's watermark. Row-level security
-//! policies take their oids from the same counter.
+//! Oids start at 16384, PostgreSQL's `FirstNormalObjectId`, and come from
+//! the counter of [`crate::oids`], so the oid of a dropped relation is not
+//! given again. Row-level security policies take their oids from the same
+//! counter.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use turso_core::alloc::TryClone;
 use turso_core::ast;
 use turso_core::namespace::NamespaceId;
-use turso_core::schema::{
-    is_user_relation_name, BTreeTable, RelationKind, Schema, SQLITE_SEQUENCE_TABLE_NAME,
-};
+use turso_core::schema::{is_user_relation_name, BTreeTable, RelationKind, Schema, UniqueSet};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write, to_u32, AccessStatement,
-    Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CmpInsFlags, CollationSeq,
-    Connection, CursorType, DropColumn, InsertFlags, Insn, LimboError, LoadStep, NewOwner, Numeric,
-    OwnerColumn, ProgramBuilder, RegisterOrLiteral, RelationName, SqliteCatalog, Value,
+    AccessStatement, Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CmpInsFlags,
+    CollationSeq, Connection, CreateIndex, CreateTable, DropColumn, Insn, LimboError, LoadStep,
+    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName, SqliteCatalog, Value,
 };
 
 use turso_core::MAIN_DB_ID;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_GRANT_OPERATION,
-    SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_DUPLICATE_TABLE, SQLSTATE_FEATURE_NOT_SUPPORTED,
+    SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_GRANT_OPERATION,
+    SQLSTATE_READ_ONLY_SQL_TRANSACTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
 
 use crate::acl::{Acl, Privileges, PUBLIC_OID};
+use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
+use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
-use crate::error::sqlstate_error;
-use crate::policies::{self, TablePolicies};
+use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
+use crate::function_catalog;
+use crate::indexes::{NewIndex, NewIndexColumn};
+use crate::namespace::acl::emit_grant_schemas;
+pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
+use crate::policies::{self, PolicyDetails, TablePolicies};
 use crate::roles::schema_roles;
 use crate::schema_init::{is_stored_catalog_table, TableInit};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
-use crate::unique_index::emit_unique_index_insert;
 use turso_core::security::policy::RowPolicy;
 
 pub(crate) const CLASSES_TABLE_NAME: &str = "__turso_internal_classes";
 
-pub(crate) const CLASSES_NAME_INDEX_NAME: &str = "__turso_internal_classes_name";
-
-/// PostgreSQL's `FirstNormalObjectId`: the first oid given to a user
-/// relation. Smaller oids belong to built-in catalog objects.
-pub(crate) const FIRST_NORMAL_OBJECT_ID: i64 = 16384;
-
-/// The columns the rest of this module reads and writes. `relownedby` is
-/// the oid of the table whose serial column owns the relation, 0 when no
-/// relation owns it, and `relownedbycolumn` is the name of that column:
-/// what PostgreSQL records in `pg_depend` as an automatic dependency, kept
-/// here until there is a `pg_depend`, NULL when no relation owns it.
-/// `relacl` is the access control list in the text form of PostgreSQL's `aclitem[]`, NULL
-/// until the first `GRANT`, when the owner has every privilege and nobody
-/// else has any. `relrowsecurity` is 1 when the table has row-level
-/// security, 0 otherwise. `relpolicies` holds the table's row-level security
-/// policies in the form [`policies`] describes, NULL when it has none.
-const CREATE_CLASSES_TABLE_SQL: &str = "CREATE TABLE __turso_internal_classes (\
+/// Persistent relation identity, ownership and privileges. Public
+/// pg_class fields that follow from the schema are computed by the virtual table.
+pub(crate) const CREATE_CLASSES_TABLE_SQL: &str = "CREATE TABLE __turso_internal_classes (\
     oid INTEGER PRIMARY KEY, \
     relname TEXT NOT NULL, \
-    relnamespace INTEGER NOT NULL, \
+    relenginenamespace INTEGER NOT NULL, \
     relkind TEXT NOT NULL, \
     relowner INTEGER NOT NULL, \
     relownedby INTEGER NOT NULL, \
-    relacl TEXT, \
-    relrowsecurity INTEGER NOT NULL DEFAULT 0, \
-    relpolicies TEXT, \
-    relownedbycolumn TEXT)";
+    relprivileges TEXT, \
+    relrowsecurity BOOLEAN NOT NULL, \
+    relownedbycolumn TEXT, \
+    relenginename TEXT)";
 
-const CLASS_COLUMN_COUNT: usize = 10;
+const CLASS_COLUMNS: [&str; 10] = [
+    "oid",
+    "relname",
+    "relenginenamespace",
+    "relkind",
+    "relowner",
+    "relownedby",
+    "relprivileges",
+    "relrowsecurity",
+    "relownedbycolumn",
+    "relenginename",
+];
+
+const CLASS_COLUMN_COUNT: usize = CLASS_COLUMNS.len();
+
+const COLUMN_RELNAME: usize = column_position("relname");
+const COLUMN_RELENGINENAMESPACE: usize = column_position("relenginenamespace");
+const COLUMN_RELPRIVILEGES: usize = column_position("relprivileges");
+const COLUMN_RELOWNER: usize = column_position("relowner");
+const COLUMN_RELROWSECURITY: usize = column_position("relrowsecurity");
+const COLUMN_RELOWNEDBY: usize = column_position("relownedby");
+const COLUMN_RELOWNEDBYCOLUMN: usize = column_position("relownedbycolumn");
+const COLUMN_RELENGINENAME: usize = column_position("relenginename");
+
+const fn column_position(name: &str) -> usize {
+    let mut position = 0;
+    while position < CLASS_COLUMNS.len() {
+        if same_text(CLASS_COLUMNS[position], name) {
+            return position;
+        }
+        position += 1;
+    }
+    panic!("not a column of the classes table");
+}
+
+const fn same_text(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
 
 const CREATE_CLASSES_NAME_INDEX_SQL: &str = "CREATE UNIQUE INDEX __turso_internal_classes_name \
-     ON __turso_internal_classes (relnamespace, relname)";
+     ON __turso_internal_classes (relenginenamespace, relname)";
 
 /// Fails for a database that has relations and no class table, as an
 /// earlier version of tursopg made it.
@@ -104,34 +135,19 @@ pub(crate) fn refuse_relations_without_class_table(schema: &Schema) -> turso_cor
         .is_none()
         && !schema.user_relations().is_empty()
     {
-        return Err(LimboError::ParseError(
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
             "the database has relations but no relation catalog, as an earlier version of tursopg \
-             made it; this version does not open it"
-                .to_string(),
+             made it; this version does not open it",
+            None,
         ));
     }
     Ok(())
 }
 
-/// A database that the SQLite frontend made can have this table already.
-const CREATE_SEQUENCE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq)";
-
-/// Stores the highest oid ever used. No oid is used yet, so it is the one
-/// before [`FIRST_NORMAL_OBJECT_ID`].
-const INSERT_HIGHEST_OID_SQL: &str =
-    "INSERT INTO sqlite_sequence (name, seq) VALUES ('__turso_internal_classes', 16383)";
-
-// The statement above spells the oid so that it can be a constant.
-const _: () = assert!(FIRST_NORMAL_OBJECT_ID - 1 == 16383);
-
 pub(crate) const TABLE_INIT: TableInit = TableInit {
     table: CLASSES_TABLE_NAME,
-    statements: &[
-        CREATE_CLASSES_TABLE_SQL,
-        CREATE_CLASSES_NAME_INDEX_SQL,
-        CREATE_SEQUENCE_TABLE_SQL,
-        INSERT_HIGHEST_OID_SQL,
-    ],
+    statements: &[CREATE_CLASSES_TABLE_SQL, CREATE_CLASSES_NAME_INDEX_SQL],
 };
 
 /// PostgreSQL's `pg_class.relkind` letter for `kind`.
@@ -174,6 +190,12 @@ pub(crate) struct RelationClass {
     /// The name of the column that owns this sequence, None when no relation
     /// owns it.
     pub(crate) relownedbycolumn: Option<String>,
+    /// The name the engine's schema gives the relation, None for the primary
+    /// key index of a rowid table, which the schema does not have.
+    pub(crate) engine_name: Option<String>,
+    /// The oid of the table of an index, 0 for any other relation. It is
+    /// `indrelid` of the row of the index in `pg_index`.
+    pub(crate) relindrelid: i64,
     /// The privileges `GRANT` gave, None before the first `GRANT`.
     pub(crate) relacl: Option<Acl>,
     /// Whether the table has row-level security.
@@ -186,7 +208,7 @@ impl RelationClass {
     fn is_owned_by_column(&self, column: &str) -> bool {
         self.relownedbycolumn
             .as_deref()
-            .is_some_and(|owner| owner.eq_ignore_ascii_case(column))
+            .is_some_and(|owner| owner == column)
     }
 }
 
@@ -195,40 +217,164 @@ impl RelationClass {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClassCatalog {
     by_oid: BTreeMap<i64, RelationClass>,
-    oids_by_name: HashMap<(NamespaceId, String), i64>,
+    oids_by_engine_name: HashMap<(NamespaceId, String), i64>,
+    oids_by_relname: HashMap<(NamespaceId, String), i64>,
+    index_oids_by_table: HashMap<i64, BTreeSet<i64>>,
 }
 
 impl ClassCatalog {
-    /// Returns the catalog of the rows read from the classes table for
-    /// `schema`, after checking that every user relation of `schema` has a
-    /// row.
-    pub(crate) fn build(schema: &Schema, rows: &[Vec<Value>]) -> turso_core::Result<Self> {
-        let catalog = Self::new(rows)?;
-        for (namespace, name, _) in schema.user_relations() {
-            if is_stored_catalog_table(namespace, &name) {
-                continue;
-            }
-            if catalog.get_by_name(namespace, &name).is_none() {
+    /// Completes a catalog that has the rows of the classes table, and the
+    /// table of each index from `pg_index`: checks that every user relation
+    /// of `schema` has a row and that every row agrees with `schema`, and
+    /// adds the built-in catalogs.
+    pub(crate) fn complete(self, schema: &Schema) -> turso_core::Result<Self> {
+        let mut catalog = self;
+        let relations = RelationSchemas::new(schema);
+        for (namespace, name) in relations.kinds.keys() {
+            if catalog.get_by_name(*namespace, name).is_none() {
                 return Err(LimboError::Corrupt(format!(
                     "relation \"{name}\" of namespace {} has no row in {CLASSES_TABLE_NAME}",
                     namespace.as_u32()
                 )));
             }
         }
+        for class in catalog.classes() {
+            catalog.relation_metadata(schema, &relations, class)?;
+        }
+        // The file stores only user relations. Built-in identities belong to the binary.
+        for &(oid, name, kind, _) in crate::catalog::BUILTIN_CATALOGS {
+            catalog.add(RelationClass {
+                oid,
+                relname: name.to_string(),
+                relnamespace: NamespaceId::ROOT,
+                relkind: kind,
+                relowner: RoleId::SUPERUSER,
+                relownedby: 0,
+                relownedbycolumn: None,
+                engine_name: Some(name.to_string()),
+                relindrelid: 0,
+                relacl: None,
+                relrowsecurity: false,
+                relpolicies: TablePolicies::default(),
+            });
+        }
         Ok(catalog)
     }
 
-    /// Returns a catalog of the rows read from the classes table. Each row is
-    /// `(oid, relname, relnamespace, relkind, relowner, relownedby, relacl,
-    /// relrowsecurity, relpolicies, relownedbycolumn)`.
-    fn new(rows: &[Vec<Value>]) -> turso_core::Result<Self> {
+    /// Checks stored identities against the schema and derives relation metadata.
+    /// Stored rows are input from disk, so an invalid identity is corruption.
+    fn relation_metadata(
+        &self,
+        schema: &Schema,
+        relations: &RelationSchemas,
+        class: &RelationClass,
+    ) -> turso_core::Result<(usize, bool, usize)> {
+        let invalid = || {
+            LimboError::Corrupt(format!(
+                "stored class row for \"{}\" has no matching relation",
+                class.relname
+            ))
+        };
+        if class.oid < FIRST_NORMAL_OBJECT_ID {
+            return Err(invalid());
+        }
+        let (natts, has_index, checks) = {
+            if let Some(name) = &class.engine_name {
+                if relations.kinds.get(&(class.relnamespace, name.clone())) != Some(&class.relkind)
+                {
+                    return Err(invalid());
+                }
+            } else if class.relkind != RelationKind::Index {
+                return Err(invalid());
+            }
+            match class.relkind {
+                RelationKind::Table | RelationKind::MaterializedView => {
+                    let table = schema
+                        .get_btree_table(class.relnamespace, &class.relname)
+                        .ok_or_else(invalid)?;
+                    let rowid_indexes = self
+                        .indexes_of(class.oid)
+                        .filter(|index| index.engine_name.is_none())
+                        .count();
+                    if rowid_indexes != usize::from(table.get_rowid_alias_column().is_some()) {
+                        return Err(invalid());
+                    }
+                    (
+                        table.columns().len(),
+                        rowid_indexes != 0
+                            || schema
+                                .get_indices(class.relnamespace, &class.relname)
+                                .next()
+                                .is_some(),
+                        table.check_constraints.len(),
+                    )
+                }
+                RelationKind::View => {
+                    let view = schema
+                        .get_view(class.relnamespace, &class.relname)
+                        .ok_or_else(invalid)?;
+                    (view.columns.len(), false, 0)
+                }
+                RelationKind::Sequence => (3, false, 0),
+                RelationKind::Index => {
+                    let table_class = self.get_by_oid(class.relindrelid).ok_or_else(invalid)?;
+                    if table_class.relnamespace != class.relnamespace
+                        || table_class.relowner != class.relowner
+                        || !matches!(
+                            table_class.relkind,
+                            RelationKind::Table | RelationKind::MaterializedView
+                        )
+                    {
+                        return Err(invalid());
+                    }
+                    let table = schema
+                        .get_btree_table(class.relnamespace, &table_class.relname)
+                        .ok_or_else(invalid)?;
+                    let count = if let Some(name) = &class.engine_name {
+                        let (table_name, count) = relations
+                            .index_columns
+                            .get(&(class.relnamespace, name.clone()))
+                            .ok_or_else(invalid)?;
+                        if table_name.as_str() != table.name.key() {
+                            return Err(invalid());
+                        }
+                        *count
+                    } else {
+                        if table.get_rowid_alias_column().is_none()
+                            || self
+                                .indexes_of(table_class.oid)
+                                .filter(|index| index.engine_name.is_none())
+                                .count()
+                                != 1
+                        {
+                            return Err(invalid());
+                        }
+                        1
+                    };
+                    (count, false, 0)
+                }
+            }
+        };
+        Ok((natts, has_index, checks))
+    }
+
+    /// Returns a catalog of the rows read from the classes table. An index
+    /// has no table until [`Self::set_index_tables`] gives it one, and
+    /// [`Self::complete`] checks the rows.
+    pub(crate) fn from_rows(rows: &[Vec<Value>]) -> turso_core::Result<Self> {
         let mut catalog = Self::default();
         for row in rows {
+            if row.len() != CLASS_COLUMN_COUNT {
+                return Err(corrupt_row(row));
+            }
             let class = class_from_row(row)?;
+            let engine_name_is_taken = class
+                .engine_name
+                .as_ref()
+                .is_some_and(|name| catalog.get_by_name(class.relnamespace, name).is_some());
             if catalog.by_oid.contains_key(&class.oid)
-                || catalog
-                    .get_by_name(class.relnamespace, &class.relname)
-                    .is_some()
+                || catalog.name_is_taken(class.relnamespace, &class.relname)
+                || engine_name_is_taken
             {
                 return Err(LimboError::Corrupt(format!(
                     "{CLASSES_TABLE_NAME} has a duplicate relation: {class:?}"
@@ -237,6 +383,89 @@ impl ClassCatalog {
             catalog.add(class);
         }
         Ok(catalog)
+    }
+
+    /// Public pg_class rows from persistent identities and this schema snapshot.
+    pub(crate) fn rows(&self, schema: &Schema) -> Vec<Vec<Value>> {
+        let relations = RelationSchemas::new(schema);
+        self.classes()
+            // CTAS allocates its identity before running the source query, but
+            // publishes its schema entry afterwards. Like PostgreSQL, that
+            // query must not see the relation it is still creating. File rows
+            // have already been checked by build; only live DDL has this state.
+            .filter(|class| {
+                class.oid < FIRST_NORMAL_OBJECT_ID
+                    || class.engine_name.as_ref().is_none_or(|name| {
+                        relations.kinds.get(&(class.relnamespace, name.clone()))
+                            == Some(&class.relkind)
+                    })
+            })
+            .map(|class| {
+                let (natts, has_index, checks, shared) = if class.oid < FIRST_NORMAL_OBJECT_ID {
+                    let &(_, name, _, shared) = crate::catalog::BUILTIN_CATALOGS
+                        .iter()
+                        .find(|&&(oid, _, _, _)| oid == class.oid)
+                        .expect("built-in identity");
+                    (
+                        crate::catalog::builtin_catalog_columns(schema, name).len(),
+                        // FIXME(pg-catalog): Catalog indexes are not implemented.
+                        // Derive this flag from their identities when they are.
+                        false,
+                        0,
+                        shared,
+                    )
+                } else {
+                    let (natts, has_index, checks) = self
+                        .relation_metadata(schema, &relations, class)
+                        .expect("loaded relation identities agree with the schema");
+                    (natts, has_index, checks, false)
+                };
+                public_class_row(schema, class, natts, has_index, checks, shared)
+            })
+            .collect()
+    }
+
+    /// Gives each index its table from `rows`, the rows that
+    /// [`crate::indexes::schema_state_query`] read.
+    pub(crate) fn set_index_tables(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
+        for row in rows {
+            let (index_oid, table_oid) = crate::indexes::index_and_table(row)?;
+            let index = self
+                .remove_by_oid(index_oid)
+                .filter(|class| class.relkind == RelationKind::Index && class.relindrelid == 0)
+                .ok_or_else(|| {
+                    LimboError::Corrupt(format!(
+                        "pg_index has a row for {index_oid}, which is not an index or has two rows"
+                    ))
+                })?;
+            self.add(RelationClass {
+                relindrelid: table_oid,
+                ..index
+            });
+        }
+        Ok(())
+    }
+
+    /// Gives the tables their policies from `rows`, the rows that
+    /// [`policies::schema_state_query`] read.
+    pub(crate) fn set_policies(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
+        for row in rows {
+            let (table_oid, details, policy) = policies::policy_from_row(row)?;
+            let table = self.by_oid.get_mut(&table_oid).ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "policy \"{}\" is on the relation {table_oid}, which has no class row",
+                    policy.name
+                ))
+            })?;
+            if table.relpolicies.oid_of(&policy.name).is_some() {
+                return Err(LimboError::Corrupt(format!(
+                    "table \"{}\" has two policies named \"{}\"",
+                    table.relname, policy.name
+                )));
+            }
+            table.relpolicies.push(details, policy);
+        }
+        Ok(())
     }
 
     /// The class rows, ordered by oid.
@@ -248,10 +477,39 @@ impl ClassCatalog {
         self.by_oid.get(&oid)
     }
 
+    /// The row of the relation that the engine's schema calls `name`.
     pub(crate) fn get_by_name(&self, namespace: NamespaceId, name: &str) -> Option<&RelationClass> {
-        self.oids_by_name
+        self.oids_by_engine_name
             .get(&(namespace, name.to_string()))
             .and_then(|oid| self.by_oid.get(oid))
+    }
+
+    /// The row of the relation of `namespace` that has the PostgreSQL name
+    /// `name`.
+    pub(crate) fn get_by_relname(
+        &self,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Option<&RelationClass> {
+        self.oids_by_relname
+            .get(&(namespace, name.to_string()))
+            .and_then(|oid| self.by_oid.get(oid))
+    }
+
+    /// Whether a relation of `namespace` has the PostgreSQL name `name`.
+    pub(crate) fn name_is_taken(&self, namespace: NamespaceId, name: &str) -> bool {
+        self.oids_by_relname
+            .contains_key(&(namespace, name.to_string()))
+    }
+
+    /// The rows of the indexes of the table with oid `table_oid`, ordered by
+    /// oid.
+    pub(crate) fn indexes_of(&self, table_oid: i64) -> impl Iterator<Item = &RelationClass> {
+        self.index_oids_by_table
+            .get(&table_oid)
+            .into_iter()
+            .flatten()
+            .map(|oid| self.by_oid.get(oid).expect("indexed class exists"))
     }
 
     /// The relations the table with oid `table_oid` owns: the sequences of
@@ -267,8 +525,10 @@ impl ClassCatalog {
         namespace: NamespaceId,
         name: &str,
     ) -> Option<&mut RelationClass> {
-        let oid = self.oids_by_name.get(&(namespace, name.to_string()))?;
-        Some(self.by_oid.get_mut(oid).expect("both maps hold the row"))
+        let oid = self
+            .oids_by_engine_name
+            .get(&(namespace, name.to_string()))?;
+        Some(self.by_oid.get_mut(oid).expect("all maps hold the row"))
     }
 
     fn add(&mut self, class: RelationClass) {
@@ -278,28 +538,182 @@ impl ClassCatalog {
             class.oid
         );
         let previous = self
-            .oids_by_name
+            .oids_by_relname
             .insert((class.relnamespace, class.relname.clone()), class.oid);
         assert!(
             previous.is_none(),
             "relation {} already has a class row",
             class.relname
         );
+        if let Some(engine_name) = &class.engine_name {
+            let previous = self
+                .oids_by_engine_name
+                .insert((class.relnamespace, engine_name.clone()), class.oid);
+            assert!(
+                previous.is_none(),
+                "relation {engine_name} already has a class row"
+            );
+        }
+        if class.relkind == RelationKind::Index {
+            assert!(self
+                .index_oids_by_table
+                .entry(class.relindrelid)
+                .or_default()
+                .insert(class.oid));
+        }
         self.by_oid.insert(class.oid, class);
     }
 
-    fn remove(&mut self, namespace: NamespaceId, name: &str) -> Option<RelationClass> {
-        let oid = self.oids_by_name.remove(&(namespace, name.to_string()))?;
-        self.by_oid.remove(&oid)
+    fn remove(&mut self, namespace: NamespaceId, engine_name: &str) -> Option<RelationClass> {
+        let oid = self
+            .oids_by_engine_name
+            .get(&(namespace, engine_name.to_string()))
+            .copied()?;
+        self.remove_by_oid(oid)
+    }
+
+    fn remove_by_oid(&mut self, oid: i64) -> Option<RelationClass> {
+        let class = self.by_oid.remove(&oid)?;
+        if class.relkind == RelationKind::Index {
+            let indexes = self
+                .index_oids_by_table
+                .get_mut(&class.relindrelid)
+                .expect("index has a table entry");
+            assert!(indexes.remove(&oid));
+            if indexes.is_empty() {
+                self.index_oids_by_table.remove(&class.relindrelid);
+            }
+        }
+        self.oids_by_relname
+            .remove(&(class.relnamespace, class.relname.clone()));
+        if let Some(engine_name) = &class.engine_name {
+            self.oids_by_engine_name
+                .remove(&(class.relnamespace, engine_name.clone()));
+        }
+        Some(class)
     }
 }
 
-fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
-    let [oid, relname, relnamespace, relkind, relowner, relownedby, relacl, relrowsecurity, relpolicies, relownedbycolumn] =
-        row
-    else {
-        return Err(corrupt_row(row));
+/// Schema lookups built once per load or scan, rather than searching every
+/// relation and every index for each catalog row. The stored tables of the
+/// catalog tables and their indexes are the frontend's, not the user's, so
+/// they are not among the relations.
+struct RelationSchemas {
+    kinds: HashMap<(NamespaceId, String), RelationKind>,
+    index_columns: HashMap<(NamespaceId, String), (String, usize)>,
+}
+
+impl RelationSchemas {
+    fn new(schema: &Schema) -> Self {
+        let index_columns: HashMap<(NamespaceId, String), (String, usize)> = schema
+            .namespace_ids()
+            .flat_map(|ns| {
+                schema
+                    .indexes(ns)
+                    .filter(move |index| !is_stored_catalog_table(ns, &index.table_name))
+                    .map(move |index| {
+                        (
+                            (ns, index.name.key()),
+                            (index.table_name.clone(), index.columns.len()),
+                        )
+                    })
+            })
+            .collect();
+        let kinds = schema
+            .user_relations()
+            .into_iter()
+            .filter(|(ns, name, kind)| match kind {
+                RelationKind::Index => index_columns.contains_key(&(*ns, name.clone())),
+                _ => !is_stored_catalog_table(*ns, name),
+            })
+            .map(|(ns, name, kind)| ((ns, name), kind))
+            .collect();
+        Self {
+            kinds,
+            index_columns,
+        }
+    }
+}
+
+/// The public columns, in PostgreSQL order. Schema metadata and ACL names are
+/// derived from the same snapshot as the relation's persistent identity.
+fn public_class_row(
+    schema: &Schema,
+    class: &RelationClass,
+    natts: usize,
+    has_index: bool,
+    checks: usize,
+    shared: bool,
+) -> Vec<Value> {
+    // Views have no storage and use PostgreSQL's unknown row estimate (-1).
+    // FIXME(pg-statistics): Stored relations use PostgreSQL's initial estimates.
+    // Collected planner statistics should replace the estimates for stored relations.
+    let (access_method, replica_identity, relpages, reltuples) = match class.relkind {
+        RelationKind::Table | RelationKind::MaterializedView => (2, "d", 0, -1.0),
+        RelationKind::Index => (403, "d", 1, 0.0),
+        RelationKind::Sequence => (0, "n", 1, 1.0),
+        RelationKind::View => (0, "n", 0, -1.0),
     };
+    let acl = class.relacl.as_ref().map_or(Value::Null, |acl| {
+        Value::build_text(acl.display_text(&|oid| {
+            crate::catalog::role_name_by_oid(schema_roles(schema), oid)
+                .unwrap_or_else(|| oid.to_string())
+        }))
+    });
+    vec![
+        Value::from_i64(class.oid),               // oid
+        Value::build_text(class.relname.clone()), // relname
+        Value::from_i64(crate::namespace::namespace_oid(class.relnamespace)),
+        Value::from_i64(0), // reltype
+        Value::from_i64(0), // reloftype
+        Value::from_i64(role_oid(class.relowner)),
+        Value::from_i64(access_method), // relam
+        Value::from_i64(0),             // relfilenode
+        Value::from_i64(0),             // reltablespace
+        Value::from_i64(relpages),
+        Value::from_f64(reltuples),
+        Value::from_i64(0), // relallvisible
+        Value::from_i64(0), // relallfrozen
+        Value::from_i64(0), // reltoastrelid
+        Value::from_i64(i64::from(has_index)),
+        Value::from_i64(i64::from(shared)),
+        Value::build_text("p"), // relpersistence
+        Value::build_text(relkind_letter(class.relkind)),
+        Value::from_i64(natts as i64),
+        Value::from_i64(checks as i64),
+        // FIXME(pg-rewrite): Views have an INSTEAD SELECT _RETURN rule in
+        // PostgreSQL. A stored rule catalog should supply relhasrules.
+        Value::from_i64(i64::from(class.relkind == RelationKind::View)),
+        Value::from_i64(0), // relhastriggers
+        Value::from_i64(0), // relhassubclass
+        Value::from_i64(i64::from(class.relrowsecurity)),
+        Value::from_i64(0), // relforcerowsecurity
+        Value::from_i64(1), // relispopulated
+        Value::build_text(replica_identity),
+        Value::from_i64(0), // relispartition
+        Value::from_i64(0), // relrewrite
+        Value::from_i64(0), // relfrozenxid
+        Value::from_i64(0), // relminmxid
+        acl,
+        Value::Null, // reloptions
+        Value::Null, // relpartbound
+    ]
+}
+
+fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
+    if row.len() != CLASS_COLUMN_COUNT {
+        return Err(corrupt_row(row));
+    }
+    let oid = &row[column_position("oid")];
+    let relname = &row[column_position("relname")];
+    let relnamespace = &row[column_position("relenginenamespace")];
+    let relkind = &row[column_position("relkind")];
+    let relowner = &row[column_position("relowner")];
+    let relownedby = &row[column_position("relownedby")];
+    let relacl = &row[column_position("relprivileges")];
+    let relrowsecurity = &row[column_position("relrowsecurity")];
+    let relownedbycolumn = &row[column_position("relownedbycolumn")];
+    let relenginename = &row[column_position("relenginename")];
     match (
         oid,
         relname,
@@ -317,7 +731,7 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
             Value::Numeric(Numeric::Integer(relowner)),
             Value::Numeric(Numeric::Integer(relownedby)),
             Value::Numeric(Numeric::Integer(relrowsecurity @ (0 | 1))),
-        ) if *oid >= FIRST_NORMAL_OBJECT_ID
+        ) if *oid > 0
             && u32::try_from(*relnamespace).is_ok()
             && *relowner >= 0
             && *relownedby >= 0 =>
@@ -332,29 +746,37 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
                 }
                 _ => return Err(corrupt_row(row)),
             };
-            let relpolicies = match relpolicies {
-                Value::Null => TablePolicies::default(),
-                Value::Text(text) => {
-                    policies::parse(text.as_str()).ok_or_else(|| corrupt_row(row))?
-                }
-                _ => return Err(corrupt_row(row)),
-            };
             let relownedbycolumn = match relownedbycolumn {
                 Value::Null => None,
                 Value::Text(text) if *relownedby != 0 => Some(text.as_str().to_string()),
                 _ => return Err(corrupt_row(row)),
             };
+            let engine_name = match relenginename {
+                Value::Null => None,
+                Value::Text(text) => Some(text.as_str().to_string()),
+                _ => return Err(corrupt_row(row)),
+            };
             Ok(RelationClass {
                 oid: *oid,
                 relname: relname.as_str().to_string(),
-                relnamespace: NamespaceId::new(*relnamespace as u32),
+                engine_name,
+                // The rows of pg_index have the table of each index.
+                relindrelid: 0,
+                relnamespace: if *oid < FIRST_NORMAL_OBJECT_ID {
+                    NamespaceId::ROOT
+                } else {
+                    NamespaceId::new(*relnamespace as u32)
+                },
                 relkind,
-                relowner: RoleId::from_stored(*relowner),
+                relowner: crate::catalog::role_id_from_oid(*relowner)
+                    .filter(|id| *id != RoleId::PUBLIC)
+                    .ok_or_else(|| corrupt_row(row))?,
                 relownedby: *relownedby,
                 relownedbycolumn,
                 relacl,
                 relrowsecurity: *relrowsecurity == 1,
-                relpolicies,
+                // The rows of pg_policy have the policies.
+                relpolicies: TablePolicies::default(),
             })
         }
         _ => Err(corrupt_row(row)),
@@ -373,12 +795,23 @@ pub(crate) fn class_catalog(schema: &Schema) -> Option<&ClassCatalog> {
 
 /// The query that reads the relation catalog for the frontend's schema
 /// state, or None when the database has no classes table.
-pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
-    schema.get_btree_table(NamespaceId::ROOT, CLASSES_TABLE_NAME)?;
-    Some(format!(
-        "SELECT oid, relname, relnamespace, relkind, relowner, relownedby, relacl, \
-         relrowsecurity, relpolicies, relownedbycolumn FROM {CLASSES_TABLE_NAME}"
-    ))
+pub(crate) fn schema_state_query(schema: &Schema) -> turso_core::Result<Option<String>> {
+    let Some(table) = schema.get_btree_table(NamespaceId::ROOT, CLASSES_TABLE_NAME) else {
+        return Ok(None);
+    };
+    if table.columns().len() != CLASS_COLUMN_COUNT
+        || table
+            .columns()
+            .iter()
+            .zip(CLASS_COLUMNS)
+            .any(|(column, name)| column.name != name)
+    {
+        return Err(not_supported("the database has a relation catalog from an earlier version of tursopg; this version does not open it"));
+    }
+    Ok(Some(format!(
+        "SELECT {} FROM {CLASSES_TABLE_NAME}",
+        CLASS_COLUMNS.join(", ")
+    )))
 }
 
 /// [`turso_core::Dialect::relation_owner`] for the PostgreSQL frontend.
@@ -421,9 +854,8 @@ pub(crate) fn owned_sequences(
 /// inherits. A relation without a list has the default one, which gives the
 /// owner every privilege and no one else any. As in PostgreSQL, an owner
 /// that revoked a privilege from itself no longer has it. A table without a
-/// class row is one of the engine's own, such as `__turso_internal_authid` or
-/// `sqlite_sequence`, and only a superuser uses it, because nothing says who
-/// else may.
+/// class row is one of the engine's own, such as `__turso_internal_authid`,
+/// and only a superuser uses it, because nothing says who else may.
 pub(crate) fn role_has_privilege(
     schema: &Schema,
     namespace: NamespaceId,
@@ -445,15 +877,6 @@ pub(crate) fn role_has_privilege(
     };
     let wanted = Privileges::named_on(class.relkind, &[privilege]);
     !wanted.is_empty() && acl.grants(&roles.oids_of_roles_used_by(role), wanted)
-}
-
-/// The access control list of relation `name` of `namespace`, or None when
-/// no `GRANT` has touched it.
-pub(crate) fn relation_acl(schema: &Schema, namespace: NamespaceId, name: &str) -> Option<Acl> {
-    class_catalog(schema)?
-        .get_by_name(namespace, name)?
-        .relacl
-        .clone()
 }
 
 /// [`turso_core::Dialect::table_rls_enabled`] for the PostgreSQL frontend:
@@ -491,58 +914,85 @@ impl Catalog for PostgresCatalog {
         ctx: &CmdContext<'_>,
         cmd: &CatalogCmd<'_>,
     ) -> turso_core::Result<()> {
+        // FIXME: These commands return before the catalog of SQLite sees
+        // them. A schema has no row in `sqlite_schema`, and the catalog of
+        // SQLite stores no namespaces and no functions, so it refuses these
+        // commands with an error. Every other command goes to it first, for
+        // its `sqlite_schema` rows, and gets its class rows below. A catalog
+        // that says for each command whether the catalog of SQLite has a
+        // part in it would replace this early return.
+        match cmd {
+            CatalogCmd::CreateSchema(schema) => {
+                return crate::namespace::emit_create_schema(program, ctx, schema)
+            }
+            CatalogCmd::DropSchema(schema) => {
+                // The frontend dropped the schema's other objects with
+                // statements of their own before this one.
+                function_catalog::emit_drop_schema_functions(program, ctx, schema.id)?;
+                return crate::namespace::emit_drop_schema(program, ctx, schema);
+            }
+            CatalogCmd::CreateFunction(create) => {
+                return function_catalog::emit_create_function(program, ctx, create)
+            }
+            CatalogCmd::DropFunction(drop) => {
+                return function_catalog::emit_drop_function(program, ctx, drop)
+            }
+            _ => {}
+        }
         SqliteCatalog.emit(program, ctx, cmd)?;
         match cmd {
             CatalogCmd::CreateTable(table) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
-                    rows.new_relation(
-                        program,
-                        table.namespace,
-                        table.name,
-                        RelationKind::Table,
-                        None,
-                    )?;
-                    for index in table.automatic_indexes {
-                        rows.new_relation(
-                            program,
-                            table.namespace,
-                            &index.name,
-                            RelationKind::Index,
-                            Some(table.name),
-                        )?;
-                    }
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    emit_new_table_rows(program, &rows, table)?;
                 }
             }
             CatalogCmd::CreateIndex(index) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    let table_oid = rows.oid_of(index.namespace, index.table);
                     rows.new_relation(
                         program,
-                        index.namespace,
-                        index.name,
-                        RelationKind::Index,
-                        Some(index.table),
+                        NewRelation {
+                            namespace: index.namespace,
+                            name: index.written_name.as_str(),
+                            engine_name: Some(index.name),
+                            kind: NewRelationKind::Index {
+                                table: index.table,
+                                indexed_table: IndexedTable::Oid(table_oid),
+                                row: new_index_of_statement(index),
+                            },
+                        },
                     )?;
                 }
             }
             CatalogCmd::DropIndex(index) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-                    rows.dropped_relation(program, index.namespace, index.name);
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    rows.dropped_relation(program, index.namespace, index.name)?;
                 }
             }
             CatalogCmd::CreateSequence(sequence) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
-                    rows.new_relation(
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    let oid_reg = rows.new_relation(
                         program,
-                        sequence.namespace,
-                        sequence.name,
-                        RelationKind::Sequence,
-                        None,
+                        NewRelation::of_relation(
+                            sequence.namespace,
+                            sequence.name,
+                            NewRelationKind::Sequence,
+                        ),
                     )?;
+                    if let Some(oid_reg) = oid_reg {
+                        crate::sequence_rows::emit_insert_sequence_row(
+                            program,
+                            ctx.schema,
+                            oid_reg,
+                            sequence.sequence,
+                            sequence.data_type,
+                        )?;
+                    }
                 }
             }
             CatalogCmd::DropSequence(sequence) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-                    rows.dropped_relation(program, sequence.namespace, sequence.name);
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    rows.dropped_relation(program, sequence.namespace, sequence.name)?;
                 }
             }
             CatalogCmd::DropTable(table) => {
@@ -552,38 +1002,48 @@ impl Catalog for PostgresCatalog {
                 }
                 // The class rows that go away with the table: its own and
                 // those of its indexes.
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-                    rows.dropped_relation(program, table.namespace, table.name);
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    let table_oid = rows.oid_of(table.namespace, table.name);
+                    rows.dropped_relation(program, table.namespace, table.name)?;
                     for index in table.indexes {
-                        rows.dropped_relation(program, table.namespace, index);
+                        rows.dropped_relation(program, table.namespace, index)?;
                     }
+                    rows.dropped_rowid_primary_key_index(program, table_oid)?;
                 }
             }
             CatalogCmd::CreateView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.new_relation(
                         program,
-                        view.namespace,
-                        view.name,
-                        RelationKind::View,
-                        None,
+                        NewRelation {
+                            name: view.written_name.as_str(),
+                            ..NewRelation::of_relation(
+                                view.namespace,
+                                view.name,
+                                NewRelationKind::View,
+                            )
+                        },
                     )?;
                 }
             }
             CatalogCmd::CreateMaterializedView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, true)? {
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.new_relation(
                         program,
-                        view.namespace,
-                        view.name,
-                        RelationKind::MaterializedView,
-                        None,
+                        NewRelation {
+                            name: view.written_name.as_str(),
+                            ..NewRelation::of_relation(
+                                view.namespace,
+                                view.name,
+                                NewRelationKind::MaterializedView,
+                            )
+                        },
                     )?;
                 }
             }
             CatalogCmd::DropView(view) => {
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-                    rows.dropped_relation(program, view.namespace, view.name);
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    rows.dropped_relation(program, view.namespace, view.name)?;
                 }
             }
             CatalogCmd::RenameTable(table) => {
@@ -592,10 +1052,15 @@ impl Catalog for PostgresCatalog {
                     return Ok(());
                 }
                 // The automatic indexes get their new names with the table.
-                if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
-                    rows.renamed_relation(program, table.namespace, table.old_name, table.new_name);
+                if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    rows.renamed_relation(
+                        program,
+                        table.namespace,
+                        table.old_name,
+                        table.written_new_name,
+                    )?;
                     for (old_name, new_name) in table.renamed_automatic_indexes() {
-                        rows.renamed_relation(program, table.namespace, old_name, &new_name);
+                        rows.renamed_engine_name(program, table.namespace, old_name, &new_name);
                     }
                 }
             }
@@ -610,6 +1075,15 @@ impl Catalog for PostgresCatalog {
                 )?;
             }
             CatalogCmd::AlterColumn(column) => {
+                if writes_class_rows(ctx)? {
+                    crate::attrdefs::assert_default_is_not_altered(
+                        ctx.schema,
+                        column.namespace,
+                        column.table,
+                        column.old_name,
+                        column.definition,
+                    );
+                }
                 rename_owner_column(
                     program,
                     ctx,
@@ -619,21 +1093,111 @@ impl Catalog for PostgresCatalog {
                     column.definition.col_name.as_str(),
                 )?;
             }
-            // A new column owns no sequence, so no class row changes.
-            CatalogCmd::AddColumn(_) => {}
+            // PostgreSQL names the index of a UNIQUE constraint after the
+            // constraint. A foreign key and a CHECK have no class row.
+            CatalogCmd::AddConstraint(constraint) => {
+                let name = constraint
+                    .constraint_name
+                    .expect("the PostgreSQL translator names each constraint that it adds");
+                if let Some(index) = constraint.automatic_index {
+                    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                        let table_oid = rows.oid_of(constraint.namespace, constraint.name);
+                        let set = constraint
+                            .unique_set
+                            .expect("a new UNIQUE constraint with an index has its set");
+                        rows.new_relation(
+                            program,
+                            NewRelation {
+                                namespace: constraint.namespace,
+                                name,
+                                engine_name: Some(&index.name),
+                                kind: NewRelationKind::Index {
+                                    table: constraint.name,
+                                    indexed_table: IndexedTable::Oid(table_oid),
+                                    row: new_index_of_unique_set(constraint.table, set),
+                                },
+                            },
+                        )?;
+                    }
+                }
+                // As in PostgreSQL, this check comes after the check of the
+                // index name.
+                refuse_constraint_name_of_table(ctx, constraint.namespace, constraint.table, name)?;
+            }
+            // Column metadata is derived from the schema by the virtual
+            // catalog. A default of the new column gets its row in
+            // pg_attrdef.
+            CatalogCmd::AddColumn(column) => {
+                if ctx.database_id == MAIN_DB_ID {
+                    refuse_changed_view_width(
+                        ctx.schema,
+                        column.namespace,
+                        column.name,
+                        column.table,
+                    )?;
+                }
+                // An engine table has no class row and no defaults.
+                let class = class_catalog(ctx.schema)
+                    .and_then(|classes| classes.get_by_name(column.namespace, column.name));
+                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    crate::attrdefs::emit_added_column_default(
+                        program,
+                        ctx,
+                        class.oid,
+                        column.table,
+                    )?;
+                }
+            }
             // The statement drops the sequences that the column owns
             // itself, each with its class row.
             CatalogCmd::DropColumn(column) => {
+                if ctx.database_id != MAIN_DB_ID {
+                    return Ok(());
+                }
+                refuse_changed_view_width(ctx.schema, column.namespace, column.name, column.table)?;
                 if ctx.origin != CmdOrigin::Engine && ctx.database_id == MAIN_DB_ID {
-                    emit_dropped_column_comments(program, ctx, column);
+                    emit_dropped_column_comments(program, ctx, column)?;
+                }
+                emit_indkey_after_dropped_column(program, ctx, column)?;
+                if writes_class_rows(ctx)? {
+                    crate::attrdefs::emit_dropped_column_defaults(program, ctx.schema, column)?;
                 }
             }
-            // A trigger has no class row, and neither has a virtual table.
+            CatalogCmd::DropType(ty) => {
+                let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
+                    || ty.name.to_string(),
+                    |type_def| type_def.stored_name().to_string(),
+                );
+                crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, &registered)?;
+            }
+            // A trigger has no class row, and neither has a virtual table,
+            // a domain or a schema.
             CatalogCmd::CreateTrigger(_)
             | CatalogCmd::DropTrigger(_)
-            | CatalogCmd::CreateVirtualTable(_) => {}
+            | CatalogCmd::CreateVirtualTable(_)
+            | CatalogCmd::CreateType(_)
+            | CatalogCmd::ReplaceType(_)
+            | CatalogCmd::CreateSchema(_)
+            | CatalogCmd::DropSchema(_) => {}
+            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
+                unreachable!("functions are stored above")
+            }
         }
         Ok(())
+    }
+
+    fn provides_enum_label_ids(&self) -> bool {
+        true
+    }
+
+    fn emit_enum_labels(
+        &self,
+        program: &mut ProgramBuilder,
+        ctx: &CmdContext<'_>,
+        type_name: &str,
+        change: turso_core::EnumLabelChange<'_>,
+    ) -> turso_core::Result<Vec<usize>> {
+        crate::enum_labels::emit_enum_labels(program, ctx, type_name, change)
     }
 
     fn emit_access(
@@ -665,18 +1229,449 @@ impl Catalog for PostgresCatalog {
                 roles,
                 grantees,
             ),
+            AccessStatement::GrantSchemas {
+                revoke,
+                schemas,
+                privileges,
+                grantees,
+            } => {
+                let grantees = grantees
+                    .iter()
+                    .map(|grantee| resolve_grantee(ctx.schema, ctx.connection, grantee))
+                    .collect::<turso_core::Result<Vec<_>>>()?;
+                emit_grant_schemas(program, ctx, *revoke, schemas, privileges, &grantees)
+            }
             // The owner column of a sequence is in the sequence's class row.
             AccessStatement::ChangeOwner {
                 owner: NewOwner::Column(_),
                 ..
             } if !writes_class_rows(ctx)? => Ok(()),
-            _ => translate_access_statement(program, ctx.schema, ctx.connection, statement),
+            _ => translate_access_statement(program, ctx, statement),
         }
     }
 
     fn load_steps(&self) -> Vec<Box<dyn LoadStep>> {
         crate::schema_state::load_steps()
     }
+}
+
+/// Fails as PostgreSQL does when table `table` of `namespace` has a constraint
+/// named `name`. ALTER TABLE ADD CONSTRAINT checks the name here. As in
+/// PostgreSQL, the engine checks the columns and the expression of the
+/// constraint before this check. This check also runs when the connection
+/// prepares the statement again from its text, without the checks of the
+/// session.
+fn refuse_constraint_name_of_table(
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    table: &BTreeTable,
+    name: &str,
+) -> turso_core::Result<()> {
+    // pg_constraint lists the constraints of the main database only.
+    if ctx.database_id != MAIN_DB_ID {
+        return Ok(());
+    }
+    let (_, of_table) = crate::catalog::pg_constraint_name_use(
+        ctx.connection,
+        &std::cell::OnceCell::new(),
+        namespace,
+        table.name.as_str(),
+        name,
+    );
+    if of_table {
+        return Err(sqlstate_error(
+            SQLSTATE_DUPLICATE_OBJECT,
+            format!(
+                "constraint \"{name}\" for relation \"{}\" already exists",
+                table.name.as_str()
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a column change that would change an existing view's width.
+fn refuse_changed_view_width(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+    changed: &BTreeTable,
+) -> turso_core::Result<()> {
+    let views: Vec<_> = schema
+        .namespace_ids()
+        .flat_map(|view_namespace| {
+            schema.views(view_namespace).filter_map(move |(_, view)| {
+                schema
+                    .referenced_tables_of(view_namespace, &view.select_stmt)
+                    .contains(&(namespace, name.to_string()))
+                    .then_some((view_namespace, view))
+            })
+        })
+        .collect();
+    if views.is_empty() {
+        return Ok(());
+    }
+    let mut after = schema.try_clone()?;
+    let (_, _, table) = after
+        .all_tables_mut()
+        .find(|(ns, table_name, _)| *ns == namespace && *table_name == name)
+        .expect("ALTER TABLE has a table");
+    *table = Arc::new(turso_core::schema::Table::BTree(Arc::new(
+        changed.try_clone()?,
+    )));
+    for (view_namespace, view) in views {
+        let columns = turso_core::schema::view::extract_view_columns(
+            view_namespace,
+            &view.select_stmt,
+            &after,
+        )?;
+        if columns.columns.len() != view.columns.len() {
+            // FIXME(pg-rewrite): PostgreSQL expands SELECT * when it creates
+            // a view. Store a resolved view query to allow this ALTER without
+            // changing the view's output columns.
+            return Err(sqlstate_error_with_hint(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "cannot alter table \"{name}\" because it would change the number of columns returned by view \"{}\"",
+                    view.name
+                ),
+                format!(
+                    "Drop view \"{}\", alter table \"{name}\", and then recreate the view.",
+                    view.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// What a statement tells [`ClassRowWriter::new_relation`] about a new
+/// relation.
+struct NewRelation<'a> {
+    namespace: NamespaceId,
+    /// The PostgreSQL name.
+    name: &'a str,
+    /// The name of the object in the schema, None when there is none.
+    engine_name: Option<&'a str>,
+    kind: NewRelationKind<'a>,
+}
+
+impl<'a> NewRelation<'a> {
+    /// A relation that is not an index, named the same in PostgreSQL and in
+    /// the schema.
+    fn of_relation(namespace: NamespaceId, name: &'a str, kind: NewRelationKind<'a>) -> Self {
+        Self {
+            namespace,
+            name,
+            engine_name: Some(name),
+            kind,
+        }
+    }
+}
+
+/// The kind of a new relation, with the data that only an index has.
+enum NewRelationKind<'a> {
+    Table,
+    View,
+    MaterializedView,
+    Sequence,
+    Index {
+        /// The table of the index, in the same namespace. Its owner owns
+        /// the index.
+        table: &'a str,
+        indexed_table: IndexedTable,
+        /// What the row of the index in `pg_index` says.
+        row: NewIndex,
+    },
+}
+
+impl NewRelationKind<'_> {
+    /// The kind that the class row of the relation has.
+    fn relation_kind(&self) -> RelationKind {
+        match self {
+            Self::Table => RelationKind::Table,
+            Self::View => RelationKind::View,
+            Self::MaterializedView => RelationKind::MaterializedView,
+            Self::Sequence => RelationKind::Sequence,
+            Self::Index { .. } => RelationKind::Index,
+        }
+    }
+}
+
+/// Where the oid of an index's table comes from.
+#[derive(Clone, Copy)]
+enum IndexedTable {
+    Oid(i64),
+    /// The register of a table that the same statement creates.
+    Register(usize),
+}
+
+/// Inserts the class rows of a table and of the indexes of its PRIMARY KEY
+/// and UNIQUE constraints. PostgreSQL names such an index after its
+/// constraint, and the schema names it `sqlite_autoindex_<table>_<n>`. The
+/// primary key of a rowid table has no object in the schema.
+fn emit_new_table_rows(
+    program: &mut ProgramBuilder,
+    rows: &ClassRowWriter<'_>,
+    table: &CreateTable<'_>,
+) -> turso_core::Result<()> {
+    let Some(table_oid_reg) = rows.new_relation(
+        program,
+        NewRelation {
+            name: table.written_name.as_str(),
+            ..NewRelation::of_relation(table.namespace, table.name, NewRelationKind::Table)
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    let btree = table.table;
+    // PostgreSQL stores the defaults when it creates the table, before it
+    // makes the indexes of the constraints, so they have lower oids.
+    crate::attrdefs::emit_new_table_defaults(program, rows.ctx, table_oid_reg, btree)?;
+    let mut automatic_indexes = table.automatic_indexes.iter();
+    let mut chosen_names = vec![table.written_name.as_str().to_string()];
+    let mut new_index = |program: &mut ProgramBuilder,
+                         key: ConstraintKey<'_>,
+                         engine_name: Option<&str>,
+                         index: NewIndex|
+     -> turso_core::Result<()> {
+        let name = constraint_index_name(rows.schema, table, key, &chosen_names)?;
+        chosen_names.push(name.clone());
+        rows.new_relation(
+            program,
+            NewRelation {
+                namespace: table.namespace,
+                name: &name,
+                engine_name,
+                kind: NewRelationKind::Index {
+                    table: table.name,
+                    indexed_table: IndexedTable::Register(table_oid_reg),
+                    row: index,
+                },
+            },
+        )?;
+        Ok(())
+    };
+    let mut keys: Vec<(ConstraintKey<'_>, Option<&str>, NewIndex)> = Vec::new();
+    if let Some((position, _)) = btree.get_rowid_alias_column() {
+        // The index of the primary key of a rowid table is the table
+        // itself, in the order of the rowid.
+        let index = NewIndex {
+            unique: true,
+            primary: true,
+            columns: vec![NewIndexColumn {
+                position: Some(position),
+                descending: false,
+                nulls_first: false,
+            }],
+            partial: false,
+        };
+        keys.push((ConstraintKey::PrimaryKey, None, index));
+    }
+    for set in &btree.unique_sets {
+        if btree.get_rowid_alias_column().is_some() && set.is_primary_key {
+            continue;
+        }
+        let index = automatic_indexes
+            .next()
+            .expect("every constraint index of a table has an automatic index");
+        let key = if crate::catalog::unique_set_is_primary_key(btree, set) {
+            ConstraintKey::PrimaryKey
+        } else {
+            ConstraintKey::Unique(set)
+        };
+        keys.push((
+            key,
+            Some(index.name.as_str()),
+            new_index_of_unique_set(btree, set),
+        ));
+    }
+    // PostgreSQL makes the primary key index first and then the other
+    // indexes in the order of their constraints (transformIndexConstraints).
+    // So the primary key index has the lowest oid and gets its name first.
+    // A foreign key uses the index with the lowest oid that matches.
+    keys.sort_by_key(|(key, _, _)| !matches!(key, ConstraintKey::PrimaryKey));
+    for (key, engine_name, index) in keys {
+        new_index(program, key, engine_name, index)?;
+    }
+    Ok(())
+}
+
+/// What `pg_index` says about the index of the constraint `set` of `table`.
+/// Core checks the key columns of a constraint before the catalog command,
+/// so each column of `set` is a column of `table`.
+fn new_index_of_unique_set(table: &BTreeTable, set: &UniqueSet) -> NewIndex {
+    let columns = set
+        .columns
+        .iter()
+        .map(|column| {
+            let (position, _) = table.get_column(&column.name).unwrap_or_else(|| {
+                panic!(
+                    "the constraint column \"{}\" is a column of \"{}\"",
+                    column.name,
+                    table.name.as_str()
+                )
+            });
+            new_index_column(Some(position), Some(column.sort_order), column.nulls_order)
+        })
+        .collect();
+    NewIndex {
+        unique: true,
+        primary: crate::catalog::unique_set_is_primary_key(table, set),
+        columns,
+        partial: false,
+    }
+}
+
+/// What `pg_index` says about the index that the `CREATE INDEX` statement
+/// of `index` creates. The engine has resolved the statement: a key that is
+/// only a column reference, such as `(t.a)`, is that column.
+fn new_index_of_statement(index: &CreateIndex<'_>) -> NewIndex {
+    let resolved = index.index;
+    NewIndex {
+        unique: resolved.unique,
+        primary: false,
+        columns: resolved
+            .columns
+            .iter()
+            .map(|column| {
+                new_index_column(
+                    column.expression().is_none().then_some(column.pos_in_table),
+                    Some(column.order),
+                    column.nulls_order,
+                )
+            })
+            .collect(),
+        partial: resolved.where_clause.is_some(),
+    }
+}
+
+/// A key column of a new index with the order that the statement wrote.
+/// PostgreSQL puts NULLs last in ascending order and first in descending
+/// order when the statement does not say where they go.
+fn new_index_column(
+    position: Option<usize>,
+    order: Option<ast::SortOrder>,
+    nulls: Option<ast::NullsOrder>,
+) -> NewIndexColumn {
+    let descending = order == Some(ast::SortOrder::Desc);
+    NewIndexColumn {
+        position,
+        descending,
+        nulls_first: nulls.map_or(descending, |nulls| nulls == ast::NullsOrder::First),
+    }
+}
+
+/// A PRIMARY KEY or UNIQUE constraint of a table.
+#[derive(Clone, Copy)]
+enum ConstraintKey<'a> {
+    PrimaryKey,
+    Unique(&'a UniqueSet),
+}
+
+/// The name PostgreSQL gives the index of a constraint: the constraint's
+/// name when the statement wrote one, otherwise `<table>_pkey` or
+/// `<table>_<columns>_key`, followed by the first number that makes it
+/// unused in the namespace.
+fn constraint_index_name(
+    schema: &Schema,
+    table: &CreateTable<'_>,
+    key: ConstraintKey<'_>,
+    chosen_names: &[String],
+) -> turso_core::Result<String> {
+    use turso_pg_parser::translator::available_object_name;
+
+    let table_name = table.written_name.as_str();
+    let (written, columns, label) = match key {
+        ConstraintKey::PrimaryKey => (
+            table.table.primary_key_constraint_name.clone(),
+            None,
+            "pkey",
+        ),
+        ConstraintKey::Unique(set) => {
+            let columns: Vec<&str> = set
+                .columns
+                .iter()
+                .map(|c| {
+                    table
+                        .table
+                        .get_column(&c.name)
+                        .expect("constraint columns exist")
+                        .1
+                        .name
+                        .as_str()
+                })
+                .collect();
+            (set.constraint_name.clone(), Some(columns.join("_")), "key")
+        }
+    };
+    let is_taken = |name: &str| {
+        chosen_names.iter().any(|chosen| chosen == name)
+            || class_catalog(schema)
+                .is_some_and(|catalog| catalog.name_is_taken(table.namespace, name))
+    };
+    if let Some(name) = written {
+        if is_taken(&name) {
+            return Err(sqlstate_error(
+                SQLSTATE_DUPLICATE_TABLE,
+                format!("relation \"{name}\" already exists"),
+                None,
+            ));
+        }
+        return Ok(name);
+    }
+    available_object_name(table_name, columns.as_deref(), label, |name| {
+        Ok(is_taken(name))
+    })
+}
+
+/// Writes the new `indkey` of each index of the table that loses a column.
+/// The number of a column is its position in the table, so the columns
+/// after the dropped one get new numbers.
+fn emit_indkey_after_dropped_column(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &DropColumn<'_>,
+) -> turso_core::Result<()> {
+    let schema = ctx.schema;
+    let Some(classes) = class_catalog(schema) else {
+        return Ok(());
+    };
+    let (Some(table_class), Some(old_table)) = (
+        classes.get_by_name(column.namespace, column.name),
+        schema.get_btree_table(column.namespace, column.name),
+    ) else {
+        return Ok(());
+    };
+    let new_table = column.table;
+    // The position in the new table of the column at `position` in the old
+    // one. The statement drops each index on the dropped column.
+    let new_position = |position: usize| {
+        let name = &old_table.columns()[position].name;
+        new_table.get_column(name).map(|(position, _)| position)
+    };
+    for index in
+        crate::catalog::catalog_indexes_of(schema, column.namespace, &old_table, table_class.oid)
+    {
+        let old_positions: Vec<Option<usize>> = index.key_positions().collect();
+        let new_positions: Vec<Option<usize>> = old_positions
+            .iter()
+            .map(|position| position.and_then(new_position))
+            .collect();
+        // An index with a key on the dropped column goes away in this
+        // statement, with its row.
+        let lost_a_column = old_positions
+            .iter()
+            .zip(&new_positions)
+            .any(|(old, new)| old.is_some() && new.is_none());
+        if lost_a_column || new_positions == old_positions {
+            continue;
+        }
+        crate::indexes::emit_set_indkey(program, schema, index.oid, &new_positions)?;
+    }
+    Ok(())
 }
 
 /// Deletes the comment of the column that `column.table` no longer has, and
@@ -686,30 +1681,20 @@ fn emit_dropped_column_comments(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     column: &DropColumn<'_>,
-) {
+) -> turso_core::Result<()> {
     // An engine table has no row and no comments.
     let Some(class) = class_catalog(ctx.schema)
         .and_then(|catalog| catalog.get_by_name(column.namespace, column.name))
     else {
-        return;
+        return Ok(());
     };
-    let Some(table_before) = ctx.schema.get_btree_table(column.namespace, column.name) else {
-        return;
-    };
-    let remaining = column.table.columns();
-    let position = table_before
-        .columns()
-        .iter()
-        .zip(remaining)
-        .position(|(before, after)| before.name != after.name)
-        .unwrap_or(remaining.len());
-    let column_number = position as i64 + 1;
+    let column_number = column.column_index as i64 + 1;
     emit_delete_comments(
         program,
         ctx.schema,
         class.oid,
         Dropped::Column(column_number),
-    );
+    )
 }
 
 /// Stores the new name of column `old_name` of `table` in the class rows
@@ -726,7 +1711,7 @@ fn rename_owner_column(
     if old_name == new_name {
         return Ok(());
     }
-    if let Some(rows) = ClassRowWriter::open(program, ctx, false)? {
+    if let Some(rows) = ClassRowWriter::open(program, ctx)? {
         rows.renamed_owner_column(program, namespace, table, old_name, new_name);
     }
     Ok(())
@@ -735,6 +1720,7 @@ fn rename_owner_column(
 /// Writes the class rows that one statement changes, with cursors that it
 /// opens once.
 struct ClassRowWriter<'a> {
+    ctx: &'a CmdContext<'a>,
     schema: &'a Schema,
     connection: &'a Arc<Connection>,
     cursors: ClassTableCursors,
@@ -744,61 +1730,111 @@ impl<'a> ClassRowWriter<'a> {
     /// Opens the class table for the statement of `ctx`. None when the
     /// relations of the statement have no class rows, see
     /// [`writes_class_rows`], or the database has no class table.
-    /// `allocates_oids` says that the statement adds a class row.
     fn open(
         program: &mut ProgramBuilder,
-        ctx: &CmdContext<'a>,
-        allocates_oids: bool,
+        ctx: &'a CmdContext<'a>,
     ) -> turso_core::Result<Option<Self>> {
         if !writes_class_rows(ctx)? {
             return Ok(None);
         }
-        let cursors = open_class_table_for_writing(program, ctx.schema, allocates_oids)?;
+        let cursors = open_class_table_for_writing(program, ctx.schema)?;
         Ok(cursors.map(|cursors| Self {
+            ctx,
             schema: ctx.schema,
             connection: ctx.connection,
             cursors,
         }))
     }
 
-    /// Inserts the class row of a relation that the statement creates.
-    /// `table` is the table of an index, in the same namespace: its owner
-    /// owns the index. Anything else is owned by the current role, which is
-    /// what PostgreSQL's `GetUserId()` gives after `SET ROLE`.
+    /// Inserts the class row of a relation that the statement creates, and
+    /// returns the register that holds its oid, or None for an engine
+    /// relation, which has no row. `name` is the relation's PostgreSQL name
+    /// and `engine_name` the name its object has in the schema.
+    /// The owner of the table of an index owns the index. Anything else is
+    /// owned by the current role, which is what PostgreSQL's `GetUserId()`
+    /// gives after `SET ROLE`.
     fn new_relation(
+        &self,
+        program: &mut ProgramBuilder,
+        new: NewRelation<'_>,
+    ) -> turso_core::Result<Option<usize>> {
+        // Relation names are unique per schema across kinds.
+        if is_user_relation_name(new.kind.relation_kind(), new.name)
+            && class_catalog(self.schema)
+                .is_some_and(|catalog| catalog.name_is_taken(new.namespace, new.name))
+        {
+            return Err(sqlstate_error(
+                SQLSTATE_DUPLICATE_TABLE,
+                format!("relation \"{}\" already exists", new.name),
+                None,
+            ));
+        }
+        let owner = match &new.kind {
+            NewRelationKind::Index { table, .. } => {
+                relation_owner(self.schema, new.namespace, table)
+            }
+            _ => None,
+        }
+        .unwrap_or_else(|| self.connection.current_role());
+        emit_class_row_insert(program, self.ctx, &self.cursors, new, owner)
+    }
+
+    /// The oid of the class row of the relation that the schema calls
+    /// `name`, 0 when it has none.
+    fn oid_of(&self, namespace: NamespaceId, name: &str) -> i64 {
+        class_catalog(self.schema)
+            .and_then(|catalog| catalog.get_by_name(namespace, name))
+            .map_or(0, |class| class.oid)
+    }
+
+    /// Deletes the class row of a relation that the statement drops.
+    fn dropped_relation(
         &self,
         program: &mut ProgramBuilder,
         namespace: NamespaceId,
         name: &str,
-        kind: RelationKind,
-        table: Option<&str>,
     ) -> turso_core::Result<()> {
-        // Relation names are unique per schema across kinds.
-        if is_user_relation_name(kind, name)
-            && class_catalog(self.schema)
-                .is_some_and(|catalog| catalog.get_by_name(namespace, name).is_some())
-        {
-            return Err(LimboError::ParseError(format!(
-                "relation \"{name}\" already exists"
-            )));
-        }
-        let owner = table
-            .and_then(|table| relation_owner(self.schema, namespace, table))
-            .unwrap_or_else(|| self.connection.current_role());
-        emit_class_row_insert(program, &self.cursors, namespace, name, kind, owner);
-        Ok(())
-    }
-
-    /// Deletes the class row of a relation that the statement drops.
-    fn dropped_relation(&self, program: &mut ProgramBuilder, namespace: NamespaceId, name: &str) {
         // An engine relation has no row and nothing to do.
         let Some(class) =
             class_catalog(self.schema).and_then(|catalog| catalog.get_by_name(namespace, name))
         else {
-            return;
+            return Ok(());
         };
-        emit_delete_comments(program, self.schema, class.oid, Dropped::Relation);
-        emit_class_row_delete(program, &self.cursors, namespace, name)
+        emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
+        if class.relkind == RelationKind::Sequence {
+            crate::sequence_rows::emit_delete_sequence_row(program, self.schema, class.oid)?;
+        }
+        if class.relkind == RelationKind::Index {
+            crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
+        }
+        // PostgreSQL drops the policies of a table with the table.
+        for (policy, _) in class.relpolicies.iter() {
+            policies::emit_drop_policy(program, self.schema, policy.oid)?;
+        }
+        // The defaults of the columns of a table go away with the table.
+        crate::attrdefs::emit_drop_table_defaults(program, self.schema, class.oid)?;
+        emit_class_row_delete(program, &self.cursors, namespace, name);
+        Ok(())
+    }
+
+    /// Deletes the class row of the primary key index of the rowid table
+    /// with oid `table_oid`, which the schema has no object for.
+    fn dropped_rowid_primary_key_index(
+        &self,
+        program: &mut ProgramBuilder,
+        table_oid: i64,
+    ) -> turso_core::Result<()> {
+        let Some(class) = class_catalog(self.schema).and_then(|catalog| {
+            catalog
+                .indexes_of(table_oid)
+                .find(|class| class.engine_name.is_none())
+        }) else {
+            return Ok(());
+        };
+        emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
+        crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
+        emit_class_row_delete_rowid_primary_key_index(program, &self.cursors, table_oid, class.oid);
+        Ok(())
     }
 
     /// Stores the new name of a relation. Its row keeps its oid and owner.
@@ -808,11 +1844,43 @@ impl<'a> ClassRowWriter<'a> {
         namespace: NamespaceId,
         old_name: &str,
         new_name: &str,
+    ) -> turso_core::Result<()> {
+        let has_row = class_catalog(self.schema)
+            .is_some_and(|catalog| catalog.get_by_name(namespace, old_name).is_some());
+        if has_row {
+            if class_catalog(self.schema)
+                .is_some_and(|catalog| catalog.name_is_taken(namespace, new_name))
+            {
+                return Err(sqlstate_error(
+                    SQLSTATE_DUPLICATE_TABLE,
+                    format!("relation \"{new_name}\" already exists"),
+                    None,
+                ));
+            }
+            emit_class_row_rename(program, &self.cursors, namespace, old_name, new_name);
+        }
+        Ok(())
+    }
+
+    /// Stores the new name that the schema gives the index of a constraint
+    /// when its table is renamed. PostgreSQL keeps the index's own name.
+    fn renamed_engine_name(
+        &self,
+        program: &mut ProgramBuilder,
+        namespace: NamespaceId,
+        old_name: &str,
+        new_name: &str,
     ) {
         let has_row = class_catalog(self.schema)
             .is_some_and(|catalog| catalog.get_by_name(namespace, old_name).is_some());
         if has_row {
-            emit_class_row_rename(program, &self.cursors, namespace, old_name, new_name);
+            emit_class_row_rename_engine_name(
+                program,
+                &self.cursors,
+                namespace,
+                old_name,
+                new_name,
+            );
         }
     }
 
@@ -864,20 +1932,15 @@ impl<'a> ClassRowWriter<'a> {
 /// Whether the relations of the statement get class rows. Only the
 /// relations a user creates in the main database do. A statement of the
 /// engine copies or replays a database whose class rows are stored as data
-/// already, and the temp database has no class table. Fails for a user's
-/// statement against an attached database: the class table covers only the
-/// main database, so a database file with relations made while it was
-/// attached could not be opened later.
+/// already, and the temp database has no class table.
 fn writes_class_rows(ctx: &CmdContext<'_>) -> turso_core::Result<bool> {
     if ctx.origin == CmdOrigin::Engine {
         return Ok(false);
     }
-    if turso_core::is_attached_db(ctx.database_id) {
-        return Err(LimboError::ParseError(
-            "creating, renaming or dropping relations in an attached database is not supported"
-                .to_string(),
-        ));
-    }
+    turso_core::turso_assert!(
+        !turso_core::is_attached_db(ctx.database_id),
+        "a PostgreSQL connection has no attached database"
+    );
     Ok(ctx.database_id == MAIN_DB_ID)
 }
 
@@ -892,20 +1955,21 @@ fn writes_class_rows(ctx: &CmdContext<'_>) -> turso_core::Result<bool> {
 /// (42501).
 pub(crate) fn translate_access_statement(
     program: &mut ProgramBuilder,
-    schema: &Schema,
-    connection: &Arc<Connection>,
+    ctx: &CmdContext<'_>,
     statement: &AccessStatement<'_>,
 ) -> turso_core::Result<()> {
-    let allocates_oids = matches!(statement, AccessStatement::CreatePolicy { .. });
-    let Some(cursors) = open_class_table_for_writing(program, schema, allocates_oids)? else {
+    let (schema, connection) = (ctx.schema, ctx.connection);
+    let Some(cursors) = open_class_table_for_writing(program, schema)? else {
         return match statement {
             AccessStatement::ChangeOwner {
                 owner: NewOwner::Column(_),
                 ..
             } => Ok(()),
             AccessStatement::Grant { relations: [], .. } => Ok(()),
-            _ => Err(LimboError::ParseError(
-                "the database has no relation catalog".to_string(),
+            _ => Err(sqlstate_error(
+                SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                "the database has no relation catalog",
+                None,
             )),
         };
     };
@@ -920,10 +1984,11 @@ pub(crate) fn translate_access_statement(
                     .and_then(|catalog| catalog.get_by_name(*namespace, &owner.table))
                     .map(|class| class.oid)
                     .ok_or_else(|| {
-                        LimboError::ParseError(format!(
-                            "relation \"{}\" does not exist",
-                            owner.table
-                        ))
+                        sqlstate_error(
+                            SQLSTATE_UNDEFINED_TABLE,
+                            format!("relation \"{}\" does not exist", owner.table),
+                            None,
+                        )
                     })?,
                 None => 0,
             };
@@ -960,45 +2025,25 @@ pub(crate) fn translate_access_statement(
                 return Ok(());
             }
             if class.relownedby != 0 {
-                return Err(LimboError::ParseError(format!(
-                    "cannot change owner of sequence \"{name}\""
-                )));
+                return Err(sqlstate_error(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("cannot change owner of sequence \"{name}\""),
+                    None,
+                ));
             }
             // A table's indexes and what it owns, such as the sequences
             // of its serial columns, go with it.
-            let mut with_it = vec![(*namespace, name.to_string())];
-            with_it.extend(
-                class_catalog(schema)
-                    .into_iter()
-                    .flat_map(|catalog| catalog.owned_by(class.oid))
-                    .map(|owned| (owned.relnamespace, owned.relname.clone())),
-            );
-            with_it.extend(
-                schema
-                    .get_indices(*namespace, name)
-                    .filter(|index| {
-                        is_user_relation_name(RelationKind::Index, &index.name)
-                            && !index.is_backing_btree_index()
-                    })
-                    .map(|index| (*namespace, index.name.clone())),
-            );
-            for (other_namespace, other_name) in with_it {
+            let catalog = class_catalog(schema).expect("the relation has a class catalog");
+            let with_it = std::iter::once(class)
+                .chain(catalog.owned_by(class.oid))
+                .chain(catalog.indexes_of(class.oid));
+            for other in with_it {
                 // The new owner takes the old one's place in the list.
-                let acl = class_catalog(schema)
-                    .and_then(|catalog| catalog.get_by_name(other_namespace, &other_name))
-                    .and_then(|other| other.relacl.clone())
-                    .map(|mut acl| {
-                        acl.change_owner(role_oid(class.relowner), role_oid(owner));
-                        acl
-                    });
-                emit_class_row_set_owner(
-                    program,
-                    &cursors,
-                    other_namespace,
-                    &other_name,
-                    owner,
-                    acl.as_ref(),
-                );
+                let acl = other.relacl.clone().map(|mut acl| {
+                    acl.change_owner(role_oid(other.relowner), role_oid(owner));
+                    acl
+                });
+                emit_class_row_set_owner(program, &cursors, other.oid, owner, acl.as_ref());
             }
         }
         AccessStatement::Grant {
@@ -1017,28 +2062,36 @@ pub(crate) fn translate_access_statement(
                 // privileges in. Only a superuser uses the engine's own
                 // tables, so a GRANT or REVOKE on one would claim a change it
                 // does not make, and is refused. Every role reads the catalog
-                // views, such as pg_class, so a GRANT on one changes nothing,
+                // relations, such as pg_class, so a GRANT on one changes nothing,
                 // but a REVOKE would leave every role reading it, and is
                 // refused too.
-                let Some(class) =
-                    class_catalog(schema).and_then(|catalog| catalog.get_by_name(*namespace, name))
+                let Some(class) = class_catalog(schema)
+                    .and_then(|catalog| catalog.get_by_name(*namespace, name))
+                    .filter(|class| !class.relnamespace.is_root())
                 else {
+                    // Public catalogs already grant SELECT to every role,
+                    // whether their rows are stored or virtual.
+                    if namespace.is_root()
+                        && (crate::catalog_table::is_catalog_table(name)
+                            || name.eq_ignore_ascii_case("pg_class"))
+                    {
+                        if !revoke && privileges.iter().all(|p| *p == ast::Privilege::Select) {
+                            continue;
+                        }
+                        return Err(not_supported(format!(
+                            "{statement} on system catalog {name}"
+                        )));
+                    }
                     if schema.get_btree_table(*namespace, name).is_some() {
-                        return Err(sqlstate_error(
-                            SQLSTATE_FEATURE_NOT_SUPPORTED,
-                            format!("{statement} on internal table {name} is not supported"),
-                            None,
-                        ));
+                        return Err(not_supported(format!(
+                            "{statement} on internal table {name}"
+                        )));
                     }
                     if *revoke {
-                        return Err(sqlstate_error(
-                            SQLSTATE_FEATURE_NOT_SUPPORTED,
-                            format!(
-                                "REVOKE on system catalog {} is not supported",
-                                catalog_view_name(name)
-                            ),
-                            None,
-                        ));
+                        return Err(not_supported(format!(
+                            "REVOKE on system catalog {}",
+                            catalog_view_name(name)
+                        )));
                     }
                     continue;
                 };
@@ -1100,13 +2153,7 @@ pub(crate) fn translate_access_statement(
             name,
             enabled,
         } => {
-            let Some(class) =
-                class_catalog(schema).and_then(|catalog| catalog.get_by_name(*namespace, name))
-            else {
-                return Err(LimboError::ParseError(format!(
-                    "permission denied: \"{name}\" is a system catalog"
-                )));
-            };
+            let class = user_relation_class(schema, *namespace, name)?;
             if class.relrowsecurity == *enabled {
                 return Ok(());
             }
@@ -1117,9 +2164,9 @@ pub(crate) fn translate_access_statement(
             name,
             policy,
         } => {
-            let class = table_class(schema, *namespace, name)?;
+            let class = user_relation_class(schema, *namespace, name)?;
             let policy_name = policy.policy_name.as_str();
-            if class.relpolicies.contains(policy_name) {
+            if class.relpolicies.oid_of(policy_name).is_some() {
                 return Err(sqlstate_error(
                     SQLSTATE_DUPLICATE_OBJECT,
                     format!("policy \"{policy_name}\" for table \"{name}\" already exists"),
@@ -1131,37 +2178,30 @@ pub(crate) fn translate_access_statement(
                 .iter()
                 .map(|role| resolve_policy_role(schema, connection, role))
                 .collect::<turso_core::Result<Vec<_>>>()?;
-            let (before_oid, after_oid) = class.relpolicies.stored_text_around_new_oid(
-                RowPolicy {
-                    name: policy_name.to_string(),
-                    permissive: policy.permissive,
-                    command: policy.command,
-                    roles,
-                    using_expr: policy.using_expr.as_deref().cloned(),
-                    check_expr: policy.check_expr.as_deref().cloned(),
-                },
-                policy.using_sql.clone(),
-                policy.check_sql.clone(),
-            );
-            // The catalog reads the conditions back from the stored form,
-            // so a condition that does not read back is refused here
-            // rather than leaving a database that cannot be opened.
-            let some_oid = FIRST_NORMAL_OBJECT_ID;
-            if policies::parse(&format!("{before_oid}{some_oid}{after_oid}")).is_none() {
-                return Err(LimboError::ParseError(format!(
-                    "the conditions of policy \"{policy_name}\" cannot be stored"
-                )));
-            }
-            emit_class_row_set_policies(
+            let mut row_policy = RowPolicy {
+                name: policy_name.to_string(),
+                permissive: policy.permissive,
+                command: policy.command,
+                roles: policies::policy_roles(roles),
+                using_expr: policy.using_expr.as_deref().cloned(),
+                check_expr: policy.check_expr.as_deref().cloned(),
+            };
+            let oid_reg = policies::emit_create_policy(
                 program,
-                &cursors,
-                *namespace,
-                name,
-                StoredPolicies::WithNewOid {
-                    before_oid,
-                    after_oid,
-                },
-            );
+                ctx,
+                class.oid,
+                &mut row_policy,
+                policy.using_sql.as_deref(),
+                policy.check_sql.as_deref(),
+            )?;
+            PolicyCreated {
+                namespace: *namespace,
+                name: name.to_string(),
+                policy: row_policy,
+                using_sql: policy.using_sql.clone(),
+                check_sql: policy.check_sql.clone(),
+            }
+            .emit(program, oid_reg);
         }
         AccessStatement::DropPolicy {
             namespace,
@@ -1169,8 +2209,10 @@ pub(crate) fn translate_access_statement(
             policy_name,
             if_exists,
         } => {
-            let class = table_class(schema, *namespace, name)?;
-            if !class.relpolicies.contains(policy_name) {
+            let class = class_catalog(schema)
+                .and_then(|catalog| catalog.get_by_name(*namespace, name))
+                .ok_or_else(|| system_catalog_permission_denied(name))?;
+            let Some(policy_oid) = class.relpolicies.oid_of(policy_name) else {
                 if *if_exists {
                     return Ok(());
                 }
@@ -1179,19 +2221,21 @@ pub(crate) fn translate_access_statement(
                     format!("policy \"{policy_name}\" for table \"{name}\" does not exist"),
                     None,
                 ));
-            }
-            let relpolicies = class.relpolicies.without(policy_name);
-            let stored = if relpolicies.is_empty() {
-                StoredPolicies::None
-            } else {
-                StoredPolicies::Text(relpolicies.stored_text())
             };
-            emit_class_row_set_policies(program, &cursors, *namespace, name, stored);
+            user_relation_class(schema, *namespace, name)?;
+            policies::emit_drop_policy(program, schema, policy_oid)?;
+            PolicyDropped {
+                namespace: *namespace,
+                name: name.to_string(),
+                policy_name: policy_name.to_string(),
+            }
+            .emit(program);
         }
         AccessStatement::CreateRole { .. }
         | AccessStatement::DropRole { .. }
-        | AccessStatement::GrantRole { .. } => {
-            unreachable!("statements about roles do not change a class row")
+        | AccessStatement::GrantRole { .. }
+        | AccessStatement::GrantSchemas { .. } => {
+            unreachable!("statements about roles and schemas do not change a class row")
         }
     }
     Ok(())
@@ -1206,18 +2250,25 @@ fn catalog_view_name(name: &str) -> String {
     }
 }
 
-/// The class row of table `name` of `namespace`, which row-level security
-/// statements change. A relation without one is the engine's.
-fn table_class<'a>(
+/// The class row of a user relation that access-control statements may change.
+fn user_relation_class<'a>(
     schema: &'a Schema,
     namespace: NamespaceId,
     name: &str,
 ) -> turso_core::Result<&'a RelationClass> {
     class_catalog(schema)
         .and_then(|catalog| catalog.get_by_name(namespace, name))
-        .ok_or_else(|| {
-            LimboError::ParseError(format!("permission denied: \"{name}\" is a system catalog"))
-        })
+        .filter(|class| !class.relnamespace.is_root())
+        .ok_or_else(|| system_catalog_permission_denied(name))
+}
+
+/// PostgreSQL's error for a statement that changes system catalog `name`.
+fn system_catalog_permission_denied(name: &str) -> LimboError {
+    sqlstate_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        format!("permission denied: \"{name}\" is a system catalog"),
+        None,
+    )
 }
 
 /// The role a policy's TO clause names.
@@ -1253,8 +2304,7 @@ fn resolve_grantee(
         ast::Grantee::Role(ast::RoleSpec::CurrentRole) => role_oid(connection.current_role()),
         ast::Grantee::Role(ast::RoleSpec::SessionUser) => role_oid(connection.session_role()),
         ast::Grantee::Role(ast::RoleSpec::Name(name)) => {
-            role_oid_by_name(schema_roles(schema), name)
-                .ok_or_else(|| LimboError::ParseError(format!("role \"{name}\" does not exist")))?
+            role_oid_by_name(schema_roles(schema), name).ok_or_else(|| role_does_not_exist(name))?
         }
     })
 }
@@ -1268,13 +2318,7 @@ fn resolve_new_owner(
     name: &str,
     new_owner: &ast::RoleSpec,
 ) -> turso_core::Result<RoleId> {
-    let has_row =
-        class_catalog(schema).is_some_and(|catalog| catalog.get_by_name(namespace, name).is_some());
-    if !has_row {
-        return Err(LimboError::ParseError(format!(
-            "permission denied: \"{name}\" is a system catalog"
-        )));
-    }
+    user_relation_class(schema, namespace, name)?;
     resolve_role(schema, connection, new_owner)
 }
 
@@ -1288,208 +2332,145 @@ fn resolve_role(
         ast::RoleSpec::CurrentRole => connection.current_role(),
         ast::RoleSpec::SessionUser => connection.session_role(),
         ast::RoleSpec::Name(name) => engine_role_by_name(schema_roles(schema), name)
-            .ok_or_else(|| LimboError::ParseError(format!("role \"{name}\" does not exist")))?,
+            .ok_or_else(|| role_does_not_exist(name))?,
     })
 }
 
-/// The cursors of one statement's class row writes: the classes table, its
-/// name index, and `sqlite_sequence`, which keeps the highest oid ever used
-/// under the classes table's own name.
+/// PostgreSQL's error for a role name that names no role.
+/// The cursors of one statement's class row writes: the classes table with
+/// its name index.
 struct ClassTableCursors {
-    table_cursor_id: usize,
-    index_cursor_id: usize,
-    index_name: String,
-    /// Only opened when the statement inserts a row, which allocates an oid.
-    seq_cursor_id: Option<usize>,
-    seq_table: Option<Arc<BTreeTable>>,
+    writer: CatalogWriter,
+    name_collation: CollationSeq,
 }
 
 /// Opens the classes table of the main database for writing, or returns None
 /// when the database has no catalog, which only happens outside the
 /// frontend's own open path, such as a core-level open for tests.
-/// `allocates_oids` also opens `sqlite_sequence`, which inserting a class
-/// row updates.
 fn open_class_table_for_writing(
     program: &mut ProgramBuilder,
     schema: &Schema,
-    allocates_oids: bool,
 ) -> turso_core::Result<Option<ClassTableCursors>> {
-    let Some(table) = schema.get_btree_table(NamespaceId::ROOT, CLASSES_TABLE_NAME) else {
-        return Ok(None);
-    };
-    let name_index = schema
-        .get_indices(NamespaceId::ROOT, CLASSES_TABLE_NAME)
-        .find(|index| index.name == CLASSES_NAME_INDEX_NAME)
-        .cloned()
-        .ok_or_else(|| LimboError::Corrupt(format!("{CLASSES_TABLE_NAME} has no name index")))?;
-
-    let table_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(table.clone()));
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: table_cursor_id,
-        root_page: RegisterOrLiteral::Literal(table.root_page),
-        db: MAIN_DB_ID,
-    });
-    let index_cursor_id = program.alloc_cursor_index(None, &name_index)?;
-    program.emit_insn(Insn::OpenWrite {
-        cursor_id: index_cursor_id,
-        root_page: RegisterOrLiteral::Literal(name_index.root_page),
-        db: MAIN_DB_ID,
-    });
-    let (seq_cursor_id, seq_table) = if allocates_oids {
-        let Some(seq_table) = schema.get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
-        else {
-            return Err(LimboError::Corrupt(format!(
-                "a database with {CLASSES_TABLE_NAME} has no {SQLITE_SEQUENCE_TABLE_NAME}"
-            )));
-        };
-        let seq_cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(seq_table.clone()));
-        program.emit_insn(Insn::OpenRead {
-            cursor_id: seq_cursor_id,
-            root_page: seq_table.root_page,
-            db: MAIN_DB_ID,
-        });
-        (Some(seq_cursor_id), Some(seq_table))
-    } else {
-        (None, None)
-    };
-    Ok(Some(ClassTableCursors {
-        table_cursor_id,
-        index_cursor_id,
-        index_name: name_index.name.clone(),
-        seq_cursor_id,
-        seq_table,
-    }))
+    Ok(
+        CatalogWriter::open_table(program, schema, CLASSES_TABLE_NAME, 1)?.map(|writer| {
+            ClassTableCursors {
+                writer,
+                name_collation: schema.ident_rules().collation(),
+            }
+        }),
+    )
 }
 
-/// Inserts the class row of relation `name` of `namespace` under the next
-/// oid, owned by `owner`. Engine relations get no row.
+/// Inserts the class row of a new relation under the next oid, owned by
+/// `owner`, and returns the register of the oid. Engine relations get no
+/// row, and no register.
 fn emit_class_row_insert(
     program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
     cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name: &str,
-    kind: RelationKind,
+    new: NewRelation<'_>,
     owner: RoleId,
-) {
-    if !is_user_relation_name(kind, name) {
-        return;
+) -> turso_core::Result<Option<usize>> {
+    let kind = new.kind.relation_kind();
+    if !is_user_relation_name(kind, new.engine_name.unwrap_or(new.name)) {
+        return Ok(None);
     }
-    let oid_reg = emit_allocate_oid(program, cursors);
+    let row = cursors.writer.alloc_row_with_oid(program, ctx)?;
+    let oid_reg = row.rowid;
+    for (column, value) in new_class_values(&new, owner).into_iter().enumerate() {
+        emit_class_value(program, value, row.column(column));
+    }
+    cursors.writer.insert(program, &row);
 
-    emit_class_name_index_insert(program, cursors, namespace, name, oid_reg);
+    // The oid of the table of an index, 0 for a relation that is not an
+    // index. An index, and only an index, has a row in pg_index.
+    let indexed_table_reg = match &new.kind {
+        NewRelationKind::Index {
+            indexed_table, row, ..
+        } => {
+            let register = match *indexed_table {
+                IndexedTable::Register(register) => register,
+                IndexedTable::Oid(oid) => {
+                    let register = program.alloc_register();
+                    program.emit_int(oid, register);
+                    register
+                }
+            };
+            crate::indexes::emit_new_index(program, ctx.schema, oid_reg, register, row)?;
+            register
+        }
+        _ => {
+            let register = program.alloc_register();
+            program.emit_int(0, register);
+            register
+        }
+    };
 
-    // The oid is the rowid, so the record keeps NULL for it, as SQLite does
-    // for an INTEGER PRIMARY KEY column.
-    let first_column_reg = program.alloc_registers(CLASS_COLUMN_COUNT);
-    program.emit_insn(Insn::Null {
-        dest: first_column_reg,
-        dest_end: None,
-    });
-    program.emit_insn(Insn::String8 {
-        value: name.to_string(),
-        dest: first_column_reg + 1,
-    });
-    program.emit_insn(Insn::Integer {
-        value: i64::from(namespace.as_u32()),
-        dest: first_column_reg + 2,
-    });
-    program.emit_insn(Insn::String8 {
-        value: relkind_letter(kind).to_string(),
-        dest: first_column_reg + 3,
-    });
+    let engine_owner_reg = program.alloc_register();
     program.emit_insn(Insn::Integer {
         value: owner.get(),
-        dest: first_column_reg + 4,
+        dest: engine_owner_reg,
     });
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: first_column_reg + 5,
-    });
-    // No GRANT has touched a new relation, and it has no row-level security.
-    program.emit_insn(Insn::Null {
-        dest: first_column_reg + 6,
-        dest_end: None,
-    });
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: first_column_reg + 7,
-    });
-    program.emit_insn(Insn::Null {
-        dest: first_column_reg + 8,
-        dest_end: Some(first_column_reg + 9),
-    });
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(first_column_reg),
-        count: to_u32(CLASS_COLUMN_COUNT),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    program.emit_insn(Insn::Insert {
-        cursor: cursors.table_cursor_id,
-        key_reg: oid_reg,
-        record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_all_change_counts(),
-        table_name: CLASSES_TABLE_NAME.to_string(),
-    });
-
     ClassCreated {
-        namespace,
-        name: name.to_string(),
+        namespace: new.namespace,
+        name: new.name.to_string(),
+        engine_name: new.engine_name.map(str::to_string),
         kind,
     }
-    .emit(program, oid_reg, first_column_reg + 4);
+    .emit(program, oid_reg, engine_owner_reg, indexed_table_reg);
+    Ok(Some(oid_reg))
 }
 
-/// Puts the next oid in the returned register and records it as the
-/// highest oid ever used.
-fn emit_allocate_oid(program: &mut ProgramBuilder, cursors: &ClassTableCursors) -> usize {
-    let seq_cursor_id = cursors
-        .seq_cursor_id
-        .expect("the caller opened the cursors with allocates_oids");
+/// A value written into a column of a new class row.
+#[derive(Clone)]
+enum ClassValue {
+    Null,
+    Int(i64),
+    Text(String),
+    Register(usize),
+}
 
-    // oid = max(largest oid in the table + 1, highest oid ever used + 1,
-    // FIRST_NORMAL_OBJECT_ID), so an oid is never reused even after the
-    // relation or policy with the largest oid is dropped.
-    let watermark_reg = emit_read_oid_watermark(program, seq_cursor_id);
-    let oid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: cursors.table_cursor_id,
-        rowid_reg: oid_reg,
-        prev_largest_reg: 0,
-    });
-    let floor_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        value: FIRST_NORMAL_OBJECT_ID - 1,
-        dest: floor_reg,
-    });
-    program.emit_insn(Insn::MemMax {
-        dest_reg: watermark_reg,
-        src_reg: floor_reg,
-    });
-    program.emit_insn(Insn::AddImm {
-        register: watermark_reg,
-        value: 1,
-    });
-    program.emit_insn(Insn::MemMax {
-        dest_reg: oid_reg,
-        src_reg: watermark_reg,
-    });
-
-    emit_sqlite_sequence_row_write(
-        program,
-        cursors
-            .seq_table
-            .clone()
-            .expect("the caller opened the cursors with allocates_oids"),
-        MAIN_DB_ID,
-        CLASSES_TABLE_NAME,
-        oid_reg,
+/// The columns of a new class row, in table order. The oid is the rowid, so
+/// the record keeps NULL for it, as SQLite does for an INTEGER PRIMARY KEY
+/// column. No GRANT has touched a new relation, so `relacl` is NULL, and it
+/// has no row-level security and no policies.
+fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
+    let mut values = vec![ClassValue::Null; CLASS_COLUMN_COUNT];
+    let mut set = |column: &str, value: ClassValue| values[column_position(column)] = value;
+    set("relname", ClassValue::Text(new.name.to_string()));
+    set(
+        "relenginenamespace",
+        ClassValue::Int(i64::from(new.namespace.as_u32())),
     );
-    oid_reg
+    set(
+        "relkind",
+        ClassValue::Text(relkind_letter(new.kind.relation_kind()).to_string()),
+    );
+    set("relowner", ClassValue::Int(role_oid(owner)));
+    set("relownedby", ClassValue::Int(0));
+    set("relrowsecurity", ClassValue::Int(0));
+    set(
+        "relenginename",
+        new.engine_name
+            .map_or(ClassValue::Null, |name| ClassValue::Text(name.to_string())),
+    );
+    values
+}
+
+fn emit_class_value(program: &mut ProgramBuilder, value: ClassValue, dest: usize) {
+    match value {
+        ClassValue::Null => program.emit_insn(Insn::Null {
+            dest,
+            dest_end: None,
+        }),
+        ClassValue::Int(value) => program.emit_insn(Insn::Integer { value, dest }),
+        ClassValue::Text(value) => program.emit_insn(Insn::String8 { value, dest }),
+        ClassValue::Register(src_reg) => program.emit_insn(Insn::Copy {
+            src_reg,
+            dst_reg: dest,
+            extra_amount: 0,
+        }),
+    }
 }
 
 /// Makes column `column` of the table with oid `table_oid` the owner of
@@ -1505,26 +2486,26 @@ fn emit_class_row_set_owned_by(
     column: Option<&str>,
 ) {
     emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
+        emit_class_row_update(
             program,
-            ClassRecordColumn::Literal(name.to_string()),
-            ClassRecordColumn::LiteralInt(i64::from(namespace.as_u32())),
-            ClassRecordColumn::Register(row.relkind_reg),
-            ClassRecordColumn::Register(row.relowner_reg),
-            ClassRecordColumn::LiteralInt(table_oid),
-            ClassRecordColumn::Register(row.relacl_reg),
-            ClassRecordColumn::Register(row.relrowsecurity_reg),
-            ClassRecordColumn::Register(row.relpolicies_reg),
-            match column {
-                Some(column) => ClassRecordColumn::Literal(column.to_string()),
-                None => ClassRecordColumn::Null,
-            },
+            cursors,
+            row,
+            vec![
+                (COLUMN_RELOWNEDBY, ClassValue::Int(table_oid)),
+                (
+                    COLUMN_RELOWNEDBYCOLUMN,
+                    match column {
+                        Some(column) => ClassValue::Text(column.to_string()),
+                        None => ClassValue::Null,
+                    },
+                ),
+            ],
         );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
     });
 }
 
-/// Deletes the class row of relation `name` of `namespace`.
+/// Deletes the class row of the relation that the schema calls `name` in
+/// `namespace`.
 fn emit_class_row_delete(
     program: &mut ProgramBuilder,
     cursors: &ClassTableCursors,
@@ -1532,23 +2513,34 @@ fn emit_class_row_delete(
     name: &str,
 ) {
     emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        emit_class_name_index_delete(program, cursors, namespace, name, row.rowid_reg);
-        // Marked as part of an update so that changes() does not count it.
-        program.emit_insn(Insn::Delete {
-            cursor_id: cursors.table_cursor_id,
-            table_name: CLASSES_TABLE_NAME.to_string(),
-            is_part_of_update: true,
-        });
+        cursors.writer.delete(program, row);
     });
-    ClassDropped {
+    ClassDropped::EngineName {
         namespace,
         name: name.to_string(),
     }
     .emit(program);
 }
 
+/// Deletes the class row with the oid `index_oid`, that of the primary key
+/// index of the rowid table with oid `table_oid`.
+fn emit_class_row_delete_rowid_primary_key_index(
+    program: &mut ProgramBuilder,
+    cursors: &ClassTableCursors,
+    table_oid: i64,
+    index_oid: i64,
+) {
+    emit_find_class_row_by(
+        program,
+        cursors,
+        ClassKey::Oid(index_oid),
+        |program, row| cursors.writer.delete(program, row),
+    );
+    ClassDropped::RowidPrimaryKeyIndexOf { table_oid }.emit(program);
+}
+
 /// Renames the class row of relation `old_name` of `namespace` to
-/// `new_name`, keeping its oid and owner.
+/// `new_name`, in PostgreSQL and in the schema, keeping its oid and owner.
 fn emit_class_row_rename(
     program: &mut ProgramBuilder,
     cursors: &ClassTableCursors,
@@ -1557,23 +2549,42 @@ fn emit_class_row_rename(
     new_name: &str,
 ) {
     emit_find_class_row(program, cursors, namespace, old_name, |program, row| {
-        emit_class_name_index_delete(program, cursors, namespace, old_name, row.rowid_reg);
-        emit_class_name_index_insert(program, cursors, namespace, new_name, row.rowid_reg);
-        let record_reg = emit_class_record(
+        emit_class_row_update(
             program,
-            ClassRecordColumn::Literal(new_name.to_string()),
-            ClassRecordColumn::LiteralInt(i64::from(namespace.as_u32())),
-            ClassRecordColumn::Register(row.relkind_reg),
-            ClassRecordColumn::Register(row.relowner_reg),
-            ClassRecordColumn::Register(row.relownedby_reg),
-            ClassRecordColumn::Register(row.relacl_reg),
-            ClassRecordColumn::Register(row.relrowsecurity_reg),
-            ClassRecordColumn::Register(row.relpolicies_reg),
-            ClassRecordColumn::Register(row.relownedbycolumn_reg),
+            cursors,
+            row,
+            vec![
+                (COLUMN_RELNAME, ClassValue::Text(new_name.to_string())),
+                (COLUMN_RELENGINENAME, ClassValue::Text(new_name.to_string())),
+            ],
         );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
     });
     ClassRenamed {
+        namespace,
+        old_name: old_name.to_string(),
+        new_name: new_name.to_string(),
+    }
+    .emit(program);
+}
+
+/// Changes the name that the schema gives the relation `old_name` of
+/// `namespace` to `new_name`. The relation keeps its PostgreSQL name.
+fn emit_class_row_rename_engine_name(
+    program: &mut ProgramBuilder,
+    cursors: &ClassTableCursors,
+    namespace: NamespaceId,
+    old_name: &str,
+    new_name: &str,
+) {
+    emit_find_class_row(program, cursors, namespace, old_name, |program, row| {
+        emit_class_row_update(
+            program,
+            cursors,
+            row,
+            vec![(COLUMN_RELENGINENAME, ClassValue::Text(new_name.to_string()))],
+        );
+    });
+    ClassEngineNameChanged {
         namespace,
         old_name: old_name.to_string(),
         new_name: new_name.to_string(),
@@ -1586,8 +2597,7 @@ fn emit_class_row_rename(
 fn emit_class_row_set_owner(
     program: &mut ProgramBuilder,
     cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name: &str,
+    oid: i64,
     owner: RoleId,
     acl: Option<&Acl>,
 ) {
@@ -1597,26 +2607,18 @@ fn emit_class_row_set_owner(
         dest: owner_reg,
     });
     let acl_reg = emit_acl(program, acl);
-    emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
+    emit_find_class_row_by(program, cursors, ClassKey::Oid(oid), |program, row| {
+        emit_class_row_update(
             program,
-            ClassRecordColumn::Literal(name.to_string()),
-            ClassRecordColumn::LiteralInt(i64::from(namespace.as_u32())),
-            ClassRecordColumn::Register(row.relkind_reg),
-            ClassRecordColumn::Register(owner_reg),
-            ClassRecordColumn::Register(row.relownedby_reg),
-            ClassRecordColumn::Register(acl_reg),
-            ClassRecordColumn::Register(row.relrowsecurity_reg),
-            ClassRecordColumn::Register(row.relpolicies_reg),
-            ClassRecordColumn::Register(row.relownedbycolumn_reg),
+            cursors,
+            row,
+            vec![
+                (COLUMN_RELOWNER, ClassValue::Int(role_oid(owner))),
+                (COLUMN_RELPRIVILEGES, ClassValue::Register(acl_reg)),
+            ],
         );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
     });
-    OwnerSet {
-        namespace,
-        name: name.to_string(),
-    }
-    .emit(program, owner_reg, acl_reg);
+    OwnerSet { oid }.emit(program, owner_reg, acl_reg);
 }
 
 /// Sets the access control list of the class row of relation `name` of
@@ -1630,19 +2632,12 @@ fn emit_class_row_set_acl(
 ) {
     let acl_reg = emit_acl(program, Some(acl));
     emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
+        emit_class_row_update(
             program,
-            ClassRecordColumn::Literal(name.to_string()),
-            ClassRecordColumn::LiteralInt(i64::from(namespace.as_u32())),
-            ClassRecordColumn::Register(row.relkind_reg),
-            ClassRecordColumn::Register(row.relowner_reg),
-            ClassRecordColumn::Register(row.relownedby_reg),
-            ClassRecordColumn::Register(acl_reg),
-            ClassRecordColumn::Register(row.relrowsecurity_reg),
-            ClassRecordColumn::Register(row.relpolicies_reg),
-            ClassRecordColumn::Register(row.relownedbycolumn_reg),
+            cursors,
+            row,
+            vec![(COLUMN_RELPRIVILEGES, ClassValue::Register(acl_reg))],
         );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
     });
     AclSet {
         namespace,
@@ -1661,19 +2656,12 @@ fn emit_class_row_set_row_security(
     enabled: bool,
 ) {
     emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
+        emit_class_row_update(
             program,
-            ClassRecordColumn::Literal(name.to_string()),
-            ClassRecordColumn::LiteralInt(i64::from(namespace.as_u32())),
-            ClassRecordColumn::Register(row.relkind_reg),
-            ClassRecordColumn::Register(row.relowner_reg),
-            ClassRecordColumn::Register(row.relownedby_reg),
-            ClassRecordColumn::Register(row.relacl_reg),
-            ClassRecordColumn::LiteralInt(i64::from(enabled)),
-            ClassRecordColumn::Register(row.relpolicies_reg),
-            ClassRecordColumn::Register(row.relownedbycolumn_reg),
+            cursors,
+            row,
+            vec![(COLUMN_RELROWSECURITY, ClassValue::Int(i64::from(enabled)))],
         );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
     });
     RowSecuritySet {
         namespace,
@@ -1683,110 +2671,39 @@ fn emit_class_row_set_row_security(
     .emit(program);
 }
 
-/// What a statement stores in `relpolicies`.
-enum StoredPolicies {
-    /// NULL, for no policies.
-    None,
-    Text(String),
-    /// The stored form of policies, one of which is new and gets the next
-    /// oid, which goes between the two parts.
-    WithNewOid {
-        before_oid: String,
-        after_oid: String,
-    },
-}
-
-/// Sets `relpolicies` of the class row of table `name` of `namespace` to
-/// `stored`.
-fn emit_class_row_set_policies(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name: &str,
-    stored: StoredPolicies,
-) {
-    let policies_reg = program.alloc_register();
-    match stored {
-        StoredPolicies::None => {
-            program.emit_insn(Insn::Null {
-                dest: policies_reg,
-                dest_end: None,
-            });
-        }
-        StoredPolicies::Text(text) => {
-            program.emit_insn(Insn::String8 {
-                value: text,
-                dest: policies_reg,
-            });
-        }
-        StoredPolicies::WithNewOid {
-            before_oid,
-            after_oid,
-        } => {
-            let oid_reg = emit_allocate_oid(program, cursors);
-            program.emit_insn(Insn::String8 {
-                value: before_oid,
-                dest: policies_reg,
-            });
-            program.emit_insn(Insn::Concat {
-                lhs: policies_reg,
-                rhs: oid_reg,
-                dest: policies_reg,
-            });
-            let after_oid_reg = program.emit_string8_new_reg(after_oid);
-            program.emit_insn(Insn::Concat {
-                lhs: policies_reg,
-                rhs: after_oid_reg,
-                dest: policies_reg,
-            });
-        }
-    }
-    emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        let record_reg = emit_class_record(
-            program,
-            ClassRecordColumn::Literal(name.to_string()),
-            ClassRecordColumn::LiteralInt(i64::from(namespace.as_u32())),
-            ClassRecordColumn::Register(row.relkind_reg),
-            ClassRecordColumn::Register(row.relowner_reg),
-            ClassRecordColumn::Register(row.relownedby_reg),
-            ClassRecordColumn::Register(row.relacl_reg),
-            ClassRecordColumn::Register(row.relrowsecurity_reg),
-            ClassRecordColumn::Register(policies_reg),
-            ClassRecordColumn::Register(row.relownedbycolumn_reg),
-        );
-        emit_class_row_overwrite(program, cursors, row.rowid_reg, record_reg);
-    });
-    PoliciesSet {
-        namespace,
-        name: name.to_string(),
-    }
-    .emit(program, policies_reg);
-}
-
 /// A class row that the statement inserted.
 #[derive(Debug)]
 struct ClassCreated {
     namespace: NamespaceId,
     name: String,
+    engine_name: Option<String>,
     kind: RelationKind,
 }
 
 impl ClassCreated {
-    /// `oid_reg` holds the oid the row was stored under and `owner_reg` its
-    /// `relowner`.
-    fn emit(self, program: &mut ProgramBuilder, oid_reg: usize, owner_reg: usize) {
-        emit_catalog_apply(program, self, vec![oid_reg, owner_reg]);
+    /// `oid_reg` holds the oid the row was stored under, `owner_reg` its
+    /// `relowner` and `indexed_table_reg` its `relindrelid`.
+    fn emit(
+        self,
+        program: &mut ProgramBuilder,
+        oid_reg: usize,
+        owner_reg: usize,
+        indexed_table_reg: usize,
+    ) {
+        emit_catalog_apply(program, self, vec![oid_reg, owner_reg, indexed_table_reg]);
     }
 
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
-        let [oid, owner] = values else {
+        let [oid, owner, indexed_table] = values else {
             return Err(LimboError::InternalError(
-                "a created relation carries its oid and owner".to_string(),
+                "a created relation carries its oid, owner and indexed table".to_string(),
             ));
         };
         classes.add(RelationClass {
             oid: read_back_integer(oid)?,
             relname: self.name.clone(),
+            engine_name: self.engine_name.clone(),
+            relindrelid: read_back_integer(indexed_table)?,
             relnamespace: self.namespace,
             relkind: self.kind,
             relowner: RoleId::from_stored(read_back_integer(owner)?),
@@ -1802,9 +2719,14 @@ impl ClassCreated {
 
 /// A class row that the statement deleted.
 #[derive(Debug)]
-struct ClassDropped {
-    namespace: NamespaceId,
-    name: String,
+enum ClassDropped {
+    EngineName {
+        namespace: NamespaceId,
+        name: String,
+    },
+    RowidPrimaryKeyIndexOf {
+        table_oid: i64,
+    },
 }
 
 impl ClassDropped {
@@ -1813,12 +2735,25 @@ impl ClassDropped {
     }
 
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
-        classes.remove(self.namespace, &self.name);
+        match self {
+            Self::EngineName { namespace, name } => {
+                classes.remove(*namespace, name);
+            }
+            Self::RowidPrimaryKeyIndexOf { table_oid } => {
+                let oid = classes
+                    .indexes_of(*table_oid)
+                    .find(|class| class.engine_name.is_none())
+                    .map(|class| class.oid);
+                if let Some(oid) = oid {
+                    classes.remove_by_oid(oid);
+                }
+            }
+        }
         Ok(())
     }
 }
 
-/// A class row whose `relname` the statement changed.
+/// A class row whose `relname` and engine name the statement changed.
 #[derive(Debug)]
 struct ClassRenamed {
     namespace: NamespaceId,
@@ -1834,6 +2769,30 @@ impl ClassRenamed {
     fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
         if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
             class.relname.clone_from(&self.new_name);
+            class.engine_name = Some(self.new_name.clone());
+            classes.add(class);
+        }
+        Ok(())
+    }
+}
+
+/// A class row whose engine name the statement changed, and whose `relname`
+/// stays.
+#[derive(Debug)]
+struct ClassEngineNameChanged {
+    namespace: NamespaceId,
+    old_name: String,
+    new_name: String,
+}
+
+impl ClassEngineNameChanged {
+    fn emit(self, program: &mut ProgramBuilder) {
+        emit_catalog_apply(program, self, vec![]);
+    }
+
+    fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
+        if let Some(mut class) = classes.remove(self.namespace, &self.old_name) {
+            class.engine_name = Some(self.new_name.clone());
             classes.add(class);
         }
         Ok(())
@@ -1902,8 +2861,7 @@ impl OwnerColumnRenamed {
 /// A class row whose `relowner` and `relacl` the statement set.
 #[derive(Debug)]
 struct OwnerSet {
-    namespace: NamespaceId,
-    name: String,
+    oid: i64,
 }
 
 impl OwnerSet {
@@ -1918,7 +2876,7 @@ impl OwnerSet {
                 "an owner change carries the new owner and the list it leaves".to_string(),
             ));
         };
-        if let Some(class) = classes.get_mut_by_name(self.namespace, &self.name) {
+        if let Some(class) = classes.by_oid.get_mut(&self.oid) {
             class.relowner = RoleId::from_stored(read_back_integer(owner)?);
             class.relacl = read_back_acl(acl)?;
         }
@@ -1973,27 +2931,59 @@ impl RowSecuritySet {
     }
 }
 
-/// A class row whose `relpolicies` the statement set.
+/// A policy that the statement created on the table `name` of `namespace`.
 #[derive(Debug)]
-struct PoliciesSet {
+struct PolicyCreated {
     namespace: NamespaceId,
     name: String,
+    policy: RowPolicy,
+    using_sql: Option<String>,
+    check_sql: Option<String>,
 }
 
-impl PoliciesSet {
-    /// `policies_reg` holds the new `relpolicies`.
-    fn emit(self, program: &mut ProgramBuilder, policies_reg: usize) {
-        emit_catalog_apply(program, self, vec![policies_reg]);
+impl PolicyCreated {
+    /// `oid_reg` holds the oid that the row of the policy was stored under.
+    fn emit(self, program: &mut ProgramBuilder, oid_reg: usize) {
+        emit_catalog_apply(program, self, vec![oid_reg]);
     }
 
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
-        let [relpolicies] = values else {
+        let [oid] = values else {
             return Err(LimboError::InternalError(
-                "a policy change carries the policies it leaves".to_string(),
+                "a created policy carries its oid".to_string(),
             ));
         };
+        let oid = read_back_integer(oid)?;
         if let Some(class) = classes.get_mut_by_name(self.namespace, &self.name) {
-            class.relpolicies = read_back_policies(relpolicies)?;
+            class.relpolicies.push(
+                PolicyDetails {
+                    oid,
+                    using_sql: self.using_sql.clone(),
+                    check_sql: self.check_sql.clone(),
+                },
+                self.policy.clone(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A policy of the table `name` of `namespace` that the statement dropped.
+#[derive(Debug)]
+struct PolicyDropped {
+    namespace: NamespaceId,
+    name: String,
+    policy_name: String,
+}
+
+impl PolicyDropped {
+    fn emit(self, program: &mut ProgramBuilder) {
+        emit_catalog_apply(program, self, vec![]);
+    }
+
+    fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
+        if let Some(class) = classes.get_mut_by_name(self.namespace, &self.name) {
+            class.relpolicies.remove(&self.policy_name);
         }
         Ok(())
     }
@@ -2017,12 +3007,14 @@ apply_to_class_catalog!(
     ClassCreated,
     ClassDropped,
     ClassRenamed,
+    ClassEngineNameChanged,
     OwnerColumnSet,
     OwnerColumnRenamed,
     OwnerSet,
     AclSet,
     RowSecuritySet,
-    PoliciesSet,
+    PolicyCreated,
+    PolicyDropped,
 );
 
 /// An integer the emitted instruction read back from a register.
@@ -2051,20 +3043,6 @@ fn read_back_acl(value: &Value) -> turso_core::Result<Option<Acl>> {
     }
 }
 
-fn read_back_policies(value: &Value) -> turso_core::Result<TablePolicies> {
-    match value {
-        Value::Null => Ok(TablePolicies::default()),
-        Value::Text(text) => policies::parse(text.as_str()).ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "the relation change read back invalid policies {text:?}"
-            ))
-        }),
-        other => Err(LimboError::InternalError(format!(
-            "the relation change read back {other:?} where policies were written"
-        ))),
-    }
-}
-
 /// Puts `acl` in its stored form, or NULL for none, in a new register.
 fn emit_acl(program: &mut ProgramBuilder, acl: Option<&Acl>) -> usize {
     match acl {
@@ -2080,277 +3058,129 @@ fn emit_acl(program: &mut ProgramBuilder, acl: Option<&Acl>) -> usize {
     }
 }
 
-/// The registers that [`emit_find_class_row`] fills for the found row.
-struct FoundClassRow {
-    rowid_reg: usize,
-    relkind_reg: usize,
-    relowner_reg: usize,
-    relownedby_reg: usize,
-    relacl_reg: usize,
-    relrowsecurity_reg: usize,
-    relpolicies_reg: usize,
-    relownedbycolumn_reg: usize,
-}
-
-/// Scans the classes table for the row of relation `name` of `namespace` and
-/// runs `found` with the cursor on it. Emits nothing after the scan when the
-/// row does not exist, so a relation without a row is tolerated.
+/// Scans the classes table for the row of the relation that the schema calls
+/// `name` in `namespace` and runs `found` with the cursor on it. Emits nothing
+/// after the scan when the row does not exist, so a relation without a row is
+/// tolerated.
 fn emit_find_class_row(
     program: &mut ProgramBuilder,
     cursors: &ClassTableCursors,
     namespace: NamespaceId,
     name: &str,
-    found: impl FnOnce(&mut ProgramBuilder, &FoundClassRow),
+    found: impl FnOnce(&mut ProgramBuilder, &RowRegs),
 ) {
-    let name_reg = program.emit_string8_new_reg(name.to_string());
-    let namespace_reg = program.alloc_register();
-    program.emit_insn(Insn::Integer {
-        value: i64::from(namespace.as_u32()),
-        dest: namespace_reg,
-    });
+    emit_find_class_row_by(
+        program,
+        cursors,
+        ClassKey::EngineName(namespace, name),
+        found,
+    );
+}
 
+/// How a scan of the classes table recognizes its row.
+#[derive(Clone, Copy)]
+enum ClassKey<'a> {
+    Oid(i64),
+    /// The relation that the schema calls this in the namespace.
+    EngineName(NamespaceId, &'a str),
+}
+
+fn emit_find_class_row_by(
+    program: &mut ProgramBuilder,
+    cursors: &ClassTableCursors,
+    key: ClassKey<'_>,
+    found: impl FnOnce(&mut ProgramBuilder, &RowRegs),
+) {
+    let loop_start = program.allocate_label();
     let loop_end = program.allocate_label();
     let done = program.allocate_label();
-    program.emit_insn(Insn::Rewind {
-        cursor_id: cursors.table_cursor_id,
-        pc_if_empty: loop_end,
-    });
-    let loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(loop_start);
-
     let next = program.allocate_label();
     let column_reg = program.alloc_register();
-    program.emit_column_or_rowid(cursors.table_cursor_id, 2, column_reg);
-    program.emit_insn(Insn::Ne {
-        lhs: column_reg,
-        rhs: namespace_reg,
-        target_pc: next,
-        flags: CmpInsFlags::default().jump_if_null(),
-        collation: CollationSeq::for_internal_values(),
-    });
-    program.emit_column_or_rowid(cursors.table_cursor_id, 1, column_reg);
-    program.emit_insn(Insn::Ne {
-        lhs: column_reg,
-        rhs: name_reg,
-        target_pc: next,
-        flags: CmpInsFlags::default().jump_if_null(),
-        collation: CollationSeq::NOCASE,
-    });
+    match key {
+        ClassKey::Oid(oid) => {
+            program.emit_insn(Insn::Integer {
+                value: oid,
+                dest: column_reg,
+            });
+            program.emit_insn(Insn::SeekRowid {
+                cursor_id: cursors.writer.table_cursor(),
+                src_reg: column_reg,
+                target_pc: loop_end,
+            });
+            program.preassign_label_to_next_insn(loop_start);
+        }
+        ClassKey::EngineName(namespace, name) => {
+            let name_reg = program.emit_string8_new_reg(name.to_string());
+            let namespace_reg = program.alloc_register();
+            program.emit_insn(Insn::Integer {
+                value: i64::from(namespace.as_u32()),
+                dest: namespace_reg,
+            });
+            program.emit_insn(Insn::Rewind {
+                cursor_id: cursors.writer.table_cursor(),
+                pc_if_empty: loop_end,
+            });
+            program.preassign_label_to_next_insn(loop_start);
+            program.emit_column_or_rowid(
+                cursors.writer.table_cursor(),
+                COLUMN_RELENGINENAMESPACE,
+                column_reg,
+            );
+            program.emit_insn(Insn::Ne {
+                lhs: column_reg,
+                rhs: namespace_reg,
+                target_pc: next,
+                flags: CmpInsFlags::default().jump_if_null(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            program.emit_column_or_rowid(
+                cursors.writer.table_cursor(),
+                COLUMN_RELENGINENAME,
+                column_reg,
+            );
+            program.emit_insn(Insn::Ne {
+                lhs: column_reg,
+                rhs: name_reg,
+                target_pc: next,
+                flags: CmpInsFlags::default().jump_if_null(),
+                collation: cursors.name_collation.clone(),
+            });
+        }
+    }
 
-    let row = FoundClassRow {
-        rowid_reg: program.alloc_register(),
-        relkind_reg: program.alloc_register(),
-        relowner_reg: program.alloc_register(),
-        relownedby_reg: program.alloc_register(),
-        relacl_reg: program.alloc_register(),
-        relrowsecurity_reg: program.alloc_register(),
-        relpolicies_reg: program.alloc_register(),
-        relownedbycolumn_reg: program.alloc_register(),
-    };
-    program.emit_insn(Insn::RowId {
-        cursor_id: cursors.table_cursor_id,
-        dest: row.rowid_reg,
-    });
-    program.emit_column_or_rowid(cursors.table_cursor_id, 3, row.relkind_reg);
-    program.emit_column_or_rowid(cursors.table_cursor_id, 4, row.relowner_reg);
-    program.emit_column_or_rowid(cursors.table_cursor_id, 5, row.relownedby_reg);
-    program.emit_column_or_rowid(cursors.table_cursor_id, 6, row.relacl_reg);
-    program.emit_column_or_rowid(cursors.table_cursor_id, 7, row.relrowsecurity_reg);
-    program.emit_column_or_rowid(cursors.table_cursor_id, 8, row.relpolicies_reg);
-    program.emit_column_or_rowid(cursors.table_cursor_id, 9, row.relownedbycolumn_reg);
+    let row = cursors.writer.read_row(program);
     found(program, &row);
     program.emit_insn(Insn::Goto { target_pc: done });
 
     program.preassign_label_to_next_insn(next);
-    program.emit_insn(Insn::Next {
-        cursor_id: cursors.table_cursor_id,
-        pc_if_next: loop_start,
-        fullscan: false,
-        is_index: false,
-    });
+    if !matches!(key, ClassKey::Oid(_)) {
+        program.emit_insn(Insn::Next {
+            cursor_id: cursors.writer.table_cursor(),
+            pc_if_next: loop_start,
+            fullscan: false,
+            is_index: false,
+        });
+    }
     program.preassign_label_to_next_insn(loop_end);
     program.preassign_label_to_next_insn(done);
 }
 
-/// What a column of a rewritten class record is built from.
-enum ClassRecordColumn {
-    Literal(String),
-    LiteralInt(i64),
-    Null,
-    Register(usize),
-}
-
-/// Builds a class record `(NULL, relname, relnamespace, relkind, relowner,
-/// relownedby, relacl, relrowsecurity, relpolicies, relownedbycolumn)` and
-/// returns its register.
-#[allow(clippy::too_many_arguments)]
-fn emit_class_record(
-    program: &mut ProgramBuilder,
-    relname: ClassRecordColumn,
-    relnamespace: ClassRecordColumn,
-    relkind: ClassRecordColumn,
-    relowner: ClassRecordColumn,
-    relownedby: ClassRecordColumn,
-    relacl: ClassRecordColumn,
-    relrowsecurity: ClassRecordColumn,
-    relpolicies: ClassRecordColumn,
-    relownedbycolumn: ClassRecordColumn,
-) -> usize {
-    let first_column_reg = program.alloc_registers(CLASS_COLUMN_COUNT);
-    program.emit_insn(Insn::Null {
-        dest: first_column_reg,
-        dest_end: None,
-    });
-    for (offset, column) in [
-        relname,
-        relnamespace,
-        relkind,
-        relowner,
-        relownedby,
-        relacl,
-        relrowsecurity,
-        relpolicies,
-        relownedbycolumn,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let dest = first_column_reg + 1 + offset;
-        match column {
-            ClassRecordColumn::Literal(value) => {
-                program.emit_insn(Insn::String8 { value, dest });
-            }
-            ClassRecordColumn::LiteralInt(value) => {
-                program.emit_insn(Insn::Integer { value, dest });
-            }
-            ClassRecordColumn::Null => {
-                program.emit_insn(Insn::Null {
-                    dest,
-                    dest_end: None,
-                });
-            }
-            ClassRecordColumn::Register(src_reg) => {
-                program.emit_insn(Insn::Copy {
-                    src_reg,
-                    dst_reg: dest,
-                    extra_amount: 0,
-                });
-            }
-        }
-    }
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(first_column_reg),
-        count: to_u32(CLASS_COLUMN_COUNT),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-    record_reg
-}
-
-/// Replaces the class row at `rowid_reg` with `record_reg`. The cursor is on
-/// the row. The delete first ends the old version under MVCC, where an
-/// update is a delete and an insert.
-fn emit_class_row_overwrite(
+/// Gives the columns of `changes` of the found class row `row` their new
+/// values. The cursor is on the row.
+fn emit_class_row_update(
     program: &mut ProgramBuilder,
     cursors: &ClassTableCursors,
-    rowid_reg: usize,
-    record_reg: usize,
+    row: &RowRegs,
+    changes: Vec<(usize, ClassValue)>,
 ) {
-    if program.is_mvcc_enabled() {
-        program.emit_insn(Insn::Delete {
-            cursor_id: cursors.table_cursor_id,
-            table_name: CLASSES_TABLE_NAME.to_string(),
-            is_part_of_update: true,
+    let changed: Vec<usize> = changes.iter().map(|(column, _)| *column).collect();
+    cursors
+        .writer
+        .update(program, row, &changed, Duplicates::Refuse, |program| {
+            for (column, value) in changes {
+                emit_class_value(program, value, row.column(column));
+            }
         });
-    }
-    program.emit_insn(Insn::Insert {
-        cursor: cursors.table_cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_all_change_counts()
-            .require_seek(),
-        table_name: CLASSES_TABLE_NAME.to_string(),
-    });
-}
-
-/// Adds `(namespace, name, rowid)` to the name index, failing if another
-/// relation of the namespace has the name. The schema has already rejected a
-/// name it knows, so this only fails if the stored table has a relation the
-/// schema does not.
-fn emit_class_name_index_insert(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name: &str,
-    rowid_reg: usize,
-) {
-    let key_reg = program.alloc_registers(3);
-    program.emit_insn(Insn::Integer {
-        value: i64::from(namespace.as_u32()),
-        dest: key_reg,
-    });
-    program.emit_insn(Insn::String8 {
-        value: name.to_string(),
-        dest: key_reg + 1,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: rowid_reg,
-        dst_reg: key_reg + 2,
-        extra_amount: 0,
-    });
-    emit_unique_index_insert(
-        program,
-        cursors.index_cursor_id,
-        &cursors.index_name,
-        key_reg,
-        3,
-        format!("relation \"{name}\" already has a class row"),
-    );
-}
-
-/// Removes `(namespace, name, rowid)` from the name index.
-fn emit_class_name_index_delete(
-    program: &mut ProgramBuilder,
-    cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name: &str,
-    rowid_reg: usize,
-) {
-    let key_reg = program.alloc_registers(3);
-    program.emit_insn(Insn::Integer {
-        value: i64::from(namespace.as_u32()),
-        dest: key_reg,
-    });
-    program.emit_insn(Insn::String8 {
-        value: name.to_string(),
-        dest: key_reg + 1,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: rowid_reg,
-        dst_reg: key_reg + 2,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::IdxDelete {
-        start_reg: key_reg,
-        num_regs: 3,
-        cursor_id: cursors.index_cursor_id,
-        raise_error_if_no_matching_entry: true,
-    });
-}
-
-/// Reads the highest oid ever used from the `sqlite_sequence` row named
-/// after the classes table into the returned register: an integer, zero
-/// when the row does not exist.
-fn emit_read_oid_watermark(program: &mut ProgramBuilder, seq_cursor_id: usize) -> usize {
-    let name_reg = program.emit_string8_new_reg(CLASSES_TABLE_NAME.to_string());
-    let watermark_reg = program.alloc_register();
-    let rowid_reg = program.alloc_register();
-    emit_sqlite_sequence_row_read(program, seq_cursor_id, name_reg, watermark_reg, rowid_reg);
-    watermark_reg
 }
 
 #[cfg(test)]
@@ -2376,10 +3206,11 @@ mod tests {
     }
 
     #[test]
-    fn class_created_refuses_values_that_are_not_an_oid_and_an_owner() {
+    fn class_created_refuses_values_that_are_not_an_oid_an_owner_and_a_table() {
         let created = ClassCreated {
             namespace: NamespaceId::ROOT,
             name: "t".to_string(),
+            engine_name: Some("t".to_string()),
             kind: RelationKind::Table,
         };
         let mut classes = ClassCatalog::default();
@@ -2387,7 +3218,11 @@ mod tests {
         let missing_owner = created.apply_to(&mut classes, &[Value::from_i64(TABLE_OID)]);
         let text_oid = created.apply_to(
             &mut classes,
-            &[Value::build_text("t"), Value::from_i64(ALICE)],
+            &[
+                Value::build_text("t"),
+                Value::from_i64(ALICE),
+                Value::from_i64(0),
+            ],
         );
 
         assert!(matches!(missing_owner, Err(LimboError::InternalError(_))));
@@ -2417,7 +3252,7 @@ mod tests {
     fn class_dropped_removes_the_row() {
         let mut classes = table_and_sequence();
 
-        ClassDropped {
+        ClassDropped::EngineName {
             namespace: NamespaceId::ROOT,
             name: "t".to_string(),
         }
@@ -2469,10 +3304,7 @@ mod tests {
     fn owner_set_reads_back_the_owner_and_the_access_control_list() {
         let mut classes = table_and_sequence();
         let acl = Acl::default_for(RelationKind::Table, role_oid(RoleId::from_stored(BOB)));
-        let owner_set = OwnerSet {
-            namespace: NamespaceId::ROOT,
-            name: "t".to_string(),
-        };
+        let owner_set = OwnerSet { oid: TABLE_OID };
 
         owner_set
             .apply_to(
@@ -2541,21 +3373,43 @@ mod tests {
     }
 
     #[test]
-    fn policies_set_reads_back_the_policies() {
+    fn a_created_policy_has_the_oid_it_reads_back_and_a_dropped_one_is_gone() {
         let mut classes = table_and_sequence();
-        let policies_set = PoliciesSet {
+        let created = PolicyCreated {
             namespace: NamespaceId::ROOT,
             name: "t".to_string(),
+            policy: RowPolicy {
+                name: "p".to_string(),
+                permissive: true,
+                command: ast::PolicyCommand::All,
+                roles: vec![RoleId::PUBLIC],
+                using_expr: None,
+                check_expr: None,
+            },
+            using_sql: None,
+            check_sql: None,
         };
 
-        policies_set.apply_to(&mut classes, &[Value::Null]).unwrap();
+        created
+            .apply_to(&mut classes, &[Value::from_i64(20000)])
+            .unwrap();
+        let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
+        assert_eq!(table.relpolicies.oid_of("p"), Some(20000));
+
+        let not_an_oid = created.apply_to(&mut classes, &[Value::build_text("?")]);
+        let no_value = created.apply_to(&mut classes, &[]);
+        assert!(matches!(not_an_oid, Err(LimboError::InternalError(_))));
+        assert!(matches!(no_value, Err(LimboError::InternalError(_))));
+
+        PolicyDropped {
+            namespace: NamespaceId::ROOT,
+            name: "t".to_string(),
+            policy_name: "p".to_string(),
+        }
+        .apply_to(&mut classes, &[])
+        .unwrap();
         let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
         assert!(table.relpolicies.is_empty());
-
-        let not_policies = policies_set.apply_to(&mut classes, &[Value::build_text("?")]);
-        let no_value = policies_set.apply_to(&mut classes, &[]);
-        assert!(matches!(not_policies, Err(LimboError::InternalError(_))));
-        assert!(matches!(no_value, Err(LimboError::InternalError(_))));
     }
 
     #[test]
@@ -2589,73 +3443,19 @@ mod tests {
             ClassCreated {
                 namespace: NamespaceId::ROOT,
                 name: name.to_string(),
+                engine_name: Some(name.to_string()),
                 kind,
             }
             .apply_to(
                 &mut classes,
-                &[Value::from_i64(oid), Value::from_i64(ALICE)],
+                &[
+                    Value::from_i64(oid),
+                    Value::from_i64(ALICE),
+                    Value::from_i64(0),
+                ],
             )
             .unwrap();
         }
         classes
-    }
-
-    /// A table that a user can name in an attached database is in no
-    /// schema, as in a file that the SQLite frontend made.
-    #[test]
-    fn alter_table_in_an_attached_database_refuses_renames_only() {
-        use turso_core::{ConnectOpts, SessionRole};
-
-        let dir = tempfile::tempdir().unwrap();
-        let attached_path = dir.path().join("attached.db");
-        let io = Arc::new(turso_core::PlatformIO::new().unwrap());
-        let opts = turso_core::DatabaseOpts::new().with_attach(true);
-        let attached = turso_core::Database::open_file_with_flags(
-            io.clone(),
-            attached_path.to_str().unwrap(),
-            turso_core::OpenFlags::default(),
-            opts.with_mvcc(true),
-            None,
-            Arc::new(turso_sqlite::SqliteDialect),
-        )
-        .unwrap()
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-        attached
-            .execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)")
-            .unwrap();
-        attached.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
-        attached.close().unwrap();
-        drop(attached);
-
-        let conn = crate::session::open_database_with_io(
-            io,
-            dir.path().join("main.db").to_str().unwrap(),
-            turso_core::OpenFlags::default(),
-            opts,
-        )
-        .unwrap()
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-        conn.execute(format!("ATTACH '{}' AS aux", attached_path.display()))
-            .unwrap();
-
-        for rename in [
-            "ALTER TABLE aux.t RENAME TO t2",
-            "ALTER TABLE aux.t RENAME COLUMN b TO z",
-        ] {
-            let err = conn.execute(rename).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "creating, renaming or dropping relations in an attached database is not supported",
-                "{rename}"
-            );
-        }
-        conn.execute("ALTER TABLE aux.t RENAME COLUMN b TO b")
-            .unwrap();
-        conn.execute("ALTER TABLE aux.t ADD COLUMN d INT").unwrap();
-        conn.execute("ALTER TABLE aux.t DROP COLUMN c").unwrap();
-        conn.execute("INSERT INTO aux.t (a, b, d) VALUES (1, 2, 3)")
-            .unwrap();
     }
 }

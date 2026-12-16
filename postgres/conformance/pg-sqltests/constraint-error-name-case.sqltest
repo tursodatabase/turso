@@ -1,0 +1,75 @@
+# A constraint error names the table as CREATE TABLE or ALTER TABLE wrote
+# its name, as PostgreSQL does. A quoted name keeps its case.
+#
+# The runner matches an error pattern without case. Each pattern starts with
+# (?-i), which makes the match exact.
+
+@database :memory:
+
+test check-error-on-insert-keeps-table-name-case {
+    CREATE TABLE "U" (a int CHECK (a > 0));
+    INSERT INTO "U" VALUES (-1);
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "U" violates check constraint "U_a_check"
+}
+
+test check-error-on-update-keeps-table-name-case {
+    CREATE TABLE "U" (a int CHECK (a > 0));
+    INSERT INTO "U" VALUES (1);
+    UPDATE "U" SET a = -1;
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "U" violates check constraint "U_a_check"
+}
+
+test table-check-error-keeps-table-name-case {
+    CREATE TABLE "Tc" (a int, CONSTRAINT "Pos" CHECK (a > 0));
+    INSERT INTO "Tc" VALUES (-1);
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "Tc" violates check constraint "Pos"
+}
+
+test check-error-in-upsert-keeps-table-name-case {
+    CREATE TABLE "W" (k int PRIMARY KEY, a int CHECK (a > 0));
+    INSERT INTO "W" VALUES (1, 1);
+    INSERT INTO "W" VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET a = -1;
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "W" violates check constraint "W_a_check"
+}
+
+test check-error-in-other-schema-keeps-table-name-case {
+    CREATE SCHEMA "S";
+    CREATE TABLE "S"."T" (a int CHECK (a > 0));
+    INSERT INTO "S"."T" VALUES (-1);
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "T" violates check constraint "T_a_check"
+}
+
+test check-error-after-rename-has-new-table-name {
+    CREATE TABLE "U" (a int CHECK (a > 0));
+    ALTER TABLE "U" RENAME TO "V";
+    INSERT INTO "V" VALUES (-1);
+}
+@sqlstate 23514
+expect error {
+    (?-i)new row for relation "V" violates check constraint "U_a_check"
+}
+
+test unique-error-keeps-table-name-case-in-constraint-name {
+    CREATE TABLE "K" (a int PRIMARY KEY, b int UNIQUE);
+    INSERT INTO "K" VALUES (1, 1);
+    INSERT INTO "K" VALUES (2, 1);
+}
+@sqlstate 23505
+expect error {
+    (?-i)duplicate key value violates unique constraint "K_b_key"
+}

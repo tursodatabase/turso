@@ -1,0 +1,587 @@
+@database :memory:
+
+test cat-append-text {
+    select array['a','b']::text[] || 'c'::text
+}
+expect {
+    {a,b,c}
+}
+
+test cat-prepend-text {
+    select 'c'::text || array['a','b']::text[]
+}
+expect {
+    {c,a,b}
+}
+
+test cat-array-array {
+    select array['a','b']::text[] || array['a','b']::text[]
+}
+expect {
+    {a,b,a,b}
+}
+
+test cat-array-varchar-array {
+    select array['a','b']::text[] || array['a']::varchar[]
+}
+expect {
+    {a,b,a}
+}
+
+test cat-varchar-array-text-array {
+    select array['a']::varchar[] || array['a','b']::text[]
+}
+expect {
+    {a,a,b}
+}
+
+test cat-array-unknown-array-literal {
+    select array['a','b']::text[] || '{c,d}'
+}
+expect {
+    {a,b,c,d}
+}
+
+test cat-unknown-array-literal-array {
+    select '{c,d}' || array['a','b']::text[]
+}
+expect {
+    {c,d,a,b}
+}
+
+test cat-int-append {
+    select array[1,2]::int4[] || 3
+}
+expect {
+    {1,2,3}
+}
+
+test cat-int-prepend {
+    select 3 || array[1,2]::int4[]
+}
+expect {
+    {3,1,2}
+}
+
+test cat-int-array-int-array {
+    select array[1,2]::int4[] || array[1,2]::int4[]
+}
+expect {
+    {1,2,1,2}
+}
+
+test cat-int-append-int8 {
+    select array[1,2]::int4[] || 3::int8
+}
+expect {
+    {1,2,3}
+}
+
+test cat-int-array-text-element {
+    select array[1,2]::int4[] || 'a'::text
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] \|\| text
+}
+
+test cat-int-array-unknown-array {
+    select array[1,2]::int4[] || '{3,4}'
+}
+expect {
+    {1,2,3,4}
+}
+
+test cat-text-array-int {
+    select array['a','b']::text[] || 1
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] \|\| integer
+}
+
+test cat-text-array-int-array {
+    select array['a','b']::text[] || array[1,2]::int4[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] \|\| integer\[\]
+}
+
+test cat-text-array-char {
+    select array['a','b']::text[] || 'r'::"char"
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] \|\| "char"
+}
+
+test cat-char-array-char {
+    select array['r','p']::"char"[] || 'r'::"char"
+}
+expect {
+    {r,p,r}
+}
+
+test cat-char-array-unknown-array {
+    select array['r','p']::"char"[] || '{r,p}'
+}
+expect {
+    {r,p,r,p}
+}
+
+test cat-bool-append {
+    select array[true,false]::bool[] || true
+}
+expect {
+    {t,f,t}
+}
+
+test cat-bool-array-unknown-array {
+    select array[true,false]::bool[] || '{t,f}'
+}
+expect {
+    {t,f,t,f}
+}
+
+test cat-null-array {
+    select array['a','b']::text[] || null
+}
+expect {
+    {a,b}
+}
+
+test cat-three {
+    select array['a','b']::text[] || 'c'::text || 'd'::text
+}
+expect {
+    {a,b,c,d}
+}
+
+test cat-text-text-array {
+    select 'a'::text || 'b'::text || array['a','b']::text[]
+}
+expect {
+    {ab,a,b}
+}
+
+test cat-jsonb-text {
+    select '{"a":1}'::jsonb || 'x'::text
+}
+expect {
+    {"a": 1}x
+}
+
+test cat-text-jsonb {
+    select 'x'::text || '{"a":1}'::jsonb
+}
+expect {
+    x{"a": 1}
+}
+
+test cat-jsonb-char {
+    select '{"a":1}'::jsonb || 'r'::"char"
+}
+expect {
+    {"a": 1}r
+}
+
+test cat-jsonb-int {
+    select '{"a":1}'::jsonb || 1
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: jsonb \|\| integer
+}
+
+test cat-jsonb-date {
+    select '{"a":1}'::jsonb || '2020-01-01'::date
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: jsonb \|\| date
+}
+
+test cat-jsonb-bpchar {
+    select '{"a":1}'::jsonb || 'x'::bpchar
+}
+expect {
+    {"a": 1}x
+}
+
+test cat-jsonb-varchar {
+    select '{"a":1}'::jsonb || 'x'::varchar
+}
+expect {
+    {"a": 1}x
+}
+
+test cat-json-json {
+    select '{"a":1}'::json || '{"b":2}'::json
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: json \|\| json
+}
+
+test cat-json-text {
+    select '{"a":1}'::json || 'x'::text
+}
+expect {
+    {"a":1}x
+}
+
+test cat-array-column {
+    create table t (a text[]); insert into t values ('{x}'); select a || 'y'::text, a || a, 'z'::text || a from t
+}
+expect {
+    {x,y}|{x,x}|{z,x}
+}
+
+test cat-int-array-column {
+    create table t (a int[]); insert into t values ('{1}'); select a || 2, a || a, 3 || a from t
+}
+expect {
+    {1,2}|{1,1}|{3,1}
+}
+
+test cat-char-array-column {
+    create table t (a "char"[]); insert into t values ('{r}'); select a || 'p'::"char", a || a from t
+}
+expect {
+    {r,p}|{r,r}
+}
+
+test cat-where-array {
+    create table t (a text[]); insert into t values ('{x}'),('{y}'); select a from t where a || 'q'::text = array['x','q'] 
+}
+expect {
+    {x}
+}
+
+test cmp-eq-same {
+    select array['a','b']::text[] = array['a','b']::text[]
+}
+expect {
+    t
+}
+
+test cmp-eq-literal {
+    select array[1,2]::int4[] = '{1,2}'
+}
+expect {
+    t
+}
+
+test cmp-eq-literal-left {
+    select '{1,2}' = array[1,2]::int4[]
+}
+expect {
+    t
+}
+
+test cmp-eq-int-int8-array {
+    select array[1,2]::int4[] = array[1,2]::int8[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] = bigint\[\]
+}
+
+test cmp-eq-text-varchar-array {
+    select array['a','b']::text[] = array['a']::varchar[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] = character varying\[\]
+}
+
+test cmp-eq-text-int-array {
+    select array['a','b']::text[] = array[1,2]::int4[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] = integer\[\]
+}
+
+test cmp-eq-text-int-scalar {
+    select array['a','b']::text[] = 1
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] = integer
+}
+
+test cmp-ne-same {
+    select array['a','b']::text[] <> array['a','b']::text[]
+}
+expect {
+    f
+}
+
+test cmp-ne-literal {
+    select array[1,2]::int4[] <> '{1,2}'
+}
+expect {
+    f
+}
+
+test cmp-ne-literal-left {
+    select '{1,2}' <> array[1,2]::int4[]
+}
+expect {
+    f
+}
+
+test cmp-ne-int-int8-array {
+    select array[1,2]::int4[] <> array[1,2]::int8[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] <> bigint\[\]
+}
+
+test cmp-ne-text-varchar-array {
+    select array['a','b']::text[] <> array['a']::varchar[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] <> character varying\[\]
+}
+
+test cmp-ne-text-int-array {
+    select array['a','b']::text[] <> array[1,2]::int4[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] <> integer\[\]
+}
+
+test cmp-ne-text-int-scalar {
+    select array['a','b']::text[] <> 1
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] <> integer
+}
+
+test cmp-lt-same {
+    select array['a','b']::text[] < array['a','b']::text[]
+}
+expect {
+    f
+}
+
+test cmp-lt-literal {
+    select array[1,2]::int4[] < '{1,2}'
+}
+expect {
+    f
+}
+
+test cmp-lt-literal-left {
+    select '{1,2}' < array[1,2]::int4[]
+}
+expect {
+    f
+}
+
+test cmp-lt-int-int8-array {
+    select array[1,2]::int4[] < array[1,2]::int8[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] < bigint\[\]
+}
+
+test cmp-lt-text-varchar-array {
+    select array['a','b']::text[] < array['a']::varchar[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] < character varying\[\]
+}
+
+test cmp-lt-text-int-array {
+    select array['a','b']::text[] < array[1,2]::int4[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] < integer\[\]
+}
+
+test cmp-lt-text-int-scalar {
+    select array['a','b']::text[] < 1
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] < integer
+}
+
+test cmp-ge-same {
+    select array['a','b']::text[] >= array['a','b']::text[]
+}
+expect {
+    t
+}
+
+test cmp-ge-literal {
+    select array[1,2]::int4[] >= '{1,2}'
+}
+expect {
+    t
+}
+
+test cmp-ge-literal-left {
+    select '{1,2}' >= array[1,2]::int4[]
+}
+expect {
+    t
+}
+
+test cmp-ge-int-int8-array {
+    select array[1,2]::int4[] >= array[1,2]::int8[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] >= bigint\[\]
+}
+
+test cmp-ge-text-varchar-array {
+    select array['a','b']::text[] >= array['a']::varchar[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] >= character varying\[\]
+}
+
+test cmp-ge-text-int-array {
+    select array['a','b']::text[] >= array[1,2]::int4[]
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] >= integer\[\]
+}
+
+test cmp-ge-text-int-scalar {
+    select array['a','b']::text[] >= 1
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: text\[\] >= integer
+}
+
+test cmp-eq-char-array {
+    select array['r','p']::"char"[] = array['r','p']::"char"[]
+}
+expect {
+    t
+}
+
+test cmp-eq-char-array-literal {
+    select array['r','p']::"char"[] = '{r,p}'
+}
+expect {
+    t
+}
+
+test cmp-eq-column {
+    create table t (a int[]); insert into t values ('{1,2}'); select a = '{1,2}', a = array[1,2], a <> '{3}' from t
+}
+expect {
+    t|t|t
+}
+
+test cmp-eq-column-where {
+    create table t (a int[]); insert into t values ('{1,2}'),('{3}'); select a from t where a = '{3}'
+}
+expect {
+    {3}
+}
+
+test cmp-null {
+    select array['a','b']::text[] = null
+}
+expect {
+
+}
+
+test cmp-lt-order {
+    create table t (a int[]); insert into t values ('{1,2}'),('{1}'),('{0,5}'); select a from t order by a
+}
+expect {
+    {0,5}
+    {1}
+    {1,2}
+}
+
+test arr-overlap-same {
+    select array['a','b']::text[] && array['a','b']::text[]
+}
+expect {
+    t
+}
+
+test arr-overlap-literal {
+    select array['a','b']::text[] && '{a}'
+}
+expect {
+    t
+}
+
+test arr-overlap-int {
+    select array[1,2]::int4[] && '{1}'
+}
+expect {
+    t
+}
+
+test arr-contains-same {
+    select array['a','b']::text[] @> array['a','b']::text[]
+}
+expect {
+    t
+}
+
+test arr-contains-literal {
+    select array['a','b']::text[] @> '{a}'
+}
+expect {
+    t
+}
+
+test arr-contains-int {
+    select array[1,2]::int4[] @> '{1}'
+}
+expect {
+    t
+}
+
+test arr-contained-same {
+    select array['a','b']::text[] <@ array['a','b']::text[]
+}
+expect {
+    t
+}
+
+test arr-contained-literal {
+    select array['a','b']::text[] <@ '{a}'
+}
+expect {
+    f
+}
+
+test arr-contained-int {
+    select array[1,2]::int4[] <@ '{1}'
+}
+expect {
+    f
+}
+
+test containment-of-arrays-of-different-element-types {
+    SELECT ARRAY[1]::int[] @> ARRAY['a']::text[];
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] @> text\[\]
+}

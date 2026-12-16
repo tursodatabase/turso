@@ -11,12 +11,14 @@ use crate::schema::{BTreeCharacteristics, BTreeTable, Schema, SchemaObjectType};
 use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
+use crate::translate::expr::{check_sequence_namespace_usage, WalkControl};
 use crate::translate::{
     emitter::Resolver,
     schema::{self, emit_schema_entry, SchemaEntryType},
 };
 use crate::util::{
-    escape_sql_string_literal, normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    escape_sql_string_literal, normalize_ident, visit_select, AstVisitor,
+    PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{CmpInsFlags, Cookie, Insn, RegisterOrLiteral};
@@ -77,9 +79,9 @@ pub fn translate_create_materialized_view(
     }
     let namespace = resolver.resolve_namespace_for_create(view_name)?;
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
-    let normalized_view_name = normalize_ident(view_name.name.as_str());
+    program.begin_write_on_database(database_id, resolver)?;
+    let normalized_view_name =
+        normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_view_name, if_not_exists)? {
         return Ok(());
@@ -101,6 +103,7 @@ pub fn translate_create_materialized_view(
 
     // Check for cross-database table references first
     crate::util::validate_select_for_views(select_stmt, resolver, database_id)?;
+    check_usage_of_view_names(select_stmt, resolver)?;
 
     let mut view_column_schema = resolver.with_schema(database_id, |s| {
         extract_view_columns(namespace.id, select_stmt, s)
@@ -165,6 +168,7 @@ pub fn translate_create_materialized_view(
 
     // Create a proper BTreeTable for the cursor with the actual view columns
     let view_table = Arc::new(BTreeTable::new(
+        resolver.schema().ident_rules(),
         0, // root_page, will be set to actual root page after creation
         normalized_view_name.clone(),
         crate::alloc::vec![], // primary_key_columns — materialized views use implicit rowid
@@ -236,7 +240,10 @@ pub fn translate_create_materialized_view(
     // engine tables, so their sqlite_schema rows are written here and not by
     // the catalog.
     let sqlite_schema_cursor_id = cmd_context.sqlite_schema_cursor(program);
-    let mut parse_schema_names = vec![escape_sql_string_literal(&view_key)];
+    // The row of the view has the name as the statement wrote it.
+    let mut parse_schema_names = vec![escape_sql_string_literal(
+        &resolver.mangle_name(namespace, view_name.name.as_str()),
+    )];
     for hidden in &hidden_tables {
         let table_root_reg = program.alloc_register();
         program.emit_insn(Insn::CreateBtree {
@@ -343,7 +350,7 @@ fn validate_create_view(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_view(
     view_name: &ast::QualifiedName,
     resolver: &Resolver,
@@ -362,9 +369,9 @@ pub fn translate_create_view(
         resolver.resolve_namespace_for_create(view_name)?
     };
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
-    let normalized_view_name = normalize_ident(view_name.name.as_str());
+    program.begin_write_on_database(database_id, resolver)?;
+    let normalized_view_name =
+        normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
 
     if schema::relation_name_is_taken(resolver, namespace, &normalized_view_name, if_not_exists)? {
         return Ok(());
@@ -430,8 +437,9 @@ pub fn translate_create_view(
     )?;
 
     // Parse schema to load the new view
+    // The row of the view has the name as the statement wrote it.
     let escaped_view_name =
-        escape_sql_string_literal(&resolver.mangle_name(namespace, &normalized_view_name));
+        escape_sql_string_literal(&resolver.mangle_name(namespace, view_name.name.as_str()));
     program.emit_insn(Insn::ParseSchema {
         db: database_id,
         where_clause: Some(format!("name = '{escaped_view_name}'")),
@@ -449,6 +457,45 @@ pub fn translate_create_view(
     Ok(())
 }
 
+/// Fails when the role of the statement lacks USAGE on a namespace that a
+/// qualified name in `select`, the query of a materialized view that the
+/// statement creates, names. PostgreSQL looks the names up when it creates
+/// the materialized view. The query is compiled here as a stored definition,
+/// with no USAGE checks, so the statement that creates it checks them.
+fn check_usage_of_view_names(select: &ast::Select, resolver: &Resolver) -> Result<()> {
+    visit_select(select, &mut ViewNameUsage { resolver })
+}
+
+/// Checks the USAGE that each qualified name of the query of a materialized
+/// view needs.
+struct ViewNameUsage<'r, 'a> {
+    resolver: &'r Resolver<'a>,
+}
+
+impl AstVisitor for ViewNameUsage<'_, '_> {
+    fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
+        if let ast::Expr::FunctionCall { name, args, .. } = expr {
+            check_sequence_namespace_usage(expr, self.resolver)?;
+            let catalog = &self.resolver.catalog;
+            if let Some(role) = catalog.lookup_usage_role() {
+                catalog.resolve_sql_function_as(name.as_str(), args.len(), Some(role))?;
+            }
+        }
+        Ok(WalkControl::Continue)
+    }
+
+    fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        if name.namespace.is_some() {
+            self.resolver.resolve_namespace(name)?;
+        }
+        Ok(())
+    }
+
+    fn table_function(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        self.table(name)
+    }
+}
+
 pub fn translate_drop_view(
     resolver: &Resolver,
     view_name: &ast::QualifiedName,
@@ -458,7 +505,8 @@ pub fn translate_drop_view(
 ) -> Result<()> {
     // Unqualified names search the temp schema first, then main, then
     // attached databases, so DROP VIEW finds temp views like SQLite does.
-    let normalized_view_name = normalize_ident(view_name.name.as_str());
+    let normalized_view_name =
+        normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
     let Some(namespace) = resolver.find_existing_table(view_name)? else {
         if if_exists {
             return Ok(());
@@ -468,8 +516,7 @@ pub fn translate_drop_view(
         )));
     };
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     // Check if view exists: regular, materialized, or a broken sqlite_schema
     // row whose stored SQL failed to parse at load time. Broken views have no
@@ -771,33 +818,58 @@ pub fn translate_drop_view(
 }
 
 /// A description of each object that depends on the table or view `name` of
-/// `namespace`, directly or through other objects, nearest first. `name` is
-/// normalized.
+/// `namespace` and that stops a DROP of it without CASCADE (see
+/// [dependents_outside_removal]). `name` is normalized.
 pub(crate) fn dependents_blocking_drop(
     resolver: &Resolver,
     connection: &Connection,
     namespace: NamespaceRef,
     name: &str,
 ) -> Vec<String> {
+    let dependents = dependents_outside_removal(resolver, connection, namespace, name);
+
+    resolver.with_schema(namespace.database_id, |schema| {
+        dependents
+            .iter()
+            .map(|dependent| describe_dependent(connection, schema, dependent))
+            .collect()
+    })
+}
+
+/// The objects that depend on the table or view `name` of `namespace`,
+/// directly or through other objects, nearest first. An object in the
+/// connection's removal scope does not count, because the statement removes
+/// it too. `name` is normalized.
+pub(super) fn dependents_outside_removal(
+    resolver: &Resolver,
+    connection: &Connection,
+    namespace: NamespaceRef,
+    name: &str,
+) -> Vec<Dependent> {
     if namespace.database_id != crate::MAIN_DB_ID {
         return Vec::new();
     }
-    let namespace_being_dropped = connection.namespace_being_dropped();
-    resolver.with_schema(namespace.database_id, |schema| {
+
+    let removal_scope = connection.removal_scope();
+    let removed = |namespace: NamespaceId, relation: &str| {
+        removal_scope
+            .as_ref()
+            .is_some_and(|scope| scope.removes(namespace, relation))
+    };
+    let mut dependents = resolver.with_schema(namespace.database_id, |schema| {
         resolver
             .catalog
             .dialect
             .relation_dependents(schema, namespace.id, name)
-            .iter()
-            .rev()
-            .filter(|dependent| match &dependent.object {
-                DependentObject::View { namespace, .. } => {
-                    Some(*namespace) != namespace_being_dropped
-                }
-            })
-            .map(|dependent| describe_dependent(connection, schema, dependent))
-            .collect()
-    })
+    });
+    dependents.retain(|dependent| match &dependent.object {
+        DependentObject::View { namespace, name } => !removed(*namespace, name),
+        DependentObject::ForeignKey {
+            namespace, table, ..
+        } => !removed(*namespace, table),
+    });
+    dependents.reverse();
+    dependents
 }
 
 /// A dependent object as PostgreSQL describes it, such as
@@ -823,6 +895,14 @@ pub(crate) fn describe_dependent(
             "view {} depends on {depends_on_kind} {depends_on}",
             dialect.relation_name_in_messages(connection, schema, *namespace, name)
         ),
+        DependentObject::ForeignKey {
+            namespace,
+            table,
+            constraint,
+        } => format!(
+            "constraint {constraint} on table {} depends on {depends_on_kind} {depends_on}",
+            dialect.relation_name_in_messages(connection, schema, *namespace, table)
+        ),
     }
 }
 
@@ -831,12 +911,17 @@ pub(crate) fn describe_dependent(
 /// reading that table when the search path changes. A name that no schema
 /// has a table for is left as written.
 pub(crate) fn bind_table_names(select: &mut ast::Select, resolver: &Resolver) {
-    for (qualifier, table) in referenced_tables(select) {
+    for (qualifier, table) in referenced_tables(resolver.schema().ident_rules(), select) {
         if qualifier.is_some() {
             continue;
         }
         if let Some(schema_name) = schema_with_table(resolver, &table) {
-            qualify_select_table_refs(select, &table, &schema_name);
+            qualify_select_table_refs(
+                resolver.schema().ident_rules(),
+                select,
+                &table,
+                &schema_name,
+            );
         }
     }
 }

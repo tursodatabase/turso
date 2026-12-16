@@ -1,9 +1,9 @@
 use super::*;
 use crate::namespace::NamespaceId;
 use crate::translate::roles;
-use crate::translate::sequence::emit_sequence_descriptor_literals;
+use crate::translate::sequence::emit_backing_table_row_insert;
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{to_u32, InsertFlags, RegisterOrLiteral};
+use crate::vdbe::insn::RegisterOrLiteral;
 
 /// The base logic for translating LIKE and GLOB expressions.
 /// The logic for handling "NOT LIKE" is different depending on whether the expression
@@ -26,36 +26,43 @@ pub(super) fn translate_like_base(
     else {
         crate::bail_parse_error!("expected Like expression");
     };
+    if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
+    {
+        if result_reg != target_register {
+            program.emit_insn(Insn::Copy {
+                src_reg: result_reg,
+                dst_reg: target_register,
+                extra_amount: 0,
+            });
+        }
+        return Ok(target_register);
+    }
     match op {
         ast::LikeOperator::Like | ast::LikeOperator::Glob => {
-            let arg_count = if escape.is_some() { 3 } else { 2 };
-            let start_reg = program.alloc_registers(arg_count);
-            let mut constant_mask = 0;
-            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
-            let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
-            if arg_count == 3 {
-                if let Some(escape) = escape {
-                    translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
-                }
-            }
-            if matches!(rhs.as_ref(), ast::Expr::Literal(_)) {
-                program.mark_last_insn_constant();
-                constant_mask = 1;
-            }
-            let func = match op {
-                ast::LikeOperator::Like => ScalarFunc::Like,
-                ast::LikeOperator::Glob => ScalarFunc::Glob,
+            let (func, name) = match op {
+                ast::LikeOperator::Like => (ScalarFunc::Like, "LIKE"),
+                ast::LikeOperator::Glob => (ScalarFunc::Glob, "GLOB"),
                 _ => unreachable!(),
             };
+            let arg_count = if escape.is_some() { 3 } else { 2 };
+            // As in SQLite, `x GLOB y ESCAPE z` is the call glob(y, x, z), so it has
+            // the same argument count check as the function.
+            if !func.arities().contains(&(arg_count as i32)) {
+                crate::bail_parse_error!("wrong number of arguments to function {name}()");
+            }
+            let start_reg = program.alloc_registers(arg_count);
+            translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
+            // translate_expr moves a literal pattern to the init block itself.
+            let _ = translate_expr(program, referenced_tables, rhs, start_reg, resolver)?;
+            if let Some(escape) = escape {
+                translate_expr(program, referenced_tables, escape, start_reg + 2, resolver)?;
+            }
+            let constant_mask = i32::from(matches!(rhs.as_ref(), ast::Expr::Literal(_)));
             program.emit_insn(Insn::Function {
                 constant_mask,
-                start_reg,
-                dest: target_register,
-                func: FuncCtx {
-                    func: Func::Scalar(func),
-                    arg_count,
-                    collation: CollationSeq::BINARY,
-                },
+                start_reg: crate::vdbe::insn::to_u32(start_reg),
+                dest: crate::vdbe::insn::to_u32(target_register),
+                func: FuncCtx::new(Func::Scalar(func), arg_count),
             });
         }
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -81,13 +88,9 @@ pub(super) fn translate_like_base(
             translate_expr(program, referenced_tables, lhs, start_reg + 1, resolver)?;
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg,
-                dest: target_register,
-                func: FuncCtx {
-                    func,
-                    arg_count,
-                    collation: CollationSeq::BINARY,
-                },
+                start_reg: crate::vdbe::insn::to_u32(start_reg),
+                dest: crate::vdbe::insn::to_u32(target_register),
+                func: FuncCtx::new(func, arg_count),
             });
         }
     }
@@ -116,8 +119,8 @@ pub(super) fn translate_function(
 
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg,
-        dest: target_register,
+        start_reg: crate::vdbe::insn::to_u32(start_reg),
+        dest: crate::vdbe::insn::to_u32(target_register),
         func: func_ctx,
     });
 
@@ -234,10 +237,13 @@ pub(super) fn translate_sequence_function(
         translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
     }
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     if is_nextval {
+        // nextval() can fail at runtime with SequenceExhausted. It emits
+        // SequenceComputeNext instead of Insn::Function, so mark the program
+        // as may-abort here so multi-write statements open a statement journal.
+        program.mark_may_abort();
         crate::translate::sequence::emit_disk_read_nextval(
             program,
             resolver,
@@ -265,8 +271,8 @@ pub(super) fn translate_sequence_function(
         // mutates any in-memory atomic.
         program.emit_insn(Insn::Function {
             constant_mask: 0,
-            start_reg,
-            dest: target_register,
+            start_reg: crate::vdbe::insn::to_u32(start_reg),
+            dest: crate::vdbe::insn::to_u32(target_register),
             func: func_ctx,
         });
 
@@ -309,26 +315,14 @@ pub(super) fn translate_sequence_function(
                 value: 1,
             });
         }
-        emit_sequence_descriptor_literals(program, &seq_arc, col_base + 2);
-
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(col_base),
-            count: 7,
-            dest_reg: to_u32(record_reg),
-            index_name: None,
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::Insert {
-            cursor: cursor_id,
-            key_reg: start_reg + 1,
-            record_reg,
-            flag: InsertFlags::new()
-                .require_seek()
-                .skip_last_rowid()
-                .skip_all_change_counts(),
-            table_name: normalized_name.clone(),
-        });
+        emit_backing_table_row_insert(
+            program,
+            cursor_id,
+            &seq_arc,
+            col_base,
+            start_reg + 1,
+            &normalized_name,
+        );
         program.emit_insn(Insn::SetSequenceCurrval {
             db: database_id,
             namespace: namespace.id,
@@ -347,7 +341,7 @@ pub(super) fn translate_sequence_function(
             database_id,
             &mangled_seq_name,
             start_reg + 1,
-        )?;
+        );
     }
 
     Ok(target_register)
@@ -369,7 +363,10 @@ pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolve
         return false;
     };
     resolver.with_schema(crate::MAIN_DB_ID, |schema| {
-        !schema.demangle_name(&normalize_ident(&name)).0.is_root()
+        !schema
+            .demangle_name(&normalize_ident(resolver.schema().ident_rules(), &name))
+            .0
+            .is_root()
     })
 }
 
@@ -378,14 +375,11 @@ pub(crate) fn qualify_sequence_argument(
     resolver: &Resolver,
 ) -> Option<Box<[Box<ast::Expr>]>> {
     let seq_name_raw = extract_string_literal(args.first()?).ok()?;
-    if seq_name_raw.contains('.') {
+    if seq_name_raw.contains('.') && !seq_name_raw.contains('"') {
         return None;
     }
-    let name = normalize_ident(&seq_name_raw);
-    let (namespace, name) = match resolver.sequence_of_mangled_name(&name) {
-        Some(sequence) => sequence,
-        None => (resolver.find_existing_sequence(&name)?, name),
-    };
+    let (namespace, name) =
+        crate::translate::sequence::resolve_sequence_name(&seq_name_raw, resolver)?;
     let runtime_name = resolver.runtime_sequence_name(namespace, &name);
     let mut args = args.to_vec();
     args[0] = Box::new(ast::Expr::Literal(ast::Literal::String(format!(

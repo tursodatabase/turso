@@ -1,4 +1,5 @@
-import { statSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { rmSync, statSync } from "node:fs";
 import { test as baseTest, expect } from 'vitest'
 import { connect, Database, DatabaseRowMutation, DatabaseRowTransformResult, retryFetch } from './promise.js'
 import { TursoServer } from './turso-server.js'
@@ -14,11 +15,9 @@ const test = baseTest.extend<{ server: TursoServer }>({
 });
 
 function cleanup(path: string) {
-    unlinkSync(path);
-    unlinkSync(`${path}-wal`);
-    unlinkSync(`${path}-info`);
-    unlinkSync(`${path}-changes`);
-    try { unlinkSync(`${path}-wal-revert`) } catch (e) { }
+    for (const suffix of ['', '-wal', '-info', '-changes', '-wal-revert']) {
+        rmSync(`${path}${suffix}`, { force: true });
+    }
 }
 
 test.skipIf(process.env.LOCAL_SYNC_SERVER)('partial sync concurrency', async ({ server }) => {
@@ -35,24 +34,33 @@ test.skipIf(process.env.LOCAL_SYNC_SERVER)('partial sync concurrency', async ({ 
         await db.close();
     }
 
-    const dbs = [];
-    for (let i = 0; i < 16; i++) {
-        dbs.push(await connect({
-            path: 'partial-1.db',
-            url: server.dbUrl(),
-            longPollTimeoutMs: 100,
-            partialSyncExperimental: {
-                bootstrapStrategy: { kind: 'prefix', length: 128 * 1024 },
-                segmentSize: 128 * 1024,
-            },
-        }));
+    const path = `partial-1-${randomUUID()}.db`;
+    const dbs: Database[] = [];
+    try {
+        for (let i = 0; i < 16; i++) {
+            dbs.push(await connect({
+                path,
+                url: server.dbUrl(),
+                longPollTimeoutMs: 100,
+                partialSyncExperimental: {
+                    bootstrapStrategy: { kind: 'prefix', length: 128 * 1024 },
+                    segmentSize: 128 * 1024,
+                },
+            }));
+        }
+        const qs = [];
+        for (const db of dbs) {
+            qs.push((await db.prepare("SELECT COUNT(*) as cnt FROM partial")).all());
+        }
+        const values = await Promise.all(qs);
+        expect(values).toEqual(new Array(16).fill([{ cnt: 2000 }]))
+    } finally {
+        try {
+            await Promise.all(dbs.map(db => db.close()));
+        } finally {
+            cleanup(path);
+        }
     }
-    const qs = [];
-    for (const db of dbs) {
-        qs.push((await db.prepare("SELECT COUNT(*) as cnt FROM partial")).all());
-    }
-    const values = await Promise.all(qs);
-    expect(values).toEqual(new Array(16).fill([{ cnt: 2000 }]))
 })
 
 test.skipIf(process.env.LOCAL_SYNC_SERVER)('partial sync (prefix bootstrap strategy)', { timeout: 300_000 }, async ({ server }) => {
@@ -241,7 +249,7 @@ test.runIf(process.platform === 'linux')('partial sync (checkpoint with empty WA
         await db.close();
     }
 
-    const path = `partial-checkpoint-${(Math.random() * 10000) | 0}.db`;
+    const path = `partial-checkpoint-${randomUUID()}.db`;
     try {
         const db = await connect({
             path,
@@ -670,7 +678,7 @@ test('persistence-push', async ({ server }) => {
         await db.push();
         await db.close();
     }
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${randomUUID()}.db`;
     try {
         {
             const db1 = await connect({ path: path, url: server.dbUrl() });
@@ -718,7 +726,7 @@ test('persistence-offline', async ({ server }) => {
         await db.push();
         await db.close();
     }
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${randomUUID()}.db`;
     try {
         {
             const db = await connect({ path: path, url: server.dbUrl() });
@@ -740,7 +748,7 @@ test('persistence-offline', async ({ server }) => {
 })
 
 test('close releases the connection, so the next open of the same path can write', { timeout: 30_000 }, async ({ server }) => {
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${randomUUID()}.db`;
     try {
         {
             const db = await connect({ path: path, url: server.dbUrl() });
@@ -769,15 +777,17 @@ test('persistence-pull-push', async ({ server }) => {
         await db.push();
         await db.close();
     }
-    const path1 = `test-${(Math.random() * 10000) | 0}.db`;
-    const path2 = `test-${(Math.random() * 10000) | 0}.db`;
+    const path1 = `test-${randomUUID()}.db`;
+    const path2 = `test-${randomUUID()}.db`;
+    let db1: Database | undefined;
+    let db2: Database | undefined;
     try {
-        const db1 = await connect({ path: path1, url: server.dbUrl() });
+        db1 = await connect({ path: path1, url: server.dbUrl() });
         await db1.exec(`INSERT INTO q VALUES ('k1', 'v1')`);
         await db1.exec(`INSERT INTO q VALUES ('k2', 'v2')`);
         const stats1 = await db1.stats();
 
-        const db2 = await connect({ path: path2, url: server.dbUrl() });
+        db2 = await connect({ path: path2, url: server.dbUrl() });
         await db2.exec(`INSERT INTO q VALUES ('k3', 'v3')`);
         await db2.exec(`INSERT INTO q VALUES ('k4', 'v4')`);
 
@@ -793,8 +803,12 @@ test('persistence-pull-push', async ({ server }) => {
         expect(rows1.sort(localeCompare)).toEqual(expected.sort(localeCompare))
         expect(rows2.sort(localeCompare)).toEqual(expected.sort(localeCompare))
     } finally {
-        cleanup(path1);
-        cleanup(path2);
+        try {
+            await Promise.all([db1?.close(), db2?.close()]);
+        } finally {
+            cleanup(path1);
+            cleanup(path2);
+        }
     }
 })
 

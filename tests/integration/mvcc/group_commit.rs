@@ -10,8 +10,7 @@ use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::security::roles::SessionRole;
 use turso_core::{
     Buffer, Clock, Completion, ConnectOpts, Connection, Database, File, LimboError, MemoryIO,
-    MonotonicInstant, OpenFlags, Result, Statement, StepResult, SyncMode, Value, WallClockInstant,
-    IO,
+    OpenFlags, Result, Statement, StepResult, SyncMode, Value, IO,
 };
 
 fn pragma_int(conn: &Arc<Connection>, query: &str) -> i64 {
@@ -640,6 +639,137 @@ fn step_until_done(stmt: &mut Statement) {
     panic!("statement never finished")
 }
 
+/// The leader's `log_tx` for another transaction fails after that transaction
+/// has already rolled back. The failed ticket must not stay in the retry set,
+/// or every later commit parks.
+#[test]
+fn failed_log_tx_for_dropped_waiter_does_not_stall_later_commits() {
+    use std::sync::Mutex;
+    use turso_core::mvcc::persistent_storage::DurableStorage;
+    use turso_core::{DatabaseOpts, OpenFlags, OpenOptions, IO};
+
+    use super::busy_log_storage::BusyOnLogTxStorage;
+
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let path = temp_dir
+        .path()
+        .join(format!("test_{}.db", rand::random::<u64>()));
+    let path_str = path.to_str().unwrap().to_string();
+    {
+        let io: Arc<dyn IO> = Arc::new(turso_core::io::PlatformIO::new().unwrap());
+        let db = Database::open_file_with_flags(
+            io,
+            &path_str,
+            OpenFlags::default(),
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.close().unwrap();
+    }
+
+    let log_path = path.with_extension("db-log");
+    let io: Arc<dyn IO> = Arc::new(turso_core::io::PlatformIO::new().unwrap());
+    let log_file = io
+        .open_file(log_path.to_str().unwrap(), OpenFlags::default(), false)
+        .unwrap();
+    let inner: Arc<dyn DurableStorage> = Arc::new(
+        turso_core::mvcc::persistent_storage::Storage::new(log_file, io.clone(), None),
+    );
+    let storage = BusyOnLogTxStorage::new(inner);
+    let db = Database::open(
+        io,
+        &path_str,
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .durable_storage(storage.clone() as Arc<dyn DurableStorage>),
+    )
+    .unwrap();
+
+    let setup = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup.execute("PRAGMA mvcc_group_commit = yes").unwrap();
+    setup
+        .execute("CREATE TABLE t (pk INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    setup.close().unwrap();
+
+    let waiter = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let leader = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    waiter.execute("BEGIN CONCURRENT").unwrap();
+    leader.execute("BEGIN CONCURRENT").unwrap();
+    waiter.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    leader.execute("INSERT INTO t VALUES (2, 1)").unwrap();
+
+    let store = db.get_mv_store().clone().unwrap();
+    assert!(store.lock_commits_for_testing());
+
+    let mut commit_waiter = waiter.prepare("COMMIT").unwrap();
+    let mut commit_leader = leader.prepare("COMMIT").unwrap();
+    assert!(matches!(commit_waiter.step().unwrap(), StepResult::IO));
+    assert!(matches!(commit_leader.step().unwrap(), StepResult::IO));
+    assert_eq!(store.waiting_commit_count_for_testing(), 2);
+
+    let waiter_commit = Arc::new(Mutex::new(Some(commit_waiter)));
+    let drop_waiter = Arc::clone(&waiter_commit);
+    storage.arm_before_busy(move || {
+        drop(drop_waiter.lock().unwrap().take());
+    });
+
+    store.unlock_commits_for_testing();
+    let mut saw_busy = false;
+    for _ in 0..20 {
+        match commit_leader.step() {
+            Ok(StepResult::Busy) => {
+                saw_busy = true;
+                break;
+            }
+            Ok(StepResult::IO | StepResult::Yield) => {}
+            other => panic!("leader COMMIT ended with {other:?}"),
+        }
+    }
+    assert!(saw_busy, "leader log_tx should return Busy");
+    drop(commit_leader);
+
+    let later = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    later.execute("BEGIN CONCURRENT").unwrap();
+    later.execute("INSERT INTO t VALUES (3, 1)").unwrap();
+    let mut commit_later = later.prepare("COMMIT").unwrap();
+    let mut finished = false;
+    for _ in 0..50 {
+        match commit_later.step() {
+            Ok(StepResult::Done) => {
+                finished = true;
+                break;
+            }
+            Ok(StepResult::IO | StepResult::Yield) => {}
+            other => panic!("later COMMIT ended with {other:?}"),
+        }
+    }
+    assert!(
+        finished,
+        "a later commit stayed parked after the failed group write"
+    );
+    assert_eq!(
+        get_rows(&later, "SELECT pk FROM t ORDER BY pk"),
+        vec![vec![Value::from_i64(3)]]
+    );
+}
+
 #[test]
 fn full_waiter_is_synced_when_group_leader_uses_sync_off() {
     let (_db, io, [mut leader, mut waiter]) =
@@ -702,14 +832,8 @@ struct SyncCountingIo {
     syncs: Arc<AtomicUsize>,
 }
 
-impl Clock for SyncCountingIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = self.inner)]
+impl Clock for SyncCountingIo {}
 
 impl IO for SyncCountingIo {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
@@ -753,5 +877,96 @@ impl File for SyncCountingFile {
     }
     fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
         self.inner.truncate(len, c)
+    }
+}
+
+/// A reader that speculatively read a Preparing group waiter must be released
+/// when that waiter's COMMIT statement is dropped after the leader issued its
+/// record. The leader finishes the waiter in `finish_abandoned_group_waiter`;
+/// it must notify the waiter's commit dependents, or the reader's COMMIT
+/// waits forever on `commit_dep_counter`.
+#[test]
+fn dropped_waiter_after_log_tx_releases_its_commit_dependents() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let setup = db.connect();
+    setup
+        .execute("CREATE TABLE t (pk INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    setup.execute("PRAGMA mvcc_group_commit = yes").unwrap();
+    setup.close().unwrap();
+    drop(setup);
+
+    let conn_a = db.connect();
+    let conn_b = db.connect();
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    conn_b.execute("INSERT INTO t VALUES (2, 1)").unwrap();
+
+    conn_a.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogRecordPrepared.point(),
+        CommitYieldPoint::LogicalLogWriteIssued.point(),
+    ])));
+    conn_b.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogRecordPrepared.point(),
+        CommitYieldPoint::LogicalLogWriteIssued.point(),
+    ])));
+
+    let store = db.get_mvcc_store();
+    assert!(store.lock_commits_for_testing());
+
+    let mut commit_a = conn_a.prepare("COMMIT").unwrap();
+    let mut commit_b = conn_b.prepare("COMMIT").unwrap();
+    assert!(matches!(
+        step_until_yield_or_done(&mut commit_a),
+        StepResult::Yield
+    ));
+    assert!(matches!(
+        step_until_yield_or_done(&mut commit_b),
+        StepResult::Yield
+    ));
+    // Both writers are Preparing. This reader begins after both commit
+    // timestamps, so it reads both rows speculatively and takes a commit
+    // dependency on each (Hekaton 2.7).
+    let dependent = db.connect();
+    dependent.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        get_rows(&dependent, "SELECT pk FROM t ORDER BY pk"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]],
+        "the reader sees both Preparing rows speculatively"
+    );
+
+    assert!(matches!(commit_a.step().unwrap(), StepResult::IO));
+    assert!(matches!(commit_b.step().unwrap(), StepResult::IO));
+    assert_eq!(store.waiting_commit_count_for_testing(), 2);
+    store.unlock_commits_for_testing();
+
+    assert!(
+        matches!(step_until_yield_or_done(&mut commit_a), StepResult::Yield),
+        "leader should yield after issuing log_tx for the waiter"
+    );
+    assert!(store.last_group_commit_size() >= 2);
+
+    // The waiter's COMMIT is dropped after the leader issued its record:
+    // `abandon_if_issued` leaves it for the leader to finish.
+    drop(commit_b);
+    conn_a.set_yield_injector(None);
+    step_until_done(&mut commit_a);
+
+    // Both writers are committed now, so the dependent reader must commit.
+    let mut commit_dep = dependent.prepare("COMMIT").unwrap();
+    let mut steps = 0;
+    loop {
+        match commit_dep.step().unwrap() {
+            StepResult::Done => break,
+            StepResult::IO | StepResult::Yield => {
+                steps += 1;
+                assert!(
+                    steps < 100_000,
+                    "the dependent reader's COMMIT never finished: it still waits on the abandoned waiter"
+                );
+            }
+            other => panic!("dependent COMMIT ended with {other:?}"),
+        }
     }
 }

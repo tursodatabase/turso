@@ -19,8 +19,8 @@ mod _turso {
     // exception exports
     #[pymodule_export]
     use crate::turso::{
-        Busy, BusySnapshot, Constraint, Corrupt, DatabaseFull, Error, Interrupt, IoError, Misuse,
-        NotAdb, Readonly,
+        Busy, BusySnapshot, Constraint, Corrupt, DatabaseFull, Error, Interrupt, IoError, Mismatch,
+        Misuse, NotAdb, Readonly,
     };
 
     // sync exports

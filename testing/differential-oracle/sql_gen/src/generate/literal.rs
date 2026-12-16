@@ -2,6 +2,7 @@
 
 use crate::ast::Literal;
 use crate::context::Context;
+use crate::edge_values;
 use crate::policy::{LiteralConfig, Policy, StringCharset};
 use crate::schema::DataType;
 
@@ -21,16 +22,114 @@ pub fn generate_literal_with_config(
         return Literal::Null;
     }
 
+    let data_type = match data_type {
+        DataType::Numeric if ctx.gen_bool_with_prob(0.5) => {
+            return generate_numeric_text(ctx, config);
+        }
+        DataType::Numeric | DataType::Any => choose_stored_type(ctx, data_type),
+        _ => data_type,
+    };
+
+    if let Some(edge) = generate_edge_literal(ctx, &data_type, config) {
+        return edge;
+    }
+
     match data_type {
         DataType::Integer => generate_integer(ctx, config),
         DataType::Real => generate_real(ctx, config),
         DataType::Text => generate_text(ctx, config),
         DataType::Blob => generate_blob(ctx, config),
         DataType::Null => Literal::Null,
+        DataType::Boolean => Literal::Boolean(ctx.gen_bool()),
+        DataType::Numeric | DataType::Any => unreachable!("replaced by a stored type above"),
         DataType::IntegerArray | DataType::RealArray | DataType::TextArray => {
             generate_array_literal(ctx, data_type, config)
         }
     }
+}
+
+/// Pick the type of a value to store in a column of type `data_type`, which
+/// is `Numeric` or `Any`. A NUMERIC column gets integers, and reals that it
+/// may store as integers; an untyped column gets values of every type.
+fn choose_stored_type(ctx: &mut Context, data_type: DataType) -> DataType {
+    let types: &[DataType] = match data_type {
+        DataType::Numeric => &[DataType::Integer, DataType::Real],
+        _ => &[
+            DataType::Integer,
+            DataType::Real,
+            DataType::Text,
+            DataType::Blob,
+        ],
+    };
+    types[ctx.gen_range(types.len())]
+}
+
+/// Generate a text value for a NUMERIC column. A NUMERIC column converts
+/// text that looks like a number to an INTEGER or a REAL, and keeps other
+/// text as it is, so the values mix both kinds: integers and reals with
+/// spaces around them, exponents, a real with no fraction, an integer too
+/// large for 64 bits, hexadecimal (which stays text), and plain words.
+fn generate_numeric_text(ctx: &mut Context, config: &LiteralConfig) -> Literal {
+    let text = match ctx.gen_range(8) {
+        0 => ctx
+            .gen_i64_range(config.int_min, config.int_max)
+            .to_string(),
+        1 => format!(" {} ", ctx.gen_i64_range(-1000, 1000)),
+        2 => format!("{}.0", ctx.gen_i64_range(-1000, 1000)),
+        3 => format!("{}", ctx.gen_f64_range(config.real_min, config.real_max)),
+        4 => format!("{}e{}", ctx.gen_i64_range(-9, 9), ctx.gen_i64_range(-3, 20)),
+        5 => {
+            const SPECIAL: [&str; 6] = [
+                "9223372036854775807",
+                "9223372036854775808",
+                "-9223372036854775809",
+                "0x10",
+                "-0",
+                "1.",
+            ];
+            SPECIAL[ctx.gen_range(SPECIAL.len())].to_string()
+        }
+        _ => {
+            let len = ctx.gen_range_inclusive(1, 8);
+            generate_string_alphanumeric(ctx, len)
+        }
+    };
+    Literal::Text(text)
+}
+
+/// Pick a boundary value from `crate::edge_values` for `data_type` with
+/// probability `config.edge_probability`. Random blobs stay valid UTF-8 for the
+/// reason given on `generate_blob`, so the edge blobs are the only invalid
+/// UTF-8 that the generator writes.
+fn generate_edge_literal(
+    ctx: &mut Context,
+    data_type: &DataType,
+    config: &LiteralConfig,
+) -> Option<Literal> {
+    if !ctx.gen_bool_with_prob(config.edge_probability) {
+        return None;
+    }
+    let candidates: Vec<Literal> = match data_type {
+        DataType::Integer => edge_values::INTEGERS
+            .iter()
+            .map(|&value| Literal::Integer(value))
+            .collect(),
+        DataType::Real => edge_values::REALS
+            .iter()
+            .map(|&value| Literal::Real(value))
+            .collect(),
+        DataType::Text => edge_values::TEXTS
+            .iter()
+            .map(|value| Literal::Text(value.to_string()))
+            .collect(),
+        DataType::Blob => edge_values::BLOBS
+            .iter()
+            .map(|value| Literal::Blob(value.to_vec()))
+            .collect(),
+        _ => return None,
+    };
+    let idx = ctx.gen_range(candidates.len());
+    Some(candidates[idx].clone())
 }
 
 /// Generate an integer literal.
@@ -154,9 +253,154 @@ pub fn generate_comparable_literal(
         DataType::Text => generate_text(ctx, config),
         DataType::Blob => generate_blob(ctx, config),
         DataType::Null => Literal::Null,
+        DataType::Boolean => Literal::Boolean(ctx.gen_bool()),
+        DataType::Numeric | DataType::Any => {
+            let data_type = choose_stored_type(ctx, data_type);
+            generate_comparable_literal(ctx, data_type, config)
+        }
         DataType::IntegerArray | DataType::RealArray | DataType::TextArray => {
             generate_array_literal(ctx, data_type, config)
         }
+    }
+}
+
+/// The limit that a PostgreSQL type name puts on the values of a column.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PgValueLimit {
+    /// No limit beyond the type family: bigint, text, numeric, double
+    /// precision, boolean, or an unknown type name.
+    Unlimited,
+    /// smallint or integer.
+    IntegerRange { min: i64, max: i64 },
+    /// varchar(n): at most `n` characters.
+    MaxChars(usize),
+    /// numeric(p,s): an absolute value below `10^(p-s)`.
+    MaxAbs(f64),
+}
+
+impl PgValueLimit {
+    /// The limit of the type named `type_name`, as CREATE TABLE writes it.
+    pub fn of(type_name: Option<&str>) -> Self {
+        let Some(type_name) = type_name else {
+            return Self::Unlimited;
+        };
+        let arguments = |prefix: &str| -> Option<Vec<u32>> {
+            type_name
+                .strip_prefix(prefix)?
+                .strip_suffix(')')?
+                .split(',')
+                .map(|part| part.trim().parse().ok())
+                .collect()
+        };
+        if type_name == "smallint" {
+            Self::IntegerRange {
+                min: i16::MIN.into(),
+                max: i16::MAX.into(),
+            }
+        } else if type_name == "integer" {
+            Self::IntegerRange {
+                min: i32::MIN.into(),
+                max: i32::MAX.into(),
+            }
+        } else if let Some([length]) = arguments("varchar(").as_deref() {
+            Self::MaxChars(*length as usize)
+        } else if let Some([precision, scale]) = arguments("numeric(").as_deref() {
+            Self::MaxAbs(10f64.powi(*precision as i32 - *scale as i32))
+        } else {
+            Self::Unlimited
+        }
+    }
+}
+
+/// Generate a PostgreSQL literal of type family `data_type` that fits
+/// `limit`, edge values included. A value that does not fit fails the
+/// statement, so the limit keeps such failures out. Types that PostgreSQL
+/// statements never use (blobs, arrays, untyped columns) get NULL.
+pub fn generate_pg_literal(
+    ctx: &mut Context,
+    data_type: DataType,
+    limit: PgValueLimit,
+    config: &LiteralConfig,
+) -> Literal {
+    if ctx.gen_bool_with_prob(config.null_probability) {
+        return Literal::Null;
+    }
+    let edge = ctx.gen_bool_with_prob(config.edge_probability);
+    match data_type {
+        DataType::Integer => {
+            let (min, max) = match limit {
+                PgValueLimit::IntegerRange { min, max } => (
+                    config.int_min.clamp(min, max),
+                    config.int_max.clamp(min, max),
+                ),
+                _ => (config.int_min, config.int_max),
+            };
+            let fits = |value: &&i64| match limit {
+                PgValueLimit::IntegerRange { min, max } => (min..=max).contains(*value),
+                _ => true,
+            };
+            let edges: Vec<i64> = edge_values::INTEGERS.iter().filter(fits).copied().collect();
+            match ctx.choose(&edges) {
+                Some(&value) if edge => Literal::Integer(value),
+                _ => Literal::Integer(ctx.gen_i64_range(min, max)),
+            }
+        }
+        DataType::Real => match ctx.choose(edge_values::REALS) {
+            Some(&value) if edge => Literal::Real(value),
+            _ => generate_real(ctx, config),
+        },
+        DataType::Numeric => {
+            let max_abs = match limit {
+                PgValueLimit::MaxAbs(max_abs) => max_abs,
+                _ => f64::INFINITY,
+            };
+            let edges: Vec<f64> = edge_values::REALS
+                .iter()
+                .filter(|value| value.abs() < max_abs)
+                .copied()
+                .collect();
+            match ctx.choose(&edges) {
+                Some(&value) if edge => Literal::Real(value),
+                _ => {
+                    // Stay a little below the limit: numeric(p,s) rounds to s
+                    // digits, and rounding up must not reach the limit.
+                    let bound = max_abs * 0.9;
+                    let value =
+                        ctx.gen_f64_range(config.real_min.max(-bound), config.real_max.min(bound));
+                    Literal::Real(value)
+                }
+            }
+        }
+        DataType::Text => {
+            let max_chars = match limit {
+                PgValueLimit::MaxChars(max_chars) => max_chars,
+                _ => usize::MAX,
+            };
+            let edges: Vec<&str> = edge_values::TEXTS
+                .iter()
+                .filter(|text| text.chars().count() <= max_chars)
+                .copied()
+                .collect();
+            match ctx.choose(&edges) {
+                Some(text) if edge => Literal::Text(text.to_string()),
+                _ => {
+                    let max_len = config.string_max_len.min(max_chars);
+                    let len = ctx.gen_range_inclusive(config.string_min_len.min(max_len), max_len);
+                    Literal::Text(generate_string_with_charset(
+                        ctx,
+                        len,
+                        config.string_charset,
+                    ))
+                }
+            }
+        }
+        DataType::Boolean => Literal::Boolean(ctx.gen_bool()),
+        DataType::Blob
+        | DataType::Null
+        | DataType::Any
+        | DataType::IntegerArray
+        | DataType::RealArray
+        | DataType::TextArray => Literal::Null,
     }
 }
 

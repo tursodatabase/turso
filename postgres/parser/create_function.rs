@@ -1,13 +1,16 @@
-//! CREATE FUNCTION and CREATE PROCEDURE, which tursopg does not support yet.
+//! The checks of CREATE FUNCTION and CREATE PROCEDURE.
 //!
-//! Every statement is rejected. A statement that PostgreSQL also rejects gets
-//! PostgreSQL's error. Otherwise the error names the first feature that
-//! tursopg does not support, so that each feature can be enabled on its own.
+//! tursopg supports functions in the SQL language whose body is one query,
+//! which it inlines where they are called. A statement that PostgreSQL
+//! rejects gets PostgreSQL's error. Otherwise a statement that tursopg cannot
+//! run gets an error that names the first feature that tursopg does not
+//! support, so that each feature can be enabled on its own.
 
 use crate::cmdtag::CommandTag;
-use crate::names::{extract_key_columns, is_default_schema, object_name};
+use crate::names::extract_key_columns;
 use crate::sqlstate::{
-    SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_TOO_MANY_ARGUMENTS,
     SQLSTATE_UNDEFINED_OBJECT,
 };
 use crate::{FunctionTypeUse, ParseError};
@@ -18,37 +21,44 @@ use pg_query::protobuf::{
 use pg_query::NodeEnum;
 use std::collections::HashMap;
 
-/// The error for `stmt`, a CREATE FUNCTION or CREATE PROCEDURE statement of
-/// `sql`.
-pub(crate) fn reject_create_function(sql: &str, stmt: &CreateFunctionStmt) -> ParseError {
-    match check_create_function(sql, stmt) {
-        Err(error) => error,
-        Ok(()) => ParseError::not_supported("CREATE FUNCTION"),
-    }
-}
-
 /// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
-/// the error for the first feature that tursopg does not support.
-fn check_create_function(sql: &str, stmt: &CreateFunctionStmt) -> Result<(), ParseError> {
+/// the error for the first feature that tursopg does not support. Ok when
+/// tursopg can define the function of `stmt`.
+/// The largest number of parameters of a function, which PostgreSQL has as
+/// the build constant FUNC_MAX_ARGS.
+const FUNC_MAX_ARGS: usize = 100;
+
+pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
     }
-    object_name(&stmt.funcname, is_default_schema, "function")?;
+    if extract_key_columns(&stmt.funcname)?.len() > 2 {
+        return Err(ParseError::not_supported("a cross-database reference"));
+    }
     let options = function_options(&stmt.options)?;
     let language = function_language(&options, stmt)?;
     let is_sql = language == "sql";
     let parameters = function_parameters(stmt)?;
-    let parameter_types = parameters
-        .iter()
-        .map(|parameter| check_parameter_type(parameter, is_sql))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut parameter_types = Vec::with_capacity(parameters.len());
+    for (position, parameter) in parameters.iter().enumerate() {
+        parameter_types.push(check_parameter_type(parameter, is_sql)?);
+        check_parameter_name(parameter, &parameters[..position])?;
+    }
     let result_type = check_result_type(stmt, &parameters, &parameter_types, is_sql)?;
     let returns_set = stmt.return_type.as_ref().is_some_and(|t| t.setof);
     if options.contains_key("rows") && !returns_set {
-        return Err(ParseError::Sqlstate {
-            sqlstate: SQLSTATE_INVALID_PARAMETER_VALUE,
-            message: "ROWS is not applicable when function does not return a set".to_string(),
-        });
+        return Err(ParseError::sqlstate(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            "ROWS is not applicable when function does not return a set".to_string(),
+        ));
+    }
+    // PostgreSQL's ProcedureCreate counts the parameters before the body is
+    // checked.
+    if parameters.len() > FUNC_MAX_ARGS {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_TOO_MANY_ARGUMENTS,
+            format!("functions cannot have more than {FUNC_MAX_ARGS} arguments"),
+        ));
     }
     let body = function_body(&options, stmt, is_sql)?;
     let body_statements = match body {
@@ -73,13 +83,6 @@ fn check_create_function(sql: &str, stmt: &CreateFunctionStmt) -> Result<(), Par
     if options.contains_key("window") {
         return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
     }
-    if let Some(as_item) = options.get("as") {
-        if !is_dollar_quoted_after(sql, as_item.location)? {
-            return Err(ParseError::not_supported(
-                "a function body that is not dollar-quoted",
-            ));
-        }
-    }
     if let Some(statements) = &body_statements {
         check_body_statements(statements)?;
     }
@@ -89,11 +92,7 @@ fn check_create_function(sql: &str, stmt: &CreateFunctionStmt) -> Result<(), Par
     if let Some(class) = &result_type {
         check_result_features(stmt, class)?;
     }
-    check_option_features(&stmt.options)?;
-    if stmt.replace {
-        return Err(ParseError::not_supported("CREATE OR REPLACE FUNCTION"));
-    }
-    Ok(())
+    check_option_features(&stmt.options, !parameters.is_empty())
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or
@@ -107,20 +106,26 @@ fn function_options(
             continue;
         }
         if by_name.insert(def.defname.as_str(), def).is_some() {
-            return Err(ParseError::Sqlstate {
-                sqlstate: SQLSTATE_SYNTAX_ERROR,
-                message: "conflicting or redundant options".to_string(),
-            });
+            return Err(ParseError::conflicting_options());
         }
     }
     for (name, clause) in [("cost", "COST"), ("rows", "ROWS")] {
         if let Some(def) = by_name.get(name) {
             if numeric_value(def)? <= 0.0 {
-                return Err(ParseError::Sqlstate {
-                    sqlstate: SQLSTATE_INVALID_PARAMETER_VALUE,
-                    message: format!("{clause} must be positive"),
-                });
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_INVALID_PARAMETER_VALUE,
+                    format!("{clause} must be positive"),
+                ));
             }
+        }
+    }
+    // PostgreSQL's interpret_func_parallel compares the word as the grammar
+    // gives it, which is in lowercase unless it is in quotes.
+    if let Some(def) = by_name.get("parallel") {
+        if !matches!(string_value(def)?, "safe" | "restricted" | "unsafe") {
+            return Err(ParseError::syntax_error(
+                "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE",
+            ));
         }
     }
     Ok(by_name)
@@ -131,7 +136,7 @@ fn def_elems(options: &[pg_query::protobuf::Node]) -> Result<Vec<&DefElem>, Pars
         .iter()
         .map(|option| match &option.node {
             Some(Node::DefElem(def)) => Ok(def.as_ref()),
-            _ => Err(ParseError::ParseError(
+            _ => Err(ParseError::internal_error(
                 "expected a function option".to_string(),
             )),
         })
@@ -141,11 +146,13 @@ fn def_elems(options: &[pg_query::protobuf::Node]) -> Result<Vec<&DefElem>, Pars
 fn numeric_value(def: &DefElem) -> Result<f64, ParseError> {
     match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
         Some(Node::Integer(integer)) => Ok(integer.ival as f64),
-        Some(Node::Float(float)) => float
-            .fval
-            .parse()
-            .map_err(|_| ParseError::ParseError(format!("invalid number: {}", float.fval))),
-        _ => Err(ParseError::ParseError(format!(
+        Some(Node::Float(float)) => float.fval.parse().map_err(|_| {
+            ParseError::sqlstate(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!("invalid number: {}", float.fval),
+            )
+        }),
+        _ => Err(ParseError::internal_error(format!(
             "{} requires a numeric value",
             def.defname.to_uppercase()
         ))),
@@ -162,17 +169,17 @@ fn function_language(
         if stmt.sql_body.is_some() {
             return Ok("sql".to_string());
         }
-        return Err(ParseError::Sqlstate {
-            sqlstate: SQLSTATE_INVALID_FUNCTION_DEFINITION,
-            message: "no language specified".to_string(),
-        });
+        return Err(ParseError::sqlstate(
+            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            "no language specified".to_string(),
+        ));
     };
     let language = string_value(def)?;
     if !matches!(language, "sql" | "plpgsql" | "c" | "internal") {
-        return Err(ParseError::Sqlstate {
-            sqlstate: SQLSTATE_UNDEFINED_OBJECT,
-            message: format!("language \"{language}\" does not exist"),
-        });
+        return Err(ParseError::sqlstate(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("language \"{language}\" does not exist"),
+        ));
     }
     Ok(language.to_string())
 }
@@ -180,7 +187,7 @@ fn function_language(
 fn string_value(def: &DefElem) -> Result<&str, ParseError> {
     match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
         Some(Node::String(string)) => Ok(&string.sval),
-        _ => Err(ParseError::ParseError(format!(
+        _ => Err(ParseError::internal_error(format!(
             "{} requires a name",
             def.defname.to_uppercase()
         ))),
@@ -192,7 +199,7 @@ fn function_parameters(stmt: &CreateFunctionStmt) -> Result<Vec<&FunctionParamet
         .iter()
         .map(|node| match &node.node {
             Some(Node::FunctionParameter(parameter)) => Ok(parameter.as_ref()),
-            _ => Err(ParseError::ParseError(
+            _ => Err(ParseError::internal_error(
                 "expected a function parameter".to_string(),
             )),
         })
@@ -208,16 +215,17 @@ fn check_parameter_type(
     let type_name = parameter
         .arg_type
         .as_ref()
-        .ok_or_else(|| ParseError::ParseError("function parameter without a type".to_string()))?;
+        .ok_or_else(|| ParseError::internal_error("function parameter without a type"))?;
     match classify_type(type_name)? {
-        TypeClass::Pseudo(name) if is_sql => Err(ParseError::Sqlstate {
-            sqlstate: SQLSTATE_INVALID_FUNCTION_DEFINITION,
-            message: format!("SQL functions cannot have arguments of type {name}"),
-        }),
+        TypeClass::Pseudo(name) if is_sql => Err(ParseError::sqlstate(
+            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            format!("SQL functions cannot have arguments of type {name}"),
+        )),
         TypeClass::NotBuiltIn { schema, name } => Err(ParseError::UnresolvedFunctionType {
             schema,
             name,
             full_name: type_name_text(type_name)?,
+            is_array: !type_name.array_bounds.is_empty(),
             used_as: FunctionTypeUse::Parameter,
         }),
         class => Ok(class),
@@ -233,10 +241,8 @@ fn check_result_type(
     parameter_types: &[TypeClass],
     is_sql: bool,
 ) -> Result<Option<TypeClass>, ParseError> {
-    let invalid = |message: String| ParseError::Sqlstate {
-        sqlstate: SQLSTATE_INVALID_FUNCTION_DEFINITION,
-        message,
-    };
+    let invalid =
+        |message: String| ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message);
     let Some(type_name) = &stmt.return_type else {
         if parameters
             .iter()
@@ -270,6 +276,7 @@ fn check_result_type(
             schema,
             name,
             full_name: type_name_text(type_name)?,
+            is_array: !type_name.array_bounds.is_empty(),
             used_as: if type_name.setof {
                 FunctionTypeUse::SetofResult
             } else {
@@ -296,9 +303,8 @@ fn function_body<'a>(
     stmt: &CreateFunctionStmt,
     is_sql: bool,
 ) -> Result<Option<&'a str>, ParseError> {
-    let invalid = |message: &str| ParseError::Sqlstate {
-        sqlstate: SQLSTATE_INVALID_FUNCTION_DEFINITION,
-        message: message.to_string(),
+    let invalid = |message: &str| {
+        ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message.to_string())
     };
     let Some(as_item) = options.get("as") else {
         if stmt.sql_body.is_none() {
@@ -310,7 +316,7 @@ fn function_body<'a>(
         return Err(invalid("duplicate function body specified"));
     }
     let Some(Node::List(items)) = as_item.arg.as_ref().and_then(|arg| arg.node.as_ref()) else {
-        return Err(ParseError::ParseError(
+        return Err(ParseError::internal_error(
             "AS requires a function body".to_string(),
         ));
     };
@@ -321,32 +327,22 @@ fn function_body<'a>(
     };
     match &body.node {
         Some(Node::String(body)) => Ok(Some(&body.sval)),
-        _ => Err(ParseError::ParseError(
+        _ => Err(ParseError::internal_error(
             "AS requires a function body".to_string(),
         )),
     }
 }
 
 fn parse_body(body: &str) -> Result<pg_query::ParseResult, ParseError> {
-    pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(|error| ParseError::Sqlstate {
-        sqlstate: SQLSTATE_SYNTAX_ERROR,
-        message: match error {
-            pg_query::Error::Parse(message) => message,
-            error => error.to_string(),
-        },
+    pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(|error| {
+        ParseError::sqlstate(
+            SQLSTATE_SYNTAX_ERROR,
+            match error {
+                pg_query::Error::Parse(message) => message,
+                error => error.to_string(),
+            },
+        )
     })
-}
-
-/// Whether the token after the AS keyword at `as_location` of `sql` is a
-/// dollar-quoted string.
-fn is_dollar_quoted_after(sql: &str, as_location: i32) -> Result<bool, ParseError> {
-    let scan = pg_query::scan(sql).map_err(|e| ParseError::ParseError(e.to_string()))?;
-    let body = scan
-        .tokens
-        .iter()
-        .find(|token| token.start > as_location)
-        .ok_or_else(|| ParseError::ParseError("AS requires a function body".to_string()))?;
-    Ok(sql[body.start as usize..].starts_with('$'))
 }
 
 /// Rejects a body that is not a single query.
@@ -382,6 +378,44 @@ fn check_body_statements(statements: &pg_query::ParseResult) -> Result<(), Parse
     }
 }
 
+/// Rejects a parameter with the name of one of the parameters `earlier` in
+/// the list, as interpret_function_parameter_list of PostgreSQL does. An
+/// input parameter and an output parameter can have the same name.
+fn check_parameter_name(
+    parameter: &FunctionParameter,
+    earlier: &[&FunctionParameter],
+) -> Result<(), ParseError> {
+    if parameter.name.is_empty() {
+        return Ok(());
+    }
+    let is_input_only = |parameter: &FunctionParameter| {
+        matches!(
+            parameter.mode(),
+            FunctionParameterMode::FuncParamIn
+                | FunctionParameterMode::FuncParamDefault
+                | FunctionParameterMode::FuncParamVariadic
+        )
+    };
+    let is_output_only = |parameter: &FunctionParameter| {
+        matches!(
+            parameter.mode(),
+            FunctionParameterMode::FuncParamOut | FunctionParameterMode::FuncParamTable
+        )
+    };
+    let used = earlier.iter().any(|earlier| {
+        earlier.name == parameter.name
+            && !(is_input_only(parameter) && is_output_only(earlier))
+            && !(is_input_only(earlier) && is_output_only(parameter))
+    });
+    if used {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            format!("parameter name \"{}\" used more than once", parameter.name),
+        ));
+    }
+    Ok(())
+}
+
 fn check_parameter_features(
     parameter: &FunctionParameter,
     class: &TypeClass,
@@ -407,9 +441,6 @@ fn check_parameter_features(
         return Err(ParseError::not_supported(
             "a function parameter with a DEFAULT",
         ));
-    }
-    if !parameter.name.is_empty() {
-        return Err(ParseError::not_supported("a named function parameter"));
     }
     match class {
         TypeClass::Base => Ok(()),
@@ -447,21 +478,23 @@ fn check_result_features(stmt: &CreateFunctionStmt, class: &TypeClass) -> Result
     }
 }
 
-/// Rejects the first option other than LANGUAGE and AS, in the order of the
-/// statement.
-fn check_option_features(options: &[pg_query::protobuf::Node]) -> Result<(), ParseError> {
+/// Rejects the first option that tursopg does not support, in the order of
+/// the statement. The options that say how the planner may treat the
+/// function, such as its volatility or cost, are supported. A STRICT
+/// function returns NULL for a NULL argument without computing its body,
+/// which an inlined function cannot do, so STRICT is supported only
+/// without parameters.
+fn check_option_features(
+    options: &[pg_query::protobuf::Node],
+    has_parameters: bool,
+) -> Result<(), ParseError> {
     for def in def_elems(options)? {
         let clause = match def.defname.as_str() {
-            "language" | "as" => continue,
-            "volatility" => string_value(def)?.to_uppercase(),
-            "strict" if bool_value(def) => "STRICT".to_string(),
-            "strict" => "CALLED ON NULL INPUT".to_string(),
+            "language" | "as" | "volatility" | "leakproof" | "parallel" | "cost" => continue,
+            "strict" if bool_value(def) && has_parameters => "STRICT".to_string(),
+            "strict" => continue,
             "security" if bool_value(def) => "SECURITY DEFINER".to_string(),
-            "security" => "SECURITY INVOKER".to_string(),
-            "leakproof" if bool_value(def) => "LEAKPROOF".to_string(),
-            "leakproof" => "NOT LEAKPROOF".to_string(),
-            "parallel" => format!("PARALLEL {}", string_value(def)?.to_uppercase()),
-            "cost" => "COST".to_string(),
+            "security" => continue,
             "rows" => unreachable!("ROWS needs SETOF, which is rejected first"),
             "support" => "SUPPORT".to_string(),
             "set" => match def.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
@@ -565,9 +598,9 @@ fn type_name_text(type_name: &TypeName) -> Result<String, ParseError> {
     Ok(text)
 }
 
-// FIXME: the three lists that follow are written by hand, and they must
-// follow the PostgreSQL version of pg_query. They are also one of three
-// places that say what a type name is. The FIXME in
+// FIXME(pg-catalog): the three lists that follow were copied by hand from
+// pg_type, and they must follow the PostgreSQL version of pg_query. They are
+// also one of three places that say what a type name is. The FIXME in
 // postgres/frontend/pg_type.rs gives the plan for one type lookup.
 
 /// The types that stand for the types of a function's arguments.
@@ -605,7 +638,8 @@ const PSEUDO_TYPES: &[&str] = &[
 
 /// The built-in base, range and multirange types, by the names pg_query
 /// gives them: `int` is `int4` and `double precision` is `float8`, for
-/// example.
+/// example. It lists regdatabase, which the pg_type of PostgreSQL 18 does not
+/// have.
 const BASE_TYPES: &[&str] = &[
     "bool",
     "int2",

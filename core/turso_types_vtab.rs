@@ -87,16 +87,16 @@ impl TursoTypesCursor {
         self.entries.clear();
         self.conn.with_schema(MAIN_DB_ID, |schema| {
             let mut names: Vec<_> = schema
-                .type_registry
+                .type_registry()
                 .iter()
-                .filter(|(key, td)| *key == &td.name.to_lowercase())
+                .filter(|(key, td)| **key == td.registry_key())
                 .map(|(key, _)| key.clone())
                 .collect();
             names.sort();
             for name in names {
-                let td = &schema.type_registry[&name];
+                let td = &schema.type_registry()[&name];
                 let display_name = if td.params().is_empty() {
-                    td.name.clone()
+                    td.display_name().to_string()
                 } else {
                     let params: Vec<String> = td
                         .params()
@@ -106,7 +106,7 @@ impl TursoTypesCursor {
                             None => p.name.clone(),
                         })
                         .collect();
-                    format!("{}({})", td.name, params.join(", "))
+                    format!("{}({})", td.display_name(), params.join(", "))
                 };
                 let sql = (!td.is_builtin).then(|| td.to_sql().to_string());
                 self.entries.push((display_name, sql));

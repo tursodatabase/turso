@@ -67,6 +67,12 @@ After opening, create tables and insert data normally. Encryption identity, page
 tursodb --experimental-encryption "file:database.db?cipher=aegis256&hexkey=2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d"
 ```
 
+In a shell that was started with `--experimental-encryption`, `.open` accepts the same URI:
+
+```
+.open "file:database.db?cipher=aegis256&hexkey=2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d"
+```
+
 Attempting to open an encrypted database without the correct cipher and key will fail.
 
 ## Troubleshooting
@@ -91,7 +97,7 @@ ATTACH 'file:aux.db?cipher=aegis256&hexkey=YOUR_HEX_KEY' AS aux;
 
 `ATTACH ... KEY` rejects non-NULL values before opening a target. Use URI credentials for encryption; `KEY NULL` is accepted. Serialize other opens of a new target until ATTACH completes.
 
-In-place VACUUM preserves encryption and page layout for the main database. In-place VACUUM of an encrypted attached database is rejected. VACUUM INTO writes a plaintext destination. External restore hooks reject built-in encrypted databases. Sync encryption is not supported.
+In-place VACUUM preserves encryption and page layout for the main database. In-place VACUUM of an encrypted attached database is rejected. VACUUM INTO writes a plaintext destination unless its destination URI supplies `cipher` and `hexkey`. Pass `--experimental-encryption` to create an encrypted destination. Without it, only an attached database that was opened with its own `cipher` and `hexkey` can be copied to an encrypted destination. External restore hooks reject built-in encrypted databases. Sync encryption is not supported.
 
 The process-wide database manager authenticates every open independently, and each connection and attachment authenticates page 1 with its own pager. Missing keys, wrong keys, and mismatched ciphers are refused before returning a database or connection. Existing encrypted files retain their format and credentials.
 

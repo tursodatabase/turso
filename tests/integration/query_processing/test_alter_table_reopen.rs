@@ -206,6 +206,95 @@ fn test_alter_add_generated_column_survives_reopen() {
     }
 }
 
+/// ALTER TABLE writes a `REFERENCES` clause back into its column and a
+/// FOREIGN KEY table constraint back after the columns, so a reopened
+/// database drops a column with its `REFERENCES` clause and still refuses to
+/// drop a column of a FOREIGN KEY table constraint, as SQLite does.
+#[test]
+fn test_alter_table_keeps_foreign_key_placement_on_reopen() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("alter_table_fk_placement_reopen.db");
+
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE p(a PRIMARY KEY)").unwrap();
+        conn.execute(
+            "CREATE TABLE c(a REFERENCES p(a), b REFERENCES p(a), x, y,
+                CONSTRAINT fk_x FOREIGN KEY(x) REFERENCES p(a))",
+        )
+        .unwrap();
+        conn.execute("ALTER TABLE c DROP COLUMN a").unwrap();
+        conn.close().unwrap();
+    }
+
+    {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        conn.execute("ALTER TABLE c DROP COLUMN b").unwrap();
+        let err = conn.execute("ALTER TABLE c DROP COLUMN x").unwrap_err();
+        assert_that!(err.to_string()).contains("unknown column \"x\" in foreign key definition");
+        conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        let err = conn.execute("INSERT INTO c VALUES (1, 2)").unwrap_err();
+        assert_that!(err.to_string()).contains("FOREIGN KEY constraint failed");
+        conn.close().unwrap();
+    }
+}
+
+/// Checks that after ALTER COLUMN and ADD COLUMN change `REFERENCES`
+/// clauses, `PRAGMA foreign_key_list` gives the same ids, columns and actions
+/// before and after a reopen. A .sqltest cannot reopen a database, so this
+/// test is in Rust.
+#[test]
+fn test_alter_table_foreign_keys_match_reopen() {
+    type ForeignKeyRow = (i64, String, String, String, String);
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join("alter_table_fk_reopen.db");
+    let foreign_key_list =
+        "SELECT id, \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list('c')";
+
+    let before: Vec<ForeignKeyRow> = {
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+
+        for sql in [
+            "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE q(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE r(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE c(a REFERENCES p(id), b REFERENCES q(id), FOREIGN KEY(b) REFERENCES r(id))",
+            // `c(a)` names the old column, and ALTER COLUMN renames it to a2.
+            "ALTER TABLE c ALTER COLUMN a TO a2 REFERENCES q(id) ON DELETE CASCADE REFERENCES c(a)",
+            "ALTER TABLE c ADD COLUMN d REFERENCES p(id)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+
+        let rows = conn.exec_rows(foreign_key_list);
+        conn.close().unwrap();
+        rows
+    };
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let after: Vec<ForeignKeyRow> = conn.exec_rows(foreign_key_list);
+    assert_eq!(before, after);
+    // As in SQLite, the key declared last gets id 0.
+    let key = |id, table: &str, from: &str, to: &str, on_delete: &str| -> ForeignKeyRow {
+        (id, table.into(), from.into(), to.into(), on_delete.into())
+    };
+    assert_eq!(
+        after,
+        vec![
+            key(0, "r", "b", "id", "NO ACTION"),
+            key(1, "p", "d", "id", "NO ACTION"),
+            key(2, "q", "b", "id", "NO ACTION"),
+            key(3, "c", "a2", "a2", "NO ACTION"),
+            key(4, "q", "a2", "id", "CASCADE"),
+        ]
+    );
+    conn.close().unwrap();
+}
+
 #[test]
 fn test_alter_table_add_column_preserves_collation_on_reopen() {
     let temp_dir = TempDir::new().unwrap();
@@ -446,6 +535,56 @@ fn test_quoted_integer_primary_key_with_automatic_index_reopen() {
 
         let integrity: Vec<(String,)> = conn.exec_rows("PRAGMA integrity_check");
         assert_eq!(integrity, vec![("ok".to_string(),)]);
+        conn.close().unwrap();
+    }
+}
+
+/// After the database is opened again, ALTER TABLE DROP COLUMN still tests
+/// the views in the order of their rows in sqlite_schema, as SQLite does, and
+/// the error names the same view. The schema load builds a view after the
+/// views that it reads, which is not always the order of the rows.
+#[test]
+fn test_drop_column_names_the_view_of_sqlite_after_reopen() {
+    let cases: &[&str] = &[
+        "CREATE TABLE t(a, b);
+         CREATE VIEW v1 AS SELECT b FROM t;
+         CREATE VIEW v2 AS SELECT b FROM t;",
+        // v2 reads v1, but the row of v1 comes after the row of v2.
+        "CREATE TABLE t(a, b);
+         CREATE VIEW v1 AS SELECT b FROM t;
+         CREATE VIEW v2 AS SELECT b FROM v1;
+         DROP VIEW v1;
+         CREATE VIEW v1 AS SELECT b FROM t;",
+    ];
+    let drop_column = "ALTER TABLE t DROP COLUMN b";
+    for setup in cases {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("drop_column_view_order.db");
+
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        sqlite.execute_batch(setup).unwrap();
+        let sqlite_error = sqlite.execute_batch(drop_column).unwrap_err().to_string();
+        // SQLite gives "error in view <name> after drop column: ...".
+        let view = sqlite_error
+            .strip_prefix("error in view ")
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap_or_else(|| panic!("unexpected SQLite error: {sqlite_error}"));
+
+        {
+            let db = TempDatabase::new_with_existent(&path);
+            let conn = db.connect_limbo();
+            conn.execute(setup).unwrap();
+            conn.close().unwrap();
+        }
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        let error = conn.execute(drop_column).unwrap_err().to_string();
+        assert!(
+            error
+                .to_ascii_lowercase()
+                .contains(&format!("view {view}:")),
+            "{setup}: turso: {error}, sqlite: {sqlite_error}"
+        );
         conn.close().unwrap();
     }
 }

@@ -1,0 +1,429 @@
+@database :memory:
+
+test char-is-a-one-byte-type {
+    select format_type(18, null), '"char"'::regtype::oid, format_type('"char"'::regtype, null)
+}
+expect {
+    "char"|18|"char"
+}
+
+test char-input-keeps-the-first-byte {
+    select 'a'::"char", 'ab'::"char", ''::"char" is null, 'ab'::"char" = 'a'::"char"
+}
+expect {
+    a|a|f|t
+}
+
+test char-input-reads-an-octal-escape {
+    select '\101'::"char", '\141'::"char", '\377'::"char", '\400'::"char" = ''::"char"
+}
+expect {
+    A|a|\377|t
+}
+
+test char-input-reads-other-backslashes-as-text {
+    select '\18a'::"char", '\1011'::"char", '\'::"char"
+}
+expect {
+    \|\|\
+}
+
+test char-input-takes-one-byte-of-a-multibyte-character {
+    select 'é'::"char", 'é'::"char"::int, '€'::"char"::int
+}
+expect {
+    \303|-61|-30
+}
+
+test char-output-escapes-a-byte-above-127 {
+    select '\200'::"char", '\377'::"char", '\177'::"char"::int
+}
+expect {
+    \200|\377|127
+}
+
+test char-text-of-an-empty-char {
+    select ''::"char"::text = '', length(''::"char"), octet_length('\377'::"char"::text)
+}
+expect {
+    t|0|4
+}
+
+test char-compares-as-unsigned-bytes {
+    select '\377'::"char" > 'a'::"char", '\200'::"char" > '\177'::"char", 'a'::"char" < 'b'::"char", 'a'::"char" <= 'a'::"char", 'a'::"char" >= 'b'::"char", 'a'::"char" <> 'b'::"char"
+}
+expect {
+    t|t|t|t|f|t
+}
+
+test char-between {
+    select 'b'::"char" between 'a'::"char" and 'c'::"char", 'b'::"char" in ('a', 'b')
+}
+expect {
+    t|t
+}
+
+test char-casts-int4-in-the-range-of-a-byte {
+    select 65::"char", 0::"char" = ''::"char", (-1)::"char"::int, 127::"char"::int, (-128)::"char"::int
+}
+expect {
+    A|t|-1|127|-128
+}
+
+test char-cast-of-int4-above-127-fails {
+    select 128::"char"
+}
+@sqlstate 22003
+expect error {
+    "char" out of range
+}
+
+test char-cast-of-int4-below-minus-128-fails {
+    select (-129)::"char"
+}
+@sqlstate 22003
+expect error {
+    "char" out of range
+}
+
+test char-cast-of-int4-255-fails {
+    select 255::"char"
+}
+@sqlstate 22003
+expect error {
+    "char" out of range
+}
+
+test char-casts-to-int4-with-a-sign {
+    select 'A'::"char"::int, '\377'::"char"::int, '\200'::"char"::int, ''::"char"::int
+}
+expect {
+    65|-1|-128|0
+}
+
+test char-has-no-cast-to-int2 {
+    select 'a'::"char"::smallint
+}
+@sqlstate 42846
+expect error {
+    cannot cast type "char" to smallint
+}
+
+test char-has-no-cast-to-int8 {
+    select 'a'::"char"::bigint
+}
+@sqlstate 42846
+expect error {
+    cannot cast type "char" to bigint
+}
+
+test char-has-no-cast-to-bool {
+    select 'a'::"char"::bool
+}
+@sqlstate 42846
+expect error {
+    cannot cast type "char" to boolean
+}
+
+test char-has-no-cast-to-bytea {
+    select 'a'::"char"::bytea
+}
+@sqlstate 42846
+expect error {
+    cannot cast type "char" to bytea
+}
+
+test int2-has-no-cast-to-char {
+    select 1::smallint::"char"
+}
+@sqlstate 42846
+expect error {
+    cannot cast type smallint to "char"
+}
+
+test int8-has-no-cast-to-char {
+    select 1::bigint::"char"
+}
+@sqlstate 42846
+expect error {
+    cannot cast type bigint to "char"
+}
+
+test char-casts-to-text {
+    select 'a'::"char"::text, '\377'::"char"::text, 'a'::"char"::varchar, 'a'::"char"::bpchar, 'a'::"char"::name
+}
+expect {
+    a|\377|a|a|a
+}
+
+test text-casts-to-char {
+    select 'abc'::text::"char", 'abc'::varchar::"char", 'abc'::bpchar::"char", '\101'::text::"char"
+}
+expect {
+    a|a|a|A
+}
+
+test char-equals-text {
+    select 'a'::"char" = 'a'::text, 'a'::text = 'a'::"char", 'a'::"char" < 'b'::text, 'b'::text > 'a'::"char"
+}
+expect {
+    t|t|t|t
+}
+
+test char-equals-varchar {
+    select 'a'::"char" = 'a'::varchar, 'a'::varchar = 'a'::"char"
+}
+expect {
+    t|t
+}
+
+test char-equals-bpchar {
+    select 'a'::"char" = 'a'::bpchar, 'a'::bpchar = 'a'::"char"
+}
+expect {
+    t|t
+}
+
+test char-does-not-equal-an-integer {
+    select 'a'::"char" = 97
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: "char" = integer
+}
+
+test char-does-not-add {
+    select 'a'::"char" + 1
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: "char" \+ integer
+}
+
+test char-takes-the-functions-of-text {
+    select upper('a'::"char"), length('a'::"char"), repeat('a'::"char", 3), substr('a'::"char", 1, 1)
+}
+expect {
+    A|1|aaa|a
+}
+
+test char-takes-a-function-of-any-type {
+    select to_json('a'::"char"), concat('a'::"char", 'b'::"char"), octet_length('\377'::"char")
+}
+expect {
+    "a"|ab|4
+}
+
+test char-has-no-max {
+    select max('a'::"char")
+}
+expect {
+    a
+}
+
+test char-column-keeps-one-byte {
+    create table t (c "char"); insert into t values ('abc'), ('\377'), (''), (null), ('b'); select c, c::int from t order by c nulls last
+}
+@sqlstate 42702
+expect error {
+    ORDER BY "c" is ambiguous
+}
+
+test char-column-orders-bytes-as-unsigned {
+    create table t (c "char"); insert into t values ('a'), ('\377'), ('A'), ('\200'); select c from t order by c
+}
+expect {
+    A
+    a
+    \200
+    \377
+}
+
+test char-column-descending {
+    create table t (c "char"); insert into t values ('a'), ('\377'), ('A'), ('\200'); select c from t order by c desc
+}
+expect {
+    \377
+    \200
+    a
+    A
+}
+
+test char-column-distinct {
+    create table t (c "char"); insert into t values ('a'), ('abc'), ('b'), ('b'); select distinct c from t order by c
+}
+expect {
+    a
+    b
+}
+
+test char-column-groups {
+    create table t (c "char"); insert into t values ('a'), ('abc'), ('b'); select c, count(*) from t group by c order by c
+}
+expect {
+    a|2
+    b|1
+}
+
+test char-column-unique {
+    create table t (c "char" unique); insert into t values ('a'); insert into t values ('abc')
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_c_key"
+}
+
+test char-column-primary-key-seek {
+    create table t (c "char" primary key); insert into t values ('a'), ('\377'), ('z'); select c from t where c > 'b'::"char" order by c
+}
+expect {
+    z
+    \377
+}
+
+test char-column-compares-with-a-literal {
+    create table t (c "char"); insert into t values ('a'), ('b'); select c from t where c = 'a'
+}
+expect {
+    a
+}
+
+test char-column-compares-with-text {
+    create table t (c "char"); insert into t values ('a'), ('b'); select c from t where c = 'a'::text
+}
+expect {
+    a
+}
+
+test char-column-default {
+    create table t (c "char" default 'x', d int); insert into t (d) values (1); select c from t
+}
+expect {
+    x
+}
+
+test char-column-describes-itself {
+    create table t (c "char"); select a.atttypid::regtype from pg_attribute a where a.attrelid = 't'::regclass and a.attname = 'c'
+}
+expect {
+    "char"
+}
+
+test char-column-assigns-text {
+    create table t (c "char"); insert into t select 'xyz'::text; insert into t select 'p'::varchar; select c from t order by c
+}
+expect {
+    p
+    x
+}
+
+test char-column-does-not-take-an-int4-on-assignment {
+    create table t (c "char"); insert into t select 66; select c from t
+}
+@sqlstate 42804
+expect error {
+    column "c" is of type "char" but expression is of type integer
+}
+@sqlstate 42804
+expect @tursopg error {
+    a value of type int4 cannot be assigned to type char
+}
+
+test char-is-null {
+    select ('a'::"char") is null, (null::"char") is null, coalesce(null::"char", 'z'::"char")
+}
+expect {
+    f|t|z
+}
+
+test char-in-case {
+    select case when 'a'::"char" = 'a' then 'yes' else 'no' end
+}
+expect {
+    yes
+}
+
+test char-in-a-subquery {
+    select c from (select 'a'::"char" as c) s where c = 'a'
+}
+expect {
+    a
+}
+
+test char-casts-to-json-fail {
+    select 'a'::"char"::json
+}
+@sqlstate 42846
+expect error {
+    cannot cast type "char" to json
+}
+
+test pg-type-describes-char {
+    select oid, typname, typcategory, typispreferred, typlen, typbyval, typalign, typstorage, typarray from pg_type where oid = 18
+}
+expect {
+    18|char|Z|f|1|t|c|p|1002
+}
+
+test pg-cast-has-the-casts-of-char {
+    select castsource::regtype, casttarget::regtype, castfunc, castcontext, castmethod from pg_cast where castsource = '"char"'::regtype or casttarget = '"char"'::regtype order by 1, 2
+}
+expect {
+    "char"|integer|77|e|f
+    "char"|text|946|i|f
+    "char"|character|860|a|f
+    "char"|character varying|946|a|f
+    integer|"char"|78|e|f
+    text|"char"|944|a|f
+    character|"char"|944|a|f
+    character varying|"char"|944|a|f
+}
+
+test pg-operator-has-the-comparisons-of-char {
+    select oid, oprname, oprcom, oprnegate, oprcanmerge, oprcanhash from pg_operator where oprleft = 18 order by oid
+}
+expect {
+    92|=|92|630|t|t
+    630|<>|630|92|f|f
+    631|<|633|634|f|f
+    632|<=|634|633|f|f
+    633|>|631|632|f|f
+    634|>=|632|631|f|f
+}
+
+test char-array-subscript {
+    select ('{a,b}'::"char"[])[2]
+}
+expect {
+    b
+}
+
+test char-array-column {
+    create table t (c "char"[]); insert into t values ('{b,a}'), ('{c}'); select c from t order by c
+}
+expect {
+    {b,a}
+    {c}
+}
+
+test char-array-any {
+    select 'a'::"char" = any ('{a,b}'::"char"[]), 'c'::"char" = any ('{a,b}'::"char"[])
+}
+expect {
+    t|f
+}
+
+test pg-type-has-the-array-of-char {
+    select oid, typname, typcategory, typelem from pg_type where oid = 1002
+}
+expect {
+    1002|_char|A|18
+}
+
+test char-concatenation-is-ambiguous {
+    SELECT 'a'::"char" || 'b';
+}
+@sqlstate 42725
+expect error {
+    operator is not unique: "char" \|\| unknown
+}

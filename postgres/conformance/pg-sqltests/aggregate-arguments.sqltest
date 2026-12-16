@@ -1,0 +1,93 @@
+# The calls and the operators in the arguments of an aggregate or window call
+# take the choices of the dialect, as they do anywhere else.
+
+@database :memory:
+
+test aggregate-of-a-comparison-with-a-string-literal {
+    SELECT count(1 = '1');
+}
+expect {
+    1
+}
+
+test aggregate-of-a-function-of-a-numeric {
+    CREATE TABLE t (n numeric);
+    INSERT INTO t VALUES (1.5);
+    SELECT count(abs(n)), count(sqrt(n)) FROM t;
+}
+expect {
+    1|1
+}
+
+test sum-of-a-function-of-a-numeric {
+    CREATE TABLE t (n numeric);
+    INSERT INTO t VALUES (1.5);
+    SELECT sum(round(n)) FROM t;
+}
+expect {
+    2
+}
+
+test aggregate-of-a-function-the-resolver-chooses {
+    SELECT count(isfinite(date '2026-01-01')), count(isfinite(timestamp '2026-01-01 00:00:00'));
+}
+expect {
+    1|1
+}
+
+test aggregate-filter-with-a-function-the-resolver-chooses {
+    SELECT count(*) FILTER (WHERE isfinite(date '2026-01-01'));
+}
+expect {
+    1
+}
+
+test aggregate-order-by-with-a-function-the-resolver-chooses {
+    SELECT string_agg('a', ',' ORDER BY isfinite(date '2026-01-01'));
+}
+expect {
+    a
+}
+
+test aggregate-of-the-enclosing-query {
+    CREATE TABLE t (n int);
+    INSERT INTO t VALUES (-2);
+    SELECT (SELECT sum(abs(n))) FROM t;
+}
+expect {
+    2
+}
+
+test window-function-of-a-function-the-resolver-chooses {
+    SELECT count(isfinite(date '2026-01-01')) OVER ();
+}
+expect {
+    1
+}
+
+test window-function-filter-with-a-comparison-with-a-string-literal {
+    SELECT count(*) FILTER (WHERE 1 = '1') OVER ();
+}
+expect {
+    1
+}
+
+test window-partition-by-a-comparison-with-a-string-literal {
+    CREATE TABLE t (n int);
+    INSERT INTO t VALUES (1), (2);
+    SELECT count(*) OVER (PARTITION BY n = '1') FROM t ORDER BY n;
+}
+expect {
+    1
+    1
+}
+
+test window-order-by-a-comparison-with-a-string-literal {
+    CREATE TABLE t (n int);
+    INSERT INTO t VALUES (1), (2);
+    SELECT sum(n) OVER (ORDER BY n = '1') FROM t ORDER BY n;
+}
+expect {
+    3
+    2
+}

@@ -1,0 +1,174 @@
+# SQL-level PREPARE, EXECUTE and DEALLOCATE.
+
+@database :memory:
+
+setup people {
+    CREATE TABLE people (id int PRIMARY KEY, name text);
+    INSERT INTO people VALUES (1, 'ada'), (2, 'grace'), (3, 'alan');
+}
+
+@setup people
+test execute-runs-a-prepared-query-with-its-parameters {
+    PREPARE by_id(oid) AS SELECT name FROM people WHERE id = $1;
+    EXECUTE by_id(2);
+}
+expect {
+    grace
+}
+
+@setup people
+test execute-reads-each-parameter-as-an-oid {
+    PREPARE two(pg_catalog.oid, oid) AS SELECT name FROM people WHERE id = $1 OR id = $2 ORDER BY id;
+    EXECUTE two(1, 3);
+}
+expect {
+    ada
+    alan
+}
+
+@setup people
+test a-string-argument-is-read-as-the-oid-of-the-prepared-type {
+    PREPARE by_oid(pg_catalog.oid) AS SELECT count(*) FROM people WHERE id = $1;
+    EXECUTE by_oid('2');
+}
+expect {
+    1
+}
+
+@setup people
+test a-parameter-can-be-used-twice {
+    PREPARE twice(oid) AS SELECT count(*) FROM people WHERE id = $1 OR id = $1;
+    EXECUTE twice(2);
+}
+expect {
+    1
+}
+
+@setup people
+test prepare-with-a-name-that-is-taken-fails {
+    PREPARE q(oid) AS SELECT name FROM people WHERE id = $1;
+    PREPARE q(oid) AS SELECT name FROM people WHERE id = $1;
+}
+@sqlstate 42P05
+expect error {
+    prepared statement "q" already exists
+}
+
+test execute-of-a-name-that-was-never-prepared-fails {
+    EXECUTE nothing;
+}
+@sqlstate 26000
+expect error {
+    prepared statement "nothing" does not exist
+}
+
+@setup people
+test execute-with-the-wrong-number-of-parameters-fails {
+    PREPARE q(oid, oid) AS SELECT name FROM people WHERE id = $1 OR id = $2;
+    EXECUTE q(1);
+}
+@sqlstate 42601
+expect error {
+    wrong number of parameters for prepared statement "q"
+}
+
+@setup people
+test deallocate-forgets-a-prepared-statement {
+    PREPARE q(oid) AS SELECT name FROM people WHERE id = $1;
+    DEALLOCATE q;
+    EXECUTE q(1);
+}
+@sqlstate 26000
+expect error {
+    prepared statement "q" does not exist
+}
+
+test deallocate-of-a-name-that-was-never-prepared-fails {
+    DEALLOCATE nothing;
+}
+@sqlstate 26000
+expect error {
+    prepared statement "nothing" does not exist
+}
+
+@setup people
+test deallocate-all-forgets-every-prepared-statement {
+    PREPARE a(oid) AS SELECT name FROM people WHERE id = $1;
+    PREPARE b(oid) AS SELECT name FROM people WHERE id = $1;
+    DEALLOCATE ALL;
+    PREPARE a(oid) AS SELECT id, name FROM people WHERE id = $1;
+    EXECUTE a(1);
+}
+expect {
+    1|ada
+}
+
+@setup people
+test a-name-can-be-prepared-again-after-deallocate {
+    PREPARE q(oid) AS SELECT name FROM people WHERE id = $1;
+    DEALLOCATE PREPARE q;
+    PREPARE q(oid) AS SELECT id, name FROM people WHERE id = $1;
+    EXECUTE q(2);
+}
+expect {
+    2|grace
+}
+
+@setup people
+test discard-all-forgets-the-prepared-statements {
+    PREPARE q(oid) AS SELECT name FROM people WHERE id = $1;
+    DISCARD ALL;
+    EXECUTE q(1);
+}
+@sqlstate 26000
+expect error {
+    prepared statement "q" does not exist
+}
+
+test prepare-refuses-a-query-that-names-a-missing-table {
+    PREPARE q(oid) AS SELECT * FROM no_such_table WHERE id = $1;
+}
+@sqlstate 42P01
+expect error {
+    no_such_table
+}
+
+@setup people
+@compat-gap "syntax:prepare"
+test prepare-with-a-parameter-that-is-not-an-oid {
+    PREPARE q(int) AS SELECT name FROM people WHERE id = $1;
+    EXECUTE q(1);
+}
+expect {
+    ada
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test a-parameter-is-compared-as-an-oid {
+    PREPARE z(oid) AS SELECT $1 < '9';
+    EXECUTE z(10);
+}
+expect {
+    f
+}
+
+@setup people
+test an-oid-parameter-is-not-compared-with-text {
+    PREPARE t(oid) AS SELECT count(*) FROM people WHERE name = $1;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist
+}
+
+@compat-gap "syntax:prepare"
+test prepare-with-a-parameter-whose-type-is-not-written {
+    PREPARE q AS SELECT $1::int + 1;
+    EXECUTE q(1);
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}

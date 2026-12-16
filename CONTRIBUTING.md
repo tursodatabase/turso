@@ -255,8 +255,6 @@ Do not add a trailing period. Conventional Commit prefixes such as
 
 <non-obvious implementation details or tradeoffs, if needed>
 
-Tests: <relevant validation, if useful>
-
 Fixes #1234
 ```
 
@@ -270,14 +268,12 @@ replacement row, leaving stale physical B-tree state after checkpoint.
 
 Keep B-tree-resident delete markers when collapsing adjacent versions.
 
-Tests: added an update/reopen/delete/checkpoint regression test
-
 Fixes #1234
 ```
 
 The body should explain the intent and why the change is needed, rather than
 narrating the diff. Include non-obvious implementation details and tradeoffs
-that will matter to reviewers or future maintainers. The body, test summary,
+that will matter to reviewers or future maintainers. The body,
 and issue reference are optional when they do not add useful information.
 
 To produce pull requests like this, you should learn how to use Git's interactive rebase (`git rebase -i`).
@@ -361,6 +357,10 @@ The `simulator` directory contains a deterministic simulator for testing.
 What this means is that the behavior of a test run is deterministic based on the seed value.
 If the simulator catches a bug, you can always reproduce the exact same sequence of events by passing the same seed.
 The simulator also performs fault injection to discover interesting bugs.
+
+To give each run a different mix of statements, properties, faults, and connections, add `--swarm`.
+The seed also picks these settings, so `--seed 1234` repeats a swarm run.
+See [the simulator README](testing/simulator/README.md#swarm-testing).
 
 ### Whopper
 

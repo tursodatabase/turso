@@ -1990,7 +1990,7 @@ test indexed-average-uses-outer-row-count {
           );
 }
 expect pattern {
-    (?s)SCAN one_indexed_avg_outer AS o.*CORRELATED SCALAR SUBQUERY.*SEARCH i USING INDEX indexed_avg_inner_k.*SCAN many_indexed_avg_outer AS o.*SEARCH scalar_subquery_.*SCAN indexed_avg_inner AS i USING INDEX indexed_avg_inner_k
+    (?s)SCAN one_indexed_avg_outer AS o.*CORRELATED SCALAR SUBQUERY.*SEARCH i USING INDEX indexed_avg_inner_k.*SCAN many_indexed_avg_outer AS o.*MATERIALIZE scalar_subquery_.*SCAN indexed_avg_inner AS i USING INDEX indexed_avg_inner_k.*SEARCH scalar_subquery_
 }
 
 # Two copies of the same aggregate need one grouped table.
@@ -2027,7 +2027,7 @@ test two-identical-averages-use-one-grouped-table {
           ) - 100;
 }
 expect pattern {
-    ^1\n[0-9]+\|0\|0\|SCAN two_avg_outer AS o\n[0-9]+\|0\|0\|SEARCH scalar_subquery_[^\n]*\n[0-9]+\|[0-9]+\|0\|SCAN two_avg_inner AS i\n[0-9]+\|[0-9]+\|0\|USE SORTER FOR GROUP BY$
+    ^1\n[0-9]+\|0\|0\|SCAN two_avg_outer AS o\n[0-9]+\|0\|0\|MATERIALIZE scalar_subquery_[^\n]*\n[0-9]+\|[1-9][0-9]*\|0\|SCAN two_avg_inner AS i\n[0-9]+\|[1-9][0-9]*\|0\|USE SORTER FOR GROUP BY\n[0-9]+\|0\|0\|SEARCH scalar_subquery_[^\n]*$
 }
 
 # A grouped table search reads its result from the index when the result is
@@ -2691,4 +2691,35 @@ test tpch-q2-minimum-over-join {
 expect {
     1|10
     2|11
+}
+
+# The SET of an UPDATE ... FROM is bound with a list of the first copy of
+# each scalar subquery, as the clauses of a SELECT are. Two copies of the
+# same aggregate then need one grouped table, as in a SELECT.
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test update-from-two-identical-maximums-use-one-grouped-table {
+    CREATE TABLE upd_t(a, b);
+    CREATE TABLE upd_u(a, b);
+    CREATE TABLE upd_s(x);
+    CREATE INDEX upd_u_a ON upd_u(a);
+    INSERT INTO upd_t VALUES (1, 0), (2, 0), (3, 0), (4, 0);
+    INSERT INTO upd_u VALUES (1, 10), (1, 20), (2, 5), (4, NULL);
+    INSERT INTO upd_s VALUES (1), (2), (3), (3);
+
+    UPDATE upd_t
+    SET b = (SELECT max(upd_u.b) FROM upd_u WHERE upd_u.a = upd_t.a)
+          + (SELECT max(upd_u.b) FROM upd_u WHERE upd_u.a = upd_t.a)
+    FROM upd_s
+    WHERE upd_s.x = upd_t.a;
+    SELECT a, b FROM upd_t ORDER BY a;
+
+    EXPLAIN QUERY PLAN
+    UPDATE upd_t
+    SET b = (SELECT max(upd_u.b) FROM upd_u WHERE upd_u.a = upd_t.a)
+          + (SELECT max(upd_u.b) FROM upd_u WHERE upd_u.a = upd_t.a)
+    FROM upd_s
+    WHERE upd_s.x = upd_t.a;
+}
+expect pattern {
+    ^1\|40\n2\|10\n3\|\n4\|0\n(?s:.*)\|MATERIALIZE scalar_subquery_[^\n]*\n[0-9]+\|[1-9][0-9]*\|0\|SCAN upd_u USING INDEX upd_u_a\n[0-9]+\|[0-9]+\|0\|SEARCH scalar_subquery_[^\n]*(?s:.*)$
 }

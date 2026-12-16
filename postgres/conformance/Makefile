@@ -1,12 +1,12 @@
 # Turso PostgreSQL conformance test Makefile
 #
-# The .sqltest corpora live here; the sqltest runner crate lives in testing/sqltest.
+# The .sqltest corpora live here; the runner crates live in testing/sqltest and testing/sqltest-pg.
 # The targets that run all tests also run testing/shared-sqltests, the corpus
 # for both the SQLite and the PostgreSQL frontends.
 
 # Paths
 ROOT_DIR := $(shell cd ../.. && pwd)
-RUNNER_DIR := $(ROOT_DIR)/testing/sqltest
+RUNNER_DIR := $(ROOT_DIR)/testing/sqltest-pg
 
 # Use release mode in CI, debug mode locally
 ifdef CI
@@ -27,7 +27,7 @@ TURSOPG := $(TARGET_ROOT)/$(TARGET_DIR)/tursopg
 PGDUMP_FUZZER := $(TARGET_ROOT)/$(FUZZER_TARGET_DIR)/pg-dump-fuzzer
 PGDUMP_PROFILE ?= compatible
 FUZZ_ARGS ?= --cases 100
-SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest $(CARGO_PROFILE)
+SQLTEST := cargo run --manifest-path $(RUNNER_DIR)/Cargo.toml --bin sqltest-pg $(CARGO_PROFILE)
 
 # Test corpora (relative to this directory)
 PG_TESTS := pg-sqltests
@@ -39,7 +39,7 @@ SHARED_TESTS := ../../testing/shared-sqltests
 # 2 * num_cpu (arbitrary multiplier)
 POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2))
 
-.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer test-pgdump fuzz-pgdump build-dump-fuzzer run-upstream clean
+.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
 
 # Build everything
 all: build
@@ -47,9 +47,10 @@ all: build
 # Build both tursopg and the sqltest runner
 build: build-tursopg build-runner
 
-# Build the tursopg server binary
+# Build the tursopg server binary, with the test_assign trigger function that
+# the tests use
 build-tursopg:
-	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --features test_assign
 
 # Build the sqltest runner
 build-runner:
@@ -99,8 +100,8 @@ gaps: build-runner
 # Fail when a gap test in the checkout at $(BASE) is gone from this one:
 # deleted, renamed, or converted into a plain test with other SQL, setups or
 # PostgreSQL answer. A fixed gap keeps its test and loses only @compat-gap and
-# the expect @tursopg block. CI runs it on pull requests with BASE set to the
-# target branch:
+# the expect @tursopg block; the test may move to another file. CI runs it on
+# pull requests with BASE set to the target branch:
 # make check-gap-removals BASE=/path/to/base/checkout
 check-gap-removals: build-runner
 	@test -n "$(BASE)" || { echo "set BASE to the checkout to compare with" >&2; exit 2; }
@@ -113,10 +114,20 @@ check-gap-removals: build-runner
 run-sqlstate-fuzzer:
 	./with-postgres.sh cargo test -p turso_pg_server --test sqlstate_differential -- --nocapture
 
+# Differential identifier fuzzer: runs scripts that create, reference, rename
+# and drop objects whose names differ only in case or quoting, and compares
+# every outcome, the rows read back and the catalog with a real PostgreSQL
+# server. Rerun a failure with SEED=<n>, and set GEN_CASES=<n> for more scripts.
+run-identifier-fuzzer:
+	./with-postgres.sh cargo test -p turso_pg_server --test identifier_differential -- --nocapture
+
 build-dump-fuzzer:
 	cd $(ROOT_DIR) && cargo build $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer
 
-test-pgdump: build-tursopg build-dump-fuzzer
+test-pgdump-integration: build-tursopg
+	./with-postgres.sh sh -c 'cd $(ROOT_DIR) && TURSOPG_BINARY="$(TURSOPG)" cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer --test pg_dump -- --ignored'
+
+test-pgdump: build-tursopg build-dump-fuzzer test-pgdump-integration
 	cd $(ROOT_DIR) && cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer
 	@for fixture in $(or $(FILE),$(wildcard pgdump/*.sql)); do \
 		./with-postgres.sh "$(PGDUMP_FUZZER)" --binary "$(TURSOPG)" --output pgdump/results replay "$$fixture" || exit $$?; \

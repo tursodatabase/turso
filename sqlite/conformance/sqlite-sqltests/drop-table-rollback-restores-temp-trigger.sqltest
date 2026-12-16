@@ -1,0 +1,57 @@
+@database :memory:
+
+# DROP TABLE on a table outside the temp database also drops the temp
+# triggers on that table. When the transaction rolls back, those triggers
+# must fire again. Turso deleted their rows from temp.sqlite_schema without
+# changing the temp schema cookie, so ROLLBACK did not restore them in the
+# in-memory temp schema: they stayed in temp.sqlite_schema but never fired.
+
+test drop-table-rollback-restores-temp-trigger {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b);
+    CREATE TABLE log (x);
+    CREATE TEMP TRIGGER tr AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.a); END;
+    INSERT INTO t VALUES (1, 'x');
+    BEGIN;
+    DROP TABLE t;
+    ROLLBACK;
+    DELETE FROM t;
+    SELECT * FROM log;
+    SELECT name FROM temp.sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    1
+    tr
+}
+
+# Minimized from differential fuzzer seed 16592655764266982512.
+test drop-table-if-exists-rollback-restores-temp-trigger {
+    CREATE TABLE tb (c1 INTEGER PRIMARY KEY, c2 INTEGER GENERATED ALWAYS AS (c1) STORED, c3, c4, c5 INTEGER);
+    CREATE TEMP TRIGGER tg AFTER DELETE ON tb FOR EACH ROW BEGIN UPDATE tb SET c3 = X'712C', c5 = -233278 WHERE c1 AND ~c1 + (PRINTF('vCP5') AND c3); END;
+    BEGIN;
+    DROP TABLE IF EXISTS tb;
+    ROLLBACK;
+    INSERT INTO tb (c1, c3, c5) VALUES (-967672, -243003.64727824868, -292850), (-772213, 0, 19482), (337651, NULL, -405539);
+    INSERT INTO tb (c1, c3, c4, c5) VALUES (565947, 446280, 816632.9764259518, 1);
+    DELETE FROM tb WHERE c4;
+    SELECT c1, quote(c3), c5 FROM tb ORDER BY c1;
+}
+expect {
+    -967672|X'712C'|-233278
+    -772213|X'712C'|-233278
+    337651|X'712C'|-233278
+}
+
+test drop-attached-table-rollback-restores-temp-trigger {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t (a);
+    CREATE TABLE aux.log (x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON aux.t BEGIN INSERT INTO log VALUES (new.a); END;
+    BEGIN;
+    DROP TABLE aux.t;
+    ROLLBACK;
+    INSERT INTO aux.t VALUES (5);
+    SELECT * FROM log;
+}
+expect {
+    5
+}

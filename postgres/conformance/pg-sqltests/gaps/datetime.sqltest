@@ -15,8 +15,6 @@
 
 @database :memory:
 
-# A stored timestamptz cast to text loses its +00 offset.
-@compat-gap "cast:timestamptz -> text"
 test stored-timestamptz-text-cast {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00:00.25+02');
@@ -25,12 +23,8 @@ test stored-timestamptz-text-cast {
 expect {
     2026-01-01 08:00:00.25+00
 }
-expect @tursopg {
-    2026-01-01 08:00:00.25
-}
 
 # Concatenation converts the value with the same cast.
-@compat-gap "cast:timestamptz -> text"
 test stored-timestamptz-concat {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00:00.25+02');
@@ -39,12 +33,7 @@ test stored-timestamptz-concat {
 expect {
     at 2026-01-01 08:00:00.25+00
 }
-expect @tursopg {
-    at 2026-01-01 08:00:00.25
-}
 
-# Without the offset, the text comparison on tursopg returns no rows.
-@compat-gap "cast:timestamptz -> text"
 test where-timestamptz-text-compare {
     CREATE TABLE t (id int, ts timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 00:00Z'), (2, '2026-01-01 01:00+01'), (3, '2025-12-31 21:00-03');
@@ -55,44 +44,28 @@ expect {
     2
     3
 }
-expect @tursopg {
-}
 
-@compat-gap "type:_timestamptz"
 test array-agg-timestamptz-output {
     SELECT (SELECT array_agg(x) FROM (VALUES (timestamptz '2026-01-31 10:00Z')) v(x));
 }
 expect {
     {"2026-01-31 10:00:00+00"}
 }
-expect @tursopg {
-    {"2026-01-31 10:00:00"}
-}
 
-@compat-gap "function:format"
 test format-timestamptz-output {
     SELECT format('%s', timestamptz '2026-01-31 10:00Z');
 }
 expect {
     2026-01-31 10:00:00+00
 }
-expect @tursopg {
-    2026-01-31 10:00:00
-}
 
-@compat-gap "function:concat"
 test concat-timestamptz-output {
     SELECT concat('at ', timestamptz '2026-01-31 10:00Z');
 }
 expect {
     at 2026-01-31 10:00:00+00
 }
-expect @tursopg {
-    at 2026-01-31 10:00:00
-}
 
-# tursopg stores the integer 20260101 as 2026-01-01 00:00:00+00; PostgreSQL rejects it.
-@compat-gap "cast:int4 -> timestamptz"
 test insert-integer-into-timestamptz {
     CREATE TABLE t (created_at timestamptz);
     INSERT INTO t VALUES (20260101);
@@ -100,76 +73,55 @@ test insert-integer-into-timestamptz {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    2026-01-01 00:00:00+00
-}
 
-@compat-gap "cast:int4 -> timestamptz"
 test insert-select-integer-into-timestamptz {
     CREATE TABLE t (ts timestamptz);
     CREATE TABLE s (v int); INSERT INTO s VALUES (20260101); INSERT INTO t SELECT v FROM s; SELECT ts FROM t;
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    2026-01-01 00:00:00+00
-}
 
-@compat-gap "operator:timestamptz > int4"
+test insert-subquery-integer-into-timestamptz {
+    CREATE TABLE t (ts timestamptz);
+    INSERT INTO t VALUES ((SELECT 20260101)); SELECT ts FROM t;
+}
+@sqlstate 42804
+expect error {}
+
 test compare-timestamptz-with-integer {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-01Z'); SELECT count(*) FROM t WHERE ts > 5;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    0
-}
 
-@compat-gap "cast:int4 -> timestamptz"
 test update-timestamptz-to-integer {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-01Z'); UPDATE t SET ts = 5; SELECT ts FROM t;
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 22007
-expect @tursopg error {}
 
-# PostgreSQL has no assignment cast from text to timestamptz.
-@compat-gap "cast:text -> timestamptz"
 test insert-select-text-into-timestamptz {
     CREATE TABLE t (ts timestamptz);
     CREATE TABLE s (v text); INSERT INTO s VALUES ('2026-01-01 10:00Z'); INSERT INTO t SELECT v FROM s; SELECT ts FROM t;
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    2026-01-01 10:00:00+00
-}
 
-@compat-gap "operator:timestamptz = text"
 test compare-timestamptz-with-text-column {
     CREATE TABLE t (ts timestamptz);
     CREATE TABLE s (v text); INSERT INTO s VALUES ('2026-01-01 10:00Z'); SELECT count(*) FROM t, s WHERE t.ts = s.v;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    0
-}
 
-@compat-gap "cast:timestamptz -> int8"
 test timestamptz-cast-to-bigint {
     SELECT timestamptz '2026-01-31Z'::bigint;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    2026
-}
 
-@compat-gap "type:timestamptz"
 test timestamptz-offset-out-of-range {
     CREATE TABLE t (created_at timestamptz);
     INSERT INTO t VALUES ('2026-01-01 10:00+25');
@@ -177,10 +129,7 @@ test timestamptz-offset-out-of-range {
 }
 @sqlstate 22009
 expect error {}
-@sqlstate 22008
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test timestamptz-input-utc-word {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00:00 UTC');
@@ -189,10 +138,7 @@ test timestamptz-input-utc-word {
 expect {
     2026-01-01 10:00:00+00
 }
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test timestamptz-input-zone-name {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00:00 Europe/Helsinki');
@@ -201,10 +147,7 @@ test timestamptz-input-zone-name {
 expect {
     2026-01-01 08:00:00+00
 }
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test timestamptz-input-mdy-slashes {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '01/02/2026 10:00');
@@ -213,10 +156,7 @@ test timestamptz-input-mdy-slashes {
 expect {
     2026-01-02 10:00:00+00
 }
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test timestamptz-input-bc {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '0044-03-15 12:00:00 BC');
@@ -225,10 +165,7 @@ test timestamptz-input-bc {
 expect {
     0044-03-15 12:00:00+00 BC
 }
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test timestamptz-input-year-10000 {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '10000-01-01 00:00:00+00');
@@ -237,8 +174,6 @@ test timestamptz-input-year-10000 {
 expect {
     10000-01-01 00:00:00+00
 }
-@sqlstate 22007
-expect @tursopg error {}
 
 @compat-gap "type:timestamptz"
 test timestamptz-precision-modifier {
@@ -265,7 +200,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test default-now-string {
     CREATE TABLE todos (id serial PRIMARY KEY, title text NOT NULL, created_at timestamptz NOT NULL DEFAULT 'now');
     INSERT INTO todos (title) VALUES ('a');
@@ -274,10 +208,7 @@ test default-now-string {
 expect {
     1|a
 }
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test where-greater-than-now-string {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
@@ -286,10 +217,7 @@ test where-greater-than-now-string {
 expect {
     6
 }
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test where-greater-than-today {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
@@ -298,10 +226,7 @@ test where-greater-than-today {
 expect {
     6
 }
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test where-greater-than-tomorrow {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
@@ -310,10 +235,7 @@ test where-greater-than-tomorrow {
 expect {
     6
 }
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "type:timestamptz"
 test where-greater-than-yesterday {
     CREATE TABLE t (id int, created_at timestamptz);
     INSERT INTO t VALUES (1, '2025-12-31 23:00Z'), (2, '2026-01-01 00:00Z'), (3, '2026-01-01 10:00Z'), (4, '2026-06-01 00:00+05'), (5, NULL), (6, '2099-01-01Z');
@@ -322,8 +244,6 @@ test where-greater-than-yesterday {
 expect {
     6
 }
-@sqlstate 22007
-expect @tursopg error {}
 
 # PostgreSQL fills the missing trailing columns with their defaults.
 @compat-gap "syntax:insert"
@@ -340,7 +260,7 @@ expect {
 @sqlstate 42601
 expect @tursopg error {}
 
-@compat-gap "type:interval"
+@compat-gap "function:pg_typeof"
 test now-minus-interval-days {
     SELECT pg_typeof(now() - interval '7 days');
     SELECT count(*) FROM (SELECT 1) AS one WHERE (now() - interval '7 days') < now() + interval '1000 years';
@@ -349,7 +269,7 @@ expect {
     timestamp with time zone
     1
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 @compat-gap "type:interval"
@@ -365,7 +285,6 @@ expect {
 expect @tursopg error {}
 
 # An untyped literal next to timestamptz + resolves to interval.
-@compat-gap "operator:timestamptz + interval"
 test timestamptz-plus-untyped-literal {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:00Z');
@@ -374,22 +293,7 @@ test timestamptz-plus-untyped-literal {
 expect {
     2026-02-01 10:00:00+00
 }
-@sqlstate 42601
-expect @tursopg error {}
 
-# PostgreSQL resolves the untyped literal of now() - '7 days' as timestamptz.
-@compat-gap "operator:timestamptz - timestamptz"
-test now-minus-untyped-literal {
-    CREATE TABLE t (ts timestamptz);
-    INSERT INTO t VALUES ('2026-01-31 10:00Z');
-    SELECT CASE WHEN now() - '7 days' < now() THEN 'past' ELSE 'not' END FROM t;
-}
-@sqlstate 22007
-expect error {}
-@sqlstate 42601
-expect @tursopg error {}
-
-@compat-gap "operator:timestamptz - timestamptz"
 test timestamptz-minus-timestamptz {
     CREATE TABLE t (a timestamptz, b timestamptz);
     INSERT INTO t VALUES ('2026-01-01 10:00Z', '2026-01-03 12:30Z');
@@ -398,10 +302,7 @@ test timestamptz-minus-timestamptz {
 expect {
     2 days 02:30:00
 }
-@sqlstate 42601
-expect @tursopg error {}
 
-@compat-gap "operator:timestamp - timestamp"
 test timestamp-minus-timestamp {
     CREATE TABLE t (id int, ts timestamp);
     INSERT INTO t VALUES (1, '2026-01-31 10:20:30.5');
@@ -410,11 +311,8 @@ test timestamp-minus-timestamp {
 expect {
     30 days 10:20:30.5
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 # The common type of timestamptz and timestamp is timestamptz.
-@compat-gap "cast:timestamp -> timestamptz"
 test coalesce-timestamptz-timestamp {
     CREATE TABLE t (id int, tstz timestamptz, ts timestamp);
     INSERT INTO t VALUES (1, '2026-01-01 10:00+02', '2026-01-01 08:00'), (2, '2026-01-01 10:00Z', '2026-01-01 09:00');
@@ -424,12 +322,7 @@ expect {
     2026-01-01 08:00:00+00
     2026-01-01 10:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type timestamp
-}
 
-@compat-gap "cast:timestamp -> timestamptz"
 test case-timestamptz-timestamp {
     CREATE TABLE t (id int, tstz timestamptz, ts timestamp);
     INSERT INTO t VALUES (1, '2026-01-01 10:00+02', '2026-01-01 08:00'), (2, '2026-01-01 10:00Z', '2026-01-01 09:00');
@@ -439,12 +332,7 @@ expect {
     2026-01-01 08:00:00+00
     2026-01-01 09:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamptz with type timestamp
-}
 
-@compat-gap "function:avg"
 test avg-timestamptz {
     CREATE TABLE t (id int, ts timestamptz);
     INSERT INTO t VALUES (1, '2026-01-01 10:00+02'), (2, '2026-01-01 09:00Z'), (3, NULL), (4, '2026-01-02Z');
@@ -452,22 +340,6 @@ test avg-timestamptz {
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    2026.0
-}
-
-@compat-gap "function:percentile_disc"
-test percentile-disc-timestamptz {
-    CREATE TABLE t (id int, ts timestamptz);
-    INSERT INTO t VALUES (1, '2026-01-01 10:00+02'), (2, '2026-01-01 09:00Z'), (3, NULL), (4, '2026-01-02Z');
-    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ts) FROM t;
-}
-expect {
-    2026-01-01 09:00:00+00
-}
-expect @tursopg {
-    2026-01-01 09:00:00
-}
 
 test date-trunc-day {
     SELECT date_trunc('day', timestamptz '2026-08-19 13:45:56.789012+00');
@@ -476,15 +348,12 @@ expect {
     2026-08-19 00:00:00+00
 }
 
-@compat-gap "function:date_trunc"
 test date-trunc-with-zone {
     SELECT date_trunc('day', timestamptz '2026-08-19 01:00+00', 'Asia/Tokyo');
 }
 expect {
     2026-08-18 15:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test date-trunc-invalid-field {
     SELECT date_trunc('fortnight', timestamptz '2026-08-19 13:45:56.789012+00');
@@ -492,8 +361,6 @@ test date-trunc-invalid-field {
 @sqlstate 22023
 expect error {}
 
-# to_char on a timestamp is refused.
-@compat-gap "function:to_char"
 test group-by-to-char-day {
     CREATE TABLE t (id int, created_at timestamptz, done boolean);
     INSERT INTO t VALUES (1, '2026-01-01 10:00Z', true), (2, '2026-01-01 23:30Z', false), (3, '2026-01-02 00:10+02', true), (4, '2026-01-02 08:00Z', true), (5, '2026-02-15 12:00Z', false);
@@ -504,70 +371,48 @@ expect {
     2026-01-02|1
     2026-02-15|1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_char"
 test to-char-timestamptz-iso {
     SELECT coalesce('[' || to_char(timestamptz '2026-08-09 13:05:06.789+00', 'YYYY-MM-DD') || ']', 'null');
 }
 expect {
     [2026-08-09]
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_char"
 test to-char-timestamptz-month {
     SELECT coalesce('[' || to_char(timestamptz '2026-08-09 13:05:06.789+00', 'Month DD, YYYY') || ']', 'null');
 }
 expect {
     [August    09, 2026]
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_char"
 test to-char-numeric-group-separator {
     SELECT coalesce('[' || to_char(1234.5, 'FM9,999.00') || ']', 'null');
 }
 expect {
     [1,234.50]
 }
-expect @tursopg {
-    [ 1234.50]
-}
 
-@compat-gap "function:to_char"
 test to-char-integer-zero-pad {
     SELECT coalesce('[' || to_char(5, 'FM00') || ']', 'null');
 }
 expect {
     [05]
 }
-expect @tursopg {
-    [ 5]
-}
 
-@compat-gap "function:to_timestamp"
 test to-timestamp-epoch-integer {
     SELECT to_timestamp(1767261600);
 }
 expect {
     2026-01-01 10:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_timestamp"
 test to-timestamp-epoch-fraction {
     SELECT to_timestamp(1767261600.5);
 }
 expect {
     2026-01-01 10:00:00.5+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "function:to_timestamp"
 test to-timestamp-with-format {
@@ -579,46 +424,33 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:extract"
 test extract-epoch {
     SELECT extract(epoch FROM timestamptz '2026-08-19 13:45:56.789012+00');
 }
 expect {
     1787147156.789012
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:extract"
 test extract-dow {
     SELECT extract(dow FROM timestamptz '2026-08-19 13:45:56.789012+00');
 }
 expect {
     3
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:extract"
 test extract-invalid-field {
     SELECT extract(fortnight FROM timestamptz '2026-08-19 13:45:56.789012+00');
 }
 @sqlstate 22023
 expect error {}
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:date_part"
 test date-part-year {
     SELECT date_part('year', timestamptz '2026-08-19 13:45:56+00');
 }
 expect {
     2026
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:timezone"
 test at-time-zone-utc {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -627,10 +459,7 @@ test at-time-zone-utc {
 expect {
     2026-01-31 10:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:timezone"
 test at-time-zone-name {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -639,10 +468,7 @@ test at-time-zone-name {
 expect {
     2026-01-31 12:20:30.5
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:isfinite"
 test isfinite-timestamptz {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-01-31 10:20:30.5+00');
@@ -651,27 +477,68 @@ test isfinite-timestamptz {
 expect {
     finite
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:make_timestamptz"
 test make-timestamptz {
     SELECT make_timestamptz(2026, 8, 19, 13, 45, 56.5);
 }
 expect {
     2026-08-19 13:45:56.5+00
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:make_timestamp"
 test make-timestamp-fractional-seconds {
     SELECT make_timestamp(2026, 8, 19, 13, 45, 56.5);
 }
 expect {
     2026-08-19 13:45:56.5
 }
-@sqlstate XX000
+
+test make-timestamp-bare-null-argument {
+    SELECT make_timestamp(2026, NULL, 1, 0, 0, 0) IS NULL;
+}
+expect {
+    t
+}
+
+@compat-gap "function:make_timestamptz"
+test make-timestamptz-with-a-time-zone-in-a-check {
+    CREATE TABLE t (y int, CHECK (make_timestamptz(y, 1, 1, 0, 0, 0, 'UTC') > timestamptz '2000-01-01+00'));
+    INSERT INTO t VALUES (2026);
+    SELECT y FROM t;
+}
+expect {
+    2026
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:make_timestamptz"
+test make-timestamptz-with-a-time-zone {
+    SELECT make_timestamptz(2026, 1, 1, 0, 0, 0, 'UTC');
+}
+expect {
+    2026-01-01 00:00:00+00
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:make_timestamptz"
+test make-timestamptz-in-an-index {
+    CREATE TABLE t (y int);
+    CREATE INDEX i ON t (make_timestamptz(y, 1, 1, 0, 0, 0));
+}
+@sqlstate 42P17
+expect error {}
+@sqlstate 42601
+expect @tursopg error {}
+
+@compat-gap "function:make_timestamptz"
+test make-timestamptz-in-an-index-predicate {
+    CREATE TABLE t (y int);
+    CREATE INDEX i ON t (y) WHERE make_timestamptz(y, 1, 1, 0, 0, 0) > timestamptz '2020-01-01+00';
+}
+@sqlstate 42P17
+expect error {}
+@sqlstate 42601
 expect @tursopg error {}
 
 @compat-gap "function:generate_series"
@@ -686,24 +553,18 @@ expect {
 @sqlstate 42883
 expect @tursopg error {}
 
-@compat-gap "cast:timestamptz -> date"
 test timestamptz-cast-to-date {
     SELECT timestamptz '2026-01-31 23:30-05'::date;
 }
 expect {
     2026-02-01
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "type:date"
 test date-input-invalid {
     SELECT '2026-02-30'::date;
 }
 @sqlstate 22008
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "type:timestamp"
 test timestamp-precision-modifier {
@@ -715,15 +576,12 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "type:timestamp"
 test timestamp-input-infinity {
     SELECT 'infinity'::timestamp;
 }
 expect {
     infinity
 }
-@sqlstate 22007
-expect @tursopg error {}
 
 @compat-gap "syntax:set"
 test set-timezone {
@@ -734,6 +592,22 @@ test set-timezone {
 }
 expect {
     2026-01-31 12:20:30+02
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+# The timestamp with timestamptz comparison reads the timestamp in the
+# session time zone. When SET TIME ZONE works, this test fails if the
+# comparison still treats the timestamp as UTC.
+@compat-gap "syntax:set"
+test set-timezone-compare-timestamp-with-timestamptz {
+    CREATE TABLE t (ts timestamp, tz timestamptz);
+    INSERT INTO t VALUES ('2026-01-31 12:00:00', '2026-01-31 10:00:00+00');
+    SET TIME ZONE 'Europe/Helsinki';
+    SELECT count(*) FROM t WHERE ts = tz;
+}
+expect {
+    1
 }
 @sqlstate 0A000
 expect @tursopg error {}
@@ -749,28 +623,22 @@ expect {
     Asia/Tokyo
     2026-01-31 19:20:30+09
 }
-@sqlstate 42704
+@sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:show"
 test show-timezone {
     SHOW timezone;
 }
 expect {
     Etc/UTC
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:current_setting"
 test current-setting-timezone {
     SELECT current_setting('TimeZone');
 }
 expect {
     Etc/UTC
 }
-@sqlstate 42704
-expect @tursopg error {}
 
 @compat-gap "syntax:set"
 test set-datestyle {
@@ -783,9 +651,38 @@ expect {
 @sqlstate 22023
 expect @tursopg error {}
 
+# A date holds years from 4713 BC to 5874897 AD.
+test date-minus-days-before-year-one {
+    SELECT '0001-01-01'::date - 1;
+}
+expect {
+    0001-12-31 BC
+}
+
+test date-plus-days-after-year-9999 {
+    SELECT '9999-12-31'::date + 1;
+}
+expect {
+    10000-01-01
+}
+
+test insert-integer-into-timestamp-column {
+    CREATE TABLE t (ts timestamp);
+    INSERT INTO t VALUES (20200101);
+    SELECT ts FROM t;
+}
+@sqlstate 42804
+expect error {}
+
+# PostgreSQL has no casts between date or time types and numbers.
+test cast-integer-to-date {
+    SELECT 20200101::date;
+}
+@sqlstate 42846
+expect error {}
+
 # PostgreSQL finds no common type for an integer and a timestamp in one VALUES
-# column; tursopg accepts them.
-@compat-gap "syntax:values"
+# column.
 test in-values-mixing-integer-and-timestamp {
     CREATE TABLE t (id int, ts timestamp, tz timestamptz);
     INSERT INTO t VALUES (1, '2024-01-05 00:00:00', '2024-01-05 00:00:00+00');
@@ -793,6 +690,239 @@ test in-values-mixing-integer-and-timestamp {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
+
+# tursopg refuses at compile time with 0A000 because it cannot tell which types
+# have the operator.
+test integer-plus-interval-over-no-rows {
+    CREATE TABLE t (i int);
+    SELECT i + interval '1 day' FROM t;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer \+ interval
+}
+
+# PostgreSQL compares a date with a timestamp as the timestamp at midnight of
+# that date.
+test date-equals-timestamp-from-values-cte {
+    CREATE TABLE t (id int, d date);
+    INSERT INTO t VALUES (1, '2024-01-05');
+    WITH v(x) AS (VALUES (CAST('2024-01-05 00:00:00' AS timestamp))) SELECT count(*) FROM t, v WHERE d = x;
+}
+expect {
     1
+}
+
+# sum, avg and abs have no date version in PostgreSQL.
+test sum-of-date-column {
+    CREATE TABLE date_sums (d date);
+    INSERT INTO date_sums VALUES ('2020-01-01');
+    SELECT sum(d) FROM date_sums;
+}
+@sqlstate 42883
+expect error {
+    function sum\(date\) does not exist
+}
+
+test avg-of-date-column {
+    CREATE TABLE date_avgs (d date);
+    INSERT INTO date_avgs VALUES ('2020-01-01');
+    SELECT avg(d) FROM date_avgs;
+}
+@sqlstate 42883
+expect error {
+    function avg\(date\) does not exist
+}
+
+test abs-of-date {
+    SELECT abs(DATE '2020-01-01');
+}
+@sqlstate 42883
+expect error {
+    function abs\(date\) does not exist
+}
+
+# length has no date version in PostgreSQL.
+test length-of-date {
+    SELECT length(DATE '2020-01-05');
+}
+@sqlstate 42883
+expect error {
+    function length\(date\) does not exist
+}
+
+# PostgreSQL has no LIKE operator for a date.
+test date-like-text {
+    SELECT DATE '2020-01-05' LIKE '2020%';
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: date ~~ unknown
+}
+
+test date-infinity {
+    SELECT DATE 'infinity';
+}
+expect {
+    infinity
+}
+
+test time-compared-with-date {
+    SELECT '10:00'::time = '2024-01-05'::date;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: time without time zone = date
+}
+
+test time-compared-with-timestamp {
+    SELECT '10:00'::time < '2024-01-05 10:00'::timestamp;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: time without time zone < timestamp without time zone
+}
+
+test time-minus-time {
+    SELECT '10:00'::time - '09:00'::time;
+}
+expect {
+    01:00:00
+}
+
+test sum-of-time {
+    SELECT sum('10:00'::time);
+}
+expect {
+    10:00:00
+}
+
+test avg-of-time {
+    SELECT avg('10:00'::time);
+}
+expect {
+    10:00:00
+}
+
+@compat-gap "type:time(2)"
+test time-with-a-precision {
+    SELECT '10:00:00.555555'::time(2)::text;
+}
+expect {
+    10:00:00.56
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a type modifier in a cast is not supported
+}
+
+test time-input-with-a-zone-of-the-tz-database {
+    SELECT '10:00 Europe/Helsinki'::time;
+}
+@sqlstate 22007
+expect error {
+    invalid input syntax for type time: "10:00 Europe/Helsinki"
+}
+
+# The frontend has no function for generate_series over timestamps with an
+# interval step, and core's would read the interval as a step of 1.
+@compat-gap "function:generate_series"
+test generate-series-of-timestamps-with-an-interval-step {
+    SELECT count(*) FROM generate_series(timestamp '2024-01-01', timestamp '2024-01-02', interval '1 hour');
+}
+expect {
+    25
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:extract"
+test extract-of-a-time {
+    SELECT extract(hour FROM time '10:20:30');
+}
+expect {
+    10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:date_part"
+test date-part-of-a-time {
+    SELECT date_part('hour', time '10:20:30');
+}
+expect {
+    10
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:date_part"
+test date-part-of-a-timestamptz-in-an-index {
+    CREATE TABLE t (tz timestamptz);
+    CREATE INDEX i ON t (date_part('year', tz));
+}
+@sqlstate 42P17
+expect error {}
+expect @tursopg {}
+
+test date-part-of-a-null-unit {
+    SELECT date_part(NULL, date '2024-01-01') IS NULL;
+}
+expect {
+    t
+}
+
+test extract-of-a-bare-null {
+    SELECT extract(year FROM NULL);
+}
+@sqlstate 42725
+expect error {}
+
+test date-part-of-a-bare-null {
+    SELECT date_part('year', NULL);
+}
+@sqlstate 42725
+expect error {}
+
+test date-part-of-a-parenthesized-null {
+    SELECT date_part('year', (NULL));
+}
+@sqlstate 42725
+expect error {}
+
+test extract-of-a-parenthesized-null {
+    SELECT extract(year FROM (NULL));
+}
+@sqlstate 42725
+expect error {}
+
+test date-part-of-coalesce-of-nulls {
+    SELECT date_part('year', coalesce(NULL, NULL));
+}
+@sqlstate 42883
+expect error {
+    function date_part\(unknown, text\) does not exist
+}
+
+test date-part-of-case-of-nulls {
+    SELECT date_part('year', CASE WHEN true THEN NULL END);
+}
+@sqlstate 42883
+expect error {
+    function date_part\(unknown, text\) does not exist
+}
+
+test date-part-of-nullif-of-nulls {
+    SELECT date_part('year', nullif(NULL, NULL));
+}
+@sqlstate 42883
+expect error {
+    function date_part\(unknown, text\) does not exist
+}
+
+test interval-pl-by-name-bare-null-argument {
+    SELECT interval_pl(NULL, interval '1 day') IS NULL;
+}
+expect {
+    t
 }

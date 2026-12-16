@@ -49,6 +49,8 @@ CREATE INDEX idx_orders_customer_date ON orders (customer_id, order_date DESC);
 
 A composite index is useful when queries filter or sort by multiple columns. The order of columns matters -- an index on `(a, b)` can accelerate queries filtering on `a` alone, but not queries filtering only on `b`.
 
+In the PostgreSQL frontend, an index cannot have a `json` column or a column of a domain over `json`: `CREATE INDEX` fails with SQLSTATE `42704`, as in PostgreSQL, because `json` has no default B-tree operator class.
+
 ## NULL Ordering {#nulls-first-last}
 
 <Info>
@@ -104,6 +106,19 @@ CREATE INDEX idx_active_orders ON orders (customer_id)
 -- The query planner uses this index when the WHERE clause matches
 SELECT * FROM orders WHERE status = 'active' AND customer_id = 42;
 ```
+
+The query planner also uses a partial index whose `WHERE` clause is `column IS NOT NULL` when the `WHERE` clause of the query can be true only for a non-NULL value of that column.
+
+```sql
+-- Index only shipped orders
+CREATE INDEX idx_shipped_orders ON orders (customer_id)
+    WHERE shipped_at IS NOT NULL;
+
+-- shipped_at > '2026-01-01' is never true when shipped_at is NULL
+SELECT * FROM orders WHERE shipped_at > '2026-01-01' AND customer_id = 42;
+```
+
+A condition written as `iif(x, y)` or `CASE WHEN x THEN y END` is true only when `x` is true, so the query planner treats it like `x` when it checks whether a partial index matches.
 
 The `WHERE` clause of a partial index can reference any column of the table and may use operators, literal values, and deterministic built-in functions. Subqueries, bind parameters, non-deterministic functions such as `random()`, and `CURRENT_DATE`, `CURRENT_TIME`, and `CURRENT_TIMESTAMP` are not allowed.
 

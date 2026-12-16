@@ -1,0 +1,110 @@
+# Integer expressions run the functions that PostgreSQL's catalog picks (int4pl
+# for integer + integer), so they raise the same errors.
+
+@database :memory:
+
+# The subquery reads every matching row of v, so the overflow is raised.
+test in-subquery-raises-an-error-of-an-integer-operator {
+    CREATE TABLE u (k int4, n int4);
+    CREATE TABLE v (k int4, m int4);
+    INSERT INTO u VALUES (1, 1000000);
+    INSERT INTO v VALUES (1, 1), (1, 3000);
+    SELECT n FROM u WHERE n IN (SELECT m * 1000000 FROM v WHERE v.k = u.k);
+}
+@sqlstate 22003
+expect error {
+    integer out of range
+}
+
+test cast-to-char-of-an-integer-out-of-range-is-refused {
+    SELECT 200::"char";
+}
+@sqlstate 22003
+expect error {
+    "char" out of range
+}
+
+# No integer operator takes an int4[] column.
+test integer-operator-refuses-an-integer-array-column {
+    CREATE TABLE t (a int4[]);
+    INSERT INTO t VALUES ('{1}');
+    SELECT a + 1 FROM t;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] \+ integer
+}
+
+test integer-prefix-operator-refuses-an-integer-array-column {
+    CREATE TABLE t (a int4[]);
+    INSERT INTO t VALUES ('{1}');
+    SELECT -a FROM t;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: - integer\[\]
+}
+
+test integer-operator-refuses-an-added-integer-array-column {
+    CREATE TABLE t (n int4);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN a int4[];
+    SELECT a + 1 FROM t;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer\[\] \+ integer
+}
+
+# tursopg makes CREATE TABLE AS tables non-STRICT, so their int4 columns accept
+# any value and are not typed.
+@compat-gap "type:int4"
+test create-table-as-column-refuses-text {
+    CREATE TABLE t AS SELECT 1::int4 AS x;
+    INSERT INTO t VALUES ('abc');
+    SELECT x + 1 FROM t;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "abc"
+}
+expect @tursopg {
+    2
+    1
+}
+
+@compat-gap "type:int4"
+test create-table-as-column-raises-an-error-of-an-integer-operator {
+    CREATE TABLE t (n int4);
+    INSERT INTO t VALUES (2147483647);
+    CREATE TABLE u AS SELECT n - 1 AS x FROM t;
+    SELECT x + 2 FROM u;
+}
+@sqlstate 22003
+expect error {
+    integer out of range
+}
+expect @tursopg {
+    2147483648
+}
+
+# The query lists an aggregate with a copy of its call, so the operators in
+# the arguments and FILTER of the call are typed in the copy too.
+test aggregate-of-typed-integer-expressions {
+    CREATE TABLE t (a int4, c int4);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT sum(c + a), sum(c * 2) FILTER (WHERE c * 2 > 20) FROM t;
+}
+expect {
+    33|40
+}
+
+test window-function-of-a-typed-integer-expression {
+    CREATE TABLE t (a int4, c int4);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    SELECT a, sum(c + a) OVER (ORDER BY a) FROM t ORDER BY a;
+}
+expect {
+    1|11
+    2|33
+}

@@ -213,6 +213,89 @@ fn attach_key_rejects_non_null_values_before_creating_a_file() -> anyhow::Result
     Ok(())
 }
 
+#[test]
+fn invalid_encryption_options_are_rejected_before_creating_a_file() -> anyhow::Result<()> {
+    let cases = [
+        (CIPHER_A, "", "Hex string must decode"),
+        (CIPHER_A, "   ", "Hex string must decode"),
+        (CIPHER_A, "zz", "Invalid hex string"),
+        // 16 bytes, but aegis256 needs a 32-byte key.
+        (
+            CIPHER_A,
+            "000102030405060708090a0b0c0d0e0f",
+            "Invalid key size",
+        ),
+        ("unknown-cipher", KEY_A, "Unknown cipher name"),
+    ];
+    for (index, (cipher, hexkey, expected)) in cases.into_iter().enumerate() {
+        let directory = tempfile::tempdir()?;
+        let encryption = EncryptionOpts {
+            cipher: cipher.into(),
+            hexkey: hexkey.into(),
+        };
+
+        let path = directory.path().join(format!("open-{index}.db"));
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new()?);
+        let error = match Database::open(
+            io,
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_encryption(ENABLE_ENCRYPTION))
+                .encryption(encryption.clone()),
+        ) {
+            Ok(_) => panic!("Database::open accepted cipher {cipher:?} with key {hexkey:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_no_database_files(&path);
+
+        let path = directory.path().join(format!("uri-{index}.db"));
+        let uri = format!(
+            "file:{}?cipher={cipher}&hexkey={}",
+            path.display(),
+            hexkey.replace(' ', "%20")
+        );
+        let error = match turso_core::Connection::from_uri(
+            &uri,
+            DatabaseOpts::new().with_encryption(ENABLE_ENCRYPTION),
+            Arc::new(SqliteDialect),
+        ) {
+            Ok(_) => panic!("Connection::from_uri accepted {uri}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_no_database_files(&path);
+
+        // The SDK kit, which most bindings use, opens the file before it calls core.
+        let path = directory.path().join(format!("sdk-kit-{index}.db"));
+        let database =
+            turso_sdk_kit::rsapi::TursoDatabase::new(turso_sdk_kit::rsapi::TursoDatabaseConfig {
+                path: path.to_str().unwrap().to_string(),
+                experimental_features: Some("encryption".to_string()),
+                async_io: false,
+                encryption: Some(encryption),
+                vfs: turso_sdk_kit::IoBackend::Default,
+                io: None,
+                db_file: None,
+                page_codec: None,
+                open_flags: OpenFlags::default(),
+            });
+        let error = match database.open() {
+            Ok(_) => panic!("the SDK kit accepted cipher {cipher:?} with key {hexkey:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_no_database_files(&path);
+    }
+    Ok(())
+}
+
+fn assert_no_database_files(path: &std::path::Path) {
+    let wal = std::path::PathBuf::from(format!("{}-wal", path.display()));
+    assert!(!path.exists(), "{} was created", path.display());
+    assert!(!wal.exists(), "{} was created", wal.display());
+}
+
 fn attach_matrix_options(cipher: Option<&str>, mvcc: bool, key: &str) -> OpenOptions {
     OpenOptions::new(Arc::new(SqliteDialect))
         .db_opts(
@@ -258,7 +341,9 @@ fn authenticated_wal_import_preserves_target_encryption() -> anyhow::Result<()> 
             writer.wal_get_frame(index, &mut frame)?;
             if u32::from_be_bytes(frame[..4].try_into().unwrap()) == 1 {
                 let before = std::fs::read(format!("{}-wal", path.display()))?;
-                for offset in [24 + 16, 24 + 20] {
+                // The SQLite magic, the page size, the reserved-space size, and
+                // the reserved tail, where encryption writes its nonce and tag.
+                for offset in [24, 24 + 16, 24 + 20, frame.len() - 1] {
                     frame[offset] ^= 1;
                     assert!(importer.wal_insert_frame(index, &frame).is_err());
                     assert_eq!(std::fs::read(format!("{}-wal", path.display()))?, before);
@@ -344,14 +429,8 @@ struct ConnectFaultIo {
     inner: Arc<crate::queued_io::QueuedIo>,
     fail_read_offset: std::sync::atomic::AtomicU64,
 }
-impl turso_core::Clock for ConnectFaultIo {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl turso_core::Clock for ConnectFaultIo {}
 impl IO for ConnectFaultIo {
     fn open_file(
         &self,
@@ -417,6 +496,42 @@ fn cached_open_authenticates_bootstrap_page_before_returning_database() {
     );
     let correct = Database::open(io, path.to_str().unwrap(), options(&"01".repeat(32))).unwrap();
     assert!(Arc::ptr_eq(&db, &correct));
+}
+
+/// An open with credentials of a database that this process has open as plaintext is refused
+/// because the database is plaintext, also when the open database did not opt in to encryption.
+#[test]
+fn cached_plaintext_open_with_key_reports_plaintext_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain.db");
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let plain = Database::open(
+        io.clone(),
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let Err(err) = Database::open(
+        io,
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_encryption(true))
+            .encryption(EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: "01".repeat(32),
+            }),
+    ) else {
+        panic!("a key for a plaintext database must be refused");
+    };
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message == "database is already open without encryption"
+        ),
+        "{err}"
+    );
+    drop(plain);
 }
 
 fn encrypted_fixture(source: &TempDatabase, size: u32) -> TempDatabase {
@@ -2606,6 +2721,33 @@ fn cached_open_with_different_io_uses_only_the_verifier() -> anyhow::Result<()> 
     assert_eq!(owner.get_page_size().get(), 8192);
     let version: Vec<(i64,)> = owner.exec_rows("PRAGMA user_version");
     assert_eq!(version, [(42,)]);
+    Ok(())
+}
+
+/// A connect to a cached encrypted database must read the database header
+/// before its pager takes the WAL read lock for page 1, as a connect to a
+/// plaintext database does. A host can suspend the connect in its first read.
+/// When the connect holds no WAL read lock there, a checkpoint that runs during
+/// the suspension does not find a reader.
+#[test]
+fn cached_encrypted_connect_reads_the_header_before_the_page_1_read_lock() -> anyhow::Result<()> {
+    let database = ReadLockDatabase::new("header-before-read-lock")?;
+    let opts = ConnectOpts::new(turso_core::SessionRole::Superuser)
+        .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?));
+    let mut state = turso_core::ConnectAsyncState::new();
+    let IOResult::IO(mut pending) = database.db.connect_async(opts.clone(), &mut state)? else {
+        panic!("a connect to a cached encrypted database must wait for a read");
+    };
+    database.assert_truncate_checkpoint_succeeds("while a connect waits for its first read");
+    let reader = loop {
+        pending.wait(database.io.as_ref())?;
+        match database.db.connect_async(opts.clone(), &mut state)? {
+            IOResult::Done(reader) => break reader,
+            IOResult::IO(next) => pending = next,
+        }
+    };
+    let rows: Vec<(String,)> = reader.exec_rows("SELECT value FROM secrets");
+    assert_eq!(rows, [("protected value".into(),)]);
     Ok(())
 }
 

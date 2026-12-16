@@ -1,7 +1,8 @@
 use super::*;
 use crate::ast::{self, NullsOrder};
 use crate::schema::Column;
-use crate::translate::expr::expr_type::{column_type, ExprType, TypeEnv};
+use crate::translate::expr::bound_to_table;
+use crate::translate::expr::expr_type::{column_type, type_of, ExprType, TypeEnv};
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
@@ -12,7 +13,11 @@ fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> String {
     seek_def
         .iter(seek_key)
         .zip(seek_def.iter_affinity(seek_key))
-        .map(|(key_component, aff)| match key_component {
+        .enumerate()
+        .map(|(pos, (key_component, aff))| match key_component {
+            // The IN values got the affinity when they were read into the
+            // temporary index.
+            _ if seek_def.is_in_key_component(pos) => affinity::SQLITE_AFF_BLOB,
             SeekKeyComponent::Expr(expr) if aff.expr_needs_no_affinity_change(expr) => {
                 affinity::SQLITE_AFF_BLOB
             }
@@ -25,7 +30,7 @@ fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> String {
 /// `keys` are the keys' expressions, or None for a key that is not one, such
 /// as a value read from a subquery. `in_list_affinity` is the comparison
 /// affinity of an IN list's values, which a key gets before it is encoded.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn encode_seek_keys_for_custom_types<'e>(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
@@ -36,15 +41,24 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
     in_list_affinity: Option<&str>,
     resolver: &Resolver<'_>,
 ) -> crate::Result<()> {
-    let table = tables
-        .find_table_by_identifier(&seek_index.table_name)
-        .or_else(|| tables.find_table_by_table_name(&seek_index.table_name))
+    // An automatic index names the base table, which an alias can hide.
+    let joined_tables = tables.joined_tables();
+    let joined_table = joined_tables
+        .iter()
+        .find(|t| t.identifier == seek_index.table_name)
+        .or_else(|| {
+            joined_tables
+                .iter()
+                .find(|t| t.table.legacy_name() == seek_index.table_name)
+        })
         .ok_or_else(|| {
             crate::LimboError::InternalError(format!(
                 "seek index {} is on table {}, which is not in the query",
-                seek_index.name, seek_index.table_name
+                seek_index.name.as_str(),
+                seek_index.table_name
             ))
         })?;
+    let table = &joined_table.table;
     for (i, key) in keys.into_iter().enumerate() {
         let idx_col_pos = idx_col_offset + i;
         if idx_col_pos >= seek_index.columns.len() {
@@ -59,16 +73,13 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         let read_as = match key {
             Some(key) => {
                 crate::translate::expr::read_untyped_operand_as(key, resolver.schema(), || {
-                    index_column_value_type(table, idx_col, resolver)
+                    index_column_value_type(joined_table, tables, seek_index, idx_col_pos, resolver)
                 })?
             }
             None => None,
         };
         if let Some(resolved) = read_as {
             crate::translate::expr::emit_untyped_operand_store(program, &resolved, reg, resolver)?;
-            if idx_col.expression().is_some() {
-                crate::translate::expr::emit_decode(program, &resolved, reg, resolver)?;
-            }
             continue;
         }
         if let Some(affinities) = in_list_affinity {
@@ -109,7 +120,6 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
             crate::translate::expr::emit_array_leaf_loop(
                 program,
                 reg,
-                table_col.array_dimensions(),
                 crate::translate::expr::ArrayInput::TextIfArray,
                 |program, leaf_reg| emit_seek_key_encode(program, &resolved, leaf_reg, resolver),
             )?;
@@ -122,28 +132,20 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
 
 /// The type of the values the index column holds, as a scan reads them.
 fn index_column_value_type(
-    table: &Table,
-    idx_col: &IndexColumn,
+    table: &JoinedTable,
+    tables: &TableReferences,
+    index: &Index,
+    pos: usize,
     resolver: &Resolver<'_>,
 ) -> crate::Result<ExprType> {
-    match idx_col.expression() {
+    match index.bound_key_expr(pos) {
         Some(expr) => {
-            let btree = table.btree().ok_or_else(|| {
-                crate::LimboError::InternalError(format!(
-                    "expression index on {}, which is not a B-tree table",
-                    table.get_name()
-                ))
-            })?;
-            crate::translate::index::expression_type(
-                expr,
-                &btree,
-                resolver.schema(),
-                resolver.catalog.symbol_table,
-            )
+            let expr = bound_to_table(expr, table.internal_id);
+            Ok(type_of(&expr, &TypeEnv::new(Some(tables), resolver)))
         }
         None => Ok(column_type(
-            index_table_column(table, idx_col)?,
-            table.is_strict(),
+            index_table_column(&table.table, &index.columns[pos])?,
+            table.table.is_strict(),
             resolver.schema(),
         )),
     }
@@ -154,7 +156,7 @@ fn index_table_column<'a>(table: &'a Table, idx_col: &IndexColumn) -> crate::Res
         crate::LimboError::InternalError(format!(
             "index column {} is not a column of table {}",
             idx_col.pos_in_table,
-            table.get_name()
+            table.legacy_name()
         ))
     })
 }
@@ -198,10 +200,34 @@ pub(super) struct SeekEmitter<'a, 'plan> {
     loop_end: BranchOffset,
     seek_index: Option<&'a Arc<Index>>,
     is_index: bool,
+    /// The cursor of the IN values, when the key has an IN column. Then
+    /// `loop_end` is the label that reads the next IN value.
+    in_values_cursor_id: Option<CursorID>,
+    /// How a seek that misses skips the IN values that cannot match.
+    in_values_skip: Option<InValuesSkip>,
+}
+
+/// The loop of the IN values of a seek key, when the IN column is the last
+/// column of the key and the scan reads the values in ascending order. A
+/// seek that misses, or a `Next` after the rows of one value, stops on the
+/// first row after the key. A value before the value in that row cannot
+/// match, because its rows would come before that row. So the loop goes on
+/// from the first value at or after the value in that row. When that row has
+/// other values in the key columns before the IN column, no value that is
+/// left can match.
+pub(super) struct InValuesSkip {
+    /// The cursor of the IN values.
+    pub cursor_id: CursorID,
+    /// The position of the IN column in the key.
+    pub key_pos: usize,
+    /// The label that seeks with the current value.
+    pub next_value: BranchOffset,
+    /// The label to go to when no value is left.
+    pub values_end: BranchOffset,
 }
 
 impl<'a, 'plan> SeekEmitter<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
         program: &'a mut ProgramBuilder,
         tables: &'a TableReferences,
@@ -222,7 +248,21 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             loop_end,
             seek_index,
             is_index: seek_index.is_some(),
+            in_values_cursor_id: None,
+            in_values_skip: None,
         }
+    }
+
+    pub(super) fn with_in_values_skip(mut self, skip: InValuesSkip) -> Self {
+        self.in_values_skip = Some(skip);
+        self
+    }
+
+    /// Read the IN column of the key from `cursor_id`, which is positioned on
+    /// the current IN value.
+    pub(super) fn with_in_values(mut self, cursor_id: CursorID) -> Self {
+        self.in_values_cursor_id = Some(cursor_id);
+        self
     }
 
     /// Emit the start bound and position the cursor at the first candidate row.
@@ -275,6 +315,28 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
 
         for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
             let reg = self.start_reg + i;
+            if let Some(source) = self
+                .seek_def
+                .prefix
+                .get(i)
+                .and_then(|component| component.in_values.as_ref())
+            {
+                let cursor_id = self
+                    .in_values_cursor_id
+                    .expect("a seek key with an IN column needs the cursor of the IN values");
+                emit_in_seek_key(
+                    self.program,
+                    self.tables,
+                    &self.t_ctx.resolver,
+                    self.seek_index,
+                    source,
+                    cursor_id,
+                    self.loop_end,
+                    reg,
+                    i,
+                )?;
+                continue;
+            }
             match key {
                 SeekKeyComponent::Expr(expr) => {
                     translate_expr_no_constant_opt(
@@ -319,26 +381,30 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         let null_matching_mask = NullMatchingMask::from(null_matching_bits);
 
         if let Some(idx) = self.seek_index {
-            let keys = self
-                .seek_def
-                .iter(&self.seek_def.start)
-                .map(|key| match key {
+            for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
+                // The IN values were encoded when they were read into the
+                // temporary index.
+                if self.seek_def.is_in_key_component(i) {
+                    continue;
+                }
+                let key = match key {
                     SeekKeyComponent::Expr(expr) => Some(expr),
                     SeekKeyComponent::Null => None,
                     SeekKeyComponent::None => {
                         unreachable!("None component is not possible in iterator")
                     }
-                });
-            encode_seek_keys_for_custom_types(
-                self.program,
-                self.tables,
-                idx,
-                self.start_reg,
-                keys,
-                0,
-                None,
-                &self.t_ctx.resolver,
-            )?;
+                };
+                encode_seek_keys_for_custom_types(
+                    self.program,
+                    self.tables,
+                    idx,
+                    self.start_reg + i,
+                    [key],
+                    i,
+                    None,
+                    &self.t_ctx.resolver,
+                )?;
+            }
             let affinities = index_seek_affinities(self.seek_def, &self.seek_def.start);
             if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
                 self.program.emit_insn(Insn::Affinity {
@@ -369,14 +435,21 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }
         }
 
+        // To skip IN values, a seek that misses must stop on the row after
+        // the key, so it is not an `=` seek. When no row comes after the key,
+        // no value that is left can match.
+        let (seek_end, eq_only_allowed) = match &self.in_values_skip {
+            Some(skip) => (skip.values_end, false),
+            None => (self.loop_end, true),
+        };
         match self.seek_def.start.op {
             SeekOp::GE { eq_only } => self.program.emit_insn(Insn::SeekGE {
                 is_index: self.is_index,
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
-                eq_only,
+                target_pc: seek_end,
+                eq_only: eq_only && eq_only_allowed,
                 null_matching_mask,
             }),
             SeekOp::GT => self.program.emit_insn(Insn::SeekGT {
@@ -391,8 +464,8 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
-                eq_only,
+                target_pc: seek_end,
+                eq_only: eq_only && eq_only_allowed,
                 null_matching_mask,
             }),
             SeekOp::LT => self.program.emit_insn(Insn::SeekLT {
@@ -490,6 +563,10 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             SeekKeyComponent::None => {}
         }
 
+        let mut end_target = self.loop_end;
+        if let Some(skip) = self.in_values_skip.take() {
+            end_target = self.emit_in_values_skip(&skip, loop_start);
+        }
         self.program.preassign_label_to_next_insn(loop_start);
         let mut rowid_reg = None;
         let mut affinity = None;
@@ -523,25 +600,25 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
+                target_pc: end_target,
             }),
             (true, SeekOp::GT) => self.program.emit_insn(Insn::IdxGT {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
+                target_pc: end_target,
             }),
             (true, SeekOp::LE { .. }) => self.program.emit_insn(Insn::IdxLE {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
+                target_pc: end_target,
             }),
             (true, SeekOp::LT) => self.program.emit_insn(Insn::IdxLT {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
+                target_pc: end_target,
             }),
             (false, SeekOp::GE { .. }) => self.program.emit_insn(Insn::Ge {
                 lhs: rowid_reg.unwrap(),
@@ -581,6 +658,88 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }),
         }
         Ok(())
+    }
+
+    /// Emit the code that skips the IN values that cannot match, out of the
+    /// way of the loop, and return its label. The cursor is on the row after
+    /// the key.
+    fn emit_in_values_skip(
+        &mut self,
+        skip: &InValuesSkip,
+        loop_start: BranchOffset,
+    ) -> BranchOffset {
+        let skip_label = self.program.allocate_label();
+        self.program.emit_insn(Insn::Goto {
+            target_pc: loop_start,
+        });
+        self.program.preassign_label_to_next_insn(skip_label);
+        // The row has other values in the key columns before the IN column.
+        if skip.key_pos > 0 {
+            self.program.emit_insn(Insn::IdxGT {
+                cursor_id: self.seek_cursor_id,
+                start_reg: self.start_reg,
+                num_regs: skip.key_pos,
+                target_pc: skip.values_end,
+            });
+        }
+        let row_value_reg = self.program.alloc_register();
+        self.program.emit_insn(Insn::Column {
+            cursor_id: self.seek_cursor_id,
+            column: skip.key_pos,
+            dest: row_value_reg,
+            default: None,
+        });
+        // The seek with a value comes before a NULL only when NULLs come
+        // after all values in the index.
+        self.program.emit_insn(Insn::IsNull {
+            reg: row_value_reg,
+            target_pc: skip.values_end,
+        });
+        // When the rows of the key are close together, the next value is
+        // often the one to seek. A Next and a compare cost less than a seek
+        // in the values, so try the next value first.
+        let compare_label = self.program.allocate_label();
+        self.program.emit_insn(Insn::Next {
+            cursor_id: skip.cursor_id,
+            pc_if_next: compare_label,
+            fullscan: false,
+            is_index: true,
+        });
+        self.program.emit_insn(Insn::Goto {
+            target_pc: skip.values_end,
+        });
+        self.program.preassign_label_to_next_insn(compare_label);
+        let next_value_reg = self.program.alloc_register();
+        self.program.emit_insn(Insn::Column {
+            cursor_id: skip.cursor_id,
+            column: 0,
+            dest: next_value_reg,
+            default: None,
+        });
+        let collation = self
+            .seek_index
+            .map(|index| index.columns[skip.key_pos].collation.clone())
+            .expect("an IN values skip needs an index");
+        self.program.emit_insn(Insn::Ge {
+            lhs: next_value_reg,
+            rhs: row_value_reg,
+            target_pc: skip.next_value,
+            flags: CmpInsFlags::default().with_affinity(Affinity::Blob),
+            collation,
+        });
+        self.program.emit_insn(Insn::SeekGE {
+            is_index: true,
+            cursor_id: skip.cursor_id,
+            start_reg: row_value_reg,
+            num_regs: 1,
+            target_pc: skip.values_end,
+            eq_only: false,
+            null_matching_mask: Default::default(),
+        });
+        self.program.emit_insn(Insn::Goto {
+            target_pc: skip.next_value,
+        });
+        skip_label
     }
 
     pub(super) fn emit(mut self, loop_start: BranchOffset, use_bloom_filter: bool) -> Result<()> {

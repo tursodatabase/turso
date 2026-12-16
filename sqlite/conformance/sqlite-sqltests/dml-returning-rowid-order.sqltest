@@ -1,0 +1,57 @@
+@database :memory:
+
+# SQLite implements RETURNING as a trigger. So an UPDATE or DELETE with RETURNING
+# collects the rowids first and then writes the rows in rowid order, not in the
+# order of the index that the WHERE clause uses. The order decides which row
+# OR IGNORE keeps and the order of the RETURNING rows.
+
+test update-or-ignore-returning-updates-lowest-rowid-first {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25);
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0 RETURNING a;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1
+    1|30|2.5
+    2|20|1.25
+}
+
+test update-returning-rows-in-rowid-order {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25), (3, 30, 1.5);
+    UPDATE t SET u = u + 100 WHERE m > 0 RETURNING a, u;
+}
+expect {
+    1|110
+    2|120
+    3|130
+}
+
+test delete-returning-rows-in-rowid-order {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 2.5), (2, 1.25), (3, 1.5);
+    DELETE FROM t WHERE m > 0 RETURNING a;
+}
+expect {
+    1
+    2
+    3
+}
+
+# Without RETURNING, SQLite updates the rows in index order while it scans the
+# index, so OR IGNORE keeps the row with the lowest m.
+test update-or-ignore-without-returning-updates-in-index-order {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5), (2, 20, 1.25);
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|10|2.5
+    2|30|1.25
+}

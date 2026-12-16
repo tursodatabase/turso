@@ -10,8 +10,21 @@ use turso_ext::ValueDestructor;
 
 impl OpenOptions {
     pub fn extension_function(mut self, mut function: ExternalFunc) -> Self {
-        function.name = crate::util::normalize_ident(&function.name);
+        function.name = crate::util::fold_ascii_case(&function.name).into_owned();
         self.native_extensions.functions.push(Arc::new(function));
+        self
+    }
+
+    /// Registers `function` under the dialect's function id `id`, for the
+    /// typed calls of that id. A call by name does not find it.
+    pub fn extension_function_by_id(
+        mut self,
+        id: crate::ast::FunctionId,
+        function: ExternalFunc,
+    ) -> Self {
+        self.native_extensions
+            .functions_by_id
+            .push((id, Arc::new(function)));
         self
     }
 }
@@ -31,6 +44,8 @@ impl ExternalFunc {
                 deterministic,
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
                 receives_argument_types: false,
+                takes_records: false,
+                returns_argument_type: None,
                 function: Arc::new(function),
             },
         })
@@ -49,6 +64,52 @@ impl ExternalFunc {
             panic!("only a native scalar function can receive its argument types");
         };
         *receives_argument_types = true;
+        self
+    }
+
+    /// Makes an argument of a call that names the row of a table of the
+    /// query, as `t` or `t.*`, a record of the columns of the row. Needs
+    /// `receiving_argument_types`: a record value does not say what its
+    /// fields are, and the type of the argument does.
+    pub fn taking_records(mut self) -> Self {
+        let ExtFunc::NativeScalar {
+            receives_argument_types,
+            takes_records,
+            ..
+        } = &mut self.func
+        else {
+            panic!("only a native scalar function can take records");
+        };
+        assert!(
+            *receives_argument_types,
+            "a function that takes records needs receiving_argument_types"
+        );
+        *takes_records = true;
+        self
+    }
+
+    /// FIXME(pg-catalog): HACK. Its only callers are date_trunc (index 1), and jsonb_field, jsonb_extract_path and
+    /// jsonb_extract_path_op (index 0) in postgres/frontend/functions.rs. PostgreSQL takes
+    /// a result type from prorettype in pg_proc or oprresult in pg_operator,
+    /// not from an argument. A pg_proc and pg_operator lookup replaces it;
+    /// remove it then.
+    ///
+    /// Gives the function's result the type of the argument at `index`. The
+    /// function returns `Value`, which declares no type of its own.
+    pub fn returning_argument_type(mut self, index: usize) -> Self {
+        let ExtFunc::NativeScalar {
+            return_type,
+            returns_argument_type,
+            ..
+        } = &mut self.func
+        else {
+            panic!("only a native scalar function can return an argument's type");
+        };
+        assert!(
+            return_type.is_none(),
+            "a function that returns an argument's type declares no return type"
+        );
+        *returns_argument_type = Some(index);
         self
     }
 
@@ -111,7 +172,7 @@ impl ExtFunc {
 
     pub(crate) fn step_aggregate(
         &self,
-        registers: &mut [Register],
+        registers: &mut crate::vdbe::registers::Registers,
         acc_reg: usize,
         start_reg: usize,
     ) -> IOResultOr<()> {
@@ -121,10 +182,14 @@ impl ExtFunc {
                     .iter()
                     .map(|arg| arg.get_value().try_clone())
                     .collect::<Result<Vec<_>, _>>()?;
-                crate::native_ext::step_aggregate(&mut registers[acc_reg], function.as_ref(), &args)
+                crate::native_ext::step_aggregate(
+                    &mut registers.write(acc_reg),
+                    function.as_ref(),
+                    &args,
+                )
             }
             Self::Aggregate { .. } => {
-                let aggregate = self.c_aggregate(&mut registers[acc_reg]).clone();
+                let aggregate = self.c_aggregate(&mut registers.write(acc_reg)).clone();
                 let args: Vec<_> = registers[start_reg..start_reg + aggregate.argc]
                     .iter()
                     .map(|arg| arg.get_value().to_ffi())
@@ -146,7 +211,7 @@ impl ExtFunc {
                     if let Some(destructor) = aggregate.aggregate_destructor {
                         unsafe { destructor(aggregate.state as usize) };
                     }
-                    registers[acc_reg].set_null();
+                    registers.set_null(acc_reg);
                     return Err(err.into());
                 }
                 Ok(IOResult::Done(()))
@@ -189,7 +254,7 @@ impl ExtFunc {
             else {
                 unreachable!("C aggregate requires C callbacks");
             };
-            *accumulator = Register::Aggregate(AggContext::External(ExternalAggState {
+            *accumulator = Register::Aggregate(AggContext::External(Box::new(ExternalAggState {
                 context: *context,
                 state: unsafe { init(*context) },
                 argc: (*argc).max(0) as usize,
@@ -197,7 +262,7 @@ impl ExtFunc {
                 finalize_fn: *finalize,
                 aggregate_destructor: *aggregate_destructor,
                 value_destructor: *value_destructor,
-            }));
+            })));
         }
         let Register::Aggregate(AggContext::External(aggregate)) = accumulator else {
             unreachable!("C aggregate requires C accumulator state");

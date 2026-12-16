@@ -1,0 +1,5 @@
+# ast-grep config. Run all rules with scripts/lint/run.sh.
+ruleDirs:
+  - scripts/lint/rules
+utilDirs:
+  - scripts/lint/utils

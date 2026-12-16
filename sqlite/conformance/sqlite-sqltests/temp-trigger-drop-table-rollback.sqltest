@@ -1,0 +1,70 @@
+@database :memory:
+@requires-file trigger "temp trigger tests require trigger support"
+
+# A rolled-back DROP TABLE keeps the TEMP trigger on the table, and a later
+# DROP TABLE removes it.
+test drop-table-after-rollback-removes-temp-trigger {
+    CREATE TABLE t(a);
+    CREATE TEMP TRIGGER tr AFTER UPDATE ON t BEGIN SELECT 1; END;
+    BEGIN;
+    DROP TABLE t;
+    ROLLBACK;
+    SELECT name FROM temp.sqlite_schema;
+    DROP TABLE t;
+    SELECT count(*) FROM temp.sqlite_schema;
+}
+expect {
+    tr
+    0
+}
+
+# The TEMP trigger still fires after the rolled-back DROP TABLE.
+test temp-trigger-fires-after-drop-table-rollback {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END;
+    BEGIN;
+    DROP TABLE t;
+    ROLLBACK;
+    INSERT INTO t VALUES (7);
+    SELECT x FROM log;
+}
+expect {
+    7
+}
+
+# The same after ROLLBACK TO a savepoint.
+test drop-table-after-savepoint-rollback-removes-temp-trigger {
+    CREATE TABLE t(a);
+    CREATE TABLE log(x);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END;
+    SAVEPOINT sp;
+    DROP TABLE t;
+    ROLLBACK TO sp;
+    RELEASE sp;
+    INSERT INTO t VALUES (8);
+    SELECT x FROM log;
+    DROP TABLE t;
+    SELECT count(*) FROM temp.sqlite_schema;
+}
+expect {
+    8
+    0
+}
+
+# The same for a TEMP trigger on a table in an attached database.
+test drop-attached-table-after-rollback-removes-temp-trigger {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t(a);
+    CREATE TEMP TRIGGER tr AFTER UPDATE ON aux.t BEGIN SELECT 1; END;
+    BEGIN;
+    DROP TABLE aux.t;
+    ROLLBACK;
+    SELECT name FROM temp.sqlite_schema;
+    DROP TABLE aux.t;
+    SELECT count(*) FROM temp.sqlite_schema;
+}
+expect {
+    tr
+    0
+}

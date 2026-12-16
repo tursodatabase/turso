@@ -59,7 +59,7 @@ pub use super::pager::{PageContent, PageInner};
 use super::wal::{OverflowFallbackCoverage, TursoRwLock, WalSharedMetadata, WalSharedRuntime};
 use crate::error::LimboError;
 use crate::fast_lock::SpinLock;
-use crate::io::{Buffer, Completion, CompletionGroup, FileSyncType, ReadComplete};
+use crate::io::{start_in_group, Buffer, Completion, CompletionGroup, FileSyncType, ReadComplete};
 use crate::numeric::Numeric;
 use crate::storage::btree::{payload_overflow_threshold_max, payload_overflow_threshold_min};
 use crate::storage::buffer_pool::BufferPool;
@@ -598,11 +598,8 @@ pub fn begin_read_page(
         finish_read_page(page_idx, buffer, page);
         None
     });
-    let c = Completion::new_read(buf, complete);
-    if let Some(group) = group {
-        group.add(&c);
-    }
-    db_file.read_page(page_idx, io_ctx, c)
+    let c = Completion::new_read_boxed(buf, complete);
+    start_in_group(group, c, |c| db_file.read_page(page_idx, io_ctx, c))
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
@@ -651,12 +648,11 @@ pub fn begin_write_btree_page(
             );
         })
     };
-    let c = Completion::new_write(write_complete);
-    if let Some(group) = group {
-        group.add(&c);
-    }
+    let c = Completion::new_write_boxed(write_complete);
     let io_ctx = pager.io_ctx.read();
-    page_source.write_page(page_id, buffer, &io_ctx, c)
+    start_in_group(group, c, |c| {
+        page_source.write_page(page_id, buffer, &io_ctx, c)
+    })
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]
@@ -748,13 +744,13 @@ pub fn write_pages_vectored(
                 done_cl.store(true, Ordering::Release);
             }
         });
-        group.add(&cmp);
         let io_ctx = pager.io_ctx.read();
         let bufs = std::mem::replace(&mut run_bufs, Vec::with_capacity(EST_BUFF_CAPACITY));
-        match pager
-            .db_file
-            .write_pages(start_id, page_sz, bufs, &io_ctx, cmp)
-        {
+        match start_in_group(Some(&mut *group), cmp, |c| {
+            pager
+                .db_file
+                .write_pages(start_id, page_sz, bufs, &io_ctx, c)
+        }) {
             Ok(c) => completions.push(c),
             Err(e) => {
                 // We failed to submit this run at all. Mark batch failed+done and cancel already-submitted.
@@ -1109,7 +1105,7 @@ pub fn read_value<'a>(buf: &'a [u8], serial_type: SerialType) -> Result<(ValueRe
                 .get(..8)
                 .and_then(|s| s.try_into().ok())
                 .ok_or_else(|| LimboError::Corrupt("Invalid BEFloat64 value".into()))?;
-            Ok((ValueRef::from_f64(f64::from_be_bytes(*bytes)), 8))
+            Ok((ValueRef::from_record_real(*bytes), 8))
         }
         SerialTypeKind::ConstInt0 => Ok((ValueRef::Numeric(Numeric::Integer(0)), 0)),
         SerialTypeKind::ConstInt1 => Ok((ValueRef::Numeric(Numeric::Integer(1)), 0)),
@@ -1229,9 +1225,9 @@ pub fn read_value_serial_type<'a>(
                 crate::bail_corrupt_error!("Invalid 8-byte float");
             }
             Ok((
-                ValueRef::from_f64(f64::from_be_bytes([
+                ValueRef::from_record_real([
                     buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-                ])),
+                ]),
                 8,
             ))
         }
@@ -1579,6 +1575,7 @@ impl BuildSharedWal {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
+                checkpoint_frame_cap: SpinLock::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -1628,6 +1625,9 @@ impl BuildSharedWal {
                     self.phase = BuildSharedWalPhase::AwaitHeader(c);
                 }
                 BuildSharedWalPhase::AwaitHeader(c) => {
+                    if let Some(err) = c.get_error() {
+                        return Err(err.into());
+                    }
                     if !c.succeeded() {
                         io_yield_one!(c);
                     }
@@ -1655,6 +1655,9 @@ impl BuildSharedWal {
                     };
                 }
                 BuildSharedWalPhase::AwaitChunk { completion, offset } => {
+                    if let Some(err) = completion.get_error() {
+                        return Err(err.into());
+                    }
                     if !completion.succeeded() {
                         io_yield_one!(completion);
                     }
@@ -1707,7 +1710,10 @@ struct StreamingState {
     /// checksum of the last valid commit frame
     last_valid_checksum: (u32, u32),
     last_valid_frame: u64,
-    pending_frames: FxHashMap<u64, Vec<u64>>,
+    /// The frames of each page after the last commit frame. The next commit
+    /// frame moves them to the frame cache. Most pages have one frame, which
+    /// the list keeps inline, as the frame cache does.
+    pending_frames: FxHashMap<u64, smallvec::SmallVec<[u64; 2]>>,
     page_size: usize,
     use_native_endian: bool,
     header_valid: bool,
@@ -1746,10 +1752,9 @@ impl StreamingWalReader {
         let reader = self.clone();
         let completion: Box<ReadComplete> = Box::new(move |res| {
             let _reader = reader.clone();
-            _reader.handle_header_read(res);
-            None
+            _reader.handle_header_read(res)
         });
-        let c = Completion::new_read(header_buf, completion);
+        let c = Completion::new_read_boxed(header_buf, completion);
         self.file.pread(0, c)
     }
 
@@ -1781,22 +1786,31 @@ impl StreamingWalReader {
         let completion: Box<ReadComplete> = Box::new(move |res| {
             tracing::debug!("WAL chunk read complete");
             let reader = me.clone();
-            reader.handle_chunk_read(res);
-            None
+            reader.handle_chunk_read(offset, res)
         });
-        let c = Completion::new_read(buf, completion);
+        let c = Completion::new_read_boxed(buf, completion);
         let guard = self.file.pread(offset, c)?;
         Ok((read_size, guard))
     }
 
-    fn handle_header_read(self: Arc<Self>, res: Result<(Arc<Buffer>, i32), CompletionError>) {
+    fn handle_header_read(
+        self: Arc<Self>,
+        res: Result<(Arc<Buffer>, i32), CompletionError>,
+    ) -> Option<CompletionError> {
         let Ok((buf, bytes_read)) = res else {
             self.finalize_loading();
-            return;
+            return None;
         };
+        // The file is at least as long as the header, so a read that returns
+        // fewer bytes does not mean that the WAL has no header. If recovery
+        // treated it that way, the committed frames would not be visible and
+        // the next write would overwrite them.
         if bytes_read != WAL_HEADER_SIZE as i32 {
-            self.finalize_loading();
-            return;
+            return Some(CompletionError::ShortReadWalFrame {
+                offset: 0,
+                expected: WAL_HEADER_SIZE,
+                actual: bytes_read as usize,
+            });
         }
 
         let (page_sz, c1, c2, use_native, ok) = {
@@ -1840,7 +1854,7 @@ impl StreamingWalReader {
         if PageSize::new(page_sz).is_none() || !ok {
             *self.header.lock() = WalHeader::default();
             self.finalize_loading();
-            return;
+            return None;
         }
         {
             let mut st = self.state.write();
@@ -1853,14 +1867,28 @@ impl StreamingWalReader {
         self.off_atomic
             .store(WAL_HEADER_SIZE as u64, Ordering::Release);
         self.page_atomic.store(page_sz as u64, Ordering::Release);
+        None
     }
 
-    fn handle_chunk_read(self: Arc<Self>, res: Result<(Arc<Buffer>, i32), CompletionError>) {
+    fn handle_chunk_read(
+        self: Arc<Self>,
+        offset: u64,
+        res: Result<(Arc<Buffer>, i32), CompletionError>,
+    ) -> Option<CompletionError> {
         let Ok((buf, bytes_read)) = res else {
             self.finalize_loading();
-            return;
+            return None;
         };
-        let buf_slice = &buf.as_slice()[..bytes_read as usize];
+        // The requested bytes are all inside the file, so a read that returns
+        // fewer bytes does not show where the valid frames end.
+        if bytes_read as usize != buf.len() {
+            return Some(CompletionError::ShortReadWalFrame {
+                offset,
+                expected: buf.len(),
+                actual: bytes_read as usize,
+            });
+        }
+        let buf_slice = buf.as_slice();
         // Snapshot salts/endianness once to avoid per-frame header locks
         let (header_copy, use_native) = {
             let st = self.state.read();
@@ -1874,6 +1902,7 @@ impl StreamingWalReader {
         if consumed < buf_slice.len() || self.off_atomic.load(Ordering::Acquire) >= self.file_size {
             self.finalize_loading();
         }
+        None
     }
 
     // Processes frames from a buffer, returns bytes processed
@@ -1963,7 +1992,7 @@ impl StreamingWalReader {
         let mut frame_cache = wfs.runtime.frame_cache.lock();
         for (page, mut frames) in state.pending_frames.drain() {
             // Only include frames up to last valid commit
-            frames.retain(|&f| f <= state.last_valid_frame);
+            frames.retain(|f| *f <= state.last_valid_frame);
             if !frames.is_empty() {
                 frame_cache.entry(page).or_default().extend(frames);
             }
@@ -1994,7 +2023,7 @@ impl StreamingWalReader {
         if max_frame > 0 {
             let mut frame_cache = wfs.runtime.frame_cache.lock();
             for frames in frame_cache.values_mut() {
-                frames.retain(|&f| f <= max_frame);
+                frames.retain(|f| *f <= max_frame);
             }
             frame_cache.retain(|_, frames| !frames.is_empty());
             let header = wfs.metadata.wal_header.lock();
@@ -2034,7 +2063,7 @@ pub fn begin_read_wal_frame_raw<F: File + ?Sized>(
 ) -> Result<Completion> {
     tracing::trace!("begin_read_wal_frame_raw(offset={})", offset);
     let buf = Arc::new(buffer_pool.get_wal_frame());
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new_read_boxed(buf, complete);
     let c = io.pread(offset, c)?;
     Ok(c)
 }
@@ -2124,11 +2153,8 @@ pub fn begin_read_wal_frame<F: File + ?Sized>(
         }
         PageTransform::None => complete,
     };
-    let c = Completion::new_read(buf, complete);
-    if let Some(group) = group {
-        group.add(&c);
-    }
-    io.pread(offset, c)
+    let c = Completion::new_read_boxed(buf, complete);
+    start_in_group(group, c, |c| io.pread(offset, c))
 }
 
 pub fn parse_wal_frame_header(frame: &[u8]) -> (WalFrameHeader, &[u8]) {
@@ -2161,13 +2187,25 @@ pub fn prepare_wal_frame(
 ) -> ((u32, u32), Arc<Buffer>) {
     tracing::trace!(page_number);
 
-    let buffer = prepare_wal_frame_header(buffer_pool, wal_header, page_number, db_size);
-    let frame = buffer.as_mut_slice();
-    frame[WAL_FRAME_HEADER_SIZE..].copy_from_slice(page);
-
-    let final_checksum = recompute_wal_frame_checksum(frame, wal_header, prev_checksums);
+    let buffer = prepare_wal_frame_with_page(buffer_pool, wal_header, page_number, db_size, page);
+    let final_checksum =
+        recompute_wal_frame_checksum(buffer.as_mut_slice(), wal_header, prev_checksums);
 
     (final_checksum, buffer)
+}
+
+/// Prepares a WAL frame with a copy of `page` as its body. The checksum in the
+/// header is not set. The caller can change the body, and then must compute the
+/// frame checksum before it submits the frame to storage.
+pub(crate) fn prepare_wal_frame_with_page(
+    buffer_pool: &Arc<BufferPool>,
+    wal_header: &WalHeader,
+    page_number: u32,
+    db_size: u32,
+    page: &[u8],
+) -> Arc<Buffer> {
+    let header = wal_frame_header(wal_header, page_number, db_size);
+    Arc::new(buffer_pool.get_wal_frame_from(&header, page))
 }
 
 /// Prepares a WAL frame header while leaving the page body for a transform to fill.
@@ -2180,13 +2218,24 @@ pub(crate) fn prepare_wal_frame_header(
     page_number: u32,
     db_size: u32,
 ) -> Arc<Buffer> {
+    let header = wal_frame_header(wal_header, page_number, db_size);
     let buffer = Arc::new(buffer_pool.get_wal_frame());
-    let frame = buffer.as_mut_slice();
-    frame[0..4].copy_from_slice(&page_number.to_be_bytes());
-    frame[4..8].copy_from_slice(&db_size.to_be_bytes());
-    frame[8..12].copy_from_slice(&wal_header.salt_1.to_be_bytes());
-    frame[12..16].copy_from_slice(&wal_header.salt_2.to_be_bytes());
+    buffer.as_mut_slice()[..WAL_FRAME_HEADER_SIZE].copy_from_slice(&header);
     buffer
+}
+
+/// The header of a WAL frame, with zeros in place of the checksum.
+fn wal_frame_header(
+    wal_header: &WalHeader,
+    page_number: u32,
+    db_size: u32,
+) -> [u8; WAL_FRAME_HEADER_SIZE] {
+    let mut header = [0; WAL_FRAME_HEADER_SIZE];
+    header[0..4].copy_from_slice(&page_number.to_be_bytes());
+    header[4..8].copy_from_slice(&db_size.to_be_bytes());
+    header[8..12].copy_from_slice(&wal_header.salt_1.to_be_bytes());
+    header[12..16].copy_from_slice(&wal_header.salt_2.to_be_bytes());
+    header
 }
 
 /// Recompute a frame checksum after transforming its page body in place.
@@ -2244,11 +2293,7 @@ pub fn begin_write_wal_header<F: File + ?Sized>(
     };
     #[allow(clippy::arc_with_non_send_sync)]
     let c = Completion::new_write(write_complete);
-    if let Some(group) = group {
-        group.add(&c);
-    }
-    let c = io.pwrite(0, buffer, c)?;
-    Ok(c)
+    start_in_group(group, c, |c| io.pwrite(0, buffer, c))
 }
 
 /// If the payload overflows the given limits, returns `Some(local_size)`, where `local_size` is
@@ -2582,6 +2627,39 @@ mod tests {
         assert!(read_varint(buf).is_err());
     }
 
+    /// A page read whose submission fails must not leave an unfinished
+    /// child in its group: anything waiting on the group (for example
+    /// `drain_completions` in `balance_non_root`) would wait forever.
+    #[test]
+    fn failed_page_read_submission_finishes_its_group_child() {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let file = io
+            .open_file("failed-read.db", crate::OpenFlags::Create, false)
+            .unwrap();
+        let db_file = crate::storage::database::DatabaseFile::new(file);
+        let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+        buffer_pool
+            .finalize_with_page_size(4096)
+            .expect("initialize buffer pool");
+        let page = Arc::new(crate::storage::pager::Page::new(0));
+        let mut group = CompletionGroup::new(|_| {});
+
+        // `DatabaseFile::read_page` rejects page 0 before submitting the read.
+        let result = begin_read_page(
+            &db_file,
+            buffer_pool,
+            page,
+            0,
+            false,
+            &IOContext::default(),
+            Some(&mut group),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(group.len(), 1);
+        assert!(group.completions().iter().all(|c| c.finished()));
+    }
+
     #[test]
     fn streaming_reader_ignores_uncommitted_checksums() {
         let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
@@ -2694,7 +2772,10 @@ mod tests {
         assert_ne!(guard.metadata.last_checksum, after_frame3_checksum);
 
         let frame_cache = guard.runtime.frame_cache.lock();
-        assert_eq!(frame_cache.get(&1), Some(&vec![1u64]));
+        assert_eq!(
+            frame_cache.get(&1).map(|frames| frames.as_slice()),
+            Some(&[1u64][..])
+        );
         assert!(frame_cache.get(&2).is_none());
     }
 

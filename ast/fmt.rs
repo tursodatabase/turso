@@ -15,10 +15,9 @@ pub trait ToSqlContext {
         None
     }
 
-    /// Given a table id and a column index, get the column name
-    /// First Option indicates whether the column exists
-    /// Second Option indicates whether the column has a name
-    fn get_column_name(&self, _table_id: TableInternalId, _col_idx: usize) -> Option<Option<&str>> {
+    /// Given a table id and a column index, get the column name.
+    /// None when the column does not exist.
+    fn get_column_name(&self, _table_id: TableInternalId, _col_idx: usize) -> Option<&str> {
         None
     }
 
@@ -35,10 +34,7 @@ pub trait ToSqlContext {
 
         let column_name = self
             .get_column_name(table_id, col_idx)
-            .map(|opt| {
-                opt.map(|s| s.to_owned())
-                    .unwrap_or_else(|| format!("c{col_idx}"))
-            })
+            .map(|s| s.to_owned())
             .unwrap_or_else(|| format!("c{col_idx}"));
 
         (table_name, column_name)
@@ -684,6 +680,62 @@ impl WriteSql for Stmt {
                 s.comma(roles, context)
             }
             Self::Grant(grant) => grant.write_sql(s, context),
+            // The frontend's text of the statement, `sql`, is in another
+            // syntax, so the function is written as the engine has it: the
+            // parameters by their numbers, and the body that reads them.
+            Self::CreateFunction {
+                or_replace,
+                name,
+                argument_count,
+                body,
+                sql: _,
+            } => {
+                s.keyword("CREATE")?;
+                if *or_replace {
+                    s.keyword("OR")?;
+                    s.keyword("REPLACE")?;
+                }
+                s.text("FUNCTION")?;
+                name.write_sql(s, context)?;
+                s.punct("(")?;
+                for position in 1..=*argument_count {
+                    if position > 1 {
+                        s.punct(",")?;
+                    }
+                    s.text(&format!("?{position}"))?;
+                }
+                s.punct(")")?;
+                s.text("RETURN")?;
+                body.write_sql(s, context)
+            }
+            Self::DropFunction {
+                if_exists,
+                functions,
+            } => {
+                s.keyword("DROP")?;
+                s.text("FUNCTION")?;
+                if *if_exists {
+                    s.keyword("IF")?;
+                    s.keyword("EXISTS")?;
+                }
+                for (i, function) in functions.iter().enumerate() {
+                    if i > 0 {
+                        s.punct(",")?;
+                    }
+                    function.name.write_sql(s, context)?;
+                    if let Some(types) = &function.argument_types {
+                        s.punct("(")?;
+                        for (j, type_name) in types.iter().enumerate() {
+                            if j > 0 {
+                                s.punct(",")?;
+                            }
+                            s.text(type_name)?;
+                        }
+                        s.punct(")")?;
+                    }
+                }
+                Ok(())
+            }
             Self::CreateType {
                 if_not_exists,
                 type_name,
@@ -708,59 +760,24 @@ impl WriteSql for Stmt {
                         s.text("UNION")?;
                         write_type_fields(fields, s, context)?;
                     }
-                    CreateTypeBody::CustomType {
-                        params,
-                        base,
-                        encode,
-                        coerce,
-                        decode,
-                        operators,
-                        default,
-                    } => {
-                        // Parameters
-                        if !params.is_empty() {
-                            s.punct("(")?;
-                            for (i, param) in params.iter().enumerate() {
-                                if i > 0 {
-                                    s.punct(",")?;
-                                }
-                                s.text(&param.name)?;
-                                if let Some(ref ty) = param.ty {
-                                    s.text(ty)?;
-                                }
+                    CreateTypeBody::Enum { labels, identity } => {
+                        s.keyword("AS")?;
+                        s.text("ENUM")?;
+                        s.punct("(")?;
+                        for (i, label) in labels.iter().enumerate() {
+                            if i > 0 {
+                                s.punct(",")?;
                             }
-                            s.punct(")")?;
-                        }
-                        // BASE
-                        s.text("BASE")?;
-                        s.text(base)?;
-                        // ENCODE
-                        if let Some(ref encode) = encode {
-                            s.text("ENCODE")?;
-                            encode.write_sql(s, context)?;
-                        }
-                        // COERCE
-                        if let Some(ref coerce) = coerce {
-                            s.text("COERCE")?;
-                            coerce.write_sql(s, context)?;
-                        }
-                        // DECODE
-                        if let Some(ref decode) = decode {
-                            s.text("DECODE")?;
-                            decode.write_sql(s, context)?;
-                        }
-                        // DEFAULT
-                        if let Some(ref default) = default {
-                            s.text("DEFAULT")?;
-                            default.write_sql(s, context)?;
-                        }
-                        // OPERATOR clauses
-                        for op in operators {
-                            s.text("OPERATOR")?;
-                            s.text(&format!("'{}'", op.op))?;
-                            if let Some(ref func_name) = op.func_name {
-                                s.text(func_name)?;
+                            s.text(&Name::exact(label.label.clone()).as_literal())?;
+                            if let Some(id) = label.id {
+                                s.punct("=")?;
+                                s.text(&id.to_string())?;
                             }
+                        }
+                        s.punct(")")?;
+                        if let Some(identity) = identity {
+                            s.text("IDENTITY")?;
+                            s.text(&identity.to_string())?;
                         }
                     }
                 }
@@ -804,6 +821,47 @@ impl WriteSql for Stmt {
                 }
                 Ok(())
             }
+            Self::AlterType { type_name, body } => {
+                s.keyword("ALTER")?;
+                s.keyword("TYPE")?;
+                s.text(type_name)?;
+                let quote = |text: &str| format!("'{}'", text.replace('\'', "''"));
+                match body {
+                    AlterTypeBody::AddValue {
+                        label,
+                        if_not_exists,
+                        position,
+                    } => {
+                        s.keyword("ADD")?;
+                        s.text("VALUE")?;
+                        if *if_not_exists {
+                            s.keyword("IF")?;
+                            s.keyword("NOT")?;
+                            s.keyword("EXISTS")?;
+                        }
+                        s.text(&quote(label))?;
+                        match position {
+                            Some(EnumPosition::Before(other)) => {
+                                s.keyword("BEFORE")?;
+                                s.text(&quote(other))?;
+                            }
+                            Some(EnumPosition::After(other)) => {
+                                s.keyword("AFTER")?;
+                                s.text(&quote(other))?;
+                            }
+                            None => {}
+                        }
+                    }
+                    AlterTypeBody::RenameValue { from, to } => {
+                        s.keyword("RENAME")?;
+                        s.text("VALUE")?;
+                        s.text(&quote(from))?;
+                        s.keyword("TO")?;
+                        s.text(&quote(to))?;
+                    }
+                }
+                Ok(())
+            }
             Self::DropType {
                 if_exists,
                 type_name,
@@ -825,6 +883,7 @@ impl WriteSql for Stmt {
                 min_value,
                 max_value,
                 cycle,
+                data_type,
             } => {
                 s.keyword("CREATE")?;
                 s.text("SEQUENCE")?;
@@ -834,6 +893,10 @@ impl WriteSql for Stmt {
                     s.keyword("EXISTS")?;
                 }
                 seq_name.write_sql(s, context)?;
+                if let Some(data_type) = data_type {
+                    s.keyword("AS")?;
+                    data_type.write_sql(s, context)?;
+                }
                 if let Some(v) = start {
                     s.text("START")?;
                     s.text("WITH")?;
@@ -963,6 +1026,7 @@ impl WriteSql for Expr {
                 // Use a special notation that won't conflict with SQL
                 s.text(&format!("$r{reg}"))
             }
+            Self::AggregateOfEnclosingQuery { call, .. } => call.write_sql(s, context),
             Self::Case {
                 base,
                 when_then_pairs,
@@ -1019,6 +1083,7 @@ impl WriteSql for Expr {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
@@ -1046,7 +1111,11 @@ impl WriteSql for Expr {
                 filter_over.write_sql(s, context)?;
                 Ok(())
             }
-            Self::FunctionCallStar { name, filter_over } => {
+            Self::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: _,
+            } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
                 s.punct("*")?;
@@ -1132,7 +1201,15 @@ impl WriteSql for Expr {
                 }
                 Ok(())
             }
-            Self::Literal(lit) => lit.write_sql(s, context),
+            Self::Literal(lit) | Self::TypedConst { value: lit, .. } => lit.write_sql(s, context),
+            // Written with the function id, since that is all the engine knows.
+            // Not valid SQL.
+            Self::TypedCall { function, args, .. } => {
+                s.text(&format!("f{}", function.0))?;
+                s.punct("(")?;
+                comma(args, s, context)?;
+                s.punct(")")
+            }
             Self::Name(name) => name.write_sql(s, context),
             Self::NotNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;
@@ -1173,14 +1250,16 @@ impl WriteSql for Expr {
                 op.write_sql(s, context)?;
                 sub_expr.write_sql(s, context)
             }
-            Self::Variable(var) => {
-                if let Some(name) = var.name.as_deref() {
-                    return s.text(name);
+            Self::Parameter(parameter) => match &parameter.kind {
+                ParameterKind::Named(name) => s.text(name),
+                ParameterKind::Anonymous
+                | ParameterKind::Numbered
+                | ParameterKind::Declared(_)
+                | ParameterKind::CallerColumn { .. } => {
+                    let indexed = format!("?{}", parameter.index.get());
+                    s.text(indexed.as_str())
                 }
-
-                let indexed = format!("?{}", var.index.get());
-                s.text(indexed.as_str())
-            }
+            },
             Self::Default => s.keyword("DEFAULT"),
             Self::Array { elements } => {
                 s.text("ARRAY")?;
@@ -1449,7 +1528,7 @@ impl WriteSql for As {
                 name.write_sql(s, context)
             }
             Self::Elided(ref name) => name.write_sql(s, context),
-            Self::ImplicitColumnName(_) => Ok(()),
+            Self::ImplicitColumnName(_) | Self::ReplacedColumnName(_) => Ok(()),
         }
     }
 }
@@ -1653,6 +1732,10 @@ impl WriteSql for AlterTableBody {
                 s.keyword("COLUMN")?;
                 name.write_sql(s, context)
             }
+            Self::AddConstraint(constraint) => {
+                s.keyword("ADD")?;
+                constraint.write_sql(s, context)
+            }
             Self::OwnerTo { role, .. } => {
                 s.text("OWNER")?;
                 s.keyword("TO")?;
@@ -1692,6 +1775,15 @@ impl WriteSql for Grant {
                 }
                 s.comma(relations, context)?;
             }
+            GrantObjects::Schemas {
+                privileges,
+                schemas,
+            } => {
+                s.comma(privileges, context)?;
+                s.keyword("ON")?;
+                s.text("SCHEMA")?;
+                s.comma(schemas, context)?;
+            }
             GrantObjects::Roles(roles) => {
                 for (i, role) in roles.iter().enumerate() {
                     if i > 0 {
@@ -1723,6 +1815,7 @@ impl WriteSql for Privilege {
             Self::Trigger => s.keyword("TRIGGER"),
             Self::Maintain => s.text("MAINTAIN"),
             Self::Usage => s.text("USAGE"),
+            Self::Create => s.keyword("CREATE"),
             Self::All => s.keyword("ALL"),
         }
     }

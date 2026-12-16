@@ -5,7 +5,7 @@ use crate::{input::OutputMode, opcodes_dictionary::OPCODE_DESCRIPTIONS};
 
 #[derive(Debug, Clone, Args)]
 pub struct IndexesArgs {
-    /// Name of table
+    /// LIKE pattern for the names of the tables
     pub tbl_name: Option<String>,
 }
 
@@ -18,7 +18,7 @@ pub struct ExitArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct OpenArgs {
-    /// Path to open database
+    /// Path or file: URI of the database to open
     #[arg(add = ArgValueCompleter::new(PathCompleter::file()))]
     pub path: String,
     // TODO see how to have this completed with the output of List Vfs function
@@ -30,7 +30,7 @@ pub struct OpenArgs {
 #[derive(Debug, Clone, Args)]
 pub struct SchemaArgs {
     // TODO depends on PRAGMA table_list for completions
-    /// Table name to visualize schema
+    /// LIKE pattern, or GLOB pattern, for the names of the tables
     pub table_name: Option<String>,
 }
 
@@ -163,6 +163,7 @@ pub struct HeadersArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct CloneArgs {
+    /// Path or file: URI of the new database
     pub output_file: String,
 }
 

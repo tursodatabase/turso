@@ -2663,3 +2663,45 @@ test current-time-same-in-trigger {
 expect {
     2000|1
 }
+
+# A parameter in a trigger body is not a NEW or OLD column, and nothing binds
+# it, so it reads NULL. SQLite refuses such a trigger at CREATE TRIGGER, and
+# reads NULL when a schema that it loads has one.
+@skip-if sqlite "SQLite refuses a parameter in a trigger body"
+test trigger-body-parameter-reads-null {
+    CREATE TABLE t(a);
+    CREATE TABLE l(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO l VALUES (?1); END;
+    INSERT INTO t VALUES (1);
+    SELECT quote(x) FROM l;
+}
+expect {
+    NULL
+}
+
+# NEW.a is the first parameter of the trigger program, but ?1 does not read it.
+@skip-if sqlite "SQLite refuses a parameter in a trigger body"
+test trigger-body-parameter-does-not-read-new {
+    CREATE TABLE t(a);
+    CREATE TABLE l(x, y);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO l VALUES (NEW.a, ?1); END;
+    INSERT INTO t VALUES (5);
+    SELECT x, quote(y) FROM l;
+}
+expect {
+    5|NULL
+}
+
+@skip-if sqlite "SQLite refuses a parameter in a view"
+@skip-if mvcc "views not supported in MVCC mode"
+test trigger-reads-view-with-parameter {
+    CREATE TABLE t(a);
+    CREATE TABLE l(x);
+    CREATE VIEW v AS SELECT ?1 AS p;
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO l SELECT p FROM v; END;
+    INSERT INTO t VALUES (1);
+    SELECT quote(x) FROM l;
+}
+expect {
+    NULL
+}

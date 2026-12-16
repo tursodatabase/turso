@@ -29,10 +29,11 @@
 use crate::ast::Privilege;
 use crate::namespace::NamespaceId;
 use crate::translate::collate::CollationSeq;
+use crate::translate::{build_program, new_program_builder};
 use std::num::NonZero;
 use std::sync::Arc;
 
-use crate::alloc::TursoSliceExt;
+use crate::alloc::{StatementAllocationSite, TursoSliceExt};
 use crate::schema::{BTreeTable, Column, Schema};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::storage::pager::Pager;
@@ -222,15 +223,15 @@ fn check_column_writable(
     col: &Column,
     fk_enforced: bool,
 ) -> Result<()> {
-    if table.name.starts_with("sqlite_") {
+    if table.name.key().starts_with("sqlite_") {
         return Err(LimboError::InternalError(format!(
             "table {} may not be modified",
-            table.name
+            table.name.key()
         )));
     }
-    let col_name = col.name.as_deref().unwrap_or("");
+    let col_name = col.name.as_str();
     let indexed = schema
-        .get_indices(NamespaceId::ROOT, &table.name)
+        .get_indices(NamespaceId::ROOT, table.name.as_str())
         .any(|index| {
             index
                 .columns
@@ -241,11 +242,11 @@ fn check_column_writable(
         || table
             .primary_key_columns
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(col_name))
+            .any(|(name, _)| crate::schema::ident::same(schema.ident_rules(), name, col_name))
         || table.unique_sets.iter().any(|set| {
             set.columns
                 .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(col_name))
+                .any(|c| crate::schema::ident::same(schema.ident_rules(), &c.name, col_name))
         });
     if indexed {
         return Err(LimboError::InternalError(
@@ -256,7 +257,7 @@ fn check_column_writable(
         && table.foreign_keys.iter().any(|fk| {
             fk.child_columns
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(col_name))
+                .any(|name| crate::schema::ident::same(schema.ident_rules(), name, col_name))
         })
     {
         return Err(LimboError::InternalError(
@@ -264,12 +265,12 @@ fn check_column_writable(
         ));
     }
     if !schema
-        .get_dependent_materialized_views(NamespaceId::ROOT, &table.name)
+        .get_dependent_materialized_views(NamespaceId::ROOT, table.name.as_str())
         .is_empty()
     {
         return Err(LimboError::InternalError(format!(
             "cannot open column of table {} for writing: materialized views depend on it",
-            table.name
+            table.name.key()
         )));
     }
     Ok(())
@@ -311,7 +312,7 @@ impl Connection {
             let tbl = schema
                 .get_btree_table(NamespaceId::ROOT, table)
                 .ok_or_else(|| LimboError::InternalError(format!("no such table: {table}")))?;
-            check_blob_privileges(self, schema, &tbl.name, read_write)?;
+            check_blob_privileges(self, schema, &tbl.name.key(), read_write)?;
             if !tbl.has_rowid {
                 return Err(LimboError::InternalError(format!(
                     "cannot open table without rowid: {table}"
@@ -354,7 +355,7 @@ impl Connection {
         let root = table_ref.root_page;
         let program = build_blob_program(self, table_ref, root, record_column, rowid, read_write)?;
         let pager = self.get_pager();
-        let mut stmt = Statement::new(program, self.clone(), pager.clone(), QueryMode::Normal, 0);
+        let mut stmt = Statement::new(program, self.clone(), pager.clone(), QueryMode::Normal, 0)?;
         // Excluded from the explicit-checkpoint guard's active-statement
         // count: the handle parks at its row for its whole lifetime, and an
         // open blob handle must not block checkpointing until it is closed.
@@ -437,7 +438,14 @@ fn build_blob_program(
     rowid: i64,
     read_write: bool,
 ) -> Result<crate::vdbe::Program> {
-    let mut b = ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(1, 64, 16));
+    let mut b = new_program_builder(conn, StatementAllocationSite::ProgramBuilder, || {
+        ProgramBuilder::new(
+            QueryMode::Normal,
+            conn.ident_rules(),
+            None,
+            ProgramBuilderOpts::new(1, 64, 16),
+        )
+    })?;
     b.prologue();
     if read_write {
         b.begin_write_operation()
@@ -564,6 +572,6 @@ fn build_blob_program(
     b.preassign_label_to_next_insn(l_end);
 
     conn.with_schema_mut(|schema| b.epilogue(schema))?;
-    b.build(conn, false, "incremental blob io")
+    build_program(b, conn, false, "incremental blob io")
         .map_err(|e| LimboError::InternalError(format!("blob program build failed: {e}")))
 }

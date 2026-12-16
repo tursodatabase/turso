@@ -1,0 +1,184 @@
+# float4 and float8 in the expressions that give a value its type from their
+# arguments: coalesce, greatest, least, the aggregates, and the functions and
+# the operator that write a float as text. A float4 keeps its digits, which are
+# those of a float4, where a float8 shows the whole of a float4's double.
+
+@database :memory:
+
+test coalesce-of-a-float4-and-numbers-is-a-float4 {
+    CREATE TABLE m (r float4, n int4);
+    INSERT INTO m VALUES (0.1, 3);
+    SELECT coalesce(r, 1), coalesce(r, 0.5), coalesce(NULL, r), coalesce(r, n) FROM m;
+}
+expect {
+    0.1|0.1|0.1|0.1
+}
+
+test coalesce-of-a-float4-and-a-float8-is-a-float8 {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT coalesce(r, d), coalesce(d, r) FROM m;
+}
+expect {
+    0.10000000149011612|0.1
+}
+
+test greatest-and-least-of-a-float4-and-numbers-are-a-float4 {
+    CREATE TABLE m (r float4, n int4);
+    INSERT INTO m VALUES (0.1, 3);
+    SELECT greatest(r, 0.05), least(r, 1), least(r, n), greatest(r, 0.3) FROM m;
+}
+expect {
+    0.1|0.1|0.1|0.3
+}
+
+test greatest-of-a-float4-and-a-float8-is-a-float8 {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT greatest(r, d) FROM m;
+}
+expect {
+    0.10000000149011612
+}
+
+test aggregates-of-floats-have-the-type-of-their-argument {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1), (0.2, 0.2);
+    SELECT sum(r), min(r), max(r), avg(r), sum(d), min(d), max(d), avg(d) FROM m;
+}
+expect {
+    0.3|0.1|0.2|0.15000000223517418|0.30000000000000004|0.1|0.2|0.15000000000000002
+}
+
+test window-aggregates-of-a-float4-keep-the-type {
+    CREATE TABLE m (r float4);
+    INSERT INTO m VALUES (0.1), (0.2);
+    SELECT sum(r) OVER (ORDER BY r), max(r) OVER () FROM m;
+}
+expect {
+    0.1|0.2
+    0.3|0.2
+}
+
+test a-float-is-written-with-its-output-in-text-functions {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT r || 'x', 'x' || r, d || 'x', concat(r, 'x'), concat_ws(',', r, d), format('%s|%s', r, d) FROM m;
+    SELECT concat(r, d, 1.5, 2) FROM m;
+}
+expect {
+    0.1x|x0.1|0.1x|0.1x|0.1,0.1|0.1|0.1
+    0.10.11.52
+}
+
+test float4-in-a-text-expression-is-written-as-postgres-writes-it {
+    SELECT 0.1::float4 || '', concat(0.1::float4), format('%s', 0.1::float4);
+}
+expect {
+    0.1|0.1|0.1
+}
+
+test float8-in-a-text-expression-is-written-as-postgres-writes-it {
+    SELECT 1e20::float8 || '', concat('Infinity'::float8), format('%s', 1e20::float8);
+}
+expect {
+    1e+20|Infinity|1e+20
+}
+
+test in-list-of-a-float4-and-decimals-compares-float4-values {
+    CREATE TABLE m (a float4);
+    INSERT INTO m VALUES (0.1), (0.2);
+    SELECT count(*) FROM m WHERE a IN (0.1, 0.2);
+    SELECT count(*) FROM m WHERE a NOT IN (0.1, 0.3);
+    SELECT count(*) FROM m WHERE a IN (0.1::float4, 0.2::float4);
+}
+expect {
+    2
+    1
+    2
+}
+
+test one-decimal-next-to-a-float4-compares-as-a-float8 {
+    CREATE TABLE m (a float4);
+    INSERT INTO m VALUES (0.1);
+    SELECT count(*) FROM m WHERE a = 0.1;
+    SELECT count(*) FROM m WHERE a IN (0.1);
+}
+expect {
+    0
+    0
+}
+
+test in-list-of-a-float4-and-integers {
+    CREATE TABLE m (a float4);
+    INSERT INTO m VALUES (1), (2), (3);
+    SELECT count(*) FROM m WHERE a IN (1, 2);
+}
+expect {
+    2
+}
+
+test in-list-of-a-float8-and-decimals {
+    CREATE TABLE m (d float8);
+    INSERT INTO m VALUES (0.1), (0.2);
+    SELECT count(*) FROM m WHERE d IN (0.1, 0.2);
+}
+expect {
+    2
+}
+
+test in-list-of-a-float4-and-a-float8-compares-float8-values {
+    SELECT 0.1::float4 IN (0.1::float8, 0.5::float8), 0.5::float4 IN (0.1::float8, 0.5::float8);
+}
+expect {
+    f|t
+}
+
+test create-table-as-keeps-the-type-of-a-float-column {
+    CREATE TABLE m1 (a real, b float8, c smallint, d integer);
+    INSERT INTO m1 VALUES (0.1, 0.1, 5, 6);
+    CREATE TABLE m2 AS SELECT * FROM m1;
+    SELECT * FROM m2;
+    SELECT format_type(atttypid, -1) FROM pg_attribute WHERE attrelid = 'm2'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    0.1|0.1|5|6
+    real
+    double precision
+    smallint
+    integer
+}
+
+test create-table-as-types-an-expression-of-floats {
+    CREATE TABLE m1 (a real);
+    INSERT INTO m1 VALUES (0.1);
+    CREATE TABLE m3 AS SELECT a + 1 AS x, a + a AS y, coalesce(a, 1) AS z FROM m1;
+    SELECT * FROM m3;
+    SELECT format_type(atttypid, -1) FROM pg_attribute WHERE attrelid = 'm3'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    1.1000000014901161|0.2|0.1
+    double precision
+    real
+    real
+}
+
+test case-of-a-float4-and-numbers-is-a-float4 {
+    CREATE TABLE m (r float4, n int4);
+    INSERT INTO m VALUES (0.1, 3);
+    SELECT CASE WHEN false THEN 0.5 ELSE r END, CASE WHEN true THEN r ELSE 1 END, CASE WHEN true THEN r ELSE n END FROM m;
+    SELECT CASE WHEN true THEN r END, CASE WHEN true THEN r ELSE NULL END, CASE n WHEN 3 THEN r ELSE 2 END FROM m;
+}
+expect {
+    0.1|0.1|0.1
+    0.1|0.1|0.1
+}
+
+test case-of-a-float4-and-a-float8-is-a-float8 {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT CASE WHEN true THEN r ELSE d END, CASE WHEN false THEN r ELSE d END FROM m;
+}
+expect {
+    0.10000000149011612|0.1
+}

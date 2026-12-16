@@ -1,27 +1,11 @@
+use super::{check_distance_operands, simsimd_or_rust};
 use crate::{
     vector::vector_types::{Vector, VectorSparse, VectorType},
     LimboError, Result,
 };
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
-use simsimd::SpatialSimilarity;
 
 pub fn vector_distance_l2(v1: &Vector, v2: &Vector) -> Result<f64> {
-    if v1.dims != v2.dims {
-        return Err(LimboError::ConversionError(
-            "Vectors must have the same dimensions".to_string(),
-        ));
-    }
-    if v1.vector_type != v2.vector_type {
-        return Err(LimboError::ConversionError(
-            "Vectors must be of the same type".to_string(),
-        ));
-    }
+    check_distance_operands(v1, v2)?;
     match v1.vector_type {
         VectorType::Float32Dense => Ok(vector_f32_distance_l2_simsimd(
             v1.as_f32_slice(),
@@ -55,54 +39,32 @@ fn vector_f8_distance_l2(v1: &Vector, v2: &Vector) -> f64 {
     sum.sqrt()
 }
 
-#[allow(dead_code)]
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
 fn vector_f32_distance_l2_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
-    f32::euclidean(v1, v2).unwrap_or(f64::NAN)
+    simsimd_or_rust!(
+        <f32 as simsimd::SpatialSimilarity>::euclidean(v1, v2).unwrap_or(f64::NAN),
+        vector_f32_distance_l2_rust(v1, v2)
+    )
 }
 
-// SimSIMD does not support WASM, and Windows AArch64 has linker issues with simsimd.lib.
+// Accumulate in f64 like the sparse path, so that dense and sparse results
+// agree on builds without simsimd.
 #[allow(dead_code)]
 fn vector_f32_distance_l2_rust(v1: &[f32], v2: &[f32]) -> f64 {
     let sum = v1
         .iter()
         .zip(v2.iter())
-        .map(|(a, b)| (a - b).powi(2))
-        .sum::<f32>() as f64;
+        .map(|(&a, &b)| (a as f64 - b as f64).powi(2))
+        .sum::<f64>();
     sum.sqrt()
 }
 
-#[allow(dead_code)]
-#[cfg(not(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-)))]
-fn vector_f32_distance_l2_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
-    vector_f32_distance_l2_rust(v1, v2)
-}
-
-#[allow(dead_code)]
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
 fn vector_f64_distance_l2_simsimd(v1: &[f64], v2: &[f64]) -> f64 {
-    f64::euclidean(v1, v2).unwrap_or(f64::NAN)
+    simsimd_or_rust!(
+        <f64 as simsimd::SpatialSimilarity>::euclidean(v1, v2).unwrap_or(f64::NAN),
+        vector_f64_distance_l2_rust(v1, v2)
+    )
 }
 
-// SimSIMD does not support WASM, and Windows AArch64 has linker issues with simsimd.lib.
 #[allow(dead_code)]
 fn vector_f64_distance_l2_rust(v1: &[f64], v2: &[f64]) -> f64 {
     let sum = v1
@@ -113,44 +75,34 @@ fn vector_f64_distance_l2_rust(v1: &[f64], v2: &[f64]) -> f64 {
     sum.sqrt()
 }
 
-#[allow(dead_code)]
-#[cfg(not(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-)))]
-fn vector_f64_distance_l2_simsimd(v1: &[f64], v2: &[f64]) -> f64 {
-    vector_f64_distance_l2_rust(v1, v2)
-}
-
 fn vector_f32_sparse_distance_l2(v1: VectorSparse<f32>, v2: VectorSparse<f32>) -> f64 {
     let mut v1_pos = 0;
     let mut v2_pos = 0;
-    let mut sum = 0.0;
+    // Accumulate in f64 like the sparse dot product: an f32 sum over many
+    // elements loses about 1e-6 of precision.
+    let mut sum = 0.0f64;
     while v1_pos < v1.idx.len() && v2_pos < v2.idx.len() {
         if v1.idx[v1_pos] == v2.idx[v2_pos] {
-            sum += (v1.values[v1_pos] - v2.values[v2_pos]).powi(2);
+            sum += (v1.values[v1_pos] as f64 - v2.values[v2_pos] as f64).powi(2);
             v1_pos += 1;
             v2_pos += 1;
         } else if v1.idx[v1_pos] < v2.idx[v2_pos] {
-            sum += v1.values[v1_pos].powi(2);
+            sum += (v1.values[v1_pos] as f64).powi(2);
             v1_pos += 1;
         } else {
-            sum += v2.values[v2_pos].powi(2);
+            sum += (v2.values[v2_pos] as f64).powi(2);
             v2_pos += 1;
         }
     }
     while v1_pos < v1.idx.len() {
-        sum += v1.values[v1_pos].powi(2);
+        sum += (v1.values[v1_pos] as f64).powi(2);
         v1_pos += 1;
     }
     while v2_pos < v2.idx.len() {
-        sum += v2.values[v2_pos].powi(2);
+        sum += (v2.values[v2_pos] as f64).powi(2);
         v2_pos += 1;
     }
-    (sum as f64).sqrt()
+    sum.sqrt()
 }
 
 #[cfg(test)]
@@ -252,9 +204,9 @@ mod tests {
         v1: ArbitraryVector<100>,
         v2: ArbitraryVector<100>,
     ) -> bool {
-        // Dense uses simsimd, sparse uses rust impl. These can differ by up to 1e-4
-        // (as demonstrated by prop_vector_distance_l2_rust_vs_simsimd_f32).
-        let tolerance = 1e-4;
+        // Dense uses simsimd when it is available, which sums in f32 lanes, so
+        // the two paths agree only to f32 precision. L2 distances here reach
+        // about 40, so the tolerance is relative.
         let v1 = vector_convert(
             v1.try_into().expect("generated vector must be valid"),
             VectorType::Float32Dense,
@@ -271,7 +223,37 @@ mod tests {
         let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
         let d2 = vector_f32_sparse_distance_l2(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
 
-        (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < tolerance
+        (d1.is_nan() && d2.is_nan()) || (d1 - d2).abs() < 1e-6 * d1.max(1.0)
+    }
+
+    /// The f32 Rust paths add the same f64 terms in the same order as the f64
+    /// Rust path, so they give the same result.
+    #[quickcheck]
+    fn prop_vector_distance_l2_f32_rust_paths_vs_f64(
+        v1: ArbitraryVector<100>,
+        v2: ArbitraryVector<100>,
+    ) -> bool {
+        let v1 = vector_convert(
+            v1.try_into().expect("generated vector must be valid"),
+            VectorType::Float32Dense,
+        )
+        .unwrap();
+        let v2 = vector_convert(
+            v2.try_into().expect("generated vector must be valid"),
+            VectorType::Float32Dense,
+        )
+        .unwrap();
+        let fallback = vector_f32_distance_l2_rust(v1.as_f32_slice(), v2.as_f32_slice());
+        let f64_1: Vec<f64> = v1.as_f32_slice().iter().map(|&x| x as f64).collect();
+        let f64_2: Vec<f64> = v2.as_f32_slice().iter().map(|&x| x as f64).collect();
+        let reference = vector_f64_distance_l2_rust(&f64_1, &f64_2);
+
+        let sparse1 = vector_convert(v1, VectorType::Float32Sparse).unwrap();
+        let sparse2 = vector_convert(v2, VectorType::Float32Sparse).unwrap();
+        let sparse =
+            vector_f32_sparse_distance_l2(sparse1.as_f32_sparse(), sparse2.as_f32_sparse());
+
+        sparse == reference && fallback == reference
     }
 
     #[quickcheck]

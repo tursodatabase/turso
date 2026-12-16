@@ -9,9 +9,9 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bind_and_rewrite_expr, emit_constraint_values_decode, emit_stored_column,
-        emit_table_column, emit_user_facing_column_value, translate_expr_no_constant_opt,
-        walk_expr, BindingBehavior, NoConstantOptReason, WalkControl,
+        bound_to_table, emit_constraint_values_output, emit_schema_condition_flag,
+        emit_stored_column, emit_table_column, translate_check_constraint_jumps,
+        translate_expr_no_constant_opt, walk_expr, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
     main_loop::{LeftJoinMetadata, LoopLabels, RightJoinMetadata, SemiAntiJoinMetadata},
@@ -20,45 +20,51 @@ use super::{
         BitSet, HashJoinType, JoinedTable, NonFromClauseSubquery, Plan, ResultSetColumn,
         TableReferences,
     },
-    planner::{TableMask, ROWID_STRS},
+    planner::TableMask,
     trigger_exec::{get_triggers_including_temp, has_triggers_including_temp},
     window::WindowMetadata,
 };
 use crate::alloc::{TryClone, TursoIteratorExt};
-use crate::ast::{self, Expr, Literal, ResolveType, SubqueryType, TableInternalId, TriggerTime};
+use crate::ast::{
+    self, Expr, Literal, RefAct, ResolveType, SubqueryType, TableInternalId, TriggerTime,
+};
 use crate::instrument;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{
-    BTreeTable, CheckConstraint, Column, ColumnLayout, Index, IndexColumn, Schema, Table,
+    BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
+    Table,
 };
+use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
+use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
 use crate::translate::fkeys::FkActionCompileStack;
-use crate::translate::plan::{Aggregate, ColumnMask};
+use crate::translate::plan::ColumnMask;
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
         CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, SelfTableContext,
     },
-    insn::{to_u32, ConstraintInfo, InsertFlags, Insn},
+    insn::{to_u32, CmpInsFlags, ConstraintInfo, InsertFlags, Insn},
     BranchOffset, CursorID,
 };
 use crate::{
     error::SQLITE_CONSTRAINT_CHECK,
     function::Func,
     sync::Arc,
-    util::{
-        check_expr_references_column, exprs_are_equivalent, normalize_ident, parse_numeric_literal,
-    },
+    util::{exprs_are_equivalent, parse_numeric_literal},
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use turso_macros::turso_assert;
 
 pub(crate) mod delete;
 pub(crate) mod gencol;
+pub(crate) mod new_values;
 pub(crate) mod select;
 pub(crate) mod update;
 
@@ -104,10 +110,10 @@ fn init_exists_result_regs(
 pub struct CachedExprReg<'a> {
     pub expr: Cow<'a, ast::Expr>,
     pub reg: usize,
-    pub needs_decode: bool,
+    /// The [Resolver::query_level] of the query that computes the aggregate
+    /// call `expr` into `reg`, or None if `expr` is not such a call.
+    pub aggregate_of_query_level: Option<usize>,
 }
-
-pub type CachedExprRegHit = (usize, bool);
 
 /// Whether SQLite's DQS (double-quoted strings) misfeature is enabled for DML.
 /// When `Enabled`, unresolved double-quoted identifiers fall back to string literals;
@@ -138,9 +144,9 @@ pub struct Resolver<'a> {
     pub(crate) catalog: CatalogContext<'a>,
     pub expr_to_reg_cache_enabled: bool,
     /// Cache entries for previously translated expressions.
-    /// The `needs_custom_type_decode` flag is true for hash-join payload registers
-    /// that contain raw encoded values and need DECODE applied when read.
     pub expr_to_reg_cache: Vec<CachedExprReg<'a>>,
+    /// The number of queries that the code being made is nested in.
+    pub(crate) query_level: usize,
     /// The column each register stands for, where column references were
     /// rewritten to Expr::Register: index expressions and partial index WHERE
     /// clauses during INSERT and UPDATE, UPSERT DO UPDATE, and NEW./OLD. in
@@ -155,22 +161,17 @@ pub struct Resolver<'a> {
     /// internal ID.
     pub(crate) in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
     /// Context and metadata for resolving Expr::Column values that use
-    /// [TableInternalId::SELF_TABLE] as a placeholder.
-    self_table_scope: RefCell<Option<SelfTableScope>>,
-    /// One list per enclosing query, mirroring SQLite's NameContext chain
-    /// (resolve.c `resolveExprStep`). An aggregate whose argument columns
-    /// belong to an enclosing query is computed by that query, not by the
-    /// subquery it is written in. When a subquery resolves such an aggregate it
-    /// adds it to the enclosing query's list here (the last entry) instead of
-    /// keeping it, so the outer query never has to reach in and take it out
-    /// later. Each query adds an empty list before planning its subqueries and
-    /// removes it — folding the collected aggregates into its own aggregate
-    /// list — afterwards.
-    enclosing_query_aggregates: RefCell<Vec<Vec<Aggregate>>>,
+    /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
+    /// few expressions set it, for example the keys of expression indexes
+    /// and generated columns, and inline it makes each resolver 120 bytes
+    /// larger.
+    self_table_scope: RefCell<Option<Box<SelfTableScope>>>,
     /// Controls whether unresolved double-quoted identifiers fall back to string
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub dqs_dml: DoubleQuotedDml,
     pub(crate) automatic_index: bool,
+    /// Whether `PRAGMA defer_foreign_keys` is on for the connection.
+    pub defer_foreign_keys: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
     /// Foreign-key action programs currently being compiled by this resolver.
@@ -187,12 +188,19 @@ pub struct Resolver<'a> {
     /// The statement is compiled for a role that is not a superuser, which may
     /// not use a sequence or a PRAGMA anywhere, including inside a view.
     pub(crate) role_is_not_superuser: bool,
+    /// The privileges on relations that the statement needs, which it checks
+    /// when it starts to run. Forks share them, because they compile parts
+    /// of the same statement.
+    pub(crate) required_permissions: RequiredPermissions,
     /// The role whose access row-level security limits in the statement being
     /// compiled. Every caller of [`Resolver::new`] says which role it is, so
     /// that compiling a statement as the superuser is a visible choice: the
     /// engine makes it for the statements it runs on its own behalf and
     /// inside [`Resolver::as_superuser`].
     pub(crate) row_security_role: RoleId,
+    /// Who prepared the statement being compiled: the connection's user or
+    /// the engine. Every caller of [`Resolver::new`] says which.
+    pub(crate) origin: StatementOrigin,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -213,15 +221,6 @@ impl RegisterColumn {
             affinity: column.affinity(),
             collation: crate::translate::collate::column_collation(column),
             column_type: column_type(column, is_strict, schema),
-        }
-    }
-
-    /// A column of the table being written whose register holds the value
-    /// DECODE gave, so comparisons use the affinity of that value's kind.
-    pub fn decoded_table_column(column: &Column, is_strict: bool, schema: &Schema) -> Self {
-        Self {
-            affinity: column.comparison_affinity(),
-            ..Self::table_column(column, is_strict, schema)
         }
     }
 
@@ -292,8 +291,6 @@ impl<T> SubqueryMap<T> {
 /// What the outer query knows about the result columns of a subquery that
 /// gives one row, such as `(SELECT e FROM u)` or `(SELECT x, y FROM v)`.
 pub(crate) struct RowValueSubquery {
-    /// The register of the first result column.
-    pub(crate) result_reg_start: usize,
     pub(crate) columns: Vec<RowValueSubqueryColumn>,
 }
 
@@ -308,10 +305,9 @@ pub(crate) struct RowValueSubqueryColumn {
 }
 
 impl RowValueSubquery {
-    /// The column whose value is in `result_reg`.
-    pub(crate) fn column(&self, result_reg: usize) -> Option<&RowValueSubqueryColumn> {
-        self.columns
-            .get(result_reg.checked_sub(self.result_reg_start)?)
+    /// The result column at `index`.
+    pub(crate) fn column(&self, index: usize) -> Option<&RowValueSubqueryColumn> {
+        self.columns.get(index)
     }
 }
 
@@ -391,6 +387,7 @@ impl Resolver<'static> {
             Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
             None,
             RoleId::SUPERUSER,
+            StatementOrigin::InternalHelper,
         )
     }
 }
@@ -401,13 +398,15 @@ impl<'a> Resolver<'a> {
     pub(crate) fn as_superuser<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let role = std::mem::replace(&mut self.row_security_role, RoleId::SUPERUSER);
         let role_is_not_superuser = std::mem::replace(&mut self.role_is_not_superuser, false);
+        let usage_role = self.catalog.replace_usage_role(None);
         let result = f(self);
         self.row_security_role = role;
         self.role_is_not_superuser = role_is_not_superuser;
+        self.catalog.replace_usage_role(usage_role);
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
@@ -420,6 +419,7 @@ impl<'a> Resolver<'a> {
         dialect: Arc<dyn crate::dialect::Dialect>,
         search_path: Option<&[String]>,
         row_security_role: RoleId,
+        origin: StatementOrigin,
     ) -> Self {
         Self {
             catalog: CatalogContext::new(
@@ -435,19 +435,22 @@ impl<'a> Resolver<'a> {
             ),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            query_level: 0,
             register_columns: HashMap::default(),
             row_value_subqueries: Rc::default(),
             in_subquery_column_types: Rc::default(),
             self_table_scope: RefCell::new(None),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml,
             automatic_index: true,
+            defer_foreign_keys: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
             fk_action_compile_stack: FkActionCompileStack::default(),
             query_nesting_depth: Rc::default(),
             role_is_not_superuser: false,
+            required_permissions: RequiredPermissions::default(),
             row_security_role,
+            origin,
         }
     }
 
@@ -465,6 +468,18 @@ impl<'a> Resolver<'a> {
         self.subquery_unnesting_mode
     }
 
+    /// Whether violations of `fk` are counted until the transaction commits
+    /// instead of failing the statement.
+    pub fn fk_is_deferred(&self, fk: &ForeignKey) -> bool {
+        fk.deferred || self.defer_foreign_keys
+    }
+
+    /// Whether `action` makes a foreign key violation fail at once. Like
+    /// SQLite, `PRAGMA defer_foreign_keys` defers RESTRICT actions too.
+    pub fn fk_action_is_restrict(&self, action: RefAct) -> bool {
+        action == RefAct::Restrict && !self.defer_foreign_keys
+    }
+
     pub fn has_temp_database(&self) -> bool {
         self.catalog.has_temp_database()
     }
@@ -474,19 +489,22 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            query_level: self.query_level,
             register_columns: HashMap::default(),
             row_value_subqueries: self.row_value_subqueries.fork(),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
+            defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
+            required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
+            origin: self.origin,
         }
     }
 
@@ -495,19 +513,31 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: self.expr_to_reg_cache_enabled,
             expr_to_reg_cache: self.expr_to_reg_cache.clone(),
+            query_level: self.query_level,
             register_columns: self.register_columns.clone(),
             row_value_subqueries: self.row_value_subqueries.fork(),
             in_subquery_column_types: self.in_subquery_column_types.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
-            enclosing_query_aggregates: RefCell::new(Vec::new()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
+            defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
+            required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
+            origin: self.origin,
+        }
+    }
+
+    /// Forks the resolver to make the code of a subquery, one query level
+    /// deeper.
+    pub(crate) fn fork_for_subquery(&self) -> Resolver<'a> {
+        Resolver {
+            query_level: self.query_level + 1,
+            ..self.fork_with_expr_cache()
         }
     }
 
@@ -521,8 +551,10 @@ impl<'a> Resolver<'a> {
             return Err(query_nested_too_deeply_error());
         }
         self.query_nesting_depth.set(depth + 1);
+        self.required_permissions.enter_query();
         Ok(NestedQueryGuard {
             depth: &self.query_nesting_depth,
+            required_permissions: &self.required_permissions,
         })
     }
 
@@ -544,7 +576,7 @@ impl<'a> Resolver<'a> {
 
     /// Runs `f` with `SELF_TABLE` column references referring to `ctx`.
     pub(crate) fn with_self_table<T>(&self, ctx: &SelfTableContext, f: impl FnOnce() -> T) -> T {
-        let scope = SelfTableScope::new(ctx.clone());
+        let scope = Box::new(SelfTableScope::new(ctx.clone()));
         let prev = self.self_table_scope.borrow_mut().replace(scope);
         let result = f();
         *self.self_table_scope.borrow_mut() = prev;
@@ -650,83 +682,68 @@ impl<'a> Resolver<'a> {
         self.catalog.resolve_function(func_name, arg_count)
     }
 
+    pub fn resolve_function_id(
+        &self,
+        function: ast::FunctionId,
+        arg_count: usize,
+    ) -> Result<Func, LimboError> {
+        self.catalog.resolve_function_id(function, arg_count)
+    }
+
     pub(crate) fn enable_expr_to_reg_cache(&mut self) {
         self.expr_to_reg_cache_enabled = true;
     }
 
-    /// Start collecting aggregates that this query's subqueries find to belong
-    /// to this query, before planning those subqueries.
-    /// [`Self::take_aggregates_from_subqueries`] retrieves them afterwards.
-    pub(crate) fn begin_collecting_aggregates_from_subqueries(&self) {
-        self.enclosing_query_aggregates
-            .borrow_mut()
-            .push(Vec::new());
-    }
-
-    /// Stop collecting and return the aggregates this query's subqueries moved
-    /// up to it.
-    pub(crate) fn take_aggregates_from_subqueries(&self) -> Vec<Aggregate> {
-        self.enclosing_query_aggregates
-            .borrow_mut()
-            .pop()
-            .unwrap_or_default()
-    }
-
-    /// Number of aggregates moved up so far to the innermost collecting query.
-    pub(crate) fn count_aggregates_moved_from_subqueries(&self) -> usize {
-        self.enclosing_query_aggregates
-            .borrow()
-            .last()
-            .map_or(0, Vec::len)
-    }
-
-    /// The function name of the aggregate at `index` among those moved up to
-    /// the innermost collecting query, if there is one.
-    pub(crate) fn aggregate_moved_from_subqueries(&self, index: usize) -> Option<String> {
-        self.enclosing_query_aggregates
-            .borrow()
-            .last()
-            .and_then(|collected| collected.get(index))
-            .map(|agg| agg.func.to_string())
-    }
-
-    /// Move an aggregate up to the innermost enclosing query that is
-    /// collecting. Returns false when there is none — the aggregate then stays
-    /// with the query that resolved it.
-    pub(crate) fn move_aggregate_to_enclosing_query(&self, agg: Aggregate) -> bool {
-        match self.enclosing_query_aggregates.borrow_mut().last_mut() {
-            Some(collected) => {
-                collected.push(agg);
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize, needs_decode: bool) {
+    pub fn cache_expr_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
         self.expr_to_reg_cache.push(CachedExprReg {
             expr,
             reg,
-            needs_decode,
+            aggregate_of_query_level: None,
         });
+    }
+
+    /// Caches `reg` as the register of the aggregate call `expr`, which this
+    /// query computes.
+    pub(crate) fn cache_aggregate_reg(&mut self, expr: Cow<'a, ast::Expr>, reg: usize) {
+        self.expr_to_reg_cache.push(CachedExprReg {
+            expr,
+            reg,
+            aggregate_of_query_level: Some(self.query_level),
+        });
+    }
+
+    /// Returns the register of the aggregate `call` that the query
+    /// `queries_out` queries out computes. Like SQLite's AggInfo of a
+    /// TK_AGG_FUNCTION, an equal aggregate of another query does not count.
+    pub(crate) fn resolve_aggregate_of_query_reg(
+        &self,
+        call: &ast::Expr,
+        queries_out: usize,
+    ) -> Option<usize> {
+        let level = self.query_level.checked_sub(queries_out)?;
+        self.expr_to_reg_cache
+            .iter()
+            .rev()
+            .filter(|entry| entry.aggregate_of_query_level == Some(level))
+            .find(|entry| exprs_are_equivalent(call, &entry.expr))
+            .map(|entry| entry.reg)
     }
 
     pub fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
         self.catalog.resolve_collation(name)
     }
 
-    /// Returns the register and decode flag for a previously translated expression.
+    /// Returns the register of a previously translated expression.
     ///
     /// We scan from newest to oldest so later translations win when equivalent
     /// expressions are seen multiple times in the same translation pass.
-    /// Returns `(register, needs_custom_type_decode)`.
-    pub fn resolve_cached_expr_reg(&self, expr: &ast::Expr) -> Option<CachedExprRegHit> {
+    pub fn resolve_cached_expr_reg(&self, expr: &ast::Expr) -> Option<usize> {
         if self.expr_to_reg_cache_enabled {
             self.expr_to_reg_cache
                 .iter()
                 .rev()
                 .find(|entry| exprs_are_equivalent(expr, &entry.expr))
-                .map(|entry| (entry.reg, entry.needs_decode))
+                .map(|entry| entry.reg)
         } else {
             None
         }
@@ -770,6 +787,33 @@ impl<'a> Resolver<'a> {
         qualified_name: &ast::QualifiedName,
     ) -> Result<NamespaceRef> {
         self.catalog.resolve_queried_table(qualified_name)
+    }
+
+    /// The overlay that a statement reads where it names `table_name` of
+    /// `namespace` (see [`crate::OpenOptions::table_overlay`]). None when
+    /// the statement is a statement of the engine, which reads and writes
+    /// the stored table, or when the name is not that of a stored table with
+    /// an overlay.
+    pub(crate) fn table_overlay(
+        &self,
+        namespace: NamespaceRef,
+        table_name: &str,
+    ) -> Option<Arc<crate::vtab::VirtualTable>> {
+        if self.origin.is_engine()
+            || namespace.database_id != crate::MAIN_DB_ID
+            || !namespace.id.is_root()
+        {
+            return None;
+        }
+        let overlay = self
+            .catalog
+            .symbol_table
+            .table_overlays
+            .get(&*self.schema().ident_rules().key(table_name))?;
+        self.with_schema(namespace.database_id, |schema| {
+            schema.get_btree_table(namespace.id, table_name)
+        })?;
+        Some(overlay.clone())
     }
 
     pub(crate) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
@@ -879,11 +923,13 @@ impl<'a> Resolver<'a> {
 /// planner leaves the nested query.
 pub(crate) struct NestedQueryGuard<'r> {
     depth: &'r Cell<usize>,
+    required_permissions: &'r RequiredPermissions,
 }
 
 impl Drop for NestedQueryGuard<'_> {
     fn drop(&mut self) {
         self.depth.set(self.depth.get() - 1);
+        self.required_permissions.leave_query();
     }
 }
 
@@ -1046,7 +1092,10 @@ pub struct HashCtx {
 /// generation process.
 pub struct TranslateCtx<'a> {
     // A typical query plan is a nested loop. Each loop has its own LoopLabels (see the definition of LoopLabels for more details)
-    pub labels_main_loop: Vec<LoopLabels>,
+    // The lists with an entry for each table of the loop keep one entry
+    // inline, because most statements read one table: then these lists
+    // allocate nothing.
+    pub(super) labels_main_loop: SmallVec<[LoopLabels; 1]>,
     // label for the instruction that jumps to the next phase of the query after the main loop
     // we don't know ahead of time what that is (GROUP BY, ORDER BY, etc.)
     pub label_main_loop_end: Option<BranchOffset>,
@@ -1068,19 +1117,20 @@ pub struct TranslateCtx<'a> {
     pub reg_offset: Option<usize>,
     // The register holding the limit+offset value, if any.
     pub reg_limit_offset_sum: Option<usize>,
-    // metadata for the group by operator
-    pub meta_group_by: Option<GroupByMetadata>,
+    // metadata for the group by operator. It is boxed because most queries
+    // have no GROUP BY, and inline it makes each context 168 bytes larger.
+    pub(super) meta_group_by: Option<Box<GroupByMetadata>>,
     // metadata for the order by operator
     pub meta_sort: Option<SortMetadata>,
     /// Match state for each JOIN that keeps unmatched left rows.
     ///
     /// Left-row and right-row match state are separate because a FULL JOIN needs both.
     /// This matches SQLite's `WhereLevel.iLeftJoin` and `WhereLevel.pRJ` fields.
-    pub meta_left_joins: Vec<Option<LeftJoinMetadata>>,
+    pub(super) meta_left_joins: SmallVec<[Option<LeftJoinMetadata>; 1]>,
     /// Match state for each JOIN that keeps unmatched right rows.
-    pub meta_right_joins: Vec<Option<RightJoinMetadata>>,
+    pub(super) meta_right_joins: SmallVec<[Option<RightJoinMetadata>; 1]>,
     /// mapping between table loop index and associated metadata (for semi/anti joins)
-    pub meta_semi_anti_joins: Vec<Option<SemiAntiJoinMetadata>>,
+    pub(super) meta_semi_anti_joins: SmallVec<[Option<SemiAntiJoinMetadata>; 1]>,
     pub resolver: Resolver<'a>,
     /// Hash table contexts for hash joins, keyed by build table index.
     pub hash_table_contexts: HashMap<usize, HashCtx>,
@@ -1111,7 +1161,7 @@ pub struct TranslateCtx<'a> {
     /// and each `TranslateCtx` that a statement makes would hold its 392 bytes.
     pub meta_window: Option<Box<WindowMetadata<'a>>>,
     /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
-    pub meta_in_seeks: Vec<Option<InSeekMetadata>>,
+    pub(super) meta_in_seeks: SmallVec<[Option<InSeekMetadata>; 1]>,
     pub unsafe_testing: bool,
 }
 
@@ -1155,6 +1205,22 @@ impl<'a> TranslateCtx<'a> {
             meta_in_seeks: (0..table_count).map(|_| None).collect(),
             unsafe_testing,
         }
+    }
+
+    /// Makes a context in a [Box].
+    ///
+    /// The emitter makes a context for each level of nested queries, and its
+    /// functions are on the stack one time for each level. This function is not
+    /// inlined, so that the large context is made in this frame, and not in the
+    /// frame of the caller.
+    #[inline(never)]
+    pub fn new_boxed(
+        program: &mut ProgramBuilder,
+        resolver: Resolver<'a>,
+        table_count: usize,
+        unsafe_testing: bool,
+    ) -> Box<Self> {
+        Box::new(Self::new(program, resolver, table_count, unsafe_testing))
     }
 }
 
@@ -1204,10 +1270,13 @@ pub fn emit_program(
     program: &mut ProgramBuilder,
     plan: Plan,
 ) -> Result<()> {
+    // This function is on the recursive path of nested programs (see
+    // translate_inner), so the arms give the plans to the emitters in their
+    // boxes.
     match plan {
-        Plan::Select(plan) => emit_program_for_select(program, resolver, *plan),
-        Plan::Delete(plan) => emit_program_for_delete(connection, resolver, program, *plan),
-        Plan::Update(plan) => emit_program_for_update(connection, resolver, program, *plan),
+        Plan::Select(plan) => emit_boxed_select(program, resolver, plan),
+        Plan::Delete(plan) => emit_program_for_delete(connection, resolver, program, plan),
+        Plan::Update(plan) => emit_program_for_update(connection, resolver, program, plan),
         mut plan @ Plan::CompoundSelect { .. } => {
             emit_program_for_compound_select(program, resolver, &mut plan).map(|_| ())
         }
@@ -1218,9 +1287,21 @@ pub fn emit_program(
     }
 }
 
+/// Emits a SELECT plan for [emit_program]. The plan leaves its [Box] here. This
+/// function is not inlined, so that the plan is in the stack frame of this
+/// function, and not in the frame of [emit_program].
+#[inline(never)]
+fn emit_boxed_select(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    plan: Box<super::plan::SelectPlan>,
+) -> Result<()> {
+    emit_program_for_select(program, resolver, *plan)
+}
+
 /// Returns the single-column schema used by rowid-only hash build inputs.
 fn build_rowid_column() -> Column {
-    Column::new_default_integer(Some("build_rowid".to_string()), "INTEGER".to_string(), None)
+    Column::new_default_integer("build_rowid".to_string(), "INTEGER".to_string(), None)
 }
 
 pub fn prepare_cdc_if_necessary(
@@ -1253,6 +1334,13 @@ pub fn prepare_cdc_if_necessary(
     let Some(cdc_btree) = turso_cdc_table.btree() else {
         crate::bail_parse_error!("no such table: {}", cdc_table);
     };
+    // A change to a table of an attached database writes its CDC row to the
+    // main database too, so the statement needs a write transaction there. A
+    // change to a table of the main database has recorded that write already,
+    // and a COMMIT record joins the open transaction.
+    if database_id != crate::MAIN_DB_ID {
+        program.begin_write_operation()?;
+    }
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(cdc_btree.clone()));
     program.emit_insn(Insn::OpenWrite {
         cursor_id,
@@ -1262,6 +1350,11 @@ pub fn prepare_cdc_if_necessary(
     Ok(Some((cursor_id, cdc_btree)))
 }
 
+/// Builds the after image of a written row for the CDC table, and returns its
+/// register, or `None` when the CDC mode does not capture after images.
+/// `record_reg` holds the record that was written to the table. That record
+/// has NULL in the rowid alias column, so the after image is a new record with
+/// the rowid copied into that column.
 pub fn emit_cdc_patch_record(
     program: &mut ProgramBuilder,
     table: &Table,
@@ -1269,34 +1362,22 @@ pub fn emit_cdc_patch_record(
     record_reg: usize,
     rowid_reg: usize,
     layout: &ColumnLayout,
-) -> usize {
-    let columns = table.columns();
-    let rowid_alias_position = columns.iter().position(|x| x.is_rowid_alias());
-    if let Some(rowid_alias_position) = rowid_alias_position {
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::Copy {
-            src_reg: rowid_reg,
-            dst_reg: layout.to_register(columns_reg, rowid_alias_position),
-            extra_amount: 0,
-        });
-        let storable_count = columns.iter().filter(|c| !c.is_virtual_generated()).count();
-        let affinity_str = columns
-            .iter()
-            .filter(|col| !col.is_virtual_generated())
-            .map(|col| col.affinity().aff_mask())
-            .collect::<String>();
-
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(columns_reg),
-            count: to_u32(storable_count),
-            dest_reg: to_u32(record_reg),
-            index_name: None,
-            affinity_str: Some(affinity_str),
-        });
-        record_reg
-    } else {
-        record_reg
+) -> Option<usize> {
+    if !program.capture_data_changes_info().has_after() {
+        return None;
     }
+    let columns = table.columns();
+    let Some(rowid_alias_position) = columns.iter().position(|x| x.is_rowid_alias()) else {
+        return Some(record_reg);
+    };
+    let record_reg = program.alloc_register();
+    program.emit_insn(Insn::Copy {
+        src_reg: rowid_reg,
+        dst_reg: layout.to_register(columns_reg, rowid_alias_position),
+        extra_amount: 0,
+    });
+    emit_make_record(program, columns, columns_reg, record_reg);
+    Some(record_reg)
 }
 
 pub(super) fn emit_make_record<'a>(
@@ -1325,13 +1406,19 @@ pub(super) fn emit_make_record<'a>(
     });
 }
 
+/// Reads the row at `rowid_reg` from `table_cursor_id` into a record for the
+/// before image of the CDC table, and returns its register, or `None` when the
+/// CDC mode does not capture before images.
 pub fn emit_cdc_full_record(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     columns: &[Column],
     table_cursor_id: usize,
     rowid_reg: usize,
-) -> Result<usize> {
+) -> Result<Option<usize>> {
+    if !program.capture_data_changes_info().has_before() {
+        return Ok(None);
+    }
     let storable_count = columns.iter().filter(|c| !c.is_virtual_generated()).count();
     let columns_reg = program.alloc_registers(storable_count + 1);
     let mut slot = 0;
@@ -1356,23 +1443,10 @@ pub fn emit_cdc_full_record(
         }
         slot += 1;
     }
-    let affinity_str = columns
-        .iter()
-        .filter(|col| !col.is_virtual_generated())
-        .map(|col| col.affinity().aff_mask())
-        .collect::<String>();
-
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(columns_reg + 1),
-        count: to_u32(storable_count),
-        dest_reg: to_u32(columns_reg),
-        index_name: None,
-        affinity_str: Some(affinity_str),
-    });
-    Ok(columns_reg)
+    emit_make_record(program, columns, columns_reg + 1, columns_reg);
+    Ok(Some(columns_reg))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Allocate the rowid for a CDC row into `dest_reg`. The CDC table's `change_id`
 /// column is `INTEGER PRIMARY KEY`, so the rowid IS the change id.
 ///
@@ -1428,7 +1502,36 @@ fn emit_cdc_change_id(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Writes the CDC row of a deleted row. The row must still be in the table at
+/// `table_cursor_id`, because the before image is read from it.
+pub fn emit_cdc_delete(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    cdc_cursor_id: usize,
+    columns: &[Column],
+    table_cursor_id: usize,
+    rowid_reg: usize,
+    table_name: &str,
+) -> Result<()> {
+    let before_record_reg =
+        emit_cdc_full_record(program, resolver, columns, table_cursor_id, rowid_reg)?;
+    emit_cdc_insns(
+        program,
+        resolver,
+        OperationMode::DELETE,
+        cdc_cursor_id,
+        rowid_reg,
+        before_record_reg,
+        None,
+        None,
+        table_name,
+    )
+}
+
+/// Writes one CDC row. Each CDC version has its own columns:
+/// - v1: (change_id, change_time, change_type, table_name, id, before, after, updates)
+/// - v2: (change_id, change_time, change_txn_id, change_type, table_name, id, before, after, updates)
+#[expect(clippy::too_many_arguments)]
 pub fn emit_cdc_insns(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1440,159 +1543,29 @@ pub fn emit_cdc_insns(
     updates_record_reg: Option<usize>,
     table_name: &str,
 ) -> Result<()> {
-    let cdc_info = program.capture_data_changes_info().as_ref();
-    match cdc_info.map(|info| info.cdc_version()) {
-        Some(crate::CdcVersion::V2) => emit_cdc_insns_v2(
-            program,
-            resolver,
-            operation_mode,
-            cdc_cursor_id,
-            rowid_reg,
-            before_record_reg,
-            after_record_reg,
-            updates_record_reg,
-            table_name,
-        ),
-        Some(crate::CdcVersion::V1) => emit_cdc_insns_v1(
-            program,
-            operation_mode,
-            cdc_cursor_id,
-            rowid_reg,
-            before_record_reg,
-            after_record_reg,
-            updates_record_reg,
-            table_name,
-        ),
-        None => Err(crate::LimboError::InternalError(
-            "cdc info not set".to_string(),
-        )),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_cdc_insns_v1(
-    program: &mut ProgramBuilder,
-    operation_mode: OperationMode,
-    cdc_cursor_id: usize,
-    rowid_reg: usize,
-    before_record_reg: Option<usize>,
-    after_record_reg: Option<usize>,
-    updates_record_reg: Option<usize>,
-    table_name: &str,
-) -> Result<()> {
-    // v1: (change_id, change_time, change_type, table_name, id, before, after, updates)
-    let turso_cdc_registers = program.alloc_registers(8);
-    program.emit_insn(Insn::Null {
-        dest: turso_cdc_registers,
-        dest_end: None,
-    });
-    program.mark_last_insn_constant();
-
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
+    turso_assert!(
+        !matches!(operation_mode, OperationMode::INSERT) || before_record_reg.is_none(),
+        "a CDC INSERT record has no before image"
+    );
+    turso_assert!(
+        !matches!(operation_mode, OperationMode::DELETE) || after_record_reg.is_none(),
+        "a CDC DELETE record has no after image"
+    );
+    let has_txn_id = match program
+        .capture_data_changes_info()
+        .as_ref()
+        .map(|info| info.cdc_version())
+    {
+        Some(crate::CdcVersion::V1) => false,
+        Some(crate::CdcVersion::V2) => true,
+        None => {
+            return Err(crate::LimboError::InternalError(
+                "cdc info not set".to_string(),
+            ))
+        }
     };
-
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: 0,
-        dest: turso_cdc_registers + 1,
-        func: unixepoch_fn_ctx,
-    });
-
-    let change_type = match operation_mode {
-        OperationMode::INSERT => 1,
-        OperationMode::UPDATE { .. } | OperationMode::SELECT => 0,
-        OperationMode::DELETE => -1,
-    };
-    program.emit_int(change_type, turso_cdc_registers + 2);
-    program.mark_last_insn_constant();
-
-    program.emit_string8(table_name.to_string(), turso_cdc_registers + 3);
-    program.mark_last_insn_constant();
-
-    program.emit_insn(Insn::Copy {
-        src_reg: rowid_reg,
-        dst_reg: turso_cdc_registers + 4,
-        extra_amount: 0,
-    });
-
-    if let Some(before_record_reg) = before_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: before_record_reg,
-            dst_reg: turso_cdc_registers + 5,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 5, None);
-        program.mark_last_insn_constant();
-    }
-
-    if let Some(after_record_reg) = after_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: after_record_reg,
-            dst_reg: turso_cdc_registers + 6,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 6, None);
-        program.mark_last_insn_constant();
-    }
-
-    if let Some(updates_record_reg) = updates_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: updates_record_reg,
-            dst_reg: turso_cdc_registers + 7,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 7, None);
-        program.mark_last_insn_constant();
-    }
-
-    let rowid_reg = program.alloc_register();
-    program.emit_insn(Insn::NewRowid {
-        cursor: cdc_cursor_id,
-        rowid_reg,
-        prev_largest_reg: 0, // todo(sivukhin): properly set value here from sqlite_sequence table when AUTOINCREMENT will be properly implemented in Turso
-    });
-
-    let record_reg = program.alloc_register();
-    program.emit_insn(Insn::MakeRecord {
-        start_reg: to_u32(turso_cdc_registers),
-        count: to_u32(8),
-        dest_reg: to_u32(record_reg),
-        index_name: None,
-        affinity_str: None,
-    });
-
-    program.emit_insn(Insn::Insert {
-        cursor: cdc_cursor_id,
-        key_reg: rowid_reg,
-        record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_statement_change_count(),
-        table_name: "".to_string(),
-    });
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_cdc_insns_v2(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    operation_mode: OperationMode,
-    cdc_cursor_id: usize,
-    rowid_reg: usize,
-    before_record_reg: Option<usize>,
-    after_record_reg: Option<usize>,
-    updates_record_reg: Option<usize>,
-    table_name: &str,
-) -> Result<()> {
-    // v2: (change_id, change_time, change_txn_id, change_type, table_name, id, before, after, updates)
-    let turso_cdc_registers = program.alloc_registers(9);
+    let column_count = if has_txn_id { 9 } else { 8 };
+    let turso_cdc_registers = program.alloc_registers(column_count);
     program.emit_insn(Insn::Null {
         dest: turso_cdc_registers,
         dest_end: None,
@@ -1600,15 +1573,12 @@ fn emit_cdc_insns_v2(
     program.mark_last_insn_constant();
 
     // change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let unixepoch_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::UnixEpoch), 0);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: turso_cdc_registers + 1,
+        dest: crate::vdbe::insn::to_u32(turso_cdc_registers + 1),
         func: unixepoch_fn_ctx,
     });
 
@@ -1616,19 +1586,21 @@ fn emit_cdc_insns_v2(
     // First allocate the change id (the CDC rowid), then pass it to conn_txn_id
     // for get-or-set. In MVCC mode this draws from the CDC AUTOINCREMENT sequence
     // (see `emit_cdc_change_id`); in WAL mode it is a plain NewRowid.
-    let candidate_reg = program.alloc_register();
-    emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
-    program.emit_insn(Insn::Function {
-        constant_mask: 0,
-        start_reg: candidate_reg,
-        dest: turso_cdc_registers + 2,
-        func: conn_txn_id_fn_ctx,
-    });
+    let mut change_id_reg = None;
+    if has_txn_id {
+        let candidate_reg = program.alloc_register();
+        emit_cdc_change_id(program, resolver, cdc_cursor_id, candidate_reg)?;
+        let conn_txn_id_fn_ctx =
+            crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
+        program.emit_insn(Insn::Function {
+            constant_mask: 0,
+            start_reg: crate::vdbe::insn::to_u32(candidate_reg),
+            dest: crate::vdbe::insn::to_u32(turso_cdc_registers + 2),
+            func: conn_txn_id_fn_ctx,
+        });
+        change_id_reg = Some(candidate_reg);
+    }
+    let change_type_reg = turso_cdc_registers + if has_txn_id { 3 } else { 2 };
 
     // change_type
     let change_type = match operation_mode {
@@ -1636,60 +1608,57 @@ fn emit_cdc_insns_v2(
         OperationMode::UPDATE { .. } | OperationMode::SELECT => 0,
         OperationMode::DELETE => -1,
     };
-    program.emit_int(change_type, turso_cdc_registers + 3);
+    program.emit_int(change_type, change_type_reg);
     program.mark_last_insn_constant();
 
     // table_name
-    program.emit_string8(table_name.to_string(), turso_cdc_registers + 4);
+    program.emit_string8(table_name.to_string(), change_type_reg + 1);
     program.mark_last_insn_constant();
 
     // id
     program.emit_insn(Insn::Copy {
         src_reg: rowid_reg,
-        dst_reg: turso_cdc_registers + 5,
+        dst_reg: change_type_reg + 2,
         extra_amount: 0,
     });
 
-    // before
-    if let Some(before_record_reg) = before_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: before_record_reg,
-            dst_reg: turso_cdc_registers + 6,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 6, None);
-        program.mark_last_insn_constant();
+    // before, after, updates
+    for (i, src_reg) in [before_record_reg, after_record_reg, updates_record_reg]
+        .into_iter()
+        .enumerate()
+    {
+        let dst_reg = change_type_reg + 3 + i;
+        if let Some(src_reg) = src_reg {
+            program.emit_insn(Insn::Copy {
+                src_reg,
+                dst_reg,
+                extra_amount: 0,
+            });
+        } else {
+            program.emit_null(dst_reg, None);
+            program.mark_last_insn_constant();
+        }
     }
 
-    // after
-    if let Some(after_record_reg) = after_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: after_record_reg,
-            dst_reg: turso_cdc_registers + 7,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 7, None);
-        program.mark_last_insn_constant();
-    }
-
-    // updates
-    if let Some(updates_record_reg) = updates_record_reg {
-        program.emit_insn(Insn::Copy {
-            src_reg: updates_record_reg,
-            dst_reg: turso_cdc_registers + 8,
-            extra_amount: 0,
-        });
-    } else {
-        program.emit_null(turso_cdc_registers + 8, None);
-        program.mark_last_insn_constant();
-    }
+    // v1 has no change_txn_id column, so it allocates the change id last, with
+    // NewRowid in WAL and MVCC mode alike.
+    let change_id_reg = match change_id_reg {
+        Some(change_id_reg) => change_id_reg,
+        None => {
+            let rowid_reg = program.alloc_register();
+            program.emit_insn(Insn::NewRowid {
+                cursor: cdc_cursor_id,
+                rowid_reg,
+                prev_largest_reg: 0, // todo(sivukhin): properly set value here from sqlite_sequence table when AUTOINCREMENT will be properly implemented in Turso
+            });
+            rowid_reg
+        }
+    };
 
     let record_reg = program.alloc_register();
     program.emit_insn(Insn::MakeRecord {
         start_reg: to_u32(turso_cdc_registers),
-        count: to_u32(9),
+        count: to_u32(column_count),
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
@@ -1697,11 +1666,9 @@ fn emit_cdc_insns_v2(
 
     program.emit_insn(Insn::Insert {
         cursor: cdc_cursor_id,
-        key_reg: candidate_reg,
+        key_reg: change_id_reg,
         record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_statement_change_count(),
+        flag: InsertFlags::new().skip_statement_change_count(),
         table_name: "".to_string(),
     });
     Ok(())
@@ -1724,15 +1691,12 @@ pub fn emit_cdc_commit_insns(
     program.mark_last_insn_constant();
 
     // reg+1: change_time = unixepoch()
-    let unixepoch_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::UnixEpoch),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let unixepoch_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::UnixEpoch), 0);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: regs + 1,
+        dest: crate::vdbe::insn::to_u32(regs + 1),
         func: unixepoch_fn_ctx,
     });
 
@@ -1740,15 +1704,12 @@ pub fn emit_cdc_commit_insns(
     // Pass -1 as candidate: if a txn_id exists, return it; if not, -1 is stored (and will be reset).
     let minus_one_reg = program.alloc_register();
     program.emit_int(-1, minus_one_reg);
-    let conn_txn_id_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-        arg_count: 1,
-        collation: CollationSeq::BINARY,
-    };
+    let conn_txn_id_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::ConnTxnId), 1);
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: regs + 2,
+        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        dest: crate::vdbe::insn::to_u32(regs + 2),
         func: conn_txn_id_fn_ctx,
     });
 
@@ -1782,9 +1743,7 @@ pub fn emit_cdc_commit_insns(
         cursor: cdc_cursor_id,
         key_reg: rowid_reg,
         record_reg,
-        flag: InsertFlags::new()
-            .skip_last_rowid()
-            .skip_statement_change_count(),
+        flag: InsertFlags::new().skip_statement_change_count(),
         table_name: "".to_string(),
     });
     Ok(())
@@ -1811,16 +1770,13 @@ pub fn emit_cdc_autocommit_commit(
     }
 
     // Check if we're in autocommit mode; if so, emit a COMMIT record.
-    let is_autocommit_fn_ctx = crate::function::FuncCtx {
-        func: Func::Scalar(crate::function::ScalarFunc::IsAutocommit),
-        arg_count: 0,
-        collation: CollationSeq::BINARY,
-    };
+    let is_autocommit_fn_ctx =
+        crate::function::FuncCtx::new(Func::Scalar(crate::function::ScalarFunc::IsAutocommit), 0);
     let autocommit_reg = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
         start_reg: 0,
-        dest: autocommit_reg,
+        dest: crate::vdbe::insn::to_u32(autocommit_reg),
         func: is_autocommit_fn_ctx,
     });
 
@@ -1842,13 +1798,12 @@ pub fn emit_cdc_autocommit_commit(
             let txn_id_reg = program.alloc_register();
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: minus_one_reg,
-                dest: txn_id_reg,
-                func: crate::function::FuncCtx {
-                    func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-                    arg_count: 1,
-                    collation: CollationSeq::BINARY,
-                },
+                start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+                dest: crate::vdbe::insn::to_u32(txn_id_reg),
+                func: crate::function::FuncCtx::new(
+                    Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+                    1,
+                ),
             });
             program.emit_insn(Insn::Eq {
                 lhs: txn_id_reg,
@@ -1897,13 +1852,12 @@ pub fn emit_cdc_explicit_commit_insns(
     let txn_id_reg = program.alloc_register();
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: minus_one_reg,
-        dest: txn_id_reg,
-        func: crate::function::FuncCtx {
-            func: Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        start_reg: crate::vdbe::insn::to_u32(minus_one_reg),
+        dest: crate::vdbe::insn::to_u32(txn_id_reg),
+        func: crate::function::FuncCtx::new(
+            Func::Scalar(crate::function::ScalarFunc::ConnTxnId),
+            1,
+        ),
     });
 
     // Skip the whole record (including the CDC OpenWrite) when no change was captured.
@@ -1935,6 +1889,36 @@ pub fn emit_cdc_explicit_commit_insns(
     program.preassign_label_to_next_insn(skip_label);
     Ok(())
 }
+
+/// Emits a jump to `target_pc` when the text in `name_reg` is `spelling`.
+/// Emits nothing when `spelling` is the same as `other_spelling`, which the
+/// caller compares.
+///
+/// A row of `sqlite_sequence` or `sqlite_stat1` names a table or an index
+/// in one of two spellings: the name as the CREATE statement wrote it, which
+/// SQLite and Turso write, or the normalized name, which older Turso
+/// versions wrote. A row with a third spelling names no object, as in SQLite.
+pub(crate) fn emit_jump_if_other_spelling(
+    program: &mut ProgramBuilder,
+    name_reg: usize,
+    spelling: &str,
+    other_spelling: &str,
+    target_pc: BranchOffset,
+) {
+    if spelling == other_spelling {
+        return;
+    }
+    let spelling_reg = program.emit_string8_new_reg(spelling.to_string());
+    program.mark_last_insn_constant();
+    program.emit_insn(Insn::Eq {
+        lhs: name_reg,
+        rhs: spelling_reg,
+        target_pc,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+}
+
 /// Initialize the limit/offset counters and registers.
 /// In case of compound SELECTs, the limit counter is initialized only once,
 /// hence [LimitCtx::initialize_counter] being false in those cases.
@@ -1954,45 +1938,7 @@ pub(crate) fn init_limit(
 
     if limit_ctx.initialize_counter {
         if let Some(expr) = limit {
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: limit_ctx.reg_limit,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: limit_ctx.reg_limit,
-                        });
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: limit_ctx.reg_limit,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    let r = limit_ctx.reg_limit;
-
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        r,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    program.emit_insn(Insn::MustBeInt {
-                        reg: r,
-                        target_pc: None,
-                    });
-                }
-            }
+            emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
         }
     }
 
@@ -2000,51 +1946,13 @@ pub(crate) fn init_limit(
         if let Some(expr) = offset {
             let offset_reg = program.alloc_register();
             t_ctx.reg_offset = Some(offset_reg);
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: offset_reg,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: offset_reg,
-                        });
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: offset_reg,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        offset_reg,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                }
-            }
-            program.add_comment(program.offset(), "OFFSET counter");
-            program.emit_insn(Insn::MustBeInt {
-                reg: offset_reg,
-                target_pc: None,
-            });
-
-            let combined_reg = program.alloc_register();
-            t_ctx.reg_limit_offset_sum = Some(combined_reg);
-            program.add_comment(program.offset(), "OFFSET + LIMIT");
-            program.emit_insn(Insn::OffsetLimit {
-                limit_reg: limit_ctx.reg_limit,
+            t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
+                program,
+                expr,
                 offset_reg,
-                combined_reg,
-            });
+                limit_ctx.reg_limit,
+                &t_ctx.resolver,
+            )?);
         }
     }
 
@@ -2058,6 +1966,122 @@ pub(crate) fn init_limit(
     Ok(())
 }
 
+/// Emits the bytecode that sets the LIMIT counter `reg_limit` to the value of
+/// `limit`. The bytecode evaluates the expression each time it runs, because
+/// the counter changes after the bytecode sets it.
+pub(crate) fn emit_limit_counter(
+    program: &mut ProgramBuilder,
+    limit: &Expr,
+    reg_limit: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    match limit {
+        Expr::Literal(Literal::Numeric(n))
+        | Expr::TypedConst {
+            value: Literal::Numeric(n),
+            ..
+        } => match parse_numeric_literal(n)? {
+            crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
+                program.add_comment(program.offset(), "LIMIT counter");
+                program.emit_insn(Insn::Integer {
+                    value,
+                    dest: reg_limit,
+                });
+            }
+            crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
+                program.emit_insn(Insn::Real {
+                    value: value.into(),
+                    dest: reg_limit,
+                });
+                program.add_comment(program.offset(), "LIMIT counter");
+                program.emit_insn(Insn::MustBeInt {
+                    reg: reg_limit,
+                    target_pc: None,
+                });
+            }
+            _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
+        },
+        _ => {
+            _ = translate_expr_no_constant_opt(
+                program,
+                None,
+                limit,
+                reg_limit,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+            program.emit_insn(Insn::MustBeInt {
+                reg: reg_limit,
+                target_pc: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Emits the bytecode that sets the OFFSET counter `reg_offset` to the value
+/// of `offset`, and a new register to the sum of the OFFSET and the LIMIT
+/// counter `reg_limit`. Returns the new register. The bytecode evaluates the
+/// expression each time it runs, because the counter changes after the
+/// bytecode sets it.
+pub(crate) fn emit_offset_counter(
+    program: &mut ProgramBuilder,
+    offset: &Expr,
+    reg_offset: usize,
+    reg_limit: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    match offset {
+        Expr::Literal(Literal::Numeric(n))
+        | Expr::TypedConst {
+            value: Literal::Numeric(n),
+            ..
+        } => match parse_numeric_literal(n)? {
+            crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
+                program.emit_insn(Insn::Integer {
+                    value,
+                    dest: reg_offset,
+                });
+            }
+            crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
+                program.emit_insn(Insn::Real {
+                    value: value.into(),
+                    dest: reg_offset,
+                });
+                program.emit_insn(Insn::MustBeInt {
+                    reg: reg_offset,
+                    target_pc: None,
+                });
+            }
+            _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
+        },
+        _ => {
+            _ = translate_expr_no_constant_opt(
+                program,
+                None,
+                offset,
+                reg_offset,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        }
+    }
+    program.add_comment(program.offset(), "OFFSET counter");
+    program.emit_insn(Insn::MustBeInt {
+        reg: reg_offset,
+        target_pc: None,
+    });
+
+    let combined_reg = program.alloc_register();
+    program.add_comment(program.offset(), "OFFSET + LIMIT");
+    program.emit_insn(Insn::OffsetLimit {
+        limit_reg: reg_limit,
+        offset_reg: reg_offset,
+        combined_reg,
+    });
+    Ok(combined_reg)
+}
+
 /// Emits `target_columns`, plus the columns needed by `target_columns`, into a
 /// DML row context. This takes into account stored columns, and any columns
 /// required by virtual columns in `target_columns`.
@@ -2065,6 +2089,22 @@ pub(crate) fn init_limit(
 /// Non-rowid target columns are allocated in target order, once per distinct column.
 /// Rowid-alias columns resolve to `rowid_reg`, so callers that need an unpacked contiguous key or record must
 /// materialize one from `DmlColumnContext::to_column_reg`.
+// DML code reads table columns only here or through emit_stored_column. A raw
+// read returns the stored bytes: it is wrong for a VIRTUAL generated column, and
+// it skips the ENCODE of a default for a row written before ADD COLUMN (PR 11087).
+#[turso_macros::funnel(
+    id = "table-column-read",
+    bans = ["Insn::Column { $$$ }", "$P.emit_column_or_rowid($$$)"],
+    scope = [
+        "core/translate/emitter/**/*.rs",
+        "core/translate/insert.rs",
+        "core/translate/update.rs",
+        "core/translate/delete.rs",
+        "core/translate/upsert.rs",
+        "core/translate/fkeys.rs",
+        "core/translate/alter.rs",
+    ],
+)]
 pub(crate) fn emit_columns_and_dependencies(
     program: &mut ProgramBuilder,
     table: &BTreeTable,
@@ -2138,7 +2178,8 @@ pub(crate) fn emit_columns_and_dependencies(
         };
         pairs.push((col, reg));
     }
-    let dml_ctx = DmlColumnContext::from_column_reg_mapping(pairs.into_iter(), DmlRowForm::Stored);
+    let dml_ctx =
+        DmlColumnContext::from_column_reg_mapping(pairs.into_iter(), None, DmlRowForm::Stored);
     if targets
         .iter()
         .all(|&idx| !table.columns()[idx].is_rowid_alias())
@@ -2162,25 +2203,20 @@ pub(crate) fn emit_columns_and_dependencies(
 
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
 /// Handling expression indexes and regular columns
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_index_column_value_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    table_references: &mut TableReferences,
+    table_references: &TableReferences,
     table_cursor_id: usize,
     table_internal_id: TableInternalId,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let mut expr = expr.clone();
-        bind_and_rewrite_expr(
-            &mut expr,
-            Some(table_references),
-            None,
-            resolver,
-            BindingBehavior::ResultColumnsNotAllowed,
-        )?;
-
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos) {
+        let expr = bound_to_table(expr, table_internal_id);
         let self_table_context = SelfTableContext::ForSelect {
             table_ref_id: table_internal_id,
             referenced_tables: table_references.clone(),
@@ -2220,30 +2256,31 @@ pub(crate) fn emit_index_column_value_old_image(
 }
 
 /// Emit code that evaluates a partial index's WHERE for the row under the table
-/// cursor, and return the register that holds the result. Return None for an
-/// index without a WHERE. The columns are read from the table cursor because it
-/// can be on a different row than a scan cursor, e.g. the row that REPLACE deletes.
+/// cursor, and return the register that holds 1 when the row is in the index,
+/// and 0 when the WHERE is false or NULL. Return None for an index without a
+/// WHERE. The columns are read from the table cursor because it can be on a
+/// different row than a scan cursor, e.g. the row that REPLACE deletes.
 pub(crate) fn emit_partial_index_where_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    table_references: &mut TableReferences,
+    table_references: &TableReferences,
     table_cursor_id: usize,
     table_internal_id: TableInternalId,
     index: &Index,
 ) -> Result<Option<usize>> {
-    let Some(where_clause) = index.bind_where_expr(Some(table_references), resolver)? else {
+    let Some(where_clause) = index.bound_where_clause() else {
         return Ok(None);
     };
+    let where_clause = bound_to_table(where_clause, table_internal_id);
     let result_reg = program.alloc_register();
     let table_cursor = [(CursorKey::table(table_internal_id), table_cursor_id)];
     program.with_cursor_overrides(&table_cursor, |program| {
-        translate_expr_no_constant_opt(
+        emit_schema_condition_flag(
             program,
-            Some(table_references),
+            table_references,
             &where_clause,
             result_reg,
             resolver,
-            NoConstantOptReason::RegisterReuse,
         )
     })?;
     Ok(Some(result_reg))
@@ -2271,37 +2308,27 @@ fn generated_column(
 /// Emit code to load the value of an IndexColumn from the NEW image of the row being updated.
 /// Handling expression indexes and regular columns. A virtual column is copied from its
 /// register, because UPDATE computes the virtual columns of the NEW image before the index keys.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_index_column_value_new_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     columns: &[Column],
     columns_start_reg: usize,
     rowid_reg: usize,
-    idx_col: &IndexColumn,
+    index: &Index,
+    pos: usize,
     dest_reg: usize,
     layout: &ColumnLayout,
     table: &Arc<BTreeTable>,
 ) -> Result<()> {
-    if let Some(expr) = idx_col.expression() {
-        let expr = expr.clone();
-        let column_regs: Vec<usize> = columns
-            .iter()
-            .enumerate()
-            .map(|(i, col)| {
-                if col.is_rowid_alias() {
-                    rowid_reg
-                } else {
-                    layout.to_register(columns_start_reg, i)
-                }
-            })
-            .collect();
+    let idx_col = &index.columns[pos];
+    if let Some(expr) = index.bound_key_expr(pos) {
         crate::translate::expr::emit_dml_expr_index_value(
             program,
             resolver,
             expr,
-            columns,
-            &column_regs,
+            layout.row_registers(columns, columns_start_reg, rowid_reg),
+            rowid_reg,
             table,
             dest_reg,
         )?;
@@ -2309,13 +2336,13 @@ fn emit_index_column_value_new_image(
         let col_in_table = columns
             .get(idx_col.pos_in_table)
             .expect("column index out of bounds");
-        let src_reg = if col_in_table.is_rowid_alias() {
-            rowid_reg
-        } else {
-            layout.to_register(columns_start_reg, idx_col.pos_in_table)
-        };
         program.emit_insn(Insn::Copy {
-            src_reg,
+            src_reg: layout.column_register(
+                columns_start_reg,
+                rowid_reg,
+                idx_col.pos_in_table,
+                col_in_table,
+            ),
             dst_reg: dest_reg,
             extra_amount: 0,
         });
@@ -2323,64 +2350,30 @@ fn emit_index_column_value_new_image(
     Ok(())
 }
 
-/// Emit bytecode for evaluating CHECK constraints.
+/// Emit bytecode for evaluating CHECK constraints, each with its expression
+/// bound to the first table of `referenced_tables`.
 /// Assumes the resolver cache is already populated with column-to-register mappings.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_check_constraint_bytecode(
     program: &mut ProgramBuilder,
-    check_constraints: &[CheckConstraint],
+    check_constraints: &[(&CheckConstraint, ast::Expr)],
     resolver: &mut Resolver,
     or_conflict: ResolveType,
     halt_on_error: Option<ResolveType>,
     skip_row_label: BranchOffset,
-    referenced_tables: Option<&TableReferences>,
+    referenced_tables: &TableReferences,
     table_name: &str,
     column_mappings: &[(&str, usize)],
 ) -> Result<()> {
-    for check_constraint in check_constraints {
-        let expr_result_reg = program.alloc_register();
-
-        let mut rewritten_expr = check_constraint.expr.clone();
-        if let Some(referenced_tables) = referenced_tables {
-            let mut binding_tables = referenced_tables.clone();
-            if let Some(joined_table) = binding_tables.joined_tables_mut().first_mut() {
-                // CHECK expressions come from schema SQL and may use the base table name
-                // even when the query references the table through an alias.
-                joined_table.identifier = table_name.to_string();
-                joined_table.has_alias = false;
-            }
-            bind_and_rewrite_expr(
-                &mut rewritten_expr,
-                Some(&mut binding_tables),
-                None,
-                resolver,
-                BindingBehavior::ResultColumnsNotAllowed,
-            )?;
-        }
-
-        translate_expr_no_constant_opt(
+    for (check_constraint, bound_expr) in check_constraints {
+        let constraint_passed_label = program.allocate_label();
+        translate_check_constraint_jumps(
             program,
             referenced_tables,
-            &rewritten_expr,
-            expr_result_reg,
+            bound_expr,
+            constraint_passed_label,
             resolver,
-            NoConstantOptReason::RegisterReuse,
         )?;
-
-        // CHECK constraint passes if the result is NULL or non-zero (truthy)
-        let constraint_passed_label = program.allocate_label();
-
-        // NULL means unknown, which passes CHECK constraints in SQLite
-        program.emit_insn(Insn::IsNull {
-            reg: expr_result_reg,
-            target_pc: constraint_passed_label,
-        });
-
-        program.emit_insn(Insn::If {
-            reg: expr_result_reg,
-            target_pc: constraint_passed_label,
-            jump_if_null: false,
-        });
 
         // SQLite reports a failed CHECK by its constraint name, or by the
         // expression's source text exactly as the user wrote it.
@@ -2411,15 +2404,8 @@ fn emit_check_constraint_bytecode(
                     col_regs,
                     col_names,
                 );
-                if let Some(table) = referenced_tables
-                    .and_then(|tables| tables.joined_tables().first())
-                    .and_then(|joined_table| joined_table.table.btree())
-                {
-                    // Turn off the column register cache, or a column named
-                    // `value` would replace the `value` that DECODE reads.
-                    resolver.expr_to_reg_cache_enabled = false;
-                    emit_constraint_values_decode(program, resolver, &table, &mut constraint_info)?;
-                    resolver.enable_expr_to_reg_cache();
+                if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
+                    emit_constraint_values_output(program, resolver, &table, &mut constraint_info)?;
                 }
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
@@ -2436,21 +2422,11 @@ fn emit_check_constraint_bytecode(
     Ok(())
 }
 
-/// Returns true if the CHECK constraint expression references any column whose
-/// normalized name is in `column_names`. This is used during UPDATE to skip
-/// CHECK constraints that only reference columns not in the SET clause, matching
-/// SQLite's optimization behavior.
-fn check_expr_references_columns(expr: &ast::Expr, column_names: &HashSet<String>) -> bool {
-    column_names
-        .iter()
-        .any(|name| check_expr_references_column(expr, name))
-}
-
 /// Emit CHECK constraint evaluation with resolver cache setup and teardown.
 /// `stored_columns` gives each column's register, holding the row's stored
 /// value, after ENCODE.
 /// `halt_on_error` is the resolve type carried by the Halt of a failed CHECK.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_check_constraints<'a>(
     program: &mut ProgramBuilder,
     check_constraints: &[CheckConstraint],
@@ -2462,140 +2438,78 @@ pub(crate) fn emit_check_constraints<'a>(
     or_conflict: ResolveType,
     halt_on_error: Option<ResolveType>,
     skip_row_label: BranchOffset,
-    referenced_tables: Option<&TableReferences>,
+    referenced_tables: &TableReferences,
 ) -> Result<()> {
     if connection.check_constraints_ignored() || check_constraints.is_empty() {
         return Ok(());
     }
+    let target = &referenced_tables.joined_tables()[0];
+    let mut bound_checks = Vec::with_capacity(check_constraints.len());
+    for check in check_constraints {
+        let expr = bound_to_table(check.bound_expr(), target.internal_id);
+        bound_checks.push((check, expr));
+    }
     with_columns_in_registers(
         program,
         resolver,
-        table,
         rowid_reg,
         stored_columns,
-        referenced_tables,
-        |col_name| {
-            let normalized_name = normalize_ident(col_name);
-            check_constraints
-                .iter()
-                .any(|check| check_expr_references_column(&check.expr, &normalized_name))
-        },
+        target,
         |program, resolver, stored_column_mappings| {
             emit_check_constraint_bytecode(
                 program,
-                check_constraints,
+                &bound_checks,
                 resolver,
                 or_conflict,
                 halt_on_error,
                 skip_row_label,
                 referenced_tables,
-                table.name.as_str(),
+                &table.name.key(),
                 stored_column_mappings,
             )
         },
     )
 }
 
-/// Runs `emit` with the resolver reading the columns of a row of `table`
-/// from registers instead of a cursor: the rowid from `rowid_reg`, and each
-/// column from the register `stored_columns` gives, which holds its stored
-/// value, after ENCODE. A custom-type column that `is_read` names is DECODEd
-/// into a new register first, so that expressions see the value a SELECT
-/// reads. `emit` gets each column's name and stored register.
-#[allow(clippy::too_many_arguments)]
+/// Runs `emit` with the resolver reading the columns of a row of a table,
+/// which `target` scans, from registers instead of a cursor: the rowid from
+/// `rowid_reg`, and each column from the register `stored_columns` gives,
+/// which holds its stored value, after ENCODE. `stored_columns` gives every
+/// column of the table, in order. `emit` gets each column's name and stored
+/// register.
 pub(crate) fn with_columns_in_registers<'a>(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
-    table: &BTreeTable,
     rowid_reg: usize,
     stored_columns: impl Iterator<Item = (&'a Column, usize)>,
-    referenced_tables: Option<&TableReferences>,
-    is_read: impl Fn(&str) -> bool,
+    target: &JoinedTable,
     emit: impl FnOnce(&mut ProgramBuilder, &mut Resolver, &[(&'a str, usize)]) -> Result<()>,
 ) -> Result<()> {
-    let table_name = table.name.as_str();
     let mut stored_column_mappings = Vec::new();
-    // An expression sees the values a SELECT reads, so it reads a custom-type
-    // column after DECODE, as `ceil(n)` on a numeric must compute from 4.50,
-    // not from the stored blob. Only the columns it reads are decoded.
     let mut column_mappings = Vec::new();
-    for (column, stored_reg) in stored_columns {
-        let Some(col_name) = column.name.as_deref() else {
-            continue;
-        };
-        stored_column_mappings.push((col_name, stored_reg));
-        let register =
-            if resolver.schema().column_has_decode(column, table.is_strict) && is_read(col_name) {
-                let decoded_reg = program.alloc_register();
-                emit_user_facing_column_value(
-                    program,
-                    stored_reg,
-                    decoded_reg,
-                    column,
-                    table.is_strict,
-                    resolver,
-                )?;
-                decoded_reg
-            } else {
-                stored_reg
-            };
-        column_mappings.push((col_name, register));
+    for (idx, (column, stored_reg)) in stored_columns.enumerate() {
+        turso_assert!(column.name == target.columns()[idx].name);
+        stored_column_mappings.push((column.name.as_str(), stored_reg));
+        column_mappings.push((idx, column.is_rowid_alias(), stored_reg));
     }
     let initial_cache_size = resolver.expr_to_reg_cache.len();
-    let joined_table = referenced_tables.and_then(|tables| tables.joined_tables().first());
-
-    // Map rowid aliases to the actual rowid register.
-    // We cache both unqualified (Expr::Id) and qualified (Expr::Qualified) forms
-    // so that CHECK expressions like `CHECK(rowid > 0)` and `CHECK(t.rowid > 0)` both resolve.
-    for rowid_name in ROWID_STRS {
-        let rowid_expr = ast::Expr::Id(ast::Name::exact(rowid_name.to_string()));
-        resolver.cache_expr_reg(Cow::Owned(rowid_expr), rowid_reg, false);
-        let qualified_expr = ast::Expr::Qualified(
-            ast::Name::exact(table_name.to_string()),
-            ast::Name::exact(rowid_name.to_string()),
-        );
-        resolver.cache_expr_reg(Cow::Owned(qualified_expr), rowid_reg, false);
-    }
-
-    // Map each column to its register (both unqualified and qualified forms).
-    for (col_name, register) in column_mappings.iter().copied() {
-        let column_expr = ast::Expr::Id(ast::Name::exact(col_name.to_string()));
-        resolver.cache_expr_reg(Cow::Owned(column_expr), register, false);
-        let qualified_expr = ast::Expr::Qualified(
-            ast::Name::exact(table_name.to_string()),
-            ast::Name::exact(col_name.to_string()),
-        );
-        resolver.cache_expr_reg(Cow::Owned(qualified_expr), register, false);
-    }
-
-    if let Some(joined_table) = joined_table {
+    resolver.cache_expr_reg(
+        Cow::Owned(ast::Expr::RowId {
+            database: None,
+            table: target.internal_id,
+        }),
+        rowid_reg,
+    );
+    for (column, is_rowid_alias, register) in column_mappings {
         resolver.cache_expr_reg(
-            Cow::Owned(ast::Expr::RowId {
+            Cow::Owned(ast::Expr::Column {
                 database: None,
-                table: joined_table.internal_id,
+                table: target.internal_id,
+                column,
+                is_rowid_alias,
             }),
-            rowid_reg,
-            false,
+            register,
         );
-
-        for (col_name, register) in column_mappings.iter().copied() {
-            if let Some((idx, col)) = joined_table.columns().iter().enumerate().find(|(_, c)| {
-                c.name
-                    .as_ref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(col_name))
-            }) {
-                resolver.cache_expr_reg(
-                    Cow::Owned(ast::Expr::Column {
-                        database: None,
-                        table: joined_table.internal_id,
-                        column: idx,
-                        is_rowid_alias: col.is_rowid_alias(),
-                    }),
-                    register,
-                    false,
-                );
-            }
-        }
     }
 
     resolver.enable_expr_to_reg_cache();

@@ -235,7 +235,7 @@ impl EmitGroupBy {
             return_reg: reg_subrtn_acc_clear_return_offset,
         });
 
-        t_ctx.meta_group_by = Some(GroupByMetadata {
+        t_ctx.meta_group_by = Some(Box::new(GroupByMetadata {
             row_source,
             labels: GroupByLabels {
                 label_subrtn_acc_output,
@@ -257,7 +257,7 @@ impl EmitGroupBy {
                 reg_subrtn_acc_clear_return_offset,
                 reg_group_by_source_cols_start,
             },
-        });
+        }));
         Ok(())
     }
 }
@@ -367,7 +367,12 @@ fn collect_agg_leaf_columns(aggregates: &[Aggregate], plan: &SelectPlan) -> Resu
                 }
                 Ok(WalkControl::SkipChildren)
             }
-            ast::Expr::SubqueryResult { subquery_id, .. } => {
+            ast::Expr::SubqueryResult {
+                subquery_id,
+                lhs: _lhs,
+                not_in: _not_in,
+                query_type: _query_type,
+            } => {
                 let is_correlated = plan
                     .non_from_clause_subqueries
                     .iter()
@@ -503,7 +508,10 @@ fn collect_result_columns<'a>(
             // However, if the subquery is of the form: 'aggregate_result IN (SELECT...)', we need to skip it because the aggregation
             // is done later.
             ast::Expr::SubqueryResult {
-                subquery_id, lhs, ..
+                subquery_id,
+                lhs,
+                not_in: _not_in,
+                query_type: _query_type,
             } => {
                 // The subquery's value does not exist yet when the row is saved,
                 // but the left side of an IN still needs its columns saved.
@@ -556,7 +564,15 @@ fn can_return_json_subtype(expr: &ast::Expr) -> bool {
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         can_return_subtype |= match expr {
             #[cfg(feature = "json")]
-            ast::Expr::FunctionCall { name, args, .. } => matches!(
+            ast::Expr::FunctionCall {
+                name,
+                args,
+                distinctness: _distinctness,
+                order_by: _order_by,
+                within_group: _within_group,
+                filter_over: _filter_over,
+                schema_expr: _schema_expr,
+            } => matches!(
                 crate::function::Func::resolve_function(name.as_str(), args.len()),
                 Ok(Some(crate::function::Func::Json(_)))
             ),
@@ -686,7 +702,7 @@ pub fn group_by_process_single_group(
         ..
     } = t_ctx
         .meta_group_by
-        .as_ref()
+        .as_deref()
         .expect("group by metadata not found");
     program.preassign_label_to_next_insn(labels.label_sort_loop_start);
     let groups_start_reg = match &row_source {
@@ -800,11 +816,9 @@ pub fn group_by_process_single_group(
             let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
             let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
             for (i, leaf_expr) in t_ctx.agg_leaf_columns.drain(..).enumerate() {
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(leaf_expr),
-                    leaf_regs + i,
-                    false,
-                );
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Owned(leaf_expr), leaf_regs + i);
             }
             t_ctx.resolver.enable_expr_to_reg_cache();
 
@@ -949,11 +963,9 @@ pub fn group_by_process_single_group(
             {
                 if *expr_appears_in_result_columns {
                     program.emit_column_or_rowid(*pseudo_cursor, sorter_column_index, next_reg);
-                    t_ctx.resolver.cache_expr_reg(
-                        std::borrow::Cow::Borrowed(expr),
-                        next_reg,
-                        false,
-                    );
+                    t_ctx
+                        .resolver
+                        .cache_expr_reg(std::borrow::Cow::Borrowed(expr), next_reg);
                     next_reg += 1;
                 }
             }
@@ -978,7 +990,7 @@ pub fn group_by_process_single_group(
                 )?;
                 t_ctx
                     .resolver
-                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg, false);
+                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg);
             }
         }
     }
@@ -1007,7 +1019,7 @@ pub fn group_by_agg_phase(
 ) -> Result<()> {
     let GroupByMetadata {
         labels, row_source, ..
-    } = t_ctx.meta_group_by.as_mut().unwrap();
+    } = t_ctx.meta_group_by.as_deref_mut().unwrap();
     let group_by = plan.group_by.as_ref().unwrap();
 
     let label_sort_loop_start = labels.label_sort_loop_start;
@@ -1044,7 +1056,7 @@ pub fn group_by_emit_row_phase<'a>(
         labels, registers, ..
     } = t_ctx
         .meta_group_by
-        .as_ref()
+        .as_deref()
         .expect("group by metadata not found");
     program.add_comment(program.offset(), "emit row for final group");
     program.emit_insn(Insn::Gosub {
@@ -1089,7 +1101,13 @@ pub fn group_by_emit_row_phase<'a>(
 
     // Resolve the label for the start of the group by output row subroutine
     program.preassign_label_to_next_insn(labels.label_agg_final);
-    // Finalize aggregate values for output
+    // Finalize aggregate values for output. An entry of the register cache is
+    // large, and the first push to a Vec makes room for 4 entries, so make
+    // room for the aggregates first.
+    t_ctx
+        .resolver
+        .expr_to_reg_cache
+        .reserve_exact(plan.aggregates.len());
     for (i, agg) in plan.aggregates.iter().enumerate() {
         let agg_start_reg = t_ctx
             .reg_agg_start
@@ -1102,10 +1120,9 @@ pub fn group_by_emit_row_phase<'a>(
             agg_result_reg,
             &t_ctx.resolver,
         )?;
-        t_ctx.resolver.cache_expr_reg(
+        t_ctx.resolver.cache_aggregate_reg(
             std::borrow::Cow::Owned(agg.original_expr.clone()),
             agg_result_reg,
-            false,
         );
     }
 
@@ -1115,7 +1132,7 @@ pub fn group_by_emit_row_phase<'a>(
     // Constants hoisted to the init section would cause the IfPos jump
     // (targeting label_agg_final) to land in the init block, which ends
     // with Goto back to the start of the program, creating an infinite loop.
-    let span_idx = program.constant_spans_next_idx();
+    let span_idx = program.constants_in_place_start();
 
     if let Some(having) = &group_by.having {
         emit_non_from_clause_subqueries_for_phase(

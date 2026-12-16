@@ -572,3 +572,68 @@ expect {
     0|0|0
     0
 }
+
+# The DELETE target is not a row in registers, so an aggregate over it in a
+# subquery is a misuse, as in SQLite.
+@cross-check-integrity
+test delete-subquery-aggregate-of-target-row-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    DELETE FROM t WHERE a = (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test delete-subquery-from-aggregate-of-target-row-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x, y);
+    INSERT INTO u VALUES (1, 5), (2, 6);
+    DELETE FROM t WHERE a = (SELECT sum(t.a) FROM u);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test delete-aggregate-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    DELETE FROM t WHERE count(*) > 0;
+}
+expect error {
+    misuse of aggregate function count()
+}
+
+# An alias hides the name of the DELETE target, as in SQLite: `t.a` names no
+# column, also in a subquery.
+@cross-check-integrity
+test delete-alias-hides-table-name-in-where {
+    CREATE TABLE t(a, b);
+    DELETE FROM t AS x WHERE t.a = 1;
+}
+expect error {
+    no such column: t.a
+}
+
+@cross-check-integrity
+test delete-alias-hides-table-name-in-correlated-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    DELETE FROM t AS x WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.a);
+}
+expect error {
+    no such column: t.a
+}
+
+@cross-check-integrity
+test delete-alias-hides-table-name-in-in-subquery {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(a, c);
+    DELETE FROM t AS x WHERE x.a IN (SELECT a FROM u WHERE u.a = t.a);
+}
+expect error {
+    no such column: t.a
+}

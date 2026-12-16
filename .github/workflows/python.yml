@@ -173,7 +173,24 @@ jobs:
       - uses: useblacksmith/setup-python@v6
         with:
           python-version: '3.10'
+      # In the manylinux container, maturin-action downloads maturin from
+      # GitHub with `curl -L <url> | tar -xz`, with no retry. When GitHub
+      # returns an error page instead of the archive, tar fails, so a failed
+      # build is tried once more below.
       - name: Build wheels
+        id: build_wheels
+        continue-on-error: true
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: ${{ env.working-directory }}
+          target: ${{ matrix.target }}
+          args: --profile ${{ env.WHEEL_PROFILE }} --out dist
+          manylinux: auto
+      - name: Wait before retrying the wheel build
+        if: steps.build_wheels.outcome == 'failure'
+        run: sleep 60
+      - name: Build wheels (retry)
+        if: steps.build_wheels.outcome == 'failure'
         uses: PyO3/maturin-action@v1
         with:
           working-directory: ${{ env.working-directory }}

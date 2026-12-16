@@ -1,11 +1,17 @@
-use crate::alloc::{vec, Arc, TursoIteratorExt, Vec};
+use crate::alloc::{vec, Arc, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt, Vec};
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, FkCheckItem, FkCheckParent, Index, Schema, Table};
+use crate::schema::{
+    BTreeTable, FkCheckItem, FkCheckParent, ForeignKeyColumn, Index, Schema, Table,
+};
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
-    copy_context_columns_with_affinity, open_read_index, open_read_table,
+    build_index_affinity_string, emit_child_key_in_parent_form, emit_child_value_in_parent_form,
+    open_read_index, open_read_table,
 };
-use crate::vdbe::{builder::ProgramBuilder, insn::Insn};
+use crate::vdbe::{
+    builder::{DmlColumnContext, ProgramBuilder},
+    insn::Insn,
+};
 use crate::{LimboError, Result};
 
 struct ChildToCheck {
@@ -26,7 +32,26 @@ pub fn translate_foreign_key_check(
     })?;
 
     for child in &children {
-        emit_check_of_child(program, resolver, database_id, child)?;
+        let result_base = program.alloc_registers(4);
+        emit_check_of_child(
+            program,
+            resolver,
+            database_id,
+            &child.table,
+            &child.items,
+            |program, item, _, rowid_reg| {
+                program.emit_string8(child.table.name.as_str().to_string(), result_base);
+                program.emit_insn(Insn::Copy {
+                    src_reg: rowid_reg,
+                    dst_reg: result_base + 1,
+                    extra_amount: 0,
+                });
+                program.emit_string8(item.parent_table.clone(), result_base + 2);
+                program.emit_int(item.fkid as i64, result_base + 3);
+                program.emit_result_row(result_base, 4);
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }
@@ -84,42 +109,64 @@ fn child_to_check(
     Ok(Some(ChildToCheck { table, items }))
 }
 
-enum OpenParent {
+enum OpenParent<'a> {
     Missing,
     Rowid {
         cursor_id: usize,
+        columns: &'a [ForeignKeyColumn],
     },
     Index {
         cursor_id: usize,
-        parent_tbl: Arc<BTreeTable>,
-        index: Arc<Index>,
+        parent_tbl: &'a Arc<BTreeTable>,
+        index: &'a Arc<Index>,
+        columns: &'a [ForeignKeyColumn],
     },
 }
 
-fn emit_check_of_child(
+/// Emits a loop over the rows of `table`. For each row and each foreign key of
+/// `items` that the row breaks, the loop runs the bytecode of `on_violation`. A
+/// row breaks a foreign key when its key has no NULL and no parent row has that
+/// key. `on_violation` gets the foreign key, the registers of the columns of
+/// the row and the register of its rowid.
+pub(crate) fn emit_check_of_child(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
-    child: &ChildToCheck,
+    table: &Arc<BTreeTable>,
+    items: &[FkCheckItem],
+    mut on_violation: impl FnMut(
+        &mut ProgramBuilder,
+        &FkCheckItem,
+        &DmlColumnContext,
+        usize,
+    ) -> Result<()>,
 ) -> Result<()> {
-    let child_cursor_id = open_read_table(program, &child.table, database_id);
-    let parents: Vec<OpenParent> = child
-        .items
-        .iter()
-        .map(|item| match &item.parent {
-            FkCheckParent::Missing => OpenParent::Missing,
-            FkCheckParent::Rowid { parent_tbl } => OpenParent::Rowid {
-                cursor_id: open_read_table(program, parent_tbl, database_id),
-            },
-            FkCheckParent::Index { parent_tbl, index } => OpenParent::Index {
-                cursor_id: open_read_index(program, index, database_id),
-                parent_tbl: parent_tbl.clone(),
-                index: index.clone(),
-            },
-        })
-        .try_collect()?;
+    let child_cursor_id = open_read_table(program, table, database_id);
+    let mut parents: Vec<OpenParent> = Vec::try_with_capacity_ext(items.len())?;
 
-    let result_base = program.alloc_registers(4);
+    for item in items {
+        parents.try_push(match &item.parent {
+            FkCheckParent::Missing => OpenParent::Missing,
+            FkCheckParent::Rowid {
+                parent_tbl,
+                columns,
+            } => OpenParent::Rowid {
+                cursor_id: open_read_table(program, parent_tbl, database_id),
+                columns,
+            },
+            FkCheckParent::Index {
+                parent_tbl,
+                index,
+                columns,
+            } => OpenParent::Index {
+                cursor_id: open_read_index(program, index, database_id),
+                parent_tbl,
+                index,
+                columns,
+            },
+        })?;
+    }
+
     let rowid_reg = program.alloc_register();
     let loop_end = program.allocate_label();
     let loop_start = program.allocate_label();
@@ -133,20 +180,17 @@ fn emit_check_of_child(
         cursor_id: child_cursor_id,
         dest: rowid_reg,
     });
-    let key_columns = child
-        .items
-        .iter()
-        .flat_map(|item| item.child_pos.iter().copied());
+    let key_columns = items.iter().flat_map(|item| item.child_pos.iter().copied());
     let columns = emit_columns_and_dependencies(
         program,
-        &child.table,
+        table,
         child_cursor_id,
         rowid_reg,
         key_columns,
         resolver,
     )?;
 
-    for (item, parent) in child.items.iter().zip(&parents) {
+    for (item, parent) in items.iter().zip(&parents) {
         let next_fk = program.allocate_label();
         for &pos in item.child_pos.iter() {
             program.emit_insn(Insn::IsNull {
@@ -157,11 +201,22 @@ fn emit_check_of_child(
 
         match parent {
             OpenParent::Missing => {}
-            OpenParent::Rowid { cursor_id } => {
+            OpenParent::Rowid {
+                cursor_id,
+                columns: fk_columns,
+            } => {
                 let violation = program.allocate_label();
+                let child_value = emit_child_value_in_parent_form(
+                    program,
+                    resolver,
+                    table,
+                    &fk_columns[0],
+                    columns.to_column_reg(item.child_pos[0]),
+                    violation,
+                )?;
                 let key_reg = program.alloc_register();
                 program.emit_insn(Insn::Copy {
-                    src_reg: columns.to_column_reg(item.child_pos[0]),
+                    src_reg: child_value,
                     dst_reg: key_reg,
                     extra_amount: 0,
                 });
@@ -181,33 +236,45 @@ fn emit_check_of_child(
                 cursor_id,
                 parent_tbl,
                 index,
+                columns: fk_columns,
             } => {
+                // The key in adjacent registers, in the stored form of the
+                // parent columns, with the affinities of the parent index.
+                let violation = program.allocate_label();
                 let key_len = item.child_pos.len();
-                let key_start = copy_context_columns_with_affinity(
-                    program,
-                    &columns,
-                    &item.child_pos,
-                    index,
-                    parent_tbl,
-                );
+                let key_start = program.alloc_registers(key_len);
+
+                for (i, &pos) in item.child_pos.iter().enumerate() {
+                    program.emit_insn(Insn::Copy {
+                        src_reg: columns.to_column_reg(pos),
+                        dst_reg: key_start + i,
+                        extra_amount: 0,
+                    });
+                }
+
+                emit_child_key_in_parent_form(
+                    program, resolver, table, fk_columns, key_start, violation,
+                )?;
+
+                if let Some(count) = std::num::NonZeroUsize::new(key_len) {
+                    program.emit_insn(Insn::Affinity {
+                        start_reg: key_start,
+                        count,
+                        affinities: build_index_affinity_string(index, parent_tbl),
+                    });
+                }
+
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,
                     target_pc: next_fk,
                     record_reg: key_start,
                     num_regs: key_len,
                 });
+                program.preassign_label_to_next_insn(violation);
             }
         }
 
-        program.emit_string8(child.table.name.clone(), result_base);
-        program.emit_insn(Insn::Copy {
-            src_reg: rowid_reg,
-            dst_reg: result_base + 1,
-            extra_amount: 0,
-        });
-        program.emit_string8(item.parent_table.clone(), result_base + 2);
-        program.emit_int(item.fkid as i64, result_base + 3);
-        program.emit_result_row(result_base, 4);
+        on_violation(program, item, &columns, rowid_reg)?;
         program.preassign_label_to_next_insn(next_fk);
     }
 
@@ -225,7 +292,7 @@ fn emit_check_of_child(
     for parent in &parents {
         match parent {
             OpenParent::Missing => {}
-            OpenParent::Rowid { cursor_id } | OpenParent::Index { cursor_id, .. } => {
+            OpenParent::Rowid { cursor_id, .. } | OpenParent::Index { cursor_id, .. } => {
                 program.emit_insn(Insn::Close {
                     cursor_id: *cursor_id,
                 });

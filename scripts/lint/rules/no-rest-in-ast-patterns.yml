@@ -1,0 +1,45 @@
+# Bans `..` and `field: _` in patterns on ast::Expr / ast::Stmt variants.
+# A new field on the variant must break the build, not be skipped silently.
+# Only a match that also has a `_` arm is flagged: that match skips a new variant
+# or field without a compile error.
+# Alternatives of an or-pattern (`A { x, .. } | B { y, .. }`) are skipped: Rust needs the
+# same bindings in all alternatives, so they cannot list every field.
+id: no-rest-in-ast-patterns
+language: rust
+severity: error
+message: "List every field of this ast::Expr/ast::Stmt variant; do not use rest or wildcard field patterns."
+files:
+  - core/translate/**
+rule:
+  all:
+    - not:
+        inside:
+          kind: or_pattern
+    - inside:
+        kind: match_expression
+        stopBy: end
+        has:
+          field: body
+          has:
+            kind: match_arm
+            has:
+              field: pattern
+              regex: "^_$"
+    - any:
+        - all:
+            - kind: struct_pattern
+            - has:
+                kind: remaining_field_pattern
+            - has:
+                field: type
+                matches: ast-variant-type
+        - all:
+            - kind: field_pattern
+            - has:
+                field: pattern
+                regex: "^_$"
+            - inside:
+                kind: struct_pattern
+                has:
+                  field: type
+                  matches: ast-variant-type

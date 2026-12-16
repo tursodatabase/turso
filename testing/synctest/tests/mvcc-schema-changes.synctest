@@ -1,0 +1,873 @@
+# Schema changes on an MVCC server. A client pulls them from the logical log. After each
+# pull, the client must have the schema and the rows of the server.
+
+# The server drops an indexed generated column and its index in one transaction.
+test drop-indexed-generated-column-and-its-index-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE core (id TEXT PRIMARY KEY, sort TEXT, search TEXT AS (CAST (sort AS TEXT)));
+    server exec CREATE INDEX idx ON core (search);
+    server exec INSERT INTO core (id, sort) VALUES ('a', 'Hello');
+    a init
+    server exec BEGIN;
+    server exec DROP INDEX idx;
+    server exec ALTER TABLE core DROP COLUMN search;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|sqlite_autoindex_core_1|core|
+        table|core|core|CREATE TABLE core (id TEXT PRIMARY KEY, sort TEXT)
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|sqlite_autoindex_core_1|core|
+        table|core|core|CREATE TABLE core (id TEXT PRIMARY KEY, sort TEXT)
+    }
+    a exec SELECT * FROM "core" ORDER BY 1;
+    expect {
+        a|Hello
+    }
+    server exec SELECT * FROM "core" ORDER BY 1;
+    expect {
+        a|Hello
+    }
+}
+
+# The server drops an indexed generated column and its index, and adds them again with a new
+# expression, in one transaction.
+test redefine-indexed-generated-column-and-its-index-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE core (id TEXT PRIMARY KEY, sort TEXT, search TEXT AS (CAST (sort AS TEXT)));
+    server exec CREATE INDEX idx ON core (search);
+    server exec INSERT INTO core (id, sort) VALUES ('a', 'Hello');
+    a init
+    server exec BEGIN;
+    server exec DROP INDEX idx;
+    server exec ALTER TABLE core DROP COLUMN search;
+    server exec ALTER TABLE core ADD COLUMN search TEXT AS (UPPER (sort));
+    server exec CREATE INDEX idx ON core (search);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|idx|core|CREATE INDEX idx ON core (search)
+        index|sqlite_autoindex_core_1|core|
+        table|core|core|CREATE TABLE core (id TEXT PRIMARY KEY, sort TEXT, search TEXT AS (UPPER (sort)))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|idx|core|CREATE INDEX idx ON core (search)
+        index|sqlite_autoindex_core_1|core|
+        table|core|core|CREATE TABLE core (id TEXT PRIMARY KEY, sort TEXT, search TEXT AS (UPPER (sort)))
+    }
+    a exec SELECT * FROM "core" ORDER BY 1;
+    expect {
+        a|Hello|HELLO
+    }
+    server exec SELECT * FROM "core" ORDER BY 1;
+    expect {
+        a|Hello|HELLO
+    }
+}
+
+# The server renames a column that an index and a trigger use.
+test rename-column-used-by-index-and-trigger {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (x, y);
+    server exec CREATE INDEX t_x ON t (x);
+    server exec CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN SELECT new.x; END;
+    server exec INSERT INTO t VALUES (1, 2);
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t RENAME COLUMN x TO z;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_x|t|CREATE INDEX t_x ON t (z)
+        table|t|t|CREATE TABLE t (z, y)
+        trigger|t_ins|t|CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN SELECT new.z; END
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_x|t|CREATE INDEX t_x ON t (z)
+        table|t|t|CREATE TABLE t (z, y)
+        trigger|t_ins|t|CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN SELECT new.z; END
+    }
+    a exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|2
+    }
+    server exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|2
+    }
+}
+
+# The server creates a table with a TEXT primary key and inserts a row in one transaction.
+test create-table-with-primary-key {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE kept (x);
+    a init
+    server exec BEGIN;
+    server exec CREATE TABLE created (id TEXT PRIMARY KEY, y);
+    server exec INSERT INTO created VALUES ('a', 1);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|sqlite_autoindex_created_1|created|
+        table|created|created|CREATE TABLE created (id TEXT PRIMARY KEY, y)
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|sqlite_autoindex_created_1|created|
+        table|created|created|CREATE TABLE created (id TEXT PRIMARY KEY, y)
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    a exec SELECT * FROM "created" ORDER BY 1;
+    expect {
+        a|1
+    }
+    server exec SELECT * FROM "created" ORDER BY 1;
+    expect {
+        a|1
+    }
+    a exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+    }
+    server exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+    }
+}
+
+# The server drops a table with a TEXT primary key.
+test drop-table-with-primary-key {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE kept (x);
+    server exec CREATE TABLE dropped (id TEXT PRIMARY KEY, y);
+    server exec INSERT INTO dropped VALUES ('a', 1);
+    a init
+    server exec BEGIN;
+    server exec DROP TABLE dropped;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    a exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+    }
+    server exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+    }
+}
+
+# The server renames a table that has an index.
+@skip "fails on main: the client keeps table t after the rename, https://github.com/tursodatabase/turso/issues/9529"
+test rename-indexed-table {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (x, y);
+    server exec CREATE INDEX t_x ON t (x);
+    server exec INSERT INTO t VALUES (1, 2);
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t RENAME TO u;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_x|u|CREATE INDEX t_x ON u (x)
+        table|u|u|CREATE TABLE u (x, y)
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_x|u|CREATE INDEX t_x ON u (x)
+        table|u|u|CREATE TABLE u (x, y)
+    }
+    a exec SELECT * FROM "u" ORDER BY 1;
+    expect {
+        1|2
+    }
+    server exec SELECT * FROM "u" ORDER BY 1;
+    expect {
+        1|2
+    }
+}
+
+# The server drops its newest table and creates an index in one transaction.
+test drop-newest-table-and-create-index-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE kept (x);
+    server exec CREATE TABLE dropped (y);
+    server exec INSERT INTO kept VALUES (1);
+    a init
+    server exec BEGIN;
+    server exec DROP TABLE dropped;
+    server exec CREATE INDEX kept_x ON kept (x);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|kept_x|kept|CREATE INDEX kept_x ON kept (x)
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|kept_x|kept|CREATE INDEX kept_x ON kept (x)
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    a exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+        1
+    }
+    server exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+        1
+    }
+}
+
+# The server drops its newest index and creates a table in one transaction.
+test drop-newest-index-and-create-table-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE kept (x);
+    server exec CREATE INDEX dropped ON kept (x);
+    server exec INSERT INTO kept VALUES (1);
+    a init
+    server exec BEGIN;
+    server exec DROP INDEX dropped;
+    server exec CREATE TABLE created (y);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|created|created|CREATE TABLE created (y)
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|created|created|CREATE TABLE created (y)
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    a exec SELECT * FROM "created" ORDER BY 1;
+    expect {
+    }
+    server exec SELECT * FROM "created" ORDER BY 1;
+    expect {
+    }
+    a exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+        1
+    }
+    server exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+        1
+    }
+}
+
+# The server drops its newest table and creates another table in one transaction.
+test drop-newest-table-and-create-another-table-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE kept (x);
+    server exec CREATE TABLE dropped (y);
+    server exec INSERT INTO dropped VALUES (1);
+    a init
+    server exec BEGIN;
+    server exec DROP TABLE dropped;
+    server exec CREATE TABLE created (z);
+    server exec INSERT INTO created VALUES (2);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|created|created|CREATE TABLE created (z)
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|created|created|CREATE TABLE created (z)
+        table|kept|kept|CREATE TABLE kept (x)
+    }
+    a exec SELECT * FROM "created" ORDER BY 1;
+    expect {
+        2
+    }
+    server exec SELECT * FROM "created" ORDER BY 1;
+    expect {
+        2
+    }
+    a exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+    }
+    server exec SELECT * FROM "kept" ORDER BY 1;
+    expect {
+    }
+}
+
+# The server drops two generated columns around a regular column and adds them again at the
+# end. The client must not take the last generated column as renamed to the first one. The
+# second insert shows that the client has the column order of the server.
+test redefine-generated-columns-around-regular-column-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (lower(a)), x TEXT, u TEXT AS (k || '!'));
+    server exec INSERT INTO t (id, a, x) VALUES (1, 'Aa', 'x1');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN u;
+    server exec ALTER TABLE t DROP COLUMN k;
+    server exec ALTER TABLE t ADD COLUMN k TEXT AS (upper(a));
+    server exec ALTER TABLE t ADD COLUMN u TEXT AS (k || '!');
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, x TEXT, k TEXT AS (upper (a)), u TEXT AS (k || '!'))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, x TEXT, k TEXT AS (upper (a)), u TEXT AS (k || '!'))
+    }
+    a exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Aa|x1|AA|AA!
+    }
+    server exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Aa|x1|AA|AA!
+    }
+    server exec BEGIN;
+    server exec INSERT INTO t (id, a, x) VALUES (2, 'Bb', 'x2');
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, x TEXT, k TEXT AS (upper (a)), u TEXT AS (k || '!'))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, x TEXT, k TEXT AS (upper (a)), u TEXT AS (k || '!'))
+    }
+    a exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Aa|x1|AA|AA!
+        2|Bb|x2|BB|BB!
+    }
+    server exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Aa|x1|AA|AA!
+        2|Bb|x2|BB|BB!
+    }
+}
+
+# The server changes a generated column that an indexed generated column uses. The client
+# must drop the user before the column, and add it again.
+test redefine-generated-column-and-its-indexed-user-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (lower(a)), u TEXT AS (k || '!'));
+    server exec CREATE INDEX t_u ON t (u);
+    server exec INSERT INTO t (id, a) VALUES (1, 'Aa');
+    a init
+    server exec BEGIN;
+    server exec DROP INDEX t_u;
+    server exec ALTER TABLE t DROP COLUMN u;
+    server exec ALTER TABLE t DROP COLUMN k;
+    server exec ALTER TABLE t ADD COLUMN k TEXT AS (upper(a));
+    server exec ALTER TABLE t ADD COLUMN u TEXT AS (k || '!');
+    server exec CREATE INDEX t_u ON t (u);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_u|t|CREATE INDEX t_u ON t (u)
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (upper (a)), u TEXT AS (k || '!'))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_u|t|CREATE INDEX t_u ON t (u)
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (upper (a)), u TEXT AS (k || '!'))
+    }
+    a exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Aa|AA|AA!
+    }
+    server exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Aa|AA|AA!
+    }
+    server exec BEGIN;
+    server exec INSERT INTO t (id, a) VALUES (2, 'Bb');
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_u|t|CREATE INDEX t_u ON t (u)
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (upper (a)), u TEXT AS (k || '!'))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_u|t|CREATE INDEX t_u ON t (u)
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (upper (a)), u TEXT AS (k || '!'))
+    }
+    a exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Aa|AA|AA!
+        2|Bb|BB|BB!
+    }
+    server exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Aa|AA|AA!
+        2|Bb|BB|BB!
+    }
+}
+
+# The server drops a column and its generated helper, and gives the indexed generated column
+# that used the helper a new expression. The client must drop that column before the helper.
+test drop-column-and-its-helper-and-redefine-their-indexed-user-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, k TEXT AS (lower(a)), b TEXT, l TEXT AS (lower(b)), u TEXT AS (k || '!'));
+    server exec CREATE INDEX t_u ON t (u);
+    server exec INSERT INTO t (id, a, b) VALUES (1, 'Aa', 'Bb');
+    a init
+    server exec BEGIN;
+    server exec DROP INDEX t_u;
+    server exec ALTER TABLE t DROP COLUMN u;
+    server exec ALTER TABLE t DROP COLUMN k;
+    server exec ALTER TABLE t DROP COLUMN a;
+    server exec ALTER TABLE t ADD COLUMN u TEXT AS (l || '!');
+    server exec CREATE INDEX t_u ON t (u);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_u|t|CREATE INDEX t_u ON t (u)
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT, l TEXT AS (lower (b)), u TEXT AS (l || '!'))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_u|t|CREATE INDEX t_u ON t (u)
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT, l TEXT AS (lower (b)), u TEXT AS (l || '!'))
+    }
+    a exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Bb|bb|bb!
+    }
+    server exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Bb|bb|bb!
+    }
+    server exec BEGIN;
+    server exec INSERT INTO t (id, b) VALUES (2, 'Cc');
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_u|t|CREATE INDEX t_u ON t (u)
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT, l TEXT AS (lower (b)), u TEXT AS (l || '!'))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|t_u|t|CREATE INDEX t_u ON t (u)
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT, l TEXT AS (lower (b)), u TEXT AS (l || '!'))
+    }
+    a exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Bb|bb|bb!
+        2|Cc|cc|cc!
+    }
+    server exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|Bb|bb|bb!
+        2|Cc|cc|cc!
+    }
+}
+
+# The server drops columns, renames `house` to `patronus` and adds `motto` again. The client
+# runs the rename first, so it must read its columns again before it drops `motto`.
+test rename-column-and-redefine-generated-column-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE "muggles-in-london" (id TEXT PRIMARY KEY, house TEXT, wand TEXT, wand_key TEXT AS (lower(wand)), motto TEXT AS (wand || '!'));
+    server exec INSERT INTO "muggles-in-london" (id, house, wand) VALUES ('a', 'Gryffindor', 'Holly');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE "muggles-in-london" DROP COLUMN motto;
+    server exec ALTER TABLE "muggles-in-london" DROP COLUMN wand_key;
+    server exec ALTER TABLE "muggles-in-london" DROP COLUMN wand;
+    server exec ALTER TABLE "muggles-in-london" RENAME COLUMN house TO patronus;
+    server exec ALTER TABLE "muggles-in-london" ADD COLUMN motto TEXT AS (patronus || '!');
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|sqlite_autoindex_muggles-in-london_1|muggles-in-london|
+        table|muggles-in-london|muggles-in-london|CREATE TABLE "muggles-in-london" (id TEXT PRIMARY KEY, patronus TEXT, motto TEXT AS (patronus || '!'))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|sqlite_autoindex_muggles-in-london_1|muggles-in-london|
+        table|muggles-in-london|muggles-in-london|CREATE TABLE "muggles-in-london" (id TEXT PRIMARY KEY, patronus TEXT, motto TEXT AS (patronus || '!'))
+    }
+    a exec SELECT * FROM "muggles-in-london" ORDER BY 1;
+    expect {
+        a|Gryffindor|Gryffindor!
+    }
+    server exec SELECT * FROM "muggles-in-london" ORDER BY 1;
+    expect {
+        a|Gryffindor|Gryffindor!
+    }
+    server exec BEGIN;
+    server exec INSERT INTO "muggles-in-london" (id, patronus) VALUES ('b', 'Stag');
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|sqlite_autoindex_muggles-in-london_1|muggles-in-london|
+        table|muggles-in-london|muggles-in-london|CREATE TABLE "muggles-in-london" (id TEXT PRIMARY KEY, patronus TEXT, motto TEXT AS (patronus || '!'))
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        index|sqlite_autoindex_muggles-in-london_1|muggles-in-london|
+        table|muggles-in-london|muggles-in-london|CREATE TABLE "muggles-in-london" (id TEXT PRIMARY KEY, patronus TEXT, motto TEXT AS (patronus || '!'))
+    }
+    a exec SELECT * FROM "muggles-in-london" ORDER BY 1;
+    expect {
+        a|Gryffindor|Gryffindor!
+        b|Stag|Stag!
+    }
+    server exec SELECT * FROM "muggles-in-london" ORDER BY 1;
+    expect {
+        a|Gryffindor|Gryffindor!
+        b|Stag|Stag!
+    }
+}
+
+# The server renames a column and gives its old name to a generated column. The client must
+# rename both columns and not drop the generated column.
+test rename-generated-column-to-name-of-renamed-column {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id INTEGER PRIMARY KEY, x INT, l INT AS (id * 2), m INT);
+    server exec INSERT INTO t (id, x, m) VALUES (1, 10, 20);
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t RENAME COLUMN x TO y;
+    server exec ALTER TABLE t RENAME COLUMN l TO x;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, y INT, x INT AS (id * 2), m INT)
+    }
+    server exec SELECT type, name, tbl_name, sql FROM sqlite_schema
+        WHERE tbl_name NOT GLOB 'sqlite_*'
+        AND tbl_name NOT GLOB '__turso_internal_*'
+        AND tbl_name NOT IN ('turso_sync_last_change_id', 'turso_cdc', 'turso_cdc_version')
+        ORDER BY type, name;
+    expect {
+        table|t|t|CREATE TABLE t (id INTEGER PRIMARY KEY, y INT, x INT AS (id * 2), m INT)
+    }
+    a exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|10|2|20
+    }
+    server exec SELECT * FROM "t" ORDER BY 1;
+    expect {
+        1|10|2|20
+    }
+}
+
+# The server drops the generated column at the end of the table, adds a regular column and
+# adds the generated column again, in one transaction. The client must not take its
+# generated column as renamed to the new regular column. The insert shows that the client
+# writes the new column.
+test add-regular-column-before-re-added-generated-column-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, s TEXT AS (a));
+    server exec INSERT INTO t (id, a) VALUES (1, 'Aa');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN s;
+    server exec ALTER TABLE t ADD COLUMN b TEXT;
+    server exec ALTER TABLE t ADD COLUMN s TEXT AS (a || b);
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, s TEXT AS (a || b))
+    }
+    server exec INSERT INTO t (id, a, b) VALUES (2, 'Bb', 'b2');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT * FROM t ORDER BY 1;
+    expect {
+        1|Aa||
+        2|Bb|b2|Bbb2
+    }
+}
+
+# The server drops the generated column at the end of the table and adds a regular column, in
+# one transaction. The client must not take its generated column as renamed to the new regular
+# column. The insert shows that the client writes the new column.
+test add-regular-column-after-dropped-generated-column-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id TEXT PRIMARY KEY, title TEXT, search TEXT AS (title));
+    server exec INSERT INTO t (id, title) VALUES ('n0', 'hi');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN search;
+    server exec ALTER TABLE t ADD COLUMN body TEXT;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id TEXT PRIMARY KEY, title TEXT, body TEXT)
+    }
+    server exec INSERT INTO t (id, title, body) VALUES ('n1', 'hello', 'world');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT * FROM t ORDER BY 1;
+    expect {
+        n0|hi|
+        n1|hello|world
+    }
+}
+
+# The server drops a generated column in the middle of the table and renames the regular column
+# after it, in one transaction. The client must not take its generated column as renamed to the
+# regular column. The insert shows that the client writes the renamed column.
+test drop-middle-generated-column-and-rename-next-column-in-one-transaction {
+    server exec PRAGMA journal_mode = 'mvcc';
+    server exec CREATE TABLE t (id INTEGER PRIMARY KEY, g INT AS (id * 2), b TEXT);
+    server exec INSERT INTO t (id, b) VALUES (1, 'one');
+    a init
+    server exec BEGIN;
+    server exec ALTER TABLE t DROP COLUMN g;
+    server exec ALTER TABLE t RENAME COLUMN b TO c;
+    server exec COMMIT;
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT sql FROM sqlite_schema WHERE name = 't';
+    expect {
+        CREATE TABLE t (id INTEGER PRIMARY KEY, c TEXT)
+    }
+    server exec INSERT INTO t (id, c) VALUES (2, 'two');
+    a pull
+    expect {
+        true
+    }
+    a exec SELECT * FROM t ORDER BY 1;
+    expect {
+        1|one
+        2|two
+    }
+}

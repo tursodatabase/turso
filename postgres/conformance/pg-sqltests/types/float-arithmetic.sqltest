@@ -1,0 +1,267 @@
+# Arithmetic on float4 and float8. An operator on two values of float types
+# runs the function of its pg_operator row, so the result has the type of the
+# row, and a NaN, an infinity and a zero with a sign are kept. When the
+# operands have other types, such as a float4 and an integer, PostgreSQL picks
+# the row that the operands cast to implicitly and prefers float8, so a float4
+# with anything but a float4 gives a float8. to_json shows the type of a
+# result, because it writes the digits of the type.
+# gaps/float-functions.sqltest has what still differs.
+
+@database :memory:
+
+test float8-nan-plus-number-is-nan {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES ('NaN');
+    SELECT x + 1 FROM t;
+}
+expect {
+    NaN
+}
+
+test float8-infinity-times-zero-is-nan {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES ('Infinity');
+    SELECT x * 0 FROM t;
+}
+expect {
+    NaN
+}
+
+test float8-division-by-nan-is-nan {
+    CREATE TABLE t (x float8, y float8);
+    INSERT INTO t VALUES (0, 'NaN');
+    SELECT x / y FROM t;
+}
+expect {
+    NaN
+}
+
+# 0.1 times 9007199254740992 is halfway between 900719925474099.2 and
+# 900719925474099.3, and PostgreSQL writes the first.
+test float8-product-writes-the-digits-that-postgresql-writes {
+    CREATE TABLE t (x float8, y float8);
+    INSERT INTO t VALUES (0.1, 9007199254740993);
+    SELECT x * y FROM t;
+}
+expect {
+    900719925474099.2
+}
+
+test float-division-by-zero-fails {
+    SELECT 1::float8 / 0::float8;
+}
+@sqlstate 22012
+expect error {}
+
+test float4-addition-gives-float4-digits {
+    CREATE TABLE t (a float4, b float4);
+    INSERT INTO t VALUES (0.1, 0);
+    SELECT a + b FROM t;
+}
+expect {
+    0.1
+}
+
+test float8-arithmetic-is-written-as-a-float8 {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES (1.5);
+    SELECT x + x FROM t;
+}
+expect {
+    3
+}
+
+test float8-product-keeps-negative-zero {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES ('-0');
+    SELECT x * 1::float8 FROM t;
+}
+expect {
+    -0
+}
+
+test float8-times-an-infinity-literal {
+    CREATE TABLE t (x float8);
+    INSERT INTO t VALUES (2);
+    SELECT x * 'Infinity' FROM t;
+}
+expect {
+    Infinity
+}
+
+test float8-overflow-is-an-error {
+    CREATE TABLE t (x float8, y float8);
+    INSERT INTO t VALUES ('1e308', 10);
+    SELECT x * y FROM t;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test float4-and-float8-give-a-float8 {
+    SELECT 0.1::float4 + 0::float8, 0.1::float8 + 0::float4, -(0.1::float4), -(1.5::float8);
+}
+expect {
+    0.10000000149011612|0.1|-0.1|-1.5
+}
+
+test float4-overflow-is-an-error {
+    SELECT 3e38::float4 + 3e38::float4;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test a-float4-and-an-integer-give-a-float8 {
+    CREATE TABLE m (r float4, s int2, i int4, b int8);
+    INSERT INTO m VALUES (0.1, 2, 3, 4);
+    SELECT to_json(r + s), to_json(r + i), to_json(r + b), to_json(s + r), to_json(i + r), to_json(b + r) FROM m;
+}
+expect {
+    2.100000001490116|3.100000001490116|4.100000001490116|2.100000001490116|3.100000001490116|4.100000001490116
+}
+
+test a-float8-and-an-integer-give-a-float8 {
+    CREATE TABLE m (d float8, s int2, i int4, b int8);
+    INSERT INTO m VALUES (0.1, 2, 3, 4);
+    SELECT to_json(d + s), to_json(d + i), to_json(d + b), to_json(s + d), to_json(i + d), to_json(b + d) FROM m;
+}
+expect {
+    2.1|3.1|4.1|2.1|3.1|4.1
+}
+
+test two-floats-of-the-same-type-give-that-type {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT to_json(r + r), to_json(r * r), to_json(d + d), to_json(r + 1::float4), to_json(d + 1::float8) FROM m;
+}
+expect {
+    0.2|0.010000001|0.2|1.1|1.1
+}
+
+test a-float4-and-a-float8-give-a-float8 {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT to_json(r + d), to_json(d + r), to_json(r - d), to_json(r + 1::float8) FROM m;
+}
+expect {
+    0.20000000149011612|0.20000000149011612|1.4901161138336505e-09|1.1000000014901161
+}
+
+test a-float-and-a-literal-give-the-type-of-the-row {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT to_json(r + 1), to_json(1 + r), to_json(d + 1), to_json(1 + d) FROM m;
+    SELECT to_json(r + 1.5), to_json(1.5 + r), to_json(d + 1.5), to_json(1.5 + d) FROM m;
+    SELECT to_json(r - 1), to_json(r * 2), to_json(r / 2), to_json(d - 1), to_json(d * 2), to_json(d / 2) FROM m;
+}
+expect {
+    1.1000000014901161|1.1000000014901161|1.1|1.1
+    1.6000000014901161|1.6000000014901161|1.6|1.6
+    -0.8999999985098839|0.20000000298023224|0.05000000074505806|-0.9|0.2|0.05
+}
+
+test an-expression-of-floats-keeps-its-type-through-the-next-operator {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT to_json(-r), to_json(-d), to_json(r + 1 + 1), to_json((r + r) * 2), to_json(r + (d + 1)) FROM m;
+}
+expect {
+    -0.1|-0.1|2.100000001490116|0.4000000059604645|1.2000000014901162
+}
+
+test a-float-and-an-aggregate-of-integers {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT to_json(r + count(*)), to_json(d + count(*)) FROM m GROUP BY r, d;
+}
+expect {
+    1.1000000014901161|1.1
+}
+
+test array-of-float-arithmetic-writes-the-digits-of-the-type {
+    CREATE TABLE m (r float4);
+    INSERT INTO m VALUES (0.1);
+    SELECT array_to_json(ARRAY[r + r]), array_to_json(ARRAY[r + 1]) FROM m;
+}
+expect {
+    [0.2]|[1.1000000014901161]
+}
+
+test float-and-integer-arithmetic-gives-a-float8 {
+    SELECT 2::float8 + 1, 'Infinity'::float8 * 2;
+}
+expect {
+    3|Infinity
+}
+
+test float8-times-an-integer-overflows {
+    SELECT 1e308::float8 * 10;
+}
+@sqlstate 22003
+expect error {
+    value out of range: overflow
+}
+
+test float4-times-an-integer-does-not-overflow-as-a-float4 {
+    SELECT 3e38::float4 * 10;
+}
+expect {
+    3.000000005497756e+39
+}
+
+test float-divided-by-an-integer-zero-fails {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (1, 1);
+    SELECT r / 0 FROM m;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test float8-divided-by-an-integer-zero-fails {
+    CREATE TABLE m (d float8);
+    INSERT INTO m VALUES (1);
+    SELECT d / 0 FROM m;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test nan-and-infinity-with-an-integer {
+    SELECT 'NaN'::float4 + 1, 'Infinity'::float4 - 1, 1 - 'Infinity'::float8, -'Infinity'::float4 * 2;
+}
+expect {
+    NaN|Infinity|-Infinity|-Infinity
+}
+
+test comparisons-of-a-float-with-other-types {
+    CREATE TABLE m (r float4, d float8);
+    INSERT INTO m VALUES (0.1, 0.1);
+    SELECT r + 1 > 1.1, r + 1 = 1.1::float4, d + 1 = 1.1, r = 0.1, d = 0.1, r < 0.1, r = 0.1::float4 FROM m;
+}
+expect {
+    t|f|t|f|t|f|t
+}
+
+test a-float-has-no-remainder-operator {
+    SELECT 5::float8 % 2;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: double precision % integer
+}
+
+test a-float4-has-no-remainder-operator-with-an-integer-column {
+    CREATE TABLE m (r float4, i int4);
+    INSERT INTO m VALUES (5, 2);
+    SELECT r % i FROM m;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: real % integer
+}

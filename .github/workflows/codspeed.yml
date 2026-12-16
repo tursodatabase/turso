@@ -137,9 +137,7 @@ jobs:
 
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Generate graph-queries DBs
         run: |
@@ -216,9 +214,7 @@ jobs:
 
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Generate graph-queries DBs
         run: |
@@ -289,9 +285,7 @@ jobs:
           toolchain: ${{ env.TOOLCHAIN_VERSION }}
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Download benchmark binaries
         uses: actions/download-artifact@v4
@@ -312,7 +306,13 @@ jobs:
           cp perf/graph-queries/graph-queries.db perf/graph-queries/graph-queries-analyzed.db
           sqlite3 perf/graph-queries/graph-queries-analyzed.db "ANALYZE;"
 
+      # The action downloads the CodSpeed CLI on every run and has no input
+      # to use a cached copy. When GitHub release downloads fail (HTTP 618
+      # "jwt:expired" on 2026-11-30), the download fails the step, so a
+      # failed run is tried once more below.
       - name: Run benchmarks (excluding TPC-H)
+        id: run_benchmarks
+        continue-on-error: true
         uses: CodSpeedHQ/action@v5.6.3
         env:
           RUSTFLAGS: ${{ env.TOOLCHAIN_RUSTFLAGS }}
@@ -320,6 +320,19 @@ jobs:
           mode: simulation
           # The CodSpeed runner runs this line with `bash -c`, so the quotes
           # keep the filter's regex characters away from the shell.
+          run: cargo +${{ env.TOOLCHAIN_VERSION }} codspeed run ${{ matrix.shard.filter != '' && format('''{0}''', matrix.shard.filter) || '' }} --bench ${{ matrix.shard.bench }}
+
+      - name: Wait before retrying the benchmarks
+        if: steps.run_benchmarks.outcome == 'failure'
+        run: sleep 60
+
+      - name: Run benchmarks (excluding TPC-H, retry)
+        if: steps.run_benchmarks.outcome == 'failure'
+        uses: CodSpeedHQ/action@v5.6.3
+        env:
+          RUSTFLAGS: ${{ env.TOOLCHAIN_RUSTFLAGS }}
+        with:
+          mode: simulation
           run: cargo +${{ env.TOOLCHAIN_VERSION }} codspeed run ${{ matrix.shard.filter != '' && format('''{0}''', matrix.shard.filter) || '' }} --bench ${{ matrix.shard.bench }}
 
   benchmarks-nightly:
@@ -349,9 +362,7 @@ jobs:
           toolchain: ${{ env.TOOLCHAIN_VERSION }}
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-codspeed
+        uses: ./.github/actions/install-cargo-codspeed
 
       - name: Download benchmark binaries
         uses: actions/download-artifact@v4
@@ -372,7 +383,13 @@ jobs:
           cp perf/graph-queries/graph-queries.db perf/graph-queries/graph-queries-analyzed.db
           sqlite3 perf/graph-queries/graph-queries-analyzed.db "ANALYZE;"
 
+      # The action downloads the CodSpeed CLI on every run and has no input
+      # to use a cached copy. When GitHub release downloads fail (HTTP 618
+      # "jwt:expired" on 2026-11-30), the download fails the step, so a
+      # failed run is tried once more below.
       - name: Run benchmarks (excluding TPC-H)
+        id: run_benchmarks
+        continue-on-error: true
         uses: CodSpeedHQ/action@v5.6.3
         env:
           RUSTFLAGS: ${{ env.TOOLCHAIN_RUSTFLAGS }}
@@ -380,6 +397,19 @@ jobs:
           mode: simulation
           # The CodSpeed runner runs this line with `bash -c`, so the quotes
           # keep the filter's regex characters away from the shell.
+          run: cargo +${{ env.TOOLCHAIN_VERSION }} codspeed run ${{ matrix.shard.filter != '' && format('''{0}''', matrix.shard.filter) || '' }} --bench ${{ matrix.shard.bench }}
+
+      - name: Wait before retrying the benchmarks
+        if: steps.run_benchmarks.outcome == 'failure'
+        run: sleep 60
+
+      - name: Run benchmarks (excluding TPC-H, retry)
+        if: steps.run_benchmarks.outcome == 'failure'
+        uses: CodSpeedHQ/action@v5.6.3
+        env:
+          RUSTFLAGS: ${{ env.TOOLCHAIN_RUSTFLAGS }}
+        with:
+          mode: simulation
           run: cargo +${{ env.TOOLCHAIN_VERSION }} codspeed run ${{ matrix.shard.filter != '' && format('''{0}''', matrix.shard.filter) || '' }} --bench ${{ matrix.shard.bench }}
 
   # tpc-h:
