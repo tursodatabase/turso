@@ -13,6 +13,14 @@ enum Cursor {
 }
 
 /// Results of a prepared statement query.
+///
+/// Dropping a partially read result closes its cursor even if the caller
+/// keeps the prepared statement. If another operation is in progress, it
+/// closes the cursor before releasing the connection. Closing a read that
+/// started before `BEGIN` leaves the explicit transaction open.
+///
+/// Resetting or reusing the statement invalidates unfinished rows. A later
+/// call to [`Rows::next`] on those rows returns [`Error::Misuse`].
 pub struct Rows {
     inner: Statement,
     generation: u64,

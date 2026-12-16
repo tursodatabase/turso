@@ -1715,6 +1715,38 @@ fn test_wal_dropping_reader_does_not_rollback_active_returning_writer() {
 }
 
 #[test]
+fn test_wal_reset_earlier_reader_preserves_explicit_transaction() {
+    let env = SameConnectionWal::new(":memory:wal-reset-before-begin");
+    env.setup_rows_table();
+    reset_earlier_reader(&env.conn, &env.observer);
+}
+
+#[test]
+fn test_mvcc_reset_earlier_reader_preserves_explicit_transaction() {
+    let env = SameConnectionMvcc::new(":memory:mvcc-reset-before-begin");
+    env.setup_rows_table();
+    reset_earlier_reader(&env.conn, &env.observer);
+}
+
+fn reset_earlier_reader(conn: &Arc<Connection>, observer: &Arc<Connection>) {
+    conn.execute("INSERT INTO rows VALUES (1, 'one'), (2, 'two')")
+        .unwrap();
+    let sql = "SELECT id FROM rows ORDER BY id";
+    let mut reader = conn.prepare(sql).unwrap();
+    assert_eq!(step_returning_id(&mut reader), 1);
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO rows VALUES (3, 'three')")
+        .unwrap();
+    reader.reset().unwrap();
+    assert!(!conn.get_auto_commit());
+    assert_eq!(ids_from_query(observer, sql), vec![1, 2]);
+
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(ids_from_query(observer, sql), vec![1, 2, 3]);
+}
+
+#[test]
 fn test_wal_dropping_one_reader_does_not_close_sibling_reader_transaction() {
     let env = SameConnectionWal::new(":memory:wal-sibling-readers");
     env.setup_rows_table();
