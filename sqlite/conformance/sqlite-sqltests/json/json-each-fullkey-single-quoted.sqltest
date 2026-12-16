@@ -78,3 +78,12 @@ test json_each_fullkey_legacy_text_raw_quote {
 expect {
     242E2261226222|a"b|1
 }
+
+# A NUL in a key cuts the path component short, as SQLite's C string path
+# does, while the key column keeps the whole name.
+test json_each_fullkey_key_with_nul {
+    SELECT hex(key), hex(fullkey), value FROM json_each(x'6C3A6100621331');
+}
+expect {
+    610062|242E226122|1
+}
