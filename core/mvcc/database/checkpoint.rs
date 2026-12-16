@@ -405,9 +405,11 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     /// One flag for each entry takes a byte, where a set of rowids took 17 bytes
     /// or more for each row.
     written_table_rows: crate::alloc::Vec<bool>,
-    /// `index_write_set` slots whose pager write or delete finished. Slots, not
-    /// keys: `SortableIndexKey` is not `Hash`.
-    written_index_slots: HashSet<usize>,
+    /// For each entry of `index_write_set`, whether its pager write or delete
+    /// finished this checkpoint. GC stamps only these index rows, for the reason
+    /// that `written_table_rows` gives. One flag for each entry takes a byte,
+    /// where a set of positions took 9 bytes or more for each entry.
+    written_index_rows: crate::alloc::Vec<bool>,
     /// Table rows that need no pager write because the B-tree already matches them after
     /// this checkpoint: rows of tables destroyed by it, and rows deleted before they were
     /// ever written. GC stamps them like written rows, otherwise it never reclaims them.
@@ -1010,7 +1012,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             ended_created_roots: HashSet::default(),
             freed_root_pages: HashSet::default(),
             written_table_rows: crate::alloc::vec![],
-            written_index_slots: HashSet::default(),
+            written_index_rows: crate::alloc::vec![],
             unwritten_table_rows: crate::alloc::vec![],
             unwritten_index_rows: crate::alloc::vec![],
         }
@@ -2373,7 +2375,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     (
                         row_id.table_id,
                         sortable_key,
-                        self.written_index_slots.contains(&current),
+                        self.written_index_rows[current],
                     )
                 } else {
                     let (index_id, sortable_key) =
@@ -2704,8 +2706,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 // sets, so free the room that they do not use.
                 self.write_set.shrink_to_fit();
                 self.index_write_set.shrink_to_fit();
-                // Each table row that the next states write or delete sets its flag.
+                // Each table row and index row that the next states write or delete sets
+                // its flag.
                 self.written_table_rows = crate::alloc::try_vec![false; self.write_set.len()]?;
+                self.written_index_rows =
+                    crate::alloc::try_vec![false; self.index_write_set.len()]?;
                 self.state = CheckpointState::WriteRow {
                     write_set_index: 0,
                     requires_seek: true,
@@ -3217,7 +3222,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 match write_row_state_machine.step(&())? {
                     IOResult::IO(io) => Ok(TransitionResult::Io(io)),
                     IOResult::Done(_) => {
-                        self.written_index_slots.insert(index_write_set_index);
+                        self.written_index_rows[index_write_set_index] = true;
                         self.state = CheckpointState::WriteIndexRow {
                             index_write_set_index: index_write_set_index + 1,
                             requires_seek: true,
@@ -3241,7 +3246,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 match delete_row_state_machine.step(&())? {
                     IOResult::IO(io) => Ok(TransitionResult::Io(io)),
                     IOResult::Done(_) => {
-                        self.written_index_slots.insert(index_write_set_index);
+                        self.written_index_rows[index_write_set_index] = true;
                         self.state = CheckpointState::WriteIndexRow {
                             index_write_set_index: index_write_set_index + 1,
                             requires_seek: true,
