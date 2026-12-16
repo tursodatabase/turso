@@ -128,6 +128,7 @@ impl TranslateResult {
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
     translating_index: std::cell::Cell<bool>,
+    translating_window: std::cell::Cell<bool>,
     /// True for stored expressions in table and domain definitions.
     translating_table_definition: std::cell::Cell<bool>,
     /// `TranslateResult::chosen_constraint_names` of the translation.
@@ -5571,8 +5572,10 @@ impl PostgreSQLTranslator {
             return Ok(ast::Over::Name(exact_name(&window_def.name)));
         }
 
-        let window = self.translate_window_spec(window_def)?;
-        Ok(ast::Over::Window(window))
+        let outer = self.translating_window.replace(true);
+        let window = self.translate_window_spec(window_def);
+        self.translating_window.set(outer);
+        window.map(ast::Over::Window)
     }
 
     /// Translate a WindowDef protobuf into an ast::Window (shared by both
@@ -5779,10 +5782,24 @@ impl PostgreSQLTranslator {
             return Ok(None);
         }
 
-        let exprs: Vec<Box<ast::Expr>> = group_clause
-            .iter()
-            .map(|node| Ok(Box::new(self.translate_expr(node)?)))
-            .collect::<Result<Vec<_>, ParseError>>()?;
+        // As in flatten_grouping_sets, (a,b) names two keys. ROW(a,b)
+        // is one composite expression.
+        let mut exprs = Vec::new();
+        for node in group_clause {
+            match &node.node {
+                Some(pg_query::NodeEnum::GroupingSet(_)) => {
+                    return Err(ParseError::not_supported("grouping sets"))
+                }
+                Some(pg_query::NodeEnum::RowExpr(row))
+                    if row.row_format() == pg_query::protobuf::CoercionForm::CoerceImplicitCast =>
+                {
+                    for item in &row.args {
+                        exprs.push(Box::new(self.translate_expr(item)?));
+                    }
+                }
+                _ => exprs.push(Box::new(self.translate_expr(node)?)),
+            }
+        }
 
         let having = if let Some(having_node) = having_clause {
             Some(Box::new(self.translate_expr(having_node)?))
@@ -6482,14 +6499,18 @@ impl PostgreSQLTranslator {
                                 _ => {
                                     return Err(ParseError::not_supported(
                                         "ORDER BY ... USING operator",
-                                    ))
+                                    ));
                                 }
                             }
                         }
                         _ => None, // Default or undefined
                     };
 
-                    let nulls = Self::translate_nulls_order(sort_by.sortby_nulls, order);
+                    let nulls = if self.translating_window.get() {
+                        Self::explicit_nulls_order(sort_by.sortby_nulls)
+                    } else {
+                        Self::translate_nulls_order(sort_by.sortby_nulls, order)
+                    };
                     sorted_columns.push(ast::SortedColumn { expr, order, nulls });
                 }
                 _ => {
@@ -6506,12 +6527,18 @@ impl PostgreSQLTranslator {
     /// The NULL order of a sort key. A key written without NULLS FIRST or NULLS LAST gets
     /// PostgreSQL's default: NULLs last for ASC and first for DESC.
     fn translate_nulls_order(nulls: i32, order: Option<ast::SortOrder>) -> Option<ast::NullsOrder> {
+        Self::explicit_nulls_order(nulls).or_else(|| {
+            Some(Self::postgres_default_nulls_order(
+                order.unwrap_or(ast::SortOrder::Asc),
+            ))
+        })
+    }
+
+    fn explicit_nulls_order(nulls: i32) -> Option<ast::NullsOrder> {
         match pg_query::protobuf::SortByNulls::try_from(nulls) {
             Ok(pg_query::protobuf::SortByNulls::SortbyNullsFirst) => Some(ast::NullsOrder::First),
             Ok(pg_query::protobuf::SortByNulls::SortbyNullsLast) => Some(ast::NullsOrder::Last),
-            _ => Some(Self::postgres_default_nulls_order(
-                order.unwrap_or(ast::SortOrder::Asc),
-            )),
+            _ => None,
         }
     }
 
