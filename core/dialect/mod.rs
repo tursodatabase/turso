@@ -449,6 +449,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// a missing FROM-clause entry for `x`, which is an undefined table.
     fn unknown_qualifier_is_missing_table(&self) -> bool;
 
+    /// Whether UPDATE RETURNING can refer to the tables in FROM.
+    fn returning_sees_from(&self) -> bool;
+
     /// Whether RETURNING names the row that the statement wrote by the table
     /// name of the target, instead of through the FROM entry of the target.
     ///
@@ -754,6 +757,11 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// Whether to bind OFFSET before LIMIT. The first use can fix a parameter type.
     fn bind_offset_first(&self) -> bool;
+
+    /// PostgreSQL's transformUpdateStmt binds WHERE, RETURNING, then SET.
+    /// SQLite binds SET, RETURNING, then WHERE. The order determines which
+    /// use of a parameter fixes its type and which error is reported first.
+    fn bind_update_where_first(&self) -> bool;
 
     /// Whether the body of a CTE can name the columns of the queries around
     /// the FROM clause that uses the CTE.

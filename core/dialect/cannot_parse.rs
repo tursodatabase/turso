@@ -220,6 +220,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn returning_sees_from(&self) -> bool {
+        false
+    }
+
     fn returning_uses_table_name(&self) -> bool {
         true
     }
@@ -388,6 +392,10 @@ impl Dialect for DialectThatCannotParse {
     }
 
     fn bind_offset_first(&self) -> bool {
+        false
+    }
+
+    fn bind_update_where_first(&self) -> bool {
         false
     }
 

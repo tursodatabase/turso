@@ -565,6 +565,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn returning_sees_from(&self) -> bool {
+        true
+    }
+
     fn returning_uses_table_name(&self) -> bool {
         false
     }
@@ -619,6 +623,10 @@ impl Dialect for PostgresDialect {
     }
 
     fn bind_offset_first(&self) -> bool {
+        true
+    }
+
+    fn bind_update_where_first(&self) -> bool {
         true
     }
 
