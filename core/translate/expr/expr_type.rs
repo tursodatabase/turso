@@ -1226,18 +1226,20 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
 /// The source of a value that is the result of `expr`, as a dialect sees it.
 /// A parameter has no type of its own, as a string literal has none.
 pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -> CastSource {
+    if let TypeEnv::Statement { tables, resolver } = env {
+        if let Some(ty) =
+            crate::translate::expr::expr_dialect_type(without_wrappers(expr), *tables, resolver)
+        {
+            return env.dialect().typing().cast_source(ty, schema);
+        }
+    }
     let ty = type_of(expr, env);
-    let is_parameter = matches!(without_wrappers(expr), ast::Expr::Parameter(_));
-    if is_parameter && matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
+    if matches!(without_wrappers(expr), ast::Expr::Parameter(_))
+        && matches!(ty, ExprType::Builtin(BuiltinType::Any))
+    {
         return CastSource::Untyped;
     }
-    let mut source = dialect_cast_source(ty, schema);
-    if let (CastSource::Typed(_, dialect_type), TypeEnv::Statement { tables, resolver }) =
-        (&mut source, env)
-    {
-        *dialect_type = crate::translate::expr::expr_dialect_type(expr, *tables, resolver);
-    }
-    source
+    dialect_cast_source(ty, schema)
 }
 
 /// The type of a cast operand as a dialect sees it.
@@ -1252,26 +1254,21 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
             None,
         )
     };
-    let named = |name: &str| typed(TypeIdentity::Name(name.to_string()), 0);
     match without_domain(ty, schema) {
         ExprType::Untyped => CastSource::Untyped,
-        // A value of any kind, such as the result of most functions.
-        ExprType::Builtin(BuiltinType::Any) => CastSource::Unnamed,
-        ExprType::Builtin(BuiltinType::Decimal | BuiltinType::Numeric) => named("NUMERIC"),
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
             Some(type_def) => typed(TypeIdentity::Registered(Arc::clone(type_def)), 0),
-            None => named(BuiltinType::Boolean.sqlite_name()),
+            None => CastSource::Unnamed,
         },
-        ExprType::Builtin(builtin) => named(builtin.sqlite_name()),
+        // Affinity cannot distinguish e.g. an int2 from an int8.
+        ExprType::Builtin(_) => CastSource::Unnamed,
         ExprType::Custom { type_def, .. } => typed(TypeIdentity::Registered(type_def), 0),
         ExprType::Array {
             element,
             dimensions,
         } => match dialect_cast_source(*element, schema) {
             CastSource::Typed(element, _) => typed(element.identity, dimensions),
-            // FIXME(pg-catalog): PostgreSQL resolves an array of untyped elements to text[]. A dialect that types the expression replaces this.
-            CastSource::Untyped => typed(TypeIdentity::Name("TEXT".to_string()), dimensions),
-            CastSource::Unnamed => typed(TypeIdentity::Name("ANY".to_string()), dimensions),
+            CastSource::Untyped | CastSource::Unnamed => CastSource::Unnamed,
         },
         _ => CastSource::Unnamed,
     }
@@ -1595,6 +1592,21 @@ fn builtin_type_of_affinity(affinity: Affinity) -> BuiltinType {
 #[cfg(test)]
 mod type_name_tests {
     use super::*;
+
+    #[test]
+    fn storage_classes_cannot_name_a_cast_source() {
+        for storage in [
+            BuiltinType::Integer,
+            BuiltinType::Real,
+            BuiltinType::Numeric,
+            BuiltinType::Text,
+            BuiltinType::Blob,
+            BuiltinType::Any,
+        ] {
+            let source = dialect_cast_source(ExprType::Builtin(storage), &Schema::new());
+            assert!(matches!(source, CastSource::Unnamed), "{source:?}");
+        }
+    }
 
     fn type_of_schema(key: &str) -> ExprType {
         ExprType::Custom {

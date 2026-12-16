@@ -556,6 +556,14 @@ impl DialectTyping for SqliteDialect {
         None
     }
 
+    fn cast_source(
+        &self,
+        _ty: turso_core::ast::DialectType,
+        _schema: &turso_core::schema::Schema,
+    ) -> turso_core::dialect::CastSource {
+        turso_core::dialect::CastSource::Unnamed
+    }
+
     fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
         unreachable!("SqliteDialect assigns no dialect types")
     }

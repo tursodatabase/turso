@@ -544,6 +544,14 @@ impl DialectTyping for DialectThatCannotParse {
         None
     }
 
+    fn cast_source(
+        &self,
+        _ty: crate::ast::DialectType,
+        _schema: &crate::schema::Schema,
+    ) -> crate::dialect::CastSource {
+        crate::dialect::CastSource::Unnamed
+    }
+
     fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
         unreachable!("DialectThatCannotParse assigns no dialect types")
     }

@@ -946,6 +946,34 @@ impl DialectTyping for PostgresDialect {
         crate::typing_hook::declared_type(name)
     }
 
+    fn cast_source(
+        &self,
+        ty: turso_core::ast::DialectType,
+        schema: &Schema,
+    ) -> turso_core::dialect::CastSource {
+        use turso_core::dialect::{CastSource, TypeIdentity, TypeRef};
+        if ty.id.0 == 705 {
+            return CastSource::Untyped;
+        }
+        let Some((mut def, array_dimensions)) = crate::typing::registered_type(ty.id, schema)
+        else {
+            return CastSource::Unnamed;
+        };
+        if def.is_domain {
+            if let Ok(Some(base)) = schema.without_domains(&def) {
+                def = base;
+            }
+        }
+        CastSource::Typed(
+            TypeRef {
+                identity: TypeIdentity::Registered(def),
+                array_dimensions,
+                modifiers: vec![],
+            },
+            Some(ty),
+        )
+    }
+
     fn common_type(
         &self,
         inputs: &[turso_core::ast::DialectType],

@@ -35,6 +35,14 @@ pub trait DialectTyping {
     // Remove it when columns do too.
     fn declared_type(&self, name: &str) -> Option<ast::DialectType>;
 
+    /// The declaration for a type chosen by analysis. An expression can
+    /// have a dialect type even when the engine has no type for its value.
+    fn cast_source(
+        &self,
+        ty: ast::DialectType,
+        schema: &crate::schema::Schema,
+    ) -> crate::dialect::CastSource;
+
     /// The common type of values of types `inputs`, as of a column of a UNION
     /// or a VALUES list, or None to leave the column to the engine's rules.
     /// The engine calls it only with types that this dialect assigned.
