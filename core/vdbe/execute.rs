@@ -1555,9 +1555,9 @@ pub fn op_vopen(
         .unwrap_or_else(|| panic!("cursor id {} out of bounds", *cursor_id));
     // A correlated subquery runs VOpen again for each outer row. The slot of a
     // cursor id belongs to one virtual table in a program, and the VFilter
-    // after VOpen starts a new scan, so an internal cursor from an earlier run
-    // is kept with its buffers, as SQLite's OP_VOpen keeps an open cursor.
-    if !matches!(slot, Some(Cursor::Virtual(cursor)) if cursor.is_internal()) {
+    // after VOpen starts a new scan, so a cursor that VOpen may keep is kept
+    // with its buffers, as SQLite's OP_VOpen keeps an open cursor.
+    if !matches!(slot, Some(Cursor::Virtual(cursor)) if cursor.vopen_keeps()) {
         let cursor = virtual_table.open(connection.clone())?;
         slot.replace(Cursor::Virtual(cursor));
     }
