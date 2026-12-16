@@ -4414,6 +4414,21 @@ impl PostgreSQLTranslator {
         &self,
         collate: &pg_query::protobuf::CollateClause,
     ) -> Result<ast::Expr, ParseError> {
+        // Translation maps the supported collations to BINARY. Check the
+        // folded name while the distinction between c and "C" is visible.
+        let names = extract_key_columns(&collate.collname)?;
+        if let Some(name) = unqualified_name(&names, is_pg_catalog) {
+            if is_binary_collation(&collate.collname)
+                && !turso_pg_catalog::PG_COLLATION
+                    .iter()
+                    .any(|c| c.collname == name)
+            {
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_UNDEFINED_OBJECT,
+                    format!("collation \"{name}\" does not exist"),
+                ));
+            }
+        }
         if !is_binary_collation(&collate.collname) {
             return Err(ParseError::not_supported(
                 "a non-binary COLLATE in an expression",
@@ -13224,7 +13239,7 @@ pub fn split_function_name(name: &str) -> (Option<&str>, &str) {
 const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] =
     &["int8_out_of_range", "pg_cast", "jsonb_delete", "record"];
 
-// FIXME(pg-collation): This hand-codes the pg_collation entries that compare bytes (C, POSIX, ucs_basic) and counts default among them, where PostgreSQL's default collation is the one of the database (pg_database.datcollate, en_US.utf8 in the postgres:18 image). It matches the names without regard to case, so it accepts `COLLATE C`, which PostgreSQL folds to "c" and refuses. A lookup in a pg_collation table replaces this.
+// FIXME(pg-collation): This hand-codes the pg_collation entries that compare bytes (C, POSIX, ucs_basic) and counts default among them, where PostgreSQL's default collation is the one of the database (pg_database.datcollate, en_US.utf8 in the postgres:18 image). The database locale and the collation provider determine which names map to binary comparisons.
 fn is_binary_collation(collname: &[pg_query::protobuf::Node]) -> bool {
     let Ok(names) = extract_key_columns(collname) else {
         return false;

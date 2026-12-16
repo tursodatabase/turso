@@ -800,6 +800,24 @@ mod tests {
         assert!(stmt.get_column_type_info(0).unwrap().is_none());
     }
 
+    #[test]
+    fn the_cast_target_cannot_lose_its_information_schema_qualifier() {
+        let conn = connect();
+        let result = crate::pg_type::resolve_user_type(
+            conn.inner(),
+            Some("information_schema"),
+            "cardinal_number",
+            turso_pg_parser::translator::TypeResolution::CastTarget { dimensions: 0 },
+        );
+        assert!(matches!(
+            result,
+            Err(turso_pg_parser::ParseError::Sqlstate {
+                sqlstate: "0A000",
+                ..
+            })
+        ));
+    }
+
     fn connect() -> crate::Connection {
         let (_io, db) = crate::open_database(
             ":memory:",
