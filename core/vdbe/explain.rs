@@ -2,9 +2,7 @@ use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{
-        ClearBtreeCount, InsertFlags, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText,
-    },
+    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
 };
 use crate::HashSet;
 
@@ -1008,6 +1006,7 @@ pub fn insn_to_row(
                 dest_reg,
                 index_name,
                 affinity_str: _,
+                returning: _,
             } => {
                 let for_index = index_name.as_ref().map(|name| format!("; for {name}"));
                 (
@@ -1740,10 +1739,7 @@ pub fn insn_to_row(
                 *record_reg as i64,
                 *key_reg as i64,
                 Value::build_text(table_name.clone()),
-                // The RETURNING bit only changes the VM's buffer accounting.
-                // It is not part of SQLite's OP_Insert, so keep it out of
-                // EXPLAIN output.
-                (flag.0 & !InsertFlags::RETURNING) as i64,
+                flag.0 as i64,
                 format!("intkey=r[{key_reg}] data=r[{record_reg}]"),
             ),
             Insn::Delete { cursor_id, table_name, .. } => (

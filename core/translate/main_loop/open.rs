@@ -827,6 +827,7 @@ fn emit_right_join_match(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::IdxInsert {
         cursor_id: right_join.matched_rows_cursor_id,

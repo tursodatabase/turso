@@ -2050,6 +2050,19 @@ mod immutable_record {
             Self::build(registers.into_iter().map(|x| x.get_value()), buf)
         }
 
+        /// [Self::build_from_registers] with an explicit maximum record size.
+        #[inline]
+        pub(crate) fn build_from_registers_with_limit<
+            'a,
+            I: Iterator<Item = &'a Register> + Clone,
+        >(
+            registers: impl IntoIterator<Item = &'a Register, IntoIter = I>,
+            buf: RecordBuf,
+            limit: usize,
+        ) -> Result<Self> {
+            Self::build_with_limit(registers.into_iter().map(|x| x.get_value()), buf, limit)
+        }
+
         pub fn from_values<'a>(
             values: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
             _len: usize,
@@ -2067,6 +2080,17 @@ mod immutable_record {
             values: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
             buf: RecordBuf,
         ) -> Result<Self> {
+            Self::build_with_limit(values, buf, Value::MAX_BLOB_LENGTH as usize)
+        }
+
+        /// [Self::build] with an explicit maximum record size. The size is
+        /// computed before the buffer allocates.
+        #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::RecordBuild)]
+        pub(crate) fn build_with_limit<'a>(
+            values: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
+            buf: RecordBuf,
+            limit: usize,
+        ) -> Result<Self> {
             let RecordBuf(mut buf) = buf;
             let mut size_header = 0;
             let mut size_values = 0;
@@ -2081,7 +2105,7 @@ mod immutable_record {
 
             let header_size = Record::calc_header_size(size_header);
             let total_size = header_size + size_values;
-            if total_size > Value::MAX_BLOB_LENGTH as usize {
+            if total_size > limit {
                 return Err(LimboError::TooBig);
             }
             buf.try_reserve_exact(total_size)?;

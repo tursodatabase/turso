@@ -620,6 +620,7 @@ pub(crate) fn emit_refill_index(
             dest_reg: to_u32(record_reg),
             index_name: Some(idx.name.as_str().to_string()),
             affinity_str: None,
+            returning: false,
         });
 
         program.emit_insn(Insn::IdxInsert {
@@ -721,6 +722,7 @@ pub(crate) fn emit_refill_index(
             dest_reg: to_u32(record_reg),
             index_name: Some(idx.name.as_str().to_string()),
             affinity_str: None,
+            returning: false,
         });
         program.emit_insn(Insn::SorterInsert {
             cursor_id: sorter_cursor_id,

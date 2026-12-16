@@ -1317,6 +1317,7 @@ pub(crate) fn emit_remember_written_rowid(
         dest_reg: to_u32(empty_record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::Insert {
         cursor: cursor_id,
@@ -1562,6 +1563,7 @@ fn emit_commit_phase(
             dest_reg: to_u32(record_reg),
             index_name: Some(index.name.as_str().to_string()),
             affinity_str: None,
+            returning: false,
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: *idx_cursor_id,
@@ -4136,6 +4138,7 @@ fn emit_insert_select_into_temp_table(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
 
     let rowid_reg = program.alloc_register();
@@ -4409,6 +4412,7 @@ fn emit_update_sqlite_sequence(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: Some(affinity_str),
+        returning: false,
     });
 
     let update_existing_label = program.allocate_label();

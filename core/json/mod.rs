@@ -246,6 +246,21 @@ pub fn convert_ref_dbtype_to_jsonb(val: ValueRef<'_>, strict: Conv) -> crate::Re
 /// Appends the JSONB element for `val` to `data`: the element that
 /// [convert_ref_dbtype_to_jsonb] makes for it. A string or an integer, the
 /// usual values, is written in place, without a JSONB value of its own.
+pub(crate) fn append_dbtype_as_jsonb_bounded(
+    data: &mut ValueBlob,
+    val: ValueRef<'_>,
+    strict: Conv,
+    limit: usize,
+) -> crate::Result<()> {
+    let element_len = jsonb::sql_value_element_len(val, strict)?;
+    let total = data
+        .len()
+        .checked_add(element_len)
+        .ok_or(LimboError::TooBig)?;
+    crate::vdbe::value::check_length(total, limit)?;
+    append_dbtype_as_jsonb(data, val, strict)
+}
+
 pub(crate) fn append_dbtype_as_jsonb(
     data: &mut ValueBlob,
     val: ValueRef<'_>,

@@ -10,7 +10,12 @@ use crate::{LimboError, Result};
 /// `repeat(string, n)` — return `string` concatenated `n` times. Returns NULL
 /// for NULL input or NULL count. `n <= 0` produces an empty string (matches
 /// PG; SQLite's analogue isn't built-in).
+#[cfg(test)]
 pub fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
+    exec_repeat_with_limit(input, count, Value::MAX_BLOB_LENGTH as usize)
+}
+
+pub fn exec_repeat_with_limit(input: &Value, count: &Value, limit: usize) -> Result<Value> {
     let s = match input {
         Value::Null => return Ok(Value::Null),
         Value::Text(t) => t.as_str().to_owned(),
@@ -31,28 +36,69 @@ pub fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
     }
     // Check before allocating: the allocator aborts the process on failure.
     let total = (s.len() as i64).checked_mul(n).ok_or(LimboError::TooBig)?;
-    crate::vdbe::value::check_length(usize::try_from(total).map_err(|_| LimboError::TooBig)?)?;
+    crate::vdbe::value::check_length(
+        usize::try_from(total).map_err(|_| LimboError::TooBig)?,
+        limit,
+    )?;
     Ok(Value::build_text(s.repeat(n as usize)))
 }
 
 /// `lpad(string, length [, fill])` — left-pad `string` with `fill` (default
 /// space) so the result is exactly `length` characters. If `string` already
 /// has `length` or more characters, it is truncated from the right.
+#[cfg(test)]
 pub fn exec_lpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
-    pad(input, length, fill, /* on_left */ true)
+    pad(
+        input,
+        length,
+        fill,
+        /* on_left */ true,
+        Value::MAX_BLOB_LENGTH as usize,
+    )
+}
+
+pub fn exec_lpad_with_limit(
+    input: &Value,
+    length: &Value,
+    fill: Option<&Value>,
+    limit: usize,
+) -> Result<Value> {
+    pad(input, length, fill, /* on_left */ true, limit)
 }
 
 /// `rpad(string, length [, fill])` — right-pad `string` with `fill` (default
 /// space) to exactly `length` characters. Same truncation behaviour as
 /// [`exec_lpad`].
+#[cfg(test)]
 pub fn exec_rpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<Value> {
-    pad(input, length, fill, /* on_left */ false)
+    pad(
+        input,
+        length,
+        fill,
+        /* on_left */ false,
+        Value::MAX_BLOB_LENGTH as usize,
+    )
+}
+
+pub fn exec_rpad_with_limit(
+    input: &Value,
+    length: &Value,
+    fill: Option<&Value>,
+    limit: usize,
+) -> Result<Value> {
+    pad(input, length, fill, /* on_left */ false, limit)
 }
 
 /// Shared body for [`exec_lpad`] / [`exec_rpad`]. The only difference between
 /// the two is which side the padding goes on, so we route by a boolean to
 /// avoid duplicating the truncation, count, and fill-cycling logic.
-fn pad(input: &Value, length: &Value, fill: Option<&Value>, on_left: bool) -> Result<Value> {
+fn pad(
+    input: &Value,
+    length: &Value,
+    fill: Option<&Value>,
+    on_left: bool,
+    limit: usize,
+) -> Result<Value> {
     let s = match input {
         Value::Null => return Ok(Value::Null),
         Value::Text(t) => t.as_str().to_owned(),
@@ -72,7 +118,7 @@ fn pad(input: &Value, length: &Value, fill: Option<&Value>, on_left: bool) -> Re
         return Ok(Value::build_text(String::new()));
     }
     // Check before allocating: the allocator aborts the process on failure.
-    if target_len > Value::MAX_BLOB_LENGTH {
+    if target_len > limit as i64 {
         return Err(LimboError::TooBig);
     }
     let target_len = target_len as usize;
@@ -112,7 +158,7 @@ fn pad(input: &Value, length: &Value, fill: Option<&Value>, on_left: bool) -> Re
     let (Some(whole_fill_bytes), Some(result_bytes)) = (whole_fill_bytes, result_bytes) else {
         return Err(LimboError::TooBig);
     };
-    crate::vdbe::value::check_length(result_bytes)?;
+    crate::vdbe::value::check_length(result_bytes, limit)?;
     let mut result = String::with_capacity(result_bytes);
     if !on_left {
         result.push_str(&s);

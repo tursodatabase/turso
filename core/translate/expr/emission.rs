@@ -346,6 +346,7 @@ pub(crate) fn emit_returning_results<'a>(
                 dest_reg: crate::vdbe::insn::to_u32(record_reg),
                 index_name: None,
                 affinity_str: None,
+                returning: true,
             });
             program.emit_insn(Insn::NewRowid {
                 cursor: buf.cursor_id,
@@ -356,7 +357,7 @@ pub(crate) fn emit_returning_results<'a>(
                 cursor: buf.cursor_id,
                 key_reg: eph_rowid_reg,
                 record_reg,
-                flag: InsertFlags::new().is_ephemeral_table_insert().returning(),
+                flag: InsertFlags::new().is_ephemeral_table_insert(),
                 table_name: String::new(),
             });
         } else {

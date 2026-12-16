@@ -1141,6 +1141,7 @@ fn emit_create_type_row(
             dest_reg: to_u32(index_record_reg),
             index_name: Some(index.name.as_str().to_string()),
             affinity_str: None,
+            returning: false,
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id,
@@ -1158,6 +1159,7 @@ fn emit_create_type_row(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::Insert {
         cursor: types_cursor_id,
@@ -1466,6 +1468,7 @@ pub fn emit_schema_entry(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
 
     program.emit_insn(Insn::Insert {

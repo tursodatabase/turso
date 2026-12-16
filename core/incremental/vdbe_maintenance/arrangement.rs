@@ -277,6 +277,7 @@ fn emit_output_arrangement(
         dest_reg: to_u32(state_record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::Insert {
         cursor: table_cursor,
@@ -300,6 +301,7 @@ fn emit_output_arrangement(
         dest_reg: to_u32(index_record_reg),
         index_name: Some(index.name.as_str().to_string()),
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::IdxInsert {
         cursor_id: index_cursor,

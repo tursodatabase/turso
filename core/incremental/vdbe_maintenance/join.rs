@@ -342,6 +342,7 @@ pub(super) fn emit_inner_join(
                                 dest_reg: to_u32(eph_rec_start + position),
                                 index_name: None,
                                 affinity_str: None,
+                                returning: false,
                             });
                         }
                     }
@@ -806,6 +807,7 @@ pub(super) fn emit_semi_or_anti_join(
         dest_reg: to_u32(state_record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::Insert {
         cursor: state_cursor,
@@ -916,6 +918,7 @@ fn emit_add_change_subroutine(
         dest_reg: to_u32(sums_record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::Insert {
         cursor: changes_cursor,

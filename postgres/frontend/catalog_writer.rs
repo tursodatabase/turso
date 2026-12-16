@@ -433,6 +433,7 @@ impl CatalogWriter {
             dest_reg: to_u32(record_reg),
             index_name: None,
             affinity_str: None,
+            returning: false,
         });
         program.emit_insn(Insn::Insert {
             cursor: self.table_cursor,
@@ -500,6 +501,7 @@ impl CatalogWriter {
             dest_reg: to_u32(record_reg),
             index_name: Some(index.name.clone()),
             affinity_str: None,
+            returning: false,
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: index.cursor,

@@ -1576,6 +1576,7 @@ fn emit_ctas_insert(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: Some(affinity_str),
+        returning: false,
     });
 
     let rowid_reg = program.alloc_register();
@@ -2360,6 +2361,7 @@ pub fn translate_create_virtual_table(
             dest_reg: to_u32(args_record_reg),
             index_name: None,
             affinity_str: None,
+            returning: false,
         });
         Some(args_record_reg)
     } else {
@@ -2740,6 +2742,7 @@ pub fn translate_drop_table(
             dest_reg: to_u32(new_record_register),
             index_name: None,
             affinity_str: None,
+            returning: false,
         });
         program.emit_insn(Insn::Delete {
             cursor_id: sqlite_schema_cursor_id_1,

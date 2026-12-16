@@ -245,6 +245,7 @@ pub(super) fn open_in_seek_source_cursor(
                     dest_reg: to_u32(record_reg),
                     index_name: None,
                     affinity_str: index.is_none().then(|| affinity_str.clone()),
+                    returning: false,
                 });
                 program.emit_insn(Insn::IdxInsert {
                     cursor_id: eph_cursor,

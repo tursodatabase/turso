@@ -391,6 +391,9 @@ pub struct ProgramBuilder {
     /// True once code that may raise an ABORT was emitted. See
     /// [`Self::mark_may_abort`].
     emitted_abort: bool,
+    /// True once an instruction that can emit `TooBig` for a value or row
+    /// limit was emitted. See [`Self::may_abort`].
+    emitted_size_check: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -1014,6 +1017,7 @@ impl ProgramBuilder {
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
             emitted_abort: false,
+            emitted_size_check: false,
             trigger,
             resolve_type: ResolveType::Abort,
             trigger_conflict_override: None,
@@ -1230,7 +1234,10 @@ impl ProgramBuilder {
     /// monotonic bit (not folded into the flag) because the analysis assigns
     /// the flag mid-translation and would clobber it.
     pub const fn may_abort(&self) -> bool {
-        self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
+        self.flags.may_abort()
+            || self.emitted_function_call
+            || self.emitted_abort
+            || self.emitted_size_check
     }
 
     /// Record that code emitted into this program may raise an ABORT: a call
@@ -1676,6 +1683,27 @@ impl ProgramBuilder {
         // type; see Self::may_abort.
         if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
             self.emitted_function_call = true;
+        }
+        // These instructions can reject a value or a row after a statement has
+        // changed a table. Mark the program during translation so a statement
+        // prepared before the host sets limits still opens a statement journal.
+        if matches!(
+            &insn,
+            Insn::String8 { .. }
+                | Insn::Blob { .. }
+                | Insn::MakeRecord { .. }
+                | Insn::Cast { .. }
+                | Insn::Concat { .. }
+                | Insn::AggStep { .. }
+                | Insn::AggFinal { .. }
+                | Insn::AggValue { .. }
+                | Insn::Column { .. }
+                | Insn::RowData { .. }
+                | Insn::SorterData { .. }
+                | Insn::Insert { .. }
+                | Insn::ResultRow { .. }
+        ) {
+            self.emitted_size_check = true;
         }
         if let Insn::Halt {
             err_code, on_error, ..

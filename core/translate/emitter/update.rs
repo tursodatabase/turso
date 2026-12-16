@@ -2077,6 +2077,7 @@ fn emit_update_insns<'a>(
                     dest_reg: to_u32(record_reg),
                     index_name: None,
                     affinity_str: None,
+                    returning: false,
                 });
                 Some(record_reg)
             } else {
@@ -2539,6 +2540,7 @@ fn emit_update_index_and_fk_checks(
             dest_reg: to_u32(*record_reg),
             index_name: Some(index.name.as_str().to_string()),
             affinity_str: None,
+            returning: false,
         });
 
         // Handle unique constraint BEFORE IdxDelete (matches SQLite order).

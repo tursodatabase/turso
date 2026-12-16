@@ -98,6 +98,7 @@ pub(super) fn emit_exact_value_record(
         dest_reg: to_u32(dest),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
 }
 
@@ -274,6 +275,7 @@ pub(super) fn emit_add_to_member(
         dest_reg: to_u32(record_reg),
         index_name: None,
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::Insert {
         cursor: table.table_cursor_id,
@@ -299,6 +301,7 @@ pub(super) fn emit_add_to_member(
         dest_reg: to_u32(record_reg),
         index_name: Some(table.index_name.clone()),
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::IdxInsert {
         cursor_id: table.index_cursor_id,

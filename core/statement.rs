@@ -350,11 +350,12 @@ impl Statement {
                 format: EqpFormat::Json,
             } => (EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(), 0),
         };
-        let state = vdbe::ProgramState::new_with_nan_policy(
+        let mut state = vdbe::ProgramState::new_with_nan_policy(
             max_registers,
             cursor_count,
             connection.nan_policy(),
         );
+        state.set_sql_limits(connection.get_sql_limits());
         let alloc = connection.db.allocators.statement.clone();
         let state =
             crate::with_statement_allocation_site!(ProgramState, DynBox::try_new_in(state, alloc))?;
@@ -625,6 +626,9 @@ impl Statement {
             ));
         }
         self.stepped = true;
+        // Take the limits before prepare_step: a reprepare in that step and
+        // every instruction of this step must see one snapshot.
+        self.state.set_sql_limits(self.connection.get_sql_limits());
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
         // `prepare_step` must not re-register this statement as a root.
@@ -639,7 +643,6 @@ impl Statement {
                 return Ok(result);
             }
         }
-        let _limit = crate::vdbe::value::ValueLimit::enter(self.connection.value_limit());
         let res = match self.query_mode {
             QueryMode::Normal => {
                 match self.program.normal_step(
@@ -1021,6 +1024,12 @@ impl Statement {
     /// statement that runs it.
     pub(crate) fn set_query_deadline(&mut self, deadline: Option<crate::MonotonicInstant>) {
         self.state.query_deadline = deadline;
+    }
+
+    /// Makes a trigger or foreign key action use the byte limits of the
+    /// statement that runs it, as one snapshot for the whole step.
+    pub(crate) fn set_sql_limits(&mut self, limits: crate::SqlLimits) {
+        self.state.set_sql_limits(limits);
     }
 
     pub(crate) fn abort_subprogram(&mut self, err: Option<&LimboError>) -> Result<()> {
@@ -1623,9 +1632,7 @@ impl Statement {
     }
 
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
-        if value.payload_bytes() > self.connection.value_limit() {
-            return Err(LimboError::TooBig);
-        }
+        self.connection.get_sql_limits().check_value(&value)?;
         // The first push to a Vec makes room for 4 values, also when the
         // program has one parameter. Thus the first bind makes room for the
         // parameters of the program only. A clear of the bindings keeps the

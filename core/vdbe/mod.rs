@@ -82,7 +82,8 @@ use crate::{
     },
 };
 use crate::{
-    AtomicBool, CaptureDataChangesInfo, Connection, MvStore, Result, Statement, TransactionState,
+    AtomicBool, CaptureDataChangesInfo, Connection, MvStore, Result, SqlLimits, Statement,
+    TransactionState,
 };
 use branches::{mark_unlikely, unlikely};
 use builder::{CursorKey, QueryMode};
@@ -1188,6 +1189,9 @@ pub struct ProgramState {
     /// Indicate whether an [Insn::Once] instruction at a given program counter position has already been executed, well, once.
     once: SmallVec<[u32; 4]>,
     pub execution_state: ProgramExecutionState,
+    /// Byte limits copied from the connection for this execution. The VM
+    /// reads them instead of the connection, so one step sees one snapshot.
+    pub(crate) sql_limits: SqlLimits,
     returning_bytes: u64,
     /// Per-execution statement deadline derived from the connection query timeout.
     /// `None` means no timeout.
@@ -1401,6 +1405,7 @@ impl ProgramState {
             ended_coroutine: vec![],
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
+            sql_limits: SqlLimits::new(),
             returning_bytes: 0,
             query_deadline: None,
             explicit_checkpoint_guard: None,
@@ -1448,6 +1453,12 @@ impl ProgramState {
             mv_store_cache: None,
             pending_fresh_tx: None,
         }
+    }
+
+    /// Set the byte limits for the next instructions and for record decoding.
+    pub(crate) fn set_sql_limits(&mut self, limits: SqlLimits) {
+        self.sql_limits = limits;
+        self.registers.set_value_limit(limits.value_bytes());
     }
 
     pub fn set_register(&mut self, idx: usize, value: Register) {
@@ -4697,6 +4708,7 @@ pub trait ValueIteratorExt {
         n: usize,
         dest: &mut Register,
         nan_policy: NanPolicy,
+        value_limit: usize,
     ) -> Option<Result<()>>;
 
     /// Skips `skip` elements, then decodes one value into each register of `dests` in order.
@@ -4708,6 +4720,7 @@ pub trait ValueIteratorExt {
         skip: usize,
         dests: &mut [Register],
         nan_policy: NanPolicy,
+        value_limit: usize,
     ) -> Result<usize>;
 }
 
@@ -4718,6 +4731,7 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         n: usize,
         dest: &mut Register,
         nan_policy: NanPolicy,
+        value_limit: usize,
     ) -> Option<Result<()>> {
         let mut header = self.header_section_ref();
         let mut data = self.data_section_ref();
@@ -4735,7 +4749,8 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         };
         // Update iterator state
         self.set_header_section(header);
-        let result = decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy);
+        let result =
+            decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy, value_limit);
         self.set_data_section(data);
         Some(result)
     }
@@ -4749,6 +4764,7 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
         skip: usize,
         dests: &mut [Register],
         nan_policy: NanPolicy,
+        value_limit: usize,
     ) -> Result<usize> {
         let mut header = self.header_section_ref();
         let mut data = self.data_section_ref();
@@ -4759,7 +4775,13 @@ impl<'a> ValueIteratorExt for crate::types::ValueIterator<'a> {
                 break;
             }
             let serial_type = read_serial_type(&mut header)?;
-            decode_serial_type_into_register(serial_type, &mut data, dest, nan_policy)?;
+            decode_serial_type_into_register(
+                serial_type,
+                &mut data,
+                dest,
+                nan_policy,
+                value_limit,
+            )?;
             decoded += 1;
         }
         self.set_header_section(header);
@@ -4869,6 +4891,7 @@ pub(crate) fn decode_serial_type_into_register(
     data: &mut &[u8],
     dest: &mut Register,
     nan_policy: NanPolicy,
+    value_limit: usize,
 ) -> Result<()> {
     use crate::types::Extendable;
     match serial_type {
@@ -4975,7 +4998,7 @@ pub(crate) fn decode_serial_type_into_register(
             if unlikely(data.len() < content_size) {
                 return Err(LimboError::Corrupt("Invalid Blob value".into()));
             }
-            value::check_length(content_size)?;
+            value::check_length(content_size, value_limit)?;
             let blob_data = &data[..content_size];
             match dest {
                 Register::Value(Value::Blob(existing_blob)) => {
@@ -4991,7 +5014,7 @@ pub(crate) fn decode_serial_type_into_register(
             if unlikely(data.len() < content_size) {
                 return Err(LimboError::Corrupt("Invalid Text value".into()));
             }
-            value::check_length(content_size)?;
+            value::check_length(content_size, value_limit)?;
             let text_data = &data[..content_size];
             match dest {
                 Register::Value(Value::Text(existing_text)) => {
@@ -5067,7 +5090,12 @@ mod tests {
     fn decode_one_text(payload: &[u8], destination: &mut Register) -> Result<()> {
         let mut iterator = crate::types::ValueIterator::new(payload)?;
         iterator
-            .nth_into_register(0, destination, NanPolicy::Null)
+            .nth_into_register(
+                0,
+                destination,
+                NanPolicy::Null,
+                crate::SqlLimits::new().value_bytes(),
+            )
             .expect("record contains one value")
     }
 
@@ -5159,7 +5187,12 @@ mod tests {
         let mut destination = Register::Value(Value::Null);
 
         let result = iterator
-            .nth_into_register(0, &mut destination, NanPolicy::Null)
+            .nth_into_register(
+                0,
+                &mut destination,
+                NanPolicy::Null,
+                crate::SqlLimits::new().value_bytes(),
+            )
             .expect("record contains one value");
 
         assert!(

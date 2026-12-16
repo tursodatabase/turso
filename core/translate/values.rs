@@ -315,6 +315,7 @@ fn emit_values_to_index(
             dest_reg: to_u32(record_reg),
             index_name: Some(index.name.as_str().to_string()),
             affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
+            returning: false,
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: *cursor_id,
@@ -347,6 +348,7 @@ fn emit_values_to_table(
         dest_reg: to_u32(record_reg),
         index_name: Some(table.name.key()),
         affinity_str: None,
+        returning: false,
     });
     program.emit_insn(Insn::NewRowid {
         cursor: *cursor_id,
