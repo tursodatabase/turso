@@ -1039,7 +1039,7 @@ impl Statement {
         let result = self
             .program
             .abort(&self.connection, &self.pager, err, &mut self.state, false);
-        self.state.mark_aborted(err);
+        self.state.mark_aborted();
         result
     }
 

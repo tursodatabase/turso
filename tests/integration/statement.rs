@@ -740,7 +740,7 @@ fn test_metrics_include_subprogram_writes() {
 }
 
 #[test]
-fn terminal_failure_and_interrupt_stay_sticky_until_reset() {
+fn a_failed_run_clears_its_row_id_and_an_interrupted_run_resumes() {
     let conn = constraint_test_connection();
     let mut stmt = conn
         .prepare("INSERT INTO deferred_child VALUES (99) RETURNING pid")
@@ -754,9 +754,9 @@ fn terminal_failure_and_interrupt_stay_sticky_until_reset() {
     );
     assert_eq!(stmt.execution_state(), ProgramExecutionState::Failed);
     assert_eq!(stmt.last_insert_rowid(), None);
-    let repeated = stmt.step().unwrap_err();
-    assert_eq!(repeated.to_string(), error.to_string());
-    assert_eq!(stmt.execution_state(), ProgramExecutionState::Failed);
+    // A later step resumes at the failing instruction and can reach Done,
+    // but the failed attempt's row ID stays cleared.
+    assert!(matches!(stmt.step().unwrap(), StepResult::Done));
     assert_eq!(stmt.last_insert_rowid(), None);
     stmt.reset().unwrap();
 
@@ -771,22 +771,24 @@ fn terminal_failure_and_interrupt_stay_sticky_until_reset() {
         ProgramExecutionState::Interrupted
     );
     assert_eq!(interrupted.last_insert_rowid(), None);
-    assert!(matches!(interrupted.step().unwrap(), StepResult::Interrupt));
-    assert_eq!(
-        interrupted.execution_state(),
-        ProgramExecutionState::Interrupted
-    );
-    assert_eq!(interrupted.last_insert_rowid(), None);
-    interrupted.reset().unwrap();
+    // An interrupted run resumes on the next step, as after a busy pause,
+    // and only then reports the row ID of the completed insert.
+    assert!(matches!(interrupted.step().unwrap(), StepResult::Done));
+    assert_eq!(interrupted.execution_state(), ProgramExecutionState::Done);
+    assert_eq!(interrupted.last_insert_rowid(), Some(2));
 
     let mut inserted = conn
-        .prepare("INSERT INTO parent (id, code, score) VALUES (2, 'b', 1)")
+        .prepare("INSERT INTO parent (id, code, score) VALUES (3, 'c', 1)")
         .unwrap();
     inserted.run_ignore_rows().unwrap();
-    assert_eq!(inserted.last_insert_rowid(), Some(2));
-    assert!(matches!(inserted.step().unwrap(), StepResult::Done));
-    assert_eq!(inserted.execution_state(), ProgramExecutionState::Done);
-    assert_eq!(inserted.last_insert_rowid(), Some(2));
+    assert_eq!(inserted.last_insert_rowid(), Some(3));
+
+    // A step after Done runs the statement again, as sqlite3_step does.
+    let mut selected = conn.prepare("SELECT id FROM parent WHERE id = 3").unwrap();
+    assert!(matches!(selected.step().unwrap(), StepResult::Row));
+    assert!(matches!(selected.step().unwrap(), StepResult::Done));
+    assert!(matches!(selected.step().unwrap(), StepResult::Row));
+    assert!(matches!(selected.step().unwrap(), StepResult::Done));
 }
 
 #[test]

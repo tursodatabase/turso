@@ -1326,9 +1326,6 @@ pub struct ProgramState {
     /// The last row ID inserted by the current run, reported once the run
     /// completes successfully.
     pub(crate) last_insert_rowid: Option<i64>,
-    /// The error that moved the run to `Failed`, returned again by later
-    /// steps until reset.
-    terminal_error: Option<Box<LimboError>>,
     /// The connection's MvStore handle, revalidated with one pointer compare
     /// per use instead of a full ArcSwap load (see `ProgramState::mv_store`).
     mv_store_cache: Option<arc_swap::Cache<MvStoreHandle, Option<Arc<MvStore>>>>,
@@ -1444,7 +1441,6 @@ impl ProgramState {
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
             last_insert_rowid: None,
-            terminal_error: None,
             explain_state: RwLock::new(None),
             pending_fail_error: None,
             halt_in_progress: false,
@@ -1559,9 +1555,12 @@ impl ProgramState {
             )
     }
 
-    /// Begin one step of the current run. A terminal outcome is repeated
-    /// without running bytecode again, so a failed or interrupted statement
-    /// stays that way until reset.
+    /// Begin one step of the current run. An interrupted or failed run
+    /// resumes at the instruction that stopped it, as after a busy or I/O
+    /// pause; `mark_failed` has cleared the insert row ID, so a run that
+    /// then completes does not report the failed attempt as a success. A
+    /// done run starts again from the first instruction, as `sqlite3_step`
+    /// does after `SQLITE_DONE`.
     fn begin_step(&mut self) -> Option<ProgramStep> {
         self.result_row = None;
         match self.execution_state {
@@ -1571,15 +1570,16 @@ impl ProgramState {
             }
             // A pending interrupt stays set until the next instruction checks it.
             ProgramExecutionState::Interrupting => None,
-            ProgramExecutionState::Done => Some(ProgramStep::Done),
-            ProgramExecutionState::Interrupted => Some(ProgramStep::Interrupt),
-            ProgramExecutionState::Failed => Some(ProgramStep::Error(
-                self.terminal_error.clone().unwrap_or_else(|| {
-                    Box::new(LimboError::InternalError(
-                        "failed statement has no recorded error".to_string(),
-                    ))
-                }),
-            )),
+            ProgramExecutionState::Done => {
+                self.pc = 0;
+                self.last_insert_rowid = None;
+                self.execution_state = ProgramExecutionState::Running;
+                None
+            }
+            ProgramExecutionState::Interrupted | ProgramExecutionState::Failed => {
+                self.execution_state = ProgramExecutionState::Running;
+                None
+            }
         }
     }
 
@@ -1596,16 +1596,16 @@ impl ProgramState {
         self.execution_state = ProgramExecutionState::Interrupted;
     }
 
-    fn mark_failed(&mut self, error: Box<LimboError>) {
+    fn mark_failed(&mut self) {
         self.execution_state = ProgramExecutionState::Failed;
-        self.terminal_error = Some(error);
+        self.last_insert_rowid = None;
     }
 
     /// Mark a subprogram statement failed after the parent aborts it. The
-    /// statement is not reused, but a later step still repeats the failure.
-    pub(crate) fn mark_aborted(&mut self, error: Option<&LimboError>) {
+    /// parent resets subprograms before reuse.
+    pub(crate) fn mark_aborted(&mut self) {
         self.execution_state = ProgramExecutionState::Failed;
-        self.terminal_error = error.cloned().map(Box::new);
+        self.last_insert_rowid = None;
     }
 
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
@@ -1721,7 +1721,6 @@ impl ProgramState {
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
         self.last_insert_rowid = None;
-        self.terminal_error = None;
         // reset has exclusive access, so no lock or atomic store is needed.
         if let Some(explain_state) = self.explain_state.get_mut() {
             explain_state.clear();
@@ -2740,8 +2739,8 @@ impl Program {
             Ok(StepResult::Interrupt) => {
                 state.mark_interrupted();
             }
-            Err(error) => {
-                state.mark_failed(error.clone());
+            Err(_) => {
+                state.mark_failed();
             }
             _ => {}
         }
@@ -3041,7 +3040,7 @@ impl Program {
                     ProgramStep::Row => {}
                     ProgramStep::Done => state.mark_done(),
                     ProgramStep::Interrupt => state.mark_interrupted(),
-                    ProgramStep::Error(error) => state.mark_failed(error.clone()),
+                    ProgramStep::Error(_) => state.mark_failed(),
                     _ => {}
                 }
                 result
