@@ -33,14 +33,6 @@ pub trait VirtualTable: Debug + Send + Sync {
     fn readonly(&self) -> bool {
         true
     }
-    /// Whether VOpen keeps an open cursor of this table when it runs again,
-    /// as it does for each outer row of a correlated subquery. The next
-    /// filter then runs on the kept cursor. Return `true` only when the
-    /// data that a cursor reads in `open` or keeps between filters may last
-    /// for the whole run of the statement.
-    fn vopen_keeps_cursor(&self) -> bool {
-        false
-    }
     fn create_update(&mut self, _args: Vec<Value>) -> Result<Box<dyn TableUpdate>> {
         Err(LimboError::ReadOnly)
     }
@@ -63,9 +55,8 @@ pub trait VirtualTable: Debug + Send + Sync {
 
 pub trait VirtualTableCursor: Send + Sync {
     /// Starts a new scan with `args`. The engine can call it many times on
-    /// one cursor: for each row of an outer loop, and, when the table says
-    /// [VirtualTable::vopen_keeps_cursor], for each run of a correlated
-    /// subquery.
+    /// one cursor: for each row of an outer loop, and for each run of a
+    /// correlated subquery.
     fn filter(&mut self, args: &[Value], idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool>;
     fn next(&mut self) -> IOResultOr<bool>;
     fn column(&mut self, column: usize) -> IOResultOr<Value>;
@@ -115,11 +106,9 @@ impl NativeTable {
     }
 
     pub(crate) fn open(&self, connection: Arc<Connection>, vtab_id: u64) -> Result<NativeCursor> {
-        let table = self.0.read();
         Ok(NativeCursor {
-            cursor: table.open(connection)?,
+            cursor: self.0.read().open(connection)?,
             vtab_id,
-            vopen_keeps_cursor: table.vopen_keeps_cursor(),
         })
     }
 
@@ -174,7 +163,6 @@ trait TableInstance: Debug + Send + Sync {
         order_by: &[OrderByInfo],
     ) -> Result<IndexInfo, ResultCode>;
     fn readonly(&self) -> bool;
-    fn vopen_keeps_cursor(&self) -> bool;
     fn create_update(&mut self, args: Vec<Value>) -> Result<Box<dyn TableUpdate>>;
     fn begin(&mut self) -> Result<()>;
     fn commit(&mut self) -> Result<()>;
@@ -198,10 +186,6 @@ impl<T: VirtualTable> TableInstance for T {
 
     fn readonly(&self) -> bool {
         VirtualTable::readonly(self)
-    }
-
-    fn vopen_keeps_cursor(&self) -> bool {
-        VirtualTable::vopen_keeps_cursor(self)
     }
 
     fn create_update(&mut self, args: Vec<Value>) -> Result<Box<dyn TableUpdate>> {
@@ -232,6 +216,4 @@ impl<T: VirtualTable> TableInstance for T {
 pub(crate) struct NativeCursor {
     pub(crate) cursor: Box<dyn VirtualTableCursor>,
     pub(crate) vtab_id: u64,
-    /// What [VirtualTable::vopen_keeps_cursor] of the table said.
-    pub(crate) vopen_keeps_cursor: bool,
 }

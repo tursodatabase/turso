@@ -617,12 +617,6 @@ impl VirtualTable for CatalogVTab {
         })
     }
 
-    /// A filter reads the tombstones and the stored rows again. A cursor
-    /// keeps only built-in rows, which do not change.
-    fn vopen_keeps_cursor(&self) -> bool {
-        true
-    }
-
     /// Uses equalities on the first columns of the key to read only the
     /// rows with these key values. `idx_num` is the number of key columns
     /// with an equality, and the arguments are their values in key order.

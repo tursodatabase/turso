@@ -383,21 +383,6 @@ impl VirtualTableCursor {
         self.null_flag
     }
 
-    /// Whether VOpen keeps this cursor when it runs again: the cursor of an
-    /// internal virtual table, or of a native one whose table says
-    /// [crate::native_ext::VirtualTable::vopen_keeps_cursor]. Pragma and C
-    /// extension cursors are opened again.
-    pub(crate) fn vopen_keeps(&self) -> bool {
-        match &self.inner {
-            VirtualTableCursorInner::Internal(_) => true,
-            VirtualTableCursorInner::External(crate::ext::ExtensionCursor::Native(cursor)) => {
-                cursor.vopen_keeps_cursor
-            }
-            VirtualTableCursorInner::External(crate::ext::ExtensionCursor::C(_))
-            | VirtualTableCursorInner::Pragma(_) => false,
-        }
-    }
-
     pub(crate) fn needs_close_at_done(&self) -> bool {
         matches!(&self.inner, VirtualTableCursorInner::External(cursor) if cursor.needs_close_at_done())
     }

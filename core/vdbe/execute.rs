@@ -1553,13 +1553,18 @@ pub fn op_vopen(
         .cursors
         .get_mut(*cursor_id)
         .unwrap_or_else(|| panic!("cursor id {} out of bounds", *cursor_id));
-    // A correlated subquery runs VOpen again for each outer row. The slot of a
-    // cursor id belongs to one virtual table in a program, and the VFilter
-    // after VOpen starts a new scan, so a cursor that VOpen may keep is kept
-    // with its buffers, as SQLite's OP_VOpen keeps an open cursor.
-    if !matches!(slot, Some(Cursor::Virtual(cursor)) if cursor.vopen_keeps()) {
-        let cursor = virtual_table.open(connection.clone())?;
-        slot.replace(Cursor::Virtual(cursor));
+    // A correlated subquery runs VOpen again for each outer row. The VFilter
+    // after VOpen starts a new scan, so an open cursor is kept with its
+    // buffers, as SQLite's OP_VOpen keeps an open cursor.
+    match slot {
+        Some(Cursor::Virtual(cursor)) => assert!(
+            cursor.vtab_id().is_none_or(|id| id == virtual_table.id()),
+            "the slot of cursor id {cursor_id} belongs to one virtual table in a program"
+        ),
+        _ => {
+            let cursor = virtual_table.open(connection.clone())?;
+            slot.replace(Cursor::Virtual(cursor));
+        }
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)

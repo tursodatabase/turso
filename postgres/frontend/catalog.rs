@@ -5416,12 +5416,6 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
         })
     }
 
-    /// A cursor keeps its rows only when they come from the schema, which a
-    /// statement sees as its first read saw it (see `SnapshotCursor`).
-    fn vopen_keeps_cursor(&self) -> bool {
-        true
-    }
-
     fn best_index(
         &self,
         constraints: &[ConstraintInfo],
