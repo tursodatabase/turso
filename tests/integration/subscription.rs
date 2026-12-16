@@ -740,10 +740,8 @@ fn repeated_nextval_on_one_cursor_stays_silent() {
 fn trigger_sequence_exhaustion_discards_outer_statement_captures() {
     let db = TempDatabase::builder().with_mvcc(true).build();
     let conn = db.connect_limbo();
-    conn.execute("CREATE TABLE src(id INTEGER PRIMARY KEY)")
-        .unwrap();
-    conn.execute("CREATE TABLE dst(id INTEGER PRIMARY KEY)")
-        .unwrap();
+    conn.execute("CREATE TABLE src(x)").unwrap();
+    conn.execute("CREATE TABLE dst(x)").unwrap();
     conn.execute("CREATE SEQUENCE s MINVALUE 0 MAXVALUE 1 START 1")
         .unwrap();
     conn.execute(
@@ -852,6 +850,56 @@ fn attached_schema_change_invalidates_row_filter() {
         sub.try_recv(),
         Some(ChangeBatch::Refresh),
         "attached schema publication must invalidate main row filters"
+    );
+    assert_eq!(sub.try_recv(), None);
+}
+
+#[test]
+fn attached_auto_checkpoint_keeps_row_filter_exact() {
+    let opts = || turso_core::DatabaseOpts::new().with_attach(true);
+    let target = TempDatabase::builder()
+        .with_opts(opts())
+        .with_mvcc(true)
+        .build();
+    let target_conn = target.connect_limbo();
+    target_conn
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    target_conn
+        .execute("CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    let sub = target
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(2)],
+        })
+        .unwrap();
+
+    let other = TempDatabase::builder()
+        .with_opts(opts())
+        .with_mvcc(true)
+        .build();
+    let other_conn = other.connect_limbo();
+    other_conn
+        .execute(format!("ATTACH '{}' AS aux", target.path.display()))
+        .unwrap();
+    target
+        .db
+        .get_mv_store()
+        .as_ref()
+        .expect("target uses MVCC")
+        .set_checkpoint_threshold(0);
+    other_conn
+        .execute("INSERT INTO aux.t VALUES(1, 0)")
+        .unwrap();
+    assert_eq!(sub.try_recv(), None);
+
+    target_conn.execute("INSERT INTO t VALUES(2, 1)").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        Some(batch("t", [vec![Value::from_i64(2)]])),
+        "an attached physical checkpoint must not make row filters stale"
     );
     assert_eq!(sub.try_recv(), None);
 }

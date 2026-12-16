@@ -359,11 +359,23 @@ pub(crate) struct ChangeRegistry {
     state: Mutex<RegistryState>,
     #[cfg(test)]
     registration_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    registration_inserted_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    schema_changed_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for ChangeRegistry {
     fn default() -> Self {
         Self::new(SqliteIdentRules::get())
+    }
+}
+
+#[cfg(test)]
+fn run_test_hook(slot: &Mutex<Option<Box<dyn Fn() + Send + Sync>>>) {
+    let hook = slot.lock().take();
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -375,20 +387,39 @@ impl ChangeRegistry {
             state: Mutex::default(),
             #[cfg(test)]
             registration_hook: Mutex::new(None),
+            #[cfg(test)]
+            registration_inserted_hook: Mutex::new(None),
+            #[cfg(test)]
+            schema_changed_hook: Mutex::new(None),
         }
     }
 
     #[cfg(test)]
     fn run_registration_hook(&self) {
-        let hook = self.registration_hook.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
+        run_test_hook(&self.registration_hook);
+    }
+
+    #[cfg(test)]
+    fn run_registration_inserted_hook(&self) {
+        run_test_hook(&self.registration_inserted_hook);
     }
 
     #[cfg(test)]
     pub(crate) fn set_registration_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.registration_hook.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_registration_inserted_hook_for_test(
+        &self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) {
+        *self.registration_inserted_hook.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_schema_changed_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.schema_changed_hook.lock() = Some(Box::new(hook));
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -399,6 +430,8 @@ impl ChangeRegistry {
     /// The database schema mutex stays held around this call, so a concurrent
     /// registration either sees the new schema or is marked stale here.
     pub(crate) fn schema_changed(&self) {
+        #[cfg(test)]
+        run_test_hook(&self.schema_changed_hook);
         let state = self.state.lock();
         for listener in state.buckets.values().flatten() {
             if matches!(listener.filter, ChangeFilter::Row { .. }) {
@@ -672,30 +705,35 @@ impl Database {
         let lookup = filter.lookup(rules);
         #[cfg(test)]
         self.subscriptions.run_registration_hook();
-        let mut state = self.subscriptions.state.lock();
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .expect("subscription ID exhausted");
-        let listener = Arc::new(Listener {
-            id: state.generation,
-            filter,
-            lookup,
-            rules,
-            stale_row_filter: AtomicBool::new(false),
-            inbox: Mutex::default(),
-            ready: Condvar::new(),
-        });
-        state
-            .buckets
-            .entry(listener.lookup.clone())
-            .or_default()
-            .push(listener.clone());
-        self.subscriptions.active.store(true, Ordering::Release);
-        Ok(ChangeSubscription {
-            listener,
-            registry: Arc::downgrade(&self.subscriptions),
-        })
+        {
+            let mut state = self.subscriptions.state.lock();
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .expect("subscription ID exhausted");
+            let listener = Arc::new(Listener {
+                id: state.generation,
+                filter,
+                lookup,
+                rules,
+                stale_row_filter: AtomicBool::new(false),
+                inbox: Mutex::default(),
+                ready: Condvar::new(),
+            });
+            state
+                .buckets
+                .entry(listener.lookup.clone())
+                .or_default()
+                .push(listener.clone());
+            self.subscriptions.active.store(true, Ordering::Release);
+            drop(state);
+            #[cfg(test)]
+            self.subscriptions.run_registration_inserted_hook();
+            Ok(ChangeSubscription {
+                listener,
+                registry: Arc::downgrade(&self.subscriptions),
+            })
+        }
     }
 }
 
@@ -1270,6 +1308,55 @@ mod tests {
     use super::*;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::schema::{BTreeCharacteristics, ColDef, ColDefFlags, Type};
+    use crate::sync::RwLock;
+
+    #[derive(Debug)]
+    struct DummyVirtualTable;
+
+    impl crate::vtab::InternalVirtualTable for DummyVirtualTable {
+        fn name(&self) -> String {
+            "dup".to_string()
+        }
+
+        fn open(
+            &self,
+            _conn: Arc<crate::Connection>,
+        ) -> crate::Result<Arc<RwLock<dyn crate::vtab::InternalVirtualTableCursor>>> {
+            unreachable!("test virtual table is never queried")
+        }
+
+        fn best_index(
+            &self,
+            _constraints: &[turso_ext::ConstraintInfo],
+            _order_by: &[turso_ext::OrderByInfo],
+        ) -> std::result::Result<turso_ext::IndexInfo, turso_ext::ResultCode> {
+            unreachable!("test virtual table is never queried")
+        }
+
+        fn columns(&self) -> Vec<crate::ast::ColumnDefinition> {
+            vec![crate::vtab::column_definition("x", "INTEGER")]
+        }
+
+        fn superuser_only(&self) -> bool {
+            false
+        }
+    }
+
+    fn dummy_virtual_table() -> Arc<crate::vtab::VirtualTable> {
+        let columns = [crate::vtab::column_definition("x", "INTEGER")];
+        let table: Arc<RwLock<dyn crate::vtab::InternalVirtualTable>> =
+            Arc::new(RwLock::new(DummyVirtualTable));
+        Arc::new(
+            crate::vtab::VirtualTable::new_internal(
+                "dup".to_string(),
+                &columns,
+                turso_ext::VTabKind::TableValuedFunction,
+                table,
+                SqliteIdentRules::get(),
+            )
+            .unwrap(),
+        )
+    }
 
     fn schema_with_table(name: &str, ty_str: &str, ty: Type) -> Schema {
         let mut schema = Schema::new();
@@ -1323,6 +1410,15 @@ mod tests {
             });
         }
         let state_guard = db.subscriptions.state.lock();
+        let inserted_db = Arc::downgrade(&db);
+        db.subscriptions
+            .set_registration_inserted_hook_for_test(move || {
+                let db = inserted_db.upgrade().expect("database is alive");
+                assert!(
+                    !db.schema_lock_is_free_for_test(),
+                    "registration must hold the schema lock when it inserts the listener"
+                );
+            });
         let waiting_db = db.clone();
         let registration = std::thread::spawn(move || {
             waiting_db.subscribe_changes(ChangeFilter::Row {
@@ -1364,6 +1460,81 @@ mod tests {
                 primary_key: vec![Value::build_text("5")],
             }
         );
+    }
+
+    #[test]
+    fn schema_replacement_holds_lock_through_listener_invalidation() {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(DialectThatCannotParse)).unwrap();
+        db.replace_schema(Arc::new(schema_with_table("t", "TEXT", Type::Text)));
+        let subscription = db
+            .subscribe_changes(ChangeFilter::Row {
+                table: "t".into(),
+                primary_key: vec![Value::from_i64(5)],
+            })
+            .unwrap();
+        let hook_db = Arc::downgrade(&db);
+        db.subscriptions.set_schema_changed_hook_for_test(move || {
+            let db = hook_db.upgrade().expect("database is alive");
+            assert!(
+                !db.schema_lock_is_free_for_test(),
+                "schema replacement must hold the schema lock through listener invalidation"
+            );
+        });
+        db.replace_schema(Arc::new(schema_with_table("t", "INTEGER", Type::Integer)));
+        assert!(subscription
+            .listener
+            .stale_row_filter
+            .load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn failed_schema_mutation_keeps_schema_and_filters_exact() {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(DialectThatCannotParse)).unwrap();
+        db.replace_schema(Arc::new(schema_with_table("t", "TEXT", Type::Text)));
+        let subscription = db
+            .subscribe_changes(ChangeFilter::Row {
+                table: "t".into(),
+                primary_key: vec![Value::from_i64(5)],
+            })
+            .unwrap();
+
+        let schema_before = db.clone_schema();
+        let error = db
+            .with_schema_mut::<()>(|schema| {
+                schema.schema_version = 99;
+                Err(crate::LimboError::Busy)
+            })
+            .unwrap_err();
+        assert!(matches!(error, crate::LimboError::Busy));
+        assert!(
+            Arc::ptr_eq(&schema_before, &db.clone_schema()),
+            "a failed mutation must leave the shared schema unchanged"
+        );
+        assert_eq!(db.clone_schema().schema_version, 1);
+        assert!(!subscription
+            .listener
+            .stale_row_filter
+            .load(Ordering::Acquire));
+
+        db.register_virtual_table(dummy_virtual_table()).unwrap();
+        let fresh = db
+            .subscribe_changes(ChangeFilter::Row {
+                table: "t".into(),
+                primary_key: vec![Value::from_i64(5)],
+            })
+            .unwrap();
+        let schema_before_duplicate = db.clone_schema();
+        assert!(
+            db.register_virtual_table(dummy_virtual_table()).is_err(),
+            "duplicate virtual table registration must fail"
+        );
+        assert!(
+            Arc::ptr_eq(&schema_before_duplicate, &db.clone_schema()),
+            "a duplicate registration must leave the shared schema unchanged"
+        );
+        assert!(!fresh.listener.stale_row_filter.load(Ordering::Acquire));
     }
 
     #[test]

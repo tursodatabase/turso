@@ -3,6 +3,7 @@
 //! keeps a single `Database` per file, and the per-connection catalog of
 //! attached databases.
 
+use crate::alloc::TryClone;
 use crate::ast;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
@@ -3880,10 +3881,13 @@ impl Database {
     #[inline]
     pub(crate) fn with_schema_mut<T>(&self, f: impl FnOnce(&mut Schema) -> Result<T>) -> Result<T> {
         let mut schema_ref = self.schema.lock();
-        let schema = Schema::try_make_mut(&mut schema_ref)?;
-        let result = f(schema);
+        // Work on a private copy so a failed mutation leaves the shared schema
+        // unchanged.
+        let mut schema = schema_ref.as_ref().try_clone()?;
+        let value = f(&mut schema)?;
+        *schema_ref = Arc::new(schema);
         self.subscriptions.schema_changed();
-        result
+        Ok(value)
     }
 
     /// An empty schema for this database, which shares the ranks of its enum
