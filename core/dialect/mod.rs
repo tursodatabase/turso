@@ -38,6 +38,8 @@ pub use catalog::{
     RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
+#[doc(hidden)]
+pub use typing::__delegate_DialectTyping;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};

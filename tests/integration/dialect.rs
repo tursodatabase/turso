@@ -357,6 +357,7 @@ impl Dialect for TestDialect {
     }
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl DialectTyping for TestDialect {
     /// Types each `column + literal` on an INT column, in any part of `expr`,
     /// as a call of [TestDialect::MAX], and each `column - literal` as a call
@@ -408,10 +409,6 @@ impl DialectTyping for TestDialect {
             volatility: Volatility::Immutable,
             leakproof: false,
         }
-    }
-
-    fn untyped(&self, _part: Untyped) -> Result<()> {
-        Ok(())
     }
 
     fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {

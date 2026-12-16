@@ -9,6 +9,7 @@ use crate::{ast, Result};
 /// these. `scripts/lint/run.sh` refuses a default here.
 ///
 /// A dialect returns its implementation from [super::Dialect::typing].
+#[turso_macros::delegatable(module = crate::dialect)]
 pub trait DialectTyping {
     /// Replaces parts of the bound expression `expr` with typed nodes. The
     /// engine runs typed nodes as they are, and the rest by its own rules.
