@@ -236,7 +236,16 @@ impl PgConnection {
     }
 
     pub fn prepare(&self, sql: impl AsRef<str>) -> crate::Result<crate::Statement> {
-        prepare_statement(&self.inner, sql.as_ref()).map_err(Into::into)
+        self.prepare_with_types(sql, &[])
+    }
+
+    /// Prepare with the parameter OIDs supplied by the client. Zero requests inference.
+    pub fn prepare_with_types(
+        &self,
+        sql: impl AsRef<str>,
+        parameters: &[u32],
+    ) -> crate::Result<crate::Statement> {
+        prepare_statement(&self.inner, sql.as_ref(), parameters).map_err(Into::into)
     }
 
     pub fn prepare_copy_to_stdout(
@@ -334,7 +343,7 @@ impl Iterator for PgQueryRunner<'_> {
 
         let sql = &self.stmts[self.index];
         self.index += 1;
-        let res = prepare_statement(self.conn, sql)
+        let res = prepare_statement(self.conn, sql, &[])
             .map(Some)
             .map_err(Into::into);
         Some(res)
@@ -407,7 +416,11 @@ fn is_nested_begin_error(e: &crate::Error) -> bool {
     matches!(e.core_error(), LimboError::TransactionAlreadyActive)
 }
 
-fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crate::Statement> {
+fn prepare_statement(
+    pg_conn: &Arc<PgConnectionInner>,
+    sql: &str,
+    parameters: &[u32],
+) -> Result<crate::Statement> {
     let sql = sql.trim();
     if sql.is_empty() {
         return Err(LimboError::InvalidArgument(
@@ -415,7 +428,7 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
         ));
     }
     let was_aborted = pg_conn.tx.is_aborted();
-    let result = prepare_statement_inner(pg_conn, sql);
+    let result = prepare_statement_inner(pg_conn, sql, parameters);
     // In PostgreSQL any error inside a transaction block aborts the block,
     // including errors raised before execution: syntax errors, unknown
     // objects, unsupported statements. A snapshot-taking statement that
@@ -437,6 +450,7 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
 fn prepare_statement_inner(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
+    parameters: &[u32],
 ) -> Result<crate::Statement> {
     let TranslatedStatement {
         translated,
@@ -444,7 +458,7 @@ fn prepare_statement_inner(
         result_kind,
         marks_query_start,
         enum_labels,
-    } = match translate_statement(pg_conn, sql)? {
+    } = match translate_statement(pg_conn, sql, parameters)? {
         Translation::Prepared(stmt) => return Ok(*stmt),
         Translation::Translated(translated) => *translated,
     };
@@ -542,6 +556,7 @@ struct TranslatedStatement<'a> {
 fn translate_statement<'a>(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &'a str,
+    parameters: &[u32],
 ) -> Result<Translation<'a>> {
     reject_sqlite_catalog_access(sql)?;
 
@@ -718,6 +733,15 @@ fn translate_statement<'a>(
                 })
         })
         .with_repeated_unique_column_check();
+    let translator = translator.with_parameter_types(
+        parameters
+            .iter()
+            .map(|&oid| match oid {
+                0 => Ok(None),
+                oid => crate::typing_hook::type_name(&pg_conn.conn, oid).map(Some),
+            })
+            .collect::<Result<_>>()?,
+    );
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
@@ -832,7 +856,11 @@ fn execute_prepared(
     let tag = CommandTag::of(
         &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
     );
-    let mut stmt = prepare_statement_inner(pg_conn, &prepared.query)?;
+    let mut stmt = prepare_statement_inner(
+        pg_conn,
+        &prepared.query,
+        &vec![26; prepared.parameter_count],
+    )?;
     for (i, value) in values.into_iter().enumerate() {
         let index = stmt
             .parameter_index(&format!("${}", i + 1))
@@ -863,7 +891,7 @@ fn check_function_modifiers(
 /// PREPARE runs, as in PostgreSQL. A write in a read-only transaction fails
 /// when EXECUTE runs it.
 fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
-    match prepare_statement_inner(pg_conn, &stmt.query) {
+    match prepare_statement_inner(pg_conn, &stmt.query, &vec![26; stmt.parameter_count]) {
         Ok(_) | Err(LimboError::ReadOnly) => Ok(()),
         Err(error) => Err(error),
     }
@@ -1758,7 +1786,7 @@ impl CommandSequence {
                 crate::Statement::new(conn.prepare_ast_stmt(stmt.clone()).map_err(schema_error)?)
             }
             DeferredCommand::Postgres(_) => {
-                prepare_statement_inner(pg_conn, sql)?.without_tx_tracking()
+                prepare_statement_inner(pg_conn, sql, &[])?.without_tx_tracking()
             }
             DeferredCommand::Sqlite(_) => crate::Statement::new(conn.prepare_sqlite(sql)?),
             DeferredCommand::Engine(_) => {

@@ -136,6 +136,7 @@ pub enum StatementResultKind {
 }
 
 pub struct Statement {
+    types: turso_core::dialect::StatementTypes,
     result_kind: StatementResultKind,
     pub(crate) inner: turso_core::Statement,
     deferred: Option<Box<DeferredExecution>>,
@@ -160,6 +161,7 @@ pub struct Statement {
 impl Statement {
     pub(crate) fn new(inner: turso_core::Statement) -> Self {
         Self {
+            types: Default::default(),
             result_kind: StatementResultKind::Command,
             inner,
             deferred: None,
@@ -170,6 +172,27 @@ impl Statement {
             post_run: None,
             marks_query_start: false,
         }
+    }
+
+    pub(crate) fn with_types(mut self, types: turso_core::dialect::StatementTypes) -> Self {
+        self.types = self.inner.get_program().statement_types.clone();
+        if !types.results.is_empty() {
+            self.types.results = types.results;
+        }
+        if self.types.parameters.is_empty() {
+            self.types.parameters = types.parameters;
+        }
+        self
+    }
+
+    /// The analyzed type of a result column.
+    pub fn result_type(&self, index: usize) -> Option<turso_core::ast::DialectType> {
+        self.types.results.get(index).copied()
+    }
+
+    /// PostgreSQL parameter OIDs, in $1, $2, ... order.
+    pub fn parameter_types(&self) -> &[u32] {
+        &self.types.parameters
     }
 
     /// Result semantics independent of core columns and read/write policy.
