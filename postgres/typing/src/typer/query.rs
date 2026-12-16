@@ -38,6 +38,49 @@ impl Typer<'_> {
         self.boolean(e)
     }
 
+    pub(super) fn merge(&self, values: Vec<TypedExpr>, kind: &'static str) -> Result<TypedExpr> {
+        let common = self.common(&values, kind)?;
+        let mut items = Vec::with_capacity(values.len());
+        for value in values {
+            // transformSetOperationTree leaves unknown expressions alone
+            // unless they are constants or parameters. Only the set output
+            // acquires the common type in that case.
+            if matches!(kind, "UNION" | "INTERSECT" | "EXCEPT")
+                && value.oid() == UNKNOWNOID
+                && !matches!(value.kind, Kind::Constant(_) | Kind::Parameter(_))
+            {
+                items.push(value);
+            } else {
+                items.push(self.convert_common(value, common, kind)?);
+            }
+        }
+        let node = match kind {
+            "UNION" | "INTERSECT" | "EXCEPT" => "set operation",
+            _ => kind,
+        };
+        self.construct(node, common, items)
+    }
+
+    pub(super) fn join_column(
+        &self,
+        left: TypedExpr,
+        right: TypedExpr,
+        kind: ast::JoinType,
+    ) -> Result<TypedExpr> {
+        let mut merged = self.merge(vec![left, right], "join")?;
+        // buildMergedJoinVar preserves the identity of an uncoerced input.
+        if kind.contains(ast::JoinType::LEFT | ast::JoinType::RIGHT) {
+            return Ok(merged);
+        }
+        let right = kind.contains(ast::JoinType::RIGHT)
+            || (!kind.contains(ast::JoinType::LEFT)
+                && !matches!(merged.children[0].kind, Kind::Column { .. })
+                && matches!(merged.children[1].kind, Kind::Column { .. }));
+        let mut column = merged.children.swap_remove(usize::from(right));
+        column.ty.modifier = merged.ty.modifier;
+        Ok(column)
+    }
+
     pub(super) fn whole_row(
         &self,
         r: &Relation,
@@ -432,6 +475,100 @@ impl Typer<'_> {
         if !arm.query.group_keys.contains(&value) {
             arm.query.group_keys.push(value);
         }
+        Ok(())
+    }
+    pub fn finish_arm(&self, arm: Arm, names: Vec<String>) -> Result<TypedQuery> {
+        if arm.sort_conflict {
+            return Err(reject("42P21", "sort or group collation"));
+        }
+        let mut q = arm.query;
+        q.names = names;
+        if let Some(width) = arm.values.filter(|_| !arm.insert) {
+            if width == 0 || q.targets.len() % width != 0 {
+                return Err(reject("42601", "VALUES width"));
+            }
+            let mut cols = vec![vec![]; width];
+            for (i, target) in q.targets.drain(..).enumerate() {
+                cols[i % width].push(target);
+            }
+            for col in cols {
+                q.targets.push(self.merge(col, "values")?);
+            }
+            q.names = (1..=width).map(|i| format!("column{i}")).collect();
+        }
+        for (&relation, (_, table)) in &self.bound.borrow().tables {
+            if !table.primary_key.is_empty()
+                && table
+                    .primary_key
+                    .iter()
+                    .all(|&i| arm.common.contains(&(relation, i)))
+            {
+                q.grouped_relations.push(relation);
+            }
+        }
+
+        if arm.output {
+            q.targets = q
+                .targets
+                .into_iter()
+                .map(|e| self.output(e))
+                .collect::<Result<_>>()?;
+        }
+        self.finish_select(&mut q, arm.grouped, arm.distinct)?;
+        for (index, target) in q.targets.iter().enumerate() {
+            if target.oid() == RECORDOID {
+                if let Some(fields) = self.row_columns(target) {
+                    q.record_fields.insert(index, fields);
+                }
+            }
+        }
+        Ok(q)
+    }
+
+    /// PostgreSQL's analyzeCTETargetList exposes unknown columns as text
+    /// to the recursive term. The UNION still needs the original literal or
+    /// parameter to check it against the type of the other term.
+    pub fn recursive_column(&self, column: &mut Column) -> Result<()> {
+        if column.ty == ty(UNKNOWNOID) {
+            column.ty = ty(25);
+            if column.collation == 0 {
+                column.collation = self.type_row(25)?.collation;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn combine(
+        &self,
+        q: &mut TypedQuery,
+        right: TypedQuery,
+        op: ast::CompoundOperator,
+    ) -> Result<()> {
+        if q.targets.len() != right.targets.len() {
+            return Err(reject("42601", "set operation width"));
+        }
+        q.clauses.extend(right.clauses);
+        q.clauses.extend(right.group_keys);
+        let kind = match op {
+            ast::CompoundOperator::Union | ast::CompoundOperator::UnionAll => "UNION",
+            ast::CompoundOperator::Intersect => "INTERSECT",
+            ast::CompoundOperator::Except => "EXCEPT",
+        };
+        let mut targets = vec![];
+        for (l, r) in std::mem::take(&mut q.targets)
+            .into_iter()
+            .zip(right.targets)
+        {
+            let value = self.merge(vec![l, r], kind)?;
+            if op != ast::CompoundOperator::UnionAll {
+                if value.collation_conflict {
+                    return Err(reject("42P21", "set operation collation"));
+                }
+                self.comparison_type(value.oid(), false)?;
+            }
+            targets.push(value);
+        }
+        q.targets = targets;
         Ok(())
     }
 }
