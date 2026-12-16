@@ -67,6 +67,19 @@ snapshot between_row_subquery_column_bounds {
     SELECT id FROM t WHERE (SELECT 2, 4) BETWEEN (1, 1) AND (2, 4);
 }
 
+setup correlated_schema {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a, b);
+    INSERT INTO t VALUES (1, 1, 3), (2, 3, 3), (3, 2, 2);
+}
+
+@setup correlated_schema
+test between_correlated_row_subquery_lhs {
+    SELECT sum((SELECT b, a FROM t AS s WHERE s.id = t.id) BETWEEN (2, 1) AND (3, 3)) FROM t;
+}
+expect {
+    3
+}
+
 @setup between_schema
 @skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
 snapshot between_nondeterministic_lhs_and_bound {

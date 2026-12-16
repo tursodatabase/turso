@@ -125,38 +125,25 @@ fn emit_between_comparison(
     lhs_resolver: &Resolver,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let target_register = program.alloc_register();
-    if lhs_len == 1 {
-        let lhs_component = row_value_component_expr(lhs, 0)?;
-        let bound_component = row_value_component_expr(bound, 0)?;
-        let lhs_reg = resolve_compared_value(
-            program,
-            referenced_tables,
-            &lhs_component,
-            &bound_component,
-            lhs_resolver,
-        )?;
-        let bound_reg = resolve_compared_value(
-            program,
-            referenced_tables,
-            &bound_component,
-            &lhs_component,
-            resolver,
-        )?;
-        emit_binary_insn(
-            program,
-            op,
-            lhs_reg,
-            bound_reg,
-            target_register,
-            &lhs_component,
-            &bound_component,
-            referenced_tables,
-            resolver,
-        )?;
+    // A custom type's operator (PostgreSQL types such as date and timestamp)
+    // runs the whole comparison as a function call, as it does for a Binary
+    // expression. Try it first, with the plain resolver, before decomposing.
+    let comparison = ast::Expr::Binary(Box::new(lhs.clone()), *op, Box::new(bound.clone()));
+    if let Some(result_reg) =
+        emit_custom_type_operator(program, referenced_tables, &comparison, resolver)?
+    {
+        let target_register = program.alloc_register();
+        if result_reg != target_register {
+            program.emit_insn(Insn::Copy {
+                src_reg: result_reg,
+                dst_reg: target_register,
+                extra_amount: 0,
+            });
+        }
         return Ok(target_register);
     }
 
+    let target_register = program.alloc_register();
     let lhs_regs = program.alloc_registers(lhs_len);
     let bound_regs = program.alloc_registers(lhs_len);
     for idx in 0..lhs_len {
@@ -191,18 +178,34 @@ fn emit_between_comparison(
             });
         }
     }
-    emit_binary_expr_row_valued(
-        program,
-        op,
-        lhs_regs,
-        bound_regs,
-        lhs_len,
-        target_register,
-        lhs,
-        bound,
-        referenced_tables,
-        resolver,
-    )?;
+    if lhs_len == 1 {
+        let lhs_component = row_value_component_expr(lhs, 0)?;
+        let bound_component = row_value_component_expr(bound, 0)?;
+        emit_binary_insn(
+            program,
+            op,
+            lhs_regs,
+            bound_regs,
+            target_register,
+            &lhs_component,
+            &bound_component,
+            referenced_tables,
+            resolver,
+        )?;
+    } else {
+        emit_binary_expr_row_valued(
+            program,
+            op,
+            lhs_regs,
+            bound_regs,
+            lhs_len,
+            target_register,
+            lhs,
+            bound,
+            referenced_tables,
+            resolver,
+        )?;
+    }
     Ok(target_register)
 }
 
