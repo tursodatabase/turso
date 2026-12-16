@@ -3486,6 +3486,13 @@ expect {
     text|textin|textout|-|100
 }
 
+test pg-type-procedures-have-their-catalog-oids {
+    SELECT typinput::oid, typoutput::oid FROM pg_type WHERE typname = 'int4';
+}
+expect {
+    42|43
+}
+
 test pg-type-domain-and-array-inherit-collation {
     CREATE DOMAIN catalogue_label AS text;
     SELECT typname, typinput, typoutput, typlen, typcollation

@@ -38,6 +38,23 @@ pub(crate) fn apply_cast(
     if matches!(source, CastSource::Unnamed) {
         return Ok(CastDecision::RegisteredInput(None));
     }
+    if let CastSource::Unsupported(ty) = source {
+        // FIXME(pg-catalog): Until the catalog returns native values,
+        // ACLs already hold array_out text and some regproc fields hold
+        // the display name instead of the procedure OID.
+        let result = crate::catalog::element_type_oid(target);
+        if target.array_dimensions == 0 {
+            match (ty.id.0, result) {
+                (1034, Some(25)) => return Ok(CastDecision::Applied(operand.clone())),
+                (24, Some(26)) => {
+                    return Ok(CastDecision::Applied(conversion_call_by_name(
+                        operand, "regproc", "oid",
+                    )))
+                }
+                _ => {}
+            }
+        }
+    }
     let analyzed = matches!(source, CastSource::Typed(_, Some(_)));
     if let CastSource::Typed(source, None) = source {
         check_enum_cast(source, target, context)?;
@@ -315,6 +332,12 @@ fn table_cast(
     target: &TypeRef,
     context: CastContext,
 ) -> Result<Option<TableCast>> {
+    if let CastSource::Unsupported(ty) = source {
+        return Err(crate::error::not_supported(format!(
+            "cast from type OID {}",
+            ty.id.0
+        )));
+    }
     let CastRule::Table(target) = cast_rule(target)? else {
         return Ok(None);
     };
@@ -332,6 +355,7 @@ fn table_cast(
         },
         // A condition check can have no cast operand.
         CastSource::Unnamed => return Ok(None),
+        CastSource::Unsupported(_) => unreachable!("checked before the target"),
         CastSource::Converted | CastSource::Assignment(_) => {
             unreachable!("assignment has already selected the target")
         }
@@ -382,6 +406,9 @@ fn conversion_call_by_name(operand: &ast::Expr, source: &str, target: &str) -> a
 /// `source` to the type named `target`.
 pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> Result<Value> {
     let value = args[0].get_value();
+    if args[1].get_value().to_text() == Some("regproc") && type_arg(&args[2]) == Some(Oid) {
+        return catalog_procedure_oid(value);
+    }
     if let Some(target) = array_cast_arg(&args[2]) {
         let Some(source) = array_cast_arg(&args[1]) else {
             return Err(LimboError::InternalError(
@@ -426,6 +453,24 @@ pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> R
         return Ok(Value::Null);
     }
     convert(connection, value, source, target)
+}
+
+fn catalog_procedure_oid(value: &Value) -> Result<Value> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::Numeric(_) => crate::pg_type::check_oid_range(value),
+        Value::Text(name) if name.as_str() == "-" => Ok(Value::from_i64(0)),
+        Value::Text(name) => {
+            let mut rows = turso_pg_catalog::PG_PROC
+                .iter()
+                .filter(|p| p.proname == name.as_str());
+            if let (Some(row), None) = (rows.next(), rows.next()) {
+                return Ok(Value::from_i64(i64::from(row.oid)));
+            }
+            Err(crate::error::not_supported(format!("regproc value {name}")))
+        }
+        _ => Err(crate::error::not_supported("regproc value")),
+    }
 }
 
 fn array_cast_arg(arg: &Register) -> Option<CastType> {

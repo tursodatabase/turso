@@ -452,6 +452,18 @@ fn declared_parameters_retain_their_catalog_oids() {
 }
 
 #[test]
+fn a_cast_needs_an_implementation_for_its_source_oid() {
+    let conn = connect();
+    // A parameter alone can be described. Casting int4range to text
+    // needs range_out, even if the client sends a text value.
+    let err = conn
+        .prepare_with_types("SELECT $1::text", &[3904])
+        .err()
+        .expect("unsupported range output");
+    assert_eq!(err.sqlstate, "0A000");
+}
+
+#[test]
 fn unused_parameters_keep_declared_oids_and_reject_missing_types() {
     let conn = connect();
     let stmt = conn.prepare_with_types("SELECT $1", &[23, 3904]).unwrap();

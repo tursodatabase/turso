@@ -1272,7 +1272,7 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
         } => match dialect_cast_source(*element, schema) {
             CastSource::Typed(element, _) => typed(element.identity, dimensions),
             CastSource::Untyped | CastSource::Unnamed => CastSource::Unnamed,
-            CastSource::Converted | CastSource::Assignment(_) => {
+            CastSource::Converted | CastSource::Assignment(_) | CastSource::Unsupported(_) => {
                 unreachable!("storage types have no binding")
             }
         },

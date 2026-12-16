@@ -1045,7 +1045,7 @@ impl DialectTyping for PostgresDialect {
         }
         let Some((mut def, array_dimensions)) = crate::typing::registered_type(ty.id, schema)
         else {
-            return CastSource::Unnamed;
+            return CastSource::Unsupported(ty);
         };
         if def.is_domain {
             if let Ok(Some(base)) = schema.without_domains(&def) {

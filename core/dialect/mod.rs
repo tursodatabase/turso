@@ -1224,6 +1224,8 @@ pub enum CastSource {
     Converted,
     /// The binder checked both ends of this assignment before lowering.
     Assignment(ast::CastBinding),
+    /// The type is known but has no storage implementation.
+    Unsupported(ast::DialectType),
     /// A string literal, NULL or a parameter that takes its type from context.
     Untyped,
     /// A value of a known type, and the type the dialect assigns to it when
