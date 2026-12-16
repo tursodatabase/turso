@@ -100,11 +100,12 @@ use crate::{
 /// Returns array of chaned column indicies and whether rowid was changed.
 fn collect_changed_cols(
     table: &Table,
-    set_pairs: &[(usize, Box<ast::Expr>)],
+    set_pairs: &[super::plan::UpdateSetClause],
 ) -> (ColumnMask, bool) {
     let mut cols_changed = ColumnMask::default();
     let mut rowid_changed = false;
-    for (col_idx, _) in set_pairs {
+    for set in set_pairs {
+        let col_idx = &set.column_index;
         if *col_idx == ROWID_SENTINEL {
             rowid_changed = true;
         } else if let Some(c) = table.columns().get(*col_idx) {
@@ -308,7 +309,7 @@ pub struct BoundDoUpdate {
     /// The `excluded` row in `tables`.
     excluded: ast::TableInternalId,
     /// Columns and expressions after binding the SET list.
-    set_pairs: Vec<(usize, Box<ast::Expr>)>,
+    set_pairs: Vec<super::plan::UpdateSetClause>,
     /// The planned subqueries of the SET values and of the WHERE.
     subqueries: Vec<NonFromClauseSubquery>,
     /// The result columns of the RETURNING clause, as this arm emits them.
@@ -669,7 +670,8 @@ pub fn emit_upsert(
                 &mut do_update.subqueries,
                 SubqueryOrigin::DmlSet,
             )?;
-            for (col_idx, expr) in set_pairs {
+            for set in set_pairs {
+                let (col_idx, expr) = (&set.column_index, &set.expr);
                 if *col_idx == ROWID_SENTINEL {
                     let r = program.alloc_register();
                     translate_expr_no_constant_opt(
@@ -736,7 +738,7 @@ pub fn emit_upsert(
             true => crate::translate::emitter::update::set_value_sources(
                 bt.columns().len(),
                 &do_update.tables,
-                set_pairs.iter().map(|(col_idx, expr)| (*col_idx, &**expr)),
+                set_pairs.iter().map(|set| (set.column_index, &*set.expr)),
                 resolver,
             ),
             false => Vec::new(),
@@ -751,10 +753,8 @@ pub fn emit_upsert(
             &sources,
         )?;
     }
-    let updated_positions: ColumnMask = set_pairs
-        .iter()
-        .map(|(col_idx, _)| *col_idx)
-        .try_collect()?;
+    let updated_positions: ColumnMask =
+        set_pairs.iter().map(|set| set.column_index).try_collect()?;
     // The columns that the BEFORE triggers set in NEW. The row changes them as
     // it changes the SET columns.
     let modified_by_triggers = match table_btree.as_deref() {
@@ -913,7 +913,11 @@ pub fn emit_upsert(
     };
 
     if defers_notnull_checks {
-        for (col_idx, _) in set_pairs.iter().filter(|(idx, _)| *idx != ROWID_SENTINEL) {
+        for set in set_pairs
+            .iter()
+            .filter(|set| set.column_index != ROWID_SENTINEL)
+        {
+            let col_idx = &set.column_index;
             let col = &table.columns()[*col_idx];
             if col.is_rowid_alias() {
                 continue;
@@ -1794,7 +1798,7 @@ fn emit_generated_column_notnull_checks(
     }
 }
 
-/// Normalize the `SET` clause into `(column_index, Expr)` pairs using table layout.
+/// Bind each SET value to its target column.
 ///
 /// Supports multi-target row-value SETs: `SET (a, b) = (expr1, expr2)` and
 /// `SET (a, b) = (SELECT ...)`, whose subquery is planned already.
@@ -1804,7 +1808,7 @@ fn collect_set_clauses_for_upsert(
     table: &Table,
     set_items: &[ast::Set],
     resolver: &Resolver,
-) -> crate::Result<Vec<(usize, Box<ast::Expr>)>> {
+) -> crate::Result<Vec<super::plan::UpdateSetClause>> {
     let rules = resolver.schema().ident_rules();
     let lookup: HashMap<String, usize> = table
         .columns()
@@ -1813,7 +1817,7 @@ fn collect_set_clauses_for_upsert(
         .map(|(i, c)| (rules.key(&c.name).into_owned(), i))
         .collect();
 
-    let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
+    let mut out: Vec<super::plan::UpdateSetClause> = vec![];
 
     for set in set_items {
         let values = split_update_set_values(set.expr.clone(), set.col_names.len())?;
@@ -1835,14 +1839,15 @@ fn collect_set_clauses_for_upsert(
                     None => bail_parse_error!("no such column: {}", cn),
                 },
             };
-            let existing = out.iter_mut().find(|(i, _)| *i == idx);
+            let existing = out.iter_mut().find(|set| set.column_index == idx);
             if let Some(typing) = resolver.statement {
                 typing.update_column(table, idx, existing.is_some(), default)?;
             }
             if let Some(existing) = existing {
-                existing.1 = e;
+                existing.expr = e;
             } else {
-                out.push((idx, e));
+                let set = super::plan::UpdateSetClause::new(idx, cn.clone(), e);
+                out.push(set);
             }
         }
     }
