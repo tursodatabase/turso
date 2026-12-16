@@ -27,6 +27,12 @@ expect {
     pg_signal_autovacuum_worker|0|1|0|0
 }
 
+test grant-role-membership {
+    GRANT pg_read_all_data TO CURRENT_USER;
+}
+expect {
+}
+
 test grant-of-pg-read-all-data-shows-the-membership {
     CREATE ROLE pr_shown_member;
     GRANT pg_read_all_data TO pr_shown_member;
