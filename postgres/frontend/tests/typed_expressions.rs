@@ -381,6 +381,18 @@ fn prepare_rejects_unsupported_syntax() {
 }
 
 #[test]
+fn group_by_checks_an_alias_only_when_no_input_column_matches() {
+    let conn = connect();
+    conn.execute("CREATE TABLE grouping(i integer)").unwrap();
+    let sql = "SELECT i AS z, i+1 AS z FROM grouping GROUP BY z";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42702");
+    conn.prepare("SELECT i AS i, i+1 AS i FROM grouping GROUP BY i")
+        .unwrap();
+    conn.prepare("SELECT i AS z, i AS z FROM grouping GROUP BY z")
+        .unwrap();
+}
+
+#[test]
 fn postgres_parser_diagnostics_keep_their_sqlstate() {
     let conn = connect();
     for (sql, state) in [

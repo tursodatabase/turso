@@ -4,6 +4,18 @@ SELECT make_date(day => 1, year => 2020, month => 1)
 SELECT make_date(bad => 1, year => 2020, month => 1)
 SELECT concat(VARIADIC ARRAY[1,2])
 SELECT jsonb_build_object(VARIADIC 1)
+SELECT i AS z, x AS z FROM ty GROUP BY z
+SELECT i AS z, i+1 AS z FROM ty GROUP BY z
+SELECT i AS z, i AS z FROM ty GROUP BY z
+SELECT i AS z, i AS z FROM ty GROUP BY (z)
+SELECT i+1 AS z, i+2 AS z FROM ty GROUP BY z
+SELECT i AS z, i AS z FROM ty GROUP BY z ORDER BY z
+SELECT i AS x, x AS x FROM ty GROUP BY x
+SELECT i AS i, i+1 AS i FROM ty GROUP BY i
+SELECT i AS z, sum(i) AS z FROM ty GROUP BY z
+SELECT i AS z, x AS z FROM ty GROUP BY 1,2
+SELECT i AS z, x AS z FROM ty ORDER BY z
+SELECT i AS z, i AS z FROM ty ORDER BY z
 SELECT json_object(ARRAY['x','y'])
 SELECT jsonb_object(NULL::text[])
 SELECT jsonb_object(ARRAY['x'],ARRAY['y'])

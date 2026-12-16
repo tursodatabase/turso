@@ -1608,6 +1608,21 @@ fn bind_id(
     // Like SQLite, this query's own aliases come after its columns, unless
     // the clause names aliases first, and before the enclosing queries.
     if let Some(result_column) = alias {
+        if matches!(scope.clause, SubqueryOrigin::SelectGroupBy)
+            && resolver
+                .catalog
+                .dialect
+                .clause_scope(crate::dialect::ClauseKind::GroupBy)
+                .result_aliases
+                == crate::dialect::ResultAliases::WholeTerm
+        {
+            crate::translate::select::check_output_column(
+                &normalized_id,
+                "GROUP BY",
+                scope.aliases,
+                referenced_tables,
+            )?;
+        }
         // Like SQLite's lookupName. It reports both errors,
         // and the last one wins.
         if !scope.allows_windows && contains_over_clause(&result_column.expr) {
