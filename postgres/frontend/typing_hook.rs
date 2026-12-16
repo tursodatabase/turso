@@ -1147,6 +1147,38 @@ fn lower(expr: &mut ast::Expr, ty: ast::DialectType) -> std::result::Result<(), 
                 type_name: None,
             };
         }
+        Expr::FunctionCall {
+            schema_expr, args, ..
+        } if matches!(
+            schema_expr.syntax.as_deref(),
+            Some(ast::CallSyntax::Subscripts { .. })
+        ) =>
+        {
+            if let Some(ast::CallSyntax::Subscripts {
+                slice: false,
+                dimensions,
+            }) = schema_expr.syntax.as_deref()
+            {
+                if *dimensions > 1 {
+                    let mut inputs = std::mem::take(args).into_iter();
+                    let base = inputs.next().unwrap();
+                    *expr = *inputs.fold(base, |operand, index| {
+                        Box::new(ast::Expr::FunctionCall {
+                            name: ast::Name::exact("array_element".into()),
+                            args: vec![operand, index],
+                            distinctness: None,
+                            order_by: vec![],
+                            within_group: vec![],
+                            filter_over: ast::FunctionTail {
+                                filter_clause: None,
+                                over_clause: None,
+                            },
+                            schema_expr: Default::default(),
+                        })
+                    });
+                }
+            }
+        }
         _ => {}
     }
     Ok(())

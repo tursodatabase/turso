@@ -1,9 +1,83 @@
 //! Written SQL forms that use the ordinary call argument walker.
 use super::{ast, function_call, ParseError, PostgreSQLTranslator};
-use pg_query::protobuf as pg;
+use pg_query::protobuf::{self as pg, node::Node};
 
 use ast::CallSyntax as Syntax;
 impl PostgreSQLTranslator {
+    pub(super) fn translate_indirection(
+        &self,
+        ind: &pg::AIndirection,
+    ) -> Result<ast::Expr, ParseError> {
+        let arg = ind
+            .arg
+            .as_ref()
+            .ok_or_else(|| ParseError::internal_error("AIndirection missing arg"))?;
+        let mut base = self.translate_expr(arg)?;
+        if matches!(arg.node, Some(Node::AIndirection(_))) {
+            base = ast::Expr::Parenthesized(vec![Box::new(base)]);
+        }
+        super::check_array_subscripts(&ind.indirection)?;
+        let mut parts = ind.indirection.iter().peekable();
+        while let Some(step) = parts.peek() {
+            if matches!(step.node, Some(Node::AStar(_))) {
+                return Err(ParseError::not_supported("row expansion"));
+            }
+            if let Some(Node::String(field)) = &step.node {
+                base = super::field_access(&field.sval, base);
+                parts.next();
+                continue;
+            }
+            let mut args = vec![base];
+            let mut dimensions = 0;
+            let slice = parts
+                .clone()
+                .map_while(|step| match &step.node {
+                    Some(Node::AIndices(i)) => Some(i.is_slice),
+                    _ => None,
+                })
+                .any(|s| s);
+            while let Some(Some(Node::AIndices(i))) = parts.peek().map(|p| p.node.as_ref()) {
+                dimensions += 1;
+                if slice {
+                    if !i.is_slice {
+                        args.push(ast::Expr::Literal(ast::Literal::Numeric("1".into())));
+                    } else if i.lidx.is_none() {
+                        return Err(ParseError::sqlstate(
+                            super::SQLSTATE_FEATURE_NOT_SUPPORTED,
+                            "Array slice missing lower index",
+                        ));
+                    } else if i.uidx.is_none() {
+                        return Err(ParseError::sqlstate(
+                            super::SQLSTATE_FEATURE_NOT_SUPPORTED,
+                            "Array slice missing upper index",
+                        ));
+                    }
+                }
+                for idx in i.lidx.iter().chain(&i.uidx) {
+                    args.push(self.translate_expr(idx)?);
+                }
+                parts.next();
+            }
+            if dimensions == 0 {
+                return Err(ParseError::not_supported("indirection step"));
+            }
+            base = if self.translating_index.get() || self.translating_table_definition.get() {
+                let mut args = args.into_iter();
+                if slice {
+                    function_call("array_slice", args.collect())
+                } else {
+                    let base = args.next().unwrap();
+                    args.fold(base, |array, index| {
+                        function_call("array_element", vec![array, index])
+                    })
+                }
+            } else {
+                self.syntax_expr(Syntax::Subscripts { slice, dimensions }, args)
+            };
+        }
+        Ok(base)
+    }
+
     pub(super) fn syntax_expr(&self, syntax: Syntax, args: Vec<ast::Expr>) -> ast::Expr {
         let label = match &syntax {
             Syntax::Function { name, .. } | Syntax::ScalarArray(name, _) => {
@@ -66,4 +140,82 @@ pub(super) fn sql_value(svf: &pg::SqlValueFunction) -> Result<ast::Expr, ParseEr
         SqlvalueFunctionOpUndefined => unreachable!("invalid SQL value"),
         SvfopCurrentCatalog => function_call("current_database", vec![]),
     })
+}
+
+#[test]
+fn prepare_keeps_names_and_exact_operands() {
+    let sql = "SELECT app.f(1.5, false, ARRAY[]::varchar(4)[]) OPERATOR(pg_catalog.||) 'x'";
+    let tree = PostgreSQLTranslator::new()
+        .prepare(&crate::parse(sql).unwrap())
+        .unwrap();
+    let ast::Stmt::Select(q) = tree else { panic!() };
+    let ast::OneSelect::Select { columns, .. } = q.body.select else {
+        panic!()
+    };
+    let ast::ResultColumn::Expr(expr, _) = &columns[0] else {
+        panic!()
+    };
+    let ast::Expr::Binary(left, ast::Operator::Concat, _) = expr.as_ref() else {
+        panic!()
+    };
+    let ast::Expr::FunctionCall {
+        schema_expr, args, ..
+    } = left.as_ref()
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(schema_expr.syntax.as_deref(),Some(Syntax::Function{name,..}) if name==&["app","f"])
+    );
+    assert_eq!(
+        *args[0],
+        super::literal_cast(ast::Literal::String("'1.5'".into()), "numeric")
+    );
+    assert_eq!(
+        *args[1],
+        super::literal_cast(ast::Literal::Numeric("0".into()), "boolean")
+    );
+    let ast::Expr::Cast {
+        type_name: Some(t),
+        expr,
+        ..
+    } = &*args[2]
+    else {
+        panic!()
+    };
+    assert!(t.is_array() && t.size.is_some());
+    assert!(
+        matches!(&**expr, ast::Expr::FunctionCall { name, args, .. } if name.as_str()=="array" && args.is_empty())
+    );
+}
+
+#[test]
+fn consecutive_indices_belong_to_one_subscript() {
+    let stmt = PostgreSQLTranslator::new()
+        .prepare(&crate::parse("SELECT a[1][2] FROM t").unwrap())
+        .unwrap();
+    let ast::Stmt::Select(query) = stmt else {
+        panic!()
+    };
+    let ast::OneSelect::Select { columns, .. } = query.body.select else {
+        panic!()
+    };
+    let ast::ResultColumn::Expr(expr, _) = &columns[0] else {
+        panic!()
+    };
+    let ast::Expr::FunctionCall {
+        schema_expr, args, ..
+    } = &**expr
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        schema_expr.syntax.as_deref(),
+        Some(Syntax::Subscripts {
+            slice: false,
+            dimensions: 2
+        })
+    ));
+    assert!(matches!(&*args[0], ast::Expr::Id(_)));
+    assert_eq!(args.len(), 3);
 }
