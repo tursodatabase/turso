@@ -1,5 +1,6 @@
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 
 use crate::alloc::TursoIteratorExt;
@@ -103,12 +104,12 @@ pub(super) fn plan_update(
 /// i.e. one per each SET assignment.
 ///
 /// Each value keeps the box of its parsed expression, so that a value is not
-/// moved out of its box and boxed again.
-#[allow(clippy::vec_box)]
+/// moved out of its box and boxed again. Most SET items assign one column, so
+/// the list keeps one value inline.
 pub(super) fn split_update_set_values(
     mut expr: Box<Expr>,
     target_count: usize,
-) -> crate::Result<Vec<Box<Expr>>> {
+) -> crate::Result<SmallVec<[Box<Expr>; 1]>> {
     while let Expr::Parenthesized(exprs) = expr.as_mut() {
         if exprs.len() != 1 {
             break;
@@ -121,7 +122,7 @@ pub(super) fn split_update_set_values(
             if vals.len() != target_count {
                 bail_parse_error!("{} columns assigned {} values", target_count, vals.len());
             }
-            Ok(vals)
+            Ok(SmallVec::from_vec(vals))
         }
         Expr::SubqueryResult {
             subquery_id,
@@ -161,7 +162,7 @@ pub(super) fn split_update_set_values(
             if target_count != 1 {
                 bail_parse_error!("{} columns assigned 1 values", target_count);
             }
-            Ok(vec![expr])
+            Ok(smallvec::smallvec![expr])
         }
     }
 }
