@@ -2803,15 +2803,27 @@ impl Pager {
                     let usable_size =
                         return_if_io!(self.with_header(|header| header.usable_space()));
 
+                    let pending_byte_page = self
+                        .pending_byte_page_id()
+                        .expect("page size is known after page 1 is read");
+
                     if target_page_num < FIRST_PTRMAP_PAGE_NO
-                        || is_ptrmap_page(target_page_num, usable_size)
+                        || is_ptrmap_page(target_page_num, usable_size, pending_byte_page)
                     {
                         return Ok(IOResult::Done(None));
                     }
 
-                    let ptrmap_pg_no = get_ptrmap_page_no_for_db_page(target_page_num, usable_size);
-                    let offset_in_ptrmap_page =
-                        get_ptrmap_offset_in_page(target_page_num, ptrmap_pg_no, usable_size)?;
+                    let ptrmap_pg_no = get_ptrmap_page_no_for_db_page(
+                        target_page_num,
+                        usable_size,
+                        pending_byte_page,
+                    );
+                    let offset_in_ptrmap_page = get_ptrmap_offset_in_page(
+                        target_page_num,
+                        ptrmap_pg_no,
+                        usable_size,
+                        pending_byte_page,
+                    )?;
                     tracing::trace!(
                         "ptrmap_get(page_idx = {}) = ptrmap_pg_no = {}",
                         target_page_num,
@@ -2899,8 +2911,12 @@ impl Pager {
                     let usable_size =
                         return_if_io!(self.with_header(|header| header.usable_space()));
 
+                    let pending_byte_page = self
+                        .pending_byte_page_id()
+                        .expect("page size is known after page 1 is read");
+
                     if db_page_no_to_update < FIRST_PTRMAP_PAGE_NO
-                        || is_ptrmap_page(db_page_no_to_update, usable_size)
+                        || is_ptrmap_page(db_page_no_to_update, usable_size, pending_byte_page)
                     {
                         turso_soft_unreachable!("Cannot set ptrmap entry for header/ptrmap page or invalid page", { "page": db_page_no_to_update });
                         return Err(LimboError::InternalError(format!(
@@ -2908,10 +2924,17 @@ impl Pager {
                     )).into());
                     }
 
-                    let ptrmap_pg_no =
-                        get_ptrmap_page_no_for_db_page(db_page_no_to_update, usable_size);
-                    let offset_in_ptrmap_page =
-                        get_ptrmap_offset_in_page(db_page_no_to_update, ptrmap_pg_no, usable_size)?;
+                    let ptrmap_pg_no = get_ptrmap_page_no_for_db_page(
+                        db_page_no_to_update,
+                        usable_size,
+                        pending_byte_page,
+                    );
+                    let offset_in_ptrmap_page = get_ptrmap_offset_in_page(
+                        db_page_no_to_update,
+                        ptrmap_pg_no,
+                        usable_size,
+                        pending_byte_page,
+                    )?;
                     tracing::trace!(
                         "ptrmap_put(page_idx = {}, entry_type = {:?}, parent_page_no = {}) = ptrmap_pg_no = {}, offset_in_ptrmap_page = {}",
                         db_page_no_to_update,
@@ -3024,7 +3047,11 @@ impl Pager {
                                     "can never be less than 2 because we have already incremented"
                                 );
 
-                                while is_ptrmap_page(root_page_num, usable_size) {
+                                let pending_byte_page = self
+                                    .pending_byte_page_id()
+                                    .expect("page size is known after page 1 is read");
+                                while is_ptrmap_page(root_page_num, usable_size, pending_byte_page)
+                                {
                                     root_page_num += 1;
                                 }
                                 turso_assert_greater_than_or_equal!(
@@ -6201,6 +6228,7 @@ impl Pager {
                     return Ok(IOResult::Done(leaf_page));
                 }
                 AllocatePageState::AllocateNewPage { current_db_size } => {
+                    let pending_byte_page_id = self.pending_byte_page_id();
                     let mut new_db_size = *current_db_size + 1;
 
                     // As in SQLite's allocateBtreePage, a pointer map page is only created
@@ -6210,14 +6238,17 @@ impl Pager {
                     let mut ptrmap_page_id = None;
                     #[cfg(feature = "autovacuum")]
                     if AutoVacuumMode::from_header(header) != AutoVacuumMode::None
-                        && is_ptrmap_page(new_db_size, header.usable_space())
+                        && is_ptrmap_page(
+                            new_db_size,
+                            header.usable_space(),
+                            pending_byte_page_id.expect("page size is known after page 1 is read"),
+                        )
                     {
                         ptrmap_page_id = Some(new_db_size);
                         new_db_size += 1;
                     }
 
                     // if new_db_size reaches the pending page, we need to allocate a new one
-                    let pending_byte_page_id = self.pending_byte_page_id();
                     let skips_pending_byte_page = Some(new_db_size) == pending_byte_page_id;
                     if skips_pending_byte_page {
                         new_db_size += 1;
@@ -6694,15 +6725,16 @@ pub(crate) mod ptrmap {
     }
 
     /// Determines if a given page number `db_page_no` (1-indexed) is a pointer map page in a database with autovacuum enabled
-    pub(super) fn is_ptrmap_page(db_page_no: u32, usable_size: usize) -> bool {
+    pub(super) fn is_ptrmap_page(
+        db_page_no: u32,
+        usable_size: usize,
+        pending_byte_page: u32,
+    ) -> bool {
         //  The first page cannot be a ptrmap page because its for the schema
         if db_page_no == 1 {
             return false;
         }
-        if db_page_no == FIRST_PTRMAP_PAGE_NO {
-            return true;
-        }
-        get_ptrmap_page_no_for_db_page(db_page_no, usable_size) == db_page_no
+        get_ptrmap_page_no_for_db_page(db_page_no, usable_size, pending_byte_page) == db_page_no
     }
 
     /// Calculates which pointer map page (1-indexed) contains the entry for `db_page_no_to_query` (1-indexed).
@@ -6710,6 +6742,7 @@ pub(crate) mod ptrmap {
     pub(super) fn get_ptrmap_page_no_for_db_page(
         db_page_no_to_query: u32,
         usable_size: usize,
+        pending_byte_page: u32,
     ) -> u32 {
         let group_size = ptrmap_page_cycle_length(usable_size) as u32;
         if group_size == 0 {
@@ -6719,7 +6752,14 @@ pub(crate) mod ptrmap {
         let effective_page_index = db_page_no_to_query - FIRST_PTRMAP_PAGE_NO;
         let group_idx = effective_page_index / group_size;
 
-        (group_idx * group_size) + FIRST_PTRMAP_PAGE_NO
+        let ptrmap_page_no = (group_idx * group_size) + FIRST_PTRMAP_PAGE_NO;
+        // As in SQLite's ptrmapPageno, the pending-byte page is never used, so
+        // when a pointer map page would be there, it is the next page instead.
+        if ptrmap_page_no == pending_byte_page {
+            ptrmap_page_no + 1
+        } else {
+            ptrmap_page_no
+        }
     }
 
     /// Calculates the byte offset of the entry for `db_page_no_to_query` (1-indexed)
@@ -6728,6 +6768,7 @@ pub(crate) mod ptrmap {
         db_page_no_to_query: u32,
         ptrmap_page_no: u32,
         usable_size: usize,
+        pending_byte_page: u32,
     ) -> Result<usize> {
         // The data pages mapped by `ptrmap_page_no` are:
         // `ptrmap_page_no + 1`, `ptrmap_page_no + 2`, ..., up to `ptrmap_page_no + n_data_pages_per_group`.
@@ -6747,7 +6788,7 @@ pub(crate) mod ptrmap {
                 "Page {db_page_no_to_query} is not mapped by the data page range [{first_data_page_mapped}, {last_data_page_mapped}] of ptrmap page {ptrmap_page_no}"
             )));
         }
-        if is_ptrmap_page(db_page_no_to_query, usable_size) {
+        if is_ptrmap_page(db_page_no_to_query, usable_size, pending_byte_page) {
             turso_soft_unreachable!("Page is a pointer map page and should not have an entry calculated this way", { "page": db_page_no_to_query });
             return Err(LimboError::InternalError(format!(
                 "Page {db_page_no_to_query} is a pointer map page and should not have an entry calculated this way."
@@ -7216,8 +7257,11 @@ mod ptrmap_tests {
 
         // Page 5 should be mapped by ptrmap page 2.
         let db_page_to_update: u32 = 5;
-        let expected_ptrmap_pg_no =
-            get_ptrmap_page_no_for_db_page(db_page_to_update, page_size as usize);
+        let expected_ptrmap_pg_no = get_ptrmap_page_no_for_db_page(
+            db_page_to_update,
+            pager.usable_space(),
+            pager.pending_byte_page_id().unwrap(),
+        );
         assert_eq!(expected_ptrmap_pg_no, FIRST_PTRMAP_PAGE_NO);
 
         //  Ensure the pointer map page ref is created and loadable via the pager
@@ -7251,7 +7295,11 @@ mod ptrmap_tests {
         let next_ptrmap = second_ptrmap_page_with_4096_byte_pages();
         // Pages 1..next_ptrmap: header, ptrmap page 2 and root pages.
         let pager = test_pager_setup(4096, next_ptrmap - 3);
-        assert!(is_ptrmap_page(next_ptrmap, pager.usable_space()));
+        assert!(is_ptrmap_page(
+            next_ptrmap,
+            pager.usable_space(),
+            pager.pending_byte_page_id().unwrap()
+        ));
         run_until_done(|| pager.free_page(None, 50), &pager).unwrap();
 
         let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
@@ -7301,22 +7349,26 @@ mod ptrmap_tests {
         FIRST_PTRMAP_PAGE_NO + ptrmap_page_cycle_length(usable_size) as u32
     }
 
+    /// The pending-byte page of a database with 512-byte pages, far past the
+    /// pages that the pointer map tests below use.
+    const PENDING_BYTE_PAGE: u32 = 0x40000000 / 512 + 1;
+
     #[test]
     fn test_is_ptrmap_page_logic() {
         let page_size = PageSize::MIN as usize;
         let n_data_pages = entries_per_ptrmap_page(page_size);
         assert_eq!(n_data_pages, 102); //   512/5 = 102
 
-        assert!(!is_ptrmap_page(1, page_size)); // Header
-        assert!(is_ptrmap_page(2, page_size)); // P0
-        assert!(!is_ptrmap_page(3, page_size)); // D0_1
-        assert!(!is_ptrmap_page(4, page_size)); // D0_2
-        assert!(!is_ptrmap_page(5, page_size)); // D0_3
-        assert!(is_ptrmap_page(105, page_size)); // P1
-        assert!(!is_ptrmap_page(106, page_size)); // D1_1
-        assert!(!is_ptrmap_page(107, page_size)); // D1_2
-        assert!(!is_ptrmap_page(108, page_size)); // D1_3
-        assert!(is_ptrmap_page(208, page_size)); // P2
+        assert!(!is_ptrmap_page(1, page_size, PENDING_BYTE_PAGE)); // Header
+        assert!(is_ptrmap_page(2, page_size, PENDING_BYTE_PAGE)); // P0
+        assert!(!is_ptrmap_page(3, page_size, PENDING_BYTE_PAGE)); // D0_1
+        assert!(!is_ptrmap_page(4, page_size, PENDING_BYTE_PAGE)); // D0_2
+        assert!(!is_ptrmap_page(5, page_size, PENDING_BYTE_PAGE)); // D0_3
+        assert!(is_ptrmap_page(105, page_size, PENDING_BYTE_PAGE)); // P1
+        assert!(!is_ptrmap_page(106, page_size, PENDING_BYTE_PAGE)); // D1_1
+        assert!(!is_ptrmap_page(107, page_size, PENDING_BYTE_PAGE)); // D1_2
+        assert!(!is_ptrmap_page(108, page_size, PENDING_BYTE_PAGE)); // D1_3
+        assert!(is_ptrmap_page(208, page_size, PENDING_BYTE_PAGE)); // P2
     }
 
     #[test]
@@ -7324,32 +7376,92 @@ mod ptrmap_tests {
         let page_size = PageSize::MIN as usize; // Maps 103 data pages
 
         // Test pages mapped by P0 (page 2)
-        assert_eq!(get_ptrmap_page_no_for_db_page(3, page_size), 2); // D(3) -> P0(2)
-        assert_eq!(get_ptrmap_page_no_for_db_page(4, page_size), 2); // D(4) -> P0(2)
-        assert_eq!(get_ptrmap_page_no_for_db_page(5, page_size), 2); // D(5) -> P0(2)
-        assert_eq!(get_ptrmap_page_no_for_db_page(104, page_size), 2); // D(104) -> P0(2)
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(3, page_size, PENDING_BYTE_PAGE),
+            2
+        ); // D(3) -> P0(2)
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(4, page_size, PENDING_BYTE_PAGE),
+            2
+        ); // D(4) -> P0(2)
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(5, page_size, PENDING_BYTE_PAGE),
+            2
+        ); // D(5) -> P0(2)
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(104, page_size, PENDING_BYTE_PAGE),
+            2
+        ); // D(104) -> P0(2)
 
-        assert_eq!(get_ptrmap_page_no_for_db_page(105, page_size), 105); // Page 105 is a pointer map page.
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(105, page_size, PENDING_BYTE_PAGE),
+            105
+        ); // Page 105 is a pointer map page.
 
         // Test pages mapped by P1 (page 6)
-        assert_eq!(get_ptrmap_page_no_for_db_page(106, page_size), 105); // D(106) -> P1(105)
-        assert_eq!(get_ptrmap_page_no_for_db_page(107, page_size), 105); // D(107) -> P1(105)
-        assert_eq!(get_ptrmap_page_no_for_db_page(108, page_size), 105); // D(108) -> P1(105)
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(106, page_size, PENDING_BYTE_PAGE),
+            105
+        ); // D(106) -> P1(105)
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(107, page_size, PENDING_BYTE_PAGE),
+            105
+        ); // D(107) -> P1(105)
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(108, page_size, PENDING_BYTE_PAGE),
+            105
+        ); // D(108) -> P1(105)
 
-        assert_eq!(get_ptrmap_page_no_for_db_page(208, page_size), 208); // Page 208 is a pointer map page.
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(208, page_size, PENDING_BYTE_PAGE),
+            208
+        ); // Page 208 is a pointer map page.
+    }
+
+    /// As in SQLite's ptrmapPageno, a pointer map page that would be the
+    /// pending-byte page is the next page instead.
+    #[test]
+    fn test_ptrmap_page_after_pending_byte_page() {
+        let page_size = PageSize::MIN as usize;
+        let pending_byte_page = 105;
+
+        assert!(!is_ptrmap_page(105, page_size, pending_byte_page));
+        assert!(is_ptrmap_page(106, page_size, pending_byte_page));
+        assert!(!is_ptrmap_page(107, page_size, pending_byte_page));
+        assert!(is_ptrmap_page(208, page_size, pending_byte_page));
+
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(107, page_size, pending_byte_page),
+            106
+        );
+        assert_eq!(
+            get_ptrmap_page_no_for_db_page(207, page_size, pending_byte_page),
+            106
+        );
+        assert_eq!(
+            get_ptrmap_offset_in_page(107, 106, page_size, pending_byte_page).unwrap(),
+            0
+        );
+        assert_eq!(
+            get_ptrmap_offset_in_page(207, 106, page_size, pending_byte_page).unwrap(),
+            100 * PTRMAP_ENTRY_SIZE
+        );
     }
 
     #[test]
     fn test_get_ptrmap_offset() {
         let page_size = PageSize::MIN as usize; //  Maps 103 data pages
 
-        assert_eq!(get_ptrmap_offset_in_page(3, 2, page_size).unwrap(), 0);
         assert_eq!(
-            get_ptrmap_offset_in_page(4, 2, page_size).unwrap(),
+            get_ptrmap_offset_in_page(3, 2, page_size, PENDING_BYTE_PAGE).unwrap(),
+            0
+        );
+        assert_eq!(
+            get_ptrmap_offset_in_page(4, 2, page_size, PENDING_BYTE_PAGE).unwrap(),
             PTRMAP_ENTRY_SIZE
         );
         assert_eq!(
-            get_ptrmap_offset_in_page(5, 2, page_size).unwrap(),
+            get_ptrmap_offset_in_page(5, 2, page_size, PENDING_BYTE_PAGE).unwrap(),
             2 * PTRMAP_ENTRY_SIZE
         );
 
@@ -7357,13 +7469,16 @@ mod ptrmap_tests {
         // D(106) is index 0 on P1. Offset 0.
         // D(107) is index 1 on P1. Offset 5.
         // D(108) is index 2 on P1. Offset 10.
-        assert_eq!(get_ptrmap_offset_in_page(106, 105, page_size).unwrap(), 0);
         assert_eq!(
-            get_ptrmap_offset_in_page(107, 105, page_size).unwrap(),
+            get_ptrmap_offset_in_page(106, 105, page_size, PENDING_BYTE_PAGE).unwrap(),
+            0
+        );
+        assert_eq!(
+            get_ptrmap_offset_in_page(107, 105, page_size, PENDING_BYTE_PAGE).unwrap(),
             PTRMAP_ENTRY_SIZE
         );
         assert_eq!(
-            get_ptrmap_offset_in_page(108, 105, page_size).unwrap(),
+            get_ptrmap_offset_in_page(108, 105, page_size, PENDING_BYTE_PAGE).unwrap(),
             2 * PTRMAP_ENTRY_SIZE
         );
     }
