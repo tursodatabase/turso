@@ -442,6 +442,29 @@ fn prepared_expression_types() {
 }
 
 #[test]
+fn create_table_as_stores_the_declaration_of_the_statement_dialect() {
+    let conn = connect();
+    conn.execute("CREATE TABLE pg_copy AS SELECT 1::smallint AS s, 1 AS i, 1::bigint AS b")
+        .unwrap();
+    // Engine SQL on the same connection still uses SQLite affinities.
+    conn.inner()
+        .prepare_sqlite("CREATE TABLE engine_copy AS SELECT 1 AS i")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let rows = conn
+        .inner()
+        .prepare_sqlite("SELECT sql FROM sqlite_schema WHERE name LIKE '%copy' ORDER BY name")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let engine = rows[0][0].to_text().unwrap();
+    let pg = rows[1][0].to_text().unwrap();
+    assert!(engine.ends_with("(i)"), "{engine}");
+    assert!(pg.ends_with("(s smallint,i int4,b bigint) STRICT"), "{pg}");
+}
+
+#[test]
 fn catalog_star_matches_named_columns() {
     let conn = connect();
     for table in [

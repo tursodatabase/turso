@@ -921,11 +921,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// `a`.
     fn fires_triggers_in_name_order(&self) -> bool;
 
-    /// Whether CREATE TABLE AS declares a column of a registered type that
-    /// keeps its stored value, such as a float, with the name of the type, as
-    /// PostgreSQL keeps the type of each result column. If not, it declares
-    /// the affinity of the expression, as SQLite does.
-    fn ctas_declares_registered_types(&self) -> bool;
     /// Appends a blob element of an array to the array's text, as in
     /// `{"X'6162'"}`.
     ///

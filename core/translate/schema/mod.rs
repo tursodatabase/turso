@@ -1331,19 +1331,6 @@ fn derive_ctas_schema(
         }
         _ => bail_parse_error!("unexpected plan type for CTAS"),
     };
-    // SQLite derives a compound output affinity from all arms, not only the leftmost arm.
-    let compound_arms = match &plan {
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            let mut arms = Vec::with_capacity(left.len() + 1);
-            arms.extend(left.iter().map(|(select, _)| select));
-            arms.push(right_most);
-            Some(arms)
-        }
-        _ => None,
-    };
-
     // Collect names first, then make them unique as a FROM subquery does.
     let mut names: Vec<String> = result_columns
         .iter()
@@ -1356,47 +1343,58 @@ fn derive_ctas_schema(
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
-    let mut declared = Vec::with_capacity(result_columns.len());
-
-    for (column_index, (col, name)) in result_columns.iter().zip(&names).enumerate() {
-        // Names come from the leftmost arm, but compound affinity can weaken its type.
-        let ty = compound_arms
-            .as_ref()
-            .map(|arms| compound_column_affinity(arms, column_index, resolver).short_type_name())
-            .unwrap_or_else(|| col.declared_type(table_refs, resolver));
-
-        let (ty, array_dimensions) =
-            registered_type_to_declare(&plan, column_index, resolver, connection)
-                .unwrap_or_else(|| (ty.to_string(), 0));
-        declared.push((name, ty, array_dimensions));
-    }
-
-    // A STRICT table has a type for each column. A column with none keeps its values as they are.
-    let strict = declared.iter().any(|(_, _, dimensions)| *dimensions > 0);
-    for (name, ty, array_dimensions) in declared {
-        let ty = if ty.is_empty() && strict {
-            "ANY".to_string()
-        } else {
-            ty
+    // A registered type enforces its input conversion and range checks only
+    // in a STRICT table. This also applies to tables without array columns.
+    let strict = resolver.statement.is_some();
+    let declared = if let Some(typing) = resolver.statement {
+        let types = typing.column_types(&program.statement_types.results)?;
+        assert_eq!(
+            types.len(),
+            result_columns.len(),
+            "CREATE TABLE AS result width"
+        );
+        types
+    } else {
+        // SQLite derives a compound output affinity from all arms, not only the leftmost arm.
+        let compound_arms = match &plan {
+            Plan::CompoundSelect {
+                left, right_most, ..
+            } => {
+                let mut arms = Vec::with_capacity(left.len() + 1);
+                arms.extend(left.iter().map(|(select, _)| select));
+                arms.push(right_most);
+                Some(arms)
+            }
+            _ => None,
         };
-        let quoted = quote_identifier(name);
-        if ty.is_empty() {
-            sql_parts.push(quoted);
-        } else {
-            sql_parts.push(format!(
-                "{quoted} {ty}{}",
-                "[]".repeat(array_dimensions as usize)
-            ));
-        }
 
-        let col_type = if ty.is_empty() {
+        let mut types = Vec::with_capacity(result_columns.len());
+        for (column_index, col) in result_columns.iter().enumerate() {
+            // Names come from the leftmost arm, but compound affinity can weaken its type.
+            let ty = compound_arms
+                .as_ref()
+                .map(|arms| {
+                    compound_column_affinity(arms, column_index, resolver).short_type_name()
+                })
+                .unwrap_or_else(|| col.declared_type(table_refs, resolver));
+
+            types.push(ast::Type {
+                name: ty.to_string(),
+                size: None,
+                array_dimensions: 0,
+            });
+        }
+        types
+    };
+
+    for (name, ty) in names.iter().zip(declared) {
+        let quoted = quote_identifier(name);
+        let col_type = if ty.name.is_empty() {
+            sql_parts.push(quoted);
             None
         } else {
-            Some(ast::Type {
-                name: ty,
-                size: None,
-                array_dimensions,
-            })
+            sql_parts.push(format!("{quoted} {ty}"));
+            Some(ty)
         };
         col_defs.push(ColumnDefinition {
             col_name: ast::Name::exact(name.clone()),
@@ -1418,42 +1416,8 @@ fn derive_ctas_schema(
     Ok((info, col_defs))
 }
 
-/// The name of the registered type to declare for result column `column`, and the dimensions of
-/// the array it declares, when the dialect keeps the type of a column in CREATE TABLE AS. A type
-/// that changes the stored value is not kept: [check_ctas_column_types] asks the dialect about it.
-fn registered_type_to_declare(
-    plan: &Plan,
-    column: usize,
-    resolver: &Resolver,
-    connection: &Arc<Connection>,
-) -> Option<(String, u32)> {
-    if !connection.dialect().ctas_declares_registered_types() {
-        return None;
-    }
-    let (element, dimensions) = match query_column_type(plan, column, resolver) {
-        ExprType::Array {
-            element,
-            dimensions,
-        } => (*element, dimensions),
-        element => (element, 0),
-    };
-    let name = match element {
-        ExprType::Custom { type_def, .. }
-            if type_def.is_builtin && !type_def.is_domain && !type_def.changes_stored_value() =>
-        {
-            type_def.stored_name().to_string()
-        }
-        ExprType::Untyped | ExprType::Builtin(BuiltinType::Text) if dimensions > 0 => {
-            "text".to_string()
-        }
-        _ => return None,
-    };
-    Some((name, dimensions))
-}
-
-/// The new CTAS table types its columns with SQLite declared types, so the
-/// dialect decides what happens to a column of a custom type before the table
-/// is created. Every arm of a compound select is checked.
+/// Check the values that the SELECT will write to the new table. A column
+/// that needs a storage conversion cannot use the direct CTAS insert.
 fn check_ctas_column_types(
     plan: &Plan,
     names: &[String],

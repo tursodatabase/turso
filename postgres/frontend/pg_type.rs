@@ -101,7 +101,7 @@ use crate::error::sqlstate_error;
 use std::sync::Arc;
 use turso_core::schema::SchemaBuilder;
 use turso_core::types::{Order, TextInput, Type};
-use turso_core::{Connection, LimboError, Result};
+use turso_core::{ast, Connection, LimboError, Result};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
 };
@@ -363,6 +363,30 @@ impl BuiltInType {
     /// `typmod` (see `FormatName::render`).
     fn format_name(&self, typmod: Option<i64>) -> String {
         self.support.format_name().render(typmod)
+    }
+}
+
+/// Recover the declaration of a SELECT output. Losing its modifier would
+/// change which values a later INSERT into the new table can store.
+pub(crate) fn column_size(ty: ast::DialectType) -> Result<Option<ast::TypeSize>> {
+    use turso_pg_parser::translator::type_size_of_modifiers;
+    if ty.modifier == ast::TypeMod::NONE {
+        return Ok(None);
+    }
+    let oid = i64::from(ty.id.0);
+    let modifier = i64::from(ty.modifier.0) - VARHDRSZ;
+    let element = built_in_array_element(oid).or_else(|| built_in_type(oid));
+    match element.map(|ty| ty.support.format_name()) {
+        Some(FormatName::Length(_) | FormatName::BpChar) if modifier > 0 => {
+            Ok(type_size_of_modifiers(&[modifier]))
+        }
+        Some(FormatName::Numeric) if modifier > 0 => Ok(type_size_of_modifiers(
+            &numeric::numeric_modifiers(modifier),
+        )),
+        _ => Err(crate::error::not_supported(format!(
+            "CREATE TABLE AS with type {oid} and modifier {}",
+            ty.modifier.0
+        ))),
     }
 }
 

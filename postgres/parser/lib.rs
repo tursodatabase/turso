@@ -261,6 +261,9 @@ pub fn is_query(parsed: &ParseResult) -> bool {
                 if cmd.subtype() == AlterTableType::AtAddConstraint)
         });
     }
+    if let Some(NodeEnum::CreateTableAsStmt(ctas)) = first_statement(parsed) {
+        return ctas.objtype == pg_query::protobuf::ObjectType::ObjectTable as i32;
+    }
     matches!(
         first_statement(parsed),
         Some(

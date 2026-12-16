@@ -9533,7 +9533,7 @@ fn type_name_integer_typmods(
 
 /// The size that a type is written with: `varchar(5)` is `(5)` and
 /// `numeric(10)` is `(10, 0)`, as a column of the type has it.
-fn type_size_of_modifiers(modifiers: &[i64]) -> Option<ast::TypeSize> {
+pub fn type_size_of_modifiers(modifiers: &[i64]) -> Option<ast::TypeSize> {
     let number = |value: i64| {
         let literal = ast::Expr::Literal(ast::Literal::Numeric(value.unsigned_abs().to_string()));
         Box::new(if value < 0 {

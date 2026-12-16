@@ -463,10 +463,6 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn ctas_declares_registered_types(&self) -> bool {
-        false
-    }
-
     fn write_array_blob_element(&self, out: &mut String, blob: &[u8]) {
         out.push_str("\"X'");
         crate::vdbe::value::push_hex_upper(out, blob);

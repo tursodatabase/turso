@@ -479,10 +479,6 @@ impl Dialect for SqliteDialect {
         true
     }
 
-    fn ctas_declares_registered_types(&self) -> bool {
-        false
-    }
-
     fn write_array_blob_element(&self, out: &mut String, blob: &[u8]) {
         out.push_str("\"X'");
         turso_core::dialect::push_hex_upper(out, blob);

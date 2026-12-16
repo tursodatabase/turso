@@ -189,6 +189,7 @@ pub trait StatementTyping {
     /// Resolve the OVER clauses of a bound expression after LIMIT.
     fn window_definitions(&self, expr: &mut ast::Expr, bind: &mut BindOperand<'_>) -> Result<()>;
     fn finish(&self) -> Result<StatementTypes>;
+    fn column_types(&self, types: &[ast::DialectType]) -> Result<Vec<ast::Type>>;
     /// Save an execution failure until the enclosing query has a type.
     fn execution_error(&self, depth: usize, error: crate::LimboError) -> Result<()>;
     /// A failed implementation lookup leaves no expression to emit.

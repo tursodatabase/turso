@@ -146,6 +146,10 @@ pub(crate) fn begin_statement(
             | ast::Stmt::Insert { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::Update(_)
+            | ast::Stmt::CreateTable {
+                body: ast::CreateTableBody::AsSelect(_),
+                ..
+            }
     ) {
         return Ok(None);
     }
@@ -878,6 +882,21 @@ impl StatementTyping for Statement {
             .map_err(analysis_error)
     }
 
+    fn column_types(&self, types: &[ast::DialectType]) -> Result<Vec<ast::Type>> {
+        let schema = self.connection.current_schema();
+        types
+            .iter()
+            .map(|&ty| {
+                let (registered, array_dimensions) = crate::typing::registered_type(ty.id, &schema)
+                    .ok_or_else(|| crate::error::not_supported(format!("type {}", ty.id.0)))?;
+                Ok(ast::Type {
+                    name: registered.stored_name().to_owned(),
+                    size: crate::pg_type::column_size(ty)?,
+                    array_dimensions,
+                })
+            })
+            .collect()
+    }
     fn finish(&self) -> Result<StatementTypes> {
         let result = self.analysis().map_err(analysis_error)?;
         let signature = self.signature(result);
