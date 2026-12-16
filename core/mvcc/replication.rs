@@ -33,10 +33,10 @@ use crate::{Buffer, Completion, Connection, File, LimboError, MvStore, Result, S
 pub struct MvccLogCursor {
     /// Persistent MVCC timestamp included in the checkpoint database. Startup can
     /// finish an interrupted checkpoint while preserving an old log header.
-    pub checkpoint_txid: u64,
+    pub(super) checkpoint_txid: u64,
     pub header: [u8; LOG_HDR_SIZE],
     pub offset: u64,
-    pub crc32c: u32,
+    pub(super) crc32c: u32,
 }
 
 impl MvccLogCursor {

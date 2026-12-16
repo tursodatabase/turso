@@ -474,7 +474,7 @@ pub(crate) struct VacuumTargetBuildConfig {
     /// Whether the target database should be placed in MVCC journal mode.
     pub target_mvcc_enabled: bool,
     /// Auto-vacuum mode to use while rebuilding the target image.
-    pub target_auto_vacuum_mode: AutoVacuumMode,
+    pub(super) target_auto_vacuum_mode: AutoVacuumMode,
 }
 
 /// Context for the vacuum target build. Holds the target connection and all

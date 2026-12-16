@@ -78,7 +78,7 @@ pub struct DatabaseOpts {
     /// write the conversion and keep the current mode.
     pub enable_mvcc: bool,
     /// Use this database as a source for native MVCC replication.
-    pub enable_mvcc_replication: bool,
+    pub(crate) enable_mvcc_replication: bool,
     pub enable_experimental_mvcc_passive_checkpoint: bool,
     pub unsafe_testing: bool,
     pub(crate) enable_load_extension: bool,

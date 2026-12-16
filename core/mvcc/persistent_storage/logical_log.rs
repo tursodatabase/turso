@@ -1133,7 +1133,7 @@ impl LogicalLog {
 
     /// VACUUM changes the mapping from root pages to tables. A saved cursor
     /// for the old mapping must not accept frames written after the rewrite.
-    pub(crate) fn rotate_checkpoint_header(&mut self) -> Result<Option<Completion>> {
+    pub(in crate::mvcc) fn rotate_checkpoint_header(&mut self) -> Result<Option<Completion>> {
         self.try_finish_header_change()?;
         turso_assert!(
             self.offset <= LOG_HDR_SIZE as u64,

@@ -1172,7 +1172,7 @@ pub(crate) fn table_write_access(table_name: &str) -> TableWriteAccess {
     }
 }
 
-pub fn allow_user_dml(table_name: &str) -> bool {
+pub(crate) fn allow_user_dml(table_name: &str) -> bool {
     table_write_access(table_name) == TableWriteAccess::User
 }
 
