@@ -1433,9 +1433,9 @@ test having-without-group-by-or-aggregate-errors-instead-of-ignoring-having {
 }
 expect {
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
-    HAVING clause on a non-aggregate query
+    HAVING without GROUP BY or a local aggregate is not supported
 }
 
 @setup having_t
@@ -1446,9 +1446,9 @@ test having-in-subquery-with-only-an-outer-aggregate-errors-instead-of-ignoring-
 expect {
     200
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
-    HAVING clause on a non-aggregate query
+    HAVING without GROUP BY or a local aggregate is not supported
 }
 
 # PostgreSQL sorts NULL as larger than every value: ASC puts NULLs last and

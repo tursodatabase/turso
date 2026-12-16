@@ -1095,6 +1095,17 @@ fn insert_checks_the_result_of_a_set_operation() {
 }
 
 #[test]
+fn having_checks_grouped_columns_before_execution_support() {
+    let conn = connect();
+    for (sql, code) in [
+        ("SELECT n FROM t HAVING true", "42803"),
+        ("SELECT 1 FROM t HAVING true", "0A000"),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, code, "{sql}");
+    }
+}
+
+#[test]
 fn window_keys_see_the_parameters_of_the_select() {
     let conn = connect();
     for sql in [
@@ -1418,6 +1429,17 @@ fn matching_scalar_subqueries_can_share_an_alias() {
         .unwrap();
     let sql = "SELECT (SELECT 1) AS z, (SELECT 2) AS z ORDER BY z";
     assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42702");
+}
+
+#[test]
+fn distinct_on_checks_the_sort_prefix_before_limit() {
+    let conn = connect();
+    conn.execute("CREATE TABLE sorting(i integer, j integer)")
+        .unwrap();
+    let sql = "SELECT DISTINCT ON (i) i FROM sorting ORDER BY j LIMIT 1+true";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42P10");
+    conn.prepare("SELECT DISTINCT ON (i) i FROM sorting ORDER BY i::int")
+        .unwrap();
 }
 
 #[test]

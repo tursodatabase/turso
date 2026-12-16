@@ -221,6 +221,8 @@ pub trait StatementTyping {
     /// Whether two result columns refer to the same analyzed expression.
     fn same_target(&self, left: usize, right: usize) -> bool;
     fn order_target(&self, index: usize) -> Result<()>;
+    /// Index of the first equal expression for each ORDER BY and DISTINCT ON term.
+    fn sort_key_indexes(&self) -> Vec<usize>;
 }
 
 pub trait BoundColumns: ast::TypingContext {

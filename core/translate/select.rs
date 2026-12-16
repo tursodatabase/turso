@@ -923,6 +923,7 @@ fn bind_clauses_and_plan(
     };
     let mut having_predicates = None;
     let mut key = Vec::with_capacity(order_by.len());
+    let mut distinct_on_expr_count = 0;
     let aggregates_before_order_by;
     let order_by_codegen_error = std::cell::RefCell::new(None);
     // The error that the code of each ORDER BY term reports, in the order of
@@ -1016,18 +1017,6 @@ fn bind_clauses_and_plan(
                 )?;
             }
             having_predicates = Some(predicates);
-        }
-        // FIXME(pg-having-group): PostgreSQL groups all rows into one group
-        // when the query has HAVING, even when no aggregate is computed
-        // (parse_agg.c, parseCheckAggregates). Turso plans a query without
-        // GROUP BY as one group only when the query computes an aggregate,
-        // so it refuses the other queries. A plan that makes one group for
-        // HAVING alone would replace this check.
-        if having_makes_query_grouped
-            && group_by.as_ref().is_some_and(|g| g.exprs.is_empty())
-            && query.aggregates.borrow().is_empty()
-        {
-            crate::bail_parse_error!("HAVING clause on a non-aggregate query");
         }
         if resolver.statement.is_some() {
             for term in &order_by {
@@ -1145,6 +1134,15 @@ fn bind_clauses_and_plan(
             }
         }
 
+        if let Some(ast::SelectDistinctness::DistinctOn(items)) = &mut distinctness {
+            distinct_on_expr_count = sort_by_distinct_on_exprs(
+                std::mem::take(items),
+                &mut key,
+                &mut order_by_errors,
+                resolver,
+            )?;
+        }
+
         (plan.limit, plan.offset) = limit.map_or(Ok((None, None)), |l| {
             parse_limit(
                 l,
@@ -1179,11 +1177,6 @@ fn bind_clauses_and_plan(
             }
             for (expr, _, _) in &mut key {
                 finish(expr, &order_by_scope)?;
-            }
-            if let Some(ast::SelectDistinctness::DistinctOn(items)) = &mut distinctness {
-                for expr in items {
-                    finish(expr, &order_by_scope)?;
-                }
             }
 
             finish_arm(typing, &mut plan, program)?;
@@ -1244,11 +1237,7 @@ fn bind_clauses_and_plan(
                 }
             }
             aggregates_before_order_by = query.aggregates.borrow().len();
-            if let Some(ast::SelectDistinctness::DistinctOn(items)) = &mut distinctness {
-                for expr in items {
-                    implement(expr, &order_by_scope)?;
-                }
-            }
+            // DISTINCT ON can append keys with no written ORDER BY term.
             order_by_errors.resize_with(key.len(), || None);
             for ((expr, _, _), error) in key.iter_mut().zip(&mut order_by_errors) {
                 implement(expr, &order_by_scope)?;
@@ -1293,12 +1282,25 @@ fn bind_clauses_and_plan(
     {
         return Ok(Box::new(plan));
     }
+    // FIXME(pg-having-group): PostgreSQL computes one group for HAVING
+    // alone (parseCheckAggregates). Only execution needs to wait for a
+    // plan that can make that group without computing an aggregate.
+    if having_predicates.is_some()
+        && group_by.as_ref().is_some_and(|g| g.exprs.is_empty())
+        && plan.aggregates.is_empty()
+        && resolver.catalog.dialect.having_makes_query_grouped()
+    {
+        return Err(crate::LimboError::NotSupported(
+            "HAVING without GROUP BY or a local aggregate is not supported".into(),
+        ));
+    }
     plan_bound_select(
         plan,
         BoundSelectClauses {
             group_by,
             having_predicates,
             distinctness,
+            distinct_on_expr_count,
             key,
             order_by_errors,
             order_by_codegen_error,
@@ -1346,6 +1348,7 @@ struct BoundSelectClauses {
     group_by: Option<ast::GroupBy>,
     having_predicates: Option<Vec<ast::Expr>>,
     distinctness: Option<ast::SelectDistinctness>,
+    distinct_on_expr_count: usize,
     /// The ORDER BY terms.
     key: Vec<(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)>,
     /// The error that the code of each ORDER BY term reports, in the order of
@@ -1376,6 +1379,7 @@ fn plan_bound_select(
         group_by,
         having_predicates,
         distinctness,
+        distinct_on_expr_count,
         mut key,
         mut order_by_errors,
         order_by_codegen_error,
@@ -1432,13 +1436,17 @@ fn plan_bound_select(
         .as_ref()
         .is_some_and(|gb| !gb.exprs.is_empty());
 
-    if matches!(distinctness, Some(ast::SelectDistinctness::Distinct)) {
+    // Statement typing compares resolved targets before the planner
+    // rewrites subqueries and aggregate calls.
+    if resolver.statement.is_none()
+        && matches!(distinctness, Some(ast::SelectDistinctness::Distinct))
+    {
         check_order_by_of_distinct_is_in_select_list(&key, &plan, resolver)?;
     }
     // Remove duplicate ORDER BY expressions, keeping the first occurrence.
     // Duplicates are semantically redundant.
     let mut i = 0;
-    while i < key.len() {
+    while distinct_on_expr_count == 0 && i < key.len() {
         if key[..i]
             .iter()
             .any(|(prev, _, _)| exprs_are_equivalent(prev, &key[i].0))
@@ -1449,13 +1457,6 @@ fn plan_bound_select(
             i += 1;
         }
     }
-
-    let distinct_on_expr_count = match distinctness {
-        Some(ast::SelectDistinctness::DistinctOn(distinct_on)) => {
-            sort_by_distinct_on_exprs(distinct_on, &mut key)?
-        }
-        _ => 0,
-    };
 
     // SQLite optimizes away ORDER BY clauses after a rowid/INTEGER PRIMARY KEY column
     // when it's FIRST in the ORDER BY, since the table is stored in rowid order.
@@ -2445,42 +2446,63 @@ pub(crate) fn debug_assert_exprs_bound<'a>(exprs: impl Iterator<Item = &'a ast::
 fn sort_by_distinct_on_exprs(
     distinct_on: Vec<Box<ast::Expr>>,
     order_by: &mut Vec<(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)>,
+    errors: &mut Vec<Option<crate::LimboError>>,
+    resolver: &Resolver,
 ) -> Result<usize> {
-    let mut distinct_exprs: Vec<Box<ast::Expr>> = Vec::with_capacity(distinct_on.len());
-    for expr in distinct_on {
-        if !distinct_exprs
+    let count = order_by.len();
+    let indexes = if let Some(typing) = resolver.statement {
+        typing.sort_key_indexes()
+    } else {
+        let terms: Vec<_> = order_by
             .iter()
-            .any(|seen| exprs_are_equivalent_as_written(seen, &expr))
-        {
-            distinct_exprs.push(expr);
+            .map(|(expr, _, _)| expr)
+            .chain(&distinct_on)
+            .collect();
+        terms
+            .iter()
+            .enumerate()
+            .map(|(i, expr)| {
+                terms[..i]
+                    .iter()
+                    .position(|prev| exprs_are_equivalent_as_written(prev, expr))
+                    .unwrap_or(i)
+            })
+            .collect()
+    };
+    assert_eq!(indexes.len(), count + distinct_on.len());
+    let (order, distinct) = indexes.split_at(count);
+    let mut prefix = 0;
+    let mut skipped = false;
+    for (i, &index) in order.iter().enumerate() {
+        if index != i {
+            continue;
+        }
+        if !distinct.contains(&index) {
+            skipped = true;
+        } else if !skipped {
+            prefix += 1;
         }
     }
-
-    let is_distinct_expr = |expr: &ast::Expr| {
-        distinct_exprs
-            .iter()
-            .any(|distinct_expr| exprs_are_equivalent_as_written(distinct_expr, expr))
-    };
-    if !order_by
-        .iter()
-        .take(distinct_exprs.len())
-        .all(|(expr, _, _)| is_distinct_expr(expr))
-    {
+    let mut keys = distinct.to_vec();
+    keys.sort_unstable();
+    keys.dedup();
+    if skipped && prefix < keys.len() {
         crate::bail_parse_error!(
             "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"
         );
     }
-
-    let distinct_expr_count = distinct_exprs.len();
-    for distinct_expr in distinct_exprs {
-        if !order_by
-            .iter()
-            .any(|(expr, _, _)| exprs_are_equivalent_as_written(expr, &distinct_expr))
-        {
-            order_by.push((distinct_expr, ast::SortOrder::Asc, None));
+    for i in (0..count).rev() {
+        if order[i] != i {
+            order_by.remove(i);
+            errors.remove(i);
         }
     }
-    Ok(distinct_expr_count)
+    for (i, expr) in distinct_on.into_iter().enumerate() {
+        if distinct[i] == count + i {
+            order_by.push((expr, ast::SortOrder::Asc, None));
+        }
+    }
+    Ok(keys.len())
 }
 
 /// DISTINCT ON drops rows after every result column was computed, and in a grouped query its

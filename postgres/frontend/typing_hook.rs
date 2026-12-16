@@ -523,12 +523,26 @@ impl StatementTyping for Statement {
         targets[left] == targets[right]
     }
     fn order_target(&self, index: usize) -> Result<()> {
-        let state = self.state.borrow();
-        let q = state.queries.last().unwrap();
-        let result = &q.arm.query;
+        let mut state = self.state.borrow_mut();
+        let arm = state.current_arm();
         self.typer()
-            .order_target(result.targets[index].clone())
+            .order_target(arm, index)
             .map_err(analysis_error)
+    }
+    fn sort_key_indexes(&self) -> Vec<usize> {
+        let state = self.state.borrow();
+        let arm = &state.queries.last().unwrap().arm;
+        let clauses = &arm.query.clauses;
+        arm.sort_keys
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| {
+                arm.sort_keys[..i]
+                    .iter()
+                    .position(|&prev| clauses[prev] == clauses[key])
+                    .unwrap_or(i)
+            })
+            .collect()
     }
     fn query_depth(&self) -> usize {
         self.state.borrow().queries.len()
