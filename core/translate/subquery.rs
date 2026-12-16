@@ -876,16 +876,18 @@ pub(super) fn bind_returning(
     }
     // SQLite's RETURNING reads the row the statement wrote, from registers,
     // as a pseudo table (NC_UBaseReg). PostgreSQL's RETURNING reads the FROM
-    // entry of the target.
-    let returned_row: Vec<_> = if resolver.catalog.dialect.returning_uses_table_name() {
-        table_references
-            .joined_tables()
-            .iter()
-            .map(|table| table.internal_id)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // entry of the target. A statement without RETURNING binds no names, so
+    // it needs no pseudo tables.
+    let returned_row: Vec<_> =
+        if !returning.is_empty() && resolver.catalog.dialect.returning_uses_table_name() {
+            table_references
+                .joined_tables()
+                .iter()
+                .map(|table| table.internal_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
     let query = QueryBindContext::default();
     let scope = BindScope {
         clause: SubqueryOrigin::DmlReturning,
