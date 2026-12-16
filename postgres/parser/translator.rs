@@ -2763,66 +2763,9 @@ impl PostgreSQLTranslator {
             return self.translate_set_operation(select);
         }
 
-        // VALUES clause: standalone VALUES (1,'a'), (2,'b') ...
-        if is_values(select) {
-            let body = ast::SelectBody {
-                select: ast::OneSelect::Values(self.translate_values(&select.values_lists)?),
-                compounds: vec![],
-            };
-            let order_by = self.translate_select_order_by(&select.sort_clause)?;
-            let limit = self.translate_select_limit(select)?;
-            let with = self.translate_with_clause(&select.with_clause)?;
-            return Ok(ast::Select {
-                with,
-                body,
-                order_by,
-                limit,
-            });
-        }
-
-        // Regular SELECT — translate FROM, columns, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT
-        let with_function_in_from = self.call_set_returning_function_in_from(select)?;
-        let select = with_function_in_from.as_ref().unwrap_or(select);
-        let from_clause = if !select.from_clause.is_empty() {
-            Some(self.translate_from_items(&select.from_clause)?)
-        } else {
-            None
-        };
-
-        let target_list = &select.target_list;
-        if target_list.is_empty() {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "SELECT requires at least one column or expression".to_string(),
-            ));
-        }
-
-        let result_columns = self.translate_target_list(target_list)?;
-
-        let where_clause = if let Some(where_clause) = &select.where_clause {
-            Some(self.translate_expr(where_clause)?)
-        } else {
-            None
-        };
-
+        let one_select = self.translate_one_select(select)?;
         let order_by = self.translate_select_order_by(&select.sort_clause)?;
-
-        let distinctness = self.translate_distinct_clause(select)?;
-
-        let group_by = self.translate_group_by(&select.group_clause, &select.having_clause)?;
-
-        let window_clause = self.translate_window_clause(&select.window_clause)?;
-
         let limit = self.translate_select_limit(select)?;
-
-        let one_select = ast::OneSelect::Select {
-            distinctness,
-            columns: result_columns,
-            from: from_clause,
-            where_clause: where_clause.map(Box::new),
-            group_by,
-            window_clause,
-        };
 
         let select_body = ast::SelectBody {
             select: one_select,
@@ -3004,10 +2947,7 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        let with_function_in_from = self.call_set_returning_function_in_from(select)?;
-        let select = with_function_in_from.as_ref().unwrap_or(select);
-
-        let from_clause = if !select.from_clause.is_empty() {
+        let mut from_clause = if !select.from_clause.is_empty() {
             Some(self.translate_from_items(&select.from_clause)?)
         } else {
             None
@@ -3021,7 +2961,9 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        let result_columns = self.translate_target_list(target_list)?;
+        let project = self.set_returning_target(select)?;
+        let result_columns = self
+            .translate_target_list(target_list, project.map(|(i, f)| (i, f, &mut from_clause)))?;
 
         let where_clause = if let Some(where_clause) = &select.where_clause {
             Some(self.translate_expr(where_clause)?)
@@ -3045,12 +2987,6 @@ impl PostgreSQLTranslator {
         })
     }
 
-    /// `select` with the set-returning function of its select list called in
-    /// FROM: `SELECT f(a) FROM t` is `SELECT s.s AS f FROM t, LATERAL f(a) AS
-    /// s(s)`, where `s` is `SELECT_LIST_FUNCTION`. None when the select list
-    /// calls no set-returning function.
-    ///
-    ///
     /// FIXME(pg-project-set): PostgreSQL computes the rows of a set-returning
     /// function of a select list in a step of its own (ProjectSet), after
     /// GROUP BY, the aggregates, the window functions and DISTINCT ON, and
@@ -3058,10 +2994,10 @@ impl PostgreSQLTranslator {
     /// all of them, so the statement is moved only when nothing runs between
     /// WHERE and that step, and is refused otherwise. Such a step in the
     /// plan of the engine replaces this.
-    fn call_set_returning_function_in_from(
+    fn set_returning_target(
         &self,
         select: &pg_query::protobuf::SelectStmt,
-    ) -> Result<Option<pg_query::protobuf::SelectStmt>, ParseError> {
+    ) -> Result<Option<(usize, &'static turso_pg_catalog::PgProc)>, ParseError> {
         use pg_query::protobuf::node::Node;
         let mut calls = Vec::new();
         for (position, target) in select.target_list.iter().enumerate() {
@@ -3072,12 +3008,15 @@ impl PostgreSQLTranslator {
             else {
                 continue;
             };
-            let name = function_name(&call.funcname)?;
+            let Ok(name) = function_name(&call.funcname) else {
+                continue;
+            };
             if let Some(function) = self.set_returning_function(&name, call.args.len())? {
-                calls.push((position, target, call, function));
+                Self::check_from_call(call)?;
+                calls.push((position, function));
             }
         }
-        let Some((position, target, call, function)) = calls.pop() else {
+        let Some((position, function)) = calls.pop() else {
             return Ok(None);
         };
         let name = function.proname;
@@ -3108,43 +3047,7 @@ impl PostgreSQLTranslator {
         if select.target_list.iter().any(is_bare_star) {
             return Err(unsupported("with *"));
         }
-        let string = |value: &str| pg_query::protobuf::Node {
-            node: Some(Node::String(pg_query::protobuf::String {
-                sval: value.to_string(),
-            })),
-        };
-        let mut select = select.clone();
-        select.from_clause.push(pg_query::protobuf::Node {
-            node: Some(Node::RangeFunction(pg_query::protobuf::RangeFunction {
-                lateral: true,
-                functions: vec![pg_query::protobuf::Node {
-                    node: Some(Node::List(pg_query::protobuf::List {
-                        items: vec![pg_query::protobuf::Node {
-                            node: Some(Node::FuncCall(call.clone())),
-                        }],
-                    })),
-                }],
-                alias: Some(pg_query::protobuf::Alias {
-                    aliasname: SELECT_LIST_FUNCTION.to_string(),
-                    colnames: vec![string(SELECT_LIST_FUNCTION)],
-                }),
-                ..Default::default()
-            })),
-        });
-        let mut column = target.as_ref().clone();
-        if column.name.is_empty() {
-            column.name = name.to_string();
-        }
-        column.val = Some(Box::new(pg_query::protobuf::Node {
-            node: Some(Node::ColumnRef(pg_query::protobuf::ColumnRef {
-                fields: vec![string(SELECT_LIST_FUNCTION), string(SELECT_LIST_FUNCTION)],
-                location: -1,
-            })),
-        }));
-        select.target_list[position] = pg_query::protobuf::Node {
-            node: Some(Node::ResTarget(Box::new(column))),
-        };
-        Ok(Some(select))
+        Ok(Some((position, function)))
     }
 
     /// A plain DISTINCT is a list of one empty node; DISTINCT ON is the list of its expressions.
@@ -3203,6 +3106,9 @@ impl PostgreSQLTranslator {
                 Some(pg_query::protobuf::node::Node::RangeVar(range_var)) => {
                     self.translate_range_var(range_var)?
                 }
+                Some(pg_query::protobuf::node::Node::RangeTableSample(_)) => {
+                    return Err(ParseError::not_supported("TABLESAMPLE"));
+                }
                 Some(pg_query::protobuf::node::Node::JoinExpr(join_expr)) => {
                     // A JoinExpr as a comma-separated item — flatten its joins
                     let nested = self.translate_join_expr(join_expr)?;
@@ -3251,6 +3157,9 @@ impl PostgreSQLTranslator {
         from_item: &pg_query::protobuf::Node,
     ) -> Result<ast::FromClause, ParseError> {
         match &from_item.node {
+            Some(pg_query::protobuf::node::Node::RangeTableSample(_)) => {
+                Err(ParseError::not_supported("TABLESAMPLE"))
+            }
             Some(pg_query::protobuf::node::Node::RangeVar(range_var)) => {
                 let select_table = self.translate_range_var(range_var)?;
 
@@ -3293,6 +3202,14 @@ impl PostgreSQLTranslator {
         // print it twice in stored SQL.
         qualified_name.alias = None;
         let alias = match &range_var.alias {
+            Some(a) if !a.colnames.is_empty() => {
+                let columns = alias_column_names(a)?.into_iter().map(exact_name).collect();
+                let alias = ast::As::TableColumns {
+                    name: Box::new(exact_name(&a.aliasname)),
+                    columns,
+                };
+                return Ok(ast::SelectTable::Table(qualified_name, Some(alias), None));
+            }
             Some(a) => Some(a.aliasname.clone()),
             None if qualified_name.name.as_str() != range_var.relname => {
                 Some(range_var.relname.clone())
@@ -3334,87 +3251,16 @@ impl PostgreSQLTranslator {
         })
     }
 
-    fn translate_range_function(
+    #[allow(clippy::vec_box)]
+    fn translate_table_function(
         &self,
-        range_func: &pg_query::protobuf::RangeFunction,
+        range_func: &RangeFunction<'_>,
+        func_name: &str,
+        args: Vec<Box<ast::Expr>>,
+        schema_qualified: bool,
+        column_definitions: &[(String, ast::Type)],
     ) -> Result<ast::SelectTable, ParseError> {
-        // RangeFunction.functions is a list of function-call items.
-        // Each item is a List node whose first element is the FuncCall.
-        if range_func.functions.len() > 1 {
-            return Err(ParseError::not_supported(
-                "ROWS FROM with several functions",
-            ).with_hint("Call each function WITH ORDINALITY, FULL JOIN them on the ordinality columns, and ORDER BY the ordinality to keep the row order."));
-        }
-        let func_item = range_func
-            .functions
-            .first()
-            .ok_or_else(|| ParseError::internal_error("RangeFunction has no functions"))?;
-
-        let (func_call, rows_from_column_definitions) = match &func_item.node {
-            Some(pg_query::protobuf::node::Node::List(list)) => {
-                let Some(pg_query::protobuf::node::Node::FuncCall(func_call)) =
-                    list.items.first().and_then(|item| item.node.as_ref())
-                else {
-                    return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                        "RangeFunction list item is not a FuncCall",
-                    ));
-                };
-                let column_definitions = match list.items.get(1).and_then(|item| item.node.as_ref())
-                {
-                    None => &[][..],
-                    Some(pg_query::protobuf::node::Node::List(definitions)) => {
-                        definitions.items.as_slice()
-                    }
-                    Some(_) => {
-                        return Err(ParseError::internal_error(
-                            "invalid column definition list inside ROWS FROM",
-                        ));
-                    }
-                };
-                (func_call, column_definitions)
-            }
-            Some(pg_query::protobuf::node::Node::FuncCall(func_call)) => (func_call, &[][..]),
-            _ => {
-                return Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    format!("Unsupported RangeFunction item: {:?}", func_item.node),
-                ));
-            }
-        };
-        let column_definitions = match (
-            rows_from_column_definitions,
-            range_func.coldeflist.as_slice(),
-        ) {
-            (in_rows_from, []) => in_rows_from,
-            ([], after_alias) => after_alias,
-            _ => {
-                return Err(ParseError::not_supported(
-                    "a column definition list both inside and after ROWS FROM",
-                ));
-            }
-        };
-
-        // A function that a user defines returns one value, so none can be
-        // in the FROM clause, and the functions of tursopg are in no schema.
-        object_name(&func_call.funcname, is_pg_catalog, "function")?;
-        let func_name = function_name(&func_call.funcname)?;
-        self.note_catalog_qualified_call(func_call);
-        let func_name = func_name.as_str();
-        check_xml_builtin(func_name)?;
-        if func_call.func_variadic
-            || func_call.agg_star
-            || func_call.agg_distinct
-            || func_call.agg_filter.is_some()
-            || !func_call.agg_order.is_empty()
-            || func_call.agg_within_group
-            || func_call.over.is_some()
-        {
-            return Err(ParseError::not_supported(
-                "VARIADIC, *, DISTINCT, ORDER BY, FILTER or OVER on a function in FROM",
-            ));
-        }
-
+        let arg_count = args.len();
         let returns_record = matches!(
             func_name,
             "json_to_record" | "json_to_recordset" | "jsonb_to_record" | "jsonb_to_recordset"
@@ -3428,22 +3274,10 @@ impl PostgreSQLTranslator {
             )));
         }
 
-        if let Some(function) = self.set_returning_function(func_name, func_call.args.len())? {
-            return self.translate_set_returning_function(function, range_func, func_call);
+        if let Some(function) = self.set_returning_function(func_name, arg_count)? {
+            return self.translate_set_returning_function(function, range_func, args);
         }
-
-        // Translate arguments
-        let args: Vec<Box<ast::Expr>> = func_call
-            .args
-            .iter()
-            .map(|arg| Ok(Box::new(self.translate_expr(arg)?)))
-            .collect::<Result<Vec<_>, ParseError>>()?;
-
-        let alias = range_func
-            .alias
-            .as_ref()
-            .map(|a| ast::As::Elided(exact_name(a.aliasname.clone())));
-
+        let alias = range_func.alias.map(|a| ast::As::Elided(a.name().clone()));
         // PostgreSQL exposes scalar functions in FROM position as one-row,
         // one-column tables (clients issue `SELECT * FROM current_schema()`),
         // but core's TableCall path resolves only table-valued functions, so
@@ -3455,7 +3289,7 @@ impl PostgreSQLTranslator {
             let result_name = range_func
                 .alias
                 .as_ref()
-                .map_or(func_name, |range_alias| range_alias.aliasname.as_str());
+                .map_or(func_name, |range_alias| range_alias.name().as_str());
             let names = range_function_column_names(range_func, vec![result_name.to_string()])?;
             let call = ast::Expr::FunctionCall {
                 name: exact_name(func_name),
@@ -3519,8 +3353,8 @@ impl PostgreSQLTranslator {
                 range_func,
                 args,
                 CallShape {
-                    arg_count: func_call.args.len(),
-                    schema_qualified: func_call.funcname.len() > 1,
+                    arg_count,
+                    schema_qualified,
                     has_column_definition_list: !column_definitions.is_empty(),
                 },
             );
@@ -3555,7 +3389,11 @@ impl PostgreSQLTranslator {
                 },
             );
         }
-        reject_column_aliases(&range_func.alias, "a function")?;
+        if matches!(range_func.alias, Some(ast::As::TableColumns { .. })) {
+            return Err(ParseError::not_supported(
+                "a column alias list on a function",
+            ));
+        }
 
         Ok(ast::SelectTable::TableCall(
             function_qualified_name(func_name),
@@ -3602,17 +3440,17 @@ impl PostgreSQLTranslator {
         }
     }
 
+    #[allow(clippy::vec_box)]
     fn translate_set_returning_function(
         &self,
         function: &turso_pg_catalog::PgProc,
-        range_func: &pg_query::protobuf::RangeFunction,
-        func_call: &pg_query::protobuf::FuncCall,
+        range_func: &RangeFunction<'_>,
+        args: Vec<Box<ast::Expr>>,
     ) -> Result<ast::SelectTable, ParseError> {
-        let args = func_call
-            .args
-            .iter()
+        let args = args
+            .into_iter()
             .zip(function.proargtypes)
-            .map(|(arg, arg_type)| Ok(Box::new(self.translate_argument(arg, *arg_type)?)))
+            .map(|(arg, arg_type)| Self::translate_argument(arg, *arg_type))
             .collect::<Result<Vec<_>, ParseError>>()?;
         let table = table_function(function.prosrc)
             .expect("tursopg runs each set-returning function that the translator chooses");
@@ -3626,7 +3464,7 @@ impl PostgreSQLTranslator {
         if let ([name], Some(table_alias), false) =
             (names.as_mut_slice(), &range_func.alias, has_named_result)
         {
-            name.clone_from(&table_alias.aliasname);
+            table_alias.name().as_str().clone_into(name);
         }
         lateral_function_call(
             range_func,
@@ -3641,57 +3479,32 @@ impl PostgreSQLTranslator {
     /// The argument `arg` of a function, cast to the type `arg_type` that the
     /// row of `pg_proc` declares for it.
     fn translate_argument(
-        &self,
-        arg: &pg_query::protobuf::Node,
+        arg: Box<ast::Expr>,
         arg_type: turso_pg_catalog::Oid,
-    ) -> Result<ast::Expr, ParseError> {
-        use pg_query::protobuf::node::Node;
+    ) -> Result<Box<ast::Expr>, ParseError> {
         let declared = turso_pg_catalog::PG_TYPE
             .iter()
             .find(|row| row.oid == arg_type)
             .expect("pg_type has the type of each argument of a function");
         if declared.typtype == 'p' {
-            return self.translate_expr(arg);
+            return Ok(arg);
         }
-        // FIXME(pg-catalog): The cast is an explicit cast, so an argument
-        // whose type has only an explicit cast to the declared type is
-        // accepted. PostgreSQL's can_coerce_type accepts an argument only
-        // when its type is the declared type or has an implicit cast to it
-        // (pg_cast.castcontext 'i'), and fails with 42883 otherwise. An
-        // expression tree that carries PostgreSQL types replaces this.
-        let name = |name: &str| pg_query::protobuf::Node {
-            node: Some(Node::String(pg_query::protobuf::String {
-                sval: name.to_string(),
-            })),
-        };
-        self.translate_expr(&pg_query::protobuf::Node {
-            node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
-                arg: Some(Box::new(arg.clone())),
-                type_name: Some(pg_query::protobuf::TypeName {
-                    names: vec![name("pg_catalog"), name(declared.typname)],
-                    typemod: -1,
-                    location: -1,
-                    ..Default::default()
-                }),
-                location: -1,
-            }))),
-        })
+        check_type_is_supported(declared.typname, 0)?;
+        Ok(Box::new(ast::Expr::Cast {
+            binding: None,
+            expr: arg,
+            type_name: Some(cast_target_type(declared.typname, 0)?),
+        }))
     }
 
     fn translate_json_to_record(
         &self,
         func_name: &str,
-        range_func: &pg_query::protobuf::RangeFunction,
-        column_definitions: &[pg_query::protobuf::Node],
+        range_func: &RangeFunction<'_>,
+        column_definitions: &[(String, ast::Type)],
         args: &[Box<ast::Expr>],
         alias: Option<ast::As>,
     ) -> Result<ast::SelectTable, ParseError> {
-        if range_func.ordinality && !range_func.coldeflist.is_empty() {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_SYNTAX_ERROR,
-                "WITH ORDINALITY cannot be used with a column definition list",
-            ));
-        }
         let [arg] = args else {
             return Err(ParseError::sqlstate(
                 SQLSTATE_UNDEFINED_FUNCTION,
@@ -3703,19 +3516,7 @@ impl PostgreSQLTranslator {
                 "a column definition list is required for functions returning \"record\"",
             ));
         }
-        let column_definitions = column_definitions
-            .iter()
-            .map(|node| match &node.node {
-                Some(pg_query::protobuf::node::Node::ColumnDef(definition)) => Ok(definition),
-                _ => Err(ParseError::internal_error("invalid column definition list")),
-            })
-            .collect::<Result<Vec<_>, ParseError>>()?;
-        if column_definitions.iter().any(|definition| {
-            definition
-                .type_name
-                .as_ref()
-                .is_some_and(|t| !t.typmods.is_empty())
-        }) {
+        if column_definitions.iter().any(|(_, ty)| ty.size.is_some()) {
             return Err(ParseError::not_supported(
                 "a type modifier in a column definition list",
             ));
@@ -3724,7 +3525,7 @@ impl PostgreSQLTranslator {
             range_func,
             column_definitions
                 .iter()
-                .map(|definition| definition.colname.clone())
+                .map(|(name, _)| name.clone())
                 .collect(),
         )?;
         let is_recordset = func_name.ends_with("recordset");
@@ -3818,14 +3619,11 @@ impl PostgreSQLTranslator {
         let mut columns = column_definitions
             .iter()
             .zip(&names)
-            .map(|(col_def, name)| {
-                let type_name = col_def.type_name.as_ref().ok_or_else(|| {
-                    ParseError::internal_error(format!("column {} missing type", col_def.colname))
-                })?;
-                let written = self.read_type_name(type_name)?;
-                let is_json = written.dimensions() == 0
-                    && matches!(written.base().to_lowercase().as_str(), "json" | "jsonb");
-                let cast_type = Some(cast_target_type(written.base(), written.dimensions())?);
+            .map(|((field_name, ty), name)| {
+                let base = ty.name.rsplit('\0').next().unwrap();
+                let is_json =
+                    !ty.is_array() && matches!(base.to_lowercase().as_str(), "json" | "jsonb");
+                let cast_type = Some(cast_target_type(base, ty.array_dimensions)?);
                 // jsonb_field() finds the field as -> does: of two fields with
                 // the same name, the last one counts, as in PostgreSQL. A JSON
                 // path of SQLite finds the first one. SQLite's operators then
@@ -3837,7 +3635,7 @@ impl PostgreSQLTranslator {
                         source.clone(),
                         ast::Expr::Literal(ast::Literal::String(format!(
                             "'{}'",
-                            col_def.colname.replace('\'', "''")
+                            field_name.replace('\'', "''")
                         ))),
                     ],
                 ));
@@ -3964,6 +3762,9 @@ impl PostgreSQLTranslator {
                 Some(pg_query::protobuf::node::Node::RangeVar(range_var)) => {
                     self.translate_range_var(range_var)?
                 }
+                Some(pg_query::protobuf::node::Node::RangeTableSample(_)) => {
+                    return Err(ParseError::not_supported("TABLESAMPLE"));
+                }
                 Some(pg_query::protobuf::node::Node::JoinExpr(nested_join)) => {
                     self.flatten_join_tree(nested_join, joins)?
                 }
@@ -3991,6 +3792,9 @@ impl PostgreSQLTranslator {
             match &rarg.node {
                 Some(pg_query::protobuf::node::Node::RangeVar(range_var)) => {
                     self.translate_range_var(range_var)?
+                }
+                Some(pg_query::protobuf::node::Node::RangeTableSample(_)) => {
+                    return Err(ParseError::not_supported("TABLESAMPLE"));
                 }
                 Some(pg_query::protobuf::node::Node::JoinExpr(nested_join)) => {
                     ast::SelectTable::Sub(self.translate_join_expr(nested_join)?, None)
@@ -4062,10 +3866,15 @@ impl PostgreSQLTranslator {
     fn translate_target_list(
         &self,
         target_list: &[pg_query::protobuf::Node],
+        mut project: Option<(
+            usize,
+            &turso_pg_catalog::PgProc,
+            &mut Option<ast::FromClause>,
+        )>,
     ) -> Result<Vec<ast::ResultColumn>, ParseError> {
         let mut result_columns = Vec::new();
 
-        for target in target_list {
+        for (position, target) in target_list.iter().enumerate() {
             match &target.node {
                 Some(pg_query::protobuf::node::Node::ResTarget(res_target)) => {
                     if let Some(val) = &res_target.val {
@@ -4111,7 +3920,18 @@ impl PostgreSQLTranslator {
                             };
                             result_columns.push(ast::ResultColumn::Expr(Box::new(expr), alias));
                         } else {
-                            let expr = self.translate_expr(val)?;
+                            let expr = if let Some((_, function, from)) =
+                                project.take_if(|(i, ..)| *i == position)
+                            {
+                                let Some(pg_query::protobuf::node::Node::FuncCall(call)) =
+                                    &val.node
+                                else {
+                                    unreachable!()
+                                };
+                                self.translate_set_target(call, function, from)?
+                            } else {
+                                self.translate_expr(val)?
+                            };
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
                                 match derived_column_name(val) {
                                     Some(ColumnName::Known(name)) => {
@@ -4140,6 +3960,45 @@ impl PostgreSQLTranslator {
         }
 
         Ok(result_columns)
+    }
+
+    fn translate_set_target(
+        &self,
+        call: &pg_query::protobuf::FuncCall,
+        function: &turso_pg_catalog::PgProc,
+        from: &mut Option<ast::FromClause>,
+    ) -> Result<ast::Expr, ParseError> {
+        let name = self.call_name(call)?;
+        self.check_function_call(&name, call)?;
+        let args = call
+            .args
+            .iter()
+            .map(|arg| self.translate_expr(arg).map(Box::new))
+            .collect::<Result<_, _>>()?;
+        let id = exact_name(SELECT_LIST_FUNCTION);
+        let alias = ast::As::TableColumns {
+            name: Box::new(id.clone()),
+            columns: vec![id.clone()],
+        };
+        let source = RangeFunction {
+            alias: Some(&alias),
+            ordinality: false,
+        };
+        let table = Box::new(self.translate_set_returning_function(function, &source, args)?);
+        match from {
+            Some(from) => from.joins.push(ast::JoinedSelectTable {
+                operator: ast::JoinOperator::Comma,
+                table,
+                constraint: None,
+            }),
+            None => {
+                *from = Some(ast::FromClause {
+                    select: table,
+                    joins: vec![],
+                })
+            }
+        }
+        Ok(ast::Expr::Qualified(id.clone(), id))
     }
 
     fn translate_expr(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
@@ -6226,7 +6085,7 @@ impl PostgreSQLTranslator {
                     return Err(error);
                 }
             }
-            columns.extend(self.translate_target_list(std::slice::from_ref(node))?);
+            columns.extend(self.translate_target_list(std::slice::from_ref(node), None)?);
         }
         Ok(columns)
     }
@@ -6789,7 +6648,12 @@ const SELECT_LIST_FUNCTION: &str =
     "the set-returning function of the select list, which no statement names";
 const _: () = assert!(SELECT_LIST_FUNCTION.len() > 63);
 
-/// What a call of a function in FROM looks like, before its arguments are translated.
+struct RangeFunction<'a> {
+    alias: Option<&'a ast::As>,
+    ordinality: bool,
+}
+
+/// What a call of a function in FROM looks like.
 #[derive(Clone, Copy)]
 struct CallShape {
     arg_count: usize,
@@ -6963,7 +6827,7 @@ fn function_qualified_name(func_name: &str) -> ast::QualifiedName {
 #[allow(clippy::vec_box)]
 fn translate_rewritten_function(
     function: &RewrittenFunction,
-    range_func: &pg_query::protobuf::RangeFunction,
+    range_func: &RangeFunction<'_>,
     args: Vec<Box<ast::Expr>>,
     call: CallShape,
 ) -> Result<ast::SelectTable, ParseError> {
@@ -6986,7 +6850,7 @@ fn translate_rewritten_function(
     let (sources, mut default_names): (Vec<_>, Vec<_>) =
         (function.columns)(args.len()).into_iter().unzip();
     if let ([name], Some(table_alias)) = (default_names.as_mut_slice(), &range_func.alias) {
-        name.clone_from(&table_alias.aliasname);
+        table_alias.name().as_str().clone_into(name);
     }
     lateral_function_call(
         range_func,
@@ -7004,7 +6868,7 @@ fn translate_rewritten_function(
 /// without a column alias list.
 #[allow(clippy::vec_box)]
 fn lateral_function_call(
-    range_func: &pg_query::protobuf::RangeFunction,
+    range_func: &RangeFunction<'_>,
     name: &str,
     module: ast::QualifiedName,
     args: Vec<Box<ast::Expr>>,
@@ -7025,7 +6889,7 @@ fn lateral_function_call(
     let alias = range_func
         .alias
         .as_ref()
-        .map_or(name, |alias| alias.aliasname.as_str());
+        .map_or(name, |alias| alias.name().as_str());
     Ok(ast::SelectTable::Select {
         select: function_select(module, args, columns),
         alias: Some(ast::As::Elided(exact_name(alias))),
@@ -7127,7 +6991,7 @@ fn row_number() -> ast::Expr {
 /// The names of the columns of a function in FROM. `function_columns` are the
 /// names without a column alias list. WITH ORDINALITY adds a last column.
 fn range_function_column_names(
-    range_func: &pg_query::protobuf::RangeFunction,
+    range_func: &RangeFunction<'_>,
     function_columns: Vec<String>,
 ) -> Result<Vec<String>, ParseError> {
     let mut names = function_columns;
@@ -7136,21 +7000,24 @@ fn range_function_column_names(
         // a subquery column reports the type of its expression.
         names.push("ordinality".to_string());
     }
-    if let Some(alias) = &range_func.alias {
-        let aliases = alias_column_names(alias)?;
+    if let Some(ast::As::TableColumns {
+        name: alias,
+        columns: aliases,
+    }) = range_func.alias
+    {
         if aliases.len() > names.len() {
             return Err(ParseError::sqlstate(
                 SQLSTATE_INVALID_COLUMN_REFERENCE,
                 format!(
                     "table \"{}\" has {} columns available but {} columns specified",
-                    alias.aliasname,
+                    alias.as_str(),
                     names.len(),
                     aliases.len()
                 ),
             ));
         }
         for (name, alias) in names.iter_mut().zip(aliases) {
-            *name = alias;
+            alias.as_str().clone_into(name);
         }
     }
     let has_two_columns_with_one_name = names.iter().enumerate().any(|(i, name)| {

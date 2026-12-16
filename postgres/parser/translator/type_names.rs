@@ -45,10 +45,6 @@ impl WrittenType {
         &self.base
     }
 
-    pub(super) fn dimensions(&self) -> u32 {
-        self.dimensions
-    }
-
     /// The name with a `[]` for each dimension.
     pub(super) fn sql_name(&self) -> String {
         format!("{}{}", self.base, "[]".repeat(self.dimensions as usize))
