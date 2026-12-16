@@ -5540,8 +5540,9 @@ struct RowQuery {
     fill: fn(&turso_core::Row, &mut [Value]) -> turso_core::Result<()>,
 }
 
-/// A catalog whose rows are made in memory on each read. The rows hold the
-/// text of a `"char"` column, and the table gives the engine its byte.
+/// A catalog whose rows a cursor makes in memory when it reads them (see
+/// `SnapshotCursor::keeps_rows`). The rows hold the text of a `"char"`
+/// column, and the table gives the engine its byte.
 #[derive(Debug)]
 struct SnapshotCatalog<T> {
     char_columns: Vec<usize>,
@@ -5600,6 +5601,7 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
             next_query: 0,
             statement: None,
             filled: false,
+            keeps_rows: false,
         })
     }
 
@@ -5639,6 +5641,15 @@ struct SnapshotCursor {
     next_query: usize,
     statement: Option<turso_core::Statement>,
     filled: bool,
+    /// Whether the next filters read `rows` again instead of loading them.
+    /// The cursor of the inner side of a join or of a correlated subquery is
+    /// filtered once for each outer row, and a load reads the whole schema.
+    /// The engine opens a new cursor for each run of a statement, so a
+    /// statement sees the schema as its first read saw it, as a PostgreSQL
+    /// statement sees its snapshot. The cells that row queries fill are not
+    /// kept: they read state that the statement can change, such as the last
+    /// value of a sequence, which PostgreSQL reads again on each scan.
+    keeps_rows: bool,
 }
 
 impl VirtualTableCursor for SnapshotCursor {
@@ -5671,6 +5682,14 @@ impl VirtualTableCursor for SnapshotCursor {
         _idx_str: Option<&str>,
         _idx_num: i32,
     ) -> turso_core::types::IOResultOr<bool> {
+        if self.keeps_rows {
+            assert!(
+                self.statement.is_none() && self.next_query == 0,
+                "a cursor keeps its rows only after its row queries are done"
+            );
+            self.current_row = 0;
+            return Ok(IOResult::Done(!self.rows.is_empty()));
+        }
         if self.next_query == 0 && self.statement.is_none() {
             self.current_row = 0;
             self.rows = (self.load_rows)(&self.conn);
@@ -5712,6 +5731,8 @@ impl VirtualTableCursor for SnapshotCursor {
             self.next_query += 1;
         }
         self.next_query = 0;
+        self.keeps_rows = self.queries.is_empty();
+        self.queries = Vec::new();
         Ok(IOResult::Done(!self.rows.is_empty()))
     }
 }

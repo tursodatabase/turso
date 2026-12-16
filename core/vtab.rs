@@ -383,12 +383,6 @@ impl VirtualTableCursor {
         self.null_flag
     }
 
-    /// Whether this is the cursor of an internal virtual table, whose filter
-    /// starts a new scan each time.
-    pub(crate) fn is_internal(&self) -> bool {
-        matches!(&self.inner, VirtualTableCursorInner::Internal(_))
-    }
-
     pub(crate) fn needs_close_at_done(&self) -> bool {
         matches!(&self.inner, VirtualTableCursorInner::External(cursor) if cursor.needs_close_at_done())
     }
