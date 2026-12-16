@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -177,6 +179,7 @@ var (
 	c_turso_connection_set_busy_timeout_ms   func(self TursoConnection, timeout_ms int64)
 	c_turso_connection_last_insert_rowid     func(self TursoConnection) int64
 	c_turso_connection_interrupt             func(self TursoConnection)
+	c_turso_connection_set_progress_handler  func(self TursoConnection, n uint64, context uintptr, callback uintptr, context_destructor uintptr, error_opt_out **byte) turso_status_code_t
 	c_turso_connection_prepare_single        func(self TursoConnection, sql string, statement **turso_statement_t, error_opt_out **byte) turso_status_code_t
 	c_turso_connection_prepare_first         func(self TursoConnection, sql string, statement **turso_statement_t, tail_idx *uintptr, error_opt_out **byte) turso_status_code_t
 	c_turso_connection_close                 func(self TursoConnection, error_opt_out **byte) turso_status_code_t
@@ -220,6 +223,7 @@ func registerTursoDb(handle uintptr) error {
 	purego.RegisterLibFunc(&c_turso_connection_set_busy_timeout_ms, handle, "turso_connection_set_busy_timeout_ms")
 	purego.RegisterLibFunc(&c_turso_connection_last_insert_rowid, handle, "turso_connection_last_insert_rowid")
 	purego.RegisterLibFunc(&c_turso_connection_interrupt, handle, "turso_connection_interrupt")
+	purego.RegisterLibFunc(&c_turso_connection_set_progress_handler, handle, "turso_connection_set_progress_handler")
 	purego.RegisterLibFunc(&c_turso_connection_prepare_single, handle, "turso_connection_prepare_single")
 	purego.RegisterLibFunc(&c_turso_connection_prepare_first, handle, "turso_connection_prepare_first")
 	purego.RegisterLibFunc(&c_turso_connection_close, handle, "turso_connection_close")
@@ -363,6 +367,31 @@ func init() {
 	})
 }
 
+// ------- Progress handler plumbing --------
+
+// purego never frees callbacks and limits their number, so all connections
+// share one pair and the context selects the Go handler.
+var (
+	progressCallback          uintptr
+	progressContextDestructor uintptr
+	progressHandlers          sync.Map // uintptr -> func() bool
+	lastProgressContext       atomic.Uintptr
+)
+
+func init() {
+	progressCallback = purego.NewCallback(func(context uintptr) uintptr {
+		handler, ok := progressHandlers.Load(context)
+		if ok && handler.(func() bool)() {
+			return 1
+		}
+		return 0
+	})
+	progressContextDestructor = purego.NewCallback(func(context uintptr) uintptr {
+		progressHandlers.Delete(context)
+		return 0
+	})
+}
+
 // Go wrappers over imported C bindings
 
 // turso_setup sets up global database info.
@@ -470,6 +499,26 @@ func turso_connection_last_insert_rowid(self TursoConnection) int64 {
 // It is safe to call from another goroutine while a statement is running.
 func turso_connection_interrupt(self TursoConnection) {
 	c_turso_connection_interrupt(self)
+}
+
+// turso_connection_set_progress_handler sets or replaces the progress handler, invoked about every n VM steps.
+// The running statement is interrupted if the handler returns true. The handler must not use the connection.
+// A nil handler or n == 0 removes the current one.
+func turso_connection_set_progress_handler(self TursoConnection, n uint64, handler func() bool) error {
+	var context, callback, destructor uintptr
+	if handler != nil {
+		context = lastProgressContext.Add(1)
+		callback = progressCallback
+		destructor = progressContextDestructor
+		progressHandlers.Store(context, handler)
+	}
+	var errPtr *byte
+	status := c_turso_connection_set_progress_handler(self, n, context, callback, destructor, &errPtr)
+	if status != int32(TURSO_OK) {
+		progressHandlers.Delete(context)
+		return statusToError(TursoStatusCode(status), decodeAndFreeCString(errPtr))
+	}
+	return nil
 }
 
 // turso_connection_prepare_single prepares a single statement in a connection.
