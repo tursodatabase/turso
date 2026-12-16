@@ -51,71 +51,30 @@ pub fn translate_select(
     connection: &Arc<crate::Connection>,
     root: &BindScope,
 ) -> Result<usize> {
-    let (num_result_cols, _) = translate_select_with_source(
+    let plan = bind_select_plan(
         select,
-        resolver,
-        program,
-        query_destination,
-        connection,
-        None,
-        root,
-    )?;
-    Ok(num_result_cols)
-}
-
-/// [translate_select] for the rows of `INSERT INTO t VALUES (...), (...)`. An
-/// INSERT converts each row to its target column, so a bare VALUES source does
-/// not need one type for the rows of a column, whatever WITH clause it carries.
-/// `value_columns` has the column that each value of a row is written to.
-/// `scope` is the scope of the INSERT, which has its CTEs.
-pub fn translate_insert_source_select(
-    select: ast::Select,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    query_destination: QueryDestination,
-    connection: &Arc<crate::Connection>,
-    value_columns: &[Option<&Column>],
-    scope: &BindScope,
-) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
-    translate_select_with_source(
-        select,
-        resolver,
-        program,
-        query_destination,
-        connection,
-        Some(value_columns),
-        scope,
-    )
-}
-
-#[turso_macros::trace_stack]
-fn translate_select_with_source(
-    select: ast::Select,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    query_destination: QueryDestination,
-    connection: &Arc<crate::Connection>,
-    insert_value_columns: Option<&[Option<&Column>]>,
-    start: &BindScope,
-) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
-    let mut plan = bind_select_plan_from_arms(
-        select.body.select,
-        select.body.compounds,
-        select.with,
-        select.order_by,
-        select.limit,
         resolver,
         program,
         &[],
-        start,
+        root,
         query_destination,
         connection,
-        if insert_value_columns.is_some() {
-            SelectSource::Insert
-        } else {
-            SelectSource::Query
-        },
     )?;
+    let (num_result_cols, _) = emit_bound_select(plan, resolver, program, connection, None)?;
+    Ok(num_result_cols)
+}
+
+/// Finish planning subqueries and emit a SELECT after its names have been
+/// bound. A VALUES list that supplies an INSERT converts each row to the
+/// target columns instead of choosing one type for each column of the list.
+#[turso_macros::trace_stack]
+pub(super) fn emit_bound_select(
+    mut plan: Plan,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+    insert_value_columns: Option<&[Option<&Column>]>,
+) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
     plan_subqueries_of_query(program, &mut plan, resolver)?;
     if program.trigger.is_some() {
         if let Some(virtual_table) = plan_first_virtual_table_name(&plan) {
