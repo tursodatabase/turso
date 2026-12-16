@@ -183,8 +183,7 @@ impl FormatName {
             (FormatName::Length(name), Some(length)) => format!("{name}({length})"),
             (FormatName::Length(name), None) => name.to_string(),
             (FormatName::Numeric, Some(modifier)) => {
-                let precision = (modifier >> 16) & 0xffff;
-                let scale = ((modifier & 0x7ff) ^ 0x400) - 0x400;
+                let [precision, scale] = numeric::numeric_modifiers(modifier);
                 format!("numeric({precision},{scale})")
             }
             (FormatName::Numeric, None) => "numeric".to_string(),

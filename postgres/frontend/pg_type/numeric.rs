@@ -115,10 +115,15 @@ pub(crate) fn numeric_modifier_coercion(value: &Value, typmod: i64) -> Result<Va
     if typmod < super::VARHDRSZ {
         return Ok(value.clone());
     }
-    let modifier = typmod - super::VARHDRSZ;
-    let precision = (modifier >> 16) & 0xffff;
-    let scale = ((modifier & 0x7ff) ^ 1024) - 1024;
+    let [precision, scale] = numeric_modifiers(typmod - super::VARHDRSZ);
     fit_stored_numeric(value, &Value::from_i64(precision), &Value::from_i64(scale))
+}
+
+/// The low 11 bits of a numeric modifier hold a signed scale.
+pub(super) fn numeric_modifiers(modifier: i64) -> [i64; 2] {
+    let precision = (modifier >> 16) & 0xffff;
+    let scale = ((modifier & 0x7ff) ^ 0x400) - 0x400;
+    [precision, scale]
 }
 
 /// The text of a numeric as it is read. An element of an array can still hold
