@@ -431,129 +431,148 @@ fn prepare_update_plan(
     let mut read_scope_tables = TableReferences::new(vec![target_table], vec![]);
     read_scope_tables.extend(from_tables);
 
-    // SQLite binds the SET values of UPDATE ... FROM as the result columns of
-    // a SELECT over the target and the FROM tables (update.c,
-    // updateFromSelect). The write-set SELECT is that SELECT, so its
-    // subqueries are planned as result-column subqueries. That SELECT also
-    // computes the aggregates of SET, so an aggregate there makes it an
-    // aggregate query with one row. A plain UPDATE binds SET with no
-    // aggregate context (NC_UUpsert only), so an aggregate that it must
-    // compute is a misuse.
-    let (set_origin, set_computes_aggregates) = if is_update_from {
-        let dialect = &resolver.catalog.dialect;
-        (
-            SubqueryOrigin::SelectList,
-            dialect.update_from_set_computes_aggregates(),
-        )
-    } else {
-        (SubqueryOrigin::DmlSet, false)
+    let mut bind_set = |program: &mut ProgramBuilder,
+                        tables: &mut TableReferences,
+                        subqueries: &mut Vec<_>|
+     -> crate::Result<_> {
+        // SQLite binds the SET values of UPDATE ... FROM as the result columns of
+        // a SELECT over the target and the FROM tables (update.c,
+        // updateFromSelect). The write-set SELECT is that SELECT, so its
+        // subqueries are planned as result-column subqueries. That SELECT also
+        // computes the aggregates of SET, so an aggregate there makes it an
+        // aggregate query with one row. A plain UPDATE binds SET with no
+        // aggregate context (NC_UUpsert only), so an aggregate that it must
+        // compute is a misuse.
+        let (set_origin, set_computes_aggregates) = if is_update_from {
+            let dialect = &resolver.catalog.dialect;
+            (
+                SubqueryOrigin::SelectList,
+                dialect.update_from_set_computes_aggregates(),
+            )
+        } else {
+            (SubqueryOrigin::DmlSet, false)
+        };
+        let set_scope = BindScope {
+            allows_aggregates: set_computes_aggregates,
+            computes_aggregates: set_computes_aggregates,
+            ..where_scope.in_clause(set_origin)
+        };
+        for set in &mut body.sets {
+            bind_set_expr(&mut set.expr, &mut |expr| {
+                bind_names_and_subqueries(
+                    expr,
+                    Some(tables),
+                    &set_scope,
+                    resolver,
+                    program,
+                    connection,
+                )
+            })?;
+        }
+        let set_aggregates = query.aggregates.take();
+        plan_bound_update_subqueries(
+            program,
+            subqueries,
+            tables,
+            body.sets.iter_mut().map(|set| set.expr.as_mut()),
+            query.subqueries.take(),
+            resolver,
+        )?;
+
+        let set_clauses =
+            collect_update_set_clauses(&mut body.sets, &table, &table_name, resolver)?;
+        Ok((set_clauses, set_aggregates))
     };
-    let set_scope = BindScope {
-        allows_aggregates: set_computes_aggregates,
-        computes_aggregates: set_computes_aggregates,
-        ..where_scope.in_clause(set_origin)
-    };
-    for set in &mut body.sets {
-        bind_set_expr(&mut set.expr, &mut |expr| {
-            bind_names_and_subqueries(
-                expr,
-                Some(&mut read_scope_tables),
-                &set_scope,
+    let mut bind_returning =
+        |program: &mut ProgramBuilder, tables: &TableReferences, subqueries: &mut Vec<_>| {
+            if body.returning.is_empty() {
+                return Ok(vec![]);
+            }
+            // Plan subqueries in RETURNING expressions before processing
+            // (so SubqueryResult nodes are cloned into result_columns)
+            let mut returning_target = tables.joined_tables()[0].clone();
+            // SQLite resolves RETURNING columns for an aliased UPDATE target through the
+            // base table name, not the UPDATE alias. Keep the target table in scope, but
+            // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
+            // still fails. PostgreSQL keeps the alias.
+            if resolver.catalog.dialect.returning_uses_table_name() {
+                returning_target.identifier = table_name.to_string();
+                returning_target.has_alias = false;
+            }
+            let mut returning_table_references =
+                TableReferences::new(vec![returning_target], tables.outer_query_refs().to_vec());
+            plan_subqueries_from_returning(
+                program,
+                subqueries,
+                &mut returning_table_references,
+                &mut body.returning,
+                scope,
+                resolver,
+                connection,
+            )?;
+
+            process_returning_clause(
+                &mut body.returning,
+                &mut returning_table_references,
+                subqueries,
+                resolver,
+            )
+        };
+    let bind_where =
+        |program: &mut ProgramBuilder, tables: &mut TableReferences, subqueries: &mut Vec<_>| {
+            // As in SQLite, WHERE cannot name a RETURNING alias.
+            let where_terms_from_on = where_clause.len();
+            parse_where(
+                body.where_clause,
+                tables,
+                &where_scope,
+                &mut where_clause,
                 resolver,
                 program,
                 connection,
+            )?;
+            append_vtab_predicates_to_where_clause(
+                &mut vtab_predicates,
+                tables,
+                &where_scope,
+                &mut where_clause,
+                resolver,
+                program,
+                connection,
+            )?;
+            plan_bound_update_subqueries(
+                program,
+                subqueries,
+                tables,
+                where_clause[where_terms_from_on..]
+                    .iter_mut()
+                    .map(|term| &mut term.expr),
+                query.subqueries.take(),
+                resolver,
             )
-        })?;
-    }
-    let set_aggregates = query.aggregates.take();
-    plan_bound_update_subqueries(
+        };
+    let (mut set_clauses, set_aggregates) = bind_set(
         program,
+        &mut read_scope_tables,
         if is_update_from {
             &mut select_subqueries
         } else {
             &mut non_from_clause_subqueries
         },
-        &mut read_scope_tables,
-        body.sets.iter_mut().map(|set| set.expr.as_mut()),
-        query.subqueries.take(),
-        resolver,
     )?;
-
-    let mut set_clauses =
-        collect_update_set_clauses(&mut body.sets, &table, &table_name, resolver)?;
-
-    let result_columns = if !body.returning.is_empty() {
-        // Plan subqueries in RETURNING expressions before processing
-        // (so SubqueryResult nodes are cloned into result_columns)
-        let mut returning_target = read_scope_tables.joined_tables()[0].clone();
-        // SQLite resolves RETURNING columns for an aliased UPDATE target through the
-        // base table name, not the UPDATE alias. Keep the target table in scope, but
-        // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
-        // still fails. PostgreSQL keeps the alias.
-        if resolver.catalog.dialect.returning_uses_table_name() {
-            returning_target.identifier = table_name.to_string();
-            returning_target.has_alias = false;
-        }
-        let mut returning_table_references = TableReferences::new(
-            vec![returning_target],
-            read_scope_tables.outer_query_refs().to_vec(),
-        );
-        plan_subqueries_from_returning(
-            program,
-            &mut non_from_clause_subqueries,
-            &mut returning_table_references,
-            &mut body.returning,
-            scope,
-            resolver,
-            connection,
-        )?;
-
-        process_returning_clause(
-            &mut body.returning,
-            &mut returning_table_references,
-            &non_from_clause_subqueries,
-            resolver,
-        )?
-    } else {
-        vec![]
-    };
+    let result_columns =
+        bind_returning(program, &read_scope_tables, &mut non_from_clause_subqueries)?;
+    bind_where(
+        program,
+        &mut read_scope_tables,
+        if is_update_from {
+            &mut select_subqueries
+        } else {
+            &mut non_from_clause_subqueries
+        },
+    )?;
 
     let columns = table.columns();
-    // As in SQLite, WHERE cannot name a RETURNING alias.
-    let where_terms_from_on = where_clause.len();
-    parse_where(
-        body.where_clause,
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        program,
-        connection,
-    )?;
-    append_vtab_predicates_to_where_clause(
-        &mut vtab_predicates,
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        program,
-        connection,
-    )?;
-    plan_bound_update_subqueries(
-        program,
-        if is_update_from {
-            &mut select_subqueries
-        } else {
-            &mut non_from_clause_subqueries
-        },
-        &mut read_scope_tables,
-        where_clause[where_terms_from_on..]
-            .iter_mut()
-            .map(|term| &mut term.expr),
-        query.subqueries.take(),
-        resolver,
-    )?;
-
     let columns_modified_by_triggers = match table.btree() {
         Some(btree) => {
             let before_triggers = get_triggers_including_temp(

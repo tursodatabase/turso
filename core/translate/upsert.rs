@@ -307,6 +307,8 @@ pub struct BoundDoUpdate {
     tables: TableReferences,
     /// The `excluded` row in `tables`.
     excluded: ast::TableInternalId,
+    /// Columns and expressions after binding the SET list.
+    set_pairs: Vec<(usize, Box<ast::Expr>)>,
     /// The planned subqueries of the SET values and of the WHERE.
     subqueries: Vec<NonFromClauseSubquery>,
     /// The result columns of the RETURNING clause, as this arm emits them.
@@ -428,6 +430,9 @@ pub fn bind_do_update(
         query.subqueries.take(),
         resolver,
     )?;
+    // Split SET (a, b) only after planning the subquery that supplies it.
+    let set_pairs =
+        collect_set_clauses_for_upsert(&tables.joined_tables()[0].table, sets, resolver)?;
     // SQLite binds the WHERE after the SET values (update.c sqlite3Update).
     let where_scope = set_scope.in_clause(SubqueryOrigin::DmlWhere);
     if let Some(pred) = where_clause {
@@ -458,6 +463,7 @@ pub fn bind_do_update(
     )?;
     Ok(BoundDoUpdate {
         tables,
+        set_pairs,
         excluded,
         subqueries,
         returning,
@@ -494,7 +500,6 @@ pub fn emit_upsert(
     table: &Table,
     ctx: &InsertEmitCtx,
     insertion: &Insertion,
-    sets: &[ast::Set],
     set_column_names: &[ast::Name],
     where_clause: Option<&ast::Expr>,
     do_update: &mut BoundDoUpdate,
@@ -626,10 +631,7 @@ pub fn emit_upsert(
         )?;
     }
 
-    // Apply SET; capture rowid change if any. As in UPDATE, the subqueries are
-    // planned before the SET clauses are split, so that `SET (a, b) = (SELECT ...)`
-    // knows how many values the subquery gives.
-    let set_pairs = &collect_set_clauses_for_upsert(table, sets, resolver)?;
+    let set_pairs = &do_update.set_pairs;
     let converts_values_before_not_null =
         resolver.catalog.dialect.converts_values_before_not_null();
     let key_may_be_generated = resolver.catalog.dialect.generates_integer_primary_keys();
