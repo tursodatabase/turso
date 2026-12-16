@@ -1177,6 +1177,232 @@ impl Jsonb {
         Ok(result)
     }
 
+    /// Rewrites this JSONB value as the parser makes it from its JSON text,
+    /// as SQLite does for a JSONB argument to a constructor. Bytes that are
+    /// not UTF-8 stay as they are, unlike [Jsonb::to_string] followed by a
+    /// parse.
+    pub(super) fn normalize_for_constructor(&self) -> PResult<Self> {
+        let mut text: ValueBlob = crate::alloc::vec![];
+        self.write_json_text_bytes(&mut text, 0, 0)?;
+        let mut result = Self::new(text.len() + PARSE_CAPACITY_SLACK)?;
+        result.parse_reserved(&text)?;
+        Ok(result)
+    }
+
+    fn write_json_text_bytes(
+        &self,
+        out: &mut ValueBlob,
+        cursor: usize,
+        depth: usize,
+    ) -> PResult<usize> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(parse_error("Too deep", cursor));
+        }
+        let (header, skip_header) = self
+            .read_header(cursor)
+            .map_err(|_| parse_error("malformed JSON", cursor))?;
+        let cursor = cursor + skip_header;
+        let JsonbHeader(element_type, len) = header;
+        let end = cursor
+            .checked_add(len)
+            .ok_or_else(|| parse_error("Invalid JSONB: payload size overflow", cursor))?;
+        if end > self.data.len() {
+            return Err(parse_error(
+                "Invalid JSONB: element extends beyond data",
+                cursor,
+            ));
+        }
+        match element_type {
+            ElementType::OBJECT => {
+                out.push(b'{');
+                let mut pos = cursor;
+                let mut first = true;
+                while pos < end {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    let (key_header, key_skip) = self
+                        .read_header(pos)
+                        .map_err(|_| parse_error("malformed JSON", pos))?;
+                    let JsonbHeader(key_type, key_len) = key_header;
+                    if !key_type.is_valid_key() {
+                        return Err(parse_error("Key should be string", pos));
+                    }
+                    pos += key_skip;
+                    pos = self.write_json_text_string_bytes(out, pos, key_len, key_type)?;
+                    out.push(b':');
+                    pos = self.write_json_text_bytes(out, pos, depth + 1)?;
+                }
+                out.push(b'}');
+            }
+            ElementType::ARRAY => {
+                out.push(b'[');
+                let mut pos = cursor;
+                let mut first = true;
+                while pos < end {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    pos = self.write_json_text_bytes(out, pos, depth + 1)?;
+                }
+                out.push(b']');
+            }
+            ElementType::TEXT | ElementType::TEXTRAW | ElementType::TEXTJ | ElementType::TEXT5 => {
+                self.write_json_text_string_bytes(out, cursor, len, element_type)?;
+            }
+            ElementType::INT | ElementType::INT5 | ElementType::FLOAT | ElementType::FLOAT5 => {
+                let mut number = String::new();
+                self.serialize_number(&mut number, cursor, len, &element_type)
+                    .map_err(|error| parse_error(&error.to_string(), cursor))?;
+                out.extend_from_slice(number.as_bytes());
+            }
+            ElementType::TRUE => out.extend_from_slice(b"true"),
+            ElementType::FALSE => out.extend_from_slice(b"false"),
+            ElementType::NULL => out.extend_from_slice(b"null"),
+            ElementType::RESERVED1 | ElementType::RESERVED2 | ElementType::RESERVED3 => {
+                return Err(parse_error("Invalid element type", cursor));
+            }
+        }
+        Ok(end)
+    }
+
+    fn write_json_text_string_bytes(
+        &self,
+        out: &mut ValueBlob,
+        cursor: usize,
+        len: usize,
+        kind: ElementType,
+    ) -> PResult<usize> {
+        let end = cursor
+            .checked_add(len)
+            .ok_or_else(|| parse_error("Invalid JSONB: payload size overflow", cursor))?;
+        let payload = self
+            .data
+            .get(cursor..end)
+            .ok_or_else(|| parse_error("Invalid JSONB: string extends beyond data", cursor))?;
+        out.push(b'"');
+        match kind {
+            ElementType::TEXT | ElementType::TEXTRAW | ElementType::TEXTJ => {
+                let escape_quote_and_backslash = kind != ElementType::TEXTJ;
+                for &byte in payload {
+                    match byte {
+                        b'"' if escape_quote_and_backslash => out.extend_from_slice(b"\\\""),
+                        b'\\' if escape_quote_and_backslash => out.extend_from_slice(b"\\\\"),
+                        b'"' | b'\\' => out.push(byte),
+                        0x08 => out.extend_from_slice(b"\\b"),
+                        0x0C => out.extend_from_slice(b"\\f"),
+                        b'\n' => out.extend_from_slice(b"\\n"),
+                        b'\r' => out.extend_from_slice(b"\\r"),
+                        b'\t' => out.extend_from_slice(b"\\t"),
+                        c if c <= 0x1F => {
+                            let hex = b"0123456789abcdef";
+                            out.extend_from_slice(b"\\u00");
+                            out.push(hex[(c >> 4) as usize]);
+                            out.push(hex[(c & 0x0f) as usize]);
+                        }
+                        _ => out.push(byte),
+                    }
+                }
+            }
+            ElementType::TEXT5 => {
+                let mut i = 0;
+                while i < payload.len() {
+                    let byte = payload[i];
+                    if is_json_ok(byte) || byte == b'\'' {
+                        out.push(byte);
+                        i += 1;
+                        continue;
+                    }
+                    match byte {
+                        b'"' => {
+                            out.extend_from_slice(b"\\\"");
+                            i += 1;
+                        }
+                        c if c <= 0x1F => {
+                            let hex = b"0123456789abcdef";
+                            match c {
+                                0x08 => out.extend_from_slice(b"\\b"),
+                                b'\t' => out.extend_from_slice(b"\\t"),
+                                b'\n' => out.extend_from_slice(b"\\n"),
+                                0x0C => out.extend_from_slice(b"\\f"),
+                                b'\r' => out.extend_from_slice(b"\\r"),
+                                _ => {
+                                    out.extend_from_slice(b"\\u00");
+                                    out.push(hex[(c >> 4) as usize]);
+                                    out.push(hex[(c & 0x0f) as usize]);
+                                }
+                            }
+                            i += 1;
+                        }
+                        b'\\' => {
+                            let Some(&next) = payload.get(i + 1) else {
+                                return Err(parse_error("malformed JSON", cursor + i));
+                            };
+                            match next {
+                                b'\'' => {
+                                    out.push(b'\'');
+                                    i += 2;
+                                }
+                                b'v' => {
+                                    out.extend_from_slice(b"\\u0009");
+                                    i += 2;
+                                }
+                                b'x' => {
+                                    if i + 3 >= payload.len() {
+                                        return Err(parse_error("malformed JSON", cursor + i));
+                                    }
+                                    out.extend_from_slice(b"\\u00");
+                                    out.push(payload[i + 2]);
+                                    out.push(payload[i + 3]);
+                                    i += 4;
+                                }
+                                b'0' => {
+                                    out.extend_from_slice(b"\\u0000");
+                                    i += 2;
+                                }
+                                b'\r' => {
+                                    if i + 2 < payload.len() && payload[i + 2] == b'\n' {
+                                        i += 3;
+                                    } else {
+                                        i += 2;
+                                    }
+                                }
+                                b'\n' => i += 2,
+                                0xe2 => {
+                                    if !matches!(
+                                        payload.get(i + 2..i + 4),
+                                        Some([0x80, 0xa8 | 0xa9])
+                                    ) {
+                                        return Err(parse_error("malformed JSON", cursor + i));
+                                    }
+                                    i += 4;
+                                }
+                                _ if next.is_ascii() => {
+                                    out.push(b'\\');
+                                    out.push(next);
+                                    i += 2;
+                                }
+                                _ => {
+                                    out.push(b'\\');
+                                    i += 1;
+                                }
+                            }
+                        }
+                        _ => {
+                            out.push(byte);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        out.push(b'"');
+        Ok(end)
+    }
+
     /// Returns the JSON text of `element`, an element of this document.
     pub(crate) fn element_to_string(&self, element: PathTarget) -> Result<String> {
         let mut result = String::with_capacity((element.end - element.start) * 2);
@@ -3770,18 +3996,22 @@ fn parse_error(msg: &str, location: usize) -> PError {
 pub(crate) fn append_string_literal(
     data: &mut ValueBlob,
     text: &str,
-) -> std::result::Result<(), TryReserveError> {
+) -> std::result::Result<(), PError> {
     let bytes = text.as_bytes();
     // The payload escapes `\`, `"` and the control characters, as SQLite
     // writes a constructed string: TEXTJ when anything is escaped, TEXT
     // otherwise. Never TEXT5: the payload holds no JSON5 syntax.
     let mut payload_size = bytes.len();
     for &byte in bytes {
-        payload_size += match byte {
+        let added = match byte {
             b'\\' | b'"' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D => 1,
             0..=0x1F => 5,
             _ => 0,
         };
+        payload_size = payload_size
+            .checked_add(added)
+            .filter(|&size| size <= u32::MAX as usize)
+            .ok_or(PError::TooBig)?;
     }
     let element_type = if payload_size == bytes.len() {
         ElementType::TEXT
@@ -3790,7 +4020,8 @@ pub(crate) fn append_string_literal(
     };
     let header = JsonbHeader::new(element_type, payload_size).into_bytes();
     let header = header.as_bytes();
-    data.try_reserve(header.len() + payload_size)?;
+    data.try_reserve(header.len() + payload_size)
+        .map_err(|_| PError::OutOfMemory)?;
     data.extend_from_slice(header);
     if payload_size == bytes.len() {
         data.extend_from_slice(bytes);
@@ -4092,10 +4323,10 @@ pub(crate) fn scalar_payload(element: &[u8]) -> Option<&[u8]> {
     element.get(header_size..payload_end)
 }
 
-/// Returns the payload of the string element at the start of `element` when
-/// its JSON text has no escape: the element is TEXT, TEXTJ or TEXTRAW, and the
-/// payload has no `"`, `\` or control character. The JSON text of the string
-/// is then the payload in quotes, and its decoded text is the payload.
+/// Returns the stored string bytes at the start of `element` when they are
+/// the SQL text value: TEXT and TEXTRAW store their bytes as they are, and a
+/// TEXTJ payload qualifies when it holds no escape or control character. The
+/// returned bytes can hold raw quotes, backslashes or control characters.
 pub(crate) fn plain_string_payload(element: &[u8]) -> Option<&[u8]> {
     let (JsonbHeader(element_type, len), header_size) = JsonbHeader::from_slice(0, element).ok()?;
     if !matches!(

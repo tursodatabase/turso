@@ -145,6 +145,7 @@ fn parse_as_json_text_tracking(slice: &[u8]) -> crate::Result<(Jsonb, ParseInfo)
 fn malformed_json_error(error: JsonError) -> LimboError {
     match error {
         JsonError::OutOfMemory => LimboError::OutOfMemory,
+        JsonError::TooBig => LimboError::TooBig,
         JsonError::Message { .. } => LimboError::ParseError("malformed JSON".to_string()),
     }
 }
@@ -276,10 +277,10 @@ pub(crate) fn append_dbtype_as_jsonb(
             // again when it appends it to a constructed array or object,
             // so a TEXTRAW or TEXT5 string element takes the type the
             // parser chooses for its JSON text instead of keeping its
-            // stored bytes.
+            // stored bytes. This conversion keeps bytes that are not UTF-8.
             let json = if matches!(val, ValueRef::Blob(_)) {
-                let text = json.to_string()?;
-                Jsonb::from_str(&text).map_err(malformed_json_error)?
+                json.normalize_for_constructor()
+                    .map_err(malformed_json_error)?
             } else {
                 json
             };
@@ -1027,6 +1028,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
                     }
                 }
                 Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
+                Err(JsonError::TooBig) => Err(LimboError::TooBig),
             }
         }
         ValueRef::Blob(blob) => {
@@ -1047,6 +1049,7 @@ pub fn json_error_position(json: impl AsValueRef) -> crate::Result<Value> {
                     Ok(Value::from_i64(location.map_or(1, |loc| loc as i64 + 1)))
                 }
                 Err(JsonError::OutOfMemory) => Err(LimboError::OutOfMemory),
+                Err(JsonError::TooBig) => Err(LimboError::TooBig),
             }
         }
         ValueRef::Null => Ok(Value::Null),

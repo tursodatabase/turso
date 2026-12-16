@@ -94,3 +94,19 @@ test jsonb_set_quoted_key_is_textraw {
 expect {
     4C1A611331|1
 }
+
+# A JSONB argument with a non-UTF-8 string byte keeps that byte in a
+# constructed array or object.
+test jsonb_array_jsonb_argument_keeps_non_utf8_byte {
+    SELECT hex(jsonb_array(x'1799'));
+}
+expect {
+    2B1799
+}
+
+test jsonb_object_jsonb_argument_keeps_non_utf8_byte {
+    SELECT hex(jsonb_object('k', x'1799'));
+}
+expect {
+    4C176B1799
+}
