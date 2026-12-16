@@ -9001,3 +9001,11 @@ test array-cast-enum-array-to-int-array {
 }
 @sqlstate 42846
 expect error {}
+
+test an-array-of-nulls-has-text-elements-by-default {
+    CREATE TABLE t (y int[] DEFAULT ARRAY[NULL]);
+}
+@sqlstate 42804
+expect error {
+    default expression is of type text
+}

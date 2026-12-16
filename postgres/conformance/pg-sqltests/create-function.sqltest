@@ -2307,7 +2307,7 @@ expect {
     a
 }
 
-# tursopg gives the result of some functions and operators a type of the
+# tursopg gives the result of some functions a type of the
 # engine, which stands for more than one type of PostgreSQL. It does not choose
 # a function from such a type.
 @compat-gap "syntax:create-function"
@@ -2326,8 +2326,7 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "syntax:create-function"
-test the-result-of-an-operator-with-an-engine-type-does-not-choose-the-function {
+test concatenation-selects-the-text-overload {
     CREATE SCHEMA s;
     CREATE TABLE t (i integer, x text);
     INSERT INTO t VALUES (1, 'a');
@@ -2339,8 +2338,6 @@ test the-result-of-an-operator-with-an-engine-type-does-not-choose-the-function 
 expect {
     s.f az
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # PostgreSQL gives CURRENT_USER the type name, and calls the function that
 # takes a name. tursopg gives it a type of the engine.
