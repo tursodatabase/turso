@@ -37,7 +37,7 @@ use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy,
-    PgSequence,
+    PgSequence, PgType,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -564,7 +564,9 @@ impl Dialect for PostgresDialect {
                 query_type: ast::SubqueryType::RowValue { .. },
                 ..
             } => Some(first_column_name(*subquery_id).unwrap_or_else(|| "?column?".to_string())),
-            ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => name_from(expr),
+            ast::Expr::Resolved { expr, .. }
+            | ast::Expr::Cast { expr, .. }
+            | ast::Expr::Collate(expr, _) => name_from(expr),
             ast::Expr::Case {
                 else_expr: Some(else_expr),
                 ..
@@ -2835,7 +2837,7 @@ fn simple_attribute_row(
 }
 
 /// The type modifier of a column, which is -1 when the type has none.
-fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
+pub(crate) fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
     let parameters: Option<Vec<i64>> = column
         .ty_params
         .iter()
@@ -3203,12 +3205,7 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
             // A function whose stored statement cannot be read cannot be
             // called either, and is left out.
             let definition = function.definition().ok()?;
-            let argument_types = definition
-                .parameters
-                .iter()
-                .map(|parameter| sqlite_type_to_pg_oid(&parameter.type_name).to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let signature = function.resolver_row().ok()??;
             let has_argument_names = definition
                 .parameters
                 .iter()
@@ -3228,35 +3225,35 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 Value::Null
             };
             Some(vec![
-                Value::from_i64(function.oid),                                   // oid
-                Value::build_text(function.name.clone()),                        // proname
-                Value::from_i64(namespace_oid(function.namespace)),              // pronamespace
-                Value::from_i64(role_oid(function.owner)),                       // proowner
-                Value::from_i64(SQL_LANGUAGE_OID),                               // prolang
-                Value::from_f64(definition.hints.cost),                          // procost
-                Value::from_f64(0.0),                                            // prorows
-                Value::from_i64(0),                                              // provariadic
-                Value::build_text("f"),                                          // prokind
-                Value::from_i64(0),                                              // prosecdef
-                Value::from_i64(definition.hints.leakproof.into()),              // proleakproof
-                Value::from_i64(definition.hints.strict.into()),                 // proisstrict
-                Value::from_i64(0),                                              // proretset
-                Value::build_text(definition.volatility.letter()),               // provolatile
-                Value::build_text(definition.hints.parallel.to_string()),        // proparallel
-                Value::from_i64(function.argument_count as i64),                 // pronargs
-                Value::from_i64(0),                                              // pronargdefaults
-                Value::from_i64(sqlite_type_to_pg_oid(&definition.return_type)), // prorettype
-                Value::build_text(argument_types),                               // proargtypes
-                Value::Null,                                                     // proallargtypes
-                Value::Null,                                                     // proargmodes
-                argument_names,                                                  // proargnames
-                Value::Null,                                                     // proargdefaults
-                Value::Null,                                                     // protrftypes
-                Value::build_text(definition.source.clone()),                    // prosrc
-                Value::Null,                                                     // probin
-                Value::Null,                                                     // prosqlbody
-                Value::Null,                                                     // proconfig
-                Value::Null,                                                     // proacl
+                Value::from_i64(function.oid),                            // oid
+                Value::build_text(function.name.clone()),                 // proname
+                Value::from_i64(namespace_oid(function.namespace)),       // pronamespace
+                Value::from_i64(role_oid(function.owner)),                // proowner
+                Value::from_i64(SQL_LANGUAGE_OID),                        // prolang
+                Value::from_f64(definition.hints.cost),                   // procost
+                Value::from_f64(0.0),                                     // prorows
+                Value::from_i64(0),                                       // provariadic
+                Value::build_text("f"),                                   // prokind
+                Value::from_i64(0),                                       // prosecdef
+                Value::from_i64(definition.hints.leakproof.into()),       // proleakproof
+                Value::from_i64(definition.hints.strict.into()),          // proisstrict
+                Value::from_i64(0),                                       // proretset
+                Value::build_text(definition.volatility.letter()),        // provolatile
+                Value::build_text(definition.hints.parallel.to_string()), // proparallel
+                Value::from_i64(function.argument_count as i64),          // pronargs
+                Value::from_i64(0),                                       // pronargdefaults
+                Value::from_i64(signature.result),                        // prorettype
+                crate::pg_type::oidvector_value(&signature.arg_types),    // proargtypes
+                Value::Null,                                              // proallargtypes
+                Value::Null,                                              // proargmodes
+                argument_names,                                           // proargnames
+                Value::Null,                                              // proargdefaults
+                Value::Null,                                              // protrftypes
+                Value::build_text(definition.source.clone()),             // prosrc
+                Value::Null,                                              // probin
+                Value::Null,                                              // prosqlbody
+                Value::Null,                                              // proconfig
+                Value::Null,                                              // proacl
             ])
         })
         .collect()
@@ -3685,6 +3682,10 @@ fn user_type_oids(def: &TypeDef) -> (i64, i64) {
     (oid, array_oid)
 }
 
+pub(crate) fn stored_type_oid(schema: &Schema, name: &str) -> Option<i64> {
+    stored_user_type_oid(schema, name).or_else(|| pg_type_oid(name))
+}
+
 fn stored_user_type_oid(schema: &Schema, name: &str) -> Option<i64> {
     let td = schema.get_type_def_unchecked(name)?;
     (!td.is_builtin).then(|| user_type_oids(td).0)
@@ -3736,79 +3737,26 @@ impl SnapshotRows for PgTypeTable {
         let mut rows = Vec::new();
 
         for ty in &BUILT_IN_TYPES {
-            rows.push(make_type_row(ty.catalog(), ty.array_oid));
+            rows.push(make_type_row(ty.catalog(), ty.name, ty.array_oid));
             if ty.array_oid != 0 {
                 let array = turso_pg_catalog::PgType::by_oid(ty.array_oid as u32)
                     .expect("a registered array has a pg_type row");
-                rows.push(make_type_row(array, 0));
+                rows.push(make_type_row(array, array.typname, 0));
             }
         }
 
         let schema = conn.current_schema();
         for ty in user_types(&schema) {
-            let td = ty.def;
-            let is_enum = td.enum_values().is_some();
-            // FIXME(pg-catalog): the oids of enum_in, enum_out, enum_recv and enum_send that
-            // pg_proc lists replace these numbers.
-            let enum_proc = |oid: i64| {
-                if is_enum {
-                    Value::from_i64(oid)
-                } else {
-                    Value::Null
-                }
-            };
-            let (typtype, typcategory, typbasetype) = if td.is_domain {
-                let base_oid = stored_user_type_oid(&schema, td.base())
-                    .unwrap_or_else(|| sqlite_type_to_pg_oid(td.base()));
-                let base_category = pg_type_category(base_oid).unwrap_or('U');
-                ("d", base_category, base_oid)
-            } else if td.enum_values().is_some() {
-                ("e", 'E', 0)
-            } else {
-                ("b", 'U', 0)
-            };
-            let oid = ty.oid;
-            let storage = type_storage(&schema, td.stored_name());
-            let not_null = i64::from(td.is_domain && td.not_null);
-            rows.push(vec![
-                Value::from_i64(oid),                                                // oid
-                Value::Text(td.display_name().into()),                               // typname
-                Value::from_i64(type_namespace_oid(td)),                             // typnamespace
-                Value::from_i64(10),                                                 // typowner
-                Value::from_i64(4),                                                  // typlen
-                Value::from_i64(1),                                                  // typbyval
-                Value::build_text(typtype),                                          // typtype
-                Value::build_text(typcategory.to_string()),                          // typcategory
-                Value::from_i64(0),     // typispreferred
-                Value::from_i64(1),     // typisdefined
-                Value::build_text(","), // typdelim
-                Value::from_i64(0),     // typrelid
-                Value::Null,            // typsubscript
-                Value::from_i64(0),     // typelem
-                Value::from_i64(if is_enum { user_array_type_oid(oid) } else { 0 }), // typarray
-                enum_proc(3506),        // typinput (enum_in)
-                enum_proc(3507),        // typoutput (enum_out)
-                enum_proc(3532),        // typreceive (enum_recv)
-                enum_proc(3533),        // typsend (enum_send)
-                Value::build_text("-"), // typmodin
-                Value::Null,            // typmodout
-                Value::Null,            // typanalyze
-                Value::build_text("i"), // typalign
-                Value::build_text(storage.to_string()), // typstorage
-                Value::from_i64(not_null), // typnotnull
-                Value::from_i64(typbasetype), // typbasetype
-                Value::from_i64(-1),    // typtypmod
-                Value::from_i64(0),     // typndims
-                Value::from_i64(0),     // typcollation
-                Value::Null,            // typdefaultbin
-                Value::Null,            // typdefault
-                Value::Null,            // typacl
-            ]);
-            if is_enum {
-                rows.push(enum_array_type_row(
-                    td.display_name(),
-                    oid,
-                    type_namespace_oid(td),
+            let name = ty.def.display_name();
+            let row = ty
+                .catalog(&schema)
+                .expect("a registered type has a base type");
+            rows.push(make_type_row(&row, name, ty.array_oid));
+            if ty.array_oid != 0 {
+                rows.push(make_type_row(
+                    &UserType::array(&row),
+                    &format!("_{name}"),
+                    0,
                 ));
             }
         }
@@ -3817,50 +3765,111 @@ impl SnapshotRows for PgTypeTable {
 }
 
 /// The oid of the schema that has the type.
-fn type_namespace_oid(type_def: &TypeDef) -> i64 {
+pub(crate) fn type_namespace_oid(type_def: &TypeDef) -> i64 {
     namespace_oid(user_type_namespace(type_def))
 }
 
-/// The `pg_type` row of the array type of an enum type.
-///
-/// FIXME(pg-catalog): The functions of an array type are the ones that
-/// `pg_proc` lists, which tursopg does not have under their oids. A `pg_proc`
-/// with them replaces these names.
-fn enum_array_type_row(enum_name: &str, enum_oid: i64, namespace_oid: i64) -> Vec<Value> {
-    vec![
-        Value::from_i64(user_array_type_oid(enum_oid)), // oid
-        Value::Text(format!("_{enum_name}").into()),    // typname
-        Value::from_i64(namespace_oid),                 // typnamespace
-        Value::from_i64(10),                            // typowner
-        Value::from_i64(-1),                            // typlen
-        Value::from_i64(0),                             // typbyval
-        Value::build_text("b"),                         // typtype
-        Value::build_text("A"),                         // typcategory
-        Value::from_i64(0),                             // typispreferred
-        Value::from_i64(1),                             // typisdefined
-        Value::build_text(","),                         // typdelim
-        Value::from_i64(0),                             // typrelid
-        Value::build_text("array_subscript_handler"),   // typsubscript
-        Value::from_i64(enum_oid),                      // typelem
-        Value::from_i64(0),                             // typarray
-        Value::build_text("array_in"),                  // typinput
-        Value::build_text("array_out"),                 // typoutput
-        Value::build_text("array_recv"),                // typreceive
-        Value::build_text("array_send"),                // typsend
-        Value::build_text("-"),                         // typmodin
-        Value::build_text("-"),                         // typmodout
-        Value::build_text("array_typanalyze"),          // typanalyze
-        Value::build_text("i"),                         // typalign
-        Value::build_text("x"),                         // typstorage
-        Value::from_i64(0),                             // typnotnull
-        Value::from_i64(0),                             // typbasetype
-        Value::from_i64(-1),                            // typtypmod
-        Value::from_i64(0),                             // typndims
-        Value::from_i64(0),                             // typcollation
-        Value::Null,                                    // typdefaultbin
-        Value::Null,                                    // typdefault
-        Value::Null,                                    // typacl
-    ]
+/// The fields of a session type. The generated PgType stores static
+/// names, so the SQL view takes the display name from the schema.
+pub(crate) fn type_properties(schema: &Schema, oid: i64) -> Option<PgType> {
+    if let Some(ty) = PgType::by_oid(oid.try_into().ok()?) {
+        return Some(*ty);
+    }
+    let ty = custom_type(schema, oid)?;
+    let row = ty.catalog(schema)?;
+    Some(if ty.array_oid == oid {
+        UserType::array(&row)
+    } else {
+        row
+    })
+}
+
+impl UserType<'_> {
+    fn catalog(&self, schema: &Schema) -> Option<PgType> {
+        // FIXME(pg-catalog): CREATE DOMAIN and CREATE TYPE should write
+        // these pg_type rows, including the OIDs of their I/O functions.
+        let base = if self.def.is_domain {
+            let oid = stored_type_oid(schema, self.def.base())?;
+            Some(type_properties(schema, oid)?)
+        } else {
+            None
+        };
+        let is_enum = self.def.enum_values().is_some();
+        let mut row = PgType {
+            oid: self.oid.try_into().ok()?,
+            typnamespace: type_namespace_oid(self.def).try_into().ok()?,
+            typname: "",
+            typowner: 10,
+            typlen: 4,
+            typbyval: true,
+            typtype: if is_enum { 'e' } else { 'b' },
+            typcategory: if is_enum { 'E' } else { 'U' },
+            typispreferred: false,
+            typisdefined: true,
+            typdelim: ',',
+            typrelid: 0,
+            typsubscript: 0,
+            typelem: 0,
+            typarray: self.array_oid.try_into().ok()?,
+            typinput: if is_enum { 3506 } else { 0 },
+            typoutput: if is_enum { 3507 } else { 0 },
+            typreceive: if is_enum { 3532 } else { 0 },
+            typsend: if is_enum { 3533 } else { 0 },
+            typmodin: 0,
+            typmodout: 0,
+            typanalyze: 0,
+            typalign: 'i',
+            typstorage: 'p',
+            typnotnull: self.def.is_domain && self.def.not_null,
+            typbasetype: 0,
+            typtypmod: -1,
+            typndims: 0,
+            typcollation: 0,
+            typdefaultbin: None,
+            typdefault: None,
+            typacl: None,
+        };
+        if let Some(base) = base {
+            row.typtype = 'd';
+            row.typbasetype = base.oid;
+            row.typcategory = base.typcategory;
+            row.typlen = base.typlen;
+            row.typbyval = base.typbyval;
+            row.typalign = base.typalign;
+            row.typstorage = base.typstorage;
+            row.typcollation = base.typcollation;
+            row.typinput = 2597; // domain_in
+            row.typreceive = 2598; // domain_recv
+            row.typoutput = base.typoutput;
+            row.typsend = base.typsend;
+        }
+        Some(row)
+    }
+
+    fn array(element: &PgType) -> PgType {
+        // Arrays share their handlers. The element determines alignment
+        // and collation, even when it is a domain.
+        PgType {
+            oid: element.typarray,
+            typelem: element.oid,
+            typarray: 0,
+            typlen: -1,
+            typbyval: false,
+            typtype: 'b',
+            typcategory: 'A',
+            typsubscript: 6179,
+            typinput: 750,
+            typoutput: 751,
+            typreceive: 2400,
+            typsend: 2401,
+            typanalyze: 3816,
+            typalign: if element.typalign == 'd' { 'd' } else { 'i' },
+            typstorage: 'x',
+            typnotnull: false,
+            typbasetype: 0,
+            ..*element
+        }
+    }
 }
 
 pub(crate) fn user_type_oid(name: &str) -> i64 {
@@ -3896,13 +3905,19 @@ fn type_storage<'a>(schema: &'a Schema, mut name: &'a str) -> char {
         .typstorage
 }
 
-fn make_type_row(t: &turso_pg_catalog::PgType, array: i64) -> Vec<Value> {
+fn make_type_row(t: &PgType, name: &str, array: i64) -> Vec<Value> {
     // The SQL table exposes regproc columns as their display names.
-    let procedure =
-        |oid| Value::build_text(turso_pg_catalog::PgProc::by_oid(oid).map_or("-", |p| p.proname));
+    let procedure = |oid| {
+        // FIXME(pg-catalog): enum clients cast these fields to oid. Keep
+        // the numeric form until core can cast a regproc by name.
+        if t.typtype == 'e' && oid != 0 {
+            return Value::from_i64(i64::from(oid));
+        }
+        Value::build_text(turso_pg_catalog::PgProc::by_oid(oid).map_or("-", |p| p.proname))
+    };
     vec![
         Value::from_i64(i64::from(t.oid)),
-        Value::build_text(t.typname),
+        Value::Text(name.into()),
         Value::from_i64(i64::from(t.typnamespace)),
         Value::from_i64(i64::from(t.typowner)),
         Value::from_i64(i64::from(t.typlen)),

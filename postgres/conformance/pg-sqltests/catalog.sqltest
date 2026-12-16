@@ -3496,3 +3496,14 @@ expect {
     jsonb|jsonb_in|jsonb_out|jsonb_subscript_handler|0
     text|textin|textout|-|100
 }
+
+test pg-type-domain-and-array-inherit-collation {
+    CREATE DOMAIN catalogue_label AS text;
+    SELECT typname, typinput, typoutput, typlen, typcollation
+    FROM pg_type WHERE typname IN ('catalogue_label', '_catalogue_label')
+    ORDER BY typname;
+}
+expect {
+    _catalogue_label|array_in|array_out|-1|100
+    catalogue_label|domain_in|textout|-1|100
+}

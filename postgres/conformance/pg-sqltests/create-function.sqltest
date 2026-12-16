@@ -405,8 +405,10 @@ expect error {
 
 test range-parameter {
     CREATE FUNCTION f(int4range) RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
+    SELECT proargtypes, prorettype FROM pg_proc WHERE proname = 'f';
 }
 expect {
+    3904|23
 }
 
 @compat-gap "type:pg_lsn"

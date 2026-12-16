@@ -242,15 +242,20 @@ pub(crate) struct FunctionRow {
 impl SqlFunction {
     pub(crate) fn resolver_row(&self) -> turso_core::Result<Option<FunctionRow>> {
         let definition = self.definition()?;
+        // A SQL function may declare a catalog type without a storage
+        // implementation, such as int4range. Its signature still exists.
+        let oid = |name: &str| {
+            use turso_pg_typing::{Builtins, Catalog};
+            crate::catalog::registered_type_oid(&name.to_lowercase())
+                .or_else(|| Builtins.type_oid(name).map(i64::from))
+        };
         let parameter_types: Option<Vec<i64>> = definition
             .parameters
             .iter()
-            .map(|parameter| crate::catalog::pg_type_oid(&parameter.type_name))
+            .map(|parameter| oid(&parameter.type_name))
             .collect();
-        let (Some(arg_types), Some(result)) = (
-            parameter_types,
-            crate::catalog::pg_type_oid(&definition.return_type),
-        ) else {
+        let (Some(arg_types), Some(result)) = (parameter_types, oid(&definition.return_type))
+        else {
             return Ok(None);
         };
         Ok(Some(FunctionRow {

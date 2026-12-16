@@ -247,11 +247,39 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
     }
 });
 
-/// Whether the subscript function of the type is `array_subscript_handler`,
-/// which makes the type a true array (`IsTrueArrayType`).
-fn is_true_array(ty: &PgType) -> bool {
-    PgProc::by_oid(ty.typsubscript)
-        .is_some_and(|handler| handler.proname == "array_subscript_handler")
+impl TypeRow {
+    /// Read the same columns for a built-in row and a session row.
+    pub fn from_pg_type(ty: &PgType) -> Option<Self> {
+        let subscript = match PgProc::by_oid(ty.typsubscript).map(|p| p.proname) {
+            Some("array_subscript_handler") => Subscript::Array,
+            Some("raw_array_subscript_handler") => Subscript::Raw(i64::from(ty.typelem)),
+            Some("jsonb_subscript_handler") => Subscript::Jsonb,
+            _ => Subscript::None,
+        };
+        Some(Self {
+            base: i64::from(ty.typbasetype),
+            collation: ty.typcollation,
+            subscript,
+            category: ty.typcategory,
+            is_preferred: ty.typispreferred,
+            input_strict: PgProc::by_oid(ty.typinput)?.proisstrict,
+            kind: match ty.typtype {
+                'c' => TypeKind::Composite,
+                'd' => TypeKind::Domain,
+                'e' => TypeKind::Enum,
+                'p' => TypeKind::Pseudo,
+                'r' => TypeKind::Range,
+                'm' => TypeKind::Multirange,
+                _ => TypeKind::Base,
+            },
+            array_element: if subscript == Subscript::Array {
+                i64::from(ty.typelem)
+            } else {
+                0
+            },
+            array_type: i64::from(ty.typarray),
+        })
+    }
 }
 
 impl ResolverCatalog for Builtins {
@@ -280,34 +308,7 @@ impl ResolverCatalog for Builtins {
 
     fn pg_type(&self, oid: i64) -> Option<TypeRow> {
         let ty = PgType::by_oid(u32::try_from(oid).ok()?)?;
-        Some(TypeRow {
-            base: i64::from(ty.typbasetype),
-            collation: ty.typcollation,
-            subscript: match PgProc::by_oid(ty.typsubscript).map(|p| p.proname) {
-                Some("array_subscript_handler") => Subscript::Array,
-                Some("raw_array_subscript_handler") => Subscript::Raw(i64::from(ty.typelem)),
-                Some("jsonb_subscript_handler") => Subscript::Jsonb,
-                _ => Subscript::None,
-            },
-            category: ty.typcategory,
-            is_preferred: ty.typispreferred,
-            input_strict: PgProc::by_oid(ty.typinput)?.proisstrict,
-            kind: match ty.typtype {
-                'c' => TypeKind::Composite,
-                'd' => TypeKind::Domain,
-                'e' => TypeKind::Enum,
-                'p' => TypeKind::Pseudo,
-                'r' => TypeKind::Range,
-                'm' => TypeKind::Multirange,
-                _ => TypeKind::Base,
-            },
-            array_element: if is_true_array(ty) {
-                i64::from(ty.typelem)
-            } else {
-                0
-            },
-            array_type: i64::from(ty.typarray),
-        })
+        TypeRow::from_pg_type(ty)
     }
 
     fn pg_type_oid(&self, name: &str) -> Option<i64> {

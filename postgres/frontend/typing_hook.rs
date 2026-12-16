@@ -1,7 +1,10 @@
 //! `DialectTyping::type_expr` for PostgreSQL.
 
-use turso_core::{ast, walk_expr_mut, Result, WalkControl};
+use std::sync::Arc;
+use turso_core::schema::Schema;
+use turso_core::{ast, walk_expr_mut, Connection, Result, WalkControl};
 use turso_pg_typing::resolve::Catalog as ResolverCatalog;
+use turso_pg_typing::resolve::{ProcRow, TypeRow};
 use turso_pg_typing::{Builtins, Catalog, Error};
 
 use crate::catalog::TypingMode;
@@ -82,3 +85,190 @@ impl Catalog for RegisteredNames {
 
 #[turso_macros::delegate(to = PgCatalog)]
 impl ResolverCatalog for RegisteredNames {}
+
+use turso_pg_typing::catalog::Column;
+
+enum CatalogSource<'a> {
+    Session(Arc<Connection>, Arc<Schema>),
+    Stored(&'a Schema),
+}
+
+impl CatalogSource<'_> {
+    fn schema(&self) -> &Schema {
+        match self {
+            Self::Session(_, schema) => schema,
+            Self::Stored(schema) => schema,
+        }
+    }
+
+    fn connection(&self) -> &Arc<Connection> {
+        let Self::Session(conn, _) = self else {
+            unreachable!("stored schema binding has no session")
+        };
+        conn
+    }
+}
+
+struct SessionCatalog<'a> {
+    source: CatalogSource<'a>,
+    path: Vec<i64>,
+    functions: Vec<(String, crate::sql_functions::FunctionRow)>,
+}
+
+impl<'a> SessionCatalog<'a> {
+    fn new(conn: &Arc<Connection>) -> Result<Self> {
+        let mut path = Builtins.search_path().to_vec();
+        path.extend(
+            conn.search_order()
+                .iter()
+                .map(|q| crate::namespace::namespace_oid(q.target.id)),
+        );
+        Self::from_schema(
+            CatalogSource::Session(conn.clone(), conn.current_schema()),
+            path,
+        )
+    }
+
+    fn from_schema(source: CatalogSource<'a>, path: Vec<i64>) -> Result<Self> {
+        let schema = source.schema();
+        let mut functions = vec![];
+        if let Some(state) = crate::schema_state::schema_state(schema) {
+            for function in state.functions.iter() {
+                if let Some(row) = function.resolver_row()? {
+                    functions.push((function.name.clone(), row));
+                }
+            }
+        }
+        Ok(Self {
+            source,
+            path,
+            functions,
+        })
+    }
+}
+
+impl SessionCatalog<'_> {
+    fn column(&self, name: &str, col: &turso_core::schema::Column) -> Result<Column> {
+        let missing =
+            || crate::error::not_supported(format!("column type {} in {name}", col.ty_str));
+        let element = crate::catalog::stored_type_oid(self.source.schema(), &col.ty_str)
+            .ok_or_else(missing)?;
+        let oid = if col.array_dimensions() > 0 {
+            self.pg_type(element).ok_or_else(missing)?.array_type
+        } else {
+            element
+        };
+        let row = self.pg_type(oid).ok_or_else(missing)?;
+        Ok(Column {
+            name: col.name.clone(),
+            ty: ast::DialectType {
+                id: ast::TypeId(oid.try_into().expect("a type OID fits in u32")),
+                modifier: ast::TypeMod(
+                    crate::catalog::attribute_typmod(col)
+                        .try_into()
+                        .expect("type modifier fits in i32"),
+                ),
+            },
+            collation: row.collation,
+        })
+    }
+}
+
+#[turso_macros::delegate(to = Builtins)]
+impl Catalog for SessionCatalog<'_> {
+    fn collation(&self, ns: Option<i64>, name: &str) -> Option<u32> {
+        // The storage AST spells COLLATE "C" as COLLATE BINARY.
+        Builtins.collation(ns, if name == "BINARY" { "C" } else { name })
+    }
+    fn search_path(&self) -> &[i64] {
+        &self.path
+    }
+
+    fn namespace(&self, name: &str) -> Option<i64> {
+        if matches!(name, "main" | "temp") {
+            return None;
+        }
+        Builtins.namespace(name).or_else(|| {
+            match &self.source {
+                CatalogSource::Session(conn, _) => conn.qualifier(name).map(|q| q.target.id),
+                CatalogSource::Stored(schema) => schema.namespace_named(name),
+            }
+            .map(crate::namespace::namespace_oid)
+        })
+    }
+
+    fn type_oid(&self, name: &str) -> Option<u32> {
+        crate::catalog::stored_type_oid(self.source.schema(), name)
+            .and_then(|oid| oid.try_into().ok())
+            .or_else(|| {
+                self.path
+                    .iter()
+                    .find_map(|&ns| self.qualified_type(ns, name))
+            })
+    }
+
+    fn qualified_type(&self, namespace: i64, name: &str) -> Option<u32> {
+        Builtins.qualified_type(namespace, name).or_else(|| {
+            crate::catalog::user_types(self.source.schema()).find_map(|ty| {
+                if crate::catalog::type_namespace_oid(ty.def) != namespace {
+                    return None;
+                }
+                if ty.def.display_name() == name {
+                    ty.oid.try_into().ok()
+                } else if ty.array_oid != 0 && name.strip_prefix('_') == Some(ty.def.display_name())
+                {
+                    ty.array_oid.try_into().ok()
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    fn function(&self, oid: u32) -> Option<turso_pg_typing::FunctionRow> {
+        Builtins.function(oid).or_else(|| {
+            let (_, row) = self
+                .functions
+                .iter()
+                .find(|(_, r)| r.oid == i64::from(oid))?;
+            Some(turso_pg_typing::FunctionRow {
+                arg_count: row.arg_types.len(),
+                result: row.result.try_into().ok()?,
+            })
+        })
+    }
+}
+
+#[turso_macros::delegate(to = Builtins)]
+impl ResolverCatalog for SessionCatalog<'_> {
+    fn pg_type_oid(&self, name: &str) -> Option<i64> {
+        self.type_oid(name).map(i64::from)
+    }
+
+    fn pg_type(&self, oid: i64) -> Option<TypeRow> {
+        TypeRow::from_pg_type(&crate::catalog::type_properties(self.source.schema(), oid)?)
+    }
+
+    fn format_type_name(&self, oid: i64) -> String {
+        if let CatalogSource::Session(conn, _) = &self.source {
+            if let Some(name) = crate::catalog::custom_type_name(conn, oid) {
+                return name;
+            }
+        }
+        if let Some(row) = Builtins.pg_type(oid).filter(|row| row.array_element != 0) {
+            return format!("{}[]", PgCatalog.format_type_name(row.array_element));
+        }
+        PgCatalog.format_type_name(oid)
+    }
+
+    fn pg_proc(&self, name: &str) -> Vec<ProcRow<'_>> {
+        let mut rows = Builtins.pg_proc(name);
+        rows.extend(
+            self.functions
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, row)| row.proc_row()),
+        );
+        rows
+    }
+}
