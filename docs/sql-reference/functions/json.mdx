@@ -601,7 +601,7 @@ SELECT * FROM json_each(json_text, path);
 
 **Output columns:**
 
-For object members, `key` is the decoded member name, including any JSON escapes. In `fullkey` and `path`, the stored key bytes are copied as written: a member name written with JSON5 escapes, such as `a\vb`, keeps those escapes, and a single-quoted key with a raw double quote or control character keeps that byte. A key created by `jsonb_set`, `jsonb_insert` or `jsonb_replace` uses the same raw bytes.
+For object members, `key` is the decoded member name, including any JSON escapes and embedded NUL bytes. In `fullkey` and `path`, the stored key bytes are copied as written: a member name written with JSON5 escapes, such as `a\vb`, keeps those escapes, and a single-quoted key with a raw double quote or control character keeps that byte. A path component stops before a NUL byte, as SQLite's path string does. A key created by `jsonb_set` or `jsonb_insert` uses the same raw bytes.
 
 | Column | Type | Description |
 |--------|------|-------------|

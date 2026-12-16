@@ -87,3 +87,20 @@ test json_each_fullkey_key_with_nul {
 expect {
     610062|242E226122|1
 }
+
+# A literal backslash in a TEXTRAW key stays literal in the key column and
+# fullkey. A TEXTJ escape keeps its backslash bytes in fullkey and the key
+# column decodes it.
+test json_each_fullkey_key_with_literal_backslash {
+    SELECT hex(key), hex(fullkey) FROM json_each(x'6C3A615C6E1331');
+}
+expect {
+    615C6E|242E22615C6E22
+}
+
+test json_each_fullkey_key_with_stored_escape {
+    SELECT hex(key), hex(fullkey) FROM json_each(x'6C38615C6E1331');
+}
+expect {
+    610A|242E22615C6E22
+}

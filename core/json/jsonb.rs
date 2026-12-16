@@ -1086,6 +1086,42 @@ pub type ArrayIteratorItem = (usize, ArrayIteratorState);
 /// The key element of a member, in the document, its index and the state after it.
 pub type ObjectIteratorItem<'a> = (&'a [u8], usize, ObjectIteratorState);
 
+/// Builds the JSON text bytes for [Jsonb::normalize_for_constructor], with
+/// fallible growth and the engine value size limit.
+#[derive(Default)]
+struct JsonTextBuilder {
+    bytes: ValueBlob,
+}
+
+impl JsonTextBuilder {
+    fn reserve(&mut self, extra: usize) -> PResult<()> {
+        let new_len = self
+            .bytes
+            .len()
+            .checked_add(extra)
+            .filter(|&len| len <= crate::Value::MAX_BLOB_LENGTH as usize)
+            .ok_or(PError::TooBig)?;
+        if new_len > self.bytes.capacity() {
+            self.bytes
+                .try_reserve(extra)
+                .map_err(|_| PError::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, byte: u8) -> PResult<()> {
+        self.reserve(1)?;
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    fn extend(&mut self, bytes: &[u8]) -> PResult<()> {
+        self.reserve(bytes.len())?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
 impl Jsonb {
     pub fn empty() -> Self {
         Self {
@@ -1182,8 +1218,10 @@ impl Jsonb {
     /// not UTF-8 stay as they are, unlike [Jsonb::to_string] followed by a
     /// parse.
     pub(super) fn normalize_for_constructor(&self) -> PResult<Self> {
-        let mut text: ValueBlob = crate::alloc::vec![];
-        self.write_json_text_bytes(&mut text, 0, 0)?;
+        let mut out = JsonTextBuilder::default();
+        let mut scratch = String::new();
+        self.write_json_text_bytes(&mut out, 0, 0, &mut scratch)?;
+        let text = out.bytes;
         let mut result = Self::new(text.len() + PARSE_CAPACITY_SLACK)?;
         result.parse_reserved(&text)?;
         Ok(result)
@@ -1191,9 +1229,10 @@ impl Jsonb {
 
     fn write_json_text_bytes(
         &self,
-        out: &mut ValueBlob,
+        out: &mut JsonTextBuilder,
         cursor: usize,
         depth: usize,
+        scratch: &mut String,
     ) -> PResult<usize> {
         if depth > MAX_JSON_DEPTH {
             return Err(parse_error("Too deep", cursor));
@@ -1214,12 +1253,12 @@ impl Jsonb {
         }
         match element_type {
             ElementType::OBJECT => {
-                out.push(b'{');
+                out.push(b'{')?;
                 let mut pos = cursor;
                 let mut first = true;
                 while pos < end {
                     if !first {
-                        out.push(b',');
+                        out.push(b',')?;
                     }
                     first = false;
                     let (key_header, key_skip) = self
@@ -1231,36 +1270,42 @@ impl Jsonb {
                     }
                     pos += key_skip;
                     pos = self.write_json_text_string_bytes(out, pos, key_len, key_type)?;
-                    out.push(b':');
-                    pos = self.write_json_text_bytes(out, pos, depth + 1)?;
+                    out.push(b':')?;
+                    pos = self.write_json_text_bytes(out, pos, depth + 1, scratch)?;
                 }
-                out.push(b'}');
+                out.push(b'}')?;
             }
             ElementType::ARRAY => {
-                out.push(b'[');
+                out.push(b'[')?;
                 let mut pos = cursor;
                 let mut first = true;
                 while pos < end {
                     if !first {
-                        out.push(b',');
+                        out.push(b',')?;
                     }
                     first = false;
-                    pos = self.write_json_text_bytes(out, pos, depth + 1)?;
+                    pos = self.write_json_text_bytes(out, pos, depth + 1, scratch)?;
                 }
-                out.push(b']');
+                out.push(b']')?;
             }
             ElementType::TEXT | ElementType::TEXTRAW | ElementType::TEXTJ | ElementType::TEXT5 => {
                 self.write_json_text_string_bytes(out, cursor, len, element_type)?;
             }
             ElementType::INT | ElementType::INT5 | ElementType::FLOAT | ElementType::FLOAT5 => {
-                let mut number = String::new();
-                self.serialize_number(&mut number, cursor, len, &element_type)
-                    .map_err(|error| parse_error(&error.to_string(), cursor))?;
-                out.extend_from_slice(number.as_bytes());
+                if matches!(element_type, ElementType::INT | ElementType::FLOAT) {
+                    let payload = &self.data[cursor..end];
+                    validate_utf8(payload).ok_or_else(|| parse_error("Invalid number", cursor))?;
+                    out.extend(payload)?;
+                } else {
+                    scratch.clear();
+                    self.serialize_number(scratch, cursor, len, &element_type)
+                        .map_err(|error| parse_error(&error.to_string(), cursor))?;
+                    out.extend(scratch.as_bytes())?;
+                }
             }
-            ElementType::TRUE => out.extend_from_slice(b"true"),
-            ElementType::FALSE => out.extend_from_slice(b"false"),
-            ElementType::NULL => out.extend_from_slice(b"null"),
+            ElementType::TRUE => out.extend(b"true")?,
+            ElementType::FALSE => out.extend(b"false")?,
+            ElementType::NULL => out.extend(b"null")?,
             ElementType::RESERVED1 | ElementType::RESERVED2 | ElementType::RESERVED3 => {
                 return Err(parse_error("Invalid element type", cursor));
             }
@@ -1270,7 +1315,7 @@ impl Jsonb {
 
     fn write_json_text_string_bytes(
         &self,
-        out: &mut ValueBlob,
+        out: &mut JsonTextBuilder,
         cursor: usize,
         len: usize,
         kind: ElementType,
@@ -1282,56 +1327,71 @@ impl Jsonb {
             .data
             .get(cursor..end)
             .ok_or_else(|| parse_error("Invalid JSONB: string extends beyond data", cursor))?;
-        out.push(b'"');
+        out.push(b'"')?;
+        const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
         match kind {
             ElementType::TEXT | ElementType::TEXTRAW | ElementType::TEXTJ => {
                 let escape_quote_and_backslash = kind != ElementType::TEXTJ;
-                for &byte in payload {
-                    match byte {
-                        b'"' if escape_quote_and_backslash => out.extend_from_slice(b"\\\""),
-                        b'\\' if escape_quote_and_backslash => out.extend_from_slice(b"\\\\"),
-                        b'"' | b'\\' => out.push(byte),
-                        0x08 => out.extend_from_slice(b"\\b"),
-                        0x0C => out.extend_from_slice(b"\\f"),
-                        b'\n' => out.extend_from_slice(b"\\n"),
-                        b'\r' => out.extend_from_slice(b"\\r"),
-                        b'\t' => out.extend_from_slice(b"\\t"),
-                        c if c <= 0x1F => {
-                            let hex = b"0123456789abcdef";
-                            out.extend_from_slice(b"\\u00");
-                            out.push(hex[(c >> 4) as usize]);
-                            out.push(hex[(c & 0x0f) as usize]);
-                        }
-                        _ => out.push(byte),
+                let mut start = 0;
+                for (index, &byte) in payload.iter().enumerate() {
+                    let escape = match byte {
+                        b'"' if escape_quote_and_backslash => Some(&b"\\\""[..]),
+                        b'\\' if escape_quote_and_backslash => Some(&b"\\\\"[..]),
+                        0x08 => Some(&b"\\b"[..]),
+                        0x0C => Some(&b"\\f"[..]),
+                        b'\n' => Some(&b"\\n"[..]),
+                        b'\r' => Some(&b"\\r"[..]),
+                        b'\t' => Some(&b"\\t"[..]),
+                        _ => None,
+                    };
+                    if let Some(escape) = escape {
+                        out.extend(&payload[start..index])?;
+                        out.extend(escape)?;
+                        start = index + 1;
+                    } else if byte <= 0x1F {
+                        out.extend(&payload[start..index])?;
+                        out.extend(b"\\u00")?;
+                        let digits = [
+                            HEX_DIGITS[(byte >> 4) as usize],
+                            HEX_DIGITS[(byte & 0xf) as usize],
+                        ];
+                        out.extend(&digits)?;
+                        start = index + 1;
                     }
                 }
+                out.extend(&payload[start..])?;
             }
             ElementType::TEXT5 => {
                 let mut i = 0;
                 while i < payload.len() {
                     let byte = payload[i];
                     if is_json_ok(byte) || byte == b'\'' {
-                        out.push(byte);
-                        i += 1;
+                        let start = i;
+                        while i < payload.len() && (is_json_ok(payload[i]) || payload[i] == b'\'') {
+                            i += 1;
+                        }
+                        out.extend(&payload[start..i])?;
                         continue;
                     }
                     match byte {
                         b'"' => {
-                            out.extend_from_slice(b"\\\"");
+                            out.extend(b"\\\"")?;
                             i += 1;
                         }
                         c if c <= 0x1F => {
-                            let hex = b"0123456789abcdef";
                             match c {
-                                0x08 => out.extend_from_slice(b"\\b"),
-                                b'\t' => out.extend_from_slice(b"\\t"),
-                                b'\n' => out.extend_from_slice(b"\\n"),
-                                0x0C => out.extend_from_slice(b"\\f"),
-                                b'\r' => out.extend_from_slice(b"\\r"),
+                                0x08 => out.extend(b"\\b")?,
+                                b'\t' => out.extend(b"\\t")?,
+                                b'\n' => out.extend(b"\\n")?,
+                                0x0C => out.extend(b"\\f")?,
+                                b'\r' => out.extend(b"\\r")?,
                                 _ => {
-                                    out.extend_from_slice(b"\\u00");
-                                    out.push(hex[(c >> 4) as usize]);
-                                    out.push(hex[(c & 0x0f) as usize]);
+                                    out.extend(b"\\u00")?;
+                                    let digits = [
+                                        HEX_DIGITS[(c >> 4) as usize],
+                                        HEX_DIGITS[(c & 0x0f) as usize],
+                                    ];
+                                    out.extend(&digits)?;
                                 }
                             }
                             i += 1;
@@ -1342,24 +1402,23 @@ impl Jsonb {
                             };
                             match next {
                                 b'\'' => {
-                                    out.push(b'\'');
+                                    out.push(b'\'')?;
                                     i += 2;
                                 }
                                 b'v' => {
-                                    out.extend_from_slice(b"\\u0009");
+                                    out.extend(b"\\u0009")?;
                                     i += 2;
                                 }
                                 b'x' => {
                                     if i + 3 >= payload.len() {
                                         return Err(parse_error("malformed JSON", cursor + i));
                                     }
-                                    out.extend_from_slice(b"\\u00");
-                                    out.push(payload[i + 2]);
-                                    out.push(payload[i + 3]);
+                                    out.extend(b"\\u00")?;
+                                    out.extend(&payload[i + 2..i + 4])?;
                                     i += 4;
                                 }
                                 b'0' => {
-                                    out.extend_from_slice(b"\\u0000");
+                                    out.extend(b"\\u0000")?;
                                     i += 2;
                                 }
                                 b'\r' => {
@@ -1380,18 +1439,18 @@ impl Jsonb {
                                     i += 4;
                                 }
                                 _ if next.is_ascii() => {
-                                    out.push(b'\\');
-                                    out.push(next);
+                                    out.extend(b"\\")?;
+                                    out.push(next)?;
                                     i += 2;
                                 }
                                 _ => {
-                                    out.push(b'\\');
+                                    out.extend(b"\\")?;
                                     i += 1;
                                 }
                             }
                         }
                         _ => {
-                            out.push(byte);
+                            out.push(byte)?;
                             i += 1;
                         }
                     }
@@ -1399,7 +1458,7 @@ impl Jsonb {
             }
             _ => unreachable!(),
         }
-        out.push(b'"');
+        out.push(b'"')?;
         Ok(end)
     }
 
@@ -3990,6 +4049,19 @@ fn parse_error(msg: &str, location: usize) -> PError {
     }
 }
 
+/// The payload size after escaping `byte`, or None when it passes the
+/// engine value size limit.
+fn add_escaped_payload_size(payload_size: usize, byte: u8) -> Option<usize> {
+    let added = match byte {
+        b'\\' | b'"' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D => 1,
+        0..=0x1F => 5,
+        _ => 0,
+    };
+    payload_size
+        .checked_add(added)
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+}
+
 /// Appends to `data` the JSONB string element for `text`, as
 /// [Jsonb::from_string_literal] makes it.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
@@ -4002,16 +4074,11 @@ pub(crate) fn append_string_literal(
     // writes a constructed string: TEXTJ when anything is escaped, TEXT
     // otherwise. Never TEXT5: the payload holds no JSON5 syntax.
     let mut payload_size = bytes.len();
+    if payload_size > crate::Value::MAX_BLOB_LENGTH as usize {
+        return Err(PError::TooBig);
+    }
     for &byte in bytes {
-        let added = match byte {
-            b'\\' | b'"' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D => 1,
-            0..=0x1F => 5,
-            _ => 0,
-        };
-        payload_size = payload_size
-            .checked_add(added)
-            .filter(|&size| size <= u32::MAX as usize)
-            .ok_or(PError::TooBig)?;
+        payload_size = add_escaped_payload_size(payload_size, byte).ok_or(PError::TooBig)?;
     }
     let element_type = if payload_size == bytes.len() {
         ElementType::TEXT
@@ -6058,6 +6125,19 @@ mod tests {
         let json = Jsonb::from_str("'a\"b'").unwrap();
         let header = JsonbHeader::from_slice(0, &json.data).unwrap().0;
         assert!(matches!(header.0, ElementType::TEXT5));
+    }
+
+    #[test]
+    fn escaped_payload_size_limit_is_checked() {
+        let max = crate::Value::MAX_BLOB_LENGTH as usize;
+        assert_eq!(add_escaped_payload_size(max - 5, 0), Some(max));
+        assert_eq!(add_escaped_payload_size(max - 4, 0), None);
+        assert_eq!(add_escaped_payload_size(max - 1, b'a'), Some(max - 1));
+        assert_eq!(add_escaped_payload_size(max, b'a'), Some(max));
+        assert_eq!(add_escaped_payload_size(max - 1, b'\n'), Some(max));
+        assert_eq!(add_escaped_payload_size(max, b'\n'), None);
+        assert_eq!(add_escaped_payload_size(max, 0x01), None);
+        assert_eq!(add_escaped_payload_size(usize::MAX, b'a'), None);
     }
 
     #[test]
