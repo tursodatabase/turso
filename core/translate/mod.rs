@@ -717,17 +717,22 @@ fn translate_statement(
     }
 
     if !program.flags.reads_stored_values() {
-        let branches: Vec<&[plan::ResultSetColumn]> = if program.result_column_branches.is_empty() {
-            vec![&program.result_columns]
+        // Only a compound SELECT has branches. The result columns of any other
+        // statement are its only branch, which needs no list.
+        program.result_array_decode = if program.result_column_branches.is_empty() {
+            result_row::array_decode_for_results(
+                &[program.result_columns.as_slice()],
+                &program.table_references,
+                resolver,
+            )
         } else {
-            program
+            let branches: Vec<&[plan::ResultSetColumn]> = program
                 .result_column_branches
                 .iter()
                 .map(Vec::as_slice)
-                .collect()
+                .collect();
+            result_row::array_decode_for_results(&branches, &program.table_references, resolver)
         };
-        program.result_array_decode =
-            result_row::array_decode_for_results(&branches, &program.table_references, resolver);
     }
 
     if connection.experimental_custom_types_enabled() {
