@@ -15,7 +15,7 @@ pub fn exec_repeat(input: &Value, count: &Value) -> Result<Value> {
     exec_repeat_with_limit(input, count, Value::MAX_BLOB_LENGTH as usize)
 }
 
-pub fn exec_repeat_with_limit(input: &Value, count: &Value, limit: usize) -> Result<Value> {
+pub(super) fn exec_repeat_with_limit(input: &Value, count: &Value, limit: usize) -> Result<Value> {
     let s = match input {
         Value::Null => return Ok(Value::Null),
         Value::Text(t) => t.as_str().to_owned(),
@@ -57,7 +57,7 @@ pub fn exec_lpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<
     )
 }
 
-pub fn exec_lpad_with_limit(
+pub(super) fn exec_lpad_with_limit(
     input: &Value,
     length: &Value,
     fill: Option<&Value>,
@@ -80,7 +80,7 @@ pub fn exec_rpad(input: &Value, length: &Value, fill: Option<&Value>) -> Result<
     )
 }
 
-pub fn exec_rpad_with_limit(
+pub(super) fn exec_rpad_with_limit(
     input: &Value,
     length: &Value,
     fill: Option<&Value>,
