@@ -41,6 +41,8 @@ pub fn funcname_get_candidates(
     catalog: &dyn Catalog,
     funcname: FunctionName<'_>,
     nargs: usize,
+    named: &[String],
+    explicit_variadic: bool,
 ) -> Result<Vec<FuncCandidate>, Reason> {
     let mut result_list: Vec<FuncCandidate> = Vec::new();
 
@@ -56,20 +58,42 @@ pub fn funcname_get_candidates(
             continue;
         };
 
-        let variadic = pronargs <= nargs && procform.variadic != INVALID_OID;
-
-        if pronargs > nargs {
-            if nargs + procform.default_count < pronargs {
-                continue;
-            }
-            return Err(Reason::Defaults);
+        if explicit_variadic && procform.variadic == INVALID_OID {
+            continue;
         }
+        let variadic = !explicit_variadic && pronargs <= nargs && procform.variadic != INVALID_OID;
 
-        if pronargs != nargs && !variadic {
+        if nargs + procform.default_count < pronargs {
             continue;
         }
 
-        let mut args = proargtypes.to_vec();
+        if pronargs < nargs && !variadic {
+            continue;
+        }
+
+        let mut args = proargtypes[..nargs.min(pronargs)].to_vec();
+        if !named.is_empty() {
+            if variadic {
+                continue;
+            }
+            let names = catalog.argument_names(procform.oid);
+            let mut indices: Vec<_> = (0..nargs - named.len()).collect();
+            for arg in named {
+                let Some(i) = names.iter().position(|n| n == arg) else {
+                    break;
+                };
+                if i >= pronargs || indices.contains(&i) {
+                    break;
+                }
+                indices.push(i);
+            }
+            if indices.len() != nargs
+                || (0..pronargs - procform.default_count).any(|i| !indices.contains(&i))
+            {
+                continue;
+            }
+            args = indices.into_iter().map(|i| proargtypes[i]).collect();
+        }
         let nvargs = if variadic {
             args.truncate(pronargs - 1);
             args.resize(nargs, procform.variadic);
@@ -177,7 +201,7 @@ mod tests {
             name: "f",
             namespaces,
         };
-        let mut oids: Vec<i64> = funcname_get_candidates(rows, name, 1)
+        let mut oids: Vec<i64> = funcname_get_candidates(rows, name, 1, &[], false)
             .unwrap()
             .into_iter()
             .map(|candidate| candidate.oid)

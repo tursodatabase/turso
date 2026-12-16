@@ -1,7 +1,7 @@
 //! Chooses the function of a call from the types of its arguments, with the
 //! rules of PostgreSQL 18.
 
-mod candidates;
+pub(crate) mod candidates;
 pub mod catalog;
 mod coerce;
 mod error;
@@ -79,7 +79,6 @@ pub enum Resolution {
 pub enum Reason {
     /// A parameter or the result is of a polymorphic type, such as `anyelement`.
     Polymorphic,
-    Defaults,
     Composite,
     Array,
     /// The call is a cast written as a function call, such as `text(x)`.
@@ -190,5 +189,64 @@ mod tests {
             matches(&[catalog::ANYARRAYOID, catalog::ANYELEMENTOID]),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn jsonb_set_can_omit_create_if_missing_but_not_replacement() {
+        let name = FunctionName::built_in("jsonb_set");
+        let rows = candidates::funcname_get_candidates(&Builtins, name, 3, &[], false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].args, [3802, 1009, 3802]);
+        assert!(
+            candidates::funcname_get_candidates(&Builtins, name, 2, &[], false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_unknown_parameter_does_not_get_the_literal_cast_shortcut() {
+        use function::{choose_candidate, FuncDetailCode};
+        let name = FunctionName::built_in("int4");
+        let target = Builtins.pg_type_oid("int4");
+        let choose = |literal| {
+            choose_candidate(
+                &Builtins,
+                name,
+                &[catalog::UNKNOWNOID],
+                vec![],
+                target,
+                literal,
+            )
+            .unwrap()
+            .code
+        };
+        assert_eq!(choose(true), FuncDetailCode::Coercion);
+        assert_eq!(choose(false), FuncDetailCode::NotFound);
+    }
+
+    #[test]
+    fn explicit_variadic_keeps_the_path_array_intact() {
+        let name = FunctionName::built_in("jsonb_extract_path");
+        let rows = candidates::funcname_get_candidates(&Builtins, name, 2, &[], true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].args, [3802, 1009]);
+        assert_eq!(rows[0].nvargs, 0);
+    }
+
+    #[test]
+    fn argument_names_require_a_valid_oid() {
+        let oid = Builtins.pg_proc("jsonb_set")[0].oid;
+        assert!(!Builtins.argument_names(oid).is_empty());
+        assert!(Builtins.argument_names(oid + (1_i64 << 32)).is_empty());
+    }
+
+    #[test]
+    fn named_arguments_match_in_call_order() {
+        let name = FunctionName::built_in("jsonb_set");
+        let named = ["replacement".into(), "path".into()];
+        let rows = candidates::funcname_get_candidates(&Builtins, name, 3, &named, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].args, [3802, 3802, 1009]);
     }
 }

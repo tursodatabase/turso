@@ -1,0 +1,6 @@
+CREATE TEMP TABLE ty(i int, x float8, d date, a text, j jsonb)
+SELECT round(v => 1.234, s => 2)
+SELECT make_date(day => 1, year => 2020, month => 1)
+SELECT make_date(bad => 1, year => 2020, month => 1)
+SELECT concat(VARIADIC ARRAY[1,2])
+SELECT jsonb_build_object(VARIADIC 1)
