@@ -1166,7 +1166,17 @@ impl Jsonb {
     }
 
     pub fn finalize_unsafe(&mut self, element_type: ElementType) -> Result<()> {
-        self.write_element_header(0, element_type, self.len() - 1, false)?;
+        let payload_size = self.len() - 1;
+        let header = JsonbHeader::new(element_type, payload_size).into_bytes();
+        let header_len = header.as_bytes().len();
+        let total = self
+            .len()
+            .checked_sub(1)
+            .and_then(|len| len.checked_add(header_len))
+            .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+            .ok_or(LimboError::TooBig)?;
+        let _ = total;
+        self.write_element_header(0, element_type, payload_size, false)?;
         Ok(())
     }
 
@@ -1303,7 +1313,17 @@ impl Jsonb {
                     out.extend(payload)?;
                 } else {
                     scratch.clear();
-                    let reserve = len.saturating_add(4).max(24);
+                    let payload = &self.data[cursor..end];
+                    let hex = payload.len() > 2
+                        && (payload[..2].eq_ignore_ascii_case(b"0x")
+                            || ((payload[0] == b'+' || payload[0] == b'-')
+                                && payload.len() > 3
+                                && payload[1..3].eq_ignore_ascii_case(b"0x")));
+                    let reserve = if hex {
+                        24
+                    } else {
+                        len.saturating_add(4).max(24)
+                    };
                     if scratch.capacity() < reserve {
                         scratch
                             .try_reserve(reserve)
@@ -4132,16 +4152,20 @@ fn append_string_raw(data: &mut ValueBlob, text: &str) -> std::result::Result<()
 /// Appends to `data` the JSONB INT element for `int`, as [Jsonb::from_i64]
 /// makes it.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
-pub(crate) fn append_i64(
-    data: &mut ValueBlob,
-    int: i64,
-) -> std::result::Result<(), TryReserveError> {
+pub(crate) fn append_i64(data: &mut ValueBlob, int: i64) -> PResult<()> {
     let mut digits = [0u8; 20];
     let digits = crate::numeric::write_decimal_digits(&mut digits, int.unsigned_abs());
     let payload_size = digits.len() + usize::from(int < 0);
     let header = JsonbHeader::new(ElementType::INT, payload_size).into_bytes();
     let header = header.as_bytes();
-    data.try_reserve(header.len() + payload_size)?;
+    let total = data
+        .len()
+        .checked_add(header.len())
+        .and_then(|size| size.checked_add(payload_size))
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+        .ok_or(PError::TooBig)?;
+    data.try_reserve(total - data.len())
+        .map_err(|_| PError::OutOfMemory)?;
     data.extend_from_slice(header);
     if int < 0 {
         data.push(b'-');
@@ -4156,14 +4180,25 @@ pub(crate) fn append_i64(
 pub(crate) fn append_number_text(data: &mut ValueBlob, text: &str) -> PResult<()> {
     if !is_json_float(text.as_bytes()) {
         let json = Jsonb::from_str(text)?;
-        data.try_reserve(json.data.len())
+        let total = data
+            .len()
+            .checked_add(json.data.len())
+            .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+            .ok_or(PError::TooBig)?;
+        data.try_reserve(total - data.len())
             .map_err(|_| PError::OutOfMemory)?;
         data.extend_from_slice(&json.data);
         return Ok(());
     }
     let header = JsonbHeader::new(ElementType::FLOAT, text.len()).into_bytes();
     let header = header.as_bytes();
-    data.try_reserve(header.len() + text.len())
+    let total = data
+        .len()
+        .checked_add(header.len())
+        .and_then(|size| size.checked_add(text.len()))
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+        .ok_or(PError::TooBig)?;
+    data.try_reserve(total - data.len())
         .map_err(|_| PError::OutOfMemory)?;
     data.extend_from_slice(header);
     data.extend_from_slice(text.as_bytes());

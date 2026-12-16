@@ -265,12 +265,10 @@ pub(crate) fn append_dbtype_as_jsonb(
             jsonb::append_string_literal(data, text.as_str())?;
         }
         ValueRef::Numeric(Numeric::Integer(int)) if !matches!(strict, Conv::ToString) => {
-            ensure_constructor_room(data, 32)?;
             jsonb::append_i64(data, int)?;
         }
         ValueRef::Numeric(Numeric::Float(float)) if !matches!(strict, Conv::ToString) => {
             let text = float_json_text(float.into(), strict);
-            ensure_constructor_room(data, text.len().saturating_add(32))?;
             jsonb::append_number_text(data, &text).map_err(malformed_json_error)?;
         }
         _ => {
