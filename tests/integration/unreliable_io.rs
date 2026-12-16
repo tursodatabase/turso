@@ -212,7 +212,16 @@ impl UnreliableIo {
         &self,
         db_path_sim: &str,
     ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
-        let files = self.durable_files();
+        Self::recover_image(&self.durable_files(), db_path_sim)
+    }
+
+    /// Recovers the image `files` (for example [CrashSnapshot::files]) of the
+    /// database at `db_path_sim` with a fresh database, as
+    /// [Self::crash_now_and_recover] does.
+    pub fn recover_image(
+        files: &HashMap<String, Vec<u8>>,
+        db_path_sim: &str,
+    ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
         let dir = tempfile::TempDir::new()?;
         let db_path = dir.path().join("recovered.db");
         std::fs::write(
