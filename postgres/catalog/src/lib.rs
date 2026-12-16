@@ -348,7 +348,7 @@ mod tests {
     fn a_catalog_has_the_sql_of_a_sqlite_table() {
         assert_eq!(
             PgCast::CREATE_SQL,
-            "CREATE TABLE pg_cast(oid int4 NOT NULL, castsource int4 NOT NULL, \
+            "CREATE TABLE pg_cast(oid int4 PRIMARY KEY, castsource int4 NOT NULL, \
              casttarget int4 NOT NULL, castfunc int4 NOT NULL, \
              castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT"
         );

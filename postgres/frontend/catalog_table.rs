@@ -1081,15 +1081,17 @@ mod tests {
             "SELECT objoid, classoid, objsubid, description, rowid \
              FROM pg_description WHERE objoid = ?1 AND classoid = ?2"
         );
-        // A catalog whose key is its oid has no index on it, and no
-        // column that is the rowid. pg_collation is not on the list, but
-        // its stored table would have this SQL.
+        // A catalog whose key is its oid has the oid as its PRIMARY KEY and
+        // no index on it. The types of a database make the key the rowid,
+        // so this table, which has no database, has no rowid column.
+        // pg_collation is not on the list, but its stored table would have
+        // this SQL.
         let collation = Catalog::of::<PgCollation>();
         assert_eq!(collation.oid_column(), Some(0));
         assert_eq!(description.oid_column(), None);
         assert!(collation.table.get_rowid_alias_column().is_none());
         assert!(
-            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid int4 NOT NULL,")
+            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid int4 PRIMARY KEY,")
         );
         assert!(!collation
             .create_sql
@@ -1110,7 +1112,7 @@ mod tests {
         let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
         assert_eq!(
             overlay_sql(catalog::<PgEnum>()),
-            "CREATE TABLE pg_enum (oid int4 NOT NULL, enumtypid int4 NOT NULL, \
+            "CREATE TABLE pg_enum (oid int4 PRIMARY KEY, enumtypid int4 NOT NULL, \
              enumsortorder float4 NOT NULL, enumlabel name NOT NULL, \
              tableoid int4 HIDDEN) STRICT"
         );

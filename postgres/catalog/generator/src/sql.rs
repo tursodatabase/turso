@@ -11,13 +11,21 @@ pub(crate) struct TableSql {
     /// The `CREATE TABLE` statement.
     pub(crate) create_sql: String,
     /// One `CREATE INDEX` statement for each index of the catalog, in the
-    /// order of the file. The unique index on `oid` has no statement.
+    /// order of the file. The unique index on `oid` has no statement: it
+    /// is the PRIMARY KEY of the table.
     pub(crate) index_sql: Vec<String>,
 }
 
 impl TableSql {
     /// The SQL of `catalog`, whose columns are `fields`.
     pub(crate) fn of_catalog(catalog: &Catalog, fields: &[Field]) -> Result<Self, String> {
+        // The column `oid` of a catalog with a unique index on `oid` alone
+        // is the PRIMARY KEY of the table. Its type can be the rowid of a
+        // table, so the oid of a row is its rowid.
+        let oid_is_key = catalog
+            .indexes
+            .iter()
+            .any(|index| is_oid_key(index.unique, &index.columns));
         let mut columns = Vec::with_capacity(fields.len());
         for field in fields {
             let column_type = column_type(field.bki_type).ok_or_else(|| {
@@ -26,7 +34,9 @@ impl TableSql {
                     field.name, field.bki_type
                 )
             })?;
-            columns.push(if field.nullable {
+            columns.push(if oid_is_key && field.name == "oid" {
+                format!("{} {column_type} PRIMARY KEY", field.name)
+            } else if field.nullable {
                 format!("{} {column_type}", field.name)
             } else {
                 format!("{} {column_type} NOT NULL", field.name)
@@ -42,9 +52,8 @@ impl TableSql {
 
         let mut index_sql = Vec::with_capacity(catalog.indexes.len());
         for index in &catalog.indexes {
-            // The rowid of a row is its oid, so a lookup by oid needs no
-            // index.
-            if index.unique && index.columns == ["oid"] {
+            // The PRIMARY KEY is the index on `oid`.
+            if is_oid_key(index.unique, &index.columns) {
                 continue;
             }
             for column in &index.columns {
@@ -70,6 +79,11 @@ impl TableSql {
     }
 }
 
+/// Whether an index is the unique index on `oid` alone.
+fn is_oid_key(unique: bool, columns: &[impl AsRef<str>]) -> bool {
+    unique && matches!(columns, [column] if column.as_ref() == "oid")
+}
+
 /// The column type of a bki type: a type of PostgreSQL that the frontend
 /// registers. A bki type that the frontend does not register has the
 /// registered type that stores its values as the built-in rows write them.
@@ -78,7 +92,7 @@ impl TableSql {
 fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
         // FIXME(registered-types): The `oid` of the frontend has no
-        // arithmetic and is not the type of a rowid. `int4` stores an oid
+        // arithmetic and cannot be the rowid of a table. `int4` stores an oid
         // up to 2^31 - 1, and an oid goes up to 2^32 - 1. The column gets
         // the type `oid` when the frontend can use it here.
         "oid" | "regproc" => "int4",
@@ -143,13 +157,13 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
         TableSql::of_catalog(&catalogs[0], &fields)
     }
 
-    /// The unique index on `oid` has no statement.
+    /// The unique index on `oid` is the PRIMARY KEY, and has no statement.
     #[test]
-    fn the_oid_has_no_index() {
+    fn the_oid_is_the_primary_key() {
         let sql = table_sql(PG_CAST).unwrap();
         assert_eq!(
             sql.create_sql,
-            "CREATE TABLE pg_cast(oid int4 NOT NULL, castsource int4 NOT NULL, \
+            "CREATE TABLE pg_cast(oid int4 PRIMARY KEY, castsource int4 NOT NULL, \
              casttarget int4 NOT NULL, castfunc int4 NOT NULL, castcontext \"char\" NOT NULL, \
              castmethod \"char\" NOT NULL) STRICT"
         );

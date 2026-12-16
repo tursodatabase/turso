@@ -301,13 +301,13 @@ pub const PG_AM_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2601,
     create_sql: <PgAm as CatalogTable>::CREATE_SQL,
     index_sql: <PgAm as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AM, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAm as CatalogTable>::OID, row.oid)), 0xc3d77f18),
+    rows: &CatalogRows::new(&PG_AM, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAm as CatalogTable>::OID, row.oid)), 0x65153ef5),
 };
 
 impl CatalogTable for PgAm {
     const NAME: &'static str = "pg_am";
     const OID: Oid = 2601;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_am(oid int4 NOT NULL, amname name NOT NULL, amhandler int4 NOT NULL, amtype \"char\" NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_am(oid int4 PRIMARY KEY, amname name NOT NULL, amhandler int4 NOT NULL, amtype \"char\" NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_am_name_index ON pg_am(amname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "regproc", "char"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAm as CatalogTable>::OID), oid_column: 0 });
@@ -1297,13 +1297,13 @@ pub const PG_AMOP_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2602,
     create_sql: <PgAmop as CatalogTable>::CREATE_SQL,
     index_sql: <PgAmop as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AMOP, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAmop as CatalogTable>::OID, row.oid)), 0x3cebd0f0),
+    rows: &CatalogRows::new(&PG_AMOP, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAmop as CatalogTable>::OID, row.oid)), 0x2d568e83),
 };
 
 impl CatalogTable for PgAmop {
     const NAME: &'static str = "pg_amop";
     const OID: Oid = 2602;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_amop(oid int4 NOT NULL, amopfamily int4 NOT NULL, amoplefttype int4 NOT NULL, amoprighttype int4 NOT NULL, amopstrategy int2 NOT NULL, amoppurpose \"char\" NOT NULL, amopopr int4 NOT NULL, amopmethod int4 NOT NULL, amopsortfamily int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_amop(oid int4 PRIMARY KEY, amopfamily int4 NOT NULL, amoplefttype int4 NOT NULL, amoprighttype int4 NOT NULL, amopstrategy int2 NOT NULL, amoppurpose \"char\" NOT NULL, amopopr int4 NOT NULL, amopmethod int4 NOT NULL, amopsortfamily int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_amop_fam_strat_index ON pg_amop(amopfamily, amoplefttype, amoprighttype, amopstrategy)", "CREATE UNIQUE INDEX pg_amop_opr_fam_index ON pg_amop(amopopr, amoppurpose, amopfamily)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "int2", "char", "oid", "oid", "oid"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAmop as CatalogTable>::OID), oid_column: 0 });
@@ -2059,13 +2059,13 @@ pub const PG_AMPROC_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2603,
     create_sql: <PgAmproc as CatalogTable>::CREATE_SQL,
     index_sql: <PgAmproc as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AMPROC, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAmproc as CatalogTable>::OID, row.oid)), 0x851fec07),
+    rows: &CatalogRows::new(&PG_AMPROC, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAmproc as CatalogTable>::OID, row.oid)), 0x3ed045f8),
 };
 
 impl CatalogTable for PgAmproc {
     const NAME: &'static str = "pg_amproc";
     const OID: Oid = 2603;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_amproc(oid int4 NOT NULL, amprocfamily int4 NOT NULL, amproclefttype int4 NOT NULL, amprocrighttype int4 NOT NULL, amprocnum int2 NOT NULL, amproc int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_amproc(oid int4 PRIMARY KEY, amprocfamily int4 NOT NULL, amproclefttype int4 NOT NULL, amprocrighttype int4 NOT NULL, amprocnum int2 NOT NULL, amproc int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_amproc_fam_proc_index ON pg_amproc(amprocfamily, amproclefttype, amprocrighttype, amprocnum)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "int2", "regproc"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAmproc as CatalogTable>::OID), oid_column: 0 });
@@ -2105,13 +2105,13 @@ pub const PG_ATTRDEF_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2604,
     create_sql: <PgAttrdef as CatalogTable>::CREATE_SQL,
     index_sql: <PgAttrdef as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_ATTRDEF, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAttrdef as CatalogTable>::OID, row.oid)), 0x5046a95d),
+    rows: &CatalogRows::new(&PG_ATTRDEF, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAttrdef as CatalogTable>::OID, row.oid)), 0x348e0c44),
 };
 
 impl CatalogTable for PgAttrdef {
     const NAME: &'static str = "pg_attrdef";
     const OID: Oid = 2604;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_attrdef(oid int4 NOT NULL, adrelid int4 NOT NULL, adnum int2 NOT NULL, adbin text NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_attrdef(oid int4 PRIMARY KEY, adrelid int4 NOT NULL, adnum int2 NOT NULL, adbin text NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_attrdef_adrelid_adnum_index ON pg_attrdef(adrelid, adnum)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "int2", "pg_node_tree"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAttrdef as CatalogTable>::OID), oid_column: 0 });
@@ -5377,13 +5377,13 @@ pub const PG_AUTH_MEMBERS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1261,
     create_sql: <PgAuthMembers as CatalogTable>::CREATE_SQL,
     index_sql: <PgAuthMembers as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AUTH_MEMBERS, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAuthMembers as CatalogTable>::OID, row.oid)), 0x39b8f950),
+    rows: &CatalogRows::new(&PG_AUTH_MEMBERS, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAuthMembers as CatalogTable>::OID, row.oid)), 0x9baab567),
 };
 
 impl CatalogTable for PgAuthMembers {
     const NAME: &'static str = "pg_auth_members";
     const OID: Oid = 1261;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_auth_members(oid int4 NOT NULL, roleid int4 NOT NULL, member int4 NOT NULL, grantor int4 NOT NULL, admin_option bool NOT NULL, inherit_option bool NOT NULL, set_option bool NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_auth_members(oid int4 PRIMARY KEY, roleid int4 NOT NULL, member int4 NOT NULL, grantor int4 NOT NULL, admin_option bool NOT NULL, inherit_option bool NOT NULL, set_option bool NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_auth_members_role_member_index ON pg_auth_members(roleid, member, grantor)", "CREATE UNIQUE INDEX pg_auth_members_member_role_index ON pg_auth_members(member, roleid, grantor)", "CREATE INDEX pg_auth_members_grantor_index ON pg_auth_members(grantor)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "bool", "bool", "bool"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAuthMembers as CatalogTable>::OID), oid_column: 0 });
@@ -5448,13 +5448,13 @@ pub const PG_AUTHID_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1260,
     create_sql: <PgAuthid as CatalogTable>::CREATE_SQL,
     index_sql: <PgAuthid as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AUTHID, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAuthid as CatalogTable>::OID, row.oid)), 0xdaf2bd3b),
+    rows: &CatalogRows::new(&PG_AUTHID, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAuthid as CatalogTable>::OID, row.oid)), 0xc1f0efcc),
 };
 
 impl CatalogTable for PgAuthid {
     const NAME: &'static str = "pg_authid";
     const OID: Oid = 1260;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_authid(oid int4 NOT NULL, rolname name NOT NULL, rolsuper bool NOT NULL, rolinherit bool NOT NULL, rolcreaterole bool NOT NULL, rolcreatedb bool NOT NULL, rolcanlogin bool NOT NULL, rolreplication bool NOT NULL, rolbypassrls bool NOT NULL, rolconnlimit int4 NOT NULL, rolpassword text, rolvaliduntil timestamptz) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_authid(oid int4 PRIMARY KEY, rolname name NOT NULL, rolsuper bool NOT NULL, rolinherit bool NOT NULL, rolcreaterole bool NOT NULL, rolcreatedb bool NOT NULL, rolcanlogin bool NOT NULL, rolreplication bool NOT NULL, rolbypassrls bool NOT NULL, rolconnlimit int4 NOT NULL, rolpassword text, rolvaliduntil timestamptz) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_authid_rolname_index ON pg_authid(rolname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "bool", "bool", "bool", "bool", "bool", "bool", "bool", "int4", "text", "timestamptz"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgAuthid as CatalogTable>::OID), oid_column: 0 });
@@ -5731,13 +5731,13 @@ pub const PG_CAST_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2605,
     create_sql: <PgCast as CatalogTable>::CREATE_SQL,
     index_sql: <PgCast as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CAST, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCast as CatalogTable>::OID, row.oid)), 0xa93ee576),
+    rows: &CatalogRows::new(&PG_CAST, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCast as CatalogTable>::OID, row.oid)), 0xd6961d95),
 };
 
 impl CatalogTable for PgCast {
     const NAME: &'static str = "pg_cast";
     const OID: Oid = 2605;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_cast(oid int4 NOT NULL, castsource int4 NOT NULL, casttarget int4 NOT NULL, castfunc int4 NOT NULL, castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_cast(oid int4 PRIMARY KEY, castsource int4 NOT NULL, casttarget int4 NOT NULL, castfunc int4 NOT NULL, castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_cast_source_target_index ON pg_cast(castsource, casttarget)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "oid", "char", "char"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgCast as CatalogTable>::OID), oid_column: 0 });
@@ -6222,13 +6222,13 @@ pub const PG_CLASS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1259,
     create_sql: <PgClass as CatalogTable>::CREATE_SQL,
     index_sql: <PgClass as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CLASS, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.oid)), 0xc4a0b887),
+    rows: &CatalogRows::new(&PG_CLASS, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.oid)), 0xff2920fc),
 };
 
 impl CatalogTable for PgClass {
     const NAME: &'static str = "pg_class";
     const OID: Oid = 1259;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_class(oid int4 NOT NULL, relname name NOT NULL, relnamespace int4 NOT NULL, reltype int4 NOT NULL, reloftype int4 NOT NULL, relowner int4 NOT NULL, relam int4 NOT NULL, relfilenode int4 NOT NULL, reltablespace int4 NOT NULL, relpages int4 NOT NULL, reltuples float4 NOT NULL, relallvisible int4 NOT NULL, relallfrozen int4 NOT NULL, reltoastrelid int4 NOT NULL, relhasindex bool NOT NULL, relisshared bool NOT NULL, relpersistence \"char\" NOT NULL, relkind \"char\" NOT NULL, relnatts int2 NOT NULL, relchecks int2 NOT NULL, relhasrules bool NOT NULL, relhastriggers bool NOT NULL, relhassubclass bool NOT NULL, relrowsecurity bool NOT NULL, relforcerowsecurity bool NOT NULL, relispopulated bool NOT NULL, relreplident \"char\" NOT NULL, relispartition bool NOT NULL, relrewrite int4 NOT NULL, relfrozenxid int4 NOT NULL, relminmxid int4 NOT NULL, relacl text, reloptions text[], relpartbound text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_class(oid int4 PRIMARY KEY, relname name NOT NULL, relnamespace int4 NOT NULL, reltype int4 NOT NULL, reloftype int4 NOT NULL, relowner int4 NOT NULL, relam int4 NOT NULL, relfilenode int4 NOT NULL, reltablespace int4 NOT NULL, relpages int4 NOT NULL, reltuples float4 NOT NULL, relallvisible int4 NOT NULL, relallfrozen int4 NOT NULL, reltoastrelid int4 NOT NULL, relhasindex bool NOT NULL, relisshared bool NOT NULL, relpersistence \"char\" NOT NULL, relkind \"char\" NOT NULL, relnatts int2 NOT NULL, relchecks int2 NOT NULL, relhasrules bool NOT NULL, relhastriggers bool NOT NULL, relhassubclass bool NOT NULL, relrowsecurity bool NOT NULL, relforcerowsecurity bool NOT NULL, relispopulated bool NOT NULL, relreplident \"char\" NOT NULL, relispartition bool NOT NULL, relrewrite int4 NOT NULL, relfrozenxid int4 NOT NULL, relminmxid int4 NOT NULL, relacl text, reloptions text[], relpartbound text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_class_relname_nsp_index ON pg_class(relname, relnamespace)", "CREATE INDEX pg_class_tblspc_relfilenode_index ON pg_class(reltablespace, relfilenode)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid", "oid", "oid", "oid", "oid", "int4", "float4", "int4", "int4", "oid", "bool", "bool", "char", "char", "int2", "int2", "bool", "bool", "bool", "bool", "bool", "bool", "char", "bool", "oid", "xid", "xid", "_aclitem", "_text", "pg_node_tree"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgClass as CatalogTable>::OID), oid_column: 0 });
@@ -7156,13 +7156,13 @@ pub const PG_COLLATION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3456,
     create_sql: <PgCollation as CatalogTable>::CREATE_SQL,
     index_sql: <PgCollation as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_COLLATION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCollation as CatalogTable>::OID, row.oid)), 0xe247d138),
+    rows: &CatalogRows::new(&PG_COLLATION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCollation as CatalogTable>::OID, row.oid)), 0x644d93d1),
 };
 
 impl CatalogTable for PgCollation {
     const NAME: &'static str = "pg_collation";
     const OID: Oid = 3456;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_collation(oid int4 NOT NULL, collname name NOT NULL, collnamespace int4 NOT NULL, collowner int4 NOT NULL, collprovider \"char\" NOT NULL, collisdeterministic bool NOT NULL, collencoding int4 NOT NULL, collcollate text, collctype text, colllocale text, collicurules text, collversion text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_collation(oid int4 PRIMARY KEY, collname name NOT NULL, collnamespace int4 NOT NULL, collowner int4 NOT NULL, collprovider \"char\" NOT NULL, collisdeterministic bool NOT NULL, collencoding int4 NOT NULL, collcollate text, collctype text, colllocale text, collicurules text, collversion text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_collation_name_enc_nsp_index ON pg_collation(collname, collencoding, collnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "char", "bool", "int4", "text", "text", "text", "text", "text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgCollation as CatalogTable>::OID), oid_column: 0 });
@@ -7420,13 +7420,13 @@ pub const PG_CONSTRAINT_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2606,
     create_sql: <PgConstraint as CatalogTable>::CREATE_SQL,
     index_sql: <PgConstraint as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CONSTRAINT, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgConstraint as CatalogTable>::OID, row.oid)), 0xc4ab746b),
+    rows: &CatalogRows::new(&PG_CONSTRAINT, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgConstraint as CatalogTable>::OID, row.oid)), 0x919c137a),
 };
 
 impl CatalogTable for PgConstraint {
     const NAME: &'static str = "pg_constraint";
     const OID: Oid = 2606;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_constraint(oid int4 NOT NULL, conname name NOT NULL, connamespace int4 NOT NULL, contype \"char\" NOT NULL, condeferrable bool NOT NULL, condeferred bool NOT NULL, conenforced bool NOT NULL, convalidated bool NOT NULL, conrelid int4 NOT NULL, contypid int4 NOT NULL, conindid int4 NOT NULL, conparentid int4 NOT NULL, confrelid int4 NOT NULL, confupdtype \"char\" NOT NULL, confdeltype \"char\" NOT NULL, confmatchtype \"char\" NOT NULL, conislocal bool NOT NULL, coninhcount int2 NOT NULL, connoinherit bool NOT NULL, conperiod bool NOT NULL, conkey int2[], confkey int2[], conpfeqop int4[], conppeqop int4[], conffeqop int4[], confdelsetcols int2[], conexclop int4[], conbin text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_constraint(oid int4 PRIMARY KEY, conname name NOT NULL, connamespace int4 NOT NULL, contype \"char\" NOT NULL, condeferrable bool NOT NULL, condeferred bool NOT NULL, conenforced bool NOT NULL, convalidated bool NOT NULL, conrelid int4 NOT NULL, contypid int4 NOT NULL, conindid int4 NOT NULL, conparentid int4 NOT NULL, confrelid int4 NOT NULL, confupdtype \"char\" NOT NULL, confdeltype \"char\" NOT NULL, confmatchtype \"char\" NOT NULL, conislocal bool NOT NULL, coninhcount int2 NOT NULL, connoinherit bool NOT NULL, conperiod bool NOT NULL, conkey int2[], confkey int2[], conpfeqop int4[], conppeqop int4[], conffeqop int4[], confdelsetcols int2[], conexclop int4[], conbin text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE INDEX pg_constraint_conname_nsp_index ON pg_constraint(conname, connamespace)", "CREATE UNIQUE INDEX pg_constraint_conrelid_contypid_conname_index ON pg_constraint(conrelid, contypid, conname)", "CREATE INDEX pg_constraint_contypid_index ON pg_constraint(contypid)", "CREATE INDEX pg_constraint_conparentid_index ON pg_constraint(conparentid)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "char", "bool", "bool", "bool", "bool", "oid", "oid", "oid", "oid", "oid", "char", "char", "char", "bool", "int2", "bool", "bool", "_int2", "_int2", "_oid", "_oid", "_oid", "_int2", "_oid", "pg_node_tree"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgConstraint as CatalogTable>::OID), oid_column: 0 });
@@ -7598,13 +7598,13 @@ pub const PG_CONVERSION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2607,
     create_sql: <PgConversion as CatalogTable>::CREATE_SQL,
     index_sql: <PgConversion as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CONVERSION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgConversion as CatalogTable>::OID, row.oid)), 0x5b40c961),
+    rows: &CatalogRows::new(&PG_CONVERSION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgConversion as CatalogTable>::OID, row.oid)), 0x90199252),
 };
 
 impl CatalogTable for PgConversion {
     const NAME: &'static str = "pg_conversion";
     const OID: Oid = 2607;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_conversion(oid int4 NOT NULL, conname name NOT NULL, connamespace int4 NOT NULL, conowner int4 NOT NULL, conforencoding int4 NOT NULL, contoencoding int4 NOT NULL, conproc int4 NOT NULL, condefault bool NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_conversion(oid int4 PRIMARY KEY, conname name NOT NULL, connamespace int4 NOT NULL, conowner int4 NOT NULL, conforencoding int4 NOT NULL, contoencoding int4 NOT NULL, conproc int4 NOT NULL, condefault bool NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_conversion_default_index ON pg_conversion(connamespace, conforencoding, contoencoding, oid)", "CREATE UNIQUE INDEX pg_conversion_name_nsp_index ON pg_conversion(conname, connamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "int4", "int4", "regproc", "bool"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgConversion as CatalogTable>::OID), oid_column: 0 });
@@ -7661,13 +7661,13 @@ pub const PG_DATABASE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1262,
     create_sql: <PgDatabase as CatalogTable>::CREATE_SQL,
     index_sql: <PgDatabase as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DATABASE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDatabase as CatalogTable>::OID, row.oid)), 0x6b82584e),
+    rows: &CatalogRows::new(&PG_DATABASE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDatabase as CatalogTable>::OID, row.oid)), 0x18f1e795),
 };
 
 impl CatalogTable for PgDatabase {
     const NAME: &'static str = "pg_database";
     const OID: Oid = 1262;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_database(oid int4 NOT NULL, datname name NOT NULL, datdba int4 NOT NULL, encoding int4 NOT NULL, datlocprovider \"char\" NOT NULL, datistemplate bool NOT NULL, datallowconn bool NOT NULL, dathasloginevt bool NOT NULL, datconnlimit int4 NOT NULL, datfrozenxid int4 NOT NULL, datminmxid int4 NOT NULL, dattablespace int4 NOT NULL, datcollate text NOT NULL, datctype text NOT NULL, datlocale text, daticurules text, datcollversion text, datacl text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_database(oid int4 PRIMARY KEY, datname name NOT NULL, datdba int4 NOT NULL, encoding int4 NOT NULL, datlocprovider \"char\" NOT NULL, datistemplate bool NOT NULL, datallowconn bool NOT NULL, dathasloginevt bool NOT NULL, datconnlimit int4 NOT NULL, datfrozenxid int4 NOT NULL, datminmxid int4 NOT NULL, dattablespace int4 NOT NULL, datcollate text NOT NULL, datctype text NOT NULL, datlocale text, daticurules text, datcollversion text, datacl text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_database_datname_index ON pg_database(datname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "int4", "char", "bool", "bool", "bool", "int4", "xid", "xid", "oid", "text", "text", "text", "text", "text", "_aclitem"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgDatabase as CatalogTable>::OID), oid_column: 0 });
@@ -7745,13 +7745,13 @@ pub const PG_DEFAULT_ACL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 826,
     create_sql: <PgDefaultAcl as CatalogTable>::CREATE_SQL,
     index_sql: <PgDefaultAcl as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DEFAULT_ACL, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDefaultAcl as CatalogTable>::OID, row.oid)), 0xf117abef),
+    rows: &CatalogRows::new(&PG_DEFAULT_ACL, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDefaultAcl as CatalogTable>::OID, row.oid)), 0x1f6b9f30),
 };
 
 impl CatalogTable for PgDefaultAcl {
     const NAME: &'static str = "pg_default_acl";
     const OID: Oid = 826;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_default_acl(oid int4 NOT NULL, defaclrole int4 NOT NULL, defaclnamespace int4 NOT NULL, defaclobjtype \"char\" NOT NULL, defaclacl text NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_default_acl(oid int4 PRIMARY KEY, defaclrole int4 NOT NULL, defaclnamespace int4 NOT NULL, defaclobjtype \"char\" NOT NULL, defaclacl text NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_default_acl_role_nsp_obj_index ON pg_default_acl(defaclrole, defaclnamespace, defaclobjtype)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "char", "_aclitem"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgDefaultAcl as CatalogTable>::OID), oid_column: 0 });
@@ -14967,13 +14967,13 @@ pub const PG_ENUM_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3501,
     create_sql: <PgEnum as CatalogTable>::CREATE_SQL,
     index_sql: <PgEnum as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_ENUM, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgEnum as CatalogTable>::OID, row.oid)), 0x2cf53572),
+    rows: &CatalogRows::new(&PG_ENUM, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgEnum as CatalogTable>::OID, row.oid)), 0x0ca05e27),
 };
 
 impl CatalogTable for PgEnum {
     const NAME: &'static str = "pg_enum";
     const OID: Oid = 3501;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_enum(oid int4 NOT NULL, enumtypid int4 NOT NULL, enumsortorder float4 NOT NULL, enumlabel name NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_enum(oid int4 PRIMARY KEY, enumtypid int4 NOT NULL, enumsortorder float4 NOT NULL, enumlabel name NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_enum_typid_label_index ON pg_enum(enumtypid, enumlabel)", "CREATE UNIQUE INDEX pg_enum_typid_sortorder_index ON pg_enum(enumtypid, enumsortorder)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "float4", "name"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgEnum as CatalogTable>::OID), oid_column: 0 });
@@ -15016,13 +15016,13 @@ pub const PG_EVENT_TRIGGER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3466,
     create_sql: <PgEventTrigger as CatalogTable>::CREATE_SQL,
     index_sql: <PgEventTrigger as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_EVENT_TRIGGER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgEventTrigger as CatalogTable>::OID, row.oid)), 0xc1e0fae3),
+    rows: &CatalogRows::new(&PG_EVENT_TRIGGER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgEventTrigger as CatalogTable>::OID, row.oid)), 0x2f5cf914),
 };
 
 impl CatalogTable for PgEventTrigger {
     const NAME: &'static str = "pg_event_trigger";
     const OID: Oid = 3466;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_event_trigger(oid int4 NOT NULL, evtname name NOT NULL, evtevent name NOT NULL, evtowner int4 NOT NULL, evtfoid int4 NOT NULL, evtenabled \"char\" NOT NULL, evttags text[]) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_event_trigger(oid int4 PRIMARY KEY, evtname name NOT NULL, evtevent name NOT NULL, evtowner int4 NOT NULL, evtfoid int4 NOT NULL, evtenabled \"char\" NOT NULL, evttags text[]) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_event_trigger_evtname_index ON pg_event_trigger(evtname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "name", "oid", "oid", "char", "_text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgEventTrigger as CatalogTable>::OID), oid_column: 0 });
@@ -15067,13 +15067,13 @@ pub const PG_EXTENSION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3079,
     create_sql: <PgExtension as CatalogTable>::CREATE_SQL,
     index_sql: <PgExtension as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_EXTENSION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgExtension as CatalogTable>::OID, row.oid)), 0xde2eebba),
+    rows: &CatalogRows::new(&PG_EXTENSION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgExtension as CatalogTable>::OID, row.oid)), 0x8e31ef31),
 };
 
 impl CatalogTable for PgExtension {
     const NAME: &'static str = "pg_extension";
     const OID: Oid = 3079;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_extension(oid int4 NOT NULL, extname name NOT NULL, extowner int4 NOT NULL, extnamespace int4 NOT NULL, extrelocatable bool NOT NULL, extversion text NOT NULL, extconfig int4[], extcondition text[]) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_extension(oid int4 PRIMARY KEY, extname name NOT NULL, extowner int4 NOT NULL, extnamespace int4 NOT NULL, extrelocatable bool NOT NULL, extversion text NOT NULL, extconfig int4[], extcondition text[]) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_extension_name_index ON pg_extension(extname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "bool", "text", "_oid", "_text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgExtension as CatalogTable>::OID), oid_column: 0 });
@@ -15118,13 +15118,13 @@ pub const PG_FOREIGN_DATA_WRAPPER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2328,
     create_sql: <PgForeignDataWrapper as CatalogTable>::CREATE_SQL,
     index_sql: <PgForeignDataWrapper as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_FOREIGN_DATA_WRAPPER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgForeignDataWrapper as CatalogTable>::OID, row.oid)), 0x6c61b2d5),
+    rows: &CatalogRows::new(&PG_FOREIGN_DATA_WRAPPER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgForeignDataWrapper as CatalogTable>::OID, row.oid)), 0x0bc4665e),
 };
 
 impl CatalogTable for PgForeignDataWrapper {
     const NAME: &'static str = "pg_foreign_data_wrapper";
     const OID: Oid = 2328;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_foreign_data_wrapper(oid int4 NOT NULL, fdwname name NOT NULL, fdwowner int4 NOT NULL, fdwhandler int4 NOT NULL, fdwvalidator int4 NOT NULL, fdwacl text, fdwoptions text[]) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_foreign_data_wrapper(oid int4 PRIMARY KEY, fdwname name NOT NULL, fdwowner int4 NOT NULL, fdwhandler int4 NOT NULL, fdwvalidator int4 NOT NULL, fdwacl text, fdwoptions text[]) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_foreign_data_wrapper_name_index ON pg_foreign_data_wrapper(fdwname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid", "_aclitem", "_text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgForeignDataWrapper as CatalogTable>::OID), oid_column: 0 });
@@ -15168,13 +15168,13 @@ pub const PG_FOREIGN_SERVER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1417,
     create_sql: <PgForeignServer as CatalogTable>::CREATE_SQL,
     index_sql: <PgForeignServer as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_FOREIGN_SERVER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgForeignServer as CatalogTable>::OID, row.oid)), 0x57b1a53f),
+    rows: &CatalogRows::new(&PG_FOREIGN_SERVER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgForeignServer as CatalogTable>::OID, row.oid)), 0xed864850),
 };
 
 impl CatalogTable for PgForeignServer {
     const NAME: &'static str = "pg_foreign_server";
     const OID: Oid = 1417;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_foreign_server(oid int4 NOT NULL, srvname name NOT NULL, srvowner int4 NOT NULL, srvfdw int4 NOT NULL, srvtype text, srvversion text, srvacl text, srvoptions text[]) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_foreign_server(oid int4 PRIMARY KEY, srvname name NOT NULL, srvowner int4 NOT NULL, srvfdw int4 NOT NULL, srvtype text, srvversion text, srvacl text, srvoptions text[]) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_foreign_server_name_index ON pg_foreign_server(srvname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "text", "text", "_aclitem", "_text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgForeignServer as CatalogTable>::OID), oid_column: 0 });
@@ -15804,13 +15804,13 @@ pub const PG_LANGUAGE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2612,
     create_sql: <PgLanguage as CatalogTable>::CREATE_SQL,
     index_sql: <PgLanguage as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_LANGUAGE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgLanguage as CatalogTable>::OID, row.oid)), 0xd678510e),
+    rows: &CatalogRows::new(&PG_LANGUAGE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgLanguage as CatalogTable>::OID, row.oid)), 0x95ad6711),
 };
 
 impl CatalogTable for PgLanguage {
     const NAME: &'static str = "pg_language";
     const OID: Oid = 2612;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_language(oid int4 NOT NULL, lanname name NOT NULL, lanowner int4 NOT NULL, lanispl bool NOT NULL, lanpltrusted bool NOT NULL, lanplcallfoid int4 NOT NULL, laninline int4 NOT NULL, lanvalidator int4 NOT NULL, lanacl text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_language(oid int4 PRIMARY KEY, lanname name NOT NULL, lanowner int4 NOT NULL, lanispl bool NOT NULL, lanpltrusted bool NOT NULL, lanplcallfoid int4 NOT NULL, laninline int4 NOT NULL, lanvalidator int4 NOT NULL, lanacl text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_language_name_index ON pg_language(lanname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "bool", "bool", "oid", "oid", "oid", "_aclitem"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgLanguage as CatalogTable>::OID), oid_column: 0 });
@@ -15888,13 +15888,13 @@ pub const PG_LARGEOBJECT_METADATA_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2995,
     create_sql: <PgLargeobjectMetadata as CatalogTable>::CREATE_SQL,
     index_sql: <PgLargeobjectMetadata as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_LARGEOBJECT_METADATA, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgLargeobjectMetadata as CatalogTable>::OID, row.oid)), 0x754b7cc7),
+    rows: &CatalogRows::new(&PG_LARGEOBJECT_METADATA, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgLargeobjectMetadata as CatalogTable>::OID, row.oid)), 0x421c4d70),
 };
 
 impl CatalogTable for PgLargeobjectMetadata {
     const NAME: &'static str = "pg_largeobject_metadata";
     const OID: Oid = 2995;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_largeobject_metadata(oid int4 NOT NULL, lomowner int4 NOT NULL, lomacl text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_largeobject_metadata(oid int4 PRIMARY KEY, lomowner int4 NOT NULL, lomacl text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &[];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "_aclitem"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgLargeobjectMetadata as CatalogTable>::OID), oid_column: 0 });
@@ -15938,13 +15938,13 @@ pub const PG_NAMESPACE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2615,
     create_sql: <PgNamespace as CatalogTable>::CREATE_SQL,
     index_sql: <PgNamespace as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_NAMESPACE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgNamespace as CatalogTable>::OID, row.oid)), 0x1f5718ca),
+    rows: &CatalogRows::new(&PG_NAMESPACE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgNamespace as CatalogTable>::OID, row.oid)), 0x7f63e643),
 };
 
 impl CatalogTable for PgNamespace {
     const NAME: &'static str = "pg_namespace";
     const OID: Oid = 2615;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_namespace(oid int4 NOT NULL, nspname name NOT NULL, nspowner int4 NOT NULL, nspacl text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_namespace(oid int4 PRIMARY KEY, nspname name NOT NULL, nspowner int4 NOT NULL, nspacl text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_namespace_nspname_index ON pg_namespace(nspname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "_aclitem"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgNamespace as CatalogTable>::OID), oid_column: 0 });
@@ -16166,13 +16166,13 @@ pub const PG_OPCLASS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2616,
     create_sql: <PgOpclass as CatalogTable>::CREATE_SQL,
     index_sql: <PgOpclass as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_OPCLASS, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOpclass as CatalogTable>::OID, row.oid)), 0xa2b60ecc),
+    rows: &CatalogRows::new(&PG_OPCLASS, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOpclass as CatalogTable>::OID, row.oid)), 0x3dc902d1),
 };
 
 impl CatalogTable for PgOpclass {
     const NAME: &'static str = "pg_opclass";
     const OID: Oid = 2616;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_opclass(oid int4 NOT NULL, opcmethod int4 NOT NULL, opcname name NOT NULL, opcnamespace int4 NOT NULL, opcowner int4 NOT NULL, opcfamily int4 NOT NULL, opcintype int4 NOT NULL, opcdefault bool NOT NULL, opckeytype int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_opclass(oid int4 PRIMARY KEY, opcmethod int4 NOT NULL, opcname name NOT NULL, opcnamespace int4 NOT NULL, opcowner int4 NOT NULL, opcfamily int4 NOT NULL, opcintype int4 NOT NULL, opcdefault bool NOT NULL, opckeytype int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_opclass_am_name_nsp_index ON pg_opclass(opcmethod, opcname, opcnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "name", "oid", "oid", "oid", "oid", "bool", "oid"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgOpclass as CatalogTable>::OID), oid_column: 0 });
@@ -17022,13 +17022,13 @@ pub const PG_OPERATOR_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2617,
     create_sql: <PgOperator as CatalogTable>::CREATE_SQL,
     index_sql: <PgOperator as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_OPERATOR, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOperator as CatalogTable>::OID, row.oid)), 0xffc8db2b),
+    rows: &CatalogRows::new(&PG_OPERATOR, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOperator as CatalogTable>::OID, row.oid)), 0x83b0d2ca),
 };
 
 impl CatalogTable for PgOperator {
     const NAME: &'static str = "pg_operator";
     const OID: Oid = 2617;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_operator(oid int4 NOT NULL, oprname name NOT NULL, oprnamespace int4 NOT NULL, oprowner int4 NOT NULL, oprkind \"char\" NOT NULL, oprcanmerge bool NOT NULL, oprcanhash bool NOT NULL, oprleft int4 NOT NULL, oprright int4 NOT NULL, oprresult int4 NOT NULL, oprcom int4 NOT NULL, oprnegate int4 NOT NULL, oprcode int4 NOT NULL, oprrest int4 NOT NULL, oprjoin int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_operator(oid int4 PRIMARY KEY, oprname name NOT NULL, oprnamespace int4 NOT NULL, oprowner int4 NOT NULL, oprkind \"char\" NOT NULL, oprcanmerge bool NOT NULL, oprcanhash bool NOT NULL, oprleft int4 NOT NULL, oprright int4 NOT NULL, oprresult int4 NOT NULL, oprcom int4 NOT NULL, oprnegate int4 NOT NULL, oprcode int4 NOT NULL, oprrest int4 NOT NULL, oprjoin int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_operator_oprname_l_r_n_index ON pg_operator(oprname, oprleft, oprright, oprnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "char", "bool", "bool", "oid", "oid", "oid", "oid", "oid", "regproc", "regproc", "regproc"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgOperator as CatalogTable>::OID), oid_column: 0 });
@@ -17215,13 +17215,13 @@ pub const PG_OPFAMILY_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2753,
     create_sql: <PgOpfamily as CatalogTable>::CREATE_SQL,
     index_sql: <PgOpfamily as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_OPFAMILY, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOpfamily as CatalogTable>::OID, row.oid)), 0x3ab35206),
+    rows: &CatalogRows::new(&PG_OPFAMILY, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOpfamily as CatalogTable>::OID, row.oid)), 0x1932dae3),
 };
 
 impl CatalogTable for PgOpfamily {
     const NAME: &'static str = "pg_opfamily";
     const OID: Oid = 2753;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_opfamily(oid int4 NOT NULL, opfmethod int4 NOT NULL, opfname name NOT NULL, opfnamespace int4 NOT NULL, opfowner int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_opfamily(oid int4 PRIMARY KEY, opfmethod int4 NOT NULL, opfname name NOT NULL, opfnamespace int4 NOT NULL, opfowner int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_opfamily_am_name_nsp_index ON pg_opfamily(opfmethod, opfname, opfnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "name", "oid", "oid"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgOpfamily as CatalogTable>::OID), oid_column: 0 });
@@ -17260,13 +17260,13 @@ pub const PG_PARAMETER_ACL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6243,
     create_sql: <PgParameterAcl as CatalogTable>::CREATE_SQL,
     index_sql: <PgParameterAcl as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PARAMETER_ACL, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgParameterAcl as CatalogTable>::OID, row.oid)), 0xdf5b7626),
+    rows: &CatalogRows::new(&PG_PARAMETER_ACL, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgParameterAcl as CatalogTable>::OID, row.oid)), 0x4226599b),
 };
 
 impl CatalogTable for PgParameterAcl {
     const NAME: &'static str = "pg_parameter_acl";
     const OID: Oid = 6243;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_parameter_acl(oid int4 NOT NULL, parname text NOT NULL, paracl text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_parameter_acl(oid int4 PRIMARY KEY, parname text NOT NULL, paracl text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_parameter_acl_parname_index ON pg_parameter_acl(parname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "text", "_aclitem"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgParameterAcl as CatalogTable>::OID), oid_column: 0 });
@@ -17362,13 +17362,13 @@ pub const PG_POLICY_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3256,
     create_sql: <PgPolicy as CatalogTable>::CREATE_SQL,
     index_sql: <PgPolicy as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_POLICY, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPolicy as CatalogTable>::OID, row.oid)), 0x49cd2acc),
+    rows: &CatalogRows::new(&PG_POLICY, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPolicy as CatalogTable>::OID, row.oid)), 0xf4a9fb1d),
 };
 
 impl CatalogTable for PgPolicy {
     const NAME: &'static str = "pg_policy";
     const OID: Oid = 3256;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_policy(oid int4 NOT NULL, polname name NOT NULL, polrelid int4 NOT NULL, polcmd \"char\" NOT NULL, polpermissive bool NOT NULL, polroles int4[] NOT NULL, polqual text, polwithcheck text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_policy(oid int4 PRIMARY KEY, polname name NOT NULL, polrelid int4 NOT NULL, polcmd \"char\" NOT NULL, polpermissive bool NOT NULL, polroles int4[] NOT NULL, polqual text, polwithcheck text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_policy_polrelid_polname_index ON pg_policy(polrelid, polname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "char", "bool", "_oid", "pg_node_tree", "pg_node_tree"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgPolicy as CatalogTable>::OID), oid_column: 0 });
@@ -20847,13 +20847,13 @@ pub const PG_PROC_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1255,
     create_sql: <PgProc as CatalogTable>::CREATE_SQL,
     index_sql: <PgProc as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PROC, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgProc as CatalogTable>::OID, row.oid)), 0xd74c15ae),
+    rows: &CatalogRows::new(&PG_PROC, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgProc as CatalogTable>::OID, row.oid)), 0xa7ef14b5),
 };
 
 impl CatalogTable for PgProc {
     const NAME: &'static str = "pg_proc";
     const OID: Oid = 1255;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_proc(oid int4 NOT NULL, proname name NOT NULL, pronamespace int4 NOT NULL, proowner int4 NOT NULL, prolang int4 NOT NULL, procost float4 NOT NULL, prorows float4 NOT NULL, provariadic int4 NOT NULL, prosupport int4 NOT NULL, prokind \"char\" NOT NULL, prosecdef bool NOT NULL, proleakproof bool NOT NULL, proisstrict bool NOT NULL, proretset bool NOT NULL, provolatile \"char\" NOT NULL, proparallel \"char\" NOT NULL, pronargs int2 NOT NULL, pronargdefaults int2 NOT NULL, prorettype int4 NOT NULL, proargtypes oidvector NOT NULL, proallargtypes int4[], proargmodes \"char\"[], proargnames text[], proargdefaults text, protrftypes int4[], prosrc text NOT NULL, probin text, prosqlbody text, proconfig text[], proacl text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_proc(oid int4 PRIMARY KEY, proname name NOT NULL, pronamespace int4 NOT NULL, proowner int4 NOT NULL, prolang int4 NOT NULL, procost float4 NOT NULL, prorows float4 NOT NULL, provariadic int4 NOT NULL, prosupport int4 NOT NULL, prokind \"char\" NOT NULL, prosecdef bool NOT NULL, proleakproof bool NOT NULL, proisstrict bool NOT NULL, proretset bool NOT NULL, provolatile \"char\" NOT NULL, proparallel \"char\" NOT NULL, pronargs int2 NOT NULL, pronargdefaults int2 NOT NULL, prorettype int4 NOT NULL, proargtypes oidvector NOT NULL, proallargtypes int4[], proargmodes \"char\"[], proargnames text[], proargdefaults text, protrftypes int4[], prosrc text NOT NULL, probin text, prosqlbody text, proconfig text[], proacl text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_proc_proname_args_nsp_index ON pg_proc(proname, proargtypes, pronamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid", "float4", "float4", "oid", "regproc", "char", "bool", "bool", "bool", "bool", "char", "char", "int2", "int2", "oid", "oidvector", "_oid", "_char", "_text", "pg_node_tree", "_oid", "text", "text", "pg_node_tree", "_text", "_aclitem"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgProc as CatalogTable>::OID), oid_column: 0 });
@@ -20899,13 +20899,13 @@ pub const PG_PUBLICATION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6104,
     create_sql: <PgPublication as CatalogTable>::CREATE_SQL,
     index_sql: <PgPublication as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PUBLICATION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublication as CatalogTable>::OID, row.oid)), 0xae2d7f56),
+    rows: &CatalogRows::new(&PG_PUBLICATION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublication as CatalogTable>::OID, row.oid)), 0xe1a2cf9d),
 };
 
 impl CatalogTable for PgPublication {
     const NAME: &'static str = "pg_publication";
     const OID: Oid = 6104;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_publication(oid int4 NOT NULL, pubname name NOT NULL, pubowner int4 NOT NULL, puballtables bool NOT NULL, pubinsert bool NOT NULL, pubupdate bool NOT NULL, pubdelete bool NOT NULL, pubtruncate bool NOT NULL, pubviaroot bool NOT NULL, pubgencols \"char\" NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_publication(oid int4 PRIMARY KEY, pubname name NOT NULL, pubowner int4 NOT NULL, puballtables bool NOT NULL, pubinsert bool NOT NULL, pubupdate bool NOT NULL, pubdelete bool NOT NULL, pubtruncate bool NOT NULL, pubviaroot bool NOT NULL, pubgencols \"char\" NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_publication_pubname_index ON pg_publication(pubname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "bool", "bool", "bool", "bool", "bool", "bool", "char"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgPublication as CatalogTable>::OID), oid_column: 0 });
@@ -20946,13 +20946,13 @@ pub const PG_PUBLICATION_NAMESPACE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6237,
     create_sql: <PgPublicationNamespace as CatalogTable>::CREATE_SQL,
     index_sql: <PgPublicationNamespace as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PUBLICATION_NAMESPACE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublicationNamespace as CatalogTable>::OID, row.oid)), 0x45a6b18e),
+    rows: &CatalogRows::new(&PG_PUBLICATION_NAMESPACE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublicationNamespace as CatalogTable>::OID, row.oid)), 0xb09d3299),
 };
 
 impl CatalogTable for PgPublicationNamespace {
     const NAME: &'static str = "pg_publication_namespace";
     const OID: Oid = 6237;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_publication_namespace(oid int4 NOT NULL, pnpubid int4 NOT NULL, pnnspid int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_publication_namespace(oid int4 PRIMARY KEY, pnpubid int4 NOT NULL, pnnspid int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_publication_namespace_pnnspid_pnpubid_index ON pg_publication_namespace(pnnspid, pnpubid)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgPublicationNamespace as CatalogTable>::OID), oid_column: 0 });
@@ -20995,13 +20995,13 @@ pub const PG_PUBLICATION_REL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6106,
     create_sql: <PgPublicationRel as CatalogTable>::CREATE_SQL,
     index_sql: <PgPublicationRel as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PUBLICATION_REL, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublicationRel as CatalogTable>::OID, row.oid)), 0x812c8c54),
+    rows: &CatalogRows::new(&PG_PUBLICATION_REL, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublicationRel as CatalogTable>::OID, row.oid)), 0x567b8a6b),
 };
 
 impl CatalogTable for PgPublicationRel {
     const NAME: &'static str = "pg_publication_rel";
     const OID: Oid = 6106;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_publication_rel(oid int4 NOT NULL, prpubid int4 NOT NULL, prrelid int4 NOT NULL, prqual text, prattrs int2vector) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_publication_rel(oid int4 PRIMARY KEY, prpubid int4 NOT NULL, prrelid int4 NOT NULL, prqual text, prattrs int2vector) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_publication_rel_prrelid_prpubid_index ON pg_publication_rel(prrelid, prpubid)", "CREATE INDEX pg_publication_rel_prpubid_index ON pg_publication_rel(prpubid)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "pg_node_tree", "int2vector"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgPublicationRel as CatalogTable>::OID), oid_column: 0 });
@@ -21148,13 +21148,13 @@ pub const PG_REWRITE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2618,
     create_sql: <PgRewrite as CatalogTable>::CREATE_SQL,
     index_sql: <PgRewrite as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_REWRITE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgRewrite as CatalogTable>::OID, row.oid)), 0xa1229397),
+    rows: &CatalogRows::new(&PG_REWRITE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgRewrite as CatalogTable>::OID, row.oid)), 0x3e00ded8),
 };
 
 impl CatalogTable for PgRewrite {
     const NAME: &'static str = "pg_rewrite";
     const OID: Oid = 2618;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_rewrite(oid int4 NOT NULL, rulename name NOT NULL, ev_class int4 NOT NULL, ev_type \"char\" NOT NULL, ev_enabled \"char\" NOT NULL, is_instead bool NOT NULL, ev_qual text NOT NULL, ev_action text NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_rewrite(oid int4 PRIMARY KEY, rulename name NOT NULL, ev_class int4 NOT NULL, ev_type \"char\" NOT NULL, ev_enabled \"char\" NOT NULL, is_instead bool NOT NULL, ev_qual text NOT NULL, ev_action text NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_rewrite_rel_rulename_index ON pg_rewrite(ev_class, rulename)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "char", "char", "bool", "pg_node_tree", "pg_node_tree"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgRewrite as CatalogTable>::OID), oid_column: 0 });
@@ -21474,13 +21474,13 @@ pub const PG_STATISTIC_EXT_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3381,
     create_sql: <PgStatisticExt as CatalogTable>::CREATE_SQL,
     index_sql: <PgStatisticExt as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_STATISTIC_EXT, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgStatisticExt as CatalogTable>::OID, row.oid)), 0x15f1b595),
+    rows: &CatalogRows::new(&PG_STATISTIC_EXT, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgStatisticExt as CatalogTable>::OID, row.oid)), 0xe27668ca),
 };
 
 impl CatalogTable for PgStatisticExt {
     const NAME: &'static str = "pg_statistic_ext";
     const OID: Oid = 3381;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_statistic_ext(oid int4 NOT NULL, stxrelid int4 NOT NULL, stxname name NOT NULL, stxnamespace int4 NOT NULL, stxowner int4 NOT NULL, stxkeys int2vector NOT NULL, stxstattarget int2, stxkind \"char\"[] NOT NULL, stxexprs text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_statistic_ext(oid int4 PRIMARY KEY, stxrelid int4 NOT NULL, stxname name NOT NULL, stxnamespace int4 NOT NULL, stxowner int4 NOT NULL, stxkeys int2vector NOT NULL, stxstattarget int2, stxkind \"char\"[] NOT NULL, stxexprs text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_statistic_ext_name_index ON pg_statistic_ext(stxname, stxnamespace)", "CREATE INDEX pg_statistic_ext_relid_index ON pg_statistic_ext(stxrelid)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "name", "oid", "oid", "int2vector", "int2", "_char", "pg_node_tree"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgStatisticExt as CatalogTable>::OID), oid_column: 0 });
@@ -21574,13 +21574,13 @@ pub const PG_SUBSCRIPTION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6100,
     create_sql: <PgSubscription as CatalogTable>::CREATE_SQL,
     index_sql: <PgSubscription as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SUBSCRIPTION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgSubscription as CatalogTable>::OID, row.oid)), 0xe2cbfcdd),
+    rows: &CatalogRows::new(&PG_SUBSCRIPTION, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgSubscription as CatalogTable>::OID, row.oid)), 0x1164e94e),
 };
 
 impl CatalogTable for PgSubscription {
     const NAME: &'static str = "pg_subscription";
     const OID: Oid = 6100;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_subscription(oid int4 NOT NULL, subdbid int4 NOT NULL, subskiplsn text NOT NULL, subname name NOT NULL, subowner int4 NOT NULL, subenabled bool NOT NULL, subbinary bool NOT NULL, substream \"char\" NOT NULL, subtwophasestate \"char\" NOT NULL, subdisableonerr bool NOT NULL, subpasswordrequired bool NOT NULL, subrunasowner bool NOT NULL, subfailover bool NOT NULL, subconninfo text NOT NULL, subslotname name, subsynccommit text NOT NULL, subpublications text[] NOT NULL, suborigin text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_subscription(oid int4 PRIMARY KEY, subdbid int4 NOT NULL, subskiplsn text NOT NULL, subname name NOT NULL, subowner int4 NOT NULL, subenabled bool NOT NULL, subbinary bool NOT NULL, substream \"char\" NOT NULL, subtwophasestate \"char\" NOT NULL, subdisableonerr bool NOT NULL, subpasswordrequired bool NOT NULL, subrunasowner bool NOT NULL, subfailover bool NOT NULL, subconninfo text NOT NULL, subslotname name, subsynccommit text NOT NULL, subpublications text[] NOT NULL, suborigin text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_subscription_subname_index ON pg_subscription(subdbid, subname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "pg_lsn", "name", "oid", "bool", "bool", "char", "char", "bool", "bool", "bool", "bool", "text", "name", "text", "_text", "text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgSubscription as CatalogTable>::OID), oid_column: 0 });
@@ -21661,13 +21661,13 @@ pub const PG_TABLESPACE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1213,
     create_sql: <PgTablespace as CatalogTable>::CREATE_SQL,
     index_sql: <PgTablespace as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TABLESPACE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTablespace as CatalogTable>::OID, row.oid)), 0xdcba0918),
+    rows: &CatalogRows::new(&PG_TABLESPACE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTablespace as CatalogTable>::OID, row.oid)), 0x458dfbdf),
 };
 
 impl CatalogTable for PgTablespace {
     const NAME: &'static str = "pg_tablespace";
     const OID: Oid = 1213;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_tablespace(oid int4 NOT NULL, spcname name NOT NULL, spcowner int4 NOT NULL, spcacl text, spcoptions text[]) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_tablespace(oid int4 PRIMARY KEY, spcname name NOT NULL, spcowner int4 NOT NULL, spcacl text, spcoptions text[]) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_tablespace_spcname_index ON pg_tablespace(spcname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "_aclitem", "_text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTablespace as CatalogTable>::OID), oid_column: 0 });
@@ -21708,13 +21708,13 @@ pub const PG_TRANSFORM_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3576,
     create_sql: <PgTransform as CatalogTable>::CREATE_SQL,
     index_sql: <PgTransform as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TRANSFORM, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTransform as CatalogTable>::OID, row.oid)), 0x1e91a843),
+    rows: &CatalogRows::new(&PG_TRANSFORM, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTransform as CatalogTable>::OID, row.oid)), 0x2e249804),
 };
 
 impl CatalogTable for PgTransform {
     const NAME: &'static str = "pg_transform";
     const OID: Oid = 3576;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_transform(oid int4 NOT NULL, trftype int4 NOT NULL, trflang int4 NOT NULL, trffromsql int4 NOT NULL, trftosql int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_transform(oid int4 PRIMARY KEY, trftype int4 NOT NULL, trflang int4 NOT NULL, trffromsql int4 NOT NULL, trftosql int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_transform_type_lang_index ON pg_transform(trftype, trflang)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "regproc", "regproc"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTransform as CatalogTable>::OID), oid_column: 0 });
@@ -21769,13 +21769,13 @@ pub const PG_TRIGGER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2620,
     create_sql: <PgTrigger as CatalogTable>::CREATE_SQL,
     index_sql: <PgTrigger as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TRIGGER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTrigger as CatalogTable>::OID, row.oid)), 0xccdc61ea),
+    rows: &CatalogRows::new(&PG_TRIGGER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTrigger as CatalogTable>::OID, row.oid)), 0xc6506499),
 };
 
 impl CatalogTable for PgTrigger {
     const NAME: &'static str = "pg_trigger";
     const OID: Oid = 2620;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_trigger(oid int4 NOT NULL, tgrelid int4 NOT NULL, tgparentid int4 NOT NULL, tgname name NOT NULL, tgfoid int4 NOT NULL, tgtype int2 NOT NULL, tgenabled \"char\" NOT NULL, tgisinternal bool NOT NULL, tgconstrrelid int4 NOT NULL, tgconstrindid int4 NOT NULL, tgconstraint int4 NOT NULL, tgdeferrable bool NOT NULL, tginitdeferred bool NOT NULL, tgnargs int2 NOT NULL, tgattr int2vector NOT NULL, tgargs bytea NOT NULL, tgqual text, tgoldtable name, tgnewtable name) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_trigger(oid int4 PRIMARY KEY, tgrelid int4 NOT NULL, tgparentid int4 NOT NULL, tgname name NOT NULL, tgfoid int4 NOT NULL, tgtype int2 NOT NULL, tgenabled \"char\" NOT NULL, tgisinternal bool NOT NULL, tgconstrrelid int4 NOT NULL, tgconstrindid int4 NOT NULL, tgconstraint int4 NOT NULL, tgdeferrable bool NOT NULL, tginitdeferred bool NOT NULL, tgnargs int2 NOT NULL, tgattr int2vector NOT NULL, tgargs bytea NOT NULL, tgqual text, tgoldtable name, tgnewtable name) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE INDEX pg_trigger_tgconstraint_index ON pg_trigger(tgconstraint)", "CREATE UNIQUE INDEX pg_trigger_tgrelid_tgname_index ON pg_trigger(tgrelid, tgname)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "name", "oid", "int2", "char", "bool", "oid", "oid", "oid", "bool", "bool", "int2", "int2vector", "bytea", "pg_node_tree", "name", "name"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTrigger as CatalogTable>::OID), oid_column: 0 });
@@ -21846,13 +21846,13 @@ pub const PG_TS_CONFIG_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3602,
     create_sql: <PgTsConfig as CatalogTable>::CREATE_SQL,
     index_sql: <PgTsConfig as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_CONFIG, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsConfig as CatalogTable>::OID, row.oid)), 0x4fd707e6),
+    rows: &CatalogRows::new(&PG_TS_CONFIG, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsConfig as CatalogTable>::OID, row.oid)), 0x41220645),
 };
 
 impl CatalogTable for PgTsConfig {
     const NAME: &'static str = "pg_ts_config";
     const OID: Oid = 3602;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_ts_config(oid int4 NOT NULL, cfgname name NOT NULL, cfgnamespace int4 NOT NULL, cfgowner int4 NOT NULL, cfgparser int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_ts_config(oid int4 PRIMARY KEY, cfgname name NOT NULL, cfgnamespace int4 NOT NULL, cfgowner int4 NOT NULL, cfgparser int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_ts_config_cfgname_index ON pg_ts_config(cfgname, cfgnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsConfig as CatalogTable>::OID), oid_column: 0 });
@@ -22532,13 +22532,13 @@ pub const PG_TS_DICT_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3600,
     create_sql: <PgTsDict as CatalogTable>::CREATE_SQL,
     index_sql: <PgTsDict as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_DICT, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsDict as CatalogTable>::OID, row.oid)), 0x7b3b55ad),
+    rows: &CatalogRows::new(&PG_TS_DICT, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsDict as CatalogTable>::OID, row.oid)), 0x2e559ce0),
 };
 
 impl CatalogTable for PgTsDict {
     const NAME: &'static str = "pg_ts_dict";
     const OID: Oid = 3600;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_ts_dict(oid int4 NOT NULL, dictname name NOT NULL, dictnamespace int4 NOT NULL, dictowner int4 NOT NULL, dicttemplate int4 NOT NULL, dictinitoption text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_ts_dict(oid int4 PRIMARY KEY, dictname name NOT NULL, dictnamespace int4 NOT NULL, dictowner int4 NOT NULL, dicttemplate int4 NOT NULL, dictinitoption text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_ts_dict_dictname_index ON pg_ts_dict(dictname, dictnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "oid", "text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsDict as CatalogTable>::OID), oid_column: 0 });
@@ -22583,13 +22583,13 @@ pub const PG_TS_PARSER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3601,
     create_sql: <PgTsParser as CatalogTable>::CREATE_SQL,
     index_sql: <PgTsParser as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_PARSER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsParser as CatalogTable>::OID, row.oid)), 0x3653d12e),
+    rows: &CatalogRows::new(&PG_TS_PARSER, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsParser as CatalogTable>::OID, row.oid)), 0x840d9819),
 };
 
 impl CatalogTable for PgTsParser {
     const NAME: &'static str = "pg_ts_parser";
     const OID: Oid = 3601;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_ts_parser(oid int4 NOT NULL, prsname name NOT NULL, prsnamespace int4 NOT NULL, prsstart int4 NOT NULL, prstoken int4 NOT NULL, prsend int4 NOT NULL, prsheadline int4 NOT NULL, prslextype int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_ts_parser(oid int4 PRIMARY KEY, prsname name NOT NULL, prsnamespace int4 NOT NULL, prsstart int4 NOT NULL, prstoken int4 NOT NULL, prsend int4 NOT NULL, prsheadline int4 NOT NULL, prslextype int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_ts_parser_prsname_index ON pg_ts_parser(prsname, prsnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "regproc", "regproc", "regproc", "regproc", "regproc"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsParser as CatalogTable>::OID), oid_column: 0 });
@@ -22635,13 +22635,13 @@ pub const PG_TS_TEMPLATE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3764,
     create_sql: <PgTsTemplate as CatalogTable>::CREATE_SQL,
     index_sql: <PgTsTemplate as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TS_TEMPLATE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsTemplate as CatalogTable>::OID, row.oid)), 0xfb03bc24),
+    rows: &CatalogRows::new(&PG_TS_TEMPLATE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTsTemplate as CatalogTable>::OID, row.oid)), 0xf4af9cb1),
 };
 
 impl CatalogTable for PgTsTemplate {
     const NAME: &'static str = "pg_ts_template";
     const OID: Oid = 3764;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_ts_template(oid int4 NOT NULL, tmplname name NOT NULL, tmplnamespace int4 NOT NULL, tmplinit int4 NOT NULL, tmpllexize int4 NOT NULL) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_ts_template(oid int4 PRIMARY KEY, tmplname name NOT NULL, tmplnamespace int4 NOT NULL, tmplinit int4 NOT NULL, tmpllexize int4 NOT NULL) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_ts_template_tmplname_index ON pg_ts_template(tmplname, tmplnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "regproc", "regproc"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgTsTemplate as CatalogTable>::OID), oid_column: 0 });
@@ -23330,13 +23330,13 @@ pub const PG_TYPE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1247,
     create_sql: <PgType as CatalogTable>::CREATE_SQL,
     index_sql: <PgType as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TYPE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgType as CatalogTable>::OID, row.oid)), 0x9de41980),
+    rows: &CatalogRows::new(&PG_TYPE, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgType as CatalogTable>::OID, row.oid)), 0x16ed0987),
 };
 
 impl CatalogTable for PgType {
     const NAME: &'static str = "pg_type";
     const OID: Oid = 1247;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_type(oid int4 NOT NULL, typname name NOT NULL, typnamespace int4 NOT NULL, typowner int4 NOT NULL, typlen int2 NOT NULL, typbyval bool NOT NULL, typtype \"char\" NOT NULL, typcategory \"char\" NOT NULL, typispreferred bool NOT NULL, typisdefined bool NOT NULL, typdelim \"char\" NOT NULL, typrelid int4 NOT NULL, typsubscript int4 NOT NULL, typelem int4 NOT NULL, typarray int4 NOT NULL, typinput int4 NOT NULL, typoutput int4 NOT NULL, typreceive int4 NOT NULL, typsend int4 NOT NULL, typmodin int4 NOT NULL, typmodout int4 NOT NULL, typanalyze int4 NOT NULL, typalign \"char\" NOT NULL, typstorage \"char\" NOT NULL, typnotnull bool NOT NULL, typbasetype int4 NOT NULL, typtypmod int4 NOT NULL, typndims int4 NOT NULL, typcollation int4 NOT NULL, typdefaultbin text, typdefault text, typacl text) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_type(oid int4 PRIMARY KEY, typname name NOT NULL, typnamespace int4 NOT NULL, typowner int4 NOT NULL, typlen int2 NOT NULL, typbyval bool NOT NULL, typtype \"char\" NOT NULL, typcategory \"char\" NOT NULL, typispreferred bool NOT NULL, typisdefined bool NOT NULL, typdelim \"char\" NOT NULL, typrelid int4 NOT NULL, typsubscript int4 NOT NULL, typelem int4 NOT NULL, typarray int4 NOT NULL, typinput int4 NOT NULL, typoutput int4 NOT NULL, typreceive int4 NOT NULL, typsend int4 NOT NULL, typmodin int4 NOT NULL, typmodout int4 NOT NULL, typanalyze int4 NOT NULL, typalign \"char\" NOT NULL, typstorage \"char\" NOT NULL, typnotnull bool NOT NULL, typbasetype int4 NOT NULL, typtypmod int4 NOT NULL, typndims int4 NOT NULL, typcollation int4 NOT NULL, typdefaultbin text, typdefault text, typacl text) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_type_typname_nsp_index ON pg_type(typname, typnamespace)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "name", "oid", "oid", "int2", "bool", "char", "char", "bool", "bool", "char", "oid", "regproc", "oid", "oid", "regproc", "regproc", "regproc", "regproc", "regproc", "regproc", "regproc", "char", "char", "bool", "oid", "int4", "int4", "oid", "pg_node_tree", "text", "_aclitem"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgType as CatalogTable>::OID), oid_column: 0 });
@@ -23376,13 +23376,13 @@ pub const PG_USER_MAPPING_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1418,
     create_sql: <PgUserMapping as CatalogTable>::CREATE_SQL,
     index_sql: <PgUserMapping as CatalogTable>::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_USER_MAPPING, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgUserMapping as CatalogTable>::OID, row.oid)), 0xdc15ddcb),
+    rows: &CatalogRows::new(&PG_USER_MAPPING, &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgUserMapping as CatalogTable>::OID, row.oid)), 0xc4ded6a8),
 };
 
 impl CatalogTable for PgUserMapping {
     const NAME: &'static str = "pg_user_mapping";
     const OID: Oid = 1418;
-    const CREATE_SQL: &'static str = "CREATE TABLE pg_user_mapping(oid int4 NOT NULL, umuser int4 NOT NULL, umserver int4 NOT NULL, umoptions text[]) STRICT";
+    const CREATE_SQL: &'static str = "CREATE TABLE pg_user_mapping(oid int4 PRIMARY KEY, umuser int4 NOT NULL, umserver int4 NOT NULL, umoptions text[]) STRICT";
     const INDEX_SQL: &'static [&'static str] = &["CREATE UNIQUE INDEX pg_user_mapping_user_server_index ON pg_user_mapping(umuser, umserver)"];
     const COLUMN_TYPES: &'static [&'static str] = &["oid", "oid", "oid", "_text"];
     const OBJECT: Option<RowObject> = Some(RowObject { catalog: ObjectCatalog::Fixed(<PgUserMapping as CatalogTable>::OID), oid_column: 0 });
