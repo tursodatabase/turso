@@ -716,28 +716,31 @@ pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -
             end,
         } = e
         {
-            if is_literal_between_bound(start) && is_literal_between_bound(end) {
-                let mut lhs_has_subquery = false;
-                walk_expr(lhs, &mut |expr| {
-                    if matches!(
-                        expr,
-                        Expr::Subquery(_)
-                            | Expr::Exists(_)
-                            | Expr::InSelect { .. }
-                            | Expr::SubqueryResult { .. }
-                    ) {
-                        lhs_has_subquery = true;
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                    Ok(WalkControl::Continue)
-                })?;
-                let lhs_is_nondeterministic = match resolver {
-                    Some(resolver) => expr_is_nondeterministic(lhs, resolver)?,
-                    None => false,
-                };
-                if lhs_has_subquery || lhs_is_nondeterministic {
-                    return Ok(WalkControl::Continue);
+            // A left side that contains a subquery or a nondeterministic
+            // function must not be rewritten into two comparisons: each
+            // comparison would evaluate the left side again, per row.
+            // Keeping the BETWEEN node lets its translation evaluate the
+            // left side once into a register and reuse it for both bounds.
+            let mut lhs_has_subquery = false;
+            walk_expr(lhs, &mut |expr| {
+                if matches!(
+                    expr,
+                    Expr::Subquery(_)
+                        | Expr::Exists(_)
+                        | Expr::InSelect { .. }
+                        | Expr::SubqueryResult { .. }
+                ) {
+                    lhs_has_subquery = true;
+                    return Ok(WalkControl::SkipChildren);
                 }
+                Ok(WalkControl::Continue)
+            })?;
+            let lhs_is_nondeterministic = match resolver {
+                Some(resolver) => expr_is_nondeterministic(lhs, resolver)?,
+                None => false,
+            };
+            if lhs_has_subquery || lhs_is_nondeterministic {
+                return Ok(WalkControl::Continue);
             }
 
             let lhs_expr = std::mem::take(lhs.as_mut());
@@ -778,15 +781,6 @@ pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -
         Ok(WalkControl::Continue)
     })?;
     Ok(())
-}
-
-fn is_literal_between_bound(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) => true,
-        Expr::Unary(_, inner) => is_literal_between_bound(inner),
-        Expr::Parenthesized(exprs) if exprs.len() == 1 => is_literal_between_bound(&exprs[0]),
-        _ => false,
-    }
 }
 
 /**
