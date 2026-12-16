@@ -694,7 +694,7 @@ fn translate_statement<'a>(
             ));
         }
     }
-    let types = turso_core::dialect::StatementTypes {
+    let mut types = turso_core::dialect::StatementTypes {
         parameters: parameters.to_vec(),
         results: vec![],
     };
@@ -799,6 +799,15 @@ fn translate_statement<'a>(
             reject_drop_of_other_relation_kind(&pg_conn.conn, tbl_name, "table")?;
         }
         _ => {}
+    }
+    if matches!(translated.cmd, ast::Cmd::ExplainQueryPlan { .. }) {
+        // EXPLAIN returns the plan columns from core, independent of the query targets.
+        types.results = [23, 23, 23, 25]
+            .map(|oid| ast::DialectType {
+                id: ast::TypeId(oid),
+                modifier: ast::TypeMod::NONE,
+            })
+            .to_vec();
     }
     Ok(Translation::Translated(Box::new(TranslatedStatement {
         query: turso_pg_parser::is_query(&parse_result),
@@ -2543,7 +2552,7 @@ fn try_prepare_special(
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
         FrontendStmt::SetTransaction => prepare_set_transaction(pg_conn, parse_result)?,
         FrontendStmt::Show(show_stmt) => {
-            crate::Statement::new(handle_pg_show(pg_conn, &show_stmt)?)
+            crate::Statement::new(handle_pg_show(pg_conn, &show_stmt)?).with_text_results()
         }
         FrontendStmt::CopyTo(copy) => {
             result_kind = StatementResultKind::CopyOut;

@@ -976,6 +976,23 @@ fn offset_determines_parameter_types_before_limit() {
 }
 
 #[test]
+fn show_describes_its_setting_as_text() {
+    let stmt = connect().prepare("SHOW application_name").unwrap();
+    assert_eq!(stmt.num_columns(), 1);
+    assert_eq!(stmt.result_type(0).unwrap().id.0, 25);
+}
+
+#[test]
+fn explain_describes_the_plan_instead_of_the_query_targets() {
+    let stmt = connect().prepare("EXPLAIN SELECT n FROM t").unwrap();
+    assert_eq!(stmt.num_columns(), 4);
+    let types = (0..4)
+        .map(|i| stmt.result_type(i).unwrap().id.0)
+        .collect::<Vec<_>>();
+    assert_eq!(types, [23, 23, 23, 25]);
+}
+
+#[test]
 fn table_function_subqueries_keep_their_plan() {
     let conn = connect();
     let mut stmt = conn

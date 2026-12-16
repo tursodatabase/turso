@@ -185,6 +185,13 @@ impl Statement {
         self
     }
 
+    /// SHOW outputs one text field for each setting.
+    pub(crate) fn with_text_results(mut self) -> Self {
+        self.types.results =
+            vec![crate::typing_hook::declared_type("text").unwrap(); self.num_columns()];
+        self
+    }
+
     /// The analyzed type of a result column.
     pub fn result_type(&self, index: usize) -> Option<turso_core::ast::DialectType> {
         self.types.results.get(index).copied()
