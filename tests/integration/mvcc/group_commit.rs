@@ -584,6 +584,16 @@ fn dropped_waiter_after_log_tx_still_commits() {
         step_until_yield_or_done(&mut commit_b),
         StepResult::Yield
     ));
+    // A reader that starts after both preparing writers' end timestamps
+    // speculatively reads the waiter's row and depends on the waiter.
+    let speculative = db.connect();
+    speculative.execute("BEGIN DEFERRED").unwrap();
+    assert_eq!(
+        get_rows(&speculative, "SELECT pk FROM t ORDER BY pk"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)],]
+    );
+    let speculative_tx = speculative.get_mv_tx().expect("read transaction").0;
+    assert!(store.tx_snapshot(speculative_tx).unwrap().commit_dep_count >= 1);
     assert!(matches!(commit_a.step().unwrap(), StepResult::IO));
     assert!(matches!(commit_b.step().unwrap(), StepResult::IO));
     assert_eq!(
@@ -619,9 +629,26 @@ fn dropped_waiter_after_log_tx_still_commits() {
         vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]],
         "waiter dropped after log_tx must still commit"
     );
-    assert!(
-        waiter_changes.try_recv().is_some(),
-        "the leader must publish the waiter's committed row"
+    assert_eq!(
+        store
+            .tx_snapshot(speculative_tx)
+            .expect("speculative reader remains active")
+            .commit_dep_count,
+        0,
+        "the abandoned waiter's commit must release its dependents"
+    );
+    speculative.execute("ROLLBACK").unwrap();
+    drop(speculative);
+    assert_eq!(
+        waiter_changes.try_recv(),
+        Some(turso_core::ChangeBatch::Tables(
+            [(
+                turso_core::TableId::new(None, "t"),
+                turso_core::ChangedKeys::Keys([vec![Value::from_i64(2)]].into())
+            )]
+            .into()
+        )),
+        "the leader must publish the waiter's exact committed batch"
     );
     assert_eq!(waiter_changes.try_recv(), None);
     let result = ddl.execute("CREATE INDEX idx_v ON t(v)");
@@ -650,6 +677,74 @@ fn step_until_done(stmt: &mut Statement) {
         }
     }
     panic!("statement never finished")
+}
+
+#[test]
+fn group_commit_retry_keeps_the_exact_owner_batch() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let setup = db.connect();
+    setup
+        .execute("CREATE TABLE t (pk INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    setup.execute("PRAGMA mvcc_group_commit = yes").unwrap();
+    setup.close().unwrap();
+
+    let owner = db.connect();
+    let leader = db.connect();
+    let changes = db
+        .get_db()
+        .subscribe_changes(turso_core::ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(1)],
+        })
+        .unwrap();
+    owner.execute("BEGIN CONCURRENT").unwrap();
+    leader.execute("BEGIN CONCURRENT").unwrap();
+    owner.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    leader.execute("INSERT INTO t VALUES (2, 1)").unwrap();
+
+    let store = db.get_mvcc_store();
+    assert!(store.lock_commits_for_testing());
+    let mut commit_owner = owner.prepare("COMMIT").unwrap();
+    let mut commit_leader = leader.prepare("COMMIT").unwrap();
+    assert!(matches!(commit_owner.step().unwrap(), StepResult::IO));
+    assert!(matches!(commit_leader.step().unwrap(), StepResult::IO));
+    assert_eq!(store.waiting_commit_count_for_testing(), 2);
+
+    leader.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::LogicalLogWriteIssued.point(),
+    ])));
+    store.unlock_commits_for_testing();
+    assert!(
+        matches!(
+            step_until_yield_or_done(&mut commit_leader),
+            StepResult::Yield
+        ),
+        "the leader must pause after issuing the owner's log write"
+    );
+    // The leader is abandoned after issuing the write. The owner's ticket
+    // retries and rebuilds its log record.
+    drop(commit_leader);
+    leader.set_yield_injector(None);
+    step_until_done(&mut commit_owner);
+
+    assert_eq!(
+        changes.try_recv(),
+        Some(turso_core::ChangeBatch::Tables(
+            [(
+                turso_core::TableId::new(None, "t"),
+                turso_core::ChangedKeys::Keys([vec![Value::from_i64(1)]].into())
+            )]
+            .into()
+        )),
+        "rebuilding the log record must keep the prepared owner batch"
+    );
+    assert_eq!(changes.try_recv(), None);
+    let reader = db.connect();
+    assert_eq!(
+        get_rows(&reader, "SELECT pk FROM t"),
+        vec![vec![Value::from_i64(1)]]
+    );
 }
 
 /// The leader's `log_tx` for another transaction fails after that transaction

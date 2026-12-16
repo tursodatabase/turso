@@ -1336,6 +1336,9 @@ struct VacuumInPlaceCleanupState {
     source_tx_open: bool,
     /// WAL VACUUM lock is held exclusively.
     vacuum_lock_held: bool,
+    /// Refresh computed when the published WAL frames became durable. It is
+    /// published only after VACUUM finishes or abandons all cleanup.
+    commit_notification: Option<crate::subscription::CommitNotification>,
 }
 
 /// Phases for the in-place VACUUM state machine.
@@ -2329,12 +2332,13 @@ fn vacuum_in_place_step(
                 connection.set_tx_state(crate::connection::TransactionState::None);
 
                 // VACUUM rewrites every page and can assign new hidden rowids
-                // when SQL cannot name the old ones. Publish one full refresh
-                // after the durable commit and connection cleanup.
+                // when SQL cannot name the old ones. Stage one full refresh
+                // at the durable commit; publish it after checkpoint,
+                // metadata install and lock cleanup finish.
                 connection
                     .pending_changes
                     .discard(crate::subscription::TransactionId::Wal);
-                connection.publish_wal_commit(true);
+                cleanup_state.commit_notification = connection.take_wal_commit(true);
 
                 // Invalidate page cache and schema cookie so fresh reads see
                 // the newly committed WAL frames.
@@ -2410,6 +2414,9 @@ fn vacuum_in_place_step(
                     .expect("VACUUM metadata install requires captured committed image");
                 install_committed_vacuum_image(connection, db, &committed_image);
                 drop(cleanup_state.mvcc_guard.take());
+                if let Some(notification) = cleanup_state.commit_notification.take() {
+                    notification.publish();
+                }
 
                 *phase = VacuumInPlacePhase::Done;
                 return Ok(IOResult::Done(()));
@@ -2475,6 +2482,9 @@ fn vacuum_in_place_cleanup(
         }
         drop(cleanup_state.mvcc_guard.take());
         drop(temp_db);
+        if let Some(notification) = cleanup_state.commit_notification.take() {
+            notification.publish();
+        }
         return Ok(());
     }
 

@@ -11,7 +11,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::numeric::Numeric;
 use crate::schema::{BTreeTable, Column, Schema};
-use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Arc, Weak};
 use crate::translate::collate::CollationSeq;
 use crate::types::{ImmutableRecord, ValueRef};
@@ -254,6 +254,10 @@ struct Inbox {
 struct Listener {
     id: u64,
     filter: ChangeFilter,
+    // A schema change can change the affinity or collation of a row key. Once
+    // it does, deliver a full refresh for writes to this table instead of
+    // matching with an obsolete normalized key.
+    stale_row_filter: AtomicBool,
     inbox: Mutex<Inbox>,
     ready: Condvar,
 }
@@ -350,12 +354,30 @@ impl Drop for ChangeSubscription {
 #[derive(Default)]
 pub(crate) struct ChangeRegistry {
     active: AtomicBool,
+    schema_generation: AtomicU64,
     state: Mutex<RegistryState>,
 }
 
 impl ChangeRegistry {
     pub(crate) fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn schema_generation(&self) -> u64 {
+        self.schema_generation.load(Ordering::Acquire)
+    }
+
+    /// Marks every row filter conservative after the shared schema changes.
+    /// The generation bump makes a concurrent registration retry against the
+    /// new schema instead of inserting a filter validated against the old one.
+    pub(crate) fn schema_changed(&self) {
+        let state = self.state.lock();
+        self.schema_generation.fetch_add(1, Ordering::AcqRel);
+        for listener in state.buckets.values().flatten() {
+            if matches!(listener.filter, ChangeFilter::Row { .. }) {
+                listener.stale_row_filter.store(true, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -375,6 +397,10 @@ impl ChangeFilter {
             Self::Table { table } | Self::Row { table, .. } => Some(table.clone()),
         }
     }
+}
+
+fn is_subscribable_table(table: &BTreeTable) -> bool {
+    table.root_page != 1 && !crate::schema::is_system_table(table.name.as_str())
 }
 
 fn resolve_table(schema: &Schema, requested: &TableId) -> Result<(TableId, Arc<BTreeTable>)> {
@@ -404,22 +430,35 @@ fn resolve_table(schema: &Schema, requested: &TableId) -> Result<(TableId, Arc<B
                 "subscriptions need a B-tree table, but {requested_namespace}.{name} is a virtual table"
             )));
         };
+        if !is_subscribable_table(&btree) {
+            return Err(LimboError::InvalidArgument(format!(
+                "table {requested_namespace}.{name} is internal and is not part of the subscription feed"
+            )));
+        }
         let id = TableId::new(schema.namespace_name(namespace), btree.name.as_str());
         return Ok((id, btree));
     }
 
     let mut matches = Vec::new();
     let mut has_virtual = false;
+    let mut has_internal = false;
     for namespace in schema.namespace_ids() {
         if let Some(table) = schema.get_table(namespace, name) {
             if let Some(btree) = table.btree() {
-                matches.push((namespace, btree));
+                if is_subscribable_table(&btree) {
+                    matches.push((namespace, btree));
+                } else {
+                    has_internal = true;
+                }
             } else {
                 has_virtual = true;
             }
         }
     }
     match matches.len() {
+        0 if has_internal => Err(LimboError::InvalidArgument(format!(
+            "table {name} is internal and is not part of the subscription feed"
+        ))),
         0 if has_virtual => Err(LimboError::InvalidArgument(format!(
             "subscriptions need a B-tree table, but {name} is a virtual table"
         ))),
@@ -533,17 +572,15 @@ fn key_collation(table: &BTreeTable, column_name: &str, column: &Column) -> Coll
 }
 
 impl ChangeFilter {
-    fn normalize(self, db: &Database) -> Result<Self> {
+    fn normalize(self, schema: &Schema) -> Result<Self> {
         match self {
             Self::All => Ok(Self::All),
             Self::Table { table } => {
-                let schema = db.schema.lock().clone();
-                let (table, _) = resolve_table(&schema, &table)?;
+                let (table, _) = resolve_table(schema, &table)?;
                 Ok(Self::Table { table })
             }
             Self::Row { table, primary_key } => {
-                let schema = db.schema.lock().clone();
-                let (table_id, table_def) = resolve_table(&schema, &table)?;
+                let (table_id, table_def) = resolve_table(schema, &table)?;
                 let primary_key = normalize_primary_key(&table_def, primary_key)?;
                 Ok(Self::Row {
                     table: table_id,
@@ -599,28 +636,41 @@ impl Database {
     /// }
     /// ```
     pub fn subscribe_changes(&self, filter: ChangeFilter) -> Result<ChangeSubscription> {
-        let filter = filter.normalize(self)?;
-        let mut state = self.subscriptions.state.lock();
-        state.generation = state
-            .generation
-            .checked_add(1)
-            .expect("subscription ID exhausted");
-        let listener = Arc::new(Listener {
-            id: state.generation,
-            filter,
-            inbox: Mutex::default(),
-            ready: Condvar::new(),
-        });
-        state
-            .buckets
-            .entry(listener.filter.bucket())
-            .or_default()
-            .push(listener.clone());
-        self.subscriptions.active.store(true, Ordering::Release);
-        Ok(ChangeSubscription {
-            listener,
-            registry: Arc::downgrade(&self.subscriptions),
-        })
+        loop {
+            let schema_generation = self.subscriptions.schema_generation();
+            let schema = self.schema.lock().clone();
+            let normalized = filter.clone().normalize(&schema);
+            if normalized.is_err() && self.subscriptions.schema_generation() != schema_generation {
+                continue;
+            }
+            let filter = normalized?;
+            let mut state = self.subscriptions.state.lock();
+            if self.subscriptions.schema_generation() != schema_generation {
+                drop(state);
+                continue;
+            }
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .expect("subscription ID exhausted");
+            let listener = Arc::new(Listener {
+                id: state.generation,
+                filter,
+                stale_row_filter: AtomicBool::new(false),
+                inbox: Mutex::default(),
+                ready: Condvar::new(),
+            });
+            state
+                .buckets
+                .entry(listener.filter.bucket())
+                .or_default()
+                .push(listener.clone());
+            self.subscriptions.active.store(true, Ordering::Release);
+            return Ok(ChangeSubscription {
+                listener,
+                registry: Arc::downgrade(&self.subscriptions),
+            });
+        }
     }
 }
 
@@ -699,7 +749,9 @@ impl ChangeRegistry {
 
 impl Listener {
     fn deliver(&self, batch: &Arc<ChangeBatch>, wakers: &mut Vec<Waker>) {
-        if matches!(batch.as_ref(), ChangeBatch::Refresh) {
+        if matches!(batch.as_ref(), ChangeBatch::Refresh)
+            || self.stale_row_filter.load(Ordering::Acquire)
+        {
             self.enqueue(Delivery::Refresh, wakers);
         } else if matches!(self.filter, ChangeFilter::All)
             || batch.table_for_filter(&self.filter).is_some()
@@ -738,7 +790,7 @@ impl Drop for ChangeRegistry {
 
 impl crate::Connection {
     pub(crate) fn subscription_route(&self, table: &BTreeTable) -> Capture {
-        if table.root_page == 1 || crate::schema::is_system_table(table.name.as_str()) {
+        if !is_subscribable_table(table) {
             return Capture::AccountedSilent;
         }
         self.db.subscriptions.route(|| {
@@ -751,8 +803,10 @@ impl crate::Connection {
     }
 
     pub(crate) fn subscription_route_by_root(&self, root_page: i64) -> Option<Capture> {
-        let schema = self.schema.read();
-        let table = schema.btree_table_by_root_page(root_page)?;
+        let table = {
+            let schema = self.schema.read();
+            schema.btree_table_by_root_page(root_page)?
+        };
         Some(self.subscription_route(&table))
     }
 

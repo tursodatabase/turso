@@ -1667,6 +1667,7 @@ impl Statement {
     }
 
     fn cleanup_orphaned_seq_inner_tx(&mut self) {
+        self.state.sequence_outer_savepoint_rolled_back = None;
         let Some(pending) = self.state.sequence_inner_tx_pending.take() else {
             return;
         };

@@ -3878,9 +3878,15 @@ impl Database {
 
     #[inline]
     pub(crate) fn with_schema_mut<T>(&self, f: impl FnOnce(&mut Schema) -> Result<T>) -> Result<T> {
-        let mut schema_ref = self.schema.lock();
-        let schema = Schema::try_make_mut(&mut schema_ref)?;
-        f(schema)
+        let result = {
+            let mut schema_ref = self.schema.lock();
+            let schema = Schema::try_make_mut(&mut schema_ref)?;
+            f(schema)
+        };
+        if result.is_ok() {
+            self.subscriptions.schema_changed();
+        }
+        result
     }
 
     /// An empty schema for this database, which shares the ranks of its enum
@@ -3895,6 +3901,7 @@ impl Database {
 
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
         *self.schema.lock() = schema;
+        self.subscriptions.schema_changed();
     }
 
     /// Replaces the shared schema with `schema` if it is still `expected`, the schema that was
@@ -3905,12 +3912,19 @@ impl Database {
         expected: &Arc<Schema>,
         schema: Arc<Schema>,
     ) -> bool {
-        let mut current = self.schema.lock();
-        if !Arc::ptr_eq(&current, expected) {
-            return false;
+        let replaced = {
+            let mut current = self.schema.lock();
+            if !Arc::ptr_eq(&current, expected) {
+                false
+            } else {
+                *current = schema;
+                true
+            }
+        };
+        if replaced {
+            self.subscriptions.schema_changed();
         }
-        *current = schema;
-        true
+        replaced
     }
 
     /// Register an `InternalVirtualTable` into this database's catalog. The
@@ -3959,20 +3973,27 @@ impl Database {
     }
 
     pub(crate) fn update_schema_if_newer(&self, another: Arc<Schema>) {
-        let mut schema = self.schema.lock();
-        if schema.schema_version < another.schema_version {
-            tracing::debug!(
-                "DB schema is outdated: {} < {}",
-                schema.schema_version,
-                another.schema_version
-            );
-            *schema = another;
-        } else {
-            tracing::debug!(
-                "DB schema is up to date: {} >= {}",
-                schema.schema_version,
-                another.schema_version
-            );
+        let updated = {
+            let mut schema = self.schema.lock();
+            if schema.schema_version < another.schema_version {
+                tracing::debug!(
+                    "DB schema is outdated: {} < {}",
+                    schema.schema_version,
+                    another.schema_version
+                );
+                *schema = another;
+                true
+            } else {
+                tracing::debug!(
+                    "DB schema is up to date: {} >= {}",
+                    schema.schema_version,
+                    another.schema_version
+                );
+                false
+            }
+        };
+        if updated {
+            self.subscriptions.schema_changed();
         }
     }
 

@@ -12229,8 +12229,9 @@ fn subscription_table<'a>(
     id: usize,
 ) -> Option<&'a crate::schema::BTreeTable> {
     let db = state.cursor_databases[id];
-    if state.subscription_cursor != Some((id, db)) {
-        state.subscription_cursor = Some((id, db));
+    let transaction = crate::subscription::TransactionId::of(connection);
+    if state.subscription_cursor != Some((id, db, transaction)) {
+        state.subscription_cursor = Some((id, db, transaction));
         state.subscription_capture = match &program.cursor_ref[id].1 {
             CursorType::BTreeTable(table)
                 if db == Some(MAIN_DB_ID)
@@ -15044,6 +15045,7 @@ pub fn op_sequence_begin_inner_tx(
         inner_tx_id,
         saved_outer: outer_tx,
     });
+    state.sequence_outer_savepoint_rolled_back = None;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

@@ -711,6 +711,62 @@ fn nextval_statement_waits_for_the_outer_commit() {
     assert_eq!(sub.try_recv(), Some(batch("t", [vec![Value::from_i64(1)]])));
 }
 
+#[test]
+fn repeated_nextval_on_one_cursor_stays_silent() {
+    let db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE SEQUENCE s").unwrap();
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    let mut nextvals = conn
+        .prepare("SELECT nextval('s') FROM (VALUES(1),(2))")
+        .unwrap();
+    assert!(nextvals
+        .run_one_step_blocking(|| Ok(()), || Ok(()))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        sub.try_recv(),
+        None,
+        "each inner transaction must account for its internal write"
+    );
+    nextvals.run_ignore_rows().unwrap();
+    assert_eq!(sub.try_recv(), None);
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(sub.try_recv(), None);
+}
+
+#[turso_macros::test]
+fn row_filter_becomes_conservative_after_a_schema_change(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(k TEXT PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES(5, 0)").unwrap();
+    let sub = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(5)],
+        })
+        .unwrap();
+    conn.execute("UPDATE t SET v=1 WHERE k='5'").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        Some(batch("t", [vec![Value::build_text("5")]]))
+    );
+    conn.execute("DROP TABLE t").unwrap();
+    conn.execute("CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    while sub.try_recv().is_some() {}
+    conn.execute("INSERT INTO t VALUES(5, 1)").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        Some(ChangeBatch::Refresh),
+        "a row filter with a stale normalized key must receive Refresh"
+    );
+    assert_eq!(sub.try_recv(), None);
+}
+
 #[turso_macros::test(mvcc)]
 fn empty_log_commit_publishes_recorded_keys(db: TempDatabase) {
     let conn = db.connect_limbo();
@@ -736,11 +792,20 @@ fn subscription_filters_validate_tables_and_keys(db: TempDatabase) {
     conn.execute("CREATE TABLE nopk(v INTEGER)").unwrap();
     conn.execute("CREATE TABLE pair(a INTEGER, b INTEGER, PRIMARY KEY(a,b))")
         .unwrap();
+    conn.execute("CREATE TABLE ai(id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        .unwrap();
+    conn.execute("INSERT INTO ai DEFAULT VALUES").unwrap();
 
     assert!(db
         .db
         .subscribe_changes(ChangeFilter::Table {
             table: "missing".into()
+        })
+        .is_err());
+    assert!(db
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: "sqlite_sequence".into()
         })
         .is_err());
     assert!(db
@@ -844,6 +909,87 @@ fn text_affinity_row_filter_matches_numeric_lookup(db: TempDatabase) {
         nc.try_recv(),
         Some(batch("t", [vec![Value::build_text("5")]]))
     );
+}
+
+#[cfg(feature = "io_memory_yield")]
+#[test]
+fn vacuum_publishes_refresh_after_cleanup() {
+    use std::sync::Arc;
+    use turso_core::{
+        ConnectOpts, Database, DatabaseOpts, MemoryYieldIO, OpenFlags, SessionRole, StepResult, IO,
+    };
+
+    let setup = |io: &Arc<MemoryYieldIO>| {
+        let db = Database::open_file_with_flags(
+            io.clone(),
+            &format!("vacuum-refresh-{}.db", rand::random::<u64>()),
+            OpenFlags::Create,
+            DatabaseOpts::new().with_vacuum(true),
+            None,
+            Arc::new(turso_sqlite::SqliteDialect),
+        )
+        .unwrap();
+        let writer = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        writer
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES (1)").unwrap();
+        let sub = db.subscribe_changes(ChangeFilter::All).unwrap();
+        (db, writer, sub)
+    };
+
+    let io = Arc::new(MemoryYieldIO::new());
+    let (_db, writer, sub) = setup(&io);
+    let mut vacuum = writer.prepare("VACUUM").unwrap();
+    let mut saw_post_commit_yield = false;
+    loop {
+        match vacuum.step().unwrap() {
+            StepResult::IO | StepResult::Yield => {
+                if writer.get_auto_commit() {
+                    saw_post_commit_yield = true;
+                    assert_eq!(
+                        sub.try_recv(),
+                        None,
+                        "VACUUM must stage its refresh until cleanup completes"
+                    );
+                }
+                io.step().unwrap();
+            }
+            StepResult::Row => {}
+            StepResult::Done => break,
+            other => panic!("unexpected VACUUM step: {other:?}"),
+        }
+    }
+    assert!(saw_post_commit_yield);
+    assert_eq!(sub.try_recv(), Some(ChangeBatch::Refresh));
+    assert_eq!(sub.try_recv(), None);
+
+    let io = Arc::new(MemoryYieldIO::new());
+    let (_db, writer, sub) = setup(&io);
+    let mut vacuum = writer.prepare("VACUUM").unwrap();
+    loop {
+        match vacuum.step().unwrap() {
+            StepResult::IO | StepResult::Yield => {
+                if writer.get_auto_commit() {
+                    break;
+                }
+                io.step().unwrap();
+            }
+            StepResult::Row => {}
+            StepResult::Done => panic!("VACUUM ended before the post-commit yield"),
+            other => panic!("unexpected VACUUM step: {other:?}"),
+        }
+    }
+    assert_eq!(sub.try_recv(), None);
+    drop(vacuum);
+    assert_eq!(
+        sub.try_recv(),
+        Some(ChangeBatch::Refresh),
+        "an abandoned VACUUM must publish its staged refresh after cleanup"
+    );
+    assert_eq!(sub.try_recv(), None);
 }
 
 #[turso_macros::test(mvcc)]

@@ -12178,6 +12178,10 @@ fn test_multi_row_autoincrement_insert_atomic_on_sequence_exhaustion() {
         )
         .unwrap();
     setup.close().unwrap();
+    let sub = db
+        .get_db()
+        .subscribe_changes(turso_core::ChangeFilter::All)
+        .unwrap();
 
     let conn = db.connect();
     conn.execute("BEGIN CONCURRENT").unwrap();
@@ -12188,7 +12192,17 @@ fn test_multi_row_autoincrement_insert_atomic_on_sequence_exhaustion() {
         matches!(insert, Err(LimboError::DatabaseFull)),
         "expected DatabaseFull on the second nextval, got {insert:?}"
     );
+    assert_eq!(
+        sub.try_recv(),
+        None,
+        "a rolled-back statement must not publish"
+    );
     conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        None,
+        "the outer commit must not publish the rolled-back row"
+    );
 
     let rows = get_rows(&conn, "SELECT x, y FROM autoinc");
     assert!(

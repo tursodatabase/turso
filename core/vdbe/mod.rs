@@ -1212,6 +1212,11 @@ pub struct ProgramState {
     /// pollute the connection's mv_tx slot, breaking subsequent
     /// commits with phantom dependencies.
     pub sequence_inner_tx_pending: Option<SequenceInnerTxState>,
+    /// The result of aborting a sequence inner transaction after rolling back
+    /// the outer statement savepoint explicitly. `end_statement` uses this
+    /// result instead of rolling back the inner transaction, which has no
+    /// statement savepoint.
+    pub(crate) sequence_outer_savepoint_rolled_back: Option<(usize, bool)>,
     /// Consecutive conflict-retry count for the in-progress sequence
     /// inner-tx wrap. Incremented on each `WriteWriteConflict` /
     /// `BusySnapshot` from `SequenceCommitInnerTx`; reset on the next
@@ -1301,7 +1306,7 @@ pub struct ProgramState {
     uses_subjournal: bool,
     /// Whether this statement is an active write inside an explicit transaction.
     pub(crate) is_active_write: bool,
-    subscription_cursor: Option<(usize, Option<usize>)>,
+    subscription_cursor: Option<(usize, Option<usize>, crate::subscription::TransactionId)>,
     subscription_capture: crate::subscription::Capture,
     /// Whether this statement has passed a `Transaction` instruction and is
     /// counted in `Connection::n_active_read_statements`.
@@ -1406,6 +1411,7 @@ impl ProgramState {
             commit_state: CommitState::Ready,
             sequence_inner_commit: None,
             sequence_inner_tx_pending: None,
+            sequence_outer_savepoint_rolled_back: None,
             sequence_inner_retry_count: 0,
             current_time: None,
             statement_times: None,
@@ -1640,6 +1646,7 @@ impl ProgramState {
         // `op_sequence_commit_inner_tx`) so dropping the state machine
         // here only releases its references.
         self.sequence_inner_commit = None;
+        self.sequence_outer_savepoint_rolled_back = None;
         self.op_vacuum_state = VacuumOpState::None;
         self.view_delta_state = ViewDeltaApplyState::NotStarted;
         self.populate_matviews_state = None;
@@ -2104,16 +2111,50 @@ impl ProgramState {
                 }
             }
             EndStatement::RollbackSavepoint => {
+                let sequence_target = self.sequence_inner_tx_pending.as_ref().and_then(|pending| {
+                    pending
+                        .saved_outer
+                        .map(|(outer_tx_id, _)| (pending.db, outer_tx_id))
+                });
+                let sequence_explicit = self.sequence_outer_savepoint_rolled_back.take();
+                let sequence_db = sequence_target
+                    .map(|(db, _)| db)
+                    .or(sequence_explicit.map(|(db, _)| db));
+                let mut sequence_error = None;
+                let sequence_rolled_back = if let Some((_, rolled_back)) = sequence_explicit {
+                    Some(rolled_back)
+                } else if let Some((db, outer_tx_id)) = sequence_target {
+                    match connection.mv_store_for_db(db) {
+                        Some(store) => match store.rollback_first_savepoint(outer_tx_id) {
+                            Ok(rolled_back) => Some(rolled_back),
+                            Err(err) => {
+                                sequence_error = Some(err);
+                                Some(false)
+                            }
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if sequence_db == Some(crate::MAIN_DB_ID) {
+                    main_rolled_back = sequence_rolled_back.unwrap_or(false);
+                }
                 // Rollback pager/MVCC savepoint if one was opened.
                 let pager_err = if let Some(mv_store) = connection.mv_store().as_ref() {
                     let mut err = None;
                     if let Some(tx_id) = connection.get_mv_tx_id() {
-                        match mv_store.rollback_first_savepoint(tx_id) {
-                            Ok(rolled_back) => main_rolled_back = rolled_back,
-                            Err(e) => err = Some(e),
+                        if sequence_db != Some(crate::MAIN_DB_ID) {
+                            match mv_store.rollback_first_savepoint(tx_id) {
+                                Ok(rolled_back) => main_rolled_back = rolled_back,
+                                Err(e) => err = Some(e),
+                            }
                         }
                     }
                     connection.for_each_attached_mv_tx(|db_id, tx_id| {
+                        if sequence_db == Some(db_id) {
+                            return;
+                        }
                         if let Some(attached_mv) = connection.mv_store_for_db(db_id) {
                             if let Err(e) = attached_mv.rollback_first_savepoint(tx_id) {
                                 if err.is_none() {
@@ -2156,6 +2197,7 @@ impl ProgramState {
                 } else {
                     None
                 };
+                let pager_err = pager_err.or(sequence_error);
 
                 // Always restore FK violation counters on statement rollback,
                 // regardless of whether a pager savepoint was opened.
@@ -4200,17 +4242,26 @@ impl Program {
         // (called from `Statement::step` after this abort returns)
         // perform the inner-tx rollback + mv_tx restoration.
         if err.is_some() && !pager.is_checkpointing() {
-            if let Some(pending) = state.sequence_inner_tx_pending.as_ref() {
-                if let Some((outer_tx_id, _)) = pending.saved_outer {
-                    if let Some(mv_store) = connection.mv_store_for_db(pending.db) {
-                        if let Err(e) = mv_store.rollback_first_savepoint(outer_tx_id) {
-                            tracing::error!(
-                                "Failed to rollback outer-tx savepoint after sequence \
-                                 inner-tx aborted: {e}"
-                            );
-                        }
+            let sequence_outer = state
+                .sequence_inner_tx_pending
+                .as_ref()
+                .and_then(|pending| {
+                    pending
+                        .saved_outer
+                        .map(|(outer_tx_id, _)| (pending.db, outer_tx_id))
+                });
+            if let Some((db, outer_tx_id)) = sequence_outer {
+                let mut rolled_back = false;
+                if let Some(mv_store) = connection.mv_store_for_db(db) {
+                    match mv_store.rollback_first_savepoint(outer_tx_id) {
+                        Ok(result) => rolled_back = result,
+                        Err(e) => tracing::error!(
+                            "Failed to rollback outer-tx savepoint after sequence \
+                             inner-tx aborted: {e}"
+                        ),
                     }
                 }
+                state.sequence_outer_savepoint_rolled_back = Some((db, rolled_back));
             }
         }
         // Errors from nested statements are handled by the parent statement.
@@ -4519,6 +4570,7 @@ impl Program {
             return Ok(());
         };
         let db = pending.db;
+        state.sequence_outer_savepoint_rolled_back = None;
         let (outer_tx_id, _) = pending.saved_outer.take().ok_or_else(|| {
             LimboError::InternalError(
                 "sequence conflict rollback had pending inner transaction without saved outer \

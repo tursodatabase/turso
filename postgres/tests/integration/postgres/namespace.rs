@@ -754,6 +754,7 @@ fn pg_namespace_stores_the_schemas_and_their_oids(db: TempDatabase) {
 
 #[turso_macros::test]
 fn subscription_separates_namespaces(db: TempDatabase) {
+    use std::collections::BTreeMap;
     use turso_core::{ChangeBatch, ChangeFilter, ChangedKeys, TableId};
     let conn = db.connect_limbo();
     conn.create_namespace("app").unwrap();
@@ -805,6 +806,10 @@ fn subscription_separates_namespaces(db: TempDatabase) {
             table: TableId::new(Some("public"), "docs"),
         })
         .unwrap();
+    // The two DDL commits above refreshed the database-wide subscriber.
+    assert_eq!(all.try_recv(), Some(ChangeBatch::Refresh));
+    assert_eq!(all.try_recv(), Some(ChangeBatch::Refresh));
+    assert_eq!(all.try_recv(), None);
     conn.execute("BEGIN").unwrap();
     conn.execute("INSERT INTO public.\"Docs\" VALUES(1)")
         .unwrap();
@@ -823,5 +828,14 @@ fn subscription_separates_namespaces(db: TempDatabase) {
             [(TableId::new(Some("public"), "docs"), keys(2))].into()
         ))
     );
-    assert!(all.try_recv().is_some());
+    assert_eq!(upper.try_recv(), None);
+    assert_eq!(lower.try_recv(), None);
+    assert_eq!(
+        all.try_recv(),
+        Some(ChangeBatch::Tables(BTreeMap::from([
+            (TableId::new(Some("public"), "Docs"), keys(1)),
+            (TableId::new(Some("public"), "docs"), keys(2)),
+        ])))
+    );
+    assert_eq!(all.try_recv(), None);
 }
