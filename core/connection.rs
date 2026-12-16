@@ -287,7 +287,7 @@ pub(crate) struct StatementActivity {
 }
 
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
-pub(super) struct WalInsertSession {
+struct WalInsertSession {
     _mode: crate::database::JournalModeReadGuard,
     transaction_generation: u64,
 }
@@ -3088,7 +3088,7 @@ impl Connection {
     /// Identifies the last explicit transaction started on this connection.
     /// Each BEGIN or outermost SAVEPOINT starts a new generation, even if the
     /// host gives consecutive transactions the same start time.
-    pub fn explicit_transaction_generation(&self) -> u64 {
+    fn explicit_transaction_generation(&self) -> u64 {
         self.explicit_transaction_generation.load(Ordering::SeqCst)
     }
 
