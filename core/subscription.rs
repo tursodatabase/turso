@@ -1367,7 +1367,7 @@ mod tests {
             coldef.flags.insert(ColDefFlags::RowIdAlias);
         }
         let column = Column::new(
-            Some("k".to_string()),
+            "k".to_string(),
             ty_str.to_string(),
             None,
             None,
@@ -1379,12 +1379,12 @@ mod tests {
             SqliteIdentRules::get(),
             2,
             name.to_string(),
-            vec![("k".to_string(), crate::ast::SortOrder::Asc)],
-            vec![column],
+            crate::alloc::vec![("k".to_string(), crate::ast::SortOrder::Asc)],
+            crate::alloc::vec![column],
             BTreeCharacteristics::HAS_ROWID,
-            vec![],
-            vec![],
-            vec![],
+            crate::alloc::vec![],
+            crate::alloc::vec![],
+            crate::alloc::vec![],
             None,
         );
         schema
