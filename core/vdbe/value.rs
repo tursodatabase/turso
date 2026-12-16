@@ -128,6 +128,7 @@ pub(crate) fn lossy_utf8_string(bytes: &[u8]) -> Result<String> {
 
 /// Appends the lossy UTF-8 text of `bytes` to a buffer that already has room
 /// for `lossy_utf8_len(bytes)` more bytes.
+#[turso_macros::spec(requires: out.capacity() - out.len() >= lossy_utf8_len(bytes))]
 fn push_lossy_utf8(out: &mut String, bytes: &[u8]) {
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());
