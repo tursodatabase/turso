@@ -1,4 +1,5 @@
 // PostgreSQL 18.6 parse_expr.c and parse_node.c. See licenses/postgres-license.md.
+use super::calls::Modifiers;
 use super::*;
 use ast::Operator as Op;
 
@@ -32,12 +33,63 @@ impl Typer<'_> {
                 };
             }
             (
+                Kind::Function { oid, .. },
+                Expr::FunctionCall {
+                    name,
+                    args,
+                    schema_expr,
+                    ..
+                },
+            ) => {
+                value.bind_arguments(args);
+                let function = ast::FunctionId(*oid);
+                if let [arg] = args.as_slice() {
+                    let source = arg.dialect_type().expect("typed call argument");
+                    if self.cast_function(name.as_str(), *oid, source, value.ty) {
+                        *expr = value.function_cast(name, args.pop().unwrap(), Some(function));
+                        return Ok(value);
+                    }
+                }
+                schema_expr.function = Some(function);
+                schema_expr.result = Some(value.ty);
+            }
+            // ParseFuncOrColumn can resolve a type name as a coercion.
+            // Converting an unknown constant or parameter folds the cast.
+            (
+                Kind::Coerce(_) | Kind::Constant(_) | Kind::Parameter(_),
+                Expr::FunctionCall { name, args, .. },
+            ) => {
+                let [input]: [_; 1] = std::mem::take(args).try_into().unwrap();
+                *expr = value.function_cast(name, input, None);
+            }
+            (Kind::Function { oid, .. }, Expr::FunctionCallStar { schema_expr, .. }) => {
+                schema_expr.function = Some(ast::FunctionId(*oid));
+                schema_expr.result = Some(value.ty);
+            }
+            (
                 Kind::Array,
                 Expr::FunctionCall {
                     args, schema_expr, ..
                 },
             ) => {
                 value.bind_arguments(args);
+                schema_expr.result = Some(value.ty);
+            }
+            (
+                Kind::Operator {
+                    oid,
+                    function,
+                    quantifier,
+                },
+                Expr::FunctionCall {
+                    args, schema_expr, ..
+                },
+            ) => {
+                if quantifier.is_none() {
+                    value.bind_arguments(args);
+                }
+                schema_expr.operator_id = Some(*oid);
+                schema_expr.function = Some(ast::FunctionId(*function));
                 schema_expr.result = Some(value.ty);
             }
             (Kind::Constant(_), Expr::Literal(lit @ Literal::Numeric(_))) => {
@@ -57,6 +109,23 @@ impl Typer<'_> {
             _ => value.attach(expr),
         }
         Ok(value)
+    }
+
+    // A function can have the name of a type without being its cast
+    // function. Check the selected procedure in the same catalog.
+    fn cast_function(
+        &self,
+        name: &str,
+        oid: u32,
+        source: DialectType,
+        result: DialectType,
+    ) -> bool {
+        let target = i64::from(result.id.0);
+        self.catalog.pg_type_oid(name) == Some(target)
+            && self
+                .catalog
+                .pg_cast(i64::from(source.id.0), target)
+                .is_some_and(|row| row.method == resolve::CastMethod::Function(i64::from(oid)))
     }
 
     // Debug builds reserve space for the locals of every match arm at
@@ -195,13 +264,63 @@ impl Typer<'_> {
             }
             Expr::IsNull(e) => self.null_test(e, false),
             Expr::NotNull(e) => self.null_test(e, true),
+            Expr::Case {
+                base,
+                when_then_pairs,
+                else_expr,
+            } => self.case(
+                base.as_deref_mut(),
+                when_then_pairs,
+                else_expr.as_deref_mut(),
+            ),
             Expr::FunctionCall {
-                schema_expr, args, ..
-            } => self.call(schema_expr.syntax.as_deref(), args),
+                name,
+                distinctness,
+                args,
+                order_by,
+                within_group,
+                filter_over,
+                schema_expr,
+            } => self.call_expr(
+                name.as_str(),
+                args,
+                schema_expr,
+                Modifiers {
+                    tail: Some(filter_over),
+                    distinct: distinctness.is_some(),
+                    order: order_by,
+                    within: within_group,
+                    ..Default::default()
+                },
+            ),
+            Expr::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr,
+            } => self.call_expr(
+                name.as_str(),
+                &mut [],
+                schema_expr,
+                Modifiers {
+                    tail: Some(filter_over),
+                    star: true,
+                    ..Default::default()
+                },
+            ),
             Expr::Array { elements } => self.array(elements, None),
             Expr::Subscript { base, index } => {
                 self.subscript(self.typed(base)?, std::iter::once(index.as_mut()), false, 1)
             }
+            Expr::Like {
+                lhs,
+                rhs,
+                not,
+                op,
+                escape,
+            } => self.like(lhs, rhs, *not, *op, escape.as_deref_mut()),
+            // RAISE has no result. Its enclosing CASE determines the
+            // result type, just as for an untyped NULL arm.
+            Expr::Raise(_, _) => self.constant(&Literal::Null),
             Expr::Default => Err(reject("42601", "DEFAULT outside assignment")),
             _ => Err(Unsupported::Node((&*expr).into()).into()),
         }
@@ -318,6 +437,65 @@ impl Typer<'_> {
         self.op(symbol, self.typed(l)?, self.typed(r)?)
     }
 
+    fn call_expr(
+        &self,
+        name: &str,
+        args: &mut [Box<Expr>],
+        schema_expr: &ast::CallBinding,
+        mods: Modifiers<'_>,
+    ) -> Result<TypedExpr> {
+        if let Some(result) = schema_expr.result {
+            return Ok(self
+                .construct("bound call", i64::from(result.id.0), self.list(args)?)?
+                .with_modifier(result.modifier.0));
+        }
+        if let Some(op) = &schema_expr.operator {
+            return self.operator(&[op.to_string()], self.list(args)?, None);
+        }
+        if schema_expr.catalog_qualified && schema_expr.syntax.is_none() {
+            return self.function_call(&["pg_catalog".into(), name.into()], self.list(args)?, mods);
+        }
+        self.call(name, args, schema_expr.syntax.as_deref(), mods)
+    }
+
+    fn like(
+        &self,
+        lhs: &mut Expr,
+        rhs: &mut Expr,
+        not: bool,
+        op: ast::LikeOperator,
+        escape: Option<&mut Expr>,
+    ) -> Result<TypedExpr> {
+        let left = self.typed(lhs)?;
+        let mut right = self.typed(rhs)?;
+        let escaped = escape.is_some();
+        if let Some(e) = escape {
+            right = self.function_call(
+                &["pg_catalog".into(), "like_escape".into()],
+                vec![right, self.typed(e)?],
+                Modifiers::default(),
+            )?
+        }
+        let name = match (op, not) {
+            (ast::LikeOperator::Like, true) => "!~~",
+            (ast::LikeOperator::Like, false) => "~~",
+            (ast::LikeOperator::Regexp, true) => "!~",
+            (ast::LikeOperator::Regexp, false) => "~",
+            _ => return Err(Unsupported::Node("like").into()),
+        };
+        let operator = self.op(name, left, right)?;
+        let [value, pattern] = operator.children.as_slice() else {
+            unreachable!("a pattern operator has two arguments")
+        };
+        value.bind_argument(lhs);
+        // With ESCAPE, the second operand is the result of like_escape.
+        // A cast of that result does not apply to the written pattern.
+        if !escaped {
+            pattern.bind_argument(rhs);
+        }
+        Ok(operator)
+    }
+
     fn constant(&self, value: &Literal) -> Result<TypedExpr> {
         let oid = match value {
             Literal::Null | Literal::String(_) => UNKNOWNOID,
@@ -338,8 +516,18 @@ impl Typer<'_> {
         items.iter_mut().map(|e| self.typed(e)).collect()
     }
 
-    fn call(&self, syntax: Option<&Syntax>, args: &mut [Box<Expr>]) -> Result<TypedExpr> {
+    fn call(
+        &self,
+        name: &str,
+        args: &mut [Box<Expr>],
+        syntax: Option<&Syntax>,
+        mut mods: Modifiers<'_>,
+    ) -> Result<TypedExpr> {
         match syntax {
+            Some(Syntax::Function { name, variadic }) => {
+                mods.variadic = *variadic;
+                self.function_call(name, self.list(args)?, mods)
+            }
             Some(Syntax::ScalarArray(name, quantifier)) => {
                 self.operator(name, self.list(args)?, Some(*quantifier))
             }
@@ -349,8 +537,109 @@ impl Typer<'_> {
                 *slice,
                 *dimensions,
             ),
-            _ => Err(Unsupported::Call.into()),
+            None => match name {
+                "array" => self.array(args, None),
+                "coalesce"
+                    if matches!(args, [_, fallback] if matches!(
+                        &**fallback, Expr::FunctionCall { name, args, schema_expr, .. }
+                            if schema_expr.lowered && name.as_str() == "array" && args.is_empty()
+                    )) =>
+                {
+                    // ARRAY(SELECT ...) uses an empty array when array_agg
+                    // returns NULL. Its element type is the aggregate's.
+                    let value = self.typed(&mut args[0])?;
+                    // ARRAY_SUBLINK inherits the target's modifier, which
+                    // the generated array_agg call does not return.
+                    let [element] = value.children.as_slice() else {
+                        unreachable!("ARRAY subquery has one target")
+                    };
+                    let modifier = element.ty.modifier.0;
+                    let empty = self
+                        .array_input(&mut args[1], Some((value.oid(), modifier)))?
+                        .unwrap();
+                    Ok(self
+                        .construct("coalesce", value.oid(), vec![value, empty])?
+                        .with_modifier(modifier))
+                }
+                "COALESCE" | "coalesce" | "__pg_least" | "__pg_greatest" => {
+                    let items = self.list(args)?;
+                    let (context, kind) = match name {
+                        "__pg_least" => ("LEAST", "least"),
+                        "__pg_greatest" => ("GREATEST", "greatest"),
+                        _ => ("COALESCE", "coalesce"),
+                    };
+                    let common = self.common(&items, context)?;
+                    let items = items
+                        .into_iter()
+                        .map(|v| self.convert_common(v, common, context))
+                        .collect::<Result<Vec<_>>>()?;
+                    if name == "COALESCE" && items.iter().any(TypedExpr::has_set) {
+                        return Err(reject("0A000", "set in coalesce"));
+                    }
+                    self.construct(kind, common, items)
+                }
+                "NULLIF" => {
+                    let op = self.operator(&["=".into()], self.list(args)?, None)?;
+                    if op.oid() != 16 {
+                        return Err(reject("42804", "NULLIF comparison"));
+                    }
+                    let first = op.children[0].ty;
+                    let coll = op.input_collation;
+                    let mut result = self.construct("nullif", i64::from(first.id.0), vec![op])?;
+                    result.ty = first;
+                    if result.collation != 0 {
+                        result.collation = coll;
+                    }
+                    Ok(result)
+                }
+                _ => self.function_call(
+                    &name.split('.').map(String::from).collect::<Vec<_>>(),
+                    self.list(args)?,
+                    mods,
+                ),
+            },
         }
+    }
+    fn case(
+        &self,
+        base: Option<&mut Expr>,
+        pairs: &mut [(Box<Expr>, Box<Expr>)],
+        otherwise: Option<&mut Expr>,
+    ) -> Result<TypedExpr> {
+        let base = base.map(|e| self.output(self.typed(e)?)).transpose()?;
+        let mut conditions = vec![];
+        let mut results = vec![];
+        for (when, then) in pairs {
+            let mut w = self.typed(when)?;
+            if let Some(x) = &base {
+                let mut test = self.node(Kind::CaseTest, x.oid(), vec![])?;
+                test.ty = x.ty;
+                test.collation = x.collation;
+                w = self.op("=", test, w)?
+            }
+            conditions.push(self.boolean(w)?);
+            results.push(self.typed(then)?);
+        }
+        // ELSE is the first input for select_common_type.
+        results.insert(
+            0,
+            match otherwise {
+                Some(e) => self.typed(e)?,
+                None => self.constant(&Literal::Null)?,
+            },
+        );
+        let oid = self.common(&results, "CASE")?;
+        let values = self.convert_list(results, ty(oid), Coercion::Implicit)?;
+        conditions.extend(base);
+        let mut e = self.construct("case", oid, values)?;
+        if e.has_set() || conditions.iter().any(TypedExpr::has_set) {
+            return Err(reject("0A000", "set in CASE"));
+        }
+        e.argument_types
+            .extend(conditions.iter().map(|c| c.ty.id.0));
+        e.children.append(&mut conditions);
+        e.arity = e.children.len();
+        Ok(e)
     }
     pub(super) fn array_input(
         &self,
@@ -513,6 +802,28 @@ impl Typer<'_> {
 }
 
 impl TypedExpr {
+    fn function_cast(
+        &self,
+        name: &ast::Name,
+        input: Box<Expr>,
+        function: Option<ast::FunctionId>,
+    ) -> Expr {
+        let source = input.dialect_type().expect("typed cast operand");
+        let mut binding = self.cast_binding(source);
+        if function.is_some() {
+            binding.function = function;
+        }
+        Expr::Cast {
+            binding: Some(binding),
+            expr: input,
+            type_name: Some(ast::Type {
+                name: name.as_str().to_owned(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        }
+    }
+
     fn bind_arguments(&self, args: &mut [Box<Expr>]) {
         assert!(args.len() <= self.children.len());
         for (arg, input) in args.iter_mut().zip(&self.children) {

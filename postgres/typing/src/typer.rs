@@ -374,7 +374,7 @@ impl<'a> Typer<'a> {
 
     fn construct(&self, name: &'static str, oid: i64, args: Vec<TypedExpr>) -> Result<TypedExpr> {
         let modifier = match name {
-            "case" | "coalesce" | "minmax" | "values" | "set operation" | "join" => {
+            "case" | "coalesce" | "least" | "greatest" | "values" | "set operation" | "join" => {
                 TypedExpr::common_modifier(&args)
             }
             _ => TypeMod::NONE,

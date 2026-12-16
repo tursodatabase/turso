@@ -153,6 +153,14 @@ impl Typer<'_> {
         Ok(e)
     }
 
+    pub(super) fn output(&self, e: TypedExpr) -> Result<TypedExpr> {
+        if e.oid() == UNKNOWNOID {
+            self.convert(e, ty(25), Coercion::Implicit)
+        } else {
+            Ok(e)
+        }
+    }
+
     pub(super) fn convert(
         &self,
         mut input: TypedExpr,

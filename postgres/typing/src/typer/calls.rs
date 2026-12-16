@@ -1,8 +1,157 @@
 // PostgreSQL 18.6 parse_func.c and parse_oper.c. See licenses/postgres-license.md.
 use super::*;
-use resolve::{candidates::FuncCandidate, function};
+use resolve::{
+    candidates::FuncCandidate,
+    function::{self, FuncDetailCode},
+    FunctionName,
+};
+
+#[derive(Default)]
+pub(super) struct Modifiers<'a> {
+    pub tail: Option<&'a mut ast::FunctionTail>,
+    pub star: bool,
+    pub distinct: bool,
+    pub order: &'a mut [ast::SortedColumn],
+    pub within: &'a mut [ast::SortedColumn],
+    pub variadic: bool,
+}
 
 impl Typer<'_> {
+    pub(super) fn function_call(
+        &self,
+        names: &[String],
+        args: Vec<TypedExpr>,
+        mut mods: Modifiers<'_>,
+    ) -> Result<TypedExpr> {
+        let tail = mods.tail.take();
+        let (over, filter) = match tail {
+            Some(t) => (t.over_clause.as_deref_mut(), t.filter_clause.as_deref_mut()),
+            None => (None, None),
+        };
+        let filter = filter.map(|f| self.boolean(self.typed(f)?)).transpose()?;
+        let mut args = args;
+        if args.len() > 100 {
+            return Err(reject("54023", "argument count"));
+        }
+        let (name, namespaces) = self.lookup(names)?;
+        let actual = args.iter().map(TypedExpr::oid).collect::<Vec<_>>();
+        let function = FunctionName {
+            name,
+            namespaces: &namespaces,
+        };
+        let candidates = resolve::candidates::funcname_get_candidates(
+            self.catalog,
+            function,
+            actual.len(),
+            &[],
+            mods.variadic,
+        )?;
+        let cast_type = if actual.len() == 1 {
+            let target = if names.len() == 1 {
+                self.catalog.pg_type_oid(name)
+            } else {
+                self.catalog
+                    .qualified_type(namespaces[0], name)
+                    .map(i64::from)
+            };
+            target.filter(|&oid| {
+                self.catalog
+                    .pg_type(oid)
+                    .is_some_and(|t| t.kind != TypeKind::Composite)
+            })
+        } else {
+            None
+        };
+        let literal = matches!(args.first().map(|a| &a.kind), Some(Kind::Constant(_)));
+        let detail = function::choose_candidate(
+            self.catalog,
+            function,
+            &actual,
+            candidates,
+            cast_type,
+            literal,
+        )?;
+        let window = over.is_some();
+        let oid = detail.funcid as u32;
+        match detail.code {
+            FuncDetailCode::NotFound => {
+                return Err(Error::Rejected(resolve::error::function_does_not_exist(
+                    &function::func_signature_string(self.catalog, &names.join("."), &actual),
+                )));
+            }
+            FuncDetailCode::Multiple => {
+                return Err(Error::Rejected(resolve::error::function_is_not_unique(
+                    &function::func_signature_string(self.catalog, &names.join("."), &actual),
+                )))
+            }
+            FuncDetailCode::Procedure => return Err(reject("42809", "procedure in expression")),
+            FuncDetailCode::Coercion | FuncDetailCode::Normal => {
+                if mods.distinct
+                    || !mods.order.is_empty()
+                    || !mods.within.is_empty()
+                    || filter.is_some()
+                    || window
+                    || mods.star
+                {
+                    let modifier = if !mods.within.is_empty() {
+                        "WITHIN GROUP"
+                    } else if mods.distinct {
+                        "DISTINCT"
+                    } else if filter.is_some() {
+                        "FILTER"
+                    } else if window {
+                        return Err(reject(
+                            "42809",
+                            format!("{name}() may not be used as a window function"),
+                        ));
+                    } else if mods.star {
+                        "*"
+                    } else {
+                        "ORDER BY"
+                    };
+                    return Err(reject(
+                        "42809",
+                        format!("{modifier} may not be used with non-aggregate {name}()"),
+                    ));
+                }
+                if detail.code == FuncDetailCode::Coercion {
+                    return self.convert(args.remove(0), ty(detail.rettype), Coercion::Explicit);
+                }
+            }
+            FuncDetailCode::WindowFunc | FuncDetailCode::Aggregate => {
+                return Err(Unsupported::Call.into())
+            }
+        }
+        let (targets, result) = self.signature(&actual, &detail.true_typeids, detail.rettype)?;
+        let children = self.arguments(args, &targets)?;
+        if mods.variadic
+            && children
+                .last()
+                .is_none_or(|arg| get_element_type(self.catalog, arg.oid()) == 0)
+        {
+            return Err(reject("42804", "VARIADIC argument"));
+        }
+        let set = self.catalog.returns_set(oid);
+        let kind = Kind::Function {
+            oid,
+            aggregate: false,
+            distinct: false,
+            order: Box::default(),
+            aggregate_level: 0,
+            window: None,
+            set,
+            variadic: detail.nvargs,
+            direct: 0,
+        };
+        let call = self.node_with_signature(
+            kind,
+            result,
+            children,
+            targets.into_iter().map(|t| t as u32).collect(),
+        )?;
+        Ok(call)
+    }
+
     pub(super) fn op(&self, name: &str, left: TypedExpr, right: TypedExpr) -> Result<TypedExpr> {
         self.operator(&[name.into()], vec![left, right], None)
     }
