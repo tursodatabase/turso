@@ -1693,7 +1693,7 @@ pub(crate) fn fk_constraint_info(
         regs,
         fk.parent_table.as_str().to_string(),
     );
-    emit_constraint_values_output(program, resolver, child_table, &mut info)?;
+    emit_constraint_values_output(program, resolver, child_table, &mut info, &[])?;
     Ok(info)
 }
 
@@ -2459,14 +2459,14 @@ fn emit_fk_referenced_parent_violation(
         table_name: fk_ref.parent_table.name.as_str().to_string(),
         column_names: fk_ref.parent_cols.to_vec(),
         violation_regs: parent_key_regs,
-        row_col_names: vec![],
+        row_values: false,
         foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),
             child_columns: fk_ref.fk.child_columns.to_vec(),
             restrict: fails_at_once,
         }),
     };
-    emit_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info)?;
+    emit_constraint_values_output(program, resolver, &fk_ref.parent_table, &mut info, &[])?;
 
     if fails_at_once {
         program.emit_insn(Insn::FkRestrict {

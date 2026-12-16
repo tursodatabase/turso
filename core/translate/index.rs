@@ -788,7 +788,7 @@ pub(crate) fn emit_refill_index(
                     idx,
                     (key_start..key_start + columns.len()).collect(),
                 );
-                emit_constraint_values_output(program, resolver, tbl, &mut info)?;
+                emit_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
                 Some(Box::new(info))
             } else {
                 None

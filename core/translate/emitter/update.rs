@@ -2983,7 +2983,7 @@ fn emit_unique_conflict_halt(
         index,
         (idx_start_reg..idx_start_reg + num_cols).collect(),
     );
-    emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info)?;
+    emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
     let err_code = constraint_info.kind.sqlite_extended_result_code();
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(constraint_info)),

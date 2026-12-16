@@ -2183,12 +2183,6 @@ fn emit_notnulls(
                 .filter(|(column, _)| !column.is_virtual_generated())
                 .map(|(_, reg)| reg)
                 .collect();
-            let all_names: Vec<String> = insertion
-                .col_mappings
-                .iter()
-                .filter(|m| !m.column.is_virtual_generated())
-                .map(|m| m.column.name.clone())
-                .collect();
             let col_name = column_mapping.column.name.clone();
             let mut constraint_info = ConstraintInfo {
                 kind: crate::ConstraintKind::NotNull,
@@ -2196,8 +2190,8 @@ fn emit_notnulls(
                 index_name: None,
                 table_name: ctx.table.name.as_str().to_string(),
                 column_names: vec![col_name],
+                row_values: !all_regs.is_empty(),
                 violation_regs: all_regs,
-                row_col_names: all_names,
                 foreign_key: None,
             };
             // HaltIfNull runs for every row, so jump over the decode of the
@@ -2216,7 +2210,19 @@ fn emit_notnulls(
                     reg: check_reg,
                     target_pc: value_not_null,
                 });
-                emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+                let row_names: Vec<&str> = insertion
+                    .col_mappings
+                    .iter()
+                    .filter(|m| !m.column.is_virtual_generated())
+                    .map(|m| m.column.name.as_str())
+                    .collect();
+                emit_constraint_values_output(
+                    program,
+                    resolver,
+                    ctx.table,
+                    &mut constraint_info,
+                    &row_names,
+                )?;
             }
             program.emit_insn(Insn::HaltIfNull {
                 constraint_info: Some(Box::new(constraint_info)),
@@ -3645,7 +3651,7 @@ fn emit_pk_uniqueness_check(
                     .map(|i| pk_regs + i)
                     .collect(),
             );
-            emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+            emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
             program.emit_insn(Insn::Halt {
                 constraint_info: Some(Box::new(constraint_info)),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
@@ -3870,7 +3876,7 @@ fn emit_unique_index_check(
             index,
             (0..num_cols).map(|i| idx_start_reg + i).collect(),
         );
-        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info)?;
+        emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
         let err_code = constraint_info.kind.sqlite_extended_result_code();
         program.emit_insn(Insn::Halt {
             constraint_info: Some(Box::new(constraint_info)),

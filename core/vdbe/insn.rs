@@ -527,7 +527,11 @@ pub struct ConstraintInfo {
     pub table_name: String,
     pub column_names: Vec<String>,
     pub violation_regs: Vec<usize>,
-    pub row_col_names: Vec<String>,
+    /// Whether `violation_regs` hold the whole row, which PostgreSQL shows
+    /// as "Failing row contains", and not the key of `column_names`. The
+    /// names of the columns of the row are not kept: only the translation
+    /// reads them, see `emit_constraint_values_output`.
+    pub(crate) row_values: bool,
     pub foreign_key: Option<crate::ForeignKeyViolation>,
 }
 
@@ -545,7 +549,7 @@ impl ConstraintInfo {
             table_name: table.to_string(),
             column_names: cols,
             violation_regs: regs,
-            row_col_names: vec![],
+            row_values: false,
             foreign_key: None,
         }
     }
@@ -563,7 +567,7 @@ impl ConstraintInfo {
             table_name: table.name.key(),
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
             violation_regs: regs,
-            row_col_names: vec![],
+            row_values: false,
             foreign_key: None,
         }
     }
@@ -576,25 +580,21 @@ impl ConstraintInfo {
             table_name: table.to_string(),
             column_names: vec![col],
             violation_regs: vec![],
-            row_col_names: vec![],
+            row_values: false,
             foreign_key: None,
         }
     }
 
-    pub fn check(
-        table: &str,
-        name: Option<String>,
-        regs: Vec<usize>,
-        row_names: Vec<String>,
-    ) -> Self {
+    /// A CHECK constraint, with the registers of the whole row.
+    pub fn check(table: &str, name: Option<String>, regs: Vec<usize>) -> Self {
         Self {
             kind: crate::ConstraintKind::Check,
             constraint_name: name,
             index_name: None,
             table_name: table.to_string(),
             column_names: vec![],
+            row_values: !regs.is_empty(),
             violation_regs: regs,
-            row_col_names: row_names,
             foreign_key: None,
         }
     }
@@ -614,7 +614,7 @@ impl ConstraintInfo {
             table_name: child_table.to_string(),
             column_names: cols,
             violation_regs: regs,
-            row_col_names: vec![],
+            row_values: false,
             foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
         }
     }

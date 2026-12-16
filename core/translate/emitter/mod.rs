@@ -2397,16 +2397,21 @@ fn emit_check_constraint_bytecode(
             | ResolveType::Rollback
             | ResolveType::Replace => {
                 let col_regs: Vec<usize> = column_mappings.iter().map(|(_, r)| *r).collect();
-                let col_names: Vec<String> =
-                    column_mappings.iter().map(|(n, _)| n.to_string()).collect();
-                let mut constraint_info = ConstraintInfo::check(
-                    table_name,
-                    check_constraint.name.clone(),
-                    col_regs,
-                    col_names,
-                );
+                let mut constraint_info =
+                    ConstraintInfo::check(table_name, check_constraint.name.clone(), col_regs);
+                // Only an error that shows its values reads the names.
                 if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
-                    emit_constraint_values_output(program, resolver, &table, &mut constraint_info)?;
+                    if resolver.catalog.dialect.constraint_errors_show_values() {
+                        let row_names: Vec<&str> =
+                            column_mappings.iter().map(|(name, _)| *name).collect();
+                        emit_constraint_values_output(
+                            program,
+                            resolver,
+                            &table,
+                            &mut constraint_info,
+                            &row_names,
+                        )?;
+                    }
                 }
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
