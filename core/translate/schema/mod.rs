@@ -3064,10 +3064,7 @@ pub(crate) fn find_object_using_sequence(
                 is_dropped_table(owner_namespace, &table.legacy_name())
                     || constraint.column.as_deref().is_some_and(|column| {
                         is_dropped_column(owner_namespace, &table.legacy_name(), column)
-                            && check_expr_references_column(
-                                &constraint.expr,
-                                &normalize_ident(resolver.schema().ident_rules(), column),
-                            )
+                            && check_expr_references_column(&constraint.expr, column)
                     })
             }
             SchemaExprOwner::GeneratedColumn { table, .. }

@@ -11121,30 +11121,40 @@ pub fn op_function(
                     // as SQLite does (`tbl_name=%Q COLLATE nocase` in
                     // alter.c). Like SQLite, store the new name as the
                     // statement wrote it.
-                    let renamed_autoindex =
-                        if normalize_ident(connection.ident_rules(), &tbl_name) == rename_from {
-                            crate::util::renamed_automatic_index_name(
-                                &normalize_ident(connection.ident_rules(), &name),
-                                &rename_from,
-                                original_rename_to.as_str(),
-                            )
-                        } else {
-                            None
-                        };
+                    let renamed_autoindex = if crate::schema::ident::same(
+                        connection.ident_rules(),
+                        &tbl_name,
+                        &rename_from,
+                    ) {
+                        crate::util::renamed_automatic_index_name(
+                            &normalize_ident(connection.ident_rules(), &name),
+                            &rename_from,
+                            original_rename_to.as_str(),
+                        )
+                    } else {
+                        None
+                    };
                     let new_name = if let Some(index_name) = renamed_autoindex {
                         index_name
-                    } else if normalize_ident(connection.ident_rules(), &name) == rename_from {
+                    } else if crate::schema::ident::same(
+                        connection.ident_rules(),
+                        &name,
+                        &rename_from,
+                    ) {
                         original_rename_to.to_string()
                     } else {
                         name
                     };
 
-                    let new_tbl_name =
-                        if normalize_ident(connection.ident_rules(), &tbl_name) == rename_from {
-                            original_rename_to.to_string()
-                        } else {
-                            tbl_name
-                        };
+                    let new_tbl_name = if crate::schema::ident::same(
+                        connection.ident_rules(),
+                        &tbl_name,
+                        &rename_from,
+                    ) {
+                        original_rename_to.to_string()
+                    } else {
+                        tbl_name
+                    };
 
                     let new_sql = 'sql: {
                         let Value::Text(sql) = sql else {
@@ -11175,10 +11185,11 @@ pub fn op_function(
                                 using,
                                 with_clause,
                             } => {
-                                let table_name =
-                                    normalize_ident(connection.ident_rules(), tbl_name.as_str());
-
-                                if rename_from != table_name {
+                                if !crate::schema::ident::same(
+                                    connection.ident_rules(),
+                                    tbl_name.as_str(),
+                                    &rename_from,
+                                ) {
                                     break 'sql None;
                                 }
 
@@ -11215,9 +11226,10 @@ pub fn op_function(
                                 if_not_exists,
                                 body,
                             } => {
-                                let this_table = normalize_ident(
+                                let renames_this_table = crate::schema::ident::same(
                                     connection.ident_rules(),
                                     tbl_name.name.as_str(),
+                                    &rename_from,
                                 );
 
                                 let ast::CreateTableBody::ColumnsAndConstraints {
@@ -11259,7 +11271,7 @@ pub fn op_function(
 
                                 // Rewrite table-qualified refs in CHECK constraints
                                 // (e.g. t1.a > 0 → t2.a > 0)
-                                if this_table == rename_from {
+                                if renames_this_table {
                                     for c in &mut constraints {
                                         if let ast::TableConstraint::Check {
                                             ref mut expr,
@@ -11296,7 +11308,7 @@ pub fn op_function(
                                     }
                                 }
 
-                                if this_table == rename_from {
+                                if renames_this_table {
                                     // Rebuild with new table identifier so SQL persists the new name.
                                     let new_stmt = ast::Stmt::CreateTable {
                                         tbl_name: ast::QualifiedName {
@@ -11345,11 +11357,11 @@ pub fn op_function(
                                 module_name,
                                 args,
                             }) => {
-                                let this_table = normalize_ident(
+                                if !crate::schema::ident::same(
                                     connection.ident_rules(),
                                     tbl_name.name.as_str(),
-                                );
-                                if this_table != rename_from {
+                                    &rename_from,
+                                ) {
                                     None
                                 } else {
                                     let new_stmt =
@@ -11379,13 +11391,12 @@ pub fn op_function(
                                 mut when_clause,
                                 mut commands,
                             } => {
-                                let trigger_tbl = normalize_ident(
+                                // Rewrite ON table name if it matches the renamed table
+                                let new_trigger_tbl_name = if crate::schema::ident::same(
                                     connection.ident_rules(),
                                     trigger_tbl_name.name.as_str(),
-                                );
-
-                                // Rewrite ON table name if it matches the renamed table
-                                let new_trigger_tbl_name = if trigger_tbl == rename_from {
+                                    &rename_from,
+                                ) {
                                     ast::QualifiedName {
                                         namespace: trigger_tbl_name.namespace,
                                         name: ast::Name::exact(original_rename_to.to_string()),
@@ -11523,9 +11534,11 @@ pub fn op_function(
                                 using,
                                 mut with_clause,
                             } => {
-                                if table
-                                    != normalize_ident(connection.ident_rules(), tbl_name.as_str())
-                                {
+                                if !crate::schema::ident::same(
+                                    connection.ident_rules(),
+                                    &table,
+                                    tbl_name.as_str(),
+                                ) {
                                     break 'sql None;
                                 }
 
@@ -11596,18 +11609,18 @@ pub fn op_function(
                                     .into());
                                 };
 
-                                let normalized_tbl_name = normalize_ident(
+                                if crate::schema::ident::same(
                                     connection.ident_rules(),
                                     tbl_name.name.as_str(),
-                                );
-
-                                if normalized_tbl_name == table {
+                                    &table,
+                                ) {
                                     // This is the table being altered - update its column
                                     let Some(column) = columns.iter_mut().find(|column| {
-                                        normalize_ident(
+                                        crate::schema::ident::same(
                                             connection.ident_rules(),
                                             column.col_name.as_str(),
-                                        ) == rename_from
+                                            &rename_from,
+                                        )
                                     }) else {
                                         // MVCC/temp-schema rewrite can reach an already-updated
                                         // CREATE TABLE SQL image for the target table. Treat that
@@ -11659,11 +11672,11 @@ pub fn op_function(
                                             } => {
                                                 // Update child columns in this table's FK definitions
                                                 for child_col in child_cols {
-                                                    if normalize_ident(
+                                                    if crate::schema::ident::same(
                                                         connection.ident_rules(),
                                                         child_col.col_name.as_str(),
-                                                    ) == rename_from
-                                                    {
+                                                        &rename_from,
+                                                    ) {
                                                         child_col.col_name = Name::exact(
                                                             column_def.col_name.as_str().to_owned(),
                                                         );
@@ -11672,7 +11685,7 @@ pub fn op_function(
                                                 rewrite_fk_parent_cols_if_self_ref(
                                                     connection.ident_rules(),
                                                     clause,
-                                                    &normalized_tbl_name,
+                                                    tbl_name.name.as_str(),
                                                     &rename_from,
                                                     column_def.col_name.as_str(),
                                                 );
@@ -11696,7 +11709,7 @@ pub fn op_function(
                                         rewrite_column_references_if_needed(
                                             connection.ident_rules(),
                                             col,
-                                            &normalized_tbl_name,
+                                            tbl_name.name.as_str(),
                                             &rename_from,
                                             column_def.col_name.as_str(),
                                         )?;
@@ -11718,18 +11731,18 @@ pub fn op_function(
                                         } = &mut constraint.constraint
                                         {
                                             // Check if this FK references the table being altered
-                                            if normalize_ident(
+                                            if crate::schema::ident::same(
                                                 connection.ident_rules(),
                                                 tbl_name.as_str(),
-                                            ) == table
-                                            {
+                                                &table,
+                                            ) {
                                                 // Update parent column references if they match the renamed column
                                                 for parent_col in parent_cols {
-                                                    if normalize_ident(
+                                                    if crate::schema::ident::same(
                                                         connection.ident_rules(),
                                                         parent_col.col_name.as_str(),
-                                                    ) == rename_from
-                                                    {
+                                                        &rename_from,
+                                                    ) {
                                                         parent_col.col_name = Name::exact(
                                                             column_def.col_name.as_str().to_owned(),
                                                         );
@@ -17242,8 +17255,11 @@ pub fn op_rename_table(
                 for fk_arc in &mut btree.foreign_keys {
                     let fk = Arc::make_mut(fk_arc);
                     if fk.parent_namespace == *namespace
-                        && normalize_ident(connection.ident_rules(), fk.parent_table.as_str())
-                            == normalized_from
+                        && crate::schema::ident::same(
+                            connection.ident_rules(),
+                            fk.parent_table.as_str(),
+                            &normalized_from,
+                        )
                     {
                         fk.parent_table = Ident::with_rules(to.clone(), fk.parent_table.rules());
                     }
@@ -17278,13 +17294,16 @@ pub fn op_rename_table(
 
         let references_renamed_table = |fk: &ForeignKey| {
             fk.parent_namespace == *namespace
-                && normalize_ident(connection.ident_rules(), fk.parent_table.as_str())
-                    == normalized_from
+                && crate::schema::ident::same(
+                    connection.ident_rules(),
+                    fk.parent_table.as_str(),
+                    &normalized_from,
+                )
         };
         for (child_namespace, tname, t_arc) in schema.all_tables_mut() {
             // skip the table we just renamed
             if child_namespace == *namespace
-                && normalize_ident(connection.ident_rules(), tname) == normalized_to
+                && crate::schema::ident::same(connection.ident_rules(), tname, &normalized_to)
             {
                 continue;
             }
@@ -17584,8 +17603,7 @@ pub fn op_drop_column(
                 // Remove column-level CHECK constraints for the dropped column
                 btree.check_constraints.retain(|c| {
                     c.column.as_ref().is_none_or(|col| {
-                        normalize_ident(connection.ident_rules(), col)
-                            != normalize_ident(connection.ident_rules(), &column_name)
+                        !crate::schema::ident::same(connection.ident_rules(), col, &column_name)
                     })
                 });
                 btree.drop_foreign_keys_of_column(&column_name);
@@ -17723,7 +17741,6 @@ pub fn op_add_column(
     load_insn!(AddColumn { data }, insn);
 
     let conn = connection.clone();
-    let normalized_table_name = normalize_ident(connection.ident_rules(), data.table.as_str());
     let new_check_constraints = data.check_constraints.try_to_vec()?;
     let new_foreign_keys = data.foreign_keys.try_to_vec()?;
 
@@ -17731,7 +17748,7 @@ pub fn op_add_column(
     conn.with_database_schema_mut(data.db, |schema| {
         schema.alter_table(
             data.namespace,
-            &normalized_table_name,
+            &data.table,
             &dialect,
             &conn.syms.read(),
             |btree, _| {
@@ -17772,10 +17789,9 @@ pub fn op_alter_column(
 
     let conn = connection.clone();
 
-    let normalized_table_name = normalize_ident(connection.ident_rules(), table_name.as_str());
     let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
-            .get_table(*namespace, &normalized_table_name)
+            .get_table(*namespace, table_name)
             .expect("table being ALTERed should be in schema");
         let old_column_name = table
             .get_column_at(*column_index)
@@ -17866,7 +17882,7 @@ pub fn op_alter_column(
     conn.with_database_schema_mut(*db, |schema| -> Result<()> {
         schema.alter_table(
             *namespace,
-            &normalized_table_name,
+            table_name,
             &dialect,
             &conn.syms.read(),
             |btree, indexes| {
@@ -17882,14 +17898,12 @@ pub fn op_alter_column(
                     }
                 }
 
-                let old_col_normalized =
-                    normalize_ident(connection.ident_rules(), &old_column_name);
                 for column in btree.columns_mut().iter_mut() {
                     if let Some(expr) = column.generated_expr_mut() {
                         rename_identifiers(
                             connection.ident_rules(),
                             expr,
-                            &old_col_normalized,
+                            &old_column_name,
                             &new_name,
                         );
                     }
@@ -17956,7 +17970,7 @@ pub fn op_alter_column(
                     rename_identifiers(
                         connection.ident_rules(),
                         &mut check.expr,
-                        &old_col_normalized,
+                        &old_column_name,
                         &new_name,
                     );
                     // The captured source text no longer matches the rewritten
@@ -18017,8 +18031,11 @@ pub fn op_alter_column(
                 // parent column too (child columns were renamed above)
                 for fk_arc in &mut btree.foreign_keys {
                     if fk_arc.parent_namespace != *namespace
-                        || normalize_ident(connection.ident_rules(), fk_arc.parent_table.as_str())
-                            != normalized_table_name
+                        || !crate::schema::ident::same(
+                            connection.ident_rules(),
+                            fk_arc.parent_table.as_str(),
+                            table_name,
+                        )
                     {
                         continue;
                     }
@@ -18041,12 +18058,15 @@ pub fn op_alter_column(
         // fix OTHER tables, of any namespace, that reference this table as parent
         let references_altered_table = |fk: &ForeignKey| {
             fk.parent_namespace == *namespace
-                && normalize_ident(connection.ident_rules(), fk.parent_table.as_str())
-                    == normalized_table_name
+                && crate::schema::ident::same(
+                    connection.ident_rules(),
+                    fk.parent_table.as_str(),
+                    table_name,
+                )
         };
         for (child_namespace, tname, t_arc) in schema.all_tables_mut() {
             if child_namespace == *namespace
-                && normalize_ident(connection.ident_rules(), tname) == normalized_table_name
+                && crate::schema::ident::same(connection.ident_rules(), tname, table_name)
             {
                 continue;
             }
@@ -18109,7 +18129,7 @@ pub fn op_alter_column(
         if *db != crate::MAIN_DB_ID {
             conn.with_schema(*db, |schema| -> crate::Result<()> {
                 let table = schema
-                    .get_table(*namespace, &normalized_table_name)
+                    .get_table(*namespace, table_name)
                     .expect("table being ALTERed should be in schema");
                 let _column = table
                     .get_column_at(*column_index)
@@ -18170,7 +18190,6 @@ pub fn op_add_constraint(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(AddConstraint { data }, insn);
-    let normalized_table_name = normalize_ident(connection.ident_rules(), &data.table);
     let new_index = match &data.automatic_index {
         Some((index, root_page_reg)) => {
             let mut index = crate::schema::Index::clone(index);
@@ -18199,7 +18218,7 @@ pub fn op_add_constraint(
         }
         schema.alter_table(
             data.namespace,
-            &normalized_table_name,
+            &data.table,
             &dialect,
             &connection.syms.read(),
             |btree, _| {

@@ -2802,9 +2802,9 @@ fn reject_cross_db_qualified_name(
     Ok(())
 }
 
-/// Returns true if the expression tree references a column whose normalized
-/// name equals `col_name_normalized`.
-pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str) -> bool {
+/// Returns true if the expression tree references a column whose name equals
+/// `col_name` without the case of its ASCII letters.
+pub(crate) fn check_expr_references_column(expr: &ast::Expr, col_name: &str) -> bool {
     let mut found = false;
     // The closure is infallible, so walk_expr cannot fail.
     let _ = walk_expr(expr, &mut |e| {
@@ -2813,13 +2813,13 @@ pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str)
         }
         match e {
             ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                if name.as_str().eq_ignore_ascii_case(col_name_normalized) {
+                if name.as_str().eq_ignore_ascii_case(col_name) {
                     found = true;
                     return Ok(WalkControl::SkipChildren);
                 }
             }
             ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                if col.as_str().eq_ignore_ascii_case(col_name_normalized) {
+                if col.as_str().eq_ignore_ascii_case(col_name) {
                     found = true;
                     return Ok(WalkControl::SkipChildren);
                 }

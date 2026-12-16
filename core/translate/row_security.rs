@@ -812,9 +812,11 @@ fn prepare_policy_expr(
                 bail_parse_error!("subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
-                if normalize_ident(resolver.schema().ident_rules(), qualifier.as_str())
-                    != table_name
-                {
+                if !crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    qualifier.as_str(),
+                    &table_name,
+                ) {
                     bail_parse_error!(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"
                     );
@@ -826,8 +828,11 @@ fn prepare_policy_expr(
                     resolver.schema().ident_rules(),
                     schema.as_str(),
                 )) != Some(namespace)
-                    || normalize_ident(resolver.schema().ident_rules(), qualifier.as_str())
-                        != table_name
+                    || !crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        qualifier.as_str(),
+                        &table_name,
+                    )
                 {
                     bail_parse_error!(
                         "a policy of table \"{table_name}\" can only refer to the columns of that table"

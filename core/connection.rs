@@ -4055,13 +4055,12 @@ impl Connection {
                 .current_qualifiers()
                 .get(&crate::util::normalize_ident(self.ident_rules(), namespace))
                 .ok_or_else(|| not_found(name))?;
-            let seq_name = crate::util::normalize_ident(self.ident_rules(), seq);
-            return get(namespace.target, &seq_name).ok_or_else(|| not_found(&seq_name));
+            return get(namespace.target, seq)
+                .ok_or_else(|| not_found(&crate::util::normalize_ident(self.ident_rules(), seq)));
         }
         let [bare_name] = names.as_slice() else {
             return Err(not_found(name));
         };
-        let seq_name = crate::util::normalize_ident(self.ident_rules(), bare_name);
         let mut namespaces = Vec::new();
         if self.temp.database.read().is_some() {
             namespaces.push(NamespaceRef::root_of(TEMP_DB_ID));
@@ -4073,8 +4072,8 @@ impl Connection {
         );
         namespaces
             .into_iter()
-            .find_map(|namespace| get(namespace, &seq_name))
-            .ok_or_else(|| not_found(&seq_name))
+            .find_map(|namespace| get(namespace, bare_name))
+            .ok_or_else(|| not_found(&crate::util::normalize_ident(self.ident_rules(), bare_name)))
     }
 
     /// Fails with `permission denied for schema` when `name`, the text of a

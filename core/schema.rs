@@ -3171,7 +3171,7 @@ impl Schema {
         for triggers_list in objects.triggers.values_mut() {
             for i in 0..triggers_list.len() {
                 let trigger = &triggers_list[i];
-                if normalize_ident(rules, &trigger.name) == name {
+                if ident::same(rules, &trigger.name, &name) {
                     removed = true;
                     triggers_list.remove(i);
                     break;
@@ -3208,7 +3208,7 @@ impl Schema {
             .triggers
             .values_mut()
             .flatten()
-            .find(|trigger| normalize_ident(rules, &trigger.name) == trigger_name)
+            .find(|trigger| ident::same(rules, &trigger.name, &trigger_name))
             .ok_or_else(|| {
                 crate::LimboError::InternalError(format!(
                     "new trigger {trigger_name} was not loaded into the schema"
@@ -3427,8 +3427,7 @@ impl Schema {
             .filter(|method| !method.definition().backing_btree)
             .any(|method| {
                 method.backing_schema().indexes.iter().any(|owned| {
-                    normalize_ident(self.ident_rules, &owned.name)
-                        == normalize_ident(self.ident_rules(), backing_btree.name.as_str())
+                    ident::same(self.ident_rules, &owned.name, backing_btree.name.as_str())
                 })
             })
     }
@@ -5156,10 +5155,9 @@ impl Schema {
             &Arc<BTreeTable>,
         ) -> Result<Option<ResolvedFkRef>>,
     ) -> Result<Vec<ResolvedFkRef>> {
-        let target = normalize_ident(self.ident_rules, table_name);
-        let parent_tbl = self
-            .get_btree_table(namespace, &target)
-            .ok_or_else(|| fk_mismatch_err("<unknown>", &target))?;
+        let parent_tbl = self.get_btree_table(namespace, table_name).ok_or_else(|| {
+            fk_mismatch_err("<unknown>", &normalize_ident(self.ident_rules, table_name))
+        })?;
 
         let mut out = Vec::try_with_capacity_ext(4)?; // arbitrary estimate
         for (child_namespace, objects) in &self.namespaces {
@@ -5169,7 +5167,7 @@ impl Schema {
                 };
                 for fk in &child.foreign_keys {
                     if fk.parent_namespace != namespace
-                        || !ident::same(self.ident_rules, &fk.parent_table, &target)
+                        || !ident::same(self.ident_rules, &fk.parent_table, table_name)
                     {
                         continue;
                     }
@@ -5205,10 +5203,11 @@ impl Schema {
         child_table: &str,
         updated_cols: Option<&ColumnMask>,
     ) -> crate::Result<Vec<ResolvedFkRef>> {
-        let child_name = normalize_ident(self.ident_rules, child_table);
         let child = self
-            .get_btree_table(namespace, &child_name)
-            .ok_or_else(|| fk_mismatch_err(&child_name, "<unknown>"))?;
+            .get_btree_table(namespace, child_table)
+            .ok_or_else(|| {
+                fk_mismatch_err(&normalize_ident(self.ident_rules, child_table), "<unknown>")
+            })?;
 
         let mut out = Vec::try_with_capacity_ext(child.foreign_keys.len())?;
         for fk in &child.foreign_keys {
@@ -5243,15 +5242,18 @@ impl Schema {
         fk: &Arc<ForeignKey>,
         child: &Arc<BTreeTable>,
     ) -> crate::Result<Option<ResolvedFkRef>> {
-        let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
-        let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, &parent_name) else {
-            if self.get_table(fk.parent_namespace, &parent_name).is_some()
-                || self.get_view(fk.parent_namespace, &parent_name).is_some()
+        let parent_name = fk.parent_table.as_str();
+        let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, parent_name) else {
+            if self.get_table(fk.parent_namespace, parent_name).is_some()
+                || self.get_view(fk.parent_namespace, parent_name).is_some()
                 || self
-                    .get_materialized_view(fk.parent_namespace, &parent_name)
+                    .get_materialized_view(fk.parent_namespace, parent_name)
                     .is_some()
             {
-                return Err(fk_mismatch_err(&child.name.key(), &parent_name));
+                return Err(fk_mismatch_err(
+                    &child.name.key(),
+                    &normalize_ident(self.ident_rules, parent_name),
+                ));
             }
             return Ok(None);
         };
@@ -5277,12 +5279,14 @@ impl Schema {
         let mut out = Vec::try_with_capacity_ext(foreign_keys.len())?;
         for (fkid, fk) in foreign_keys.into_iter().enumerate() {
             let Some(resolved) = self.resolve_child_fk(namespace, fk, child)? else {
-                let parent_name = normalize_ident(self.ident_rules, fk.parent_table.as_str());
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
-                    let (pos, _) = child
-                        .get_column(column_name)
-                        .ok_or_else(|| fk_mismatch_err(&child.name.key(), &parent_name))?;
+                    let (pos, _) = child.get_column(column_name).ok_or_else(|| {
+                        fk_mismatch_err(
+                            &child.name.key(),
+                            &normalize_ident(self.ident_rules, fk.parent_table.as_str()),
+                        )
+                    })?;
                     child_pos.try_push(pos)?;
                 }
                 out.try_push(FkCheckItem {
@@ -9857,7 +9861,7 @@ impl IndexColumn {
 /// sqlite_schema that an older Turso version wrote has the name with the
 /// table name in lowercase.
 fn written_automatic_index_name(name: &str, table: &BTreeTable) -> String {
-    crate::util::renamed_automatic_index_name(name, &table.name.key(), table.name.as_str())
+    crate::util::renamed_automatic_index_name(name, table.name.as_str(), table.name.as_str())
         .unwrap_or_else(|| name.to_string())
 }
 

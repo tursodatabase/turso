@@ -115,8 +115,6 @@ pub fn translate_create_trigger(
             trigger_name.name.as_str()
         );
     }
-    let normalized_table_name =
-        normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let namespace =
         resolve_create_trigger_namespace(resolver, &trigger_name, &tbl_name, temporary)?;
     let database_id = namespace.database_id;
@@ -184,7 +182,7 @@ pub fn translate_create_trigger(
         )?;
     }
 
-    if crate::schema::is_system_table(&normalized_table_name) {
+    if crate::schema::is_system_table(tbl_name.name.as_str()) {
         bail_parse_error!("cannot create trigger on system table");
     }
 
@@ -213,9 +211,9 @@ pub fn translate_create_trigger(
     // trigger.c). A materialized view's storage is registered as a table, so
     // check for views before the table lookup.
     if resolver.with_schema(target_table_database_id, |s| {
-        s.get_view(target_table_namespace.id, &normalized_table_name)
+        s.get_view(target_table_namespace.id, tbl_name.name.as_str())
             .is_some()
-            || s.materialized_view_exists(target_table_namespace.id, &normalized_table_name)
+            || s.materialized_view_exists(target_table_namespace.id, tbl_name.name.as_str())
     }) {
         let time = match time.as_ref() {
             Some(ast::TriggerTime::After) => "AFTER",
@@ -229,7 +227,7 @@ pub fn translate_create_trigger(
 
     // Verify the table exists (use the table's database, not the trigger's).
     let table = resolver.with_schema(target_table_database_id, |s| {
-        s.get_table(target_table_namespace.id, &normalized_table_name)
+        s.get_table(target_table_namespace.id, tbl_name.name.as_str())
     });
     let Some(table) = table else {
         // SQLite qualifies a non-temp trigger's missing target table with its

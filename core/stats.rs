@@ -379,9 +379,7 @@ fn load_sqlite_stat1_row(
     }
     // Match SQLite's analysisLoader: if idx is NULL or does not name an index
     // on this table, record the first number as the table's row count.
-    let idx_name = idx_name
-        .map(|name| normalize_ident(schema.ident_rules(), &name))
-        .filter(|name| schema.get_index(namespace, table_name, name).is_some());
+    let idx_name = idx_name.filter(|name| schema.get_index(namespace, table_name, name).is_some());
     let Some(idx_name) = idx_name else {
         if let Some(total_rows) = numbers.first().copied() {
             stats.table_stats_mut(namespace, table_name).row_count = Some(total_rows);
