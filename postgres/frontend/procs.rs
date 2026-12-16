@@ -121,6 +121,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1398, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[21], 21, "int2abs"),
     (1530, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[601], 701, "lseg_length"),
     (1531, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[602], 701, "path_length"),
+    (1597, "pg_encoding_to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23], 19, "PG_encoding_to_char"),
     (1598, "random", "f", false, true, false, "v", "r", 1.0, 0.0, 0, &[], 701, "drandom"),
     (1618, "interval_mul", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 701], 1186, "interval_mul"),
     (1624, "mul_d_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701, 1186], 1186, "mul_d_interval"),
@@ -338,6 +339,7 @@ const RESOLVED_SOURCES: &[&str] = &[
     "has_schema_privilege_id",
     "pg_get_indexdef",
     "pg_get_indexdef_ext",
+    "PG_encoding_to_char",
 ];
 
 /// FIXME(pg-proc-only): Do not use this list. A function must not run by its
@@ -412,7 +414,6 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "numeric",
     "pg_backend_pid",
     "pg_cast",
-    "pg_encoding_to_char",
     "pg_function_is_visible",
     "pg_get_constraintdef",
     "pg_get_expr",
