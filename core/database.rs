@@ -1002,6 +1002,7 @@ impl Database {
         };
 
         let enable_custom_types = opts.enable_custom_types || dialect.requires_custom_types();
+        let subscription_rules = dialect.ident_rules();
 
         let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
@@ -1027,7 +1028,7 @@ impl Database {
             opts,
             buffer_pool: BufferPool::begin_init(io, arena_size),
             n_connections: AtomicUsize::new(0),
-            subscriptions: Default::default(),
+            subscriptions: Arc::new(crate::subscription::ChangeRegistry::new(subscription_rules)),
             incarnation: {
                 // Deliberately std, not crate::sync: this static outlives a
                 // shuttle test execution, and a shuttle-tracked atomic that
@@ -3878,14 +3879,10 @@ impl Database {
 
     #[inline]
     pub(crate) fn with_schema_mut<T>(&self, f: impl FnOnce(&mut Schema) -> Result<T>) -> Result<T> {
-        let result = {
-            let mut schema_ref = self.schema.lock();
-            let schema = Schema::try_make_mut(&mut schema_ref)?;
-            f(schema)
-        };
-        if result.is_ok() {
-            self.subscriptions.schema_changed();
-        }
+        let mut schema_ref = self.schema.lock();
+        let schema = Schema::try_make_mut(&mut schema_ref)?;
+        let result = f(schema);
+        self.subscriptions.schema_changed();
         result
     }
 
@@ -3900,7 +3897,8 @@ impl Database {
     }
 
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
-        *self.schema.lock() = schema;
+        let mut current = self.schema.lock();
+        *current = schema;
         self.subscriptions.schema_changed();
     }
 
@@ -3912,19 +3910,13 @@ impl Database {
         expected: &Arc<Schema>,
         schema: Arc<Schema>,
     ) -> bool {
-        let replaced = {
-            let mut current = self.schema.lock();
-            if !Arc::ptr_eq(&current, expected) {
-                false
-            } else {
-                *current = schema;
-                true
-            }
-        };
-        if replaced {
-            self.subscriptions.schema_changed();
+        let mut current = self.schema.lock();
+        if !Arc::ptr_eq(&current, expected) {
+            return false;
         }
-        replaced
+        *current = schema;
+        self.subscriptions.schema_changed();
+        true
     }
 
     /// Register an `InternalVirtualTable` into this database's catalog. The
@@ -3973,28 +3965,27 @@ impl Database {
     }
 
     pub(crate) fn update_schema_if_newer(&self, another: Arc<Schema>) {
-        let updated = {
-            let mut schema = self.schema.lock();
-            if schema.schema_version < another.schema_version {
-                tracing::debug!(
-                    "DB schema is outdated: {} < {}",
-                    schema.schema_version,
-                    another.schema_version
-                );
-                *schema = another;
-                true
-            } else {
-                tracing::debug!(
-                    "DB schema is up to date: {} >= {}",
-                    schema.schema_version,
-                    another.schema_version
-                );
-                false
-            }
-        };
-        if updated {
+        let mut schema = self.schema.lock();
+        if schema.schema_version < another.schema_version {
+            tracing::debug!(
+                "DB schema is outdated: {} < {}",
+                schema.schema_version,
+                another.schema_version
+            );
+            *schema = another;
             self.subscriptions.schema_changed();
+        } else {
+            tracing::debug!(
+                "DB schema is up to date: {} >= {}",
+                schema.schema_version,
+                another.schema_version
+            );
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn schema_lock_is_free_for_test(&self) -> bool {
+        self.schema.try_lock().is_some()
     }
 
     pub fn get_mv_store(&self) -> impl Deref<Target = Option<Arc<MvStore>>> {

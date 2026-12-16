@@ -2096,7 +2096,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         }
         self.connection.bump_prepare_context_generation();
         self.mvstore.bump_schema_generation();
-        self.database.subscriptions.schema_changed();
+        // Physical root pages replace negative placeholders here. The logical
+        // key definitions are unchanged, so row filters stay exact.
         Ok(())
     }
 

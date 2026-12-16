@@ -10,8 +10,9 @@ use either::Either;
 use parking_lot::{Condvar, Mutex};
 
 use crate::numeric::Numeric;
+use crate::schema::ident::{IdentRules, SqliteIdentRules};
 use crate::schema::{BTreeTable, Column, Schema};
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::{Arc, Weak};
 use crate::translate::collate::CollationSeq;
 use crate::types::{ImmutableRecord, ValueRef};
@@ -66,6 +67,23 @@ impl From<&str> for TableId {
 impl From<String> for TableId {
     fn from(text: String) -> Self {
         Self::from(text.as_str())
+    }
+}
+
+/// A dialect-normalized table name used only for listener lookup.
+/// Batches keep the stored [`TableId`] names that the writer saw.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct TableLookup {
+    namespace: Option<String>,
+    table: String,
+}
+
+impl TableLookup {
+    fn new(rules: &dyn IdentRules, table: &TableId) -> Self {
+        Self {
+            namespace: table.namespace().map(|name| rules.key(name).into_owned()),
+            table: rules.key(table.table()).into_owned(),
+        }
     }
 }
 
@@ -197,23 +215,6 @@ impl ChangeBatch {
             }
         }
     }
-
-    fn table_for_filter(&self, filter: &ChangeFilter) -> Option<(&TableId, &ChangedKeys)> {
-        let Self::Tables(tables) = self else {
-            return None;
-        };
-        let (ChangeFilter::Table { table } | ChangeFilter::Row { table, .. }) = filter else {
-            return None;
-        };
-        let entry = tables.get_key_value(table)?;
-        if let (ChangeFilter::Row { primary_key, .. }, ChangedKeys::Keys(keys)) = (filter, entry.1)
-        {
-            if !keys.contains(primary_key) {
-                return None;
-            }
-        }
-        Some(entry)
-    }
 }
 
 // The writer shares one immutable batch across all matching inboxes. The receiver
@@ -224,17 +225,15 @@ enum Delivery {
 }
 
 impl Delivery {
-    fn into_batch(self, filter: &ChangeFilter) -> ChangeBatch {
+    fn into_batch(self, listener: &Listener) -> ChangeBatch {
         let Self::Batch(batch) = self else {
             return ChangeBatch::Refresh;
         };
-        if matches!(filter, ChangeFilter::All) {
+        if matches!(listener.filter, ChangeFilter::All) {
             return Arc::unwrap_or_clone(batch);
         }
-        let (table, keys) = batch
-            .table_for_filter(filter)
-            .expect("queued matching batch");
-        let keys = match (filter, keys) {
+        let (table, keys) = listener.table_entry(&batch).expect("queued matching batch");
+        let keys = match (&listener.filter, keys) {
             (ChangeFilter::Row { primary_key, .. }, ChangedKeys::Keys(_)) => {
                 ChangedKeys::Keys(BTreeSet::from([primary_key.clone()]))
             }
@@ -254,6 +253,8 @@ struct Inbox {
 struct Listener {
     id: u64,
     filter: ChangeFilter,
+    lookup: Option<TableLookup>,
+    rules: &'static dyn IdentRules,
     // A schema change can change the affinity or collation of a row key. Once
     // it does, deliver a full refresh for writes to this table instead of
     // matching with an obsolete normalized key.
@@ -285,7 +286,7 @@ impl ChangeSubscription {
         }
         let delivery = inbox.batches.pop_front();
         drop(inbox);
-        delivery.map(|d| d.into_batch(&self.listener.filter))
+        delivery.map(|d| d.into_batch(&self.listener))
     }
 
     /// Await a committed invalidation without blocking the executor thread.
@@ -313,13 +314,13 @@ impl ChangeSubscription {
             }
         })
         .await;
-        delivery.map(|d| d.into_batch(&self.listener.filter))
+        delivery.map(|d| d.into_batch(&self.listener))
     }
 
     /// Take a pending invalidation without blocking.
     pub fn try_recv(&self) -> Option<ChangeBatch> {
         let delivery = self.listener.inbox.lock().batches.pop_front();
-        delivery.map(|d| d.into_batch(&self.listener.filter))
+        delivery.map(|d| d.into_batch(&self.listener))
     }
 }
 
@@ -336,13 +337,14 @@ impl Drop for ChangeSubscription {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
             let mut state = registry.state.lock();
+            let bucket_key = self.listener.lookup.clone();
             let bucket = state
                 .buckets
-                .get_mut(&self.listener.filter.bucket())
+                .get_mut(&bucket_key)
                 .expect("registered listener");
             bucket.retain(|listener| listener.id != self.listener.id);
             if bucket.is_empty() {
-                state.buckets.remove(&self.listener.filter.bucket());
+                state.buckets.remove(&bucket_key);
             }
             registry
                 .active
@@ -351,28 +353,53 @@ impl Drop for ChangeSubscription {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct ChangeRegistry {
     active: AtomicBool,
-    schema_generation: AtomicU64,
+    ident_rules: &'static dyn IdentRules,
     state: Mutex<RegistryState>,
+    #[cfg(test)]
+    registration_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl Default for ChangeRegistry {
+    fn default() -> Self {
+        Self::new(SqliteIdentRules::get())
+    }
 }
 
 impl ChangeRegistry {
+    pub(crate) fn new(ident_rules: &'static dyn IdentRules) -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            ident_rules,
+            state: Mutex::default(),
+            #[cfg(test)]
+            registration_hook: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn run_registration_hook(&self) {
+        let hook = self.registration_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_registration_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.registration_hook.lock() = Some(Box::new(hook));
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
 
-    pub(crate) fn schema_generation(&self) -> u64 {
-        self.schema_generation.load(Ordering::Acquire)
-    }
-
     /// Marks every row filter conservative after the shared schema changes.
-    /// The generation bump makes a concurrent registration retry against the
-    /// new schema instead of inserting a filter validated against the old one.
+    /// The database schema mutex stays held around this call, so a concurrent
+    /// registration either sees the new schema or is marked stale here.
     pub(crate) fn schema_changed(&self) {
         let state = self.state.lock();
-        self.schema_generation.fetch_add(1, Ordering::AcqRel);
         for listener in state.buckets.values().flatten() {
             if matches!(listener.filter, ChangeFilter::Row { .. }) {
                 listener.stale_row_filter.store(true, Ordering::Release);
@@ -387,14 +414,14 @@ crate::assert::assert_send_sync!(ChangeRegistry);
 struct RegistryState {
     generation: u64,
     // None holds the database-wide filters.
-    buckets: BTreeMap<Option<TableId>, Vec<Arc<Listener>>>,
+    buckets: BTreeMap<Option<TableLookup>, Vec<Arc<Listener>>>,
 }
 
 impl ChangeFilter {
-    fn bucket(&self) -> Option<TableId> {
+    fn lookup(&self, rules: &dyn IdentRules) -> Option<TableLookup> {
         match self {
             Self::All => None,
-            Self::Table { table } | Self::Row { table, .. } => Some(table.clone()),
+            Self::Table { table } | Self::Row { table, .. } => Some(TableLookup::new(rules, table)),
         }
     }
 }
@@ -636,41 +663,39 @@ impl Database {
     /// }
     /// ```
     pub fn subscribe_changes(&self, filter: ChangeFilter) -> Result<ChangeSubscription> {
-        loop {
-            let schema_generation = self.subscriptions.schema_generation();
-            let schema = self.schema.lock().clone();
-            let normalized = filter.clone().normalize(&schema);
-            if normalized.is_err() && self.subscriptions.schema_generation() != schema_generation {
-                continue;
-            }
-            let filter = normalized?;
-            let mut state = self.subscriptions.state.lock();
-            if self.subscriptions.schema_generation() != schema_generation {
-                drop(state);
-                continue;
-            }
-            state.generation = state
-                .generation
-                .checked_add(1)
-                .expect("subscription ID exhausted");
-            let listener = Arc::new(Listener {
-                id: state.generation,
-                filter,
-                stale_row_filter: AtomicBool::new(false),
-                inbox: Mutex::default(),
-                ready: Condvar::new(),
-            });
-            state
-                .buckets
-                .entry(listener.filter.bucket())
-                .or_default()
-                .push(listener.clone());
-            self.subscriptions.active.store(true, Ordering::Release);
-            return Ok(ChangeSubscription {
-                listener,
-                registry: Arc::downgrade(&self.subscriptions),
-            });
-        }
+        // Hold the shared schema lock through registration. A concurrent
+        // schema replacement takes the same lock before it marks listeners
+        // stale, so this filter cannot become visible after that marking pass.
+        let schema = self.schema.lock();
+        let filter = filter.normalize(&schema)?;
+        let rules = schema.ident_rules();
+        let lookup = filter.lookup(rules);
+        #[cfg(test)]
+        self.subscriptions.run_registration_hook();
+        let mut state = self.subscriptions.state.lock();
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .expect("subscription ID exhausted");
+        let listener = Arc::new(Listener {
+            id: state.generation,
+            filter,
+            lookup,
+            rules,
+            stale_row_filter: AtomicBool::new(false),
+            inbox: Mutex::default(),
+            ready: Condvar::new(),
+        });
+        state
+            .buckets
+            .entry(listener.lookup.clone())
+            .or_default()
+            .push(listener.clone());
+        self.subscriptions.active.store(true, Ordering::Release);
+        Ok(ChangeSubscription {
+            listener,
+            registry: Arc::downgrade(&self.subscriptions),
+        })
     }
 }
 
@@ -680,8 +705,9 @@ impl ChangeRegistry {
             return Capture::Unwatched(0);
         }
         let table = table();
+        let key = TableLookup::new(self.ident_rules, &table);
         let state = self.state.lock();
-        if state.buckets.contains_key(&None) || state.buckets.contains_key(&Some(table.clone())) {
+        if state.buckets.contains_key(&None) || state.buckets.contains_key(&Some(key)) {
             Capture::Keys {
                 table,
                 through: state.generation,
@@ -730,12 +756,8 @@ impl ChangeRegistry {
                 listener.deliver(batch, &mut wakers);
             }
             for table in tables.keys() {
-                for listener in state
-                    .buckets
-                    .get(&Some(table.clone()))
-                    .into_iter()
-                    .flatten()
-                {
+                let key = TableLookup::new(self.ident_rules, table);
+                for listener in state.buckets.get(&Some(key)).into_iter().flatten() {
                     listener.deliver(batch, &mut wakers);
                 }
             }
@@ -748,16 +770,42 @@ impl ChangeRegistry {
 }
 
 impl Listener {
+    /// Finds this listener's table in a batch using dialect-normalized names.
+    /// The returned table keeps the stored name that the writer saw.
+    fn table_entry<'a>(&self, batch: &'a ChangeBatch) -> Option<(&'a TableId, &'a ChangedKeys)> {
+        let lookup = self.lookup.as_ref()?;
+        let ChangeBatch::Tables(tables) = batch else {
+            return None;
+        };
+        tables
+            .iter()
+            .find(|(table, _)| TableLookup::new(self.rules, table) == *lookup)
+    }
+
     fn deliver(&self, batch: &Arc<ChangeBatch>, wakers: &mut Vec<Waker>) {
-        if matches!(batch.as_ref(), ChangeBatch::Refresh)
-            || self.stale_row_filter.load(Ordering::Acquire)
-        {
+        if matches!(batch.as_ref(), ChangeBatch::Refresh) {
             self.enqueue(Delivery::Refresh, wakers);
-        } else if matches!(self.filter, ChangeFilter::All)
-            || batch.table_for_filter(&self.filter).is_some()
-        {
-            self.enqueue(Delivery::Batch(batch.clone()), wakers);
+            return;
         }
+        if matches!(self.filter, ChangeFilter::All) {
+            self.enqueue(Delivery::Batch(batch.clone()), wakers);
+            return;
+        }
+        let Some((_, keys)) = self.table_entry(batch) else {
+            return;
+        };
+        if self.stale_row_filter.load(Ordering::Acquire) {
+            self.enqueue(Delivery::Refresh, wakers);
+            return;
+        }
+        if let (ChangeFilter::Row { primary_key, .. }, ChangedKeys::Keys(keys)) =
+            (&self.filter, keys)
+        {
+            if !keys.contains(primary_key) {
+                return;
+            }
+        }
+        self.enqueue(Delivery::Batch(batch.clone()), wakers);
     }
 
     fn enqueue(&self, delivery: Delivery, wakers: &mut Vec<Waker>) {
@@ -1220,6 +1268,103 @@ pub(crate) fn primary_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::schema::{BTreeCharacteristics, ColDef, ColDefFlags, Type};
+
+    fn schema_with_table(name: &str, ty_str: &str, ty: Type) -> Schema {
+        let mut schema = Schema::new();
+        schema.schema_version = 1;
+        let mut coldef = ColDef::default();
+        coldef.flags.insert(ColDefFlags::PrimaryKey);
+        if ty == Type::Integer {
+            coldef.flags.insert(ColDefFlags::RowIdAlias);
+        }
+        let column = Column::new(
+            Some("k".to_string()),
+            ty_str.to_string(),
+            None,
+            None,
+            ty,
+            None,
+            coldef,
+        );
+        let table = BTreeTable::new(
+            SqliteIdentRules::get(),
+            2,
+            name.to_string(),
+            vec![("k".to_string(), crate::ast::SortOrder::Asc)],
+            vec![column],
+            BTreeCharacteristics::HAS_ROWID,
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        schema
+            .add_btree_table(crate::namespace::NamespaceId::ROOT, Arc::new(table))
+            .unwrap();
+        schema
+    }
+
+    #[test]
+    fn registration_holds_schema_lock_until_registry_insertion() {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(DialectThatCannotParse)).unwrap();
+        db.replace_schema(Arc::new(schema_with_table("t", "TEXT", Type::Text)));
+
+        let reached = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        {
+            let reached = reached.clone();
+            let release = release.clone();
+            db.subscriptions.set_registration_hook_for_test(move || {
+                reached.wait();
+                release.wait();
+            });
+        }
+        let state_guard = db.subscriptions.state.lock();
+        let waiting_db = db.clone();
+        let registration = std::thread::spawn(move || {
+            waiting_db.subscribe_changes(ChangeFilter::Row {
+                table: "t".into(),
+                primary_key: vec![Value::from_i64(5)],
+            })
+        });
+        reached.wait();
+        let held = !db.schema_lock_is_free_for_test();
+
+        let replacement_db = db.clone();
+        let replacement = std::thread::spawn(move || {
+            replacement_db.replace_schema(Arc::new(schema_with_table(
+                "t",
+                "INTEGER",
+                Type::Integer,
+            )));
+        });
+        release.wait();
+        drop(state_guard);
+        let subscription = registration.join().unwrap().unwrap();
+        replacement.join().unwrap();
+        assert!(
+            held,
+            "registration must hold the schema lock while it waits for registry state"
+        );
+
+        assert!(
+            subscription
+                .listener
+                .stale_row_filter
+                .load(Ordering::Acquire),
+            "the pending replacement must mark the registered row filter stale"
+        );
+        assert_eq!(
+            subscription.listener.filter,
+            ChangeFilter::Row {
+                table: TableId::new(None, "t"),
+                primary_key: vec![Value::build_text("5")],
+            }
+        );
+    }
 
     #[test]
     fn a_table_key_bound_collapses_to_all_and_stops_recording() {

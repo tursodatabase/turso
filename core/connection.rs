@@ -3478,11 +3478,17 @@ impl Connection {
         if database_id == crate::TEMP_DB_ID {
             return;
         }
-        let mut schemas = self.database_schemas.write();
-        if let Some(local_schema) = schemas.remove(&database_id) {
-            let attached_dbs = self.attached_databases.read();
-            if let Some(entry) = attached_dbs.index_to_data.get(&database_id) {
-                *entry.db.schema.lock() = local_schema;
+        let local_schema = self.database_schemas.write().remove(&database_id);
+        if let Some(local_schema) = local_schema {
+            let db = {
+                let attached_dbs = self.attached_databases.read();
+                attached_dbs
+                    .index_to_data
+                    .get(&database_id)
+                    .map(|entry| entry.db.clone())
+            };
+            if let Some(db) = db {
+                db.replace_schema(local_schema);
             }
             self.bump_prepare_context_generation();
         }

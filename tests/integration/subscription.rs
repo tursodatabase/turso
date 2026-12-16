@@ -736,6 +736,187 @@ fn repeated_nextval_on_one_cursor_stays_silent() {
     assert_eq!(sub.try_recv(), None);
 }
 
+#[test]
+fn trigger_sequence_exhaustion_discards_outer_statement_captures() {
+    let db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE src(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE dst(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE SEQUENCE s MINVALUE 0 MAXVALUE 1 START 1")
+        .unwrap();
+    conn.execute(
+        "CREATE TRIGGER tr AFTER INSERT ON src BEGIN \
+         INSERT INTO dst VALUES(nextval('s')); END",
+    )
+    .unwrap();
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    let result = conn.execute("INSERT INTO src VALUES(1),(2)");
+    assert!(
+        matches!(
+            result,
+            Err(turso_core::LimboError::SequenceExhausted { .. })
+        ),
+        "expected SequenceExhausted from the trigger sequence, got {result:?}"
+    );
+    assert_eq!(
+        sub.try_recv(),
+        None,
+        "the failed statement must not publish"
+    );
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        None,
+        "the outer commit must not publish rolled-back trigger captures"
+    );
+    for table in ["src", "dst"] {
+        let rows = conn
+            .prepare(format!("SELECT count(*) FROM {table}"))
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![Value::from_i64(0)]]);
+    }
+}
+
+#[turso_macros::test]
+fn recreated_table_name_case_keeps_listener_and_stored_batch_name(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(k TEXT PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES(5, 0)").unwrap();
+    let row = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(5)],
+        })
+        .unwrap();
+    let table = db
+        .db
+        .subscribe_changes(ChangeFilter::Table { table: "t".into() })
+        .unwrap();
+    conn.execute("DROP TABLE t").unwrap();
+    conn.execute("CREATE TABLE T(k INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    while row.try_recv().is_some() {}
+    while table.try_recv().is_some() {}
+    conn.execute("INSERT INTO T VALUES(5, 1)").unwrap();
+    assert_eq!(
+        row.try_recv(),
+        Some(ChangeBatch::Refresh),
+        "a recreated table with different name case must invalidate a stale row filter"
+    );
+    assert_eq!(
+        table.try_recv(),
+        Some(batch("T", [vec![Value::from_i64(5)]])),
+        "a table batch keeps the stored table name the writer saw"
+    );
+    assert_eq!(row.try_recv(), None);
+    assert_eq!(table.try_recv(), None);
+}
+
+#[test]
+fn attached_schema_change_invalidates_row_filter() {
+    let opts = || turso_core::DatabaseOpts::new().with_attach(true);
+    let target = TempDatabase::builder().with_opts(opts()).build();
+    let target_conn = target.connect_limbo();
+    target_conn
+        .execute("CREATE TABLE t(k TEXT PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    target_conn.execute("INSERT INTO t VALUES(5, 0)").unwrap();
+    let sub = target
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(5)],
+        })
+        .unwrap();
+
+    let other = TempDatabase::builder().with_opts(opts()).build();
+    let other_conn = other.connect_limbo();
+    other_conn
+        .execute(format!("ATTACH '{}' AS aux", target.path.display()))
+        .unwrap();
+    other_conn.execute("DROP TABLE aux.t").unwrap();
+    other_conn
+        .execute("CREATE TABLE aux.t(k INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    assert_eq!(sub.try_recv(), None);
+
+    target_conn.execute("INSERT INTO t VALUES(5, 1)").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        Some(ChangeBatch::Refresh),
+        "attached schema publication must invalidate main row filters"
+    );
+    assert_eq!(sub.try_recv(), None);
+}
+
+#[turso_macros::test(mvcc)]
+fn checkpoint_keeps_row_filters_exact(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    let sub = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(1)],
+        })
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    while sub.try_recv().is_some() {}
+    conn.execute("INSERT INTO t VALUES(1, 0)").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        Some(batch("t", [vec![Value::from_i64(1)]])),
+        "publishing physical roots must not make row filters stale"
+    );
+    assert_eq!(sub.try_recv(), None);
+}
+
+#[turso_macros::test]
+fn stale_row_filter_ignores_unrelated_table_batches(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE u(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let stale = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(1)],
+        })
+        .unwrap();
+    conn.execute("CREATE INDEX i ON t(id)").unwrap();
+    while stale.try_recv().is_some() {}
+    let u_sub = db
+        .db
+        .subscribe_changes(ChangeFilter::Table { table: "u".into() })
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO u VALUES(1)").unwrap();
+    let late = db.db.subscribe_changes(ChangeFilter::All).unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        stale.try_recv(),
+        None,
+        "a stale row filter must not receive Refresh for an unrelated table"
+    );
+    assert_eq!(
+        u_sub.try_recv(),
+        Some(batch("u", [vec![Value::from_i64(1)]]))
+    );
+    assert_eq!(late.try_recv(), Some(ChangeBatch::Refresh));
+    assert_eq!(u_sub.try_recv(), None);
+    assert_eq!(late.try_recv(), None);
+}
+
 #[turso_macros::test]
 fn row_filter_becomes_conservative_after_a_schema_change(db: TempDatabase) {
     let conn = db.connect_limbo();

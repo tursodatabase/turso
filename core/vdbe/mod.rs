@@ -4241,7 +4241,11 @@ impl Program {
         // and let the existing `Statement::cleanup_orphaned_seq_inner_tx`
         // (called from `Statement::step` after this abort returns)
         // perform the inner-tx rollback + mv_tx restoration.
-        if err.is_some() && !pager.is_checkpointing() {
+        // Only the statement that opened the savepoint rolls it back. A
+        // trigger or FK subprogram has no savepoint of its own and must let
+        // the parent statement roll back the statement savepoint after the
+        // subprogram restores the outer transaction.
+        if err.is_some() && !pager.is_checkpointing() && state.has_stmt_transaction {
             let sequence_outer = state
                 .sequence_inner_tx_pending
                 .as_ref()
