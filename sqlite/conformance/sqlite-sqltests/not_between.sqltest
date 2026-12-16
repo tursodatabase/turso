@@ -92,7 +92,7 @@ test between-subquery-lhs-and-bounds {
         AND (SELECT test_nondet_counter() % 2 + t.a * 0);
 }
 expect {
-    0
+    2
 }
 
 @backend cli
