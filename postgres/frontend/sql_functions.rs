@@ -192,24 +192,10 @@ fn choose_by_argument_types<'a>(
     }
     let mut rows = Vec::with_capacity(functions.len());
     for function in functions {
-        let definition = function.definition()?;
-        let parameter_types: Option<Vec<i64>> = definition
-            .parameters
-            .iter()
-            .map(|parameter| crate::catalog::pg_type_oid(&parameter.type_name))
-            .collect();
-        let (Some(arg_types), Some(result)) = (
-            parameter_types,
-            crate::catalog::pg_type_oid(&definition.return_type),
-        ) else {
+        let Some(row) = function.resolver_row()? else {
             return Ok(None);
         };
-        rows.push(FunctionRow {
-            oid: function.oid,
-            namespace: crate::namespace::namespace_oid(function.namespace),
-            arg_types,
-            result,
-        });
+        rows.push(row);
     }
     let catalog = WithFunctionsOfUsers { name, rows: &rows };
     // PostgreSQL looks a name without a schema up in pg_catalog first, and
@@ -246,11 +232,48 @@ fn choose_by_argument_types<'a>(
 
 /// The row of `pg_proc` of a function that a user defined, as the resolver
 /// reads it.
-struct FunctionRow {
-    oid: i64,
+pub(crate) struct FunctionRow {
+    pub(crate) oid: i64,
     namespace: i64,
-    arg_types: Vec<i64>,
-    result: i64,
+    pub(crate) arg_types: Vec<i64>,
+    pub(crate) result: i64,
+}
+
+impl SqlFunction {
+    pub(crate) fn resolver_row(&self) -> turso_core::Result<Option<FunctionRow>> {
+        let definition = self.definition()?;
+        let parameter_types: Option<Vec<i64>> = definition
+            .parameters
+            .iter()
+            .map(|parameter| crate::catalog::pg_type_oid(&parameter.type_name))
+            .collect();
+        let (Some(arg_types), Some(result)) = (
+            parameter_types,
+            crate::catalog::pg_type_oid(&definition.return_type),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(FunctionRow {
+            oid: self.oid,
+            namespace: crate::namespace::namespace_oid(self.namespace),
+            arg_types,
+            result,
+        }))
+    }
+}
+
+impl FunctionRow {
+    pub(crate) fn proc_row(&self) -> ProcRow<'_> {
+        ProcRow {
+            oid: self.oid,
+            namespace: self.namespace,
+            kind: 'f',
+            arg_types: &self.arg_types,
+            result: self.result,
+            variadic: 0,
+            default_count: 0,
+        }
+    }
 }
 
 /// The catalog of PostgreSQL with the rows `rows` of the functions that
@@ -276,15 +299,7 @@ impl Catalog for WithFunctionsOfUsers<'_> {
     fn pg_proc(&self, name: &str) -> Vec<ProcRow<'_>> {
         let mut rows = PgCatalog.pg_proc(name);
         if name == self.name {
-            rows.extend(self.rows.iter().map(|row| ProcRow {
-                oid: row.oid,
-                namespace: row.namespace,
-                kind: 'f',
-                arg_types: &row.arg_types,
-                result: row.result,
-                variadic: 0,
-                default_count: 0,
-            }));
+            rows.extend(self.rows.iter().map(FunctionRow::proc_row));
         }
         rows
     }
