@@ -1,5 +1,6 @@
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
+use std::borrow::Cow;
 
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
@@ -18,7 +19,6 @@ use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
     schema::Table,
-    util::normalize_ident,
     vdbe::builder::{ProgramBuilder, ProgramBuilderOpts},
     CaptureDataChangesExt, Connection,
 };
@@ -908,11 +908,13 @@ fn collect_update_set_clauses(
     resolver: &Resolver,
 ) -> crate::Result<Vec<UpdateSetClause>> {
     let rules = resolver.schema().ident_rules();
-    let column_lookup: HashMap<String, usize> = table
+    // A key borrows the name when the name is already in key form, which
+    // most names are, so the lookup copies no names.
+    let column_lookup: HashMap<Cow<'_, str>, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .map(|(i, col)| (rules.key(&col.name).into_owned(), i))
+        .map(|(i, col)| (rules.key(&col.name), i))
         .collect();
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 
@@ -921,9 +923,9 @@ fn collect_update_set_clauses(
         let values = split_update_set_values(expr, set.col_names.len())?;
 
         for (col_name, mut expr) in set.col_names.iter().zip(values) {
-            let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
+            let ident = rules.key(col_name.as_str());
 
-            let col_index = match column_lookup.get(&ident) {
+            let col_index = match column_lookup.get(ident.as_ref()) {
                 Some(idx) => {
                     let col = &table.columns()[*idx];
                     col.ensure_not_generated("UPDATE", col_name.as_str())?;
