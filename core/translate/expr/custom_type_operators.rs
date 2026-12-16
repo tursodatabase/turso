@@ -605,6 +605,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::IsNull(_)
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
+        | ast::Expr::Resolved { .. }
         | ast::Expr::TypedConst { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Name(_)

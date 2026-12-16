@@ -775,28 +775,11 @@ pub(crate) fn expr_dialect_type(
     tables: Option<&TableReferences>,
     resolver: &Resolver,
 ) -> Option<ast::DialectType> {
-    match expr {
-        Expr::TypedConst { value: _value, ty } => Some(*ty),
-        Expr::TypedCall {
-            function: _function,
-            args: _args,
-            result,
-            comparison: _comparison,
-        } => Some(ast::DialectType {
-            id: *result,
-            modifier: ast::TypeMod::NONE,
-        }),
-        Expr::Column {
-            database: _database,
-            table,
-            column,
-            is_rowid_alias: _is_rowid_alias,
-        } => {
-            let (_, table) = tables?.find_table_by_internal_id(*table)?;
-            table_column_dialect_type(table, *column, resolver)
-        }
-        _ => None,
+    if let Expr::Column { table, column, .. } = expr {
+        let (_, table) = tables?.find_table_by_internal_id(*table)?;
+        return table_column_dialect_type(table, *column, resolver);
     }
+    expr.dialect_type()
 }
 
 /// The type the dialect assigns to column `column` of `table`.

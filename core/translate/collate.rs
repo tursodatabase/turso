@@ -1181,6 +1181,7 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::IsNull(_)
         | Expr::Like { .. }
         | Expr::Literal(_)
+        | Expr::Resolved { .. }
         | Expr::TypedConst { .. }
         | Expr::MergedColumn(_)
         | Expr::Name(_)
@@ -1733,6 +1734,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::FunctionCallStar { .. }
         | Expr::Id(_)
         | Expr::Literal(_)
+        | Expr::Resolved { .. }
         | Expr::TypedConst { .. }
         | Expr::Name(_)
         | Expr::Qualified(..)

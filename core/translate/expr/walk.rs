@@ -86,7 +86,7 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(base_expr));
                                 }
                             }
-                            ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => {
+                            ast::Expr::Resolved { expr, .. } | ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => {
                                 stack.push(WalkItem::Expr(expr));
                             }
                             ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {
@@ -306,6 +306,7 @@ pub(crate) fn for_each_child_mut(
                 visit(else_expr)?;
             }
         }
+        ast::Expr::Resolved { expr, .. } => visit(expr)?,
         ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => visit(expr)?,
         ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {}
         ast::Expr::FunctionCall {

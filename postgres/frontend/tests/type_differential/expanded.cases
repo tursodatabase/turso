@@ -4,9 +4,16 @@ SELECT make_date(day => 1, year => 2020, month => 1)
 SELECT make_date(bad => 1, year => 2020, month => 1)
 SELECT concat(VARIADIC ARRAY[1,2])
 SELECT jsonb_build_object(VARIADIC 1)
+SELECT 1::missingtype + missing FROM ty
 SELECT GREATEST(ROW(1,2), 'x')
 SELECT 'x'::record
 SELECT NULL::record
+SELECT (1,2) < ((SELECT nosuch(1)),1,2)
+SELECT 'x' || ANY ((SELECT ARRAY[nosuch(1)])::text[])
+SELECT (SELECT ROW(nosuch(1), nope.i))
+SELECT (SELECT nope.i), nosuch(1)
+SELECT nope.i IN (SELECT nosuch(1))
+SELECT (nope.i, 1) >= (SELECT nosuch(1),1)
 SELECT 'x' = (SELECT ROW(1, $2::int))
 SELECT 'x' NOT BETWEEN 'a' AND (SELECT ROW(1, $2::int))
 SELECT 'x'::record, $2::int

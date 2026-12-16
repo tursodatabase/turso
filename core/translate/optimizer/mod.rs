@@ -4327,6 +4327,7 @@ impl Optimizable for ast::Expr {
     /// by writing more complex code.
     fn is_nonnull(&self, properties: &impl ExprProperties, types: &TypeEnv) -> bool {
         match self {
+            turso_ast::Expr::Resolved { .. } => unreachable!("unlowered expression"),
             Expr::SubqueryResult { .. } => false,
             Expr::Between {
                 lhs, start, end, ..
@@ -4439,6 +4440,7 @@ impl Optimizable for ast::Expr {
     /// Returns true if the expression is a constant i.e. does not depend on columns and can be evaluated only once during the execution
     fn is_constant(&self, resolver: &Resolver<'_>) -> bool {
         match self {
+            turso_ast::Expr::Resolved { .. } => unreachable!("unlowered expression"),
             Expr::SubqueryResult { .. } => false,
             Expr::Between {
                 lhs, start, end, ..

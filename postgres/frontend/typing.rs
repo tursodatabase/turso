@@ -15,6 +15,7 @@ use turso_pg_parser::role_keyword::RoleKeyword;
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
+        ast::Expr::Resolved { ty, .. } => registered_type_of(ty.id, typer),
         ast::Expr::Literal(literal) => literal_type(literal, typer),
         ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),
         ast::Expr::TypedCall { result, .. } => registered_type_of(*result, typer),

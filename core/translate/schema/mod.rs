@@ -635,6 +635,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::Qualified(_, _)
         | ast::Expr::DoublyQualified(_, _, _)
         | ast::Expr::Literal(_)
+        | ast::Expr::Resolved { .. }
         | ast::Expr::TypedConst { .. }
         | ast::Expr::Parameter(_)
         | ast::Expr::Register { .. }

@@ -10,6 +10,7 @@ use turso_core::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, Wi
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
+        ast::Expr::Resolved { .. } => unreachable!("unlowered expression"),
         ast::Expr::Literal(literal) => literal_type(literal),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)

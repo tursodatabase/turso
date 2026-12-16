@@ -1203,6 +1203,7 @@ impl WriteSql for Expr {
                 }
                 Ok(())
             }
+            Self::Resolved { expr, .. } => expr.write_sql(s, context),
             Self::Literal(lit) | Self::TypedConst { value: lit, .. } => lit.write_sql(s, context),
             // Written with the function id, since that is all the engine knows.
             // Not valid SQL.

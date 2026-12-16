@@ -826,6 +826,9 @@ pub enum Expr {
         /// index expression
         index: Box<Expr>,
     },
+    /// The type of an expression that has no type field of its own.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    Resolved { expr: Box<Expr>, ty: DialectType },
     /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
     TypedConst { value: Literal, ty: DialectType },
     /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
@@ -1003,6 +1006,26 @@ pub enum SubqueryType {
 }
 
 impl Expr {
+    /// The type on the node itself, independent of a table scope.
+    pub fn dialect_type(&self) -> Option<DialectType> {
+        match self {
+            Self::Cast {
+                binding: Some(binding),
+                ..
+            } => Some(binding.result),
+            Self::Resolved { ty, .. } => Some(*ty),
+            Self::TypedConst { ty, .. } => Some(*ty),
+            Self::FunctionCall { schema_expr, .. } | Self::FunctionCallStar { schema_expr, .. } => {
+                schema_expr.result
+            }
+            Self::TypedCall { result, .. } => Some(DialectType {
+                id: *result,
+                modifier: TypeMod::NONE,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn into_boxed(self) -> Box<Expr> {
         Box::new(self)
     }
