@@ -254,6 +254,8 @@ pub(crate) const PROCS: &[Proc] = procs![
     (6372, "int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 20, "bytea_int8"),
     (6395, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17, "aggregate_dummy"),
     (6396, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17, "aggregate_dummy"),
+    (3217, "jsonb_extract_path", "f", false, true, false, "i", "s", 1.0, 0.0, 25, &[3802, 1009], 3802, "jsonb_extract_path"),
+    (3940, "jsonb_extract_path_text", "f", false, true, false, "i", "s", 1.0, 0.0, 25, &[3802, 1009], 25, "jsonb_extract_path_text"),
 ];
 
 /// The `prosrc` of the functions that the frontend implements itself, where
@@ -272,6 +274,8 @@ const NATIVE_SOURCES: &[&str] = &[
 /// The `prosrc` of the functions that the frontend implements under that
 /// name, and that the resolver chooses the row of.
 const RESOLVED_SOURCES: &[&str] = &[
+    "jsonb_extract_path",
+    "jsonb_extract_path_text",
     "timestamp_trunc",
     "timestamptz_trunc",
     "timestamptz_trunc_zone",
@@ -393,9 +397,7 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "jsonb_exists",
     "jsonb_exists_all",
     "jsonb_exists_any",
-    "jsonb_extract_path",
     "jsonb_extract_path_op",
-    "jsonb_extract_path_text",
     "jsonb_extract_path_text_op",
     "jsonb_field",
     "jsonb_field_text",

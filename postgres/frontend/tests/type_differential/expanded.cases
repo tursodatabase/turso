@@ -306,6 +306,23 @@ WITH RECURSIVE r(k) AS (SELECT NULL::json UNION ALL SELECT k FROM r) SELECT k FR
 WITH RECURSIVE r(k) AS (SELECT 1 UNION SELECT k FROM r) SELECT k FROM r
 WITH RECURSIVE r(k) AS (SELECT NULL::json[] UNION SELECT k FROM r) SELECT k FROM r
 WITH RECURSIVE r(k) AS (SELECT NULL::jsonb UNION SELECT k FROM r) SELECT k FROM r
+SELECT pg_catalog."RI_FKey_cascade_del"()
+SELECT pg_catalog."RI_FKey_cascade_del"() FROM ty UNION ALL SELECT NULL
+SELECT pg_catalog."RI_FKey_cascade_del"(1)
+SELECT pg_catalog."jsonb_delete"(j,a) FROM ty
+SELECT jsonb_delete(j,a,a) FROM ty
+SELECT pg_catalog."LOWER"('abc')
+SELECT "Upper"(a) FROM ty
+SELECT pg_catalog.jsonb_delete(j,a) IS NULL FROM ty
+SELECT pg_catalog."jsonb_delete"(j,a) FROM ty UNION SELECT NULL
+SELECT generate_series(1,2) FROM ty
+SELECT generate_series(1,2), generate_series(1,2)
+SELECT generate_series(1,2), count(*) FROM ty
+SELECT generate_series(1,2) + 1
+SELECT generate_series(1,2) FROM ty GROUP BY i
+SELECT generate_series(1,2,3,4)
+SELECT pg_catalog.unnest(ARRAY[1,2])
+SELECT unnest(ARRAY[1,2]), unnest(ARRAY[3,4])
 SELECT count(*) FILTER (WHERE generate_series(1,2) > 0)
 SELECT count(*) FILTER (WHERE generate_series(1,2))
 SELECT sum(i) FILTER (WHERE generate_series(1,2) > 0) OVER () FROM ty
@@ -819,6 +836,7 @@ SELECT (SELECT percentile_cont(stddev(x)) WITHIN GROUP (ORDER BY interval '1 hou
 SELECT (SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8)) FROM ty
 SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8) FROM ty
 SELECT k FROM (SELECT '{}'::jsonb AS k) l JOIN (SELECT ''::bytea AS k) r USING(k)
+SELECT col_description(min(i::oid), i) FROM ty
 SELECT interval '1 day' - (NULL - time '01:00')
 SELECT interval '1 day' - (time '01:00' - NULL)
 SELECT json_object(ARRAY['x','y'])

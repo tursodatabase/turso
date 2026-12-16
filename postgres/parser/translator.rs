@@ -4225,6 +4225,7 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::node::Node;
         match &node.node {
             Some(Node::XmlExpr(_) | Node::XmlSerialize(_)) => Err(ParseError::not_supported("XML")),
+            Some(Node::GroupingFunc(_)) => Err(ParseError::not_supported("GROUPING")),
             Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) => {
                 self.translate_column_ref(col_ref)
             }
@@ -4235,7 +4236,18 @@ impl PostgreSQLTranslator {
             }
             Some(pg_query::protobuf::node::Node::FuncCall(func_call)) => {
                 check_xml_function(&func_call.funcname)?;
-                self.translate_func_call(func_call)
+                let name = self.call_name(func_call)?;
+                self.check_function_call(&name, func_call)?;
+                if self
+                    .set_returning_function(&name, func_call.args.len())?
+                    .is_some()
+                {
+                    return Err(ParseError::not_supported(format!(
+                        "the set-returning function {name} in this place"
+                    ))
+                    .with_hint("Call the function in FROM."));
+                }
+                self.translate_func_call(func_call, name)
             }
             Some(pg_query::protobuf::node::Node::CaseExpr(case_expr)) => {
                 self.translate_case_expr(case_expr)
@@ -4279,9 +4291,9 @@ impl PostgreSQLTranslator {
             Some(pg_query::protobuf::node::Node::AIndirection(indirection)) => {
                 self.translate_indirection(indirection)
             }
-            Some(pg_query::protobuf::node::Node::NamedArgExpr(_)) => Err(
-                ParseError::not_supported("a named argument in a function call"),
-            ),
+            Some(Node::NamedArgExpr(_)) => Err(ParseError::not_supported(
+                "a named argument in a function call",
+            )),
             Some(pg_query::protobuf::node::Node::AStar(_)) => {
                 // SELECT * - this should be handled as ResultColumn::Star in translate_target_list
                 Err(ParseError::internal_error(
@@ -5569,79 +5581,18 @@ impl PostgreSQLTranslator {
         })
     }
 
+    fn call_name(&self, func_call: &pg_query::protobuf::FuncCall) -> Result<String, ParseError> {
+        let func_name = function_name(&func_call.funcname)?;
+        self.note_catalog_qualified_call(func_call);
+        Ok(func_name)
+    }
+
     fn translate_func_call(
         &self,
         func_call: &pg_query::protobuf::FuncCall,
+        func_name: String,
     ) -> Result<ast::Expr, ParseError> {
-        let func_name = function_name(&func_call.funcname)?;
-        self.note_catalog_qualified_call(func_call);
-        if self
-            .is_internal_function
-            .as_ref()
-            .is_some_and(|is_internal| is_internal(&func_name.to_ascii_lowercase()))
-        {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_UNDEFINED_FUNCTION,
-                format!("function {func_name} does not exist"),
-            ));
-        }
-        if func_call.agg_star
-            && self
-                .is_scalar_function
-                .as_ref()
-                .is_some_and(|is_scalar| is_scalar(&func_name))
-        {
-            return Err(star_argument_error(&func_call.funcname));
-        }
-        if self
-            .set_returning_function(&func_name, func_call.args.len())?
-            .is_some()
-        {
-            return Err(ParseError::not_supported(format!(
-                "the set-returning function {func_name} in this place"
-            ))
-            .with_hint("Call the function in FROM."));
-        }
-        if is_operator_function_of_time(&func_name) {
-            return Err(ParseError::not_supported(format!("{func_name}()")));
-        }
-        if let Some(result_type) = datetime_result_type(&func_name) {
-            // tursopg implements none of the functions that the table lists
-            // for a date or an interval, and SQLite's date() would run in
-            // place of `date`.
-            if result_type == "date" || result_type == "interval" {
-                let error = ParseError::not_supported(format!("{func_name}()"));
-                return Err(if func_name.eq_ignore_ascii_case("date") {
-                    error.with_hint("Cast to date: x::date.")
-                } else {
-                    error
-                });
-            }
-            check_type_is_supported(result_type, 0)?;
-        }
-        if func_name.eq_ignore_ascii_case("substring")
-            && func_call.args.get(1).is_some_and(is_text_pattern)
-        {
-            return Err(ParseError::not_supported(
-                "substring() with a regular expression or SIMILAR pattern",
-            ));
-        }
-        // A call with another number of arguments finds no function, which is
-        // the error PostgreSQL reports first.
-        if polymorphic_argument_counts(&func_name)
-            .is_some_and(|counts| counts.contains(&func_call.args.len()))
-            && is_untyped_literal(&func_call.args[0])
-        {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_DATATYPE_MISMATCH,
-                "could not determine polymorphic type because input has type unknown",
-            ));
-        }
-        if func_call.func_variadic {
-            return Err(ParseError::not_supported("a VARIADIC function argument")
-                .with_hint("Pass the array elements as separate arguments."));
-        }
-
+        let names = extract_key_columns(&func_call.funcname)?;
         // Translate FILTER clause
         let filter_clause = if let Some(ref filter) = func_call.agg_filter {
             Some(Box::new(self.translate_expr(filter)?))
@@ -5662,7 +5613,11 @@ impl PostgreSQLTranslator {
         };
 
         let schema_expr = ast::CallBinding {
-            catalog_qualified: matches!(extract_key_columns(&func_call.funcname)?.as_slice(), [schema, _] if is_pg_catalog(schema)),
+            catalog_qualified: matches!(names.as_slice(), [schema, _] if is_pg_catalog(schema)),
+            syntax: Some(Box::new(ast::CallSyntax::Function {
+                name: names,
+                variadic: func_call.func_variadic,
+            })),
             ..Default::default()
         };
         // COUNT(*) and similar aggregate star calls
@@ -5690,39 +5645,19 @@ impl PostgreSQLTranslator {
         if crate::takes_sequence_name(&func_name, args.len()) {
             if let Some(name) = args.first_mut() {
                 if let ast::Expr::Cast {
-                    binding: _,
                     expr,
-                    type_name: Some(type_name),
-                } = name.as_ref()
+                    type_name: Some(ty),
+                    ..
+                } = name.as_mut()
                 {
-                    if type_name.name.eq_ignore_ascii_case("regclass")
+                    if ty.name.eq_ignore_ascii_case("regclass")
                         && matches!(**expr, ast::Expr::Literal(ast::Literal::String(_)))
                     {
-                        *name = expr.clone();
+                        *name = std::mem::take(expr);
                     }
                 }
             }
         }
-        // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
-        if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
-            if let Some(document) = args.first_mut() {
-                if matches!(
-                    **document,
-                    ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
-                ) {
-                    *document = Box::new(ast::Expr::Cast {
-                        binding: None,
-                        expr: document.clone(),
-                        type_name: Some(ast::Type {
-                            name: "jsonb".to_string(),
-                            size: None,
-                            array_dimensions: 0,
-                        }),
-                    });
-                }
-            }
-        }
-
         let distinctness = if func_call.agg_distinct {
             Some(ast::Distinctness::Distinct)
         } else {
@@ -5803,6 +5738,72 @@ impl PostgreSQLTranslator {
             filter_over,
             schema_expr,
         })
+    }
+
+    fn check_function_call(
+        &self,
+        func_name: &str,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<(), ParseError> {
+        if self
+            .is_internal_function
+            .as_ref()
+            .is_some_and(|is_internal| is_internal(&func_name.to_ascii_lowercase()))
+        {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_UNDEFINED_FUNCTION,
+                format!("function {func_name} does not exist"),
+            ));
+        }
+        if func_call.agg_star
+            && self
+                .is_scalar_function
+                .as_ref()
+                .is_some_and(|is_scalar| is_scalar(func_name))
+        {
+            return Err(star_argument_error(&func_call.funcname));
+        }
+        if is_operator_function_of_time(func_name) {
+            return Err(ParseError::not_supported(format!("{func_name}()")));
+        }
+        if let Some(result_type) = datetime_result_type(func_name) {
+            // tursopg implements none of the functions that the table lists
+            // for a date or an interval, and SQLite's date() would run in
+            // place of `date`.
+            if result_type == "date" || result_type == "interval" {
+                let error = ParseError::not_supported(format!("{func_name}()"));
+                return Err(if func_name.eq_ignore_ascii_case("date") {
+                    error.with_hint("Cast to date: x::date.")
+                } else {
+                    error
+                });
+            }
+            check_type_is_supported(result_type, 0)?;
+        }
+        if func_name.eq_ignore_ascii_case("substring")
+            && func_call.args.get(1).is_some_and(is_text_pattern)
+        {
+            return Err(ParseError::not_supported(
+                "substring() with a regular expression or SIMILAR pattern",
+            ));
+        }
+        // A call with another number of arguments finds no function, which is
+        // the error PostgreSQL reports first.
+        if polymorphic_argument_counts(func_name)
+            .is_some_and(|counts| counts.contains(&func_call.args.len()))
+            && is_untyped_literal(&func_call.args[0])
+        {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_DATATYPE_MISMATCH,
+                "could not determine polymorphic type because input has type unknown",
+            ));
+        }
+        if func_call.func_variadic {
+            return Err(ParseError::not_supported("a VARIADIC function argument")
+                .with_hint("Pass the array elements as separate arguments."));
+        }
+
+        Ok(())
     }
 
     /// Records `call` for [`TranslateResult::catalog_qualified_calls`] when
@@ -13108,12 +13109,12 @@ fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseErro
     if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR) {
         return Err(no_such_function(&name));
     }
-    // libpg_query lowercases unquoted names, so an uppercase letter means the
-    // name was quoted. PostgreSQL matches function names exactly and every
-    // function tursopg provides has a lowercase name, so a quoted name like
-    // "LOWER" names no function. Reject it here because core, like SQLite,
-    // matches function names without regard to case.
-    if name.bytes().any(|b| b.is_ascii_uppercase())
+    // Quoted names can name pg_proc rows such as RI_FKey_cascade_del.
+    // Core compares names without regard to case.
+    if (name.bytes().any(|b| b.is_ascii_uppercase())
+        && !turso_pg_catalog::PG_PROC
+            .iter()
+            .any(|row| row.proname == name))
         || FUNCTIONS_USER_SQL_CANNOT_CALL.contains(&name.as_str())
     {
         return Err(ParseError::sqlstate(
@@ -13142,13 +13143,11 @@ pub fn split_function_name(name: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// FIXME(pg-catalog): A call of jsonb_delete by name is refused because tursopg cannot check the types of its arguments as PostgreSQL does: a string literal and a text value both have the type text in core, and only the literal is jsonb input for PostgreSQL. Core still calls the function for the operator `-`, whose rows check the types. Argument types from pg_proc, checked when the statement is planned, replace this, and jsonb_delete leaves the list.
 /// tursopg functions that user SQL cannot call: the translator, the
 /// operators and the engine call them. PostgreSQL does not have
 /// int8_out_of_range, pg_cast and record. The engine writes a call of record
 /// for the row of a table that is an argument of a function.
-const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] =
-    &["int8_out_of_range", "pg_cast", "jsonb_delete", "record"];
+const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] = &["int8_out_of_range", "pg_cast", "record"];
 
 fn lower_policy_collations(expr: &mut ast::Expr) -> Result<(), ParseError> {
     ast::for_each_child_mut(expr, &mut lower_policy_collations)?;
