@@ -97,6 +97,8 @@
     ]
   },
   "overrides": {
-    "minimatch@>=9 <11": "^11.0.4"
+    "minimatch@>=9 <11": "^11.0.4",
+    "glob": "^14.0.6",
+    "test-exclude": "^8.0.0"
   }
 }
