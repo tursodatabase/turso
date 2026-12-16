@@ -982,7 +982,7 @@ fn assign_insert_row(typer: &Typer<'_>, row: &mut [TypedExpr], columns: &[Column
 /// Read argument types before replacing columns and subqueries with
 /// their execution forms. An engine argument has no source binding.
 fn lower_expression(
-    schema: &Schema,
+    _schema: &Schema,
     syms: &SymbolTable,
     expr: &mut ast::Expr,
     params: &BTreeMap<u32, u32>,
@@ -1032,7 +1032,7 @@ fn lower_expression(
         }
     }
     ast::for_each_child_mut(expr, &mut |child| {
-        lower_expression(schema, syms, child, params)
+        lower_expression(_schema, syms, child, params)
     })?;
     // Matching an ORDER BY key depends on whether NULLS LAST was
     // explicit. Apply the default only after the typer records the key.
@@ -1164,7 +1164,13 @@ fn lower_expression(
         }
         Expr::Parameter(p) => {
             if let Some(&ty) = params.get(&p.index.get()).filter(|&&t| t != 705) {
-                *p = ast::Parameter::declared(p.index, schema_type_name(schema, ty)?);
+                *p = ast::Parameter::declared(
+                    p.index,
+                    ast::DialectType {
+                        id: ast::TypeId(ty),
+                        modifier: ast::TypeMod::NONE,
+                    },
+                );
             }
         }
 
@@ -1404,10 +1410,6 @@ fn scalar_array_list(args: &mut [Box<ast::Expr>], not: bool) -> Option<ast::Expr
     })
 }
 
-pub(crate) fn type_name(conn: &Connection, oid: u32) -> Result<ast::Type> {
-    schema_type_name(&conn.current_schema(), oid)
-}
-
 fn schema_type_name(schema: &Schema, oid: u32) -> Result<ast::Type> {
     let oid = i64::from(oid);
     let element = crate::pg_type::built_in_array_element(oid);
@@ -1487,8 +1489,7 @@ impl<'a> SessionCatalog<'a> {
         if matches!(expr.kind, Kind::Constant(ast::Literal::String(_))) {
             let oid = i64::from(expr.ty.id.0);
             if crate::pg_type::built_in_type(oid).is_none()
-                && crate::pg_type::built_in_array_element(oid).is_none()
-                && crate::catalog::custom_type(self.source.schema(), oid).is_none()
+                && !crate::pg_type::has_stored_input(self.source.schema(), oid)
             {
                 return Some(oid);
             }

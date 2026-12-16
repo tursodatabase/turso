@@ -419,6 +419,35 @@ fn prepare_rejects_unsupported_syntax() {
 }
 
 #[test]
+fn declared_parameters_retain_their_catalog_oids() {
+    let conn = connect();
+    // int4range has a catalog row but no storage type. A parameter can
+    // still be described without decoding or executing a value.
+    let stmt = conn
+        .prepare_with_types("SELECT $1, $2::int, $3", &[3904, 0, 1007])
+        .unwrap();
+    assert_eq!(stmt.parameter_types(), [3904, 23, 1007]);
+    assert_eq!(stmt.result_type(0).unwrap().id.0, 3904);
+    assert_eq!(stmt.result_type(2).unwrap().id.0, 1007);
+    let err = conn
+        .prepare_with_types("SELECT $1", &[u32::MAX])
+        .err()
+        .unwrap();
+    assert_eq!(err.sqlstate, "0A000");
+}
+
+#[test]
+fn unused_parameters_keep_declared_oids_and_reject_missing_types() {
+    let conn = connect();
+    let stmt = conn.prepare_with_types("SELECT $1", &[23, 3904]).unwrap();
+    assert_eq!(stmt.parameter_types(), [23, 3904]);
+    for (oid, code) in [(0, "42P18"), (u32::MAX, "0A000")] {
+        let err = conn.prepare_with_types("SELECT 1", &[oid]).err().unwrap();
+        assert_eq!(err.sqlstate, code);
+    }
+}
+
+#[test]
 fn prepared_expression_types() {
     let conn = connect();
     for (sql, oid) in [

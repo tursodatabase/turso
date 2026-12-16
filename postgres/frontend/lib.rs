@@ -49,11 +49,11 @@ mod typing;
 mod typing_hook;
 mod unnest;
 
-pub use catalog::{PostgresDialect, TypingMode};
+pub use catalog::{user_type, PostgresDialect, TypingMode, UserTypeKind};
 pub use copy::CopyTextEncoder;
 pub use error::{sql_parse_error, sqlstate_error, Error, ErrorReport, Result};
 pub use open::{open_database_async, OpenDatabaseState};
-pub use pg_type::type_input;
+pub use pg_type::{has_stored_input, type_input};
 pub use session::PgConnection as Connection;
 pub use session::{
     open_database, open_database_with_io, open_database_with_typing, split_statements,

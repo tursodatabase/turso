@@ -3751,6 +3751,41 @@ fn user_type_oids(def: &TypeDef) -> (i64, i64) {
     (oid, array_oid)
 }
 
+/// The metadata needed to describe a session type to a PostgreSQL client.
+pub enum UserTypeKind {
+    Enum(Vec<String>),
+    Array(u32),
+    Domain(u32),
+}
+
+/// The schema name, type name and kind of a user type in this session.
+pub fn user_type(conn: &Connection, oid: u32) -> Option<(String, String, UserTypeKind)> {
+    if let Some(row) = turso_pg_catalog::PgType::by_oid(oid) {
+        if row.typtype == 'd' {
+            let ns = turso_pg_catalog::PgNamespace::by_oid(row.typnamespace)?;
+            return Some((
+                ns.nspname.to_owned(),
+                row.typname.to_owned(),
+                UserTypeKind::Domain(row.typbasetype),
+            ));
+        }
+    }
+    let schema = conn.current_schema();
+    let ty = custom_type(&schema, i64::from(oid))?;
+    let td = ty.def;
+    let namespace = schema.namespace_name(user_type_namespace(td))?.to_owned();
+    let mut name = td.display_name().to_owned();
+    let kind = if ty.array_oid == i64::from(oid) {
+        name.insert(0, '_');
+        UserTypeKind::Array(ty.oid.try_into().ok()?)
+    } else if td.is_domain {
+        UserTypeKind::Domain(stored_type_oid(&schema, td.base())?.try_into().ok()?)
+    } else {
+        UserTypeKind::Enum(td.enum_values()?.iter().map(|v| v.label.clone()).collect())
+    };
+    Some((namespace, name, kind))
+}
+
 pub(crate) fn stored_type_oid(schema: &Schema, name: &str) -> Option<i64> {
     stored_user_type_oid(schema, name).or_else(|| pg_type_oid(name))
 }

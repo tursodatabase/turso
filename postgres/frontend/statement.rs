@@ -179,10 +179,33 @@ impl Statement {
         if !types.results.is_empty() {
             self.types.results = types.results;
         }
-        if self.types.parameters.is_empty() {
-            self.types.parameters = types.parameters;
-        }
         self
+    }
+
+    /// Check the signature before either the embedded client or the server
+    /// can read a row. A command can have private columns in its program.
+    pub(crate) fn complete_types(&mut self, declared: &[u32]) -> turso_core::Result<()> {
+        if self.result_kind == StatementResultKind::Rows
+            && (self.types.results.len() != self.num_columns()
+                || self.types.results.iter().any(|ty| ty.id.0 == 0))
+        {
+            return Err(crate::error::not_supported(
+                "a result without a PostgreSQL type",
+            ));
+        }
+        // The binder sees only referenced parameters. Parse can declare more.
+        let types = &mut self.types.parameters;
+        if let Some(extra) = declared.get(types.len()..) {
+            types.extend_from_slice(extra);
+        }
+        if let Some(i) = types.iter().position(|&oid| oid == 0) {
+            return Err(crate::error::sqlstate_error(
+                turso_pg_parser::sqlstate::SQLSTATE_INDETERMINATE_DATATYPE,
+                format!("could not determine data type of parameter ${}", i + 1),
+                None,
+            ));
+        }
+        Ok(())
     }
 
     /// SHOW outputs one text field for each setting.
@@ -209,11 +232,7 @@ impl Statement {
     ) -> turso_core::Result<Option<turso_core::ColumnTypeInfo>> {
         let info = self.inner.get_column_type_info(index)?;
         let Some(&ty) = self.types.results.get(index) else {
-            if self.result_kind == StatementResultKind::Rows && index < self.num_columns() {
-                return Err(crate::error::not_supported(
-                    "a result without a PostgreSQL type",
-                ));
-            }
+            assert!(self.result_kind != StatementResultKind::Rows || index >= self.num_columns());
             return Ok(info);
         };
         let info = match info {

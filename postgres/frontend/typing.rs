@@ -30,6 +30,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             .column_reference_type(*table, *column)
             .unwrap_or(ExprType::NotKnownYet),
         ast::Expr::RowId { .. } => ExprType::Builtin(BuiltinType::Integer),
+        ast::Expr::Parameter(ast::Parameter { kind: ast::ParameterKind::Declared(ty), .. }) => registered_type_of(ty.id, typer),
         ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
             match typer.column_custom_type(expr) {
                 Some(ty) => match expr {
@@ -738,10 +739,9 @@ mod tests {
 
     #[test]
     fn declared_array_parameters_keep_their_dimensions() {
-        let ty = ast::Type {
-            name: "int4".into(),
-            size: None,
-            array_dimensions: 1,
+        let ty = ast::DialectType {
+            id: ast::TypeId(1007),
+            modifier: ast::TypeMod::NONE,
         };
         let parameter = ast::Parameter::declared(1.try_into().unwrap(), ty);
         let stmt = prepare(ast::Expr::Parameter(parameter));

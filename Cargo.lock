@@ -7553,6 +7553,7 @@ dependencies = [
  "async-trait",
  "futures",
  "pgwire",
+ "postgres-types",
  "tempfile",
  "tokio",
  "tracing",

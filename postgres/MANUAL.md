@@ -1131,6 +1131,15 @@ An unqualified column name can refer to an outer query. For example,
 returns the integer `2`. The outer column takes precedence over the inner
 table alias.
 
+A client can supply parameter types in the Parse message. Describe
+reports the parameter types that the frontend resolved.
+Bind uses those types to decode parameter values.
+
+The wire protocol reports the catalog OID of an enum or array in a
+result column. A domain result has the OID of its base type. Parameters
+keep their declared type, including a domain. Use zero in Parse to ask
+the server to infer a parameter type.
+
 ### `pg_typeof(expression)`
 
 `pg_typeof` returns the type of its argument as a `regtype`, even when

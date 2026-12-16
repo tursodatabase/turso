@@ -1792,29 +1792,9 @@ fn bind_node(
         Expr::Default => {
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
-        Expr::Parameter(parameter) => check_declared_parameter_type(parameter, resolver)?,
         _ => {}
     }
     Ok(WalkControl::Continue)
-}
-
-/// The typer reads the type of a declared parameter from the registry, so a
-/// name that is not in it is an error here.
-fn check_declared_parameter_type(
-    parameter: &ast::Parameter,
-    resolver: &Resolver<'_>,
-) -> Result<()> {
-    let ast::ParameterKind::Declared(ty) = &parameter.kind else {
-        return Ok(());
-    };
-    if resolver.schema().get_type_def_unchecked(&ty.name).is_none() {
-        crate::bail_parse_error!(
-            "the type {} of parameter ${} is not a registered type",
-            ty.name,
-            parameter.index
-        );
-    }
-    Ok(())
 }
 
 /// Binds an unqualified name for [bind_node].

@@ -879,7 +879,7 @@ pub enum ParameterKind {
     Named(Box<str>),
     /// A marker numbered by its index, with a declared type. A parser does not
     /// make this kind.
-    Declared(Box<Type>),
+    Declared(DialectType),
     /// A column of the row of the caller of a subprogram: a trigger's NEW or
     /// OLD column, or a key of the parent row in a foreign key action. A
     /// parser does not make this kind.
@@ -910,10 +910,10 @@ impl Parameter {
     }
 
     /// A marker numbered by `index` whose value has type `ty`.
-    pub fn declared(index: NonZeroU32, ty: Type) -> Self {
+    pub fn declared(index: NonZeroU32, ty: DialectType) -> Self {
         Self {
             index,
-            kind: ParameterKind::Declared(Box::new(ty)),
+            kind: ParameterKind::Declared(ty),
         }
     }
 
@@ -963,8 +963,10 @@ impl Parameter {
     pub fn custom_type(&self) -> Option<&Type> {
         match &self.kind {
             ParameterKind::CallerColumn { custom_type, .. } => custom_type.as_deref(),
-            ParameterKind::Declared(ty) => Some(ty),
-            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
+            ParameterKind::Declared(_)
+            | ParameterKind::Anonymous
+            | ParameterKind::Numbered
+            | ParameterKind::Named(_) => None,
         }
     }
 
@@ -1043,6 +1045,10 @@ impl Expr {
                 binding: Some(binding),
                 ..
             } => Some(binding.result),
+            Self::Parameter(Parameter {
+                kind: ParameterKind::Declared(ty),
+                ..
+            }) => Some(*ty),
             Self::Resolved { ty, .. } => Some(*ty),
             Self::TypedConst { ty, .. } => Some(*ty),
             Self::FunctionCall { schema_expr, .. } | Self::FunctionCallStar { schema_expr, .. } => {

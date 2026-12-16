@@ -2875,7 +2875,11 @@ fn check_range_offset_type(
     let offset_type = match offset.map(without_wrappers) {
         // A parameter's type comes from where it is used, as a string's does,
         // though `type_of` gives it SQLite's ANY.
-        Some(Expr::Parameter(parameter)) if parameter.custom_type().is_none() => ExprType::Untyped,
+        Some(expr @ Expr::Parameter(parameter))
+            if expr.dialect_type().is_none() && parameter.custom_type().is_none() =>
+        {
+            ExprType::Untyped
+        }
         Some(offset) => without_domain(type_of(offset, env), schema),
         None => ExprType::Null,
     };

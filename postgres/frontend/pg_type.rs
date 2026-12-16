@@ -437,6 +437,12 @@ pub fn type_input(oid: i64) -> Option<TextInput> {
     INPUTS.get(&row.typinput).copied()
 }
 
+/// Arrays and user types read their inputs when the engine converts the
+/// parameter. The server must refuse any other OID without an input.
+pub fn has_stored_input(schema: &turso_core::schema::Schema, oid: i64) -> bool {
+    built_in_array_element(oid).is_some() || crate::catalog::custom_type(schema, oid).is_some()
+}
+
 /// The INPUT of the built-in type that a column declared as `declared_type`
 /// has, when the type does not store its values as text. None for a type
 /// that stores text, such as `name`, and for a name of no built-in type.

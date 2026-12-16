@@ -195,7 +195,7 @@ impl Typer<'_> {
             Expr::Parameter(p) => {
                 let index = p.index.get();
                 let initial = match &p.kind {
-                    ast::ParameterKind::Declared(t) => self.named_type(t)?.id.0,
+                    ast::ParameterKind::Declared(t) => t.id.0,
                     _ => UNKNOWNOID as u32,
                 };
                 let oid = *self.params.borrow_mut().entry(index).or_insert(initial);
@@ -1027,6 +1027,12 @@ impl TypedExpr {
         let source = arg.dialect_type().expect("typed call argument");
         if source == self.ty {
             return;
+        }
+        if let Expr::Resolved { expr, .. } = arg {
+            if let (Kind::Parameter(_), Expr::Parameter(p)) = (&self.kind, &**expr) {
+                *arg = Expr::Parameter(ast::Parameter::declared(p.index, self.ty));
+                return;
+            }
         }
         *arg = Expr::Cast {
             binding: Some(self.cast_binding(source)),

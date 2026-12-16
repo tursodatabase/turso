@@ -428,7 +428,10 @@ fn prepare_statement(
         ));
     }
     let was_aborted = pg_conn.tx.is_aborted();
-    let result = prepare_statement_inner(pg_conn, sql, parameters);
+    let result = prepare_statement_inner(pg_conn, sql, parameters).and_then(|mut stmt| {
+        stmt.complete_types(parameters)?;
+        Ok(stmt)
+    });
     // In PostgreSQL any error inside a transaction block aborts the block,
     // including errors raised before execution: syntax errors, unknown
     // objects, unsupported statements. A snapshot-taking statement that
@@ -452,6 +455,14 @@ fn prepare_statement_inner(
     sql: &str,
     parameters: &[u32],
 ) -> Result<crate::Statement> {
+    if !parameters.is_empty() {
+        let schema = pg_conn.conn.current_schema();
+        for &oid in parameters {
+            if oid != 0 && crate::catalog::type_properties(&schema, i64::from(oid)).is_none() {
+                return Err(crate::error::not_supported(format!("parameter type {oid}")));
+            }
+        }
+    }
     let TranslatedStatement {
         query,
         types,
@@ -694,10 +705,7 @@ fn translate_statement<'a>(
             ));
         }
     }
-    let mut types = turso_core::dialect::StatementTypes {
-        parameters: parameters.to_vec(),
-        results: vec![],
-    };
+    let mut types = turso_core::dialect::StatementTypes::default();
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_functions = Arc::clone(&pg_conn.conn);
     let conn_for_types = Arc::clone(&pg_conn.conn);
@@ -746,15 +754,7 @@ fn translate_statement<'a>(
                 })
         })
         .with_repeated_unique_column_check();
-    let translator = translator.with_parameter_types(
-        parameters
-            .iter()
-            .map(|&oid| match oid {
-                0 => Ok(None),
-                oid => crate::typing_hook::type_name(&pg_conn.conn, oid).map(Some),
-            })
-            .collect::<Result<_>>()?,
-    );
+    let translator = translator.with_parameter_types(parameters.to_vec());
     let translated = translator
         .prepare_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
@@ -4070,6 +4070,28 @@ mod tests {
         .unwrap();
         drop(io);
         super::PgConnection::connect(&db).unwrap()
+    }
+
+    #[test]
+    fn a_row_description_needs_an_oid_for_every_column() {
+        let conn = test_connection();
+        // Prepare the storage query alone to simulate losing the binding.
+        for results in [
+            vec![],
+            vec![turso_core::ast::DialectType {
+                id: turso_core::ast::TypeId(0),
+                modifier: turso_core::ast::TypeMod::NONE,
+            }],
+        ] {
+            let mut stmt = crate::Statement::new(conn.inner().prepare_sqlite("SELECT 1").unwrap())
+                .with_types(turso_core::dialect::StatementTypes {
+                    results,
+                    parameters: vec![],
+                })
+                .with_result_kind(crate::StatementResultKind::Rows);
+            let err = stmt.complete_types(&[]).expect_err("missing result OID");
+            assert_eq!(crate::error::sqlstate(&err), "0A000");
+        }
     }
 
     #[test]

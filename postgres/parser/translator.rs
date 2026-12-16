@@ -154,8 +154,8 @@ pub struct PostgreSQLTranslator {
     /// Whether the translator refuses a UNIQUE constraint that names a column
     /// twice.
     refuses_repeated_unique_column: bool,
-    /// The declared type of each parameter. None requests inference at that position.
-    parameter_types: Vec<Option<ast::Type>>,
+    /// Parameter OIDs from the client. Zero requests inference.
+    parameter_types: Vec<u32>,
 }
 
 /// pg_proc.oid of pg_catalog.pg_typeof(any).
@@ -166,10 +166,7 @@ impl PostgreSQLTranslator {
         Self::default()
     }
 
-    /// A translator that gives the parameter `$n` the declared type
-    /// `types[n - 1]`, when there is one. Each type is named as the type
-    /// registry names it, such as `int4`, not `integer`.
-    pub fn with_parameter_types(mut self, types: Vec<Option<ast::Type>>) -> Self {
+    pub fn with_parameter_types(mut self, types: Vec<u32>) -> Self {
         self.parameter_types = types;
         self
     }
@@ -4340,14 +4337,18 @@ impl PostgreSQLTranslator {
             )
         })?;
 
-        let declared = self
-            .parameter_types
-            .get(param_ref.number as usize - 1)
-            .and_then(Option::as_ref);
-        Ok(ast::Expr::Parameter(match declared {
-            Some(ty) => ast::Parameter::declared(index, ty.clone()),
-            None => ast::Parameter::indexed(index),
-        }))
+        Ok(ast::Expr::Parameter(
+            match self.parameter_types.get(index.get() as usize - 1) {
+                None | Some(0) => ast::Parameter::indexed(index),
+                Some(&oid) => ast::Parameter::declared(
+                    index,
+                    ast::DialectType {
+                        id: ast::TypeId(oid),
+                        modifier: ast::TypeMod::NONE,
+                    },
+                ),
+            },
+        ))
     }
 
     /// Translates an IS [NOT] TRUE, FALSE or UNKNOWN test.
@@ -12834,14 +12835,9 @@ mod tests {
 
     #[test]
     fn a_parameter_has_the_type_that_is_declared_for_it() {
-        let int4 = ast::Type {
-            name: "int4".to_string(),
-            size: None,
-            array_dimensions: 0,
-        };
         let parsed = crate::parse("SELECT $1, $2, $3").unwrap();
         let translated = PostgreSQLTranslator::new()
-            .with_parameter_types(vec![None, Some(int4.clone())])
+            .with_parameter_types(vec![0, 23])
             .prepare(&parsed)
             .unwrap();
         let ast::Stmt::Select(select) = translated else {
@@ -12854,13 +12850,13 @@ mod tests {
             .iter()
             .map(|column| match column {
                 ast::ResultColumn::Expr(expr, _) => match expr.as_ref() {
-                    ast::Expr::Parameter(parameter) => parameter.custom_type().cloned(),
+                    ast::Expr::Parameter(_) => expr.dialect_type().map(|ty| ty.id.0),
                     other => panic!("not a parameter: {other:?}"),
                 },
                 other => panic!("not an expression: {other:?}"),
             })
             .collect::<Vec<_>>();
-        assert_eq!(kinds, vec![None, Some(int4), None]);
+        assert_eq!(kinds, vec![None, Some(23), None]);
     }
 
     #[test]
