@@ -102,16 +102,16 @@ impl From<u8> for DropBehavior {
 pub struct Transaction<'conn> {
     conn: &'conn Connection,
     drop_behavior: DropBehavior,
-    begins: u64,
+    id: u64,
     in_progress: bool,
 }
 
 impl Transaction<'_> {
     /// Begin a new transaction. Cannot be nested;
     ///
-    /// Even though we don't mutate the connection, we take a `&mut Connection`
-    /// to prevent nested transactions on the same connection. For cases
-    /// where this is unacceptable, [`Transaction::new_unchecked`] is available.
+    /// The mutable borrow prevents nested transactions through this handle.
+    /// Clones share the session and cannot run SQL in this transaction.
+    /// See [`Transaction::new_unchecked`] for the shared-borrow variant.
     #[inline]
     pub async fn new(
         conn: &mut Connection,
@@ -124,16 +124,15 @@ impl Transaction<'_> {
     ///
     /// If a transaction is already open, this will return an error. Where
     /// possible, [`Transaction::new`] should be preferred, as it provides a
-    /// compile-time guarantee that transactions are not nested.
+    /// compile-time check against nesting through the same handle.
     #[inline]
     pub async fn new_unchecked(
         conn: &Connection,
         behavior: TransactionBehavior,
     ) -> Result<Transaction<'_>> {
-        conn.transaction_control(behavior.begin_sql(), None).await?;
-        let begins = conn.note_transaction_begin();
+        let id = conn.begin_transaction(behavior).await?;
         Ok(Transaction {
-            begins,
+            id,
             conn,
             drop_behavior: DropBehavior::Rollback,
             in_progress: true,
@@ -174,10 +173,7 @@ impl Transaction<'_> {
         // SQL on the connection can end this transaction and start another one.
         // Commit what is open, as SQL and rusqlite do, but never a transaction
         // that another live handle started.
-        let target = self.conn.transaction_target(self.begins)?;
-        self.conn
-            .transaction_control("COMMIT", Some(target))
-            .await?;
+        self.conn.end_transaction(self.id, "COMMIT").await?;
         self.in_progress = false;
         Ok(())
     }
@@ -190,10 +186,7 @@ impl Transaction<'_> {
 
     #[inline]
     async fn _rollback(&mut self) -> Result<()> {
-        let target = self.conn.transaction_target(self.begins)?;
-        self.conn
-            .transaction_control("ROLLBACK", Some(target))
-            .await?;
+        self.conn.end_transaction(self.id, "ROLLBACK").await?;
         self.in_progress = false;
         Ok(())
     }
@@ -211,7 +204,6 @@ impl Transaction<'_> {
     #[inline]
     async fn _finish(&mut self) -> Result<()> {
         if self.conn.is_autocommit()? {
-            self.in_progress = false;
             return Ok(());
         }
         match self.drop_behavior() {
@@ -242,8 +234,7 @@ impl Drop for Transaction<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.in_progress {
-            self.conn
-                .defer_transaction(self.begins, self.drop_behavior());
+            self.conn.defer_transaction(self.id, self.drop_behavior());
         }
     }
 }

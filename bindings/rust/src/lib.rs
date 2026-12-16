@@ -390,10 +390,18 @@ impl Database {
 }
 
 /// A prepared statement.
-#[derive(Clone)]
 pub struct Statement {
     conn: Connection,
     inner: Arc<Mutex<StatementState>>,
+}
+
+impl Clone for Statement {
+    fn clone(&self) -> Self {
+        Self {
+            conn: self.conn.for_statement(),
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 struct StatementState {
@@ -447,7 +455,7 @@ impl Drop for Execute<'_> {
 impl Statement {
     fn new(conn: &Connection, stmt: Box<turso_sdk_kit::rsapi::TursoStatement>) -> Self {
         Self {
-            conn: conn.clone(),
+            conn: conn.for_statement(),
             inner: Arc::new(Mutex::new(StatementState {
                 inner: stmt,
                 generation: 0,
