@@ -227,6 +227,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// engine-generated and AST-only statements use that representation.
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)>;
 
+    /// Parse SQL prepared directly on a core connection using its session catalog.
+    fn parse_for_prepare(&self, conn: &Arc<Connection>, sql: &str) -> Result<(Option<Cmd>, usize)>;
+
     /// Parse the first statement in SQL that core keeps: the stored
     /// definitions of tables, indexes, views, triggers and virtual tables,
     /// the statements that `ALTER TABLE` generates, the built-in

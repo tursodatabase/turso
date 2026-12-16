@@ -98,6 +98,14 @@ impl Dialect for DialectThatCannotParse {
         self.parse_internal(sql)
     }
 
+    fn parse_for_prepare(
+        &self,
+        conn: &std::sync::Arc<crate::Connection>,
+        sql: &str,
+    ) -> Result<(Option<ast::Cmd>, usize)> {
+        conn.dialect().parse(sql)
+    }
+
     fn parse_internal(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
         Err(asked_to_parse(sql))
     }

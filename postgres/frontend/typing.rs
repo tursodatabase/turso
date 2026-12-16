@@ -822,7 +822,7 @@ mod tests {
         let cmd = ast::Cmd::Stmt(ast::Stmt::Select(select(call)));
         let _ = connect()
             .inner()
-            .prepare_translated_cmd(cmd, "SELECT int4pl(40, 2)")
+            .prepare_generated_cmd(cmd, "SELECT int4pl(40, 2)")
             .unwrap();
     }
 

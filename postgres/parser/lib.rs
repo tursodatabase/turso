@@ -252,6 +252,19 @@ fn is_reserved_role_name_error(message: &str) -> bool {
         || message.ends_with(" cannot be used as a role name here")
 }
 
+/// Whether the statement has a query to analyze for result and parameter types.
+pub fn is_query(parsed: &ParseResult) -> bool {
+    matches!(
+        first_statement(parsed),
+        Some(
+            NodeEnum::SelectStmt(_)
+                | NodeEnum::InsertStmt(_)
+                | NodeEnum::UpdateStmt(_)
+                | NodeEnum::DeleteStmt(_)
+        )
+    )
+}
+
 /// Whether the first statement in `parsed` sends rows to the client.
 pub fn returns_rows(parsed: &ParseResult) -> bool {
     match first_statement(parsed) {

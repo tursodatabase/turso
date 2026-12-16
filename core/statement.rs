@@ -1286,6 +1286,7 @@ impl Statement {
                 mode,
                 &self.program.sql,
                 self.origin,
+                self.sql_text,
             )?
         };
 

@@ -112,6 +112,14 @@ impl Dialect for SqliteDialect {
         self.parse_internal(sql)
     }
 
+    fn parse_for_prepare(
+        &self,
+        conn: &std::sync::Arc<turso_core::Connection>,
+        sql: &str,
+    ) -> Result<(Option<ast::Cmd>, usize)> {
+        conn.dialect().parse(sql)
+    }
+
     fn parse_internal(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
         let mut parser = Parser::new(sql.as_bytes());
         let cmd = parser.next_cmd()?;

@@ -95,6 +95,7 @@ pub fn translate(
     query_mode: QueryMode,
     input: &str,
     origin: crate::statement::StatementOrigin,
+    text: crate::statement::SqlText,
 ) -> Result<Program> {
     tracing::trace!("querying {}", input);
     let change_cnt_on = matches!(
@@ -1304,6 +1305,7 @@ mod tests {
             QueryMode::Normal,
             "",
             crate::statement::StatementOrigin::Root,
+            crate::statement::SqlText::Dialect,
         );
         let err = result.unwrap_err().to_string();
         assert!(
@@ -1358,6 +1360,7 @@ mod tests {
             QueryMode::Normal,
             "",
             crate::statement::StatementOrigin::Root,
+            crate::statement::SqlText::Dialect,
         )
         .expect_err("translation should fail with malformed sqlite_sequence");
         match err {
@@ -1394,6 +1397,7 @@ mod tests {
             QueryMode::Normal,
             "",
             crate::statement::StatementOrigin::Root,
+            crate::statement::SqlText::Dialect,
         )
         .expect_err("translation should fail with missing sqlite_sequence");
         match err {

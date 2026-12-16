@@ -2794,7 +2794,7 @@ pub(crate) fn undefined_schema(schema: &str) -> LimboError {
 }
 
 fn noop_statement(conn: &Arc<Connection>) -> Result<Statement> {
-    conn.prepare("SELECT 0 WHERE 0")
+    conn.prepare_sqlite("SELECT 0 WHERE 0")
 }
 
 fn handle_pg_set(pg_conn: &Arc<PgConnectionInner>, set_stmt: &PgSetStmt) -> Result<Statement> {
