@@ -129,18 +129,17 @@ fn integer_ops_strategy(operator: u32) -> Option<i16> {
 fn integer_ops() -> u32 {
     PG_OPFAMILY
         .iter()
-        .find(|row| row.opfname == "integer_ops" && row.opfmethod == btree())
+        .find(|row| row.opfname == "integer_ops" && row.opfmethod == access_method("btree"))
         .map(|row| row.oid)
         .expect("pg_opfamily has integer_ops")
 }
 
-/// The oid of access method btree.
-fn btree() -> u32 {
+fn access_method(name: &str) -> u32 {
     turso_pg_catalog::PG_AM
         .iter()
-        .find(|row| row.amname == "btree")
+        .find(|row| row.amname == name)
         .map(|row| row.oid)
-        .expect("pg_am has btree")
+        .expect("registered access method")
 }
 
 /// The oid of schema pg_catalog.
