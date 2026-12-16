@@ -6362,10 +6362,7 @@ pub fn op_program(
                                 return Err(LimboError::Busy.into());
                             }
                         },
-                        Err(error)
-                            if error.is_constraint_failure()
-                                && !error.is_foreign_key_constraint() =>
-                        {
+                        Err(error) if error.takes_statement_conflict_clause() => {
                             if program.resolve_type != ResolveType::Ignore {
                                 subprogram_aborted = true;
                                 finish_subprogram(

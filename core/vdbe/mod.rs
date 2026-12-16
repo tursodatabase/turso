@@ -3497,8 +3497,7 @@ impl Program {
             {
                 Some(ProgramStep::Busy)
             }
-            err if (err.is_constraint_failure()
-                && !err.is_foreign_key_constraint()
+            err if (err.takes_statement_conflict_clause()
                 && self.resolve_type == ResolveType::Fail)
                 || matches!(err, LimboError::Raise(ResolveType::Fail, _)) =>
             {
@@ -4164,7 +4163,7 @@ impl Program {
             Some(LimboError::RaiseIgnore) => true,
             Some(LimboError::Raise(ResolveType::Fail, _)) => true,
             Some(error) if error.is_constraint_failure() => {
-                !error.is_foreign_key_constraint() && self.resolve_type == ResolveType::Fail
+                error.takes_statement_conflict_clause() && self.resolve_type == ResolveType::Fail
             }
             _ => false,
         };
@@ -4261,8 +4260,8 @@ impl Program {
                 // For ON CONFLICT FAIL, do NOT rollback the statement savepoint —
                 // changes made before the error should persist.
                 // For all other resolve types (ABORT, ROLLBACK, etc.), rollback the statement.
-                let is_fail_constraint = (err.is_some_and(LimboError::is_constraint_failure)
-                    && !err.is_some_and(LimboError::is_foreign_key_constraint)
+                let is_fail_constraint = (err
+                    .is_some_and(LimboError::takes_statement_conflict_clause)
                     && self.resolve_type == ResolveType::Fail)
                     || matches!(err, Some(LimboError::Raise(ResolveType::Fail, _)));
                 if !is_fail_constraint {
@@ -4335,9 +4334,10 @@ impl Program {
                     if error.is_constraint_failure()
                         || matches!(error, LimboError::Raise(_, _)) =>
                 {
-                    let effective_resolve = match err {
-                        Some(LimboError::Raise(rt, _)) => *rt,
-                        _ => self.resolve_type,
+                    let effective_resolve = match error {
+                        LimboError::Raise(rt, _) => *rt,
+                        error if error.takes_statement_conflict_clause() => self.resolve_type,
+                        _ => ResolveType::Abort,
                     };
                     match effective_resolve {
                         ResolveType::Rollback => {

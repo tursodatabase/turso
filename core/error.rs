@@ -712,6 +712,19 @@ impl LimboError {
         )
     }
 
+    /// Whether the conflict clause of the statement (`INSERT OR FAIL`, `UPDATE OR ROLLBACK`
+    /// and so on) decides what the error undoes. It does for a failed constraint, but not for
+    /// a foreign key violation or for a value that a STRICT column cannot store: SQLite raises
+    /// these errors outside its conflict handling, so they undo the statement as ABORT does.
+    pub(crate) fn takes_statement_conflict_clause(&self) -> bool {
+        self.is_constraint_failure()
+            && !self.is_foreign_key_constraint()
+            && !matches!(
+                self,
+                Self::ConstraintViolation(violation) if violation.kind == ConstraintKind::Datatype
+            )
+    }
+
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {
         match self {
             Self::ForeignKeyConstraint(_) => true,

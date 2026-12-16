@@ -702,6 +702,97 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
     Ok(())
 }
 
+/// A STRICT type error is not a conflict that the statement's conflict clause
+/// resolves. SQLite raises it with OP_TypeCheck, which always uses OE_Abort, so
+/// under every clause the statement fails, its changes are undone and the
+/// transaction stays open. The same applies when the type error happens in a
+/// trigger that the statement fires.
+#[turso_macros::test]
+fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let ddl = [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER) STRICT",
+        "CREATE TABLE log(id INTEGER PRIMARY KEY, v INTEGER) STRICT",
+    ];
+    let mut failures: Vec<String> = Vec::new();
+
+    let trigger_sets: [&[&str]; 2] = [
+        &[],
+        &[
+            "CREATE TRIGGER t_ai AFTER INSERT ON t WHEN new.v = 99 BEGIN \
+             INSERT INTO log VALUES (new.id, 'x'); END",
+            "CREATE TRIGGER t_au AFTER UPDATE ON t WHEN new.v = 99 BEGIN \
+             INSERT INTO log VALUES (new.id, 'x'); END",
+        ],
+    ];
+
+    for triggers in trigger_sets {
+        for clause in ["ROLLBACK", "FAIL", "ABORT", "IGNORE", "REPLACE"] {
+            for failing_sql in [
+                format!("INSERT OR {clause} INTO t VALUES (4, 'x')"),
+                format!("UPDATE OR {clause} t SET v = 'x' WHERE id = 1"),
+                format!("INSERT OR {clause} INTO t VALUES (4, 99)"),
+                format!("UPDATE OR {clause} t SET v = 99 WHERE id = 1"),
+            ] {
+                let label = format!("{failing_sql} with triggers {triggers:?}");
+                let label = label.as_str();
+
+                let limbo_db = TempDatabase::builder()
+                    .with_db_name("strict_type_error.db")
+                    .build();
+                let limbo_conn = limbo_db.connect_limbo();
+                let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+                for sql in ddl
+                    .into_iter()
+                    .chain(["INSERT INTO t VALUES (1, 1), (2, 2)"])
+                    .chain(triggers.iter().copied())
+                    .chain(["BEGIN", "INSERT INTO t VALUES (3, 3)"])
+                {
+                    limbo_conn.execute(sql).unwrap();
+                    sqlite_conn.execute_batch(sql).unwrap();
+                }
+
+                let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
+                let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
+                if limbo_result != sqlite_result {
+                    failures.push(format!(
+                        "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                    ));
+                }
+
+                let limbo_autocommit = limbo_conn.get_auto_commit();
+                let sqlite_autocommit = sqlite_conn.is_autocommit();
+                if limbo_autocommit != sqlite_autocommit {
+                    failures.push(format!(
+                        "[{label}] autocommit: sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
+                    ));
+                }
+
+                for query in [
+                    "SELECT id, v FROM t ORDER BY id",
+                    "SELECT id, v FROM log ORDER BY id",
+                ] {
+                    if let Some(e) = compare_tables(label, &sqlite_conn, &limbo_conn, query) {
+                        failures.push(e);
+                    }
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in STRICT type error test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
 /// A trigger body that halts with an error at runtime makes the firing
 /// statement may-abort, so the statement opens a savepoint and the error
 /// undoes the rows it wrote before, whatever its conflict clause. SQLite
