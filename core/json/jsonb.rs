@@ -1088,12 +1088,29 @@ pub type ObjectIteratorItem<'a> = (&'a [u8], usize, ObjectIteratorState);
 
 /// Builds the JSON text bytes for [Jsonb::normalize_for_constructor], with
 /// fallible growth and the engine value size limit.
-#[derive(Default)]
 struct JsonTextBuilder {
     bytes: ValueBlob,
 }
 
 impl JsonTextBuilder {
+    fn new() -> Self {
+        Self {
+            bytes: crate::alloc::vec![],
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> PResult<()> {
+        self.reserve(1)?;
+        self.bytes.push(byte);
+        Ok(())
+    }
+
+    fn extend(&mut self, bytes: &[u8]) -> PResult<()> {
+        self.reserve(bytes.len())?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
     fn reserve(&mut self, extra: usize) -> PResult<()> {
         let new_len = self
             .bytes
@@ -1106,18 +1123,6 @@ impl JsonTextBuilder {
                 .try_reserve(extra)
                 .map_err(|_| PError::OutOfMemory)?;
         }
-        Ok(())
-    }
-
-    fn push(&mut self, byte: u8) -> PResult<()> {
-        self.reserve(1)?;
-        self.bytes.push(byte);
-        Ok(())
-    }
-
-    fn extend(&mut self, bytes: &[u8]) -> PResult<()> {
-        self.reserve(bytes.len())?;
-        self.bytes.extend_from_slice(bytes);
         Ok(())
     }
 }
@@ -1218,7 +1223,7 @@ impl Jsonb {
     /// not UTF-8 stay as they are, unlike [Jsonb::to_string] followed by a
     /// parse.
     pub(super) fn normalize_for_constructor(&self) -> PResult<Self> {
-        let mut out = JsonTextBuilder::default();
+        let mut out = JsonTextBuilder::new();
         let mut scratch = String::new();
         self.write_json_text_bytes(&mut out, 0, 0, &mut scratch)?;
         let text = out.bytes;
@@ -1298,6 +1303,12 @@ impl Jsonb {
                     out.extend(payload)?;
                 } else {
                     scratch.clear();
+                    let reserve = len.saturating_add(4).max(24);
+                    if scratch.capacity() < reserve {
+                        scratch
+                            .try_reserve(reserve)
+                            .map_err(|_| PError::OutOfMemory)?;
+                    }
                     self.serialize_number(scratch, cursor, len, &element_type)
                         .map_err(|error| parse_error(&error.to_string(), cursor))?;
                     out.extend(scratch.as_bytes())?;
@@ -4049,19 +4060,6 @@ fn parse_error(msg: &str, location: usize) -> PError {
     }
 }
 
-/// The payload size after escaping `byte`, or None when it passes the
-/// engine value size limit.
-fn add_escaped_payload_size(payload_size: usize, byte: u8) -> Option<usize> {
-    let added = match byte {
-        b'\\' | b'"' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D => 1,
-        0..=0x1F => 5,
-        _ => 0,
-    };
-    payload_size
-        .checked_add(added)
-        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
-}
-
 /// Appends to `data` the JSONB string element for `text`, as
 /// [Jsonb::from_string_literal] makes it.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
@@ -4087,7 +4085,13 @@ pub(crate) fn append_string_literal(
     };
     let header = JsonbHeader::new(element_type, payload_size).into_bytes();
     let header = header.as_bytes();
-    data.try_reserve(header.len() + payload_size)
+    let total = data
+        .len()
+        .checked_add(header.len())
+        .and_then(|size| size.checked_add(payload_size))
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+        .ok_or(PError::TooBig)?;
+    data.try_reserve(total - data.len())
         .map_err(|_| PError::OutOfMemory)?;
     data.extend_from_slice(header);
     if payload_size == bytes.len() {
@@ -4097,6 +4101,19 @@ pub(crate) fn append_string_literal(
         append_escaped_bytes(data, text, bytes, first_escape, true);
     }
     Ok(())
+}
+
+/// The payload size after escaping `byte`, or None when it passes the
+/// engine value size limit.
+fn add_escaped_payload_size(payload_size: usize, byte: u8) -> Option<usize> {
+    let added = match byte {
+        b'\\' | b'"' | 0x08 | 0x09 | 0x0A | 0x0C | 0x0D => 1,
+        0..=0x1F => 5,
+        _ => 0,
+    };
+    payload_size
+        .checked_add(added)
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
 }
 
 /// Appends to `data` the TEXTRAW JSONB string element for `text`: the

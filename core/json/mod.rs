@@ -265,11 +265,13 @@ pub(crate) fn append_dbtype_as_jsonb(
             jsonb::append_string_literal(data, text.as_str())?;
         }
         ValueRef::Numeric(Numeric::Integer(int)) if !matches!(strict, Conv::ToString) => {
+            ensure_constructor_room(data, 32)?;
             jsonb::append_i64(data, int)?;
         }
         ValueRef::Numeric(Numeric::Float(float)) if !matches!(strict, Conv::ToString) => {
-            jsonb::append_number_text(data, &float_json_text(float.into(), strict))
-                .map_err(malformed_json_error)?;
+            let text = float_json_text(float.into(), strict);
+            ensure_constructor_room(data, text.len().saturating_add(32))?;
+            jsonb::append_number_text(data, &text).map_err(malformed_json_error)?;
         }
         _ => {
             let json = convert_ref_dbtype_to_jsonb(val, strict)?;
@@ -285,11 +287,25 @@ pub(crate) fn append_dbtype_as_jsonb(
                 json
             };
             let json = json.data();
+            ensure_constructor_room(data, json.len())?;
             data.try_reserve(json.len())?;
             data.extend_from_slice(&json);
         }
     }
     Ok(())
+}
+
+/// Checks that a constructed container has room for `extra` more bytes.
+fn ensure_constructor_room(data: &ValueBlob, extra: usize) -> crate::Result<()> {
+    checked_constructor_room(data.len(), extra)
+        .map(|_| ())
+        .ok_or(LimboError::TooBig)
+}
+
+fn checked_constructor_room(current: usize, extra: usize) -> Option<usize> {
+    current
+        .checked_add(extra)
+        .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
 }
 
 /// The JSON text of the REAL value `float`.
@@ -2317,5 +2333,13 @@ mod tests {
         assert!(is_jsonb_blob(invalid_utf8_key));
         let jsonb = Jsonb::from_raw_data(invalid_utf8_key).unwrap();
         assert_eq!(jsonb.to_string().unwrap(), "{\"aaaaaa\u{FFFD}\":null}");
+    }
+
+    #[test]
+    fn constructor_room_limit_is_checked() {
+        let max = crate::Value::MAX_BLOB_LENGTH as usize;
+        assert_eq!(checked_constructor_room(max - 5, 5), Some(max));
+        assert_eq!(checked_constructor_room(max - 4, 5), None);
+        assert_eq!(checked_constructor_room(usize::MAX, 1), None);
     }
 }
