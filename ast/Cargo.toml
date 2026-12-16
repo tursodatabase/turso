@@ -21,10 +21,10 @@ simulator = []
 
 [dependencies]
 bitflags = { workspace = true }
+compact_str = "0.8.1"
 miette = { workspace = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 serde = { workspace = true, optional = true, features = ["derive", "rc"] }
-smallvec = { version = "1.15.1", features = ["const_new", "union"] }
 thiserror = { workspace = true }
 turso_macros = { workspace = true }

@@ -1545,32 +1545,19 @@ pub struct GroupBy {
     pub having: Option<Box<Expr>>, // HAVING clause on a non-aggregate query
 }
 
-/// The UTF-8 text of a [Name]. Most names are short, thus the text of a name
-/// of up to 16 bytes stays inline, and the parse of the name makes no
-/// allocation. With the `union` feature of smallvec, the list takes 24 bytes,
-/// as a `String` does.
-type NameText = smallvec::SmallVec<[u8; 16]>;
+/// The text of a [Name]. Most names are short, thus the text of a name of up
+/// to 24 bytes stays inline, and the parse of the name makes no allocation. A
+/// `CompactString` takes 24 bytes, as a `String` does.
+type NameText = compact_str::CompactString;
 
 /// identifier or string or `CROSS` or `FULL` or `INNER` or `LEFT` or `NATURAL` or `OUTER` or `RIGHT`.
 ///
 /// Two Names are equal if they refer to the same identifier, regardless of
 /// quoting style (e.g. `ABORT` and `"ABORT"` are the same identifier).
-#[derive(Eq)]
+#[derive(Clone, Eq)]
 pub struct Name {
     quote: Option<char>,
-    /// Each constructor stores the bytes of a `str`, thus the bytes are UTF-8.
     value: NameText,
-}
-
-impl Clone for Name {
-    /// The `Clone` of a `SmallVec` pushes the items one by one.
-    /// `from_slice` copies the bytes in one step.
-    fn clone(&self) -> Self {
-        Self {
-            quote: self.quote,
-            value: NameText::from_slice(&self.value),
-        }
-    }
 }
 
 impl std::fmt::Debug for Name {
@@ -1635,16 +1622,16 @@ impl Name {
     /// (e.g. if s = "\"str\"" - the name value will contain quotes and translation to SQL will give us """str""")
     pub fn exact(s: String) -> Self {
         Self {
-            value: NameText::from_vec(s.into_bytes()),
+            value: NameText::from(s),
             quote: None,
         }
     }
-    /// As [Name::exact], from a copy of `s`. The copy of a name of up to 16
+    /// As [Name::exact], from a copy of `s`. The copy of a name of up to 24
     /// bytes stays inline, thus it makes no allocation. [Name::exact] takes
     /// the buffer of a long String, and copies a short one and frees it.
     pub fn exact_str(s: &str) -> Self {
         Self {
-            value: NameText::from_slice(s.as_bytes()),
+            value: NameText::new(s),
             quote: None,
         }
     }
@@ -1654,7 +1641,7 @@ impl Name {
     }
     pub const fn empty() -> Self {
         Self {
-            value: NameText::new_const(),
+            value: NameText::const_new(""),
             quote: None,
         }
     }
@@ -1662,7 +1649,7 @@ impl Name {
     /// remembering the bracket quoting so the name renders back as written.
     pub fn bracketed(s: String) -> Self {
         Self {
-            value: NameText::from_vec(s.into_bytes()),
+            value: NameText::from(s),
             quote: Some('['),
         }
     }
@@ -1685,9 +1672,9 @@ impl Name {
             let doubled = [bytes[0]; 2];
             let doubled = std::str::from_utf8(&doubled).expect("a quote is ASCII");
             let value = if inner.contains(doubled) {
-                NameText::from_vec(inner.replace(doubled, &doubled[..1]).into_bytes())
+                NameText::from(inner.replace(doubled, &doubled[..1]))
             } else {
-                NameText::from_slice(inner.as_bytes())
+                NameText::new(inner)
             };
             Name {
                 value,
@@ -1697,12 +1684,12 @@ impl Name {
             assert!(s.len() >= 2);
             assert!(bytes[bytes.len() - 1] == b']');
             Name {
-                value: NameText::from_slice(&bytes[1..bytes.len() - 1]),
+                value: NameText::new(&s[1..s.len() - 1]),
                 quote: Some('['),
             }
         } else {
             Name {
-                value: NameText::from_slice(bytes),
+                value: NameText::new(s),
                 quote: None,
             }
         }
@@ -1710,21 +1697,13 @@ impl Name {
 
     /// Return string value of the name
     pub fn as_str(&self) -> &str {
-        // SAFETY: each constructor stores the bytes of a `str`, and no method
-        // changes them.
-        unsafe { std::str::from_utf8_unchecked(&self.value) }
+        self.value.as_str()
     }
 
-    /// Return the string value of the name. A name of more than 16 bytes
+    /// Return the string value of the name. A name of more than 24 bytes
     /// gives its buffer without a copy.
     pub fn into_string(self) -> String {
-        if !self.value.spilled() {
-            // A copy of the str has the exact size. `into_vec` collects an
-            // inline list into a Vec with room for 8 bytes or more.
-            return self.as_str().to_owned();
-        }
-        // SAFETY: as in `as_str`, the bytes are UTF-8.
-        unsafe { String::from_utf8_unchecked(self.value.into_vec()) }
+        self.value.into_string()
     }
 
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)

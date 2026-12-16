@@ -7232,9 +7232,9 @@ name = "turso_ast"
 version = "0.9.0-pre.10"
 dependencies = [
  "bitflags 2.13.2",
+ "compact_str",
  "miette",
  "serde",
- "smallvec",
  "strum",
  "strum_macros",
  "thiserror 2.0.16",
