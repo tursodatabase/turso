@@ -309,6 +309,80 @@ impl Statement {
     fn has_execution_error(&self) -> bool {
         self.state.borrow().execution_error.is_some()
     }
+    fn table_function(
+        &self,
+        id: ast::TableInternalId,
+        table: &turso_core::schema::Table,
+        args: &mut [Box<ast::Expr>],
+        bind: &mut BindOperand<'_>,
+    ) -> Result<()> {
+        let name = turso_pg_parser::translator::written_table_function(table.name());
+        for arg in args.iter_mut() {
+            self.expression(arg, SubqueryOrigin::ExprWithoutFromClause, false, bind)?;
+        }
+        let mut state = self.state.borrow_mut();
+        let arm = state.current_arm();
+        if table.name() == "json_each" {
+            // The recordset translator reads the JSON document from
+            // value and the name of its kind from type. This scan is
+            // internal. User calls of json_each scan pg_json_each.
+            let mut columns = vec![];
+            for (column, oid) in [("key", 23), ("value", 114), ("type", 25)] {
+                columns.push(Column {
+                    name: column.into(),
+                    ty: ast::DialectType {
+                        id: ast::TypeId(oid),
+                        modifier: ast::TypeMod::NONE,
+                    },
+                    collation: Builtins.pg_type(i64::from(oid)).unwrap().collation,
+                });
+            }
+            let relation = Relation {
+                name: table.name().into(),
+                columns,
+                ..Default::default()
+            };
+            self.bound
+                .borrow_mut()
+                .tables
+                .insert(id.into(), (0, relation));
+            return Ok(());
+        }
+        let Some(name) = name else { return Ok(()) };
+        let typer = self.typer();
+        let clauses = &mut arm.query.clauses;
+        let values = clauses.split_off(clauses.len() - args.len());
+        let mut relation = Relation {
+            name: name.into(),
+            ..Default::default()
+        };
+        // transformRangeFunction expands a multi-argument unnest into one
+        // independently resolved call per array.
+        if name == "unnest" {
+            for value in values {
+                clauses.push(
+                    typer
+                        .project_call(&mut relation, vec![value])
+                        .map_err(analysis_error)?,
+                );
+            }
+        } else {
+            clauses.push(
+                typer
+                    .project_call(&mut relation, values)
+                    .map_err(analysis_error)?,
+            );
+        }
+        for (col, physical) in relation.columns.iter_mut().zip(table.columns()) {
+            col.name.clone_from(&physical.name);
+        }
+        self.bound
+            .borrow_mut()
+            .tables
+            .insert(id.into(), (0, relation));
+        Ok(())
+    }
+
     fn check_order(&self, expr: &ast::Expr) -> Result<()> {
         if matches!(expr, ast::Expr::Literal(ast::Literal::Keyword(word)) if turso_pg_parser::role_keyword::RoleKeyword::from_word(word).is_some())
         {

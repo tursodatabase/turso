@@ -7306,6 +7306,14 @@ pub fn unnest_column_name(array: usize) -> String {
     }
 }
 
+/// The PostgreSQL function for which the translator made this table scan.
+pub fn written_table_function(engine: &str) -> Option<&'static str> {
+    REWRITTEN_FUNCTIONS
+        .iter()
+        .find(|f| f.engine_name == engine)
+        .map(|f| f.name)
+}
+
 fn rewritten_function(name: &str) -> Option<&'static RewrittenFunction> {
     REWRITTEN_FUNCTIONS
         .iter()
