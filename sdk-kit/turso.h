@@ -336,6 +336,12 @@ bool turso_connection_get_autocommit(const turso_connection_t *self);
 /** Get last insert rowid for the connection or 0 if no inserts happened before */
 int64_t turso_connection_last_insert_rowid(const turso_connection_t *self);
 
+/** Interrupt the statement running on the connection; its turso_statement_step/execute call then returns TURSO_INTERRUPT
+ * Does nothing if no statement is running
+ * Safe to call from another thread while a statement is running
+ */
+void turso_connection_interrupt(const turso_connection_t *self);
+
 
 /** Register or replace a per-connection managed scalar function. */
 turso_status_code_t turso_connection_register_scalar_function(
