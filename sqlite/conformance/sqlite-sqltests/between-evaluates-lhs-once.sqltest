@@ -1,0 +1,54 @@
+# #5152: BETWEEN evaluated its left side twice per row when the WHERE
+# rewrite expanded it into two comparisons and the bounds were not both
+# literals. The snapshots pin the bytecode: the subquery / nondeterministic
+# left side must be translated once and reused for both bounds.
+
+@database :memory:
+
+setup between_schema {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, lo INTEGER, hi INTEGER);
+    INSERT INTO t VALUES (1, 1, 2), (2, 3, 4), (3, 1, 4);
+}
+
+@setup between_schema
+test between_subquery_lhs_column_bounds {
+    SELECT id FROM t WHERE (SELECT max(id) FROM t) BETWEEN lo AND hi ORDER BY id;
+}
+expect {
+    2
+    3
+}
+
+@setup between_schema
+test between_subquery_lhs_column_bounds_not {
+    SELECT id FROM t WHERE (SELECT max(id) FROM t) NOT BETWEEN lo AND hi ORDER BY id;
+}
+expect {
+    1
+}
+
+@setup between_schema
+test between_nondeterministic_lhs_column_bounds {
+    SELECT count(*) FROM t WHERE abs(random()) % 10 BETWEEN -1 AND 9;
+}
+expect {
+    3
+}
+
+@setup between_schema
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+snapshot between_subquery_lhs_column_bounds {
+    SELECT id FROM t WHERE (SELECT max(id) FROM t) BETWEEN lo AND hi;
+}
+
+@setup between_schema
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+snapshot between_subquery_lhs_literal_bounds {
+    SELECT id FROM t WHERE (SELECT max(id) FROM t) BETWEEN 1 AND 3;
+}
+
+@setup between_schema
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+snapshot between_nondeterministic_lhs_column_bounds {
+    SELECT id FROM t WHERE abs(random()) % 10 BETWEEN lo AND hi;
+}
