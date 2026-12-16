@@ -75,6 +75,15 @@ impl Typer<'_> {
         let oid = detail.funcid as u32;
         match detail.code {
             FuncDetailCode::NotFound => {
+                if names.len() == 1
+                    && args.len() == 1
+                    && (args[0].oid() == RECORDOID
+                        || self.type_row(args[0].oid())?.kind == TypeKind::Composite)
+                {
+                    if let Some(field) = self.project(&args[0], name)? {
+                        return Ok(field);
+                    }
+                }
                 return Err(Error::Rejected(resolve::error::function_does_not_exist(
                     &function::func_signature_string(self.catalog, &names.join("."), &actual),
                 )));
@@ -150,6 +159,68 @@ impl Typer<'_> {
             targets.into_iter().map(|t| t as u32).collect(),
         )?;
         Ok(call)
+    }
+
+    pub(super) fn project(&self, row: &TypedExpr, name: &str) -> Result<Option<TypedExpr>> {
+        let Some(columns) = self.row_columns(row) else {
+            return Ok(None);
+        };
+        columns
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name == name)
+            .map(|(index, column)| self.field(row, index, column))
+            .transpose()
+    }
+
+    pub(super) fn row_columns(&self, row: &TypedExpr) -> Option<Vec<Column>> {
+        if row.kind == Kind::Row && row.oid() == RECORDOID {
+            return Some(
+                row.children
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| Column {
+                        name: format!("f{}", i + 1),
+                        ty: e.ty,
+                        collation: e.collation,
+                    })
+                    .collect(),
+            );
+        }
+        if let Kind::Column {
+            depth: _,
+            relation,
+            column,
+        } = row.kind
+        {
+            let table = &self.bound.borrow().tables[&relation].1;
+            if column == usize::MAX {
+                return Some(table.columns.clone());
+            }
+            if row.oid() == RECORDOID {
+                return table.record_fields.get(&column).cloned();
+            }
+        }
+        self.relations
+            .iter()
+            .find(|r| r.row_type == row.ty.id.0)
+            .map(|r| r.columns.clone())
+    }
+
+    pub(super) fn field(
+        &self,
+        row: &TypedExpr,
+        index: usize,
+        column: &Column,
+    ) -> Result<TypedExpr> {
+        let mut e = self.node(
+            Kind::Field(index),
+            i64::from(column.ty.id.0),
+            vec![row.clone()],
+        )?;
+        e.ty = column.ty;
+        e.collation = column.collation;
+        Ok(e)
     }
 
     pub(super) fn op(&self, name: &str, left: TypedExpr, right: TypedExpr) -> Result<TypedExpr> {

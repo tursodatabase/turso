@@ -13,6 +13,9 @@ SELECT (generate_series(1,2), 1) IS DISTINCT FROM (1, 1)
 SELECT ('1 day'::interval - '12:30:00+02')
 SELECT (NULL::point IS NULL)
 SELECT CASE generate_series(1,2) WHEN 1 THEN true END
+SELECT i(ty), (ty).i FROM ty
+SELECT t.abs FROM (SELECT abs(-1)) AS t
+SELECT t.coalesce FROM (SELECT coalesce(NULL,1)) t
 SELECT 'hi' COLLATE pg_catalog."C"
 SELECT (row(1,'3'::text,now(), 'hi', '{}'::jsonb)::ty).i
 SELECT row(1,2)::ty
@@ -30,6 +33,9 @@ SELECT (NULL::int) IS NOT DISTINCT FROM 'x'
 SELECT GREATEST(ROW(1,2), 'x')
 SELECT 'x'::record
 SELECT NULL::record
+SELECT (row(1,'')).f2
+SELECT (row(1,'')).f2::text
+SELECT array[(row(1,'')).f2]::text[]
 SELECT array_agg(pg_advisory_unlock_all())
 SELECT array_agg(tsvector_update_trigger())
 SELECT COALESCE(tsvector_update_trigger(), NULL)

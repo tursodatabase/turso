@@ -1,0 +1,34 @@
+CREATE TEMP TABLE ty(x int, y varchar(5) COLLATE "C", j jsonb)
+SELECT (ROW(1,2)).*
+SELECT (ROW(x, y, $1::date)).* FROM ty
+SELECT (ROW(1, ROW(2,3))).*
+SELECT (ROW('x',NULL)).*
+SELECT (ROW(1,2)).f1, (ROW(true,2.0)).*
+SELECT (1).*
+SELECT (ty).* FROM ty
+SELECT (NULL::ty).*
+SELECT (s).* FROM (SELECT x,y FROM ty) AS s
+SELECT (ROW(1,2)).* + 1
+SELECT (ROW((ROW(1,2)).*)).f2
+SELECT f1,f2 FROM (SELECT (ROW(1, true)).*) t
+SELECT (ROW(bad,2)).* FROM ty
+VALUES ((ROW(1,2)).*), (3,4)
+SELECT (ROW(1,2)).* FROM ty WHERE false
+SELECT (ROW(1,2)).* AS z
+INSERT INTO ty(x,y) VALUES ((ROW(1, 'z'::text)).*) RETURNING (ty).*
+INSERT INTO ty VALUES (1),(2,'b')
+VALUES ((ROW(1,2)).*), (3)
+SELECT (r).* FROM (SELECT ROW(1, true) r) t
+SELECT (r).f2 FROM (SELECT ROW(1, true) r) t
+WITH t(r) AS (SELECT ROW(1, false)) SELECT (r).* FROM t
+SELECT ((SELECT ROW(1,true))).*
+SELECT (ROW(ROW(1, true), 2)).f1.*
+SELECT (ROW(1, true)).* UNION SELECT (ROW(2, false)).*
+SELECT (ROW(1, true)).* FROM ty GROUP BY 1, 2
+SELECT (ROW(1, true)).* ORDER BY f1
+SELECT (ROW(1, true)).* ORDER BY f2 USING >
+SELECT (ROW(1, true)).* ORDER BY f2 LIMIT 3
+SELECT (r).* FROM (SELECT r FROM (SELECT ROW(1,2) r) t) u
+WITH t(r) AS (SELECT ROW(1, 'a'::text)) SELECT (SELECT (r).f2) FROM t
+SELECT (r).* FROM (SELECT ROW(x, y) r FROM ty) t
+SELECT ((SELECT ROW(1,2))).f1

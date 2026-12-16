@@ -92,6 +92,10 @@ impl Typer<'_> {
                 schema_expr.function = Some(ast::FunctionId(*function));
                 schema_expr.result = Some(value.ty);
             }
+            (Kind::Field(_), Expr::FunctionCall { schema_expr, .. }) => {
+                schema_expr.field_notation = true;
+                schema_expr.result = Some(value.ty);
+            }
             (Kind::Constant(_), Expr::Literal(lit @ Literal::Numeric(_))) => {
                 *expr = Expr::TypedConst {
                     value: lit.clone(),
@@ -449,6 +453,9 @@ impl Typer<'_> {
                 .construct("bound call", i64::from(result.id.0), self.list(args)?)?
                 .with_modifier(result.modifier.0));
         }
+        if schema_expr.field_notation {
+            return self.field_access(&mut args[0], name);
+        }
         if let Some(op) = &schema_expr.operator {
             return self.operator(&[op.to_string()], self.list(args)?, None);
         }
@@ -516,6 +523,26 @@ impl Typer<'_> {
         items.iter_mut().map(|e| self.typed(e)).collect()
     }
 
+    fn field_access(&self, value: &mut Expr, name: &str) -> Result<TypedExpr> {
+        let row = self.typed(value)?;
+        if let Some(field) = self.project(&row, name)? {
+            return Ok(field);
+        }
+        let code =
+            if row.oid() == RECORDOID || self.type_row(row.oid())?.kind == TypeKind::Composite {
+                "42703"
+            } else {
+                "42809"
+            };
+        self.function_call(&[name.to_owned()], vec![row], Modifiers::default())
+            .map_err(|err| match err {
+                Error::Rejected(e) if matches!(e.sqlstate(), "42883" | "42725") => {
+                    reject(code, "field selection")
+                }
+                other => other,
+            })
+    }
+
     fn call(
         &self,
         name: &str,
@@ -538,6 +565,13 @@ impl Typer<'_> {
                 *dimensions,
             ),
             None => match name {
+                "record" => self.node(
+                    Kind::Row,
+                    RECORDOID,
+                    args.chunks_exact_mut(2)
+                        .map(|pair| self.typed(&mut pair[1]))
+                        .collect::<Result<_>>()?,
+                ),
                 "array" => self.array(args, None),
                 "coalesce"
                     if matches!(args, [_, fallback] if matches!(
