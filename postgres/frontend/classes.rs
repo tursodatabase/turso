@@ -55,7 +55,7 @@ use crate::indexes::{NewIndex, NewIndexColumn};
 use crate::namespace::acl::emit_grant_schemas;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, PolicyDetails, TablePolicies};
-use crate::roles::schema_roles;
+use crate::roles::{schema_roles, stored_role_id};
 use crate::schema_init::{is_stored_catalog_table, TableInit};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use turso_core::security::policy::RowPolicy;
@@ -2978,7 +2978,7 @@ impl ClassCreated {
             relindrelid: read_back_integer(indexed_table)?,
             relnamespace: self.namespace,
             relkind: self.kind,
-            relowner: RoleId::from_stored(read_back_integer(owner)?),
+            relowner: read_back_role(owner)?,
             relownedby: 0,
             relownedbycolumn: None,
             relacl: None,
@@ -3158,7 +3158,7 @@ impl OwnerSet {
             ));
         };
         if let Some(class) = classes.by_oid.get_mut(&self.oid) {
-            class.relowner = RoleId::from_stored(read_back_integer(owner)?);
+            class.relowner = read_back_role(owner)?;
             class.relacl = read_back_acl(acl)?;
             class.attacls = read_back_column_acls(column_acls)?;
         }
@@ -3300,6 +3300,16 @@ apply_to_class_catalog!(
     PolicyCreated,
     PolicyDropped,
 );
+
+/// A role id that the emitted instruction read back from a register.
+fn read_back_role(value: &Value) -> turso_core::Result<RoleId> {
+    let id = read_back_integer(value)?;
+    stored_role_id(id).ok_or_else(|| {
+        LimboError::InternalError(format!(
+            "the relation change read back {id} where a role id was written"
+        ))
+    })
+}
 
 /// An integer the emitted instruction read back from a register.
 fn read_back_integer(value: &Value) -> turso_core::Result<i64> {

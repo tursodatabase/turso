@@ -513,8 +513,7 @@ The statement fails, and drops none of its roles, when a role:
 - is the current role or the role the session logged in as (SQLSTATE 55006);
 - is `postgres` or one of PostgreSQL's predefined roles, such as
   `pg_database_owner` or `pg_monitor`, which the database needs (SQLSTATE
-  2BP01). This is so even with `IF EXISTS`, though Turso has no role but
-  `pg_database_owner` of these;
+  2BP01). This is so even with `IF EXISTS`;
 - owns a table, view, materialized view or sequence, has privileges on one
   or on a schema, or is a role of a row-level security policy (SQLSTATE
   2BP01). A policy
@@ -882,7 +881,9 @@ Memberships are stored in the database file and survive reopening it.
 **Parameters:**
 
 - `role_name`: An existing role. `pg_database_owner` cannot have members
-  (SQLSTATE 0A000).
+  (SQLSTATE 0A000). A grant of another predefined role of PostgreSQL, such
+  as `pg_monitor`, fails with SQLSTATE 0A000, because Turso cannot give a
+  member what the role gives in PostgreSQL. A `REVOKE` of it is accepted.
 - `role_specification`: An existing role, or `CURRENT_ROLE`/`CURRENT_USER`
   for the role the session runs as now, or `SESSION_USER` for the role the
   session logged in as. `pg_database_owner` cannot be a member of a role

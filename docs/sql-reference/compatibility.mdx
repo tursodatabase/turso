@@ -97,6 +97,12 @@ The public schema reports `pg_database_owner` as its owner, with `CREATE` and
 The catalogs and role-name lookup expose this built-in role alongside `turso`.
 This metadata does not implement role management or permission enforcement.
 
+`pg_roles` lists the predefined roles of PostgreSQL 18, such as
+`pg_read_all_data` and `pg_monitor`, with their PostgreSQL oids. They cannot be
+dropped. A grant of a predefined role fails with SQLSTATE 0A000, because Turso
+does not give a member what the role gives in PostgreSQL. PostgreSQL accepts the
+grant.
+
 In PostgreSQL mode, a name in double quotes keeps its case, and two names that
 differ only in case are two names. The parser puts an unquoted name in lower
 case, and after that the names of schemas, tables, columns, indexes and

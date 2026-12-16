@@ -1,0 +1,83 @@
+# PostgreSQL's predefined roles, such as pg_read_all_data, through the
+# PostgreSQL frontend. PostgreSQL roles belong to the whole server, not to
+# one database, so every test uses its own role names.
+
+@database :memory:
+
+test pg-roles-lists-the-predefined-roles {
+    SELECT rolname, rolsuper::int, rolinherit::int, rolcanlogin::int, rolbypassrls::int
+    FROM pg_roles WHERE oid < 16384 AND rolname <> 'postgres' ORDER BY oid;
+}
+expect {
+    pg_monitor|0|1|0|0
+    pg_read_all_settings|0|1|0|0
+    pg_read_all_stats|0|1|0|0
+    pg_stat_scan_tables|0|1|0|0
+    pg_signal_backend|0|1|0|0
+    pg_checkpoint|0|1|0|0
+    pg_use_reserved_connections|0|1|0|0
+    pg_read_server_files|0|1|0|0
+    pg_write_server_files|0|1|0|0
+    pg_execute_server_program|0|1|0|0
+    pg_database_owner|0|1|0|0
+    pg_read_all_data|0|1|0|0
+    pg_write_all_data|0|1|0|0
+    pg_create_subscription|0|1|0|0
+    pg_maintain|0|1|0|0
+    pg_signal_autovacuum_worker|0|1|0|0
+}
+
+test grant-on-a-table-to-a-predefined-role-shows-it-in-the-list {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    GRANT SELECT ON t TO pg_monitor;
+    SELECT relacl FROM pg_class WHERE relname = 't';
+}
+expect {
+    {postgres=arwdDxtm/postgres,pg_monitor=r/postgres}
+}
+
+test alter-owner-to-a-predefined-role-shows-it-as-the-owner {
+    CREATE TABLE t (id int PRIMARY KEY, s text);
+    ALTER TABLE t OWNER TO pg_read_all_data;
+    SELECT tableowner FROM pg_tables WHERE tablename = 't';
+}
+expect {
+    pg_read_all_data
+}
+
+# A predefined role gives access to data, server functions or statistics.
+# tursopg does not give a member what the role gives in PostgreSQL.
+
+@compat-gap "syntax:grant"
+test grant-of-pg-monitor {
+    CREATE ROLE pr_monitor;
+    GRANT pg_monitor TO pr_monitor;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    GRANT of predefined role "pg_monitor" is not supported
+}
+
+@compat-gap "syntax:grant"
+test grant-of-pg-signal-backend {
+    CREATE ROLE pr_signal;
+    GRANT pg_signal_backend TO pr_signal;
+}
+expect {
+}
+@sqlstate 0A000
+expect @tursopg error {
+    GRANT of predefined role "pg_signal_backend" is not supported
+}
+
+test revoke-of-pg-monitor-that-was-not-granted-does-nothing {
+    CREATE ROLE pr_not_monitor;
+    REVOKE pg_monitor FROM pr_not_monitor;
+    SELECT count(*) FROM pg_auth_members a JOIN pg_roles m ON m.oid = a.member
+    WHERE m.rolname = 'pr_not_monitor';
+}
+expect {
+    0
+}

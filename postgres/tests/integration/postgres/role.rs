@@ -98,6 +98,43 @@ fn roles_are_kept_after_reopening_the_database() {
     assert_eq!(role_names(&conn), vec!["postgres", "alice", "bob", "carol"]);
 }
 
+/// A predefined role is not stored, so the row of an object that it owns
+/// names a role that the role table does not have.
+#[test]
+fn objects_of_a_predefined_role_are_kept_after_reopening() {
+    let owners = "SELECT (SELECT rolname FROM pg_roles WHERE oid = relowner) FROM pg_class \
+                  WHERE relname IN ('t', 'sq') \
+                  UNION ALL \
+                  SELECT (SELECT rolname FROM pg_roles WHERE oid = proowner) FROM pg_proc \
+                  WHERE proname = 'f'";
+    let names = |conn: &PgConnection| -> Vec<String> {
+        let mut stmt = conn.query(owners).unwrap().unwrap();
+        stmt.run_collect_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| row[0].to_string())
+            .collect()
+    };
+    let expected = vec!["pg_monitor", "pg_monitor", "pg_monitor"];
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("GRANT CREATE ON SCHEMA public TO pg_monitor")
+        .unwrap();
+    conn.execute("SET ROLE pg_monitor").unwrap();
+    conn.execute("CREATE TABLE t (id int)").unwrap();
+    conn.execute("CREATE SEQUENCE sq").unwrap();
+    conn.execute("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+        .unwrap();
+    conn.execute("RESET ROLE").unwrap();
+    assert_eq!(names(&conn), expected);
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+
+    assert_eq!(names(&db.connect_postgres()), expected);
+}
+
 /// The in-memory catalog rejects a name it knows, but only the stored table
 /// can keep a role name unique against every writer of the file.
 #[test]
