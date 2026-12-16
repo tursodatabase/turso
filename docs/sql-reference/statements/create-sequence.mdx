@@ -186,6 +186,11 @@ SELECT nextval('bounded');
 -- Error: nextval: reached maximum value of sequence "bounded"
 ```
 
+If `nextval()` exhausts a sequence, the statement that called it is rolled back
+atomically, including changes made earlier by that statement and by any triggers
+it fired. In MVCC mode, a value already committed by an autonomous inner
+transaction remains consumed; see [Concurrency](#concurrency).
+
 ### Sequence as Column Default
 
 A sequence can supply default values for a table column:

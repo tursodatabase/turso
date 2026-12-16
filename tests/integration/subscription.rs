@@ -875,6 +875,18 @@ fn attached_auto_checkpoint_keeps_row_filter_exact() {
             primary_key: vec![Value::from_i64(2)],
         })
         .unwrap();
+    let root_page = || {
+        target
+            .db
+            .clone_schema()
+            .get_btree_table(turso_core::NamespaceId::ROOT, "t")
+            .expect("table t in target schema")
+            .root_page
+    };
+    assert!(
+        root_page() < 0,
+        "MVCC table starts with a negative root placeholder"
+    );
 
     let other = TempDatabase::builder()
         .with_opts(opts())
@@ -893,6 +905,10 @@ fn attached_auto_checkpoint_keeps_row_filter_exact() {
     other_conn
         .execute("INSERT INTO aux.t VALUES(1, 0)")
         .unwrap();
+    assert!(
+        root_page() > 0,
+        "the attached auto-checkpoint must publish the materialized root"
+    );
     assert_eq!(sub.try_recv(), None);
 
     target_conn.execute("INSERT INTO t VALUES(2, 1)").unwrap();

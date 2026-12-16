@@ -430,14 +430,14 @@ impl ChangeRegistry {
     /// The database schema mutex stays held around this call, so a concurrent
     /// registration either sees the new schema or is marked stale here.
     pub(crate) fn schema_changed(&self) {
-        #[cfg(test)]
-        run_test_hook(&self.schema_changed_hook);
         let state = self.state.lock();
         for listener in state.buckets.values().flatten() {
             if matches!(listener.filter, ChangeFilter::Row { .. }) {
                 listener.stale_row_filter.store(true, Ordering::Release);
             }
         }
+        #[cfg(test)]
+        run_test_hook(&self.schema_changed_hook);
     }
 }
 
@@ -1410,15 +1410,6 @@ mod tests {
             });
         }
         let state_guard = db.subscriptions.state.lock();
-        let inserted_db = Arc::downgrade(&db);
-        db.subscriptions
-            .set_registration_inserted_hook_for_test(move || {
-                let db = inserted_db.upgrade().expect("database is alive");
-                assert!(
-                    !db.schema_lock_is_free_for_test(),
-                    "registration must hold the schema lock when it inserts the listener"
-                );
-            });
         let waiting_db = db.clone();
         let registration = std::thread::spawn(move || {
             waiting_db.subscribe_changes(ChangeFilter::Row {
@@ -1460,6 +1451,27 @@ mod tests {
                 primary_key: vec![Value::build_text("5")],
             }
         );
+    }
+
+    #[test]
+    fn registration_insertion_holds_schema_lock() {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(DialectThatCannotParse)).unwrap();
+        db.replace_schema(Arc::new(schema_with_table("t", "TEXT", Type::Text)));
+        let hook_db = Arc::downgrade(&db);
+        db.subscriptions
+            .set_registration_inserted_hook_for_test(move || {
+                let db = hook_db.upgrade().expect("database is alive");
+                assert!(
+                    !db.schema_lock_is_free_for_test(),
+                    "registration must hold the schema lock when it inserts the listener"
+                );
+            });
+        db.subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(5)],
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1519,6 +1531,13 @@ mod tests {
             .load(Ordering::Acquire));
 
         db.register_virtual_table(dummy_virtual_table()).unwrap();
+        assert!(
+            subscription
+                .listener
+                .stale_row_filter
+                .load(Ordering::Acquire),
+            "a successful registration must invalidate existing row filters"
+        );
         let fresh = db
             .subscribe_changes(ChangeFilter::Row {
                 table: "t".into(),
