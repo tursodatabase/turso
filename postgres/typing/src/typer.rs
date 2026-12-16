@@ -76,6 +76,10 @@ pub struct TypedQuery {
     pub group_keys: Vec<TypedExpr>,
     /// Field descriptors of anonymous record outputs, by target index.
     pub record_fields: BTreeMap<usize, Vec<Column>>,
+    // HAVING, ORDER BY and window keys must pass the grouping checks.
+    grouped_from: usize,
+    // Relations whose primary key appears in every grouping set.
+    grouped_relations: Vec<usize>,
 }
 
 /// Aggregate ordering refers to an argument or an extra sort expression.
@@ -246,6 +250,10 @@ impl TypedExpr {
         }
         Ok(())
     }
+    fn inconsistent_param(&self, params: &BTreeMap<u32, u32>) -> bool {
+        matches!(self.kind,Kind::Parameter(i) if params.get(&i)!=Some(&self.ty.id.0))
+            || self.children.iter().any(|e| e.inconsistent_param(params))
+    }
     fn oid(&self) -> i64 {
         i64::from(self.ty.id.0)
     }
@@ -302,6 +310,7 @@ enum ExprContext {
     Having,
     Group,
     WindowDefinition,
+    Values,
 }
 
 /// Metadata for table and subquery ids assigned by the core binder.
@@ -345,6 +354,34 @@ impl<'a> Typer<'a> {
             expr_context: ExprContext::Ordinary,
         }
     }
+    /// Check the types inferred at all occurrences of each parameter.
+    pub fn finish(&self, query: TypedQuery) -> Result<Analysis> {
+        let params = self.params.borrow();
+        // check_variable_parameters runs before PREPARE checks for gaps.
+        if !params.is_empty()
+            && query
+                .targets
+                .iter()
+                .chain(&query.clauses)
+                .chain(&query.group_keys)
+                .any(|e| e.inconsistent_param(&params))
+        {
+            return Err(reject("42P08", "inconsistent parameter reference"));
+        }
+        let mut parameters = vec![];
+        for (&index, &oid) in params.iter() {
+            if index as usize != parameters.len() + 1 || oid == UNKNOWNOID as u32 {
+                return Err(reject("42P18", "indeterminate parameter"));
+            }
+            parameters.push(oid);
+        }
+        let analysis = Analysis { query, parameters };
+        analysis
+            .validate(self.catalog)
+            .map_err(|_| Unsupported::Node("incomplete analysis"))?;
+        Ok(analysis)
+    }
+
     fn node(&self, kind: Kind, oid: i64, children: Vec<TypedExpr>) -> Result<TypedExpr> {
         let argument_types = children.iter().map(|e| e.ty.id.0).collect();
         self.node_with_signature(kind, oid, children, argument_types)

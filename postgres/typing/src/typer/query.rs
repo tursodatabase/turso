@@ -140,6 +140,31 @@ impl Typer<'_> {
         ))
     }
 
+    fn finish_select(&self, q: &mut TypedQuery, grouped: bool, distinct: bool) -> Result<()> {
+        if distinct {
+            for value in &q.targets {
+                self.require_comparison(value, false)?;
+            }
+        }
+        self.check_sort_collations()?;
+        let mut checked = q.targets.iter().chain(&q.clauses[q.grouped_from..]);
+        if grouped || checked.clone().any(|e| aggregate_at(e, 0)) {
+            if let Some(offender) = checked.find_map(|e| ungrouped(e, 0, q)) {
+                if let Kind::Column {
+                    relation, column, ..
+                } = offender.kind
+                {
+                    let table = &self.bound.borrow().tables[&relation].1;
+                    if let Some(col) = table.columns.get(column) {
+                        return Err(reject("42803", format!("column \"{}.{}\" must appear in the GROUP BY clause or be used in an aggregate function", table.name, col.name)));
+                    }
+                }
+                return Err(reject("42803", "ungrouped column"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_sort_collations(&self) -> Result<()> {
         if self.sort_conflict.get() {
             return Err(reject("42P21", "sort or group collation"));
@@ -226,4 +251,187 @@ pub(super) fn aggregate_at(e: &TypedExpr, level: usize) -> bool {
     }
     let inner = level + usize::from(matches!(e.kind, Kind::Subquery { .. }));
     e.children.iter().any(|c| aggregate_at(c, inner))
+}
+fn ungrouped<'a>(e: &'a TypedExpr, level: usize, q: &TypedQuery) -> Option<&'a TypedExpr> {
+    if level == 0 && q.group_keys.contains(e) {
+        return None;
+    }
+    match e.kind {
+        Kind::Column {
+            depth, relation, ..
+        } if depth == level && q.grouped_relations.contains(&relation) => None,
+        Kind::Column {
+            depth,
+            relation,
+            column,
+        } if depth == level => (!q.group_keys.iter().any(|key| {
+            matches!(key.kind,
+                Kind::Column {depth:0, relation:r, column:c} if r==relation && c==column)
+        }))
+        .then_some(e),
+        Kind::Function {
+            aggregate: true,
+            window: None,
+            direct,
+            aggregate_level,
+            ..
+        } if aggregate_level == level => e.children[..direct]
+            .iter()
+            .find_map(|c| ungrouped(c, level, q)),
+        _ => {
+            let inner = level + usize::from(matches!(e.kind, Kind::Subquery { .. }));
+            e.children.iter().find_map(|c| ungrouped(c, inner, q))
+        }
+    }
+}
+
+/// One arm's typing context. Core decides which columns and aliases each
+/// expression references before passing the expression to this context.
+#[derive(Default)]
+pub struct Arm {
+    pub query: TypedQuery,
+    pub values: Option<usize>,
+    pub grouped: bool,
+    pub distinct: bool,
+    pub output: bool,
+    pub insert: bool,
+    pub common: CommonGroupColumns,
+    pub row_start: usize,
+    pub sort_conflict: bool,
+}
+
+pub enum Place {
+    Target,
+    Insert,
+    Predicate,
+    Order,
+    Group,
+    Having,
+    Limit,
+    Returning,
+    Assignment,
+}
+
+impl Typer<'_> {
+    pub fn analyze_bound(&mut self, arm: &mut Arm, place: Place, expr: &mut Expr) -> Result<()> {
+        // transformWindowDefinitions runs after the targets and LIMIT.
+        self.defer_windows = matches!(place, Place::Target | Place::Order);
+        let q = &mut arm.query;
+        match place {
+            Place::Target | Place::Returning => {
+                if arm.values.is_some() {
+                    self.expr_context = ExprContext::Values;
+                } else if matches!(place, Place::Returning) {
+                    self.expr_context = ExprContext::Scalar;
+                }
+                let mut value = self.typed(expr)?;
+                if matches!(place, Place::Returning) {
+                    value.check_scalar("RETURNING")?;
+                }
+                // A bare literal can be lowered here. A later target can
+                // still constrain a parameter, so leave it to finish_arm.
+                if (matches!(place, Place::Returning)
+                    || arm.output
+                        && arm.values.is_none()
+                        && matches!(value.kind, Kind::Constant(_)))
+                    && value.oid() == UNKNOWNOID
+                {
+                    value = self.output(value)?;
+                    value.attach(expr);
+                }
+                self.check_sort_collations()?;
+                q.targets.push(value);
+            }
+            Place::Predicate => {
+                q.clauses.push(self.predicate(expr)?);
+                q.grouped_from = q.clauses.len();
+            }
+            Place::Group => {
+                self.expr_context = ExprContext::Group;
+                let value = self.output(self.typed(expr)?)?;
+                self.add_group_key(arm, value)?;
+            }
+            Place::Having => {
+                self.expr_context = ExprContext::Having;
+                let e = self.typed(expr)?;
+                if e.has_window() {
+                    return Err(reject("42P20", "window in HAVING"));
+                }
+                if e.has_set() {
+                    return Err(reject("0A000", "set in HAVING"));
+                }
+                q.clauses.push(self.boolean(e)?);
+            }
+            Place::Order => {
+                let e = self.sort(expr)?;
+                arm.sort_conflict |= self.sort_conflict.replace(false);
+                if arm.distinct {
+                    let mut found = false;
+                    for target in &q.targets {
+                        if self.output(target.clone())? == e {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err(reject("42P10", "ORDER BY of SELECT DISTINCT"));
+                    }
+                }
+                q.clauses.push(e);
+            }
+            Place::Limit => {
+                self.expr_context = ExprContext::Scalar;
+                let input = self.typed(expr)?;
+                input.check_scalar("LIMIT")?;
+                let e = self.convert(input, ty(20), Coercion::Assignment)?;
+                if e.references_level(0) {
+                    return Err(reject("42P10", "LIMIT variable"));
+                }
+                q.clauses.push(e);
+            }
+            Place::Insert => {
+                q.clauses.push(self.typed(expr)?);
+            }
+            Place::Assignment => {
+                self.expr_context = ExprContext::Scalar;
+                let value = self.typed(expr)?;
+                value.check_scalar("assignment")?;
+                q.clauses.push(value);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn order_target(&self, value: TypedExpr) -> Result<()> {
+        self.require_comparison(&self.output(value)?, true)?;
+        self.check_sort_collations()
+    }
+
+    pub fn group_target(&self, arm: &mut Arm, index: usize) -> Result<()> {
+        let value = self.output(arm.query.targets[index].clone())?;
+        self.add_group_key(arm, value)?;
+        self.check_sort_collations()
+    }
+
+    fn add_group_key(&self, arm: &mut Arm, value: TypedExpr) -> Result<()> {
+        if value.has_aggregate() {
+            return Err(reject("42803", "aggregate in GROUP BY"));
+        }
+        if value.has_window() {
+            return Err(reject("42P20", "window in GROUP BY"));
+        }
+        self.require_comparison(&value, false)?;
+        if let Kind::Column {
+            depth: 0,
+            relation,
+            column,
+        } = value.kind
+        {
+            arm.common.insert((relation, column));
+        }
+        if !arm.query.group_keys.contains(&value) {
+            arm.query.group_keys.push(value);
+        }
+        Ok(())
+    }
 }

@@ -249,7 +249,12 @@ impl Typer<'_> {
                 format!("misuse of aggregate function {name}()"),
             ));
         }
-        if set && matches!(self.expr_context, ExprContext::Scalar | ExprContext::Having) {
+        if set
+            && matches!(
+                self.expr_context,
+                ExprContext::Scalar | ExprContext::Having | ExprContext::Values
+            )
+        {
             return Err(reject(
                 "0A000",
                 "set-returning function is not allowed in this clause",

@@ -18,6 +18,27 @@ SELECT (ROW(1,2)).* AS z
 INSERT INTO ty(x,y) VALUES ((ROW(1, 'z'::text)).*) RETURNING (ty).*
 INSERT INTO ty VALUES (1),(2,'b')
 VALUES ((ROW(1,2)).*), (3)
+SELECT 1 FROM ty GROUP BY GROUPING SETS ((x),())
+SELECT x,count(*) FROM ty GROUP BY GROUPING SETS ((x),())
+SELECT y,count(*) FROM ty GROUP BY GROUPING SETS ((x),())
+SELECT x,y FROM ty GROUP BY GROUPING SETS ((x,y), (x), ())
+SELECT x,y FROM ty GROUP BY ROLLUP(x,y)
+SELECT x,y FROM ty GROUP BY CUBE((x,y))
+SELECT x,y FROM ty GROUP BY (x,y)
+SELECT x,y FROM ty GROUP BY ROW(x,y)
+SELECT count(*) FROM ty GROUP BY ()
+SELECT x FROM ty GROUP BY ()
+SELECT x+1 AS k FROM ty GROUP BY GROUPING SETS ((k), (1))
+SELECT $1::integer FROM ty GROUP BY GROUPING SETS (($1), ())
+SELECT x FROM ty GROUP BY GROUPING SETS ((missing),())
+SELECT x FROM ty GROUP BY GROUPING SETS ((sum(x)),())
+SELECT x FROM ty GROUP BY GROUPING SETS ((row_number() OVER ()),())
+SELECT GROUPING(x), count(*) FROM ty GROUP BY GROUPING SETS ((x),())
+SELECT GROUPING(y) FROM ty GROUP BY ROLLUP(x)
+SELECT GROUPING(x+1) FROM ty GROUP BY ROLLUP(x+1)
+SELECT GROUPING(x) FROM ty
+SELECT x FROM ty GROUP BY CUBE(x,x,x,x,x,x,x,x,x,x,x,x,x)
+SELECT x FROM ty GROUP BY CUBE(x,x,x,x,x,x,x,x,x,x,x,x),ROLLUP(x)
 SELECT (r).* FROM (SELECT ROW(1, true) r) t
 SELECT (r).f2 FROM (SELECT ROW(1, true) r) t
 WITH t(r) AS (SELECT ROW(1, false)) SELECT (r).* FROM t
@@ -28,6 +49,8 @@ SELECT (ROW(1, true)).* FROM ty GROUP BY 1, 2
 SELECT (ROW(1, true)).* ORDER BY f1
 SELECT (ROW(1, true)).* ORDER BY f2 USING >
 SELECT (ROW(1, true)).* ORDER BY f2 LIMIT 3
+SELECT grouping FROM (SELECT grouping(x) FROM ty GROUP BY ROLLUP(x)) t
+SELECT x, grouping(y) FROM ty GROUP BY GROUPING SETS ((x), (y))
 SELECT (r).* FROM (SELECT r FROM (SELECT ROW(1,2) r) t) u
 WITH t(r) AS (SELECT ROW(1, 'a'::text)) SELECT (SELECT (r).f2) FROM t
 SELECT (r).* FROM (SELECT ROW(x, y) r FROM ty) t

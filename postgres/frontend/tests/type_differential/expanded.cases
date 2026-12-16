@@ -6,15 +6,28 @@ SELECT min() WITHIN GROUP (ORDER BY d USING ~<~) FROM ty
 SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x USING ~<~) OVER () FROM ty
 SELECT min(i ORDER BY i USING ~<~) FROM ty
 SELECT sum(i ORDER BY i USING =) FROM ty
+SELECT sum(i), (SELECT i) FROM ty
+SELECT i, (SELECT max(i)) FROM ty
+SELECT (SELECT CASE WHEN true THEN i ELSE sum(1) END) FROM ty
+SELECT (SELECT sum(i)) FROM ty
 SELECT first_value(i) OVER (GROUPS '1 day' PRECEDING) FROM ty
 SELECT int4($1)
 SELECT ($1).int4
 SELECT pg_temp.varchar('a')
+SELECT array_append(ARRAY[1], $1)
+SELECT $1 IS NULL, $1::int
+SELECT $1, $1 + 1
+SELECT $1::int, $1 + 1
+SELECT COALESCE($1, 1), $1
 SELECT round(v => 1.234, s => 2)
 SELECT make_date(day => 1, year => 2020, month => 1)
 SELECT make_date(bad => 1, year => 2020, month => 1)
 SELECT concat(VARIADIC ARRAY[1,2])
 SELECT jsonb_build_object(VARIADIC 1)
+SELECT 1 GROUP BY 1
+SELECT i, count(*) FROM ty GROUP BY i
+SELECT x, count(*) FROM ty GROUP BY i
+SELECT i FROM ty WHERE sum(i) IS NULL
 SELECT 1::missingtype + missing FROM ty
 SELECT (generate_series(1,2), 1) IS DISTINCT FROM (1, 1)
 SELECT min(i ORDER BY 'a'::"char" USING ~<~) FROM ty
@@ -32,6 +45,9 @@ SELECT sum(i) OVER (ORDER BY d RANGE '1 day' PRECEDING) FROM ty
 SELECT sum(i) OVER (ORDER BY i RANGE '2' PRECEDING) FROM ty
 SELECT CASE generate_series(1,2) WHEN 1 THEN true END
 SELECT lead(count(*),i) OVER (GROUPS CURRENT ROW) FROM ty
+SELECT count(*) FROM ty ORDER BY i
+SELECT i FROM ty GROUP BY i HAVING x > 0
+SELECT count(*) OVER (ORDER BY i),sum(i) FROM ty
 SELECT row_number() OVER wrong
 SELECT sum(i) OVER w FROM ty WINDOW w AS (ORDER BY i)
 SELECT row_number() OVER (ORDER BY i ROWS i PRECEDING) FROM ty
@@ -39,6 +55,7 @@ SELECT i(ty), (ty).i FROM ty
 SELECT t.abs FROM (SELECT abs(-1)) AS t
 SELECT t.coalesce FROM (SELECT coalesce(NULL,1)) t
 SELECT 'hi' COLLATE pg_catalog."C"
+SELECT ($1 + 1)::int, $1
 SELECT (row(1,'3'::text,now(), 'hi', '{}'::jsonb)::ty).i
 SELECT row(1,2)::ty
 SELECT 1 FROM ty ORDER BY 1::jsonb
@@ -54,6 +71,8 @@ SELECT row_number() OVER() FROM ty GROUP BY row_number() OVER()
 SELECT i FROM ty HAVING row_number() OVER ()=1
 SELECT sum(i) FILTER (WHERE sum(i)>1) FROM ty
 SELECT generate_series(1,2) FROM ty WHERE generate_series(1,2)=1
+SELECT $1 IS NOT NULL, $1::integer
+SELECT CASE WHEN true THEN $1 ELSE $2 END
 SELECT count(DISTINCT i) OVER() FROM ty
 SELECT unnest(ARRAY['a','b'])::text
 SELECT 1::int4 = ANY('{}'::integer[])
@@ -80,6 +99,10 @@ SELECT NULL::xid AS x GROUP BY x
 SELECT row_number() OVER (PARTITION BY NULL::xid)
 SELECT NULL::json AS j GROUP BY j
 SELECT NULL::json GROUP BY 1
+SELECT (SELECT max(i)) FROM ty GROUP BY 1
+SELECT (SELECT max(1)) FROM ty GROUP BY 1
+SELECT array_agg((SELECT max(i))) FROM ty
+SELECT array_agg((SELECT max(1))) FROM ty
 SELECT array_agg(pg_advisory_unlock_all())
 SELECT array_agg(tsvector_update_trigger())
 SELECT COALESCE(tsvector_update_trigger(), NULL)
@@ -98,6 +121,7 @@ VALUES (bit_and() WITHIN GROUP (ORDER BY row_number() OVER ()))
 VALUES (bit_and() WITHIN GROUP (ORDER BY generate_series(1,3)))
 SELECT int4(DISTINCT '1')
 SELECT int4('1' ORDER BY 1)
+SELECT i FROM ty GROUP BY nosuch ORDER BY 99
 SELECT (1,2) < ((SELECT nosuch(1)),1,2)
 SELECT 'x' || ANY ((SELECT ARRAY[nosuch(1)])::text[])
 SELECT (SELECT ROW(nosuch(1), nope.i))
