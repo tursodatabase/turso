@@ -9,7 +9,7 @@ use super::catalog::{
     RECORDARRAYOID, RECORDOID, TYPCATEGORY_INVALID, TYPCATEGORY_STRING, UNKNOWNOID,
 };
 use super::{ArgCoercion, Reason};
-use crate::Coercion as CoercionContext;
+use crate::typer::Coercion as CoercionContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoercionPathType {

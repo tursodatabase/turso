@@ -1,11 +1,11 @@
 //! The nodes the typer writes, over the PostgreSQL 18 catalog and a mock
 //! engine.
 
-use turso_ast::{
-    self as ast, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
+use super::{type_expr, Builtins, Error, Unsupported};
+use crate::resolve::ResolveError;
+use turso_core::ast::{
+    self, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
 };
-use turso_pg_typing::resolve::ResolveError;
-use turso_pg_typing::{type_expr, Builtins, Error, Unsupported};
 
 const INT2: u32 = 21;
 const INT4: u32 = 23;

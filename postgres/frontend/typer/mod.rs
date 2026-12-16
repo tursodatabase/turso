@@ -1,6 +1,17 @@
-use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
+//! Types Turso AST expressions by the PostgreSQL 18 rules: the type of each
+//! node, and the function each operator and cast runs. Reads the catalog
+//! through [Catalog] and the engine through [TypingContext]. Keeps no state.
 
-use crate::catalog::Catalog;
+mod builtins;
+mod catalog;
+#[cfg(test)]
+mod tests;
+
+pub use builtins::Builtins;
+pub use catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
+
+use turso_core::ast::{self, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
+
 use crate::resolve::{self, ArgType, Resolution, ResolveError};
 
 /// Why the typer didn't type an expression: it lacks a PostgreSQL rule. It

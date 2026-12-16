@@ -949,7 +949,7 @@ impl DialectTyping for PostgresDialect {
         &self,
         inputs: &[turso_core::ast::DialectType],
     ) -> Option<turso_core::ast::DialectType> {
-        turso_pg_typing::common_type(inputs, &turso_pg_typing::Builtins)
+        crate::typer::common_type(inputs, &crate::typer::Builtins)
     }
 
     fn coerce(
@@ -961,16 +961,16 @@ impl DialectTyping for PostgresDialect {
         engine: &dyn turso_core::ast::TypingContext,
     ) -> Option<turso_core::ast::Expr> {
         let context = match context {
-            turso_core::dialect::CastContext::Implicit => turso_pg_typing::Coercion::Implicit,
-            turso_core::dialect::CastContext::Assignment => turso_pg_typing::Coercion::Assignment,
-            turso_core::dialect::CastContext::Explicit => turso_pg_typing::Coercion::Explicit,
+            turso_core::dialect::CastContext::Implicit => crate::typer::Coercion::Implicit,
+            turso_core::dialect::CastContext::Assignment => crate::typer::Coercion::Assignment,
+            turso_core::dialect::CastContext::Explicit => crate::typer::Coercion::Explicit,
         };
-        turso_pg_typing::coerce(
+        crate::typer::coerce(
             expr.clone(),
             from,
             to,
             context,
-            &turso_pg_typing::Builtins,
+            &crate::typer::Builtins,
             engine,
         )
         .ok()

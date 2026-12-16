@@ -1,12 +1,11 @@
 //! `DialectTyping::type_expr` for PostgreSQL.
 
 use turso_core::{ast, walk_expr_mut, Result, WalkControl};
-use turso_pg_typing::resolve::Catalog as ResolverCatalog;
-use turso_pg_typing::{Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow};
 
 use crate::catalog::TypingMode;
 use crate::function_resolution::resolve_error;
-use crate::resolve::PgCatalog;
+use crate::resolve::{Catalog as ResolverCatalog, PgCatalog};
+use crate::typer::{self, Builtins, CastRow, Catalog, Error, FunctionRow, OperatorRow};
 
 /// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
 /// `expr`, strict `typing` refuses `expr`, and fallback `typing` types each
@@ -25,7 +24,7 @@ pub(crate) fn type_expr(
     context: &dyn ast::TypingContext,
     typing: TypingMode,
 ) -> Result<()> {
-    match turso_pg_typing::type_expr(expr, &RegisteredNames, context) {
+    match typer::type_expr(expr, &RegisteredNames, context) {
         Ok((typed, _)) => {
             *expr = typed;
             return Ok(());
@@ -45,7 +44,7 @@ pub(crate) fn type_expr(
     walk_expr_mut(expr, &mut |node| {
         // A constant or a column alone keeps its node, because the
         // hand-written rules of the expression that holds it read that node.
-        match turso_pg_typing::type_expr(node, &RegisteredNames, context) {
+        match typer::type_expr(node, &RegisteredNames, context) {
             Ok((typed @ ast::Expr::TypedCall { .. }, _)) => {
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
