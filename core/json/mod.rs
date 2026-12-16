@@ -14,7 +14,7 @@ use crate::types::{
     validate_utf8, value_blob_from_slice, AsValueRef, Text, TextSubtype, Value, ValueBlob,
     ValueType,
 };
-use crate::vdbe::value::{first_nul, sqlite_text_prefix};
+use crate::vdbe::value::{first_nul, lossy_utf8_string, sqlite_text_prefix};
 use crate::{LimboError, ValueRef};
 use cache::CachedJsonPath;
 pub use cache::JsonCacheCell;
@@ -145,7 +145,10 @@ fn parse_as_json_text_tracking(slice: &[u8]) -> crate::Result<(Jsonb, ParseInfo)
 fn parse_as_json_text_bounded(slice: &[u8], mode: Conv, max_bytes: usize) -> crate::Result<Jsonb> {
     let zero_pos = first_nul(slice).unwrap_or(slice.len());
     let truncated = &slice[..zero_pos];
-    let str = utf8_lossy(truncated);
+    let str = match std::str::from_utf8(truncated) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(_) => std::borrow::Cow::Owned(lossy_utf8_string(truncated)?),
+    };
     Jsonb::from_str_with_mode_bounded(&str, mode, max_bytes).map_err(malformed_json_error)
 }
 

@@ -1100,6 +1100,13 @@ impl Jsonb {
         Ok(())
     }
 
+    /// Reserves spare capacity for the next object member. Kept out of line
+    /// so that the recursive object parser has a smaller stack frame.
+    #[inline(never)]
+    fn reserve_object_space(&mut self) -> PResult<()> {
+        self.reserve_parsed(self.data.capacity().max(50))
+    }
+
     #[inline]
     fn push_parsed(&mut self, byte: u8) -> PResult<()> {
         self.check_parse_budget(1)?;
@@ -1859,7 +1866,7 @@ impl Jsonb {
             return Err(parse_error("Too deep", pos));
         }
         if self.data.capacity() - self.data.len() < 50 {
-            self.data.reserve(self.data.capacity());
+            self.reserve_object_space()?;
         }
         if pos >= input.len() {
             return Err(parse_error("Unexpected end of input", pos));
@@ -1867,7 +1874,7 @@ impl Jsonb {
 
         let header_pos = self
             .start_container(ElementType::OBJECT, input.len() - pos)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
         let mut first = true;
 
         loop {
@@ -1921,7 +1928,7 @@ impl Jsonb {
 
         pos += 1; // consume '}'
         self.finish_container(header_pos, ElementType::OBJECT)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
         Ok(pos)
     }
 
@@ -1938,7 +1945,7 @@ impl Jsonb {
 
         let header_pos = self
             .start_container(ElementType::ARRAY, input.len() - pos)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
         let mut first = true;
 
         loop {
@@ -1968,7 +1975,7 @@ impl Jsonb {
 
         pos += 1; // consume ']'
         self.finish_container(header_pos, ElementType::ARRAY)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
         Ok(pos)
     }
 
@@ -1994,10 +2001,28 @@ impl Jsonb {
     /// it into the recursive parser, the parser got slower by about 2%.
     #[inline(always)]
     fn start_container(&mut self, element_type: ElementType, remaining: usize) -> Result<usize> {
+        if self.parse_limit != usize::MAX {
+            return self.start_container_bounded(element_type, remaining);
+        }
+        let header_pos = self.len();
+        self.data.try_reserve(remaining + 3)?;
+        self.data.push(element_type as u8 | (SIZE_MARKER_8BIT << 4));
+        self.data.push(0);
+        Ok(header_pos)
+    }
+
+    /// A bounded parse puts one byte of placeholder here; finish_container
+    /// grows the header only when the final size needs it, so a temporary
+    /// two-byte placeholder does not consume the final byte budget.
+    #[inline(never)]
+    fn start_container_bounded(
+        &mut self,
+        element_type: ElementType,
+        remaining: usize,
+    ) -> Result<usize> {
         let header_pos = self.len();
         self.reserve_parsed(remaining + 3)?;
         self.push_parsed(element_type as u8 | (SIZE_MARKER_8BIT << 4))?;
-        self.push_parsed(0)?;
         Ok(header_pos)
     }
 
@@ -2011,12 +2036,24 @@ impl Jsonb {
     /// into the parser, without a call that saves and restores six registers.
     #[inline(always)]
     fn finish_container(&mut self, header_pos: usize, element_type: ElementType) -> Result<()> {
+        if self.parse_limit != usize::MAX {
+            return self.finish_container_bounded(header_pos, element_type);
+        }
         let payload_size = self.len() - (header_pos + 2);
         if (12..=0xFF).contains(&payload_size) {
             self.data[header_pos + 1] = payload_size as u8;
             return Ok(());
         }
-        self.finish_container_with_other_header(header_pos, element_type)
+        self.finish_container_with_other_header(header_pos, 2, element_type)
+    }
+
+    #[inline(never)]
+    fn finish_container_bounded(
+        &mut self,
+        header_pos: usize,
+        element_type: ElementType,
+    ) -> Result<()> {
+        self.finish_container_with_other_header(header_pos, 1, element_type)
     }
 
     /// [Self::finish_container] for a payload that does not have a header of
@@ -2025,29 +2062,31 @@ impl Jsonb {
     fn finish_container_with_other_header(
         &mut self,
         header_pos: usize,
+        placeholder_len: usize,
         element_type: ElementType,
     ) -> Result<()> {
-        let payload_start = header_pos + 2;
+        let payload_start = header_pos + placeholder_len;
         let payload_end = self.len();
-        let header = JsonbHeader::new(element_type, payload_end - payload_start).into_bytes();
+        let payload_size = payload_end - payload_start;
+        let header = JsonbHeader::new(element_type, payload_size).into_bytes();
         let header = header.as_bytes();
-        match header.len() {
-            1 => {
-                self.data
-                    .copy_within(payload_start..payload_end, header_pos + 1);
-                self.data.truncate(payload_end - 1);
-            }
-            2 => {}
-            header_len => {
-                let extra = header_len - 2;
-                self.check_parse_budget(extra)?;
-                self.reserve_parsed(extra)?;
-                self.data.resize(payload_end + extra, 0);
-                self.data
-                    .copy_within(payload_start..payload_end, payload_start + extra);
-            }
+        let header_len = header.len();
+        let new_end = header_pos
+            .checked_add(header_len)
+            .and_then(|len| len.checked_add(payload_size))
+            .ok_or(PError::TooBig)?;
+        if header_len > placeholder_len {
+            let extra = header_len - placeholder_len;
+            self.check_parse_budget(extra)?;
+            self.data.try_reserve(extra)?;
+            self.data.resize(new_end, 0);
         }
-        self.data[header_pos..header_pos + header.len()].copy_from_slice(header);
+        if payload_start != header_pos + header_len {
+            self.data
+                .copy_within(payload_start..payload_end, header_pos + header_len);
+        }
+        self.data.truncate(new_end);
+        self.data[header_pos..header_pos + header_len].copy_from_slice(header);
         Ok(())
     }
 
@@ -2091,10 +2130,7 @@ impl Jsonb {
                 self.push_parsed(header)?;
             } else {
                 self.write_element_header(header_pos, ElementType::TEXT, len, false)
-                    .map_err(|_| PError::Message {
-                        msg: "Failed to write header".to_string(),
-                        location: Some(pos),
-                    })?;
+                    .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
             }
 
             self.extend_parsed(&rest[..len])?;
@@ -2116,14 +2152,44 @@ impl Jsonb {
         pos: usize,
         info: &mut ParseInfo,
     ) -> PResult<usize> {
+        if self.parse_limit != usize::MAX {
+            return self.deserialize_double_quoted_bounded(input, pos, info);
+        }
+        if let Some(rest) = input.get(pos + 1..) {
+            let len = plain_part_len(rest, b'"');
+            if rest.get(len) == Some(&b'"') {
+                if let Some(&header) = TEXT_HEADERS.get(len) {
+                    self.data.push(header);
+                } else if len <= 0xFF {
+                    self.data
+                        .push(ElementType::TEXT as u8 | (SIZE_MARKER_8BIT << 4));
+                    self.data.push(len as u8);
+                } else {
+                    return self.deserialize_string(input, pos, info);
+                }
+                self.data.extend_from_slice(&rest[..len]);
+                return Ok(pos + len + 2);
+            }
+        }
+        self.deserialize_string(input, pos, info)
+    }
+
+    /// [Self::deserialize_double_quoted] for a parse with a byte budget. Each
+    /// write validates the budget and reserves its own space.
+    #[inline(never)]
+    fn deserialize_double_quoted_bounded(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        info: &mut ParseInfo,
+    ) -> PResult<usize> {
         if let Some(rest) = input.get(pos + 1..) {
             let len = plain_part_len(rest, b'"');
             if rest.get(len) == Some(&b'"') {
                 if let Some(&header) = TEXT_HEADERS.get(len) {
                     self.push_parsed(header)?;
                 } else if len <= 0xFF {
-                    self.data
-                        .push(ElementType::TEXT as u8 | (SIZE_MARKER_8BIT << 4));
+                    self.push_parsed(ElementType::TEXT as u8 | (SIZE_MARKER_8BIT << 4))?;
                     self.push_parsed(len as u8)?;
                 } else {
                     return self.deserialize_string(input, pos, info);
@@ -2237,7 +2303,7 @@ impl Jsonb {
             info.has_json5 = true;
         }
         self.write_element_header(string_start, element_type, pos - start, false)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
         self.extend_parsed(&input[start..pos])?;
         Ok(pos + 1) // Skip past closing quote
     }
@@ -2257,7 +2323,7 @@ impl Jsonb {
 
         // Write placeholder header to be updated later
         self.write_element_header(string_start, ElementType::TEXT, 0, false)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
 
         let mut element_type = ElementType::TEXT;
 
@@ -2278,7 +2344,7 @@ impl Jsonb {
 
         if len > 0 && pos < input.len() && input[pos] == b':' {
             self.write_element_header(string_start, element_type, len, false)
-                .map_err(|_| parse_error("Failed to write header", pos))?;
+                .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
             return Ok(pos);
         }
 
@@ -2303,7 +2369,7 @@ impl Jsonb {
 
         // Write final header with correct type and size
         self.write_element_header(string_start, element_type, len, false)
-            .map_err(|_| parse_error("Failed to write header", pos))?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
 
         Ok(pos)
     }
@@ -2325,10 +2391,7 @@ impl Jsonb {
 
         // Write placeholder header
         self.write_element_header(num_start, ElementType::INT, 0, false)
-            .map_err(|_| PError::Message {
-                msg: "Failed to write header".to_string(),
-                location: Some(pos),
-            })?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
 
         // Handle sign
         if pos < input.len() && (input[pos] == b'-' || input[pos] == b'+') {
@@ -2381,10 +2444,7 @@ impl Jsonb {
 
                 info.has_json5 = true;
                 self.write_element_header(num_start, ElementType::INT5, len, false)
-                    .map_err(|_| PError::Message {
-                        msg: "Unexpected input after json".to_string(),
-                        location: Some(pos),
-                    })?;
+                    .map_err(|err| map_header_error(err, "Unexpected input after json", pos))?;
                 return Ok(pos);
             } else if pos < input.len() && input[pos].is_ascii_digit() {
                 // Leading zero followed by digit is not allowed in standard JSON
@@ -2433,10 +2493,7 @@ impl Jsonb {
                 len + INFINITY_CHAR_COUNT as usize,
                 false,
             )
-            .map_err(|_| PError::Message {
-                msg: "Failed to write header".to_string(),
-                location: Some(pos),
-            })?;
+            .map_err(|err| map_header_error(err, "Failed to write header", pos))?;
 
             return Ok(pos);
         }
@@ -2542,10 +2599,7 @@ impl Jsonb {
             self.data[num_start] = (element_type as u8) | ((len as u8) << 4);
         } else {
             self.write_element_header(num_start, element_type, len, false)
-                .map_err(|_| PError::Message {
-                    msg: "Unexpected input after json".to_string(),
-                    location: Some(pos),
-                })?;
+                .map_err(|err| map_header_error(err, "Unexpected input after json", pos))?;
         }
 
         Ok(pos)
@@ -3769,6 +3823,18 @@ fn parse_error(msg: &str, location: usize) -> PError {
     PError::Message {
         msg: msg.to_string(),
         location: Some(location),
+    }
+}
+
+/// Keeps a parser budget or allocation error when a header write fails, and
+/// reports any other header failure as `msg` at `location`.
+#[cold]
+#[inline(never)]
+fn map_header_error(error: LimboError, msg: &str, location: usize) -> PError {
+    match error {
+        LimboError::TooBig => PError::TooBig,
+        LimboError::OutOfMemory => PError::OutOfMemory,
+        _ => parse_error(msg, location),
     }
 }
 
@@ -5155,6 +5221,8 @@ mod tests {
         ));
         let parsed = Jsonb::from_str_with_mode_bounded("\"a\"", Conv::NotStrict, 8).unwrap();
         assert_eq!(parsed.len(), 2);
+        let empty = Jsonb::from_str_with_mode_bounded("[]", Conv::NotStrict, 1).unwrap();
+        assert_eq!(empty.len(), 1);
     }
 
     /// The inline path for double-quoted strings writes the same bytes as
