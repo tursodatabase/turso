@@ -165,7 +165,7 @@ test array-of-int2vector {
 expect {
     {"1 2"}
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
     arrays of type int2vector are not supported, because their elements would not compare in the order of int2vector
 }

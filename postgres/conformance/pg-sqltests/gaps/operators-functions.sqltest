@@ -1280,7 +1280,7 @@ test compare-a-row-with-a-window-to-a-subquery {
 expect {
     t
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 @compat-gap "function:percentile_cont"

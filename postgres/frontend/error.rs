@@ -614,7 +614,14 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         SQLSTATE_UNDEFINED_FUNCTION
     } else if msg.starts_with("there is no parameter $") {
         SQLSTATE_UNDEFINED_PARAMETER
-    } else if msg == "subqueries in policies are not supported"
+    } else if msg == "DESC and NULLS ordering inside WITHIN GROUP are not supported yet"
+        || msg.starts_with("cannot ORDER BY column ") && msg.ends_with(": type has no order")
+        || msg == "row value misused"
+        || msg == "correlated subqueries in WHERE clause are not supported yet"
+        || msg.starts_with("RANGE with offset PRECEDING/FOLLOWING is not supported for ")
+        || msg.starts_with("arrays of type ") && msg.contains(" are not supported, because ")
+        || msg.starts_with("collations are not supported by type ")
+        || msg == "subqueries in policies are not supported"
         || (msg.contains("DISTINCT ON") && msg.ends_with(" is not supported"))
         || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
     {

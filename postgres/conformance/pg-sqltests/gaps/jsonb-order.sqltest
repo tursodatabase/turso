@@ -22,7 +22,7 @@ test jsonb-column-can-be-sorted {
 expect {
     {"a": 1}
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 @compat-gap "type:jsonb"
@@ -76,5 +76,5 @@ expect {
     [9]
     [10]
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}

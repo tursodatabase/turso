@@ -1569,6 +1569,25 @@ fn postgres_checks_explicit_collations_before_engine_collations() {
 }
 
 #[test]
+fn planning_limits_are_not_source_type_errors() {
+    let conn = connect();
+    for sql in [
+        "SELECT array_position(ARRAY[1], 1, 2)",
+        "SELECT (SELECT ROW(1,2))",
+        "SELECT sum(n) OVER (ORDER BY CURRENT_DATE RANGE '1 day' PRECEDING) FROM t",
+        "SELECT string_agg(DISTINCT n::text, ',') FROM t",
+        "SELECT min(1) OVER () IN (SELECT 1)",
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY n DESC) FROM t",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "0A000",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn postgres_parser_diagnostics_keep_their_sqlstate() {
     let conn = connect();
     for (sql, state) in [
