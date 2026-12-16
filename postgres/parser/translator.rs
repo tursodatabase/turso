@@ -1447,16 +1447,20 @@ impl PostgreSQLTranslator {
                 )))
             }
         };
-        let using_expr = policy
+        let mut using_expr = policy
             .qual
             .as_ref()
             .map(|expr| self.translate_expr(expr).map(Box::new))
             .transpose()?;
-        let check_expr = policy
+        let mut check_expr = policy
             .with_check
             .as_ref()
             .map(|expr| self.translate_expr(expr).map(Box::new))
             .transpose()?;
+        // The policy stores engine SQL, including its collation names.
+        for expr in using_expr.iter_mut().chain(&mut check_expr) {
+            lower_policy_collations(expr)?;
+        }
         let using_sql = policy.qual.as_deref().map(written_condition).transpose()?;
         let check_sql = policy
             .with_check
@@ -3900,7 +3904,7 @@ impl PostgreSQLTranslator {
                 let written = self.read_type_name(type_name)?;
                 let is_json = written.dimensions() == 0
                     && matches!(written.base().to_lowercase().as_str(), "json" | "jsonb");
-                let cast_type = Some(cast_target_type(&written)?);
+                let cast_type = Some(cast_target_type(written.base(), written.dimensions())?);
                 // jsonb_field() finds the field as -> does: of two fields with
                 // the same name, the last one counts, as in PostgreSQL. A JSON
                 // path of SQLite finds the first one. SQLite's operators then
@@ -4371,8 +4375,28 @@ impl PostgreSQLTranslator {
         &self,
         collate: &pg_query::protobuf::CollateClause,
     ) -> Result<ast::Expr, ParseError> {
-        // Translation maps the supported collations to BINARY. Check the
-        // folded name while the distinction between c and "C" is visible.
+        let arg = collate
+            .arg
+            .as_ref()
+            .ok_or_else(|| ParseError::internal_error("COLLATE clause missing inner expression"))?;
+        let arg = self.translate_expr(arg)?;
+        Self::check_collation(collate)?;
+        // Stored SQL uses the engine's collation names. Query expressions
+        // must retain C and POSIX until their explicit collations agree.
+        if self.translating_table_definition.get() || self.translating_index.get() {
+            return Ok(if is_default_collation(&collate.collname) {
+                arg
+            } else {
+                ast::Expr::Collate(Box::new(arg), ast::Name::from_string("BINARY"))
+            });
+        }
+        Ok(ast::Expr::Collate(
+            Box::new(arg),
+            exact_name(extract_key_columns(&collate.collname)?.join("\0")),
+        ))
+    }
+
+    fn check_collation(collate: &pg_query::protobuf::CollateClause) -> Result<(), ParseError> {
         let names = extract_key_columns(&collate.collname)?;
         if let Some(name) = unqualified_name(&names, is_pg_catalog) {
             if is_binary_collation(&collate.collname)
@@ -4391,21 +4415,7 @@ impl PostgreSQLTranslator {
                 "a non-binary COLLATE in an expression",
             ));
         }
-        let arg = collate.arg.as_ref().ok_or_else(|| {
-            ParseError::internal_error("COLLATE clause missing inner expression".to_string())
-        })?;
-        let arg = self.translate_expr(arg)?;
-        if is_default_collation(&collate.collname) {
-            if self.translating_table_definition.get() {
-                return Ok(arg);
-            }
-            return Ok(ast::Expr::Collate(Box::new(arg), exact_name("default")));
-        }
-        // The catalogs print COLLATE BINARY as COLLATE "C".
-        Ok(ast::Expr::Collate(
-            Box::new(arg),
-            ast::Name::from_string("BINARY"),
-        ))
+        Ok(())
     }
 
     /// Translates a type cast.
@@ -4423,6 +4433,32 @@ impl PostgreSQLTranslator {
             .type_name
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("TypeCast missing type name"))?;
+        let written = self.cast_name(pg_type_name)?;
+        check_xml_type(pg_type_name)?;
+        if written.sql_name().eq_ignore_ascii_case("int8") {
+            expr = Box::new(int8_cast_operand(arg, *expr));
+        }
+        let mut type_name =
+            cast_target_type(written.base(), pg_type_name.array_bounds.len() as u32)?;
+        let modifiers = type_name_integer_typmods(pg_type_name)?;
+        if modifiers.len() > 2 {
+            return Err(ParseError::not_supported("more than two type modifiers"));
+        }
+        let params = map_pg_type(&written.sql_name(), &modifiers)
+            .map(|mapping| mapping.type_params)
+            .unwrap_or(modifiers);
+        type_name.size = type_size_of_modifiers(&params);
+        Ok(ast::Expr::Cast {
+            binding: None,
+            expr,
+            type_name: Some(type_name),
+        })
+    }
+
+    fn cast_name(
+        &self,
+        pg_type_name: &pg_query::protobuf::TypeName,
+    ) -> Result<type_names::WrittenType, ParseError> {
         let written = self.read_type_name_as(
             pg_type_name,
             TypeResolution::CastTarget {
@@ -4450,21 +4486,7 @@ impl PostgreSQLTranslator {
             };
             return Err(error);
         }
-        let written = written?;
-        if written.sql_name().eq_ignore_ascii_case("int8") {
-            expr = Box::new(int8_cast_operand(arg, *expr));
-        }
-        let mut type_name = cast_target_type(&written)?;
-        let modifiers = type_name_integer_typmods(pg_type_name)?;
-        let params = map_pg_type(&written.sql_name(), &modifiers)
-            .map(|mapping| mapping.type_params)
-            .unwrap_or_default();
-        type_name.size = type_size_of_modifiers(&params);
-        Ok(ast::Expr::Cast {
-            binding: None,
-            expr,
-            type_name: Some(type_name),
-        })
+        written
     }
 
     /// Translates a ROW constructor.
@@ -4876,32 +4898,20 @@ impl PostgreSQLTranslator {
                 pg_query::protobuf::a_const::Val::Fval(f) => {
                     let text = decimal_literal(&f.fval);
                     if text.parse::<i64>().is_ok() {
-                        return Ok(ast::Expr::Literal(ast::Literal::Numeric(text)));
+                        Ok(ast::Expr::Literal(ast::Literal::Numeric(text)))
+                    } else {
+                        // Keep all digits until the numeric input function reads them.
+                        Ok(literal_cast(
+                            ast::Literal::String(format!("'{text}'")),
+                            "numeric",
+                        ))
                     }
-                    Ok(ast::Expr::Cast {
-                        binding: None,
-                        expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
-                            "'{text}'"
-                        )))),
-                        type_name: Some(ast::Type {
-                            name: "numeric".to_string(),
-                            size: None,
-                            array_dimensions: 0,
-                        }),
-                    })
                 }
-                pg_query::protobuf::a_const::Val::Boolval(b) => Ok(ast::Expr::Cast {
-                    binding: None,
-                    expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
-                        if b.boolval { "1" } else { "0" }.to_string(),
-                    ))),
-                    type_name: Some(ast::Type {
-                        name: "boolean".to_string(),
-                        size: None,
-                        array_dimensions: 0,
-                    }),
-                }),
-                _ => Err(ParseError::sqlstate(
+                pg_query::protobuf::a_const::Val::Boolval(b) => Ok(literal_cast(
+                    ast::Literal::Numeric(if b.boolval { "1" } else { "0" }.to_owned()),
+                    "boolean",
+                )),
+                pg_query::protobuf::a_const::Val::Bsval(_) => Err(ParseError::sqlstate(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
                     "Unsupported constant type".to_string(),
                 )),
@@ -9236,6 +9246,18 @@ fn is_decimal_number(text: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) && exponent_fits
 }
 
+fn literal_cast(literal: ast::Literal, name: &str) -> ast::Expr {
+    ast::Expr::Cast {
+        binding: None,
+        expr: Box::new(ast::Expr::Literal(literal)),
+        type_name: Some(ast::Type {
+            name: name.to_owned(),
+            size: None,
+            array_dimensions: 0,
+        }),
+    }
+}
+
 /// Writes a hex (`0x`), octal (`0o`) or binary (`0b`) integer literal in
 /// decimal digits. Turso's numeric literal parser reads only decimal and hex
 /// text, and reads hex the SQLite way, so a value above i64 wraps around.
@@ -11974,7 +11996,8 @@ fn sql_function_parameter(
         typmods: Vec::new(),
         ..type_name.clone()
     };
-    let value = PostgreSQLTranslator::new().translate_expr(&pg_query::protobuf::Node {
+    let translator = PostgreSQLTranslator::new();
+    let value = translator.translate_expr(&pg_query::protobuf::Node {
         node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
             arg: Some(Box::new(argument)),
             type_name: Some(cast_type),
@@ -13126,6 +13149,18 @@ pub fn split_function_name(name: &str) -> (Option<&str>, &str) {
 /// for the row of a table that is an argument of a function.
 const FUNCTIONS_USER_SQL_CANNOT_CALL: &[&str] =
     &["int8_out_of_range", "pg_cast", "jsonb_delete", "record"];
+
+fn lower_policy_collations(expr: &mut ast::Expr) -> Result<(), ParseError> {
+    ast::for_each_child_mut(expr, &mut lower_policy_collations)?;
+    if let ast::Expr::Collate(arg, name) = expr {
+        if name.as_str().rsplit('\0').next() == Some("default") {
+            *expr = *std::mem::take(arg);
+        } else {
+            *name = ast::Name::from_string("BINARY");
+        }
+    }
+    Ok(())
+}
 
 // FIXME(pg-collation): This hand-codes the pg_collation entries that compare bytes (C, POSIX, ucs_basic) and counts default among them, where PostgreSQL's default collation is the one of the database (pg_database.datcollate, en_US.utf8 in the postgres:18 image). The database locale and the collation provider determine which names map to binary comparisons.
 fn is_binary_collation(collname: &[pg_query::protobuf::Node]) -> bool {

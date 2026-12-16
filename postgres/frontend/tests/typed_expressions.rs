@@ -1393,6 +1393,22 @@ fn update_binds_the_right_hand_side_before_rejecting_a_duplicate() {
 }
 
 #[test]
+fn postgres_checks_explicit_collations_before_engine_collations() {
+    let conn = connect();
+    for (sql, code) in [
+        (r#"SELECT 'a' COLLATE "C" = 'x' COLLATE "POSIX""#, "42P21"),
+        (
+            r#"SELECT count(DISTINCT 'a' COLLATE "C" ORDER BY 'a' COLLATE "POSIX")"#,
+            "42P10",
+        ),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, code, "{sql}");
+    }
+    conn.prepare(r#"SELECT 'a' COLLATE "C" = 'x' COLLATE "C""#)
+        .unwrap();
+}
+
+#[test]
 fn postgres_parser_diagnostics_keep_their_sqlstate() {
     let conn = connect();
     for (sql, state) in [

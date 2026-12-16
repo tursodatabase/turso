@@ -221,12 +221,11 @@ pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
 }
 
 /// FIXME(pg-catalog): Casts name registered types. A lookup by pg_type OID would remove this translation.
-/// The Turso type that a CAST to `written` names.
+/// The Turso type that a CAST to `pg_type` names.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
-pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, ParseError> {
-    let pg_type = &written.base;
-    let is_array = written.dimensions > 0;
+pub(super) fn cast_target_type(pg_type: &str, dimensions: u32) -> Result<ast::Type, ParseError> {
+    let is_array = dimensions > 0;
 
     let name = match (pg_type.to_uppercase().as_str(), is_array) {
         // The dialect applies the casts to these types, and tells them apart
@@ -272,11 +271,11 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         _ => pg_type,
     };
 
-    check_array_dimensions(written.dimensions)?;
+    check_array_dimensions(dimensions)?;
     Ok(ast::Type {
         name: name.to_string(),
         size: None,
-        array_dimensions: written.dimensions,
+        array_dimensions: dimensions,
     })
 }
 
