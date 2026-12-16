@@ -165,8 +165,8 @@ pub(crate) fn create_missing_catalog_tables(
 /// A catalog of [`CATALOG_TABLES`]: what its [`CatalogTable`] says, and the
 /// SQL of its stored table.
 pub(crate) struct Catalog {
-    /// The catalog as core reads its `CREATE TABLE`: its name, its columns
-    /// and its rowid.
+    /// The catalog as core reads its `CREATE TABLE`: its name and its
+    /// columns.
     table: BTreeTable,
     /// For each column, how the overlay reads a value of a built-in row.
     readers: Vec<BuiltinReader>,
@@ -284,9 +284,13 @@ impl Catalog {
         self.table.columns().len()
     }
 
-    /// Whether the key is the `oid` column, which is the rowid.
-    fn key_is_rowid(&self) -> bool {
-        self.table.get_rowid_alias_column().is_some()
+    /// The position of the column `oid`, when it alone is the key of the
+    /// catalog: a row is then an object, and its oid identifies it.
+    pub(crate) fn oid_column(&self) -> Option<usize> {
+        match self.key() {
+            [column] if self.columns()[*column] == "oid" => Some(*column),
+            _ => None,
+        }
     }
 
     /// The positions of the key columns.
@@ -528,10 +532,10 @@ impl BuiltinReader {
 /// the generator writes for a catalog.
 ///
 /// FIXME(registered-types): The generator writes the SQL of a catalog in
-/// the syntax of the engine, so it is parsed with the SQLite dialect. It
-/// names some types of PostgreSQL that the frontend registers, and writes
-/// a SQLite type (INTEGER, TEXT) for the others. Once it names each type,
-/// the PostgreSQL dialect parses this SQL.
+/// the syntax of the engine, so it is parsed with the SQLite dialect. Each
+/// column has a type of PostgreSQL that the frontend registers, but not
+/// always the type of the column in PostgreSQL: an `oid` is an `int4`.
+/// Once each column has its type, the PostgreSQL dialect parses this SQL.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(&SqliteDialect, sql) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
@@ -585,7 +589,7 @@ impl VirtualTableModule for CatalogVTab {
         let columns = create_sql
             .strip_suffix(") STRICT")
             .expect("the stored table of a catalog is STRICT");
-        Ok(format!("{columns}, tableoid INTEGER HIDDEN) STRICT"))
+        Ok(format!("{columns}, tableoid int4 HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -810,20 +814,11 @@ impl VirtualTableCursor for CatalogCursor {
         self.advance()
     }
 
-    /// The rowid of the current row. For a catalog whose key is `oid`, it
-    /// is the oid. For another catalog, it is the index of a built-in row
-    /// in the built-in rows plus 1, and minus the rowid of a stored row, so that
+    /// The rowid of the current row: the index of a built-in row in the
+    /// built-in rows plus 1, and minus the rowid of a stored row, so that
     /// no two rows have the same rowid.
     fn rowid(&self) -> i64 {
         match self.current {
-            Current::Builtin(_) | Current::Stored(_) if self.catalog.key_is_rowid() => {
-                match &self.values()[0] {
-                    Value::Numeric(Numeric::Integer(oid)) => *oid,
-                    other => {
-                        unreachable!("the oid of a row of {} is {other:?}", self.catalog.name())
-                    }
-                }
-            }
             Current::Builtin(index) => index as i64 + 1,
             Current::Stored(rowid) => -rowid,
             Current::Done => 0,
@@ -1066,8 +1061,8 @@ mod tests {
         assert_eq!(
             description.create_sql,
             [
-                "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
-                 classoid INTEGER NOT NULL, objsubid int4 NOT NULL, \
+                "CREATE TABLE pg_description (objoid int4 NOT NULL, \
+                 classoid int4 NOT NULL, objsubid int4 NOT NULL, \
                  description text NOT NULL) STRICT",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
@@ -1078,12 +1073,20 @@ mod tests {
             "SELECT objoid, classoid, objsubid, description, rowid \
              FROM pg_description WHERE objoid = ?1 AND classoid = ?2"
         );
-        // A catalog whose key is its oid. pg_collation is not on the list,
-        // but its stored table would have this SQL.
+        // A catalog whose key is its oid has no index on it, and no
+        // column that is the rowid. pg_collation is not on the list, but
+        // its stored table would have this SQL.
         let collation = Catalog::of::<PgCollation>();
-        assert!(collation.key_is_rowid());
-        assert!(collation.create_sql[0]
-            .starts_with("CREATE TABLE pg_collation (oid INTEGER PRIMARY KEY,"));
+        assert_eq!(collation.oid_column(), Some(0));
+        assert_eq!(description.oid_column(), None);
+        assert!(collation.table.get_rowid_alias_column().is_none());
+        assert!(
+            collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid int4 NOT NULL,")
+        );
+        assert!(!collation
+            .create_sql
+            .iter()
+            .any(|sql| sql.contains("pg_collation_oid_index")));
         assert_eq!(
             collation.select_sql[1],
             format!(
@@ -1099,22 +1102,22 @@ mod tests {
         let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
         assert_eq!(
             overlay_sql(catalog::<PgEnum>()),
-            "CREATE TABLE pg_enum (oid INTEGER PRIMARY KEY, enumtypid INTEGER NOT NULL, \
+            "CREATE TABLE pg_enum (oid int4 NOT NULL, enumtypid int4 NOT NULL, \
              enumsortorder float4 NOT NULL, enumlabel name NOT NULL, \
-             tableoid INTEGER HIDDEN) STRICT"
+             tableoid int4 HIDDEN) STRICT"
         );
         assert_eq!(
             overlay_sql(catalog::<PgInitPrivs>()),
-            "CREATE TABLE pg_init_privs (objoid INTEGER NOT NULL, classoid INTEGER NOT NULL, \
-             objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs TEXT NOT NULL, \
-             tableoid INTEGER HIDDEN) STRICT"
+            "CREATE TABLE pg_init_privs (objoid int4 NOT NULL, classoid int4 NOT NULL, \
+             objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs text NOT NULL, \
+             tableoid int4 HIDDEN) STRICT"
         );
         let types: Vec<String> = overlay_columns("pg_namespace")
             .unwrap()
             .iter()
             .map(|column| column.ty_str.clone())
             .collect();
-        assert_eq!(types, ["INTEGER", "name", "INTEGER", "TEXT"]);
+        assert_eq!(types, ["int4", "name", "int4", "text"]);
         assert!(overlay_columns("pg_type").is_none());
     }
 

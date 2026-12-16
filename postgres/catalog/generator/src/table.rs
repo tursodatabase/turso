@@ -33,9 +33,10 @@ pub(crate) fn rows_are_left_out(name: &str) -> bool {
 /// The catalogs whose rows are not objects, each with the object that a row
 /// belongs to: the catalog of the object and the column with its oid.
 ///
-/// A catalog whose rowid is its `oid` is not here: its row is an object of
-/// that catalog. Another catalog with built-in rows must be here, so that
-/// each built-in row has an object that the pin rule can decide on.
+/// A catalog with a unique index on its `oid` alone is not here: its row
+/// is an object of that catalog. Another catalog with built-in rows must
+/// be here, so that each built-in row has an object that the pin rule can
+/// decide on.
 const ROW_OBJECTS: [(&str, ObjectCatalog, &str); 10] = [
     ("pg_aggregate", ObjectCatalog::Named("pg_proc"), "aggfnoid"),
     ("pg_attribute", ObjectCatalog::Named("pg_class"), "attrelid"),
@@ -88,8 +89,6 @@ pub(crate) struct Table<'a> {
     /// Whether the first column is an oid that identifies a row: a unique
     /// index is on it alone. The table is then in the order of that oid.
     has_key: bool,
-    /// Whether the first column is `oid` and the `INTEGER PRIMARY KEY`.
-    pub(crate) oid_is_rowid: bool,
     /// The positions in `fields` of the columns that identify a row: the
     /// first column when `has_key`, and else the columns of the first
     /// unique index whose columns are all integers that are not NULL.
@@ -117,16 +116,15 @@ impl<'a> Table<'a> {
                 && !first.nullable
                 && catalog.has_unique_index_on(first.name)
         });
-        // The column `oid` is the rowid when a unique index is on it alone,
-        // as the oid then identifies a row.
-        let oid_is_rowid = catalog.has_unique_index_on("oid");
-        if oid_is_rowid && !(has_key && fields[0].name == "oid") {
+        // The column `oid` identifies a row when a unique index is on it
+        // alone. The row is then an object of the catalog.
+        let oid_is_key = catalog.has_unique_index_on("oid");
+        if oid_is_key && !(has_key && fields[0].name == "oid") {
             return Err(in_catalog(
                 "a unique index is on oid alone, and oid is not the first column".to_string(),
             ));
         }
-        let rowid_column = oid_is_rowid.then_some("oid");
-        let sql = TableSql::of_catalog(catalog, &fields, rowid_column).map_err(in_catalog)?;
+        let sql = TableSql::of_catalog(catalog, &fields).map_err(in_catalog)?;
 
         let left_out = ROWS_LEFT_OUT
             .iter()
@@ -164,7 +162,7 @@ impl<'a> Table<'a> {
             }
             rows = keys.into_iter().map(|(_, row)| row).collect();
         }
-        let object = row_object(catalog, &fields, oid_is_rowid).map_err(in_catalog)?;
+        let object = row_object(catalog, &fields, oid_is_key).map_err(in_catalog)?;
         if object.is_none() && !rows.is_empty() {
             return Err(in_catalog(
                 "the catalog has built-in rows and no object for a row: add it to ROW_OBJECTS"
@@ -175,7 +173,6 @@ impl<'a> Table<'a> {
             catalog,
             fields,
             has_key,
-            oid_is_rowid,
             lookup_key,
             sql,
             object,
@@ -210,14 +207,14 @@ impl<'a> Table<'a> {
 }
 
 /// The object that a row of `catalog` belongs to: the row itself when its
-/// `oid` is the rowid, and else what `ROW_OBJECTS` says. Fails when a column
+/// `oid` identifies it, and else what `ROW_OBJECTS` says. Fails when a column
 /// of `ROW_OBJECTS` is not an oid that is never NULL.
 fn row_object(
     catalog: &Catalog,
     fields: &[Field],
-    oid_is_rowid: bool,
+    oid_is_key: bool,
 ) -> Result<Option<RowObject>, String> {
-    if oid_is_rowid {
+    if oid_is_key {
         return Ok(Some(RowObject {
             catalog: ObjectCatalog::Own,
             oid_column: "oid",

@@ -29,7 +29,7 @@ pub trait CatalogTable: 'static {
     const INDEX_SQL: &'static [&'static str];
     /// The type of each column in PostgreSQL, as `postgres.bki` names it
     /// (`name`, `oidvector`, `_oid` for `oid[]`), in the order of the
-    /// columns of `CREATE_SQL`. `CREATE_SQL` declares a SQLite type for a
+    /// columns of `CREATE_SQL`. `CREATE_SQL` declares another type for a
     /// type that the PostgreSQL frontend does not register, so this is
     /// where the PostgreSQL type of each column is.
     const COLUMN_TYPES: &'static [&'static str];
@@ -88,10 +88,6 @@ pub struct BuiltinCatalog {
 
 /// The built-in rows of a [`BuiltinCatalog`]. A row has an index from 0 to
 /// `len() - 1`, and the rows are in index order.
-///
-/// The rowid of a row is the value of the column that the table's
-/// `create_sql` declares `INTEGER PRIMARY KEY`. When no column is declared
-/// so, the rowid of the row at `index` is `index + 1`. Rowids are unique.
 pub trait BuiltinRows: Send + Sync {
     /// The number of rows.
     fn len(&self) -> usize;
@@ -102,17 +98,7 @@ pub trait BuiltinRows: Send + Sync {
     }
 
     /// Writes the values of the row at `index`, in column order, to `out`.
-    /// When the table has an `INTEGER PRIMARY KEY` column, the value of that
-    /// column is an integer.
     fn row(&self, index: usize, out: &mut dyn RowSink);
-
-    /// The position of the `INTEGER PRIMARY KEY` column in a row, or None
-    /// when the table has no such column.
-    fn rowid_column(&self) -> Option<usize>;
-
-    /// The index of the row whose rowid is `rowid`, or None when no row has
-    /// it, so that `WHERE oid = ...` does not scan.
-    fn find(&self, rowid: i64) -> Option<usize>;
 
     /// Whether the row at `index` belongs to a pinned object, as
     /// [`is_pinned_object`](crate::is_pinned_object) says. The object of a
