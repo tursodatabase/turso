@@ -254,6 +254,14 @@ impl RoleCatalog {
     }
 }
 
+/// The role that a catalog row stores as `id`, such as the owner of a
+/// function or the role of a membership: the superuser (0) or the positive
+/// id of a stored role. None for any other value, which a valid row does
+/// not have.
+pub(crate) fn stored_role_id(id: i64) -> Option<RoleId> {
+    (id >= 0).then(|| RoleId::from_stored(id))
+}
+
 fn role_from_row(row: &[Value]) -> turso_core::Result<Role> {
     let [id, name, superuser, inherit, bypassrls] = row else {
         return Err(corrupt_row(row));
@@ -641,6 +649,15 @@ impl CatalogApply for RoleDropped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_id_is_the_superuser_or_a_stored_role() {
+        assert_eq!(stored_role_id(0), Some(RoleId::SUPERUSER));
+        assert_eq!(stored_role_id(3), Some(RoleId::from_stored(3)));
+        assert_eq!(stored_role_id(RoleId::PUBLIC.get()), None);
+        assert_eq!(stored_role_id(-5), None);
+        assert_eq!(stored_role_id(i64::MIN), None);
+    }
 
     #[test]
     fn dependents_detail_counts_the_objects_it_leaves_out() {

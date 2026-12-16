@@ -33,7 +33,7 @@ use crate::catalog::{pg_role_by_name, PgRole, PG_DATABASE_OWNER_NAME};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::functions::role_name_in;
-use crate::roles::{schema_roles, RoleCatalog};
+use crate::roles::{schema_roles, stored_role_id, RoleCatalog};
 use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
 
@@ -182,7 +182,7 @@ impl Memberships {
 
 fn membership_from_row(row: &[Value]) -> turso_core::Result<Membership> {
     let role_id = |value: &Value| match value {
-        Value::Numeric(Numeric::Integer(id)) if *id >= 0 => Some(RoleId::from_stored(*id)),
+        Value::Numeric(Numeric::Integer(id)) => stored_role_id(*id),
         _ => None,
     };
     let flag = |value: &Value| match value {
