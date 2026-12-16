@@ -401,7 +401,22 @@ pub fn translate_insert(
     let source = match body {
         InsertBody::DefaultValues => InsertSource::DefaultValues,
         InsertBody::Select(_, _) if !inserting_multiple_rows => InsertSource::Values,
-        InsertBody::Select(select, _) => InsertSource::Select(select),
+        InsertBody::Select(select, _) if resolver.statement.is_some() => {
+            // The source determines parameter types used by RETURNING.
+            // The coroutine destination is allocated later, during emission.
+            let plan = program.nested(|program| {
+                bind_insert_select(
+                    program,
+                    resolver,
+                    select,
+                    &scope,
+                    QueryDestination::Unset,
+                    connection,
+                )
+            })?;
+            InsertSource::Select(InsertSelect::Bound(plan))
+        }
+        InsertBody::Select(select, _) => InsertSource::Select(InsertSelect::Unbound(select)),
     };
     let (mut table_references, result_columns, mut returning_subqueries) = plan_insert_returning(
         program,
@@ -2607,7 +2622,13 @@ fn bind_insert(
 enum InsertSource {
     DefaultValues,
     Values,
-    Select(ast::Select),
+    Select(InsertSelect),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum InsertSelect {
+    Unbound(ast::Select),
+    Bound(Plan),
 }
 
 /// Allocate the target cursor and prepare the input rows. A SELECT or
@@ -3884,7 +3905,7 @@ fn translate_virtual_table_insert(
         };
         let (yield_reg, num_values, _) = emit_insert_select_coroutine(
             program,
-            select,
+            InsertSelect::Unbound(select),
             halt_label,
             resolver,
             connection,
@@ -4209,7 +4230,7 @@ fn bind_insert_select(
 /// each row, and the source type of each value of a row.
 fn emit_insert_select_coroutine(
     program: &mut ProgramBuilder,
-    select: ast::Select,
+    select: InsertSelect,
     halt_label: BranchOffset,
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -4231,14 +4252,22 @@ fn emit_insert_select_coroutine(
         coroutine_implementation_start: halt_label,
     };
     let (num_result_cols, value_sources) = program.nested(|program| {
-        let plan = bind_insert_select(
-            program,
-            resolver,
-            select,
-            scope,
-            query_destination,
-            connection,
-        )?;
+        let plan = match select {
+            InsertSelect::Unbound(select) => bind_insert_select(
+                program,
+                resolver,
+                select,
+                scope,
+                query_destination,
+                connection,
+            )?,
+            InsertSelect::Bound(mut plan) => {
+                *plan
+                    .select_query_destination_mut()
+                    .expect("INSERT source is a query") = query_destination;
+                plan
+            }
+        };
         emit_bound_select(plan, resolver, program, connection, Some(value_columns))
     })?;
 

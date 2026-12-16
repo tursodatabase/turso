@@ -1056,6 +1056,38 @@ fn each_insert_row_constrains_the_next_row() {
 }
 
 #[test]
+fn insert_source_resolves_parameters_before_returning() {
+    let conn = connect();
+    for sql in [
+        "INSERT INTO t SELECT $1 RETURNING $1",
+        "INSERT INTO t VALUES ($1), (2) RETURNING $1",
+        "INSERT INTO t SELECT $1 UNION ALL SELECT 1 RETURNING $1",
+        "INSERT INTO t SELECT $1::int RETURNING (SELECT $1)",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(stmt.parameter_types(), [23], "{sql}");
+        assert_eq!(stmt.result_type(0).unwrap().id.0, 23, "{sql}");
+        stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(7))
+            .unwrap();
+        let rows = stmt
+            .run_collect_rows()
+            .unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(
+            rows.len(),
+            if sql.contains("VALUES") || sql.contains("UNION") {
+                2
+            } else {
+                1
+            },
+            "{sql}"
+        );
+        for row in rows {
+            assert_eq!(row[0].as_int(), Some(7), "{sql}");
+        }
+    }
+}
+
+#[test]
 fn insert_checks_the_result_of_a_set_operation() {
     let conn = connect();
     let sql = "INSERT INTO t SELECT '1' UNION ALL SELECT '2'";
