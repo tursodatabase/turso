@@ -2380,7 +2380,7 @@ fn name_objects_of_definition(default: &mut Expr, resolver: &Resolver) -> Result
                     "'{}'",
                     text.replace('\'', "''")
                 ))));
-                *schema_expr = ast::SchemaExprCall(Some(ast::SchemaExprKind::ColumnDefault));
+                schema_expr.schema = Some(ast::SchemaExprKind::ColumnDefault);
             }
             return Ok(WalkControl::Continue);
         }

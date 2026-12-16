@@ -1329,7 +1329,7 @@ fn translate_function_call_expr(
     };
     let func_ctx = FuncCtx {
         pure_call: schema_expr
-            .0
+            .schema
             .filter(|kind| *kind != ast::SchemaExprKind::ColumnDefault),
         func,
         arg_count: crate::vdbe::insn::to_u32(args_count),

@@ -666,7 +666,7 @@ pub enum Expr {
         filter_over: FunctionTail,
         /// The schema expression that holds the call. Name binding sets it.
         #[cfg_attr(feature = "serde", serde(default))]
-        schema_expr: SchemaExprCall,
+        schema_expr: CallBinding,
     },
     /// Function call expression with '*' as arg
     FunctionCallStar {
@@ -676,7 +676,7 @@ pub enum Expr {
         filter_over: FunctionTail,
         /// The schema expression that holds the call. Name binding sets it.
         #[cfg_attr(feature = "serde", serde(default))]
-        schema_expr: SchemaExprCall,
+        schema_expr: CallBinding,
     },
     /// The value of an unqualified USING column that more than one table can supply.
     ///
@@ -2982,15 +2982,17 @@ pub enum SchemaExprKind {
 /// index expression still matches the same call in a query.
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SchemaExprCall(pub Option<SchemaExprKind>);
+pub struct CallBinding {
+    pub schema: Option<SchemaExprKind>,
+}
 
-impl PartialEq for SchemaExprCall {
+impl PartialEq for CallBinding {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
 }
 
-impl Eq for SchemaExprCall {}
+impl Eq for CallBinding {}
 
 /// Function call tail
 #[derive(Clone, Debug, PartialEq, Eq)]
