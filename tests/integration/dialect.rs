@@ -309,7 +309,7 @@ impl Dialect for TestDialect {
             ),
             _ => return Ok(SqlFunctionLookup::None),
         };
-        Ok(SqlFunctionLookup::Found(SqlFunction {
+        Ok(SqlFunctionLookup::Found(Box::new(SqlFunction {
             qualified_name: name.to_string(),
             return_type: turso_core::ast::Type {
                 name: "INTEGER".to_string(),
@@ -317,7 +317,7 @@ impl Dialect for TestDialect {
                 array_dimensions: 0,
             },
             body,
-        }))
+        })))
     }
 
     fn exec_scalar_function(

@@ -101,7 +101,7 @@ pub struct SqlFunction {
 pub enum SqlFunctionLookup {
     /// The call is of no SQL function.
     None,
-    Found(SqlFunction),
+    Found(Box<SqlFunction>),
     /// Several SQL functions take that number of arguments, and the types of
     /// the arguments choose between them. The error refuses a call whose
     /// argument types are not known.

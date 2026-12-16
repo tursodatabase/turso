@@ -584,7 +584,7 @@ impl<'a> CatalogContext<'a> {
         // the arguments ([CatalogContext::choose_sql_function]).
         match self.look_up_sql_function(name, argument_count, None, usage_role)? {
             SqlFunctionLookup::None => Ok(None),
-            SqlFunctionLookup::Found(function) => Ok(Some(function)),
+            SqlFunctionLookup::Found(function) => Ok(Some(*function)),
             SqlFunctionLookup::NeedsArgumentTypes(refusal) => Err(refusal),
         }
     }
@@ -625,7 +625,7 @@ impl<'a> CatalogContext<'a> {
         let function =
             match self.look_up_sql_function(name, args.len(), Some(argument_types), usage_role)? {
                 SqlFunctionLookup::None => return Ok(None),
-                SqlFunctionLookup::Found(function) => function,
+                SqlFunctionLookup::Found(function) => *function,
                 SqlFunctionLookup::NeedsArgumentTypes(refusal) => return Err(refusal),
             };
         clauses.check_scalar_function(name)?;

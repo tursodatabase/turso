@@ -145,11 +145,13 @@ pub(crate) fn resolve_sql_function(
     else {
         unreachable!("the body of function {name} is not a cast to its return type");
     };
-    Ok(SqlFunctionLookup::Found(turso_core::SqlFunction {
-        qualified_name,
-        return_type: return_type.clone(),
-        body: definition.body.clone(),
-    }))
+    Ok(SqlFunctionLookup::Found(Box::new(
+        turso_core::SqlFunction {
+            qualified_name,
+            return_type: return_type.clone(),
+            body: definition.body.clone(),
+        },
+    )))
 }
 
 /// The function of `functions` that PostgreSQL chooses for a call of the
