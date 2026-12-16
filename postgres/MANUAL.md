@@ -1084,3 +1084,10 @@ or a subquery in the `FROM` clause does the same job inside one statement.
 WITH active AS (SELECT id FROM users WHERE active)
 SELECT count(*) FROM active;
 ```
+
+### XML
+
+The PostgreSQL frontend reports SQLSTATE `0A000` for XML types,
+expressions and built-in functions. For example, both
+`SELECT XMLPARSE(DOCUMENT '<x/>')` and `SELECT '<'::xml` fail with
+this error.

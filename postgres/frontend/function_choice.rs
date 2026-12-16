@@ -291,6 +291,13 @@ fn untyped_array_of_the_value(name: &str, args: &[OperandType]) -> Option<Functi
     }))
 }
 
+/// Whether the engine has a function `name` that takes some number of
+/// arguments.
+pub(crate) fn engine_has_function_named(name: &str) -> bool {
+    const MOST_ARGUMENTS: usize = 16;
+    (0..=MOST_ARGUMENTS).any(|arg_count| engine_has_function(name, arg_count))
+}
+
 /// Whether the engine has a function `name` that takes `arg_count` arguments,
 /// among its built-in functions and the aggregates of the percentile
 /// extension.
