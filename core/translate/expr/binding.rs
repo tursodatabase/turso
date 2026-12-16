@@ -472,7 +472,7 @@ pub(crate) fn bind_self_reference(
     namespace: NamespaceRef,
     kind: SelfReference,
     resolver: &Resolver<'_>,
-) -> Result<()> {
+) -> Result<Option<ast::DialectType>> {
     bind_self_reference_of(expr, table, internal_id, namespace, kind, resolver, false)
 }
 
@@ -487,7 +487,7 @@ pub(crate) fn bind_stored_self_reference(
     namespace: NamespaceRef,
     kind: SelfReference,
     resolver: &Resolver<'_>,
-) -> Result<()> {
+) -> Result<Option<ast::DialectType>> {
     bind_self_reference_of(
         expr,
         table,
@@ -544,7 +544,7 @@ fn bind_self_reference_of(
     kind: SelfReference,
     resolver: &Resolver<'_>,
     stored_schema: bool,
-) -> Result<()> {
+) -> Result<Option<ast::DialectType>> {
     let mut tables = TableReferences::new(
         vec![crate::translate::plan::JoinedTable {
             op: Operation::Scan(crate::translate::plan::Scan::BTreeTable {
@@ -593,17 +593,17 @@ fn bind_self_reference_of(
         qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
         Ok(WalkControl::Continue)
     })?;
+    let mut binding = NameBinding {
+        tables: Some(&mut tables),
+        ..Default::default()
+    };
     if resolver.statement.is_some() {
-        let mut binding = NameBinding {
-            tables: Some(&mut tables),
-            ..Default::default()
-        };
         walk_expr_mut(expr, &mut |node| {
             bind_node(&mut binding, node, &scope, resolver)
         })?;
-        return Ok(());
+        return Ok(None);
     }
-    bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
+    let result = bind_implementation(binding, expr, &scope, resolver)?;
     if let Some(place) = place.filter(|_| qualified) {
         crate::bail_parse_error!("the \".\" operator prohibited in {place}")
     }
@@ -615,7 +615,7 @@ fn bind_self_reference_of(
             expr, &table, kind, resolver,
         )?;
     }
-    Ok(())
+    Ok(result)
 }
 
 #[turso_macros::trace_stack]
@@ -711,10 +711,12 @@ fn bind_for_execution(
         let depth = typing.query_depth();
         return typing
             .lower_expression(top_level_expr)
-            .and_then(|()| bind_implementation(binding, top_level_expr, scope, resolver))
+            .and_then(|()| {
+                bind_implementation(binding, top_level_expr, scope, resolver).map(|_| ())
+            })
             .or_else(|error| typing.execution_error(depth, error));
     }
-    bind_implementation(binding, top_level_expr, scope, resolver)
+    bind_implementation(binding, top_level_expr, scope, resolver).map(|_| ())
 }
 
 fn bind_implementation(
@@ -722,7 +724,7 @@ fn bind_implementation(
     top_level_expr: &mut ast::Expr,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-) -> Result<()> {
+) -> Result<Option<ast::DialectType>> {
     bind_expr(&mut binding, top_level_expr, scope, resolver)?;
     if binding.inlined_call {
         crate::translate::catalog::check_inlined_depth(top_level_expr)?;
@@ -742,26 +744,30 @@ fn bind_implementation(
         resolver,
     };
     let typing = resolver.catalog.dialect.typing();
-    if let Some(kind @ (SelfReference::IndexExpression | SelfReference::PartialIndexWhere)) =
-        scope.self_reference
-    {
-        let table = &binding
-            .tables
-            .as_ref()
-            .expect("index scope")
-            .joined_tables()[0]
-            .table;
-        typing.bind_index_expression(
-            top_level_expr,
-            table,
-            matches!(kind, SelfReference::PartialIndexWhere),
-            resolver.schema(),
-            resolver.catalog.symbol_table,
-        )?;
-    }
+    let result =
+        if let Some(kind @ (SelfReference::IndexExpression | SelfReference::PartialIndexWhere)) =
+            scope.self_reference
+        {
+            let table = &binding
+                .tables
+                .as_ref()
+                .expect("index scope")
+                .joined_tables()[0]
+                .table;
+            typing.bind_index_expression(
+                top_level_expr,
+                table,
+                matches!(kind, SelfReference::PartialIndexWhere),
+                resolver.schema(),
+                resolver.catalog.symbol_table,
+            )?
+        } else {
+            None
+        };
     typing.type_expr(top_level_expr, &context)?;
     read_literal_operands(top_level_expr, binding.tables.as_deref(), resolver)?;
-    check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)
+    check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)?;
+    Ok(result)
 }
 
 /// Inline calls before the query stores a window or aggregate expression.

@@ -976,7 +976,7 @@ impl DialectTyping for PostgresDialect {
         predicate: bool,
         schema: &turso_core::schema::Schema,
         syms: &turso_core::SymbolTable,
-    ) -> turso_core::Result<()> {
+    ) -> turso_core::Result<Option<ast::DialectType>> {
         crate::typing_hook::bind_index_expression(expr, table, predicate, schema, syms)
     }
 
@@ -2821,45 +2821,32 @@ impl SnapshotRows for PgAttributeTable {
             }
         }
         for index in catalog_indexes(&schema) {
-            let classes = crate::classes::class_catalog(&schema).expect("indexes have classes");
-            let class = classes
-                .get_by_oid(index.table_oid)
-                .expect("an index has a table");
-            let table = schema
-                .get_btree_table(class.relnamespace, &class.relname)
-                .expect("an index has a table");
             for (position, indexed) in index.columns.iter().enumerate() {
-                let mut column = if let Some(expression) = &indexed.expression {
-                    let expression = crate::deparse::name_reg_constants(conn, expression);
-                    let sql = format!(
-                        "SELECT {expression} FROM {}",
-                        quote_identifier(&class.relname)
-                    );
-                    let (Some(ast::Cmd::Stmt(ast::Stmt::Select(select))), _) =
-                        PostgresDialect::default()
-                            .parse_internal(&sql)
-                            .expect("index expressions are valid engine SQL")
-                    else {
-                        unreachable!("the statement is SELECT");
-                    };
-                    turso_core::schema::view::extract_view_columns(
-                        class.relnamespace,
-                        &select,
-                        &schema,
-                    )
-                    .expect("index expressions reference their table")
-                    .columns
-                    .remove(0)
-                    .column
+                let (ty, dimensions) = if indexed.expression.is_some() {
+                    let ty = indexed.result.ok_or_else(|| {
+                        crate::error::not_supported(format!(
+                            "type of index expression {}",
+                            indexed.name
+                        ))
+                    })?;
+                    (ty, 0)
                 } else {
-                    table.columns()[indexed.position].clone()
+                    let column = &index.table.columns()[indexed.position];
+                    (
+                        attribute_type(&schema, index.table_oid, column)?,
+                        column.array_dimensions(),
+                    )
                 };
-                column.name.clone_from(&indexed.name);
-                // FIXME(pg-catalog): PostgreSQL index attributes have no NOT NULL
-                // constraint. A stored pg_attribute should own this flag.
-                column.set_notnull(false);
-                column.set_rowid_alias(false);
-                rows.push(simple_attribute_row(&schema, index.oid, position, &column)?);
+                // FIXME(pg-catalog): An index has no NOT NULL constraints.
+                // Read this flag from pg_attribute when it is stored.
+                rows.push(attribute_row(
+                    index.oid,
+                    position,
+                    &indexed.name,
+                    ty,
+                    dimensions,
+                    false,
+                ));
             }
         }
         let sequence = PostgresDialect::default().parse_table_sql("CREATE TABLE sequence_columns (last_value BIGINT, log_cnt BIGINT, is_called BOOLEAN)", 0).expect("sequence definition is valid");
@@ -2885,20 +2872,38 @@ fn simple_attribute_row(
     column: &turso_core::schema::Column,
 ) -> Result<Vec<Value>> {
     let ty = attribute_type(schema, oid, column)?;
-    Ok(vec![
+    Ok(attribute_row(
+        oid,
+        position,
+        &column.name,
+        ty,
+        column.array_dimensions(),
+        column.notnull(),
+    ))
+}
+
+fn attribute_row(
+    oid: i64,
+    position: usize,
+    name: &str,
+    ty: ast::DialectType,
+    dimensions: u32,
+    notnull: bool,
+) -> Vec<Value> {
+    vec![
         Value::from_i64(oid),
-        Value::build_text(column.name.clone()),
+        Value::build_text(name.to_owned()),
         Value::from_i64(i64::from(ty.id.0)),
         Value::from_i64(-1),
         Value::from_i64(-1),
         Value::from_i64(position as i64 + 1),
-        Value::from_i64(i64::from(column.array_dimensions())),
+        Value::from_i64(i64::from(dimensions)),
         Value::from_i64(i64::from(ty.modifier.0)),
         Value::from_i64(1),
         Value::build_text("p"),
         Value::build_text("i"),
         Value::build_text(""),
-        Value::from_i64(i64::from(column.notnull())),
+        Value::from_i64(i64::from(notnull)),
         Value::from_i64(0),
         Value::from_i64(0),
         Value::build_text(""),
@@ -2911,7 +2916,7 @@ fn simple_attribute_row(
         Value::Null,
         Value::Null,
         Value::Null,
-    ])
+    ]
 }
 
 /// The type modifier of a column, which is -1 when the type has none.
@@ -7130,6 +7135,7 @@ fn catalog_index(
                 name: column.name.clone(),
                 position,
                 expression: None,
+                result: None,
                 order: SortOrder::Asc,
                 nulls_order: NullsOrder::Last,
             }],
@@ -7166,7 +7172,8 @@ fn catalog_index(
         columns: index
             .columns
             .iter()
-            .map(|column| {
+            .enumerate()
+            .map(|(pos, column)| {
                 let expression = column.expression();
                 CatalogIndexColumn {
                     name: if expression.is_some() {
@@ -7176,6 +7183,10 @@ fn catalog_index(
                     },
                     position: column.pos_in_table,
                     expression: expression.cloned().map(Box::new),
+                    result: index
+                        .bound
+                        .as_ref()
+                        .and_then(|bound| bound.keys[pos].as_ref()?.ty),
                     order: column.order,
                     nulls_order: index_columns_nulls_order(column, btree, for_constraint),
                 }
@@ -7216,6 +7227,7 @@ struct CatalogIndexColumn {
     position: usize,
     /// The expression of the key, as the engine keeps it. None for a column.
     expression: Option<Box<ast::Expr>>,
+    result: Option<ast::DialectType>,
     order: SortOrder,
     nulls_order: NullsOrder,
 }

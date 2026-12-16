@@ -577,8 +577,8 @@ impl DialectTyping for SqliteDialect {
         _predicate: bool,
         _schema: &turso_core::schema::Schema,
         _syms: &turso_core::SymbolTable,
-    ) -> turso_core::Result<()> {
-        Ok(())
+    ) -> turso_core::Result<Option<turso_core::ast::DialectType>> {
+        Ok(None)
     }
 
     fn check_constraint(

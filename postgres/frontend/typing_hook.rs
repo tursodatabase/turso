@@ -47,9 +47,9 @@ pub(crate) fn bind_index_expression(
     predicate: bool,
     schema: &Schema,
     syms: &SymbolTable,
-) -> Result<()> {
+) -> Result<Option<ast::DialectType>> {
     if !predicate && matches!(expr, ast::Expr::Column { .. }) {
-        return Ok(());
+        return Ok(None);
     }
     // FIXME(pg-stored-expr): The engine parser reads the SQL of an
     // index without CallBinding. The stored operator tree would keep it.
@@ -77,13 +77,15 @@ pub(crate) fn bind_index_expression(
     let bound = RefCell::new(bound_table(&catalog, table)?);
     let params = RefCell::default();
     let typer = Typer::new(&catalog, Inputs::default(), &params, &bound);
-    if predicate {
+    let result = if predicate {
         typer.predicate(expr)
     } else {
         typer.typed(expr)
     }
-    .map_err(analysis_error)?;
-    lower_expression(syms, expr, &params.into_inner())
+    .map_err(analysis_error)?
+    .ty;
+    lower_expression(syms, expr, &params.into_inner())?;
+    Ok(Some(result))
 }
 
 fn bound_table(

@@ -566,8 +566,8 @@ impl DialectTyping for DialectThatCannotParse {
         _predicate: bool,
         _schema: &crate::schema::Schema,
         _syms: &crate::SymbolTable,
-    ) -> crate::Result<()> {
-        Ok(())
+    ) -> crate::Result<Option<crate::ast::DialectType>> {
+        Ok(None)
     }
 
     fn check_constraint(

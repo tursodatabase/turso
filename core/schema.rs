@@ -4362,18 +4362,17 @@ impl Schema {
                         id: NamespaceId,
                         kind: SelfReference,
                         name: &str|
-             -> Result<Expr> {
+             -> Result<BoundExpression> {
                 let mut expr = expr.clone();
                 let namespace = crate::namespace::NamespaceRef {
                     database_id: crate::MAIN_DB_ID,
                     id,
                 };
-                bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver).map_err(
-                    |err| {
-                        LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
-                    },
-                )?;
-                Ok(expr)
+                let ty = bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver)
+                    .map_err(|err| {
+                    LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
+                })?;
+                Ok(BoundExpression { expr, ty })
             };
             let bind_default = |column: &Column, expr: &Expr, name: &str| -> Result<Expr> {
                 let mut expr = expr.clone();
@@ -4407,7 +4406,8 @@ impl Schema {
                                 Some(_) => Ok(None),
                                 None => {
                                     let kind = SelfReference::Check;
-                                    bind(&c.expr, table, id, kind, btree.name.as_str()).map(Some)
+                                    bind(&c.expr, table, id, kind, btree.name.as_str())
+                                        .map(|bound| Some(bound.expr))
                                 }
                             })
                             .try_collect::<Result<_>>()??;
@@ -4447,7 +4447,8 @@ impl Schema {
                         })
                         .map(|(pos, expr)| {
                             let kind = SelfReference::GeneratedColumn;
-                            bind(expr, table, id, kind, btree.name.as_str()).map(|e| (pos, e))
+                            bind(expr, table, id, kind, btree.name.as_str())
+                                .map(|bound| (pos, bound.expr))
                         })
                         .try_collect::<Result<Vec<_>>>()??;
                     if !generated.is_empty() {
@@ -4473,6 +4474,7 @@ impl Schema {
                             .as_deref()
                             .map(|expr| {
                                 bind(expr, table, id, SelfReference::PartialIndexWhere, name)
+                                    .map(|bound| bound.expr)
                             })
                             .transpose()?;
                         let keys = index
@@ -7442,7 +7444,7 @@ impl BTreeTable {
                 kind,
                 resolver,
             )
-            .map(|()| expr)
+            .map(|_| expr)
         };
         let self_table = Table::BTree(Arc::new(self.clone()));
         for column in &mut self.columns {
@@ -9703,8 +9705,14 @@ pub struct Index {
 pub struct BoundIndexExpressions {
     /// One item for each index column. The item of a column that is not an
     /// expression is None.
-    pub keys: Vec<Option<Expr>>,
+    pub keys: Vec<Option<BoundExpression>>,
     pub where_clause: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundExpression {
+    pub expr: Expr,
+    pub ty: Option<ast::DialectType>,
 }
 
 #[allow(dead_code)]
@@ -9921,7 +9929,7 @@ impl Index {
     /// column is not an expression.
     pub fn bound_key_expr(&self, pos: usize) -> Option<&Expr> {
         self.columns[pos].expression()?;
-        bound(&self.bound).keys[pos].as_ref()
+        bound(&self.bound).keys[pos].as_ref().map(|key| &key.expr)
     }
 
     /// The bound expression whose value the key column at `pos` holds: the

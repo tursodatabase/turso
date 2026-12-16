@@ -31,7 +31,8 @@ use crate::vdbe::insn::{to_u32, ClearBtreeCount, ConstraintInfo, Cookie};
 use crate::{bail_parse_error, LimboError, SymbolTable, MAIN_DB_ID, TEMP_DB_ID};
 use crate::{
     schema::{
-        BTreeTable, BoundIndexExpressions, Index, IndexColumn, PseudoCursorType, SchemaObjectType,
+        BTreeTable, BoundExpression, BoundIndexExpressions, Index, IndexColumn, PseudoCursorType,
+        SchemaObjectType,
     },
     storage::pager::CreateBTreeFlags,
     util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
@@ -216,11 +217,11 @@ pub fn translate_create_index(
             kind,
             resolver,
         )
-        .map(|()| expr)
+        .map(|ty| BoundExpression { expr, ty })
     };
     let bound_where_clause = where_clause
         .as_deref()
-        .map(|expr| bind(expr, SelfReference::PartialIndexWhere))
+        .map(|expr| bind(expr, SelfReference::PartialIndexWhere).map(|bound| bound.expr))
         .transpose()?;
     let mut bound_terms = Vec::new();
     for term in columns.iter().filter(|_| !connection.is_nested_stmt()) {
