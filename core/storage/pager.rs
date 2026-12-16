@@ -6209,7 +6209,7 @@ impl Pager {
                     #[cfg(feature = "autovacuum")]
                     let mut ptrmap_page_id = None;
                     #[cfg(feature = "autovacuum")]
-                    if AutoVacuumMode::from_header(header) == AutoVacuumMode::Full
+                    if AutoVacuumMode::from_header(header) != AutoVacuumMode::None
                         && is_ptrmap_page(new_db_size, header.usable_space())
                     {
                         ptrmap_page_id = Some(new_db_size);

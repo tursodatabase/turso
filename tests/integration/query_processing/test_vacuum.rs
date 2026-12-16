@@ -436,20 +436,51 @@ fn test_auto_vacuum_mode_set_by_another_connection_applies_to_inserts() -> anyho
     drop(first);
     drop(second);
 
-    // SQLite also reports missing pointer-map entries for non-root pages,
-    // which Turso does not write yet, so look only for the errors of a
-    // b-tree page on a pointer-map page.
-    let sqlite_conn = SqliteConnection::open(&tmp_db.path)?;
+    let ptrmap_errors = sqlite_ptrmap_errors(&tmp_db.path)?;
+    assert!(ptrmap_errors.is_empty(), "{ptrmap_errors:?}");
+    Ok(())
+}
+
+/// An INCREMENTAL database also has pointer-map pages, so growing the file
+/// must skip them as in FULL mode. Turso cannot create tables in INCREMENTAL
+/// mode yet, so SQLite creates the file.
+#[test]
+fn test_auto_vacuum_incremental_inserts_skip_pointer_map_pages() -> anyhow::Result<()> {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("incremental.db");
+    {
+        let sqlite_conn = SqliteConnection::open(&path)?;
+        sqlite_conn.execute_batch(
+            "PRAGMA auto_vacuum = INCREMENTAL; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);",
+        )?;
+    }
+    let opts = DatabaseOpts::new().with_autovacuum(true);
+    let tmp_db = TempDatabase::new_with_existent_with_opts(&path, opts);
+    let conn = tmp_db.connect_limbo();
+    assert_eq!(scalar_i64(&conn, "PRAGMA auto_vacuum"), 2);
+    conn.execute("INSERT INTO t(v) SELECT randomblob(3000) FROM generate_series(1, 900)")?;
+    drop(conn);
+
+    let ptrmap_errors = sqlite_ptrmap_errors(&path)?;
+    assert!(ptrmap_errors.is_empty(), "{ptrmap_errors:?}");
+    Ok(())
+}
+
+/// Runs SQLite's integrity_check on `path` and returns the errors of a b-tree
+/// page on a pointer-map page. SQLite also reports missing pointer-map entries
+/// for non-root pages, which Turso does not write yet, so those are left out.
+fn sqlite_ptrmap_errors(path: &Path) -> anyhow::Result<Vec<String>> {
+    let sqlite_conn = SqliteConnection::open(path)?;
     let mut stmt = sqlite_conn.prepare("PRAGMA integrity_check(100000)")?;
     let errors = stmt
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let ptrmap_errors: Vec<_> = errors
+    Ok(errors
         .iter()
+        .flat_map(|e| e.lines())
+        .map(str::to_string)
         .filter(|e| e.contains("Bad ptr map entry") || e.contains("pointer map referenced"))
-        .collect();
-    assert!(ptrmap_errors.is_empty(), "{ptrmap_errors:?}");
-    Ok(())
+        .collect())
 }
 
 /// VACUUM and integrity_check on a connection opened while the file was empty
