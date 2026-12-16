@@ -655,6 +655,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } else {
             db.get_table_id_from_root_page_at(root_page_or_table_id, snapshot.begin_ts)
         };
+        // Each statement opens its cursors with a new IndexInfo, and the keys
+        // that a cursor inserts keep it. Share the IndexInfo that the keys of
+        // the index already have, so that the index does not keep a copy for
+        // each statement that wrote to it.
+        let mv_cursor_type = match mv_cursor_type {
+            MvccCursorType::Index(index_info) => {
+                MvccCursorType::Index(db.shared_index_info(table_id, index_info))
+            }
+            MvccCursorType::Table => MvccCursorType::Table,
+        };
         Ok(Self {
             db,
             #[cfg(any(test, injected_yields))]
