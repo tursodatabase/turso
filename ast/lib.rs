@@ -1555,11 +1555,22 @@ type NameText = smallvec::SmallVec<[u8; 16]>;
 ///
 /// Two Names are equal if they refer to the same identifier, regardless of
 /// quoting style (e.g. `ABORT` and `"ABORT"` are the same identifier).
-#[derive(Clone, Eq)]
+#[derive(Eq)]
 pub struct Name {
     quote: Option<char>,
     /// Each constructor stores the bytes of a `str`, thus the bytes are UTF-8.
     value: NameText,
+}
+
+impl Clone for Name {
+    /// The `Clone` of a `SmallVec` pushes the items one by one.
+    /// `from_slice` copies the bytes in one step.
+    fn clone(&self) -> Self {
+        Self {
+            quote: self.quote,
+            value: NameText::from_slice(&self.value),
+        }
+    }
 }
 
 impl std::fmt::Debug for Name {
