@@ -6,7 +6,9 @@ use std::str::Chars;
 
 use crate::numeric::{decode_float, format_float, str_to_i64, DecimalDigits, Numeric};
 use crate::types::Value;
-use crate::vdbe::value::{lossy_utf8_len, sqlite_bytes_prefix, sqlite_text_prefix, TextBuilder};
+use crate::vdbe::value::{
+    lossy_utf8_len, lossy_utf8_string, sqlite_bytes_prefix, sqlite_text_prefix, TextBuilder,
+};
 #[cfg(any(test, feature = "fuzz"))]
 use crate::vdbe::Register;
 use crate::SqlLimits;
@@ -559,7 +561,7 @@ impl FormatSpec {
         // In SQLite SQL context, %c takes the first character of the string representation
         let c = match value {
             Value::Text(t) => t.value.chars().next().unwrap_or('\0'),
-            Value::Blob(b) => first_lossy_char(sqlite_bytes_prefix(b)),
+            Value::Blob(b) => first_lossy_char(b.as_slice()),
             _ => {
                 let s = coerce_to_string(value);
                 s.chars().next().unwrap_or('\0')
@@ -951,23 +953,24 @@ fn text_prefix_for_printf<'a>(
         Value::Null => Ok(None),
         Value::Text(text) => Ok(Some(Cow::Borrowed(sqlite_text_prefix(text.as_str())))),
         Value::Blob(blob) => {
-            let bytes = sqlite_bytes_prefix(blob);
             let Some(precision) = precision else {
+                let raw = &blob[..blob.len().min(max_bytes.saturating_add(1))];
+                let bytes = sqlite_bytes_prefix(raw);
                 if lossy_utf8_len(bytes) > max_bytes {
                     return Err(crate::LimboError::TooBig);
                 }
-                return Ok(Some(Cow::Owned(
-                    String::from_utf8_lossy(bytes).into_owned(),
-                )));
+                return Ok(Some(Cow::Owned(lossy_utf8_string(bytes)?)));
             };
             let mut out = String::new();
             if char_precision {
                 // Each output character consumes at most 4 input bytes. Stop
                 // after enough characters to reach precision or prove that
-                // the output bytes exceed the limit.
+                // the output bytes exceed the limit, then search for NUL only
+                // inside that bounded slice.
                 let chars_to_inspect = precision.min(max_bytes.saturating_add(1));
                 let byte_bound = chars_to_inspect.saturating_mul(4).saturating_add(4);
-                let bytes = &bytes[..bytes.len().min(byte_bound)];
+                let raw = &blob[..blob.len().min(byte_bound)];
+                let bytes = sqlite_bytes_prefix(raw);
                 let mut chars = 0usize;
                 'chars: for chunk in bytes.utf8_chunks() {
                     for ch in chunk.valid().chars() {
@@ -1004,7 +1007,8 @@ fn text_prefix_for_printf<'a>(
                 } else {
                     precision.saturating_add(4)
                 };
-                let bytes = &bytes[..bytes.len().min(byte_bound)];
+                let raw = &blob[..blob.len().min(byte_bound)];
+                let bytes = sqlite_bytes_prefix(raw);
                 'bytes: for chunk in bytes.utf8_chunks() {
                     for ch in chunk.valid().chars() {
                         if out.len().saturating_add(ch.len_utf8()) > precision {
@@ -2039,6 +2043,14 @@ mod tests {
         let format = Value::build_text("%!.2s");
         let result = exec_printf_values_with_limit(&format, &[&invalid], 20).unwrap();
         assert_eq!(result, Value::build_text("\u{FFFD}\u{FFFD}"));
+
+        let format = Value::build_text("%s");
+        let nul_after_limit = Value::from_slice(&[b'a', b'a', 0, b'b']).unwrap();
+        let result = exec_printf_values_with_limit(&format, &[&nul_after_limit], 2).unwrap();
+        assert_eq!(result, Value::build_text("aa"));
+        let too_long = Value::from_slice(&[b'a', b'a', b'a']).unwrap();
+        let result = exec_printf_values_with_limit(&format, &[&too_long], 2);
+        assert!(matches!(result, Err(crate::LimboError::TooBig)));
     }
 
     #[test]
