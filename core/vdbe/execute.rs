@@ -23,7 +23,7 @@ use crate::schema::alter_table::{
     RewrittenView,
 };
 use crate::schema::ident::{Ident, IdentRules};
-use crate::schema::{ForeignKey, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
+use crate::schema::{ForeignKey, Index, Schema, Table, EXPR_INDEX_SENTINEL, SCHEMA_TABLE_NAME};
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -42,7 +42,7 @@ use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
     compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, IndexInfo, SeekResult, Text,
+    ImmutableRecord, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -1372,23 +1372,35 @@ pub fn op_open_read(
     };
 
     let cursor_work = state.cursor_work.clone();
+    // `index` is the index of an index cursor, and None for a table cursor.
     let maybe_promote_to_mvcc_cursor =
-        |btree_cursor: Box<BTreeCursor>, mv_cursor_type: MvccCursorType| -> Result<OpenedBTree> {
+        |btree_cursor: Box<BTreeCursor>, index: Option<&Index>| -> Result<OpenedBTree> {
             // Without an MvStore there is no MVCC transaction to look up.
             let Some(mv_store) = mv_store.as_ref() else {
                 return Ok(OpenedBTree::Plain(btree_cursor));
             };
             if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
-                Ok(OpenedBTree::Mvcc(Box::new(
-                    MvCursor::new(
-                        mv_store.clone(),
+                let mv_store = mv_store.clone();
+                let cursor = match index {
+                    Some(index) => MvCursor::new_on_index(
+                        mv_store,
                         connection,
                         tx_id,
                         *root_page,
-                        mv_cursor_type,
+                        index,
                         btree_cursor,
-                    )?
-                    .with_work_counters(cursor_work.clone()),
+                    )?,
+                    None => MvCursor::new(
+                        mv_store,
+                        connection,
+                        tx_id,
+                        *root_page,
+                        MvccCursorType::Table,
+                        btree_cursor,
+                    )?,
+                };
+                Ok(OpenedBTree::Mvcc(Box::new(
+                    cursor.with_work_counters(cursor_work.clone()),
                 )))
             } else {
                 Ok(OpenedBTree::Plain(btree_cursor))
@@ -1427,7 +1439,7 @@ pub fn op_open_read(
                 maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
                 num_columns,
             );
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
+            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, None)?;
 
             // The cursor observes the transaction-wide change-log generation
             // for read-your-own-writes.
@@ -1464,7 +1476,7 @@ pub fn op_open_read(
                     num_columns,
                 )
             };
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
+            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, None)?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
@@ -1477,18 +1489,7 @@ pub fn op_open_read(
                 index.as_ref(),
                 num_columns,
             )?;
-            let index_info = match mv_store.as_ref() {
-                Some(mv_store) => {
-                    Arc::new(IndexInfo::new_from_index_in(index, mv_store.allocator())?)
-                }
-                None => btree_cursor
-                    .index_info
-                    .as_ref()
-                    .expect("a cursor opened on an index holds its key")
-                    .clone(),
-            };
-            let cursor =
-                maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Index(index_info))?;
+            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, Some(index.as_ref()))?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
@@ -13829,33 +13830,43 @@ pub fn op_open_write(
 
     if !can_reuse_cursor {
         let cursor_work = state.cursor_work.clone();
-        let maybe_promote_to_mvcc_cursor = |btree_cursor: Box<BTreeCursor>,
-                                            mv_cursor_type: MvccCursorType|
-         -> Result<OpenedBTree> {
-            if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
-                let mv_store = mv_store
-                    .as_ref()
-                    .expect("mv_store should be Some when MVCC transaction is active")
-                    .clone();
-                Ok(OpenedBTree::Mvcc(Box::new(
-                    MvCursor::new(
-                        mv_store,
-                        connection,
-                        tx_id,
-                        root_page,
-                        mv_cursor_type,
-                        btree_cursor,
-                    )?
-                    .with_work_counters(cursor_work.clone()),
-                )))
-            } else if mv_store.is_some() {
-                Err(LimboError::InternalError(
-                    "OpenWrite requires an active MVCC transaction".to_string(),
-                ))
-            } else {
-                Ok(OpenedBTree::Plain(btree_cursor))
-            }
-        };
+        // `index` is the index of an index cursor, and None for a table cursor.
+        let maybe_promote_to_mvcc_cursor =
+            |btree_cursor: Box<BTreeCursor>, index: Option<&Index>| -> Result<OpenedBTree> {
+                if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
+                    let mv_store = mv_store
+                        .as_ref()
+                        .expect("mv_store should be Some when MVCC transaction is active")
+                        .clone();
+                    let cursor = match index {
+                        Some(index) => MvCursor::new_on_index(
+                            mv_store,
+                            connection,
+                            tx_id,
+                            root_page,
+                            index,
+                            btree_cursor,
+                        )?,
+                        None => MvCursor::new(
+                            mv_store,
+                            connection,
+                            tx_id,
+                            root_page,
+                            MvccCursorType::Table,
+                            btree_cursor,
+                        )?,
+                    };
+                    Ok(OpenedBTree::Mvcc(Box::new(
+                        cursor.with_work_counters(cursor_work.clone()),
+                    )))
+                } else if mv_store.is_some() {
+                    Err(LimboError::InternalError(
+                        "OpenWrite requires an active MVCC transaction".to_string(),
+                    ))
+                } else {
+                    Ok(OpenedBTree::Plain(btree_cursor))
+                }
+            };
         if let Some(index) = maybe_index {
             let num_columns = index.columns.len();
             let btree_cursor = btree_cursor_with_yield_context(
@@ -13867,18 +13878,7 @@ pub fn op_open_write(
                 )?,
                 connection,
             );
-            let index_info = match mv_store.as_ref() {
-                Some(mv_store) => {
-                    Arc::new(IndexInfo::new_from_index_in(index, mv_store.allocator())?)
-                }
-                None => btree_cursor
-                    .index_info
-                    .as_ref()
-                    .expect("a cursor opened on an index holds its key")
-                    .clone(),
-            };
-            let cursor =
-                maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Index(index_info))?;
+            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, Some(index.as_ref()))?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
@@ -13921,7 +13921,7 @@ pub fn op_open_write(
                     connection,
                 ),
             };
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
+            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, None)?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")

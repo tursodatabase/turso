@@ -12,6 +12,7 @@ use crate::mvcc::database::{
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::inject_io_yield;
+use crate::schema::Index;
 use crate::storage::btree::{BTreeCursor, BTreeKey, CursorTrait};
 use crate::sync::atomic::Ordering as AtomicOrdering;
 use crate::sync::Arc;
@@ -633,6 +634,62 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         mv_cursor_type: MvccCursorType,
         btree_cursor: Box<dyn CursorTrait>,
     ) -> Result<MvccLazyCursor<Clock, A>> {
+        Self::open(
+            db,
+            connection,
+            tx_id,
+            root_page_or_table_id,
+            btree_cursor,
+            |db, table_id| {
+                Ok(match mv_cursor_type {
+                    MvccCursorType::Index(index_info) => MvccCursorType::Index(
+                        db.shared_index_info(table_id, |shared| *shared == *index_info)
+                            .unwrap_or(index_info),
+                    ),
+                    MvccCursorType::Table => MvccCursorType::Table,
+                })
+            },
+        )
+    }
+
+    /// As [Self::new], for a cursor on the keys of `index`. When the keys of
+    /// the index have an IndexInfo that describes `index`, the cursor shares
+    /// it. Thus the open builds an IndexInfo only for an index with no keys.
+    pub(crate) fn new_on_index(
+        db: Arc<MvStore<Clock, A>>,
+        connection: &Arc<Connection>,
+        tx_id: u64,
+        root_page_or_table_id: i64,
+        index: &Index,
+        btree_cursor: Box<dyn CursorTrait>,
+    ) -> Result<MvccLazyCursor<Clock, A>> {
+        Self::open(
+            db,
+            connection,
+            tx_id,
+            root_page_or_table_id,
+            btree_cursor,
+            |db, table_id| {
+                let index_info =
+                    match db.shared_index_info(table_id, |shared| shared.describes(index)) {
+                        Some(shared) => shared,
+                        None => Arc::new(IndexInfo::new_from_index_in(index, db.allocator())?),
+                    };
+                Ok(MvccCursorType::Index(index_info))
+            },
+        )
+    }
+
+    /// Opens the cursor. `mv_cursor_type` gives the type of the cursor from
+    /// the id of the table or the index that the cursor reads.
+    fn open(
+        db: Arc<MvStore<Clock, A>>,
+        connection: &Arc<Connection>,
+        tx_id: u64,
+        root_page_or_table_id: i64,
+        btree_cursor: Box<dyn CursorTrait>,
+        mv_cursor_type: impl FnOnce(&MvStore<Clock, A>, MVTableId) -> Result<MvccCursorType>,
+    ) -> Result<MvccLazyCursor<Clock, A>> {
         turso_assert!(
             (&*btree_cursor as &dyn Any).is::<BTreeCursor>(),
             "BTreeCursor expected for mvcc cursor"
@@ -655,16 +712,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } else {
             db.get_table_id_from_root_page_at(root_page_or_table_id, snapshot.begin_ts)
         };
-        // Each statement opens its cursors with a new IndexInfo, and the keys
-        // that a cursor inserts keep it. Share the IndexInfo that the keys of
-        // the index already have, so that the index does not keep a copy for
-        // each statement that wrote to it.
-        let mv_cursor_type = match mv_cursor_type {
-            MvccCursorType::Index(index_info) => {
-                MvccCursorType::Index(db.shared_index_info(table_id, index_info))
-            }
-            MvccCursorType::Table => MvccCursorType::Table,
-        };
+        let mv_cursor_type = mv_cursor_type(&db, table_id)?;
         Ok(Self {
             db,
             #[cfg(any(test, injected_yields))]
