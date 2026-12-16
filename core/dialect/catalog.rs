@@ -643,7 +643,7 @@ pub enum AccessStatement<'a> {
     Grant {
         revoke: bool,
         relations: &'a [RelationName],
-        privileges: &'a [Privilege],
+        privileges: &'a [GrantedPrivilege],
         grantees: &'a [Grantee],
     },
     /// `GRANT privileges ON SCHEMA schemas TO grantees`, or `REVOKE` when
@@ -741,6 +741,17 @@ fn grant_or_revoke(revoke: bool) -> &'static str {
 pub struct RelationName {
     pub namespace: NamespaceId,
     pub name: String,
+}
+
+/// A privilege that a `GRANT` gives on relations or a `REVOKE` takes away,
+/// as PostgreSQL's `AccessPriv` has it: on the columns `columns` of each
+/// relation, or on the whole of each relation when there are none. The
+/// column names are normalized. The dialect checks that each relation has
+/// the columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantedPrivilege {
+    pub privilege: Privilege,
+    pub columns: Vec<String>,
 }
 
 /// What a statement's bytecode did to the dialect's tables. The dialect

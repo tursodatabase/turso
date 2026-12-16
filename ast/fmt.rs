@@ -1821,6 +1821,19 @@ impl WriteSql for Privilege {
     }
 }
 
+impl_display_for_write_sql!(AccessPrivilege);
+impl WriteSql for AccessPrivilege {
+    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
+        self.privilege.write_sql(s, context)?;
+        if self.columns.is_empty() {
+            return Ok(());
+        }
+        s.punct("(")?;
+        s.comma(&self.columns, context)?;
+        s.punct(")")
+    }
+}
+
 impl_display_for_write_sql!(Grantee);
 impl WriteSql for Grantee {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {

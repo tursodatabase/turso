@@ -2738,7 +2738,12 @@ fn grant_on_schemas_commands(
         command: DeferredCommand::Ast(ast::Stmt::Grant(ast::Grant {
             revoke: stmt.revoke,
             objects: ast::GrantObjects::Schemas {
-                privileges: stmt.privileges.clone(),
+                // The parser refuses a privilege on columns of a schema.
+                privileges: stmt
+                    .privileges
+                    .iter()
+                    .map(|privilege| privilege.privilege)
+                    .collect(),
                 schemas: schemas
                     .iter()
                     .map(|schema| ast::Name::exact(schema.clone()))

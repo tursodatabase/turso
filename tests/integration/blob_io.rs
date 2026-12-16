@@ -881,7 +881,7 @@ impl Dialect for SecretTableDialect {
         "secret-table-test"
     }
 
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         _schema: &Schema,
         _namespace: NamespaceId,

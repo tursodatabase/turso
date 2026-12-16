@@ -564,6 +564,7 @@ fn prepare_update_write_phase(
                 indexed: None,
                 plan_estimate: None,
                 row_filter: None,
+                permissions: None,
             }],
             vec![],
         );
@@ -578,6 +579,7 @@ fn prepare_update_write_phase(
             rowid_referenced: false,
             outer_join_may_null_extend: false,
             scope_depth: 0,
+            permissions: None,
         });
         // CTEs are also visible during the write phase, so add them here.
         for outer_ref in plan.from_tables.outer_query_refs() {

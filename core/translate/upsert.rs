@@ -31,6 +31,7 @@ use crate::translate::insert::{
     plan_returning, InsertEmitCtx,
 };
 use crate::translate::plan::ColumnMask;
+use crate::translate::roles;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
     columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
@@ -205,6 +206,7 @@ pub fn resolve_upsert_target(
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }],
         vec![],
     );
@@ -316,6 +318,26 @@ pub struct BoundDoUpdate {
     returning_subqueries: Vec<NonFromClauseSubquery>,
 }
 
+impl BoundDoUpdate {
+    /// The columns of the target table that the arm reads, in the SET values
+    /// `sets` and in `where_clause`, which this arm bound. As in PostgreSQL, a
+    /// read of a column of `excluded` counts as a read of that column of the
+    /// target table.
+    pub(super) fn columns_read(
+        &self,
+        sets: &[ast::Set],
+        where_clause: Option<&ast::Expr>,
+    ) -> crate::Result<roles::ColumnsRead> {
+        let target = self.tables.joined_tables()[0].internal_id;
+        let mut read = roles::ColumnsRead::default();
+        for table in [target, self.excluded] {
+            let exprs = sets.iter().map(|set| set.expr.as_ref()).chain(where_clause);
+            read.add(&roles::columns_read_of(table, exprs, &self.subqueries)?)?;
+        }
+        Ok(read)
+    }
+}
+
 /// Binds the SET values and the WHERE of a DO UPDATE arm in one frame: the
 /// target of `insert_tables`, named by `table_alias` when the INSERT has one,
 /// and the `excluded` row. `excluded` is an outer query reference at depth 0,
@@ -375,6 +397,7 @@ pub fn bind_do_update(
         rowid_referenced: false,
         outer_join_may_null_extend: false,
         scope_depth: 0,
+        permissions: None,
     });
     let pseudo_tables = [excluded];
     let query = QueryBindContext::default();

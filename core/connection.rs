@@ -3735,7 +3735,13 @@ impl Connection {
             [ast::Privilege::Select, ast::Privilege::Usage]
                 .into_iter()
                 .any(|privilege| {
-                    dialect.role_has_privilege(schema, namespace.id, sequence, role, privilege)
+                    dialect.role_has_relation_privilege(
+                        schema,
+                        namespace.id,
+                        sequence,
+                        role,
+                        privilege,
+                    )
                 })
         })
     }

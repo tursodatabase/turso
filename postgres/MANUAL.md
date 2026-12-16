@@ -649,8 +649,8 @@ under `CREATE POLICY`. As in PostgreSQL, row-level security
 does not apply to `TRUNCATE`, which removes every row. A constraint error
 shows the values of the row or key (`Failing row contains ...`, `Key ...
 already exists`) only to a role with `SELECT` on the table; PostgreSQL also
-shows the values that the statement itself gave. Column
-privileges, `WITH GRANT OPTION`, `GRANTED BY`, and `GRANT` on other kinds of
+shows the values that the statement itself gave.
+`WITH GRANT OPTION`, `GRANTED BY`, and `GRANT` on other kinds of
 objects fail as not supported (SQLSTATE 0A000), so that a script never
 believes it changed what a role may do when it did not. `REVOKE` takes
 privileges away again. A role also has the privileges of the roles it
@@ -670,6 +670,48 @@ of the tables. An error that PostgreSQL finds before it runs the statement
 and tursopg finds only while it runs it, such as a text value that is not a
 number or a division of constants by zero, comes after the missing privilege
 and not before it.
+
+`GRANT SELECT (id, title) ON posts TO role` gives a privilege on single
+columns of a table. The privileges that a column can have are `SELECT`,
+`INSERT`, `UPDATE` and `REFERENCES`; another one fails with `invalid
+privilege type ... for column` (SQLSTATE 0LP01). The privileges of a column
+are stored in a list of the column, which `pg_attribute.attacl` shows, and
+`information_schema.column_privileges` lists them together with the
+privileges on the table. As in PostgreSQL, a statement may use a column when
+its role has the privilege on the table or on that column:
+
+- `SELECT`, `COPY`, `WHERE` and `RETURNING` need `SELECT` on each column
+  that they read. `SELECT *` fails when one column is not allowed. A
+  statement that reads no column, such as `SELECT count(*) FROM posts`, needs
+  `SELECT` on one column.
+- `INSERT` and `UPDATE` need the privilege on each column that they give a
+  value to, also when the value is `DEFAULT`. `INSERT ... DEFAULT VALUES`
+  needs `INSERT` on one column.
+- `ON CONFLICT` needs `SELECT` on each column that its conflict target names
+  and that `DO UPDATE` reads, from the row that conflicts or from `excluded`,
+  and `UPDATE` on each column that `DO UPDATE` sets.
+- A foreign key needs `REFERENCES` on each column that it refers to.
+- `DELETE` and `TRUNCATE` have no privilege on columns.
+
+A statement that the role may not run fails with `permission denied for
+table` (SQLSTATE 42501). A `REVOKE` on the table takes the same privileges
+away from each column too, and `ALTER TABLE ... RENAME COLUMN` and `DROP
+COLUMN` keep the lists in step. A role that the list of a column names
+cannot be dropped. A policy of row-level security may read a column that the
+role may not. A statement checks the privileges on columns each time it starts
+to run, like the privileges on tables.
+
+`GRANT` or `REVOKE` of a privilege on a column of a sequence, which
+PostgreSQL runs, fails as not supported (SQLSTATE 0A000). When a write breaks
+a constraint, the error shows the values of the row or the key only to a role
+with `SELECT` on the table. PostgreSQL also shows the values of the columns
+that the role has `SELECT` on.
+
+tursopg lets a statement name the rowid of a table, as `rowid`, which
+PostgreSQL does not have. No privilege on a column covers the rowid. A
+statement that reads the rowid needs `SELECT` on the table. A statement that
+gives the rowid a value needs `INSERT` or `UPDATE` on the table, or on the
+integer primary key column when the table has one.
 
 `GRANT ... ON SCHEMA` gives roles privileges on schemas. The privileges are
 stored in the schema's access control list, which `pg_namespace.nspacl`
@@ -782,8 +824,10 @@ As with `GRANT`, the table's owner may revoke, and a superuser revokes as
 the owner, so only the entries that the owner gave change. Any other role
 gets `permission denied for table` (SQLSTATE 42501), unless the list gives
 it a privilege on the table, when the statement succeeds and changes
-nothing, as in PostgreSQL, which warns. `REVOKE GRANT OPTION FOR`, `GRANTED
-BY`, column privileges and `REVOKE` on other kinds of objects fail as not
+nothing, as in PostgreSQL, which warns. `REVOKE SELECT (id) ON posts FROM
+role` takes a privilege on single columns away, as described under `GRANT`.
+`REVOKE GRANT OPTION FOR`, `GRANTED
+BY` and `REVOKE` on other kinds of objects fail as not
 supported (SQLSTATE 0A000). So does
 `REVOKE` on a catalog view such as `pg_catalog.pg_roles` or
 `information_schema.schemata`, and `ON ALL TABLES IN SCHEMA` `pg_catalog` or

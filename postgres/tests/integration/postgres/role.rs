@@ -377,6 +377,113 @@ fn owner_check_refuses_an_index_name_for_a_role_that_does_not_own_it() {
     }
 }
 
+/// PostgreSQL has no rowid. tursopg lets a statement name the rowid of a
+/// table, and a role with the privilege on the table can give it a value.
+#[test]
+fn role_with_privileges_on_the_table_can_write_the_rowid() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE t (k text UNIQUE, a int)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('x', 1)").unwrap();
+    conn.execute("GRANT SELECT, INSERT, UPDATE ON t TO alice")
+        .unwrap();
+
+    conn.execute("SET ROLE alice").unwrap();
+    conn.execute("UPDATE t SET rowid = 50").unwrap();
+    conn.execute("INSERT INTO t (rowid, k, a) VALUES (100, 'y', 2)")
+        .unwrap();
+    conn.execute("INSERT INTO t (k, a) VALUES ('y', 3) ON CONFLICT (k) DO UPDATE SET rowid = 60")
+        .unwrap();
+
+    conn.execute("RESET ROLE").unwrap();
+    let mut rowids = conn
+        .query("SELECT rowid FROM t ORDER BY 1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rowids.run_collect_rows().unwrap(),
+        vec![
+            vec![turso_core::Value::from_i64(50)],
+            vec![turso_core::Value::from_i64(60)]
+        ]
+    );
+}
+
+/// No privilege on a column covers the rowid, so a statement that gives the
+/// rowid a value needs the privilege on the table.
+#[test]
+fn role_with_privileges_on_columns_only_cannot_write_the_rowid() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE t (k text UNIQUE, a int)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES ('x', 1)").unwrap();
+    conn.execute("GRANT SELECT ON t TO alice").unwrap();
+    conn.execute("GRANT INSERT (k, a), UPDATE (k, a) ON t TO alice")
+        .unwrap();
+
+    conn.execute("SET ROLE alice").unwrap();
+    for sql in [
+        "UPDATE t SET rowid = 50",
+        "INSERT INTO t (rowid, k, a) VALUES (100, 'y', 2)",
+        "INSERT INTO t (k, a) VALUES ('x', 3) ON CONFLICT (k) DO UPDATE SET rowid = 60",
+    ] {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.to_string(), "permission denied for table t", "{sql}");
+    }
+    // The privileges on the columns cover a write of the columns.
+    conn.execute("UPDATE t SET a = 2").unwrap();
+    conn.execute("INSERT INTO t (k, a) VALUES ('x', 3) ON CONFLICT (k) DO UPDATE SET a = 4")
+        .unwrap();
+
+    conn.execute("RESET ROLE").unwrap();
+    let mut rows = conn.query("SELECT rowid, a FROM t").unwrap().unwrap();
+    assert_eq!(
+        rows.run_collect_rows().unwrap(),
+        vec![vec![
+            turso_core::Value::from_i64(1),
+            turso_core::Value::from_i64(4)
+        ]]
+    );
+}
+
+/// A conflict target that names the rowid reads the key, as one that names a
+/// column does, so the INSERT needs SELECT for it: on the integer primary key
+/// column that holds the rowid, or on the table. Without it, a role with
+/// INSERT only could learn whether a key exists.
+#[test]
+fn conflict_target_that_names_the_rowid_needs_select() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY, v int)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1)").unwrap();
+    conn.execute("GRANT INSERT ON t TO alice").unwrap();
+
+    let statements = [
+        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (id) DO NOTHING",
+        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (rowid) DO NOTHING",
+        "INSERT INTO t (id, v) VALUES (1, 2) ON CONFLICT (_rowid_) DO NOTHING",
+    ];
+    conn.execute("SET ROLE alice").unwrap();
+    for sql in statements {
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.to_string(), "permission denied for table t", "{sql}");
+    }
+
+    // SELECT on the column that holds the rowid covers each of them.
+    conn.execute("RESET ROLE").unwrap();
+    conn.execute("GRANT SELECT (id) ON t TO alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    for sql in statements {
+        conn.execute(sql).unwrap();
+    }
+}
+
 /// Foreign-key checks and actions need no privileges on the other table, as
 /// in PostgreSQL.
 #[test]

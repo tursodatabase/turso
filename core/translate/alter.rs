@@ -2426,6 +2426,7 @@ fn emit_check_of_row(
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }],
         vec![],
     );

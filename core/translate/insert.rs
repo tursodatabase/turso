@@ -255,6 +255,7 @@ pub fn translate_insert(
     on_conflict: Option<ResolveType>,
     tbl_name: QualifiedName,
     columns: Vec<ast::Name>,
+    default_columns: Vec<ast::Name>,
     mut body: InsertBody,
     mut returning: Vec<ResultColumn>,
     with: Option<With>,
@@ -298,8 +299,10 @@ pub fn translate_insert(
         resolver,
         namespace,
         &lowercase_name,
+        table.columns(),
         ast::Privilege::Insert,
-        false,
+        &inserted_columns(&table, &columns, &default_columns, &body),
+        &roles::ColumnsRead::default(),
     );
     roles::hide_constraint_values_from_role_without_select(
         program,
@@ -386,16 +389,22 @@ pub fn translate_insert(
         &scope,
         connection,
     )?;
+    let returning_reads = roles::columns_read_of(
+        table_references.joined_tables()[0].internal_id,
+        result_columns.iter().map(|column| &column.expr),
+        &returning_subqueries,
+    )?;
     let reads_columns = updates_on_conflict
         || upsert_actions
             .iter()
             .any(|(_, _, upsert)| upsert.index.is_some())
-        || roles::reads_columns_of(
-            table_references.joined_tables()[0].internal_id,
-            result_columns.iter().map(|column| &column.expr),
-            &returning_subqueries,
-        )?;
-    require_upsert_privileges(&table_references, &upsert_actions, reads_columns, resolver);
+        || returning_reads.any();
+    require_upsert_privileges(
+        &table_references,
+        &upsert_actions,
+        returning_reads,
+        resolver,
+    )?;
     let row_checks = row_security::new_row_checks(
         resolver,
         namespace,
@@ -490,10 +499,15 @@ pub fn translate_insert(
             continue;
         };
         if !reachable {
+            // The arm is not bound, so the columns that it reads are not
+            // known. PostgreSQL has one arm, and it is always bound.
+            let mut read = roles::ColumnsRead::default();
+            read.add_whole_table();
+            require_target_reads(&table_references, &read, resolver);
             do_updates.push(None);
             continue;
         }
-        do_updates.push(Some(bind_do_update(
+        let do_update = bind_do_update(
             program,
             resolver,
             connection,
@@ -503,7 +517,10 @@ pub fn translate_insert(
             sets,
             where_clause.as_deref_mut(),
             returning_as_written.clone(),
-        )?));
+        )?;
+        let read = do_update.columns_read(sets, where_clause.as_deref())?;
+        require_target_reads(&table_references, &read, resolver);
+        do_updates.push(Some(do_update));
     }
 
     let mut ctx = InsertEmitCtx::new(
@@ -2074,37 +2091,164 @@ fn emit_notnulls(
     Ok(())
 }
 
+/// The columns of `table` that an INSERT gives a value to, as PostgreSQL
+/// counts them for the INSERT privilege (`insertedCols`): the columns of the
+/// column list, or else every column that takes a value, in the order of the
+/// table. The column list is `columns` and `default_columns`, the columns
+/// that the statement named with the value DEFAULT. `INSERT ... DEFAULT
+/// VALUES` gives no column a value.
+///
+/// See [written_column] for a name of the column list.
+fn inserted_columns(
+    table: &Table,
+    columns: &[ast::Name],
+    default_columns: &[ast::Name],
+    body: &InsertBody,
+) -> Vec<usize> {
+    if !columns.is_empty() || !default_columns.is_empty() {
+        return columns
+            .iter()
+            .chain(default_columns)
+            .filter_map(|column| written_column(table, column))
+            .collect();
+    }
+    match body {
+        InsertBody::DefaultValues => Vec::new(),
+        // Without a column list, the statement gives a value to each column,
+        // or it fails.
+        InsertBody::Select(..) => table
+            .columns()
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| !column.hidden() && !column.is_generated())
+            .map(|(index, _)| index)
+            .collect(),
+    }
+}
+
 /// Records the privileges an INSERT needs besides INSERT, as in PostgreSQL:
-/// UPDATE for ON CONFLICT DO UPDATE, and SELECT when `reads_columns` says
-/// that RETURNING reads the table's columns, ON CONFLICT names the columns
-/// that conflict, or DO UPDATE reads the row that conflicts.
+/// UPDATE on the columns that ON CONFLICT DO UPDATE sets, and SELECT on the
+/// columns that the statement reads. `returning_reads` are the columns that
+/// RETURNING reads. ON CONFLICT reads the columns that its conflict target
+/// names. The columns that DO UPDATE reads are recorded when it is bound.
 fn require_upsert_privileges(
     table_references: &TableReferences,
     upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
-    reads_columns: bool,
+    returning_reads: roles::ColumnsRead,
+    resolver: &Resolver,
+) -> Result<()> {
+    let target = &table_references.joined_tables()[0];
+    let mut read = returning_reads;
+    let mut updated = Vec::new();
+    let mut updates = false;
+    for (_, _, upsert) in upsert_actions {
+        if let Some(conflict_target) = &upsert.index {
+            read.add(&conflict_target_columns(target, conflict_target)?)?;
+        }
+        let ast::UpsertDo::Set { sets, .. } = &upsert.do_clause else {
+            continue;
+        };
+        updates = true;
+        updated.extend(
+            sets.iter()
+                .flat_map(|set| &set.col_names)
+                .filter_map(|column| written_column(&target.table, column)),
+        );
+    }
+    if updates {
+        roles::require_write_privileges(
+            resolver,
+            target.namespace,
+            &target.table.legacy_name_ref(),
+            target.table.columns(),
+            ast::Privilege::Update,
+            &updated,
+            &roles::ColumnsRead::default(),
+        );
+    }
+    require_target_reads(table_references, &read, resolver);
+    Ok(())
+}
+
+/// The column of `table` that the name `name` in the column list of an
+/// INSERT, or in the SET of DO UPDATE, gives a value to. A name of the rowid
+/// of a table that has no column for it is [ROWID_SENTINEL]: the statement
+/// gives the rowid a value, and no column covers it. Returns None for a name
+/// that the table does not have. The statement fails for it when it is
+/// bound.
+fn written_column(table: &Table, name: &ast::Name) -> Option<usize> {
+    let name = table.ident_rules().key(name.as_str());
+    table
+        .get_column_by_name(&name)
+        .map(|(index, _)| index)
+        .or_else(|| crate::translate::update::rowid_name_column_index(table, &name))
+}
+
+/// The columns of `target`, the table of an INSERT, that the conflict target
+/// `conflict_target` of ON CONFLICT names, in its expressions and in its
+/// WHERE. As in PostgreSQL, the INSERT needs SELECT on them.
+fn conflict_target_columns(
+    target: &JoinedTable,
+    conflict_target: &ast::UpsertIndex,
+) -> Result<roles::ColumnsRead> {
+    let mut read = roles::ColumnsRead::default();
+    let exprs = conflict_target
+        .targets
+        .iter()
+        .map(|column| column.expr.as_ref())
+        .chain(conflict_target.where_clause.as_deref());
+    for expr in exprs {
+        walk_expr(expr, &mut |expr| {
+            let name = match expr {
+                Expr::Id(name) | Expr::Qualified(_, name) | Expr::DoublyQualified(_, _, name) => {
+                    name
+                }
+                Expr::Column {
+                    database: _database,
+                    table,
+                    column,
+                    is_rowid_alias: _is_rowid_alias,
+                } if *table == target.internal_id => {
+                    read.add_column(*column)?;
+                    return Ok(WalkControl::Continue);
+                }
+                Expr::RowId {
+                    database: _database,
+                    table,
+                } if *table == target.internal_id => {
+                    read.add_whole_table();
+                    return Ok(WalkControl::Continue);
+                }
+                _ => return Ok(WalkControl::Continue),
+            };
+            // A name of the rowid is the column that holds the rowid, or the
+            // rowid itself, which no column covers.
+            match written_column(&target.table, name) {
+                Some(crate::schema::ROWID_SENTINEL) => read.add_whole_table(),
+                Some(column) => read.add_column(column)?,
+                None => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    Ok(read)
+}
+
+/// Records that the INSERT reads the values at `read` of its table, the
+/// first of `table_references`, and so needs SELECT on them.
+fn require_target_reads(
+    table_references: &TableReferences,
+    read: &roles::ColumnsRead,
     resolver: &Resolver,
 ) {
-    let updates = upsert_actions
-        .iter()
-        .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
     let target = &table_references.joined_tables()[0];
-    let name = target.table.legacy_name_ref();
-    if updates {
-        roles::require_privilege_on_target(
-            resolver,
-            target.namespace,
-            &name,
-            ast::Privilege::Update,
-        );
-    }
-    if reads_columns {
-        roles::require_privilege_on_target(
-            resolver,
-            target.namespace,
-            &name,
-            ast::Privilege::Select,
-        );
-    }
+    roles::require_select_on_target(
+        resolver,
+        target.namespace,
+        &target.table.legacy_name_ref(),
+        target.table.columns(),
+        read,
+    );
 }
 
 struct BoundInsertResult {
@@ -3692,12 +3836,12 @@ fn translate_virtual_table_insert(
         scope,
         connection,
     )?;
-    let reads_columns = roles::reads_columns_of(
+    let returning_reads = roles::columns_read_of(
         table_references.joined_tables()[0].internal_id,
         result_columns.iter().map(|column| &column.expr),
         &returning_subqueries,
     )?;
-    require_upsert_privileges(&table_references, &[], reads_columns, resolver);
+    require_upsert_privileges(&table_references, &[], returning_reads, resolver)?;
 
     let returning_buffer = if result_columns.is_empty() {
         None
@@ -3946,6 +4090,7 @@ fn plan_insert_returning(
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }],
         vec![],
     );
