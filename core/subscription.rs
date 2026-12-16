@@ -69,6 +69,8 @@ impl From<String> for TableId {
     }
 }
 
+crate::assert::assert_send_sync!(TableId, ChangeFilter, ChangedKeys, ChangeBatch);
+
 /// A row key is a tuple of stored SQL values, in PRIMARY KEY declaration order.
 /// For a table with an INTEGER PRIMARY KEY, the tuple contains the rowid.
 /// For an ordinary table with no declared key, the tuple contains the rowid.
