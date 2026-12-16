@@ -129,7 +129,7 @@ impl TranslateResult {
 #[derive(Default)]
 pub struct PostgreSQLTranslator {
     translating_index: std::cell::Cell<bool>,
-    /// Set while a CREATE TABLE or ALTER TABLE statement is being translated.
+    /// True for stored expressions in table and domain definitions.
     translating_table_definition: std::cell::Cell<bool>,
     /// `TranslateResult::chosen_constraint_names` of the translation.
     chosen_constraint_names: std::cell::RefCell<Vec<(usize, String)>>,
@@ -225,6 +225,14 @@ impl PostgreSQLTranslator {
         match &self.type_modifier_check {
             Some(check) if !typmods.is_empty() => check(pg_type, typmods),
             _ => Ok(()),
+        }
+    }
+
+    fn column_type(mapping: &PgTypeMapping) -> ast::Type {
+        ast::Type {
+            name: mapping.type_name.clone(),
+            array_dimensions: mapping.array_dimensions,
+            size: type_size_of_modifiers(&mapping.type_params),
         }
     }
 
@@ -374,7 +382,12 @@ impl PostgreSQLTranslator {
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
             NodeRef::CreateEnumStmt(enum_stmt) => self.translate_create_enum(enum_stmt)?,
             NodeRef::AlterEnumStmt(alter) => self.translate_alter_enum(alter)?,
-            NodeRef::CreateDomainStmt(domain) => self.translate_create_domain(domain)?,
+            NodeRef::CreateDomainStmt(domain) => {
+                self.translating_table_definition.set(true);
+                let domain = self.translate_create_domain(domain);
+                self.translating_table_definition.set(false);
+                domain?
+            }
             NodeRef::CreateRoleStmt(role) => translate_create_role(role)?,
             NodeRef::CreatePolicyStmt(policy) => self.translate_create_policy(policy)?,
             NodeRef::GrantRoleStmt(grant) => translate_grant_role(grant)?,
@@ -1122,26 +1135,7 @@ impl PostgreSQLTranslator {
             )));
         }
 
-        // Build the type with size parameters (e.g. varchar(4), numeric(10,2))
-        let col_type = if mapping.type_name.is_empty() {
-            None
-        } else {
-            let size = match mapping.type_params.as_slice() {
-                [p, s] => Some(ast::TypeSize::TypeSize(
-                    Box::new(ast::Expr::Literal(ast::Literal::Numeric(p.to_string()))),
-                    Box::new(ast::Expr::Literal(ast::Literal::Numeric(s.to_string()))),
-                )),
-                [n] => Some(ast::TypeSize::MaxSize(Box::new(ast::Expr::Literal(
-                    ast::Literal::Numeric(n.to_string()),
-                )))),
-                _ => None,
-            };
-            Some(ast::Type {
-                name: mapping.type_name.clone(),
-                size,
-                array_dimensions: mapping.array_dimensions,
-            })
-        };
+        let col_type = Some(Self::column_type(&mapping));
 
         // Build constraints list
         let mut constraints = Vec::new();
@@ -2013,21 +2007,7 @@ impl PostgreSQLTranslator {
         }
         let typmods = extract_integer_typmods(col_def)?;
         let mapping = self.map_column_type(&pg_type, &typmods)?;
-        let size = match mapping.type_params.as_slice() {
-            [p, s] => Some(ast::TypeSize::TypeSize(
-                Box::new(ast::Expr::Literal(ast::Literal::Numeric(p.to_string()))),
-                Box::new(ast::Expr::Literal(ast::Literal::Numeric(s.to_string()))),
-            )),
-            [n] => Some(ast::TypeSize::MaxSize(Box::new(ast::Expr::Literal(
-                ast::Literal::Numeric(n.to_string()),
-            )))),
-            _ => None,
-        };
-        let col_type = Some(ast::Type {
-            name: mapping.type_name,
-            size,
-            array_dimensions: mapping.array_dimensions,
-        });
+        let col_type = Some(Self::column_type(&mapping));
 
         let mut constraints = Vec::new();
         for constraint_node in &col_def.constraints {
@@ -6111,6 +6091,9 @@ impl PostgreSQLTranslator {
         sub_link: &pg_query::protobuf::SubLink,
     ) -> Result<ast::Expr, ParseError> {
         use pg_query::protobuf::SubLinkType;
+        if self.translating_table_definition.get() {
+            return Err(ParseError::not_supported("subquery in a stored expression"));
+        }
 
         let subselect_node = sub_link
             .subselect
@@ -6993,9 +6976,10 @@ impl PostgreSQLTranslator {
                 "a non-binary COLLATE in CREATE DOMAIN",
             ));
         }
-        let base_type = match map_pg_type(&pg_type, &[]) {
-            Some(mapping) => mapping.type_name,
-            None => pg_type, // custom type or domain — pass through
+        let base_type = ast::Type {
+            name: map_pg_type(&pg_type, &[]).map_or(pg_type, |mapping| mapping.type_name),
+            size: type_size_of_modifiers(&type_name_integer_typmods(type_name_node)?),
+            array_dimensions: type_name_node.array_bounds.len() as u32,
         };
 
         // Process constraints
@@ -7056,11 +7040,7 @@ impl PostgreSQLTranslator {
         Ok(ast::Stmt::CreateDomain {
             if_not_exists: false,
             domain_name,
-            base_type: ast::Type {
-                name: base_type,
-                size: None,
-                array_dimensions: 0,
-            },
+            base_type,
             default,
             not_null,
             constraints,
