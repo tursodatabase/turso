@@ -17,7 +17,10 @@ The optimizer processes a query in this order:
    Each inner row is then read at most one time, while group-first reads all
    of them. Without statistics, the cost comparison cannot see this.
 3. It applies the other supported rewrites to a copy of the query, plans the
-   copy, and keeps the form with the lower estimated cost.
+   copy, and keeps the form with the lower estimated cost. A comparison of
+   `count(*)` with 0 or 1, such as `> 0` or `= 0`, becomes a semi-join or an
+   anti-join even when step 2 skipped the aggregate rewrites, because the join
+   stops at the first matching row.
 4. It removes constant conditions and rewrites supported expressions.
 5. It changes a left join to an inner join when a later filter rejects null rows.
 6. It builds equality classes for compatible inner-join columns.

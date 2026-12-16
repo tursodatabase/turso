@@ -3,6 +3,9 @@
 //! - `EXISTS` becomes a semi-join. It keeps an outer row when an inner row matches.
 //! - `NOT EXISTS` becomes an anti-join. It keeps an outer row when no inner row matches.
 //! - A direct positive `IN` becomes a semi-join with one extra equality test.
+//! - A comparison of `count(*)` with 0 or 1 that asks only whether a row
+//!   matches, such as `(SELECT count(*) ...) > 0` or `... = 0`, becomes a
+//!   semi-join or an anti-join like `EXISTS` or `NOT EXISTS`.
 //! - A subquery that returns one aggregate value is grouped by the columns that
 //!   link it to the outer query.
 //!
@@ -98,15 +101,16 @@
 //!   `count` returns 0 and `sum` returns NULL. An extension aggregate may return
 //!   something else, and this code does not know which value to use.
 //!
-//! The `EXISTS`, `NOT EXISTS`, and direct positive `IN` rewrites can move
-//! comparisons between inner and outer expressions.
+//! The `EXISTS`, `NOT EXISTS`, count comparison, and direct positive `IN`
+//! rewrites can move comparisons between inner and outer expressions.
 //! They keep an inner `WHERE` expression in the subquery if it can fail.
 //! A join can skip a row that the subquery tests and hide an error.
 //! Aggregate rewrites only move direct `=` checks between inner and outer columns.
 //! `NOT IN` stays as a subquery because NULL values can change its result.
 //! A one-value subquery stays as it is unless its result for an empty input is known.
-//! A one-value subquery also stays as it is when its planned search reads few
-//! enough rows. See [subqueries_without_aggregate_rewrite].
+//! A one-value subquery also gets no aggregate rewrite when its planned search
+//! reads few enough rows. See [subqueries_without_aggregate_rewrite]. A count
+//! comparison on such a subquery can still become a semi-join or an anti-join.
 //!
 //! References:
 //! - SQLite subquery results: <https://sqlite.org/lang_expr.html#subquery_expressions>
@@ -146,14 +150,28 @@ use crate::translate::{
 use crate::util::exprs_are_equivalent;
 use crate::Result;
 
-/// Try each supported rewrite and return whether the plan changed.
-///
-/// The one-value subqueries in `keep_correlated` stay as they are. See
-/// [subqueries_without_aggregate_rewrite].
-pub fn rewrite_correlated_subqueries(
+/// Which rewrites [rewrite_correlated_subqueries] may apply.
+#[derive(Clone, Copy)]
+pub(crate) enum UnnestMode<'a> {
+    /// Planning a query. Every rewrite applies, except the aggregate rewrites
+    /// of the one-value subqueries in `skip_aggregate_rewrites`. See
+    /// [subqueries_without_aggregate_rewrite].
+    Planning {
+        skip_aggregate_rewrites: &'a [TableInternalId],
+    },
+    /// Building the plan of a materialized view. Each node of that plan has a
+    /// state table with a name and layout that the view stores, so this mode
+    /// must keep the same set of rewrites. It does not apply the count
+    /// comparison rewrite.
+    ViewMaintenance,
+}
+
+/// Try each supported rewrite that `mode` allows and return whether the plan
+/// changed.
+pub(crate) fn rewrite_correlated_subqueries(
     plan: &mut SelectPlan,
     resolver: &Resolver<'_>,
-    keep_correlated: &[TableInternalId],
+    mode: UnnestMode<'_>,
 ) -> Result<bool> {
     if plan.table_references.has_right_or_full_join() {
         // SQLite keeps correlated subqueries inside the shared join body. A
@@ -194,9 +212,7 @@ pub fn rewrite_correlated_subqueries(
                     continue;
                 }
             }
-            ast::SubqueryType::RowValue { num_regs: 1, .. }
-                if !keep_correlated.contains(&subquery_id) =>
-            {
+            ast::SubqueryType::RowValue { num_regs: 1, .. } => {
                 if let Some(replacement) = same_query
                     .and_then(|same_query| aggregate_replacements.get(&same_query))
                     .cloned()
@@ -207,14 +223,32 @@ pub fn rewrite_correlated_subqueries(
                         continue;
                     }
                 }
-                if let Some(rewrite) =
-                    try_rewrite_single_value_aggregate(plan, subquery_index, resolver)?
-                {
-                    if let AggregateRewrite::GroupedTable(replacement) = rewrite {
-                        aggregate_replacements.insert(subquery_id, replacement);
+                let skip_aggregate_rewrites = match mode {
+                    UnnestMode::Planning {
+                        skip_aggregate_rewrites,
+                    } => {
+                        // A count comparison needs only the first matching
+                        // row, so its semi-join reads fewer rows than the
+                        // correlated form, even for a subquery whose aggregate
+                        // rewrites are skipped.
+                        if try_rewrite_count_comparison(plan, subquery_index, resolver)? {
+                            changed = true;
+                            continue;
+                        }
+                        skip_aggregate_rewrites
                     }
-                    changed = true;
-                    continue;
+                    UnnestMode::ViewMaintenance => &[],
+                };
+                if !skip_aggregate_rewrites.contains(&subquery_id) {
+                    if let Some(rewrite) =
+                        try_rewrite_single_value_aggregate(plan, subquery_index, resolver)?
+                    {
+                        if let AggregateRewrite::GroupedTable(replacement) = rewrite {
+                            aggregate_replacements.insert(subquery_id, replacement);
+                        }
+                        changed = true;
+                        continue;
+                    }
                 }
             }
             _ => {}
@@ -453,7 +487,15 @@ fn try_rewrite_exists(
         JoinType::Semi
     };
 
-    rewrite_as_semi_or_anti_join(plan, subquery_index, term.index, join_type, None, resolver)
+    rewrite_as_semi_or_anti_join(
+        plan,
+        subquery_index,
+        term.index,
+        join_type,
+        None,
+        SubqueryOutput::Rows,
+        resolver,
+    )
 }
 
 /// Turn a direct `IN` test that is not `NOT IN` into a semi-join.
@@ -517,8 +559,138 @@ fn try_rewrite_in(
         where_term_index,
         JoinType::Semi,
         Some(extra_term),
+        SubqueryOutput::Rows,
         resolver,
     )
+}
+
+/// Try to change `(SELECT count(*) ...) > 0` into a semi-join, and
+/// `(SELECT count(*) ...) = 0` into an anti-join.
+///
+/// `count(*)` is never NULL, so such a comparison only asks whether the
+/// subquery finds a row, as `EXISTS` and `NOT EXISTS` do. The join stops at the
+/// first matching row, while the count reads all of them.
+fn try_rewrite_count_comparison(
+    plan: &mut SelectPlan,
+    subquery_index: usize,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    let subquery_id = plan.non_from_clause_subqueries[subquery_index].internal_id;
+    let Some((where_term_index, join_type)) = find_count_comparison_in_where(plan, subquery_id)
+    else {
+        return Ok(false);
+    };
+    rewrite_as_semi_or_anti_join(
+        plan,
+        subquery_index,
+        where_term_index,
+        join_type,
+        None,
+        SubqueryOutput::RowCount,
+        resolver,
+    )
+}
+
+/// Find the one `WHERE` term that compares a subquery result with 0 or 1 such
+/// that only "no rows" or "some rows" matters. Return the term's position and
+/// the join that does the same test.
+///
+/// Return `None` when the plan uses the result anywhere else, because the
+/// rewrite removes the subquery. Also return `None` when the term comes from an
+/// outer join condition, because that condition must keep the outer row when
+/// the comparison is false.
+fn find_count_comparison_in_where(
+    plan: &SelectPlan,
+    subquery_id: TableInternalId,
+) -> Option<(usize, JoinType)> {
+    let uses_subquery = |expr: &Expr| expr_references_subquery_id(expr, subquery_id);
+    let mut found = None;
+    for (index, term) in plan.where_clause.iter().enumerate() {
+        if !uses_subquery(&term.expr) {
+            continue;
+        }
+        if found.is_some() || term.origin.is_outer_join() {
+            return None;
+        }
+        found = Some((index, count_comparison_join_type(&term.expr, subquery_id)?));
+    }
+    let found = found?;
+    let used_elsewhere = plan
+        .result_columns
+        .iter()
+        .any(|column| uses_subquery(&column.expr))
+        || plan.order_by.iter().any(|(expr, _, _)| uses_subquery(expr))
+        || plan.group_by.as_ref().is_some_and(|group| {
+            group.exprs.iter().any(&uses_subquery)
+                || group
+                    .having
+                    .as_ref()
+                    .is_some_and(|having| having.iter().any(&uses_subquery))
+        })
+        || plan
+            .aggregates
+            .iter()
+            .any(|aggregate| aggregate.input_exprs().any(&uses_subquery));
+    if used_elsewhere {
+        return None;
+    }
+    Some(found)
+}
+
+/// Return the join that does the same test as `expr`, when `expr` compares the
+/// subquery result with 0 or 1 such that only "no rows" or "some rows"
+/// matters.
+///
+/// - `> 0`, `>= 1` and `<> 0` keep an outer row with a match: a semi-join.
+/// - `= 0`, `< 1` and `<= 0` keep an outer row without one: an anti-join.
+///
+/// The subquery can be on either side, as in `0 < (SELECT count(*) ...)`. Only
+/// the integer literals 0 and 1 qualify. [can_rewrite_as_semi_join] checks
+/// later that the subquery returns only `count(*)`.
+fn count_comparison_join_type(expr: &Expr, subquery_id: TableInternalId) -> Option<JoinType> {
+    use ast::Operator::{Equals, Greater, GreaterEquals, Less, LessEquals, NotEquals};
+
+    let (left, operator, right) = as_comparison(expr)?;
+    let zero_or_one = |expr: &Expr| match expr {
+        Expr::Literal(ast::Literal::Numeric(value)) => match value.as_str() {
+            "0" => Some(0),
+            "1" => Some(1),
+            _ => None,
+        },
+        _ => None,
+    };
+    // Write the comparison as `count(*) <operator> <value>`.
+    let (operator, value) = if is_one_value_subquery_result(left, subquery_id) {
+        (operator, zero_or_one(right)?)
+    } else if is_one_value_subquery_result(right, subquery_id) {
+        let mirrored = match operator {
+            Greater => Less,
+            GreaterEquals => LessEquals,
+            Less => Greater,
+            LessEquals => GreaterEquals,
+            Equals => Equals,
+            NotEquals => NotEquals,
+            _ => return None,
+        };
+        (mirrored, zero_or_one(left)?)
+    } else {
+        return None;
+    };
+    match (operator, value) {
+        (Greater, 0) | (GreaterEquals, 1) | (NotEquals, 0) => Some(JoinType::Semi),
+        (Equals, 0) | (Less, 1) | (LessEquals, 0) => Some(JoinType::Anti),
+        _ => None,
+    }
+}
+
+/// What a subquery gives the outer query before it becomes a semi-join or an
+/// anti-join.
+#[derive(Clone, Copy)]
+enum SubqueryOutput {
+    /// Its rows, as for `EXISTS` and `IN`.
+    Rows,
+    /// The `count(*)` of its rows, from a one-value subquery.
+    RowCount,
 }
 
 /// Move one simple subquery into the outer query as a semi-join or anti-join.
@@ -528,6 +700,7 @@ fn rewrite_as_semi_or_anti_join(
     where_term_index: usize,
     join_type: JoinType,
     extra_term: Option<WhereTerm>,
+    output: SubqueryOutput,
     resolver: &Resolver<'_>,
 ) -> Result<bool> {
     // A semi join needs a left table. Keep the subquery when the outer SELECT
@@ -539,7 +712,7 @@ fn rewrite_as_semi_or_anti_join(
     let Some(inner_plan) = select_subquery_plan(plan, subquery_index) else {
         return Ok(false);
     };
-    if !can_rewrite_as_semi_join(inner_plan, resolver)? {
+    if !can_rewrite_as_semi_join(inner_plan, output, resolver)? {
         return Ok(false);
     }
 
@@ -1065,19 +1238,13 @@ fn find_direct_aggregate_comparison(
             return Ok(None);
         }
 
-        let is_subquery = |expr: &Expr| {
-            matches!(
-                expr,
-                Expr::SubqueryResult {
-                    subquery_id: id,
-                    query_type: ast::SubqueryType::RowValue { num_regs: 1, .. },
-                    ..
-                } if *id == subquery_id
-            )
-        };
-        let expr = if is_subquery(left) && !expr_references_any_subquery(right) {
+        let expr = if is_one_value_subquery_result(left, subquery_id)
+            && !expr_references_any_subquery(right)
+        {
             Expr::Binary(Box::new(replacement.clone()), *operator, right.clone())
-        } else if is_subquery(right) && !expr_references_any_subquery(left) {
+        } else if is_one_value_subquery_result(right, subquery_id)
+            && !expr_references_any_subquery(left)
+        {
             Expr::Binary(left.clone(), *operator, Box::new(replacement.clone()))
         } else {
             return Ok(None);
@@ -1136,10 +1303,7 @@ fn can_rewrite_single_value_aggregate(plan: &SelectPlan, resolver: &Resolver<'_>
     {
         return Ok(false);
     }
-    if !matches!(
-        plan.limit.as_deref(),
-        Some(Expr::Literal(ast::Literal::Numeric(value))) if value.parse::<i64>() == Ok(1)
-    ) {
+    if !has_limit_one(plan) {
         return Ok(false);
     }
     if plan
@@ -1404,14 +1568,7 @@ fn replace_subquery_value(
 ) -> Result<bool> {
     let mut found = false;
     let mut replace = |expr: &mut Expr| -> Result<WalkControl> {
-        if matches!(
-            expr,
-            Expr::SubqueryResult {
-                subquery_id: id,
-                query_type: ast::SubqueryType::RowValue { num_regs: 1, .. },
-                ..
-            } if *id == subquery_id
-        ) {
+        if is_one_value_subquery_result(expr, subquery_id) {
             *expr = replacement.clone();
             found = true;
             return Ok(WalkControl::SkipChildren);
@@ -1461,15 +1618,30 @@ fn replace_subquery_value(
     Ok(found)
 }
 
+/// Return whether `expr` is the result of the one-value subquery `subquery_id`.
+fn is_one_value_subquery_result(expr: &Expr, subquery_id: TableInternalId) -> bool {
+    matches!(
+        expr,
+        Expr::SubqueryResult {
+            subquery_id: id,
+            query_type: ast::SubqueryType::RowValue { num_regs: 1, .. },
+            ..
+        } if *id == subquery_id
+    )
+}
+
 /// Return whether a subquery is simple enough for a semi-join or anti-join.
-fn can_rewrite_as_semi_join(plan: &SelectPlan, resolver: &Resolver<'_>) -> Result<bool> {
+fn can_rewrite_as_semi_join(
+    plan: &SelectPlan,
+    output: SubqueryOutput,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
     // The current semi-join and anti-join loops stop after a match in one table.
     // A joined inner query needs a separate implementation.
     if plan.table_references.joined_tables().len() != 1 {
         return Ok(false);
     }
-    if plan.limit.is_some()
-        || plan.group_by.is_some()
+    if plan.group_by.is_some()
         || !plan.order_by.is_empty()
         || !matches!(plan.distinctness, Distinctness::NonDistinct)
         || plan.window.is_some()
@@ -1479,8 +1651,13 @@ fn can_rewrite_as_semi_join(plan: &SelectPlan, resolver: &Resolver<'_>) -> Resul
         return Ok(false);
     }
 
-    // An aggregate can return a row when its input table is empty.
-    if !plan.aggregates.is_empty() {
+    let only_a_match_matters = match output {
+        // An aggregate can return a row when its input table is empty, and a
+        // limit can drop rows that a join would find.
+        SubqueryOutput::Rows => plan.limit.is_none() && plan.aggregates.is_empty(),
+        SubqueryOutput::RowCount => returns_only_count_star(plan),
+    };
+    if !only_a_match_matters {
         return Ok(false);
     }
 
@@ -1514,6 +1691,30 @@ fn can_rewrite_as_semi_join(plan: &SelectPlan, resolver: &Resolver<'_>) -> Resul
         }
     }
     Ok(true)
+}
+
+/// Return whether a one-value subquery returns only the `count(*)` of its rows.
+/// The `LIMIT 1` that planning a one-value subquery adds keeps that one row, so
+/// it is accepted.
+fn returns_only_count_star(plan: &SelectPlan) -> bool {
+    let ([column], [aggregate]) = (plan.result_columns.as_slice(), plan.aggregates.as_slice())
+    else {
+        return false;
+    };
+    matches!(aggregate.func, AggFunc::Count0)
+        && aggregate.filter_expr.is_none()
+        && matches!(aggregate.distinctness, Distinctness::NonDistinct)
+        && exprs_are_equivalent(&column.expr, &aggregate.original_expr)
+        && has_limit_one(plan)
+}
+
+/// Return whether a plan has `LIMIT 1`, the limit that planning a one-value
+/// subquery adds.
+fn has_limit_one(plan: &SelectPlan) -> bool {
+    matches!(
+        plan.limit.as_deref(),
+        Some(Expr::Literal(ast::Literal::Numeric(value))) if value.parse::<i64>() == Ok(1)
+    )
 }
 
 /// The top-level `WHERE` term that uses an `EXISTS` result.

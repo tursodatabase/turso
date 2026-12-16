@@ -14,7 +14,7 @@ use crate::translate::expr::{expr_is_nondeterministic, WalkControl};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::new_program_builder;
 use crate::translate::optimizer::optimize_plan;
-use crate::translate::optimizer::unnest::rewrite_correlated_subqueries;
+use crate::translate::optimizer::unnest::{rewrite_correlated_subqueries, UnnestMode};
 use crate::translate::plan::{
     Aggregate, JoinType, Plan, QueryDestination, SelectPlan, SubqueryState, TableReferences,
 };
@@ -1142,9 +1142,9 @@ fn unnest_select_subqueries(plan: &mut SelectPlan, resolver: &Resolver) -> Resul
             unnest_correlated_subqueries(&mut Arc::make_mut(subquery).plan, resolver)?;
         }
     }
-    // Incremental maintenance reads joins, not correlated subqueries, so it
-    // asks for every rewrite that applies.
-    rewrite_correlated_subqueries(plan, resolver, &[])?;
+    // Incremental maintenance supports joins but not correlated subqueries, so
+    // it asks for every rewrite that view maintenance allows.
+    rewrite_correlated_subqueries(plan, resolver, UnnestMode::ViewMaintenance)?;
     Ok(())
 }
 

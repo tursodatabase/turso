@@ -1198,17 +1198,18 @@ fn optimize_correlated_select_plan(
         return apply_select_table_plan(plan, original_table_plan, resolver);
     }
     if let Some(spare) = spare {
-        let keep_correlated = unnest::subqueries_without_aggregate_rewrite(plan, resolver)?;
-        if !keep_correlated.is_empty() {
+        let skip_aggregate_rewrites = unnest::subqueries_without_aggregate_rewrite(plan, resolver)?;
+        if !skip_aggregate_rewrites.is_empty() {
             tracing::debug!(
-                ?keep_correlated,
-                "keep correlated subqueries that search by a unique outer key"
+                ?skip_aggregate_rewrites,
+                "skip aggregate rewrites of subqueries that search by a unique outer key"
             );
-            let Some(without_kept) = unnested_select_plan_form(spare, resolver, &keep_correlated)?
+            let Some(without_skipped) =
+                unnested_select_plan_form(spare, resolver, &skip_aggregate_rewrites)?
             else {
                 return apply_select_table_plan(plan, original_table_plan, resolver);
             };
-            rewritten = without_kept;
+            rewritten = without_skipped;
         }
     }
     let cost_limit = plan.estimated_cost.map(Cost);
@@ -1225,25 +1226,29 @@ fn optimize_correlated_select_plan(
     Ok(())
 }
 
-/// Rewrites the correlated subqueries of `rewritten`, an unplanned copy of the
-/// query, into joins. Returns `None` if no rewrite applies. The one-value
-/// subqueries in `keep_correlated` stay as they are.
+/// Rewrites the correlated subqueries of `unplanned`, a copy of the query made
+/// before planning, into joins. Returns `None` if no rewrite applies. The
+/// one-value subqueries in `skip_aggregate_rewrites` get no group-first or
+/// join-first rewrite.
 #[inline(never)]
 fn unnested_select_plan_form(
-    mut rewritten: Box<SelectPlan>,
+    mut unplanned: Box<SelectPlan>,
     resolver: &Resolver,
-    keep_correlated: &[TableInternalId],
+    skip_aggregate_rewrites: &[TableInternalId],
 ) -> Result<Option<Box<SelectPlan>>> {
-    if !unnest::rewrite_correlated_subqueries(&mut rewritten, resolver, keep_correlated)? {
+    let mode = unnest::UnnestMode::Planning {
+        skip_aggregate_rewrites,
+    };
+    if !unnest::rewrite_correlated_subqueries(&mut unplanned, resolver, mode)? {
         return Ok(None);
     }
     // The join limit counts only the tables of the FROM clause, as in SQLite.
     // When the rewrite moves subquery tables into the join past that limit,
     // run the subqueries in their correlated form instead.
-    if rewritten.table_references.joined_tables().len() > TableReferences::MAX_JOINED_TABLES {
+    if unplanned.table_references.joined_tables().len() > TableReferences::MAX_JOINED_TABLES {
         return Ok(None);
     }
-    Ok(Some(rewritten))
+    Ok(Some(unplanned))
 }
 
 /// Whether the form of a query in which correlated subqueries are joins costs

@@ -259,6 +259,34 @@ fn indexed_correlated_exists_uses_a_semi_join() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A comparison of `count(*)` with 0 or 1 that only asks whether a row
+/// matches becomes a semi-join or an anti-join that keeps the index search.
+#[test]
+fn count_comparison_uses_a_semi_or_anti_join() -> anyhow::Result<()> {
+    let database =
+        TempDatabase::new_with_rusqlite("CREATE TABLE outer_rows(id INTEGER PRIMARY KEY)");
+    let connection = database.connect_limbo();
+    connection.execute("CREATE TABLE inner_rows(outer_id INT, value INT)")?;
+    connection.execute("CREATE INDEX inner_rows_outer_id ON inner_rows(outer_id)")?;
+
+    let count = "(SELECT count(*) FROM inner_rows i WHERE i.outer_id = o.id)";
+    for test in [
+        format!("{count} > 0"),
+        format!("1 <= {count}"),
+        format!("0 < {count}"),
+        format!("{count} = 0"),
+        format!("{count} <= 0"),
+    ] {
+        let query = format!("SELECT id FROM outer_rows o WHERE id % 100 = 0 AND {test}");
+        assert_that!(explain(&connection, &query))
+            .named(format!("query plan of {query}"))
+            .has_no_step_containing("CORRELATED")
+            .has_no_step_containing("scalar_subquery")
+            .has_step_containing("inner_rows_outer_id (outer_id=?)");
+    }
+    Ok(())
+}
+
 /// Cases that the rewrite does not support must stay as subqueries.
 #[test]
 fn subqueries_that_cannot_be_rewritten_stay_correlated() -> anyhow::Result<()> {
