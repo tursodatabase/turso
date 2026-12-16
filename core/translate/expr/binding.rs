@@ -1017,7 +1017,10 @@ fn inline_call(
 /// INSERT writes into a row. The text may not be the stored name of a
 /// sequence either: PostgreSQL has no such name, and it would get past the
 /// check of USAGE.
-pub(crate) fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_>) -> Result<()> {
+pub(crate) fn check_sequence_namespace_usage(
+    expr: &Expr,
+    catalog: &CatalogContext<'_>,
+) -> Result<()> {
     let Expr::FunctionCall {
         name,
         args,
@@ -1035,14 +1038,14 @@ pub(crate) fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_
     let Some(Expr::Literal(ast::Literal::String(text))) = args.first().map(AsRef::as_ref) else {
         return Ok(());
     };
-    let rules = resolver.schema().ident_rules();
+    let rules = catalog.schema().ident_rules();
     let written = dequote(text);
     let names = rules.names_in_text(&written);
     let qualifier = match names.as_deref() {
         Some([qualifier, _]) => qualifier,
         Some([name]) => {
             let name = normalize_ident(rules, name);
-            if resolver.sequence_of_mangled_name(&name).is_some() {
+            if catalog.sequence_of_mangled_name(&name).is_some() {
                 return Err(LimboError::ParseError(format!(
                     "sequence \"{written}\" does not exist"
                 )));
@@ -1052,10 +1055,8 @@ pub(crate) fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_
         _ => return Ok(()),
     };
     let qualifier = normalize_ident(rules, qualifier);
-    match resolver.namespace_named(&qualifier) {
-        Some(namespace) => resolver
-            .catalog
-            .check_namespace_usage(namespace, &qualifier),
+    match catalog.namespace_named(&qualifier) {
+        Some(namespace) => catalog.check_namespace_usage(namespace, &qualifier),
         None => Ok(()),
     }
 }
@@ -1095,7 +1096,7 @@ fn bind_call(
     bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
     let mut error = function_call_error(expr, scope.stored_schema, resolver);
     if error.is_none() && !scope.stored_schema {
-        error = check_sequence_namespace_usage(expr, resolver).err();
+        error = check_sequence_namespace_usage(expr, &resolver.catalog).err();
     }
     if let (None, Some(kind)) = (&error, scope.self_reference) {
         error = check_schema_expr_node(expr, kind, scope.stored_schema, resolver).err();
