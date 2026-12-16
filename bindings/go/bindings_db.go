@@ -59,6 +59,19 @@ const (
 	TURSO_TYPE_NULL    TursoType = 5
 )
 
+// TursoStatementStatus selects a counter of turso_statement_status.
+type TursoStatementStatus uint32
+
+const (
+	TURSO_STATEMENT_STATUS_FULLSCAN_STEP TursoStatementStatus = 1
+	TURSO_STATEMENT_STATUS_SORT          TursoStatementStatus = 2
+	TURSO_STATEMENT_STATUS_VM_STEP       TursoStatementStatus = 4
+	TURSO_STATEMENT_STATUS_REPREPARE     TursoStatementStatus = 5
+	TURSO_STATEMENT_STATUS_RUN           TursoStatementStatus = 6
+	TURSO_STATEMENT_STATUS_ROWS_READ     TursoStatementStatus = 1025
+	TURSO_STATEMENT_STATUS_ROWS_WRITTEN  TursoStatementStatus = 1026
+)
+
 type TursoTracingLevel int32
 
 const (
@@ -172,6 +185,7 @@ var (
 	c_turso_statement_reset                  func(self TursoStatement, error_opt_out **byte) turso_status_code_t
 	c_turso_statement_finalize               func(self TursoStatement, error_opt_out **byte) turso_status_code_t
 	c_turso_statement_n_change               func(self TursoStatement) int64
+	c_turso_statement_status                 func(self TursoStatement, counter TursoStatementStatus, reset bool) int64
 	c_turso_statement_column_count           func(self TursoStatement) int64
 	c_turso_statement_column_name            func(self TursoStatement, index uintptr) uintptr
 	c_turso_statement_column_decltype        func(self TursoStatement, index uintptr) uintptr
@@ -213,6 +227,7 @@ func registerTursoDb(handle uintptr) error {
 	purego.RegisterLibFunc(&c_turso_statement_reset, handle, "turso_statement_reset")
 	purego.RegisterLibFunc(&c_turso_statement_finalize, handle, "turso_statement_finalize")
 	purego.RegisterLibFunc(&c_turso_statement_n_change, handle, "turso_statement_n_change")
+	purego.RegisterLibFunc(&c_turso_statement_status, handle, "turso_statement_status")
 	purego.RegisterLibFunc(&c_turso_statement_column_count, handle, "turso_statement_column_count")
 	purego.RegisterLibFunc(&c_turso_statement_column_name, handle, "turso_statement_column_name")
 	purego.RegisterLibFunc(&c_turso_statement_column_decltype, handle, "turso_statement_column_decltype")
@@ -552,6 +567,11 @@ func turso_statement_finalize(self TursoStatement) error {
 // turso_statement_n_change returns amount of row modifications (insert/delete operations) made by the most recent executed statement.
 func turso_statement_n_change(self TursoStatement) int64 {
 	return c_turso_statement_n_change(self)
+}
+
+// turso_statement_status returns the value of a status counter, and sets it to zero if reset is true.
+func turso_statement_status(self TursoStatement, counter TursoStatementStatus, reset bool) int64 {
+	return c_turso_statement_status(self, counter, reset)
 }
 
 // turso_statement_column_count returns the number of columns.

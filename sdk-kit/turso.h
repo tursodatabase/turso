@@ -36,6 +36,18 @@ typedef enum
     TURSO_MISMATCH = 135,
 } turso_status_code_t;
 
+/** Statement status counters. Values match SQLITE_STMTSTATUS_* and LIBSQL_STMTSTATUS_*. */
+typedef enum
+{
+    TURSO_STATEMENT_STATUS_FULLSCAN_STEP = 1,
+    TURSO_STATEMENT_STATUS_SORT = 2,
+    TURSO_STATEMENT_STATUS_VM_STEP = 4,
+    TURSO_STATEMENT_STATUS_REPREPARE = 5,
+    TURSO_STATEMENT_STATUS_RUN = 6,
+    TURSO_STATEMENT_STATUS_ROWS_READ = 1025,
+    TURSO_STATEMENT_STATUS_ROWS_WRITTEN = 1026,
+} turso_statement_status_t;
+
 // enumeration of value types supported by the database
 typedef enum
 {
@@ -453,6 +465,11 @@ turso_status_code_t turso_statement_finalize(const turso_statement_t *self, cons
 
 /** return amount of row modifications (insert/delete operations) made by the most recent executed statement */
 int64_t turso_statement_n_change(const turso_statement_t *self);
+
+/** Get the value of a statement status counter, or 0 if the counter is unknown
+ * The counter is set to zero after the read if `reset` is true
+ */
+int64_t turso_statement_status(const turso_statement_t *self, turso_statement_status_t counter, bool reset);
 
 /** Get column count */
 int64_t turso_statement_column_count(const turso_statement_t *self);

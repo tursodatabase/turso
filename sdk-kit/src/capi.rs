@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use turso_core::{types::AsValueRef, types::Text, IOResult};
+use turso_core::{types::AsValueRef, types::Text, IOResult, StatementStatusCounter};
 use turso_sdk_kit_macros::signature;
 
 use crate::rsapi::{
@@ -548,6 +548,40 @@ pub extern "C" fn turso_statement_n_change(statement: *const c::turso_statement_
         Err(_) => return 0,
     };
     statement.n_change()
+}
+
+#[no_mangle]
+#[signature(c)]
+pub extern "C" fn turso_statement_status(
+    statement: *const c::turso_statement_t,
+    counter: c::turso_statement_status_t,
+    reset: bool,
+) -> i64 {
+    let counter = match counter {
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_FULLSCAN_STEP => {
+            StatementStatusCounter::FullscanStep
+        }
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_SORT => StatementStatusCounter::Sort,
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_VM_STEP => {
+            StatementStatusCounter::VmStep
+        }
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_REPREPARE => {
+            StatementStatusCounter::Reprepare
+        }
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_RUN => StatementStatusCounter::Run,
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_READ => {
+            StatementStatusCounter::RowsRead
+        }
+        c::turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_WRITTEN => {
+            StatementStatusCounter::RowsWritten
+        }
+        _ => return 0,
+    };
+    let statement = match unsafe { TursoStatement::ref_from_capi(statement) } {
+        Ok(statement) => statement,
+        Err(_) => return 0,
+    };
+    statement.status(counter, reset).min(i64::MAX as u64) as i64
 }
 
 #[no_mangle]
@@ -1643,6 +1677,96 @@ mod tests {
             turso_statement_deinit(statement);
             turso_connection_deinit(connection);
             turso_database_deinit(db);
+        }
+    }
+
+    struct MemoryConnection {
+        db: *const c::turso_database_t,
+        connection: *mut c::turso_connection_t,
+    }
+
+    impl MemoryConnection {
+        unsafe fn open() -> Self {
+            let config = c::turso_database_config_t {
+                path: c":memory:".as_ptr(),
+                ..Default::default()
+            };
+            let mut db = std::ptr::null();
+            let mut connection = std::ptr::null_mut();
+            assert_eq!(
+                turso_database_new(&config, &mut db, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(
+                turso_database_open(db, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(
+                turso_database_connect(db, &mut connection, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            Self { db, connection }
+        }
+
+        unsafe fn prepare(&self, sql: &CStr) -> *mut c::turso_statement_t {
+            let mut statement = std::ptr::null_mut();
+            assert_eq!(
+                turso_connection_prepare_single(
+                    self.connection,
+                    sql.as_ptr(),
+                    &mut statement,
+                    std::ptr::null_mut(),
+                ),
+                turso_status_code_t::TURSO_OK
+            );
+            statement
+        }
+
+        unsafe fn execute(&self, sql: &CStr) -> turso_status_code_t {
+            let statement = self.prepare(sql);
+            let status =
+                turso_statement_execute(statement, std::ptr::null_mut(), std::ptr::null_mut());
+            turso_statement_deinit(statement);
+            status
+        }
+    }
+
+    impl Drop for MemoryConnection {
+        fn drop(&mut self) {
+            unsafe {
+                turso_connection_deinit(self.connection);
+                turso_database_deinit(self.db);
+            }
+        }
+    }
+
+    #[test]
+    fn statement_status_counts_rows_and_resets() {
+        unsafe {
+            let db = MemoryConnection::open();
+            assert_eq!(
+                db.execute(c"CREATE TABLE t(x)"),
+                turso_status_code_t::TURSO_DONE
+            );
+
+            let insert = db.prepare(c"INSERT INTO t VALUES (1), (2), (3)");
+            turso_statement_execute(insert, std::ptr::null_mut(), std::ptr::null_mut());
+            let written = c::turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_WRITTEN;
+            assert_eq!(c::turso_statement_status(insert, written, false), 3);
+            assert_eq!(c::turso_statement_status(insert, written, true), 3);
+            assert_eq!(c::turso_statement_status(insert, written, false), 0);
+            turso_statement_deinit(insert);
+
+            let select = db.prepare(c"SELECT * FROM t");
+            while turso_statement_step(select, std::ptr::null_mut())
+                == turso_status_code_t::TURSO_ROW
+            {}
+            let read = c::turso_statement_status_t_TURSO_STATEMENT_STATUS_ROWS_READ;
+            let vm_step = c::turso_statement_status_t_TURSO_STATEMENT_STATUS_VM_STEP;
+            assert_eq!(c::turso_statement_status(select, read, false), 3);
+            assert!(c::turso_statement_status(select, vm_step, false) > 0);
+            assert_eq!(c::turso_statement_status(select, 9999, false), 0);
+            turso_statement_deinit(select);
         }
     }
 }
