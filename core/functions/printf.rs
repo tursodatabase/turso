@@ -939,34 +939,6 @@ fn first_lossy_char(bytes: &[u8]) -> char {
         .unwrap_or('\u{FFFD}')
 }
 
-/// The leading part of a BLOB that printf inspects for `precision`, cut to
-/// the most bytes that can affect the converted prefix or prove the result
-/// too big, and then ended at the first NUL byte.
-fn printf_blob_scan(
-    blob: &[u8],
-    max_bytes: usize,
-    precision: Option<usize>,
-    char_precision: bool,
-) -> &[u8] {
-    let bound = match (precision, char_precision) {
-        // Without precision, a prefix longer than the limit is too big.
-        (None, _) => max_bytes.saturating_add(1),
-        // Each output character consumes at most 4 input bytes.
-        (Some(precision), true) => precision
-            .min(max_bytes.saturating_add(1))
-            .saturating_mul(4)
-            .saturating_add(4),
-        (Some(precision), false) => {
-            if precision > max_bytes.saturating_add(3) {
-                max_bytes.saturating_add(4)
-            } else {
-                precision.saturating_add(4)
-            }
-        }
-    };
-    sqlite_bytes_prefix(&blob[..blob.len().min(bound)])
-}
-
 /// The text prefix that printf reads for a value, truncated to `precision`
 /// bytes or characters before it is materialized. A BLOB is converted chunk
 /// by chunk, so a precision-limited result never converts the whole value and
@@ -1050,6 +1022,34 @@ fn text_prefix_for_printf<'a>(
         }
         other => Ok(other.cast_text_ref()),
     }
+}
+
+/// The leading part of a BLOB that printf inspects for `precision`, cut to
+/// the most bytes that can affect the converted prefix or prove the result
+/// too big, and then ended at the first NUL byte.
+fn printf_blob_scan(
+    blob: &[u8],
+    max_bytes: usize,
+    precision: Option<usize>,
+    char_precision: bool,
+) -> &[u8] {
+    let bound = match (precision, char_precision) {
+        // Without precision, a prefix longer than the limit is too big.
+        (None, _) => max_bytes.saturating_add(1),
+        // Each output character consumes at most 4 input bytes.
+        (Some(precision), true) => precision
+            .min(max_bytes.saturating_add(1))
+            .saturating_mul(4)
+            .saturating_add(4),
+        (Some(precision), false) => {
+            if precision > max_bytes.saturating_add(3) {
+                max_bytes.saturating_add(4)
+            } else {
+                precision.saturating_add(4)
+            }
+        }
+    };
+    sqlite_bytes_prefix(&blob[..blob.len().min(bound)])
 }
 
 /// The length of `s` after %q/%Q quote doubling and, with `alternate`,
