@@ -385,7 +385,7 @@ fn integer_constant_type(text: &str) -> Result<&'static str, Unsupported> {
 }
 
 /// The PostgreSQL name of a Turso AST operator.
-fn binary_operator_name(op: &ast::Operator) -> Option<&'static str> {
+pub(crate) fn binary_operator_name(op: &ast::Operator) -> Option<&'static str> {
     use ast::Operator;
     Some(match op {
         Operator::Add => "+",
@@ -407,7 +407,7 @@ fn binary_operator_name(op: &ast::Operator) -> Option<&'static str> {
     })
 }
 
-fn prefix_operator_name(op: &ast::UnaryOperator) -> Option<&'static str> {
+pub(crate) fn prefix_operator_name(op: &ast::UnaryOperator) -> Option<&'static str> {
     match op {
         ast::UnaryOperator::Negative => Some("-"),
         ast::UnaryOperator::Positive => Some("+"),

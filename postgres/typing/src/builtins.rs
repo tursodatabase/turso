@@ -10,7 +10,7 @@ use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
 use crate::resolve::{
     CastMethod, CastRow as ResolverCastRow, Catalog as ResolverCatalog, ProcRow, TypeKind, TypeRow,
 };
-use crate::Coercion;
+use crate::{Coercion, OperatorCandidate};
 
 /// The built-in rows of the PostgreSQL 18 catalogs.
 pub struct Builtins;
@@ -39,6 +39,35 @@ impl Catalog for Builtins {
             .iter()
             .find(|c| c.collname == name && ns.is_none_or(|n| n == i64::from(c.collnamespace)))
             .map(|c| c.oid)
+    }
+    fn operators(&self, name: &str) -> Vec<OperatorCandidate> {
+        PG_OPERATOR
+            .iter()
+            .filter(|o| o.oprname == name)
+            .map(|o| OperatorCandidate {
+                namespace: i64::from(o.oprnamespace),
+                left: (o.oprleft != 0).then_some(o.oprleft),
+                right: o.oprright,
+                row: OperatorRow {
+                    oid: o.oid,
+                    function: o.oprcode,
+                    result: o.oprresult,
+                },
+            })
+            .collect()
+    }
+    fn negator(&self, operator: u32) -> u32 {
+        PgOperator::by_oid(operator).map_or(0, |o| o.oprnegate)
+    }
+    fn strategies(&self, operator: u32) -> u8 {
+        PG_AMOP
+            .iter()
+            .filter(|a| {
+                a.amopopr == operator
+                    && a.amopmethod == access_method("btree")
+                    && a.amoppurpose == 's'
+            })
+            .fold(0, |bits, a| bits | (1 << a.amopstrategy))
     }
     fn returns_set(&self, function: u32) -> bool {
         PgProc::by_oid(function).is_some_and(|p| p.proretset)

@@ -5,9 +5,15 @@ SELECT make_date(bad => 1, year => 2020, month => 1)
 SELECT concat(VARIADIC ARRAY[1,2])
 SELECT jsonb_build_object(VARIADIC 1)
 SELECT 1::missingtype + missing FROM ty
+SELECT ('1 day'::interval - '12:30:00+02')
 SELECT 'hi' COLLATE pg_catalog."C"
 SELECT (row(1,'3'::text,now(), 'hi', '{}'::jsonb)::ty).i
 SELECT row(1,2)::ty
+SELECT 1/(1-1)
+SELECT 1 + ANY(array[1,2])
+SELECT 1::int4 = ANY('{}'::integer[])
+SELECT 1::int4 = ANY(NULL)
+SELECT NULL = ANY(NULL)
 SELECT GREATEST(ROW(1,2), 'x')
 SELECT 'x'::record
 SELECT NULL::record

@@ -1,10 +1,36 @@
 // PostgreSQL 18.6 parse_expr.c and parse_node.c. See licenses/postgres-license.md.
 use super::*;
+use ast::Operator as Op;
 
 impl Typer<'_> {
     pub fn typed(&self, expr: &mut Expr) -> Result<TypedExpr> {
         let value = self.expression(expr)?;
         match (&value.kind, &mut *expr) {
+            (
+                Kind::Operator {
+                    oid,
+                    function,
+                    quantifier: None,
+                },
+                Expr::Binary(..) | Expr::Unary(..),
+            ) => {
+                let (syntax, mut args) = match std::mem::take(expr) {
+                    Expr::Binary(left, op, right) => {
+                        (ast::OperatorSyntax::Binary(op), vec![left, right])
+                    }
+                    Expr::Unary(op, arg) => (ast::OperatorSyntax::Prefix(op), vec![arg]),
+                    _ => unreachable!(),
+                };
+                value.bind_arguments(&mut args);
+                *expr = Expr::TypedCall {
+                    operator: Some((*oid, syntax)),
+                    function: ast::FunctionId(*function),
+                    argument_types: args.iter().map(|a| a.dialect_type()).collect(),
+                    args,
+                    result: value.ty.id,
+                    comparison: self.catalog.comparison(*oid),
+                };
+            }
             (
                 Kind::Array,
                 Expr::FunctionCall {
@@ -130,6 +156,15 @@ impl Typer<'_> {
                 Ok(value)
             }
             Expr::Collate(e, n) => self.collate(e, n.as_str()),
+            Expr::Unary(op, e) => self.operator(
+                &[crate::execution::prefix_operator_name(op).unwrap().into()],
+                vec![self.typed(e)?],
+                None,
+            ),
+            Expr::Binary(l, op, r) => self.binary(l, op, r),
+            Expr::FunctionCall {
+                schema_expr, args, ..
+            } => self.call(schema_expr.syntax.as_deref(), args),
             Expr::Array { elements } => self.array(elements, None),
             Expr::Default => Err(reject("42601", "DEFAULT outside assignment")),
             _ => Err(Unsupported::Node((&*expr).into()).into()),
@@ -185,6 +220,19 @@ impl Typer<'_> {
         Ok(result)
     }
 
+    fn binary(&self, l: &mut Expr, op: &Op, r: &mut Expr) -> Result<TypedExpr> {
+        let symbol = match op {
+            Op::Concat => "||",
+            Op::ArrowRight => "->",
+            Op::ArrowRightShift => "->>",
+            Op::ArrayContains => "@>",
+            Op::ArrayOverlap => "&&",
+            _ => crate::execution::binary_operator_name(op)
+                .ok_or_else(|| Unsupported::Node(op.into()))?,
+        };
+        self.op(symbol, self.typed(l)?, self.typed(r)?)
+    }
+
     fn constant(&self, value: &Literal) -> Result<TypedExpr> {
         let oid = match value {
             Literal::Null | Literal::String(_) => UNKNOWNOID,
@@ -205,6 +253,14 @@ impl Typer<'_> {
         items.iter_mut().map(|e| self.typed(e)).collect()
     }
 
+    fn call(&self, syntax: Option<&Syntax>, args: &mut [Box<Expr>]) -> Result<TypedExpr> {
+        match syntax {
+            Some(Syntax::ScalarArray(name, quantifier)) => {
+                self.operator(name, self.list(args)?, Some(*quantifier))
+            }
+            _ => Err(Unsupported::Call.into()),
+        }
+    }
     pub(super) fn array_input(
         &self,
         expr: &mut Expr,

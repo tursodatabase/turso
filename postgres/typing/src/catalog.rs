@@ -11,6 +11,10 @@ pub trait Catalog: resolve::Catalog {
     fn database(&self) -> Option<&str>;
     fn qualified_type(&self, namespace: i64, name: &str) -> Option<u32>;
     fn collation(&self, ns: Option<i64>, name: &str) -> Option<u32>;
+    fn operators(&self, name: &str) -> Vec<OperatorCandidate>;
+    /// Bit n is set for each btree strategy n of the operator.
+    fn strategies(&self, operator: u32) -> u8;
+    fn negator(&self, operator: u32) -> u32;
     fn returns_set(&self, function: u32) -> bool;
 
     /// The oid of the type that the written type name `name` stands for.
@@ -70,6 +74,14 @@ pub struct CastRow {
     /// `castcontext`: `i` for a cast that runs implicitly, `a` for one that
     /// runs on assignment, `e` for one that runs only when written.
     pub context: char,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OperatorCandidate {
+    pub namespace: i64,
+    pub left: Option<u32>,
+    pub right: u32,
+    pub row: OperatorRow,
 }
 
 /// A relation visible to the statement. Columns are in attribute order.

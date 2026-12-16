@@ -8,8 +8,8 @@ use crate::{
 };
 use std::sync::Arc;
 use std::{cell::RefCell, collections::BTreeMap};
-use turso_ast::Quantifier;
 use turso_ast::{self as ast, DialectType, Expr, Literal, TypeId, TypeMod, TypingContext};
+use turso_ast::{CallSyntax as Syntax, Quantifier};
 
 mod calls;
 mod convert;
@@ -244,6 +244,14 @@ impl TypedExpr {
     }
     fn oid(&self) -> i64 {
         i64::from(self.ty.id.0)
+    }
+    fn contains(&self, p: fn(&Kind) -> bool) -> bool {
+        p(&self.kind)
+            || (!matches!(self.kind, Kind::Subquery { .. })
+                && self.children.iter().any(|child| child.contains(p)))
+    }
+    fn has_set(&self) -> bool {
+        self.contains(|k| matches!(k, Kind::Function { set: true, .. }))
     }
     // nodeFuncs.c exprTypmod. A common modifier survives only when all
     // converted alternatives have the same type and modifier.
