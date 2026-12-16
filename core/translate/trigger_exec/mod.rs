@@ -162,7 +162,7 @@ impl<'r> TriggerFactory<'r> {
     /// compiled body, or with the error of a body that does not compile. The
     /// list ends at the first body that does not compile.
     pub(super) fn of(
-        &mut self,
+        &self,
         statement: &FiringStatement<'_>,
         time: TriggerTime,
     ) -> Result<FiringTriggers> {
@@ -203,7 +203,7 @@ impl<'r> TriggerFactory<'r> {
 
     /// The body of `trigger`, which `statement` fires on `connection`.
     fn body_of(
-        &mut self,
+        &self,
         trigger: &Arc<Trigger>,
         statement: &FiringStatement<'_>,
         connection: &Arc<Connection>,
@@ -830,10 +830,9 @@ pub(super) fn fire_triggers(
     statement: &FiringStatement<'_>,
     triggers: &FiringTriggers,
     row: &FiringRow,
-    connection: &Arc<Connection>,
 ) -> Result<()> {
     for trigger in triggers.iter() {
-        fire_trigger(program, resolver, statement, trigger, row, connection)?;
+        fire_trigger(program, resolver, statement, trigger, row)?;
     }
     Ok(())
 }
@@ -848,7 +847,6 @@ fn fire_trigger(
     statement: &FiringStatement<'_>,
     trigger: &FiringTrigger,
     row: &FiringRow,
-    connection: &Arc<Connection>,
 ) -> Result<()> {
     let saved_register_columns = std::mem::take(&mut resolver.register_columns);
     populate_trigger_register_columns(resolver, statement.table, row);
@@ -874,7 +872,6 @@ fn fire_trigger(
                 resolver,
                 statement.table,
                 row,
-                connection,
                 when_clause,
             )?),
             None => None,
@@ -953,7 +950,6 @@ fn emit_trigger_when_clause(
     resolver: &mut Resolver,
     table: &BTreeTable,
     rows: &FiringRow,
-    connection: &Arc<Connection>,
     when_clause: &ast::Expr,
 ) -> Result<BranchOffset> {
     crate::stack::trace_stack!("when_clause");
@@ -968,13 +964,21 @@ fn emit_trigger_when_clause(
     // Plan and emit any subqueries in the WHEN clause (e.g. IN (SELECT ...), EXISTS, scalar subqueries).
     // This transforms InSelect/Exists/Subquery nodes into SubqueryResult nodes that translate_expr can handle.
     let mut subqueries = Vec::new();
+    // The statement that fires the trigger runs on the connection of the
+    // bodies, which the factory also reads (see TriggerFactory::of).
+    let connection = resolver
+        .fork_shared
+        .trigger_bodies
+        .settings()
+        .connection
+        .clone();
     plan_subqueries_in_expr_without_from_clause(
         program,
         &mut subqueries,
         &mut when_expr,
         &BindScope::default(),
         resolver,
-        connection,
+        &connection,
     )?;
     // Emit the planned subqueries so their results are available when we evaluate the WHEN expression.
     // Always treat these as correlated (no `Once` caching) because the WHEN clause is evaluated

@@ -1086,39 +1086,34 @@ fn emit_delete_insns_when_triggers_present(
 
     let cols_len = table_reference.columns().len();
 
-    // Fire BEFORE DELETE triggers
-    if has_delete_triggers {
-        if let Some(btree_table) = btree_table.as_ref() {
-            let firing = delete_firing_statement(btree_table, namespace);
-            let before_triggers = t_ctx.resolver.triggers().of(&firing, TriggerTime::Before)?;
-            if !before_triggers.is_empty() {
-                let columns_start_reg = columns_start_reg.expect(
-                    "columns_start_reg must be provided when there are triggers or RETURNING",
-                );
-                let old_registers = (0..cols_len)
-                    .map(|i| columns_start_reg + i)
-                    .chain(std::iter::once(rowid_reg))
-                    .collect::<Vec<_>>();
-                // A DELETE has no NEW row.
-                let row = FiringRow::new(None, Some(old_registers), skip_not_found_label);
-                fire_triggers(
-                    program,
-                    &mut t_ctx.resolver,
-                    &firing,
-                    &before_triggers,
-                    &row,
-                    connection,
-                )?;
-            }
+    // The DELETE as the statement that fires the triggers, when it fires any.
+    let firing = btree_table
+        .as_ref()
+        .filter(|_| has_delete_triggers)
+        .map(|btree_table| delete_firing_statement(btree_table, namespace));
 
-            // The BEFORE DELETE triggers may have changed the table or deleted
-            // this row, so seek the row again.
-            program.emit_insn(Insn::NotExists {
-                cursor: main_table_cursor_id,
-                rowid_reg,
-                target_pc: skip_not_found_label,
-            });
+    // Fire BEFORE DELETE triggers
+    if let Some(firing) = &firing {
+        let before_triggers = t_ctx.resolver.triggers().of(firing, TriggerTime::Before)?;
+        if !before_triggers.is_empty() {
+            let columns_start_reg = columns_start_reg
+                .expect("columns_start_reg must be provided when there are triggers or RETURNING");
+            let old_registers = (0..cols_len)
+                .map(|i| columns_start_reg + i)
+                .chain(std::iter::once(rowid_reg))
+                .collect::<Vec<_>>();
+            // A DELETE has no NEW row.
+            let row = FiringRow::new(None, Some(old_registers), skip_not_found_label);
+            fire_triggers(program, &mut t_ctx.resolver, firing, &before_triggers, &row)?;
         }
+
+        // The BEFORE DELETE triggers may have changed the table or deleted
+        // this row, so seek the row again.
+        program.emit_insn(Insn::NotExists {
+            cursor: main_table_cursor_id,
+            rowid_reg,
+            target_pc: skip_not_found_label,
+        });
     }
 
     emit_delete_row_common(
@@ -1139,9 +1134,8 @@ fn emit_delete_insns_when_triggers_present(
     )?;
 
     // Fire AFTER DELETE triggers
-    if let Some(btree_table) = btree_table.filter(|_| has_delete_triggers) {
-        let firing = delete_firing_statement(&btree_table, namespace);
-        let after_triggers = t_ctx.resolver.triggers().of(&firing, TriggerTime::After)?;
+    if let Some(firing) = &firing {
+        let after_triggers = t_ctx.resolver.triggers().of(firing, TriggerTime::After)?;
         if !after_triggers.is_empty() {
             let columns_start_reg = columns_start_reg
                 .expect("columns_start_reg must be provided when there are triggers or RETURNING");
@@ -1150,14 +1144,7 @@ fn emit_delete_insns_when_triggers_present(
                 .chain(std::iter::once(rowid_reg))
                 .collect::<Vec<_>>();
             let row = FiringRow::new(None, Some(old_registers), skip_not_found_label);
-            fire_triggers(
-                program,
-                &mut t_ctx.resolver,
-                &firing,
-                &after_triggers,
-                &row,
-                connection,
-            )?;
+            fire_triggers(program, &mut t_ctx.resolver, firing, &after_triggers, &row)?;
         }
     }
 
