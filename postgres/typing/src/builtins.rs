@@ -7,6 +7,7 @@ use turso_pg_catalog::{
 };
 
 use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
+use crate::resolve::catalog::Subscript;
 use crate::resolve::{
     CastMethod, CastRow as ResolverCastRow, Catalog as ResolverCatalog, ProcRow, TypeKind, TypeRow,
 };
@@ -267,6 +268,12 @@ impl ResolverCatalog for Builtins {
         Some(TypeRow {
             base: i64::from(ty.typbasetype),
             collation: ty.typcollation,
+            subscript: match PgProc::by_oid(ty.typsubscript).map(|p| p.proname) {
+                Some("array_subscript_handler") => Subscript::Array,
+                Some("raw_array_subscript_handler") => Subscript::Raw(i64::from(ty.typelem)),
+                Some("jsonb_subscript_handler") => Subscript::Jsonb,
+                _ => Subscript::None,
+            },
             category: ty.typcategory,
             is_preferred: ty.typispreferred,
             input_strict: PgProc::by_oid(ty.typinput)?.proisstrict,

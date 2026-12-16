@@ -156,16 +156,52 @@ impl Typer<'_> {
                 Ok(value)
             }
             Expr::Collate(e, n) => self.collate(e, n.as_str()),
+            Expr::Unary(ast::UnaryOperator::TruthTest { value, negated }, e) => self.node(
+                Kind::BooleanTest {
+                    value: *value,
+                    negated: *negated,
+                },
+                16,
+                vec![self.boolean(self.typed(e)?)?],
+            ),
+            Expr::Unary(ast::UnaryOperator::Not, e) => {
+                self.construct("not", 16, vec![self.boolean_argument(e, "NOT")?])
+            }
             Expr::Unary(op, e) => self.operator(
                 &[crate::execution::prefix_operator_name(op).unwrap().into()],
                 vec![self.typed(e)?],
                 None,
             ),
+            Expr::Binary(l, op @ (Op::And | Op::Or), r) => self.logical(l, *op, r),
+            Expr::Binary(l, op @ (Op::Is | Op::IsNot), r) => {
+                let negated = matches!(op, Op::Is);
+                // transformAExprDistinct turns a bare NULL into a null test.
+                // IS NOT DISTINCT FROM otherwise negates the equality test.
+                let value = match (&mut **l, &mut **r) {
+                    (Expr::Literal(Literal::Null), e) | (e, Expr::Literal(Literal::Null)) => {
+                        return self.null_test(e, !negated);
+                    }
+                    _ => self.distinct(l, r)?,
+                };
+                if negated {
+                    self.construct("not", 16, vec![value])
+                } else {
+                    Ok(value)
+                }
+            }
             Expr::Binary(l, op, r) => self.binary(l, op, r),
+            Expr::NotNull(e) if matches!(**e, Expr::RowId { .. }) => {
+                self.construct("row present", 16, vec![])
+            }
+            Expr::IsNull(e) => self.null_test(e, false),
+            Expr::NotNull(e) => self.null_test(e, true),
             Expr::FunctionCall {
                 schema_expr, args, ..
             } => self.call(schema_expr.syntax.as_deref(), args),
             Expr::Array { elements } => self.array(elements, None),
+            Expr::Subscript { base, index } => {
+                self.subscript(self.typed(base)?, std::iter::once(index.as_mut()), false, 1)
+            }
             Expr::Default => Err(reject("42601", "DEFAULT outside assignment")),
             _ => Err(Unsupported::Node((&*expr).into()).into()),
         }
@@ -220,6 +256,55 @@ impl Typer<'_> {
         Ok(result)
     }
 
+    fn logical(&self, l: &mut Expr, op: Op, r: &mut Expr) -> Result<TypedExpr> {
+        let (kind, name) = if op == Op::And {
+            ("and", "AND")
+        } else {
+            ("or", "OR")
+        };
+        self.construct(
+            kind,
+            16,
+            vec![
+                self.boolean_argument(l, name)?,
+                self.boolean_argument(r, name)?,
+            ],
+        )
+    }
+
+    fn null_test(&self, e: &mut Expr, negated: bool) -> Result<TypedExpr> {
+        let test = if negated { "is not null" } else { "is null" };
+        self.construct(test, 16, vec![self.typed(e)?])
+    }
+
+    fn distinct(&self, l: &mut Expr, r: &mut Expr) -> Result<TypedExpr> {
+        let l = self.typed(l)?;
+        let r = self.typed(r)?;
+        if l.kind == Kind::Row && r.kind == Kind::Row {
+            if l.children.len() != r.children.len() {
+                return Err(reject("42601", "distinct row width"));
+            }
+            let mut comparisons = vec![];
+            for (a, b) in Arc::unwrap_or_clone(l.0)
+                .children
+                .into_iter()
+                .zip(Arc::unwrap_or_clone(r.0).children)
+            {
+                let cmp = self.op("=", a, b)?;
+                if cmp.oid() != 16 {
+                    return Err(reject("42804", "distinct comparison"));
+                }
+                comparisons.push(cmp)
+            }
+            return self.construct("distinct", 16, comparisons);
+        }
+        let op = self.op("=", l, r)?;
+        if op.oid() != 16 {
+            return Err(reject("42804", "distinct comparison"));
+        }
+        self.construct("distinct", 16, vec![op])
+    }
+
     fn binary(&self, l: &mut Expr, op: &Op, r: &mut Expr) -> Result<TypedExpr> {
         let symbol = match op {
             Op::Concat => "||",
@@ -258,6 +343,12 @@ impl Typer<'_> {
             Some(Syntax::ScalarArray(name, quantifier)) => {
                 self.operator(name, self.list(args)?, Some(*quantifier))
             }
+            Some(Syntax::Subscripts { slice, dimensions }) => self.subscript(
+                self.typed(&mut args[0])?,
+                args[1..].iter_mut().map(Box::as_mut),
+                *slice,
+                *dimensions,
+            ),
             _ => Err(Unsupported::Call.into()),
         }
     }
@@ -338,6 +429,76 @@ impl Typer<'_> {
             .with_modifier(modifier.0))
     }
 
+    fn subscript<'a>(
+        &self,
+        base: TypedExpr,
+        indices: impl IntoIterator<Item = &'a mut Expr>,
+        slice: bool,
+        dimensions: usize,
+    ) -> Result<TypedExpr> {
+        let oid = self.base(base.oid())?;
+        let row = self.type_row(oid)?;
+        let result = match row.subscript {
+            Subscript::None => return Err(reject("42804", "subscript handler")),
+            Subscript::Jsonb if slice => return Err(reject("42804", "jsonb slice")),
+            Subscript::Jsonb => oid,
+            Subscript::Raw(elem) => {
+                if slice {
+                    oid
+                } else {
+                    elem
+                }
+            }
+            Subscript::Array if slice => {
+                if matches!(oid, INT2VECTOROID | OIDVECTOROID) {
+                    self.array_type(row.array_element)?
+                } else {
+                    oid
+                }
+            }
+            Subscript::Array => row.array_element,
+        };
+        let modifier = base.ty.modifier;
+        let mut children = vec![base];
+        for idx in indices {
+            let e = self.typed(idx)?;
+            let target = if row.subscript == Subscript::Jsonb {
+                if e.oid() == UNKNOWNOID {
+                    25
+                } else {
+                    let int = resolve::can_coerce_type(
+                        self.catalog,
+                        &[e.oid()],
+                        &[23],
+                        Coercion::Implicit,
+                    )?;
+                    let text = resolve::can_coerce_type(
+                        self.catalog,
+                        &[e.oid()],
+                        &[25],
+                        Coercion::Implicit,
+                    )?;
+                    if int == text {
+                        return Err(reject("42804", "jsonb subscript"));
+                    }
+                    if int {
+                        23
+                    } else {
+                        25
+                    }
+                }
+            } else {
+                23
+            };
+            children.push(self.convert(e, ty(target), Coercion::Assignment)?);
+        }
+        if dimensions > 6 && row.subscript != Subscript::Jsonb {
+            return Err(reject("54000", "array dimensions"));
+        }
+        Ok(self
+            .node(Kind::Subscript, result, children)?
+            .with_modifier(modifier.0))
+    }
     pub(super) fn convert_list(
         &self,
         items: Vec<TypedExpr>,

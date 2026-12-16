@@ -59,6 +59,7 @@ pub trait Catalog {
 pub struct TypeRow {
     pub(crate) base: i64,
     pub collation: u32,
+    pub subscript: Subscript,
     pub category: char,
     pub is_preferred: bool,
     /// Whether the type input function skips NULL constants.
@@ -68,6 +69,15 @@ pub struct TypeRow {
     pub array_element: i64,
     /// `typarray`: the array type over this type, 0 without one.
     pub array_type: i64,
+}
+
+/// The subscript handler in pg_type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subscript {
+    None,
+    Array,
+    Raw(i64),
+    Jsonb,
 }
 
 /// `pg_type.typtype`.

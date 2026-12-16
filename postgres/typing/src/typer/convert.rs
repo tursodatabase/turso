@@ -125,6 +125,34 @@ impl Typer<'_> {
             })
     }
 
+    pub(super) fn boolean_argument(&self, expr: &mut Expr, name: &str) -> Result<TypedExpr> {
+        let input = self.typed(expr)?;
+        let source = input.oid();
+        self.boolean(input).map_err(|e| match e {
+            Error::Rejected(ref reason) if reason.sqlstate() == "42804" => reject(
+                "42804",
+                format!(
+                    "argument of {name} must be type boolean, not type {}",
+                    self.catalog.format_type_name(source)
+                ),
+            ),
+            _ => e,
+        })
+    }
+
+    pub(super) fn boolean(&self, e: TypedExpr) -> Result<TypedExpr> {
+        self.specific_type(e, 16)
+    }
+
+    // coerce_to_specific_type applies assignment casts and requires a scalar.
+    pub(super) fn specific_type(&self, e: TypedExpr, oid: i64) -> Result<TypedExpr> {
+        let e = self.convert(e, ty(oid), Coercion::Assignment)?;
+        if e.has_set() {
+            return Err(reject("42804", "expected scalar"));
+        }
+        Ok(e)
+    }
+
     pub(super) fn convert(
         &self,
         mut input: TypedExpr,
