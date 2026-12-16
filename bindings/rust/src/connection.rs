@@ -44,9 +44,15 @@ struct ConnectionState {
     /// the transaction that is open when the handle drops.
     pending: Option<(u64, DropBehavior)>,
     next_handle: u64,
-    // The handle and original BEGIN of the current Rust transaction. SQL on
-    // that handle may roll back and restart it before Transaction::commit.
-    owner: Option<(u64, u64)>,
+    transaction: Option<ActiveTransaction>,
+}
+
+struct ActiveTransaction {
+    handle: u64,
+    // The Rust object keeps its original ID even if SQL on the same handle
+    // ends the transaction and starts another one.
+    id: u64,
+    generation: u64,
 }
 
 /// A database connection.
@@ -56,9 +62,10 @@ struct ConnectionState {
 /// connection returns [`Error::Misuse`]. A cursor between rows lets another
 /// statement run. A batch requires all cursors to finish or close.
 ///
-/// While a Rust transaction is open, use the handle that started it or
-/// statements prepared on that handle. A clone cannot join the transaction.
-/// Transactions opened with SQL alone remain connection-wide.
+/// Clones share transactions. A statement on a clone between calls joins
+/// the open transaction. If a clone ends it and starts another one, the
+/// original [`Transaction`](crate::transaction::Transaction) cannot finish
+/// the new transaction.
 pub struct Connection {
     handle: u64,
     session: Arc<Session>,
@@ -120,20 +127,13 @@ impl Connection {
     fn reserve(&self, operation: Operation) -> Result<ConnectionOperationGuard> {
         let mut state = self.session.state.lock().unwrap();
         if let Operation::EndTransaction(id) = operation {
-            if state.owner != Some((self.handle, id)) {
+            if state.transaction.as_ref().map(|tx| tx.id) != Some(id) {
                 return Err(Error::Misuse("transaction is no longer active".into()));
             }
         }
         if state.running.is_some() || (operation == Operation::Batch && state.cursors != 0) {
             return Err(Error::Misuse(
                 "connection is busy with another operation".to_string(),
-            ));
-        }
-        if state.owner.is_some_and(|(handle, _)| handle != self.handle)
-            && !self.session.inner.get_auto_commit()
-        {
-            return Err(Error::Misuse(
-                "another connection handle owns the transaction".into(),
             ));
         }
         state.running = Some(self.handle);
@@ -148,9 +148,7 @@ impl Connection {
         if let Some(reset) = reset {
             state.deferred_resets.push(reset);
             if state.running.is_none() {
-                // Dropping a foreign cursor is cleanup on behalf of the
-                // current transaction. It cannot start a new transaction.
-                state.running = Some(state.owner.map_or(self.handle, |(owner, _)| owner));
+                state.running = Some(self.handle);
                 drop(state);
                 drop(ConnectionOperationGuard {
                     session: self.session.clone(),
@@ -165,11 +163,15 @@ impl Connection {
         // through unchecked_transaction(). Retire it before the engine can
         // turn off autocommit for the new transaction.
         if self.session.inner.get_auto_commit() {
-            self.session.state.lock().unwrap().owner = None;
+            self.session.state.lock().unwrap().transaction = None;
         }
         self.step_transaction_control(behavior.begin_sql()).await?;
         let id = self.session.inner.explicit_transaction_generation();
-        self.session.state.lock().unwrap().owner = Some((self.handle, id));
+        self.session.state.lock().unwrap().transaction = Some(ActiveTransaction {
+            handle: self.handle,
+            id,
+            generation: id,
+        });
         Ok(id)
     }
 
@@ -177,25 +179,21 @@ impl Connection {
         // A stale handle must not even trigger cleanup of its replacement.
         let _operation = self.reserve(Operation::EndTransaction(id))?;
         self.step_transaction_control(sql).await?;
-        self.session.state.lock().unwrap().owner = None;
+        self.session.state.lock().unwrap().transaction = None;
         Ok(())
     }
 
     pub(crate) fn defer_transaction(&self, id: u64, behavior: DropBehavior) {
         let mut state = self.session.state.lock().unwrap();
-        if state.owner != Some((self.handle, id)) {
-            return;
-        }
-        state.owner = None;
-        // Another handle can only be running if SQL already ended our
-        // transaction. It may have started its own BEGIN in the meantime.
-        if state.running.is_some_and(|handle| handle != self.handle) {
-            return;
-        }
         let conn = &self.session.inner;
+        // Drop can race with a clone's statement while it waits for I/O.
+        state.observe_transaction(conn);
+        let Some(tx) = state.transaction.take_if(|tx| tx.id == id) else {
+            return;
+        };
         // The engine can roll back on its own, e.g. INSERT OR ROLLBACK.
         if !conn.get_auto_commit() && behavior != DropBehavior::Ignore {
-            state.pending = Some((conn.explicit_transaction_generation(), behavior));
+            state.pending = Some((tx.generation, behavior));
         }
     }
 
@@ -682,22 +680,31 @@ impl ConnectionOperationGuard {
     }
 }
 
+impl ConnectionState {
+    fn observe_transaction(&mut self, conn: &TursoConnection) {
+        let Some(tx) = &mut self.transaction else {
+            return;
+        };
+        let generation = conn.explicit_transaction_generation();
+        if generation != tx.generation {
+            // A different BEGIN on a clone replaces the Rust transaction.
+            // Ordinary reads and writes on that clone still belong to it.
+            if self.running == Some(tx.handle) {
+                tx.generation = generation;
+            } else {
+                self.transaction = None;
+            }
+        }
+    }
+}
+
 impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
         loop {
             let mut state = self.session.state.lock().unwrap();
             if state.deferred_resets.is_empty() {
-                // A clone can take over after SQL ROLLBACK. A read in
-                // autocommit mode leaves the original handle free to BEGIN
-                // again, but a new SQL transaction belongs to the clone.
-                let running = state.running.take();
-                if state
-                    .owner
-                    .is_some_and(|(handle, _)| Some(handle) != running)
-                    && !self.session.inner.get_auto_commit()
-                {
-                    state.owner = None;
-                }
+                state.observe_transaction(&self.session.inner);
+                state.running = None;
                 return;
             }
             let resets = std::mem::take(&mut state.deferred_resets);

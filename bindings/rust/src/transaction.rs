@@ -110,7 +110,8 @@ impl Transaction<'_> {
     /// Begin a new transaction. Cannot be nested;
     ///
     /// The mutable borrow prevents nested transactions through this handle.
-    /// Clones share the session and cannot run SQL in this transaction.
+    /// A clone shares the transaction and can run SQL between calls.
+    /// Use a separate connection for an independent transaction.
     /// See [`Transaction::new_unchecked`] for the shared-borrow variant.
     #[inline]
     pub async fn new(

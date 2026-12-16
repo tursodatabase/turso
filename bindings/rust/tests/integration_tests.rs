@@ -1107,45 +1107,80 @@ async fn test_dropping_returning_rows_releases_retained_statement() -> turso::Re
 }
 
 #[tokio::test]
-async fn test_clone_cannot_join_a_rust_transaction() -> turso::Result<()> {
-    let mut conn = memory_connection().await;
+async fn test_clone_shares_a_transaction_between_operations() -> turso::Result<()> {
+    use turso::transaction::TransactionBehavior;
+    let db = Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
     let other = conn.clone();
+    let observer = db.connect()?;
     conn.execute("CREATE TABLE t(x)", ()).await?;
     let mut insert = other.prepare("INSERT INTO t VALUES (1)").await?;
-    let mut commit = other.query("COMMIT", ()).await?;
-    let tx = conn.transaction().await?;
-    tx.execute("INSERT INTO t VALUES (2)", ()).await?;
-    assert!(matches!(insert.execute(()).await, Err(Error::Misuse(_))));
-    assert!(matches!(
-        other.execute("ROLLBACK", ()).await,
-        Err(Error::Misuse(_))
-    ));
-    assert!(matches!(commit.next().await, Err(Error::Misuse(_))));
-    drop(commit);
-    assert!(matches!(
-        other.batch(["COMMIT"]).await,
-        Err(Error::Misuse(_))
-    ));
-    tx.rollback().await?;
-    assert_eq!(query_i64(&other, "SELECT count(*) FROM t").await, 0);
-    assert_eq!(insert.execute(()).await?, 1);
+    for commit in [false, true] {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        assert_eq!(insert.execute(()).await?, 1);
+        assert_eq!(other.execute("INSERT INTO t VALUES (2)", ()).await?, 1);
+        other.batch(["INSERT INTO t VALUES (3)"]).await?;
+        assert_eq!(query_i64(&other, "SELECT sum(x) FROM t").await, 6);
+        assert_eq!(query_i64(&tx, "SELECT sum(x) FROM t").await, 6);
+        assert_eq!(query_i64(&observer, "SELECT count(*) FROM t").await, 0);
+        if commit {
+            tx.commit().await?;
+        } else {
+            drop(tx);
+            assert_eq!(query_i64(&other, "SELECT count(*) FROM t").await, 0);
+        }
+    }
+    assert_eq!(query_i64(&observer, "SELECT sum(x) FROM t").await, 6);
     Ok(())
 }
 
 #[tokio::test]
-async fn test_dropping_another_handles_cursor_keeps_transaction_owner() -> turso::Result<()> {
+async fn test_clone_cursor_resumes_in_a_transaction() -> turso::Result<()> {
     let mut conn = memory_connection().await;
     let other = conn.clone();
-    let mut rows = other.query("SELECT 1 UNION ALL SELECT 2", ()).await?;
-    assert!(rows.next().await?.is_some());
+    let mut rows = other
+        .query("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3", ())
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
     let tx = conn.transaction().await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 2);
     drop(rows);
-    assert!(matches!(
-        other.execute("SELECT 1", ()).await,
-        Err(Error::Misuse(_))
-    ));
     tx.rollback().await?;
-    other.execute("SELECT 1", ()).await?;
+    assert!(other.is_autocommit()?);
+    Ok(())
+}
+
+#[cfg(feature = "io_memory_yield")]
+#[tokio::test]
+async fn test_drop_during_clone_write_rolls_back_after_io() -> turso::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let db = Builder::new_local("drop.db")
+        .with_io("memory_yield")
+        .build()
+        .await?;
+    let mut conn = db.connect()?;
+    let other = conn.clone();
+    // Make the source larger than the cache so the INSERT must wait for I/O.
+    conn.execute_batch(
+        "PRAGMA cache_size=4;
+         CREATE TABLE source(id INTEGER PRIMARY KEY, v BLOB);
+         INSERT INTO source SELECT value, zeroblob(2000) FROM generate_series(1, 600);
+         CREATE TABLE t(x);",
+    )
+    .await?;
+    let tx = conn.transaction().await?;
+    let mut write = std::pin::pin!(other.execute("INSERT INTO t SELECT sum(id) FROM source", ()));
+    let result = write.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(result.is_pending(), "{result:?}");
+    drop(tx);
+    assert_connection_busy(conn.execute("SELECT 1", ()).await.unwrap_err());
+    assert_eq!(write.await?, 1);
+    assert_eq!(query_i64(&other, "SELECT count(*) FROM t").await, 0);
+    assert!(conn.is_autocommit()?);
     Ok(())
 }
 
@@ -1157,25 +1192,36 @@ async fn test_clone_read_after_rollback_does_not_claim_next_begin() -> turso::Re
     tx.execute("ROLLBACK", ()).await?;
     other.execute("SELECT 1", ()).await?;
     tx.execute("BEGIN", ()).await?;
+    other.execute("SELECT 1", ()).await?;
     tx.rollback().await?;
     assert!(other.is_autocommit()?);
     Ok(())
 }
 
 #[tokio::test]
-async fn test_clone_sql_begin_cannot_be_committed_by_stale_handle() -> turso::Result<()> {
+async fn test_clone_sql_begin_replaces_the_rust_transaction() -> turso::Result<()> {
     let mut conn = memory_connection().await;
     let other = conn.clone();
     conn.execute("CREATE TABLE t(x)", ()).await?;
-    let tx = conn.transaction().await?;
-    tx.execute("ROLLBACK", ()).await?;
-    other
-        .execute_batch("BEGIN; INSERT INTO t VALUES (1)")
-        .await?;
-    assert!(matches!(tx.commit().await, Err(Error::Misuse(_))));
-    assert!(!other.is_autocommit()?);
-    other.execute("ROLLBACK", ()).await?;
-    assert_eq!(query_i64(&other, "SELECT count(*) FROM t").await, 0);
+    for drop_old in [false, true] {
+        let tx = conn.transaction().await?;
+        if drop_old {
+            other.execute_batch("ROLLBACK; BEGIN").await?;
+        } else {
+            tx.execute("ROLLBACK", ()).await?;
+            other.execute("BEGIN", ()).await?;
+        }
+        other.execute("INSERT INTO t VALUES (1)", ()).await?;
+        if drop_old {
+            drop(tx);
+        } else {
+            assert!(matches!(tx.commit().await, Err(Error::Misuse(_))));
+        }
+        assert_eq!(query_i64(&conn, "SELECT count(*) FROM t").await, 1);
+        assert!(!other.is_autocommit()?);
+        other.execute("ROLLBACK", ()).await?;
+        assert_eq!(query_i64(&other, "SELECT count(*) FROM t").await, 0);
+    }
     Ok(())
 }
 
@@ -1488,11 +1534,7 @@ async fn test_dropped_transaction_cannot_end_a_new_transaction() -> turso::Resul
     let active = other.transaction().await?;
     active.execute("INSERT INTO t VALUES (1)", ()).await?;
     drop(old);
-    assert!(matches!(
-        conn.execute("SELECT 1", ()).await,
-        Err(Error::Misuse(_))
-    ));
-    active.execute("SELECT 1", ()).await?;
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM t").await, 1);
     active.commit().await?;
 
     for commit in [true, false] {
