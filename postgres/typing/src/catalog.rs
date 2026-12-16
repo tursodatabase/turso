@@ -5,6 +5,13 @@ use turso_ast as ast;
 /// pg_proc are the resolver's.
 #[turso_macros::delegatable(module = crate::catalog)]
 pub trait Catalog: resolve::Catalog {
+    /// Function and operator search path in lookup order.
+    fn search_path(&self) -> &[i64];
+    fn namespace(&self, name: &str) -> Option<i64>;
+    fn database(&self) -> Option<&str>;
+    fn qualified_type(&self, namespace: i64, name: &str) -> Option<u32>;
+    fn returns_set(&self, function: u32) -> bool;
+
     /// The oid of the type that the written type name `name` stands for.
     fn type_oid(&self, name: &str) -> Option<u32>;
 
@@ -81,4 +88,18 @@ pub struct Column {
     pub name: String,
     pub ty: ast::DialectType,
     pub collation: u32,
+}
+
+impl Column {
+    /// Turso exposes the signed 64-bit row key as bigint.
+    pub fn rowid() -> Self {
+        Self {
+            name: "rowid".into(),
+            ty: ast::DialectType {
+                id: ast::TypeId(20),
+                modifier: ast::TypeMod::NONE,
+            },
+            collation: 0,
+        }
+    }
 }

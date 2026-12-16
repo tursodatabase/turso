@@ -58,6 +58,7 @@ pub trait Catalog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeRow {
     pub(crate) base: i64,
+    pub collation: u32,
     pub category: char,
     pub is_preferred: bool,
     pub kind: TypeKind,

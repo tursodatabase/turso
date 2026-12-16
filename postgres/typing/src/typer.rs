@@ -6,17 +6,54 @@ use crate::{
     resolve::{self, catalog::*, ResolveError},
     Catalog, Error, Unsupported,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
-use turso_ast::{self as ast, DialectType, Literal, TypingContext};
+use std::{cell::RefCell, collections::BTreeMap};
+use turso_ast::{self as ast, DialectType, Expr, Literal, TypeId, TypeMod, TypingContext};
+
+mod calls;
+mod convert;
+mod expressions;
+mod query;
+
+type Result<T> = std::result::Result<T, Error>;
+
+/// The input function for an unknown constant, supplied by the session or
+/// by the reference database when analyzing a catalog snapshot.
+pub trait LiteralReader {
+    fn read_literal(&self, oid: i64, text: &str) -> std::result::Result<(), ResolveError>;
+}
+
+impl<F> LiteralReader for F
+where
+    F: Fn(i64, &str) -> std::result::Result<(), ResolveError>,
+{
+    fn read_literal(&self, oid: i64, text: &str) -> std::result::Result<(), ResolveError> {
+        self(oid, text)
+    }
+}
 
 /// Inputs to parse analysis in addition to the catalog. Declared parameters
 /// occupy the first slots. PREPARE can infer further slots.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct Inputs<'a> {
     pub relations: &'a [Relation],
     pub parameters: &'a [u32],
+    /// Read an unknown string once coercion has selected its base type.
+    /// A catalog without input functions can still resolve the expression.
+    pub read_literal: Option<&'a dyn LiteralReader>,
     pub bound: Option<&'a dyn TypingContext>,
+}
+
+impl Inputs<'_> {
+    pub fn parameter_types(&self) -> RefCell<BTreeMap<u32, u32>> {
+        RefCell::new(
+            self.parameters
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| (i as u32 + 1, if t == 0 { UNKNOWNOID as u32 } else { t }))
+                .collect(),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -194,6 +231,136 @@ impl TypedExpr {
     fn oid(&self) -> i64 {
         i64::from(self.ty.id.0)
     }
+    fn with_modifier(mut self, modifier: i32) -> Self {
+        self.ty.modifier = TypeMod(modifier);
+        self
+    }
+}
+
+/// A bound expression before target-list conversion of unknown literals.
+pub fn analyze_expr(expr: &Expr, catalog: &dyn Catalog, inputs: Inputs<'_>) -> Result<TypedExpr> {
+    let params = inputs.parameter_types();
+    let empty = RefCell::default();
+    let level = Typer::new(catalog, inputs, &params, &empty);
+    level.typed(&mut expr.clone())
+}
+
+/// Metadata for table and subquery ids assigned by the core binder.
+#[derive(Default)]
+pub struct BoundStatement {
+    pub joins: BTreeMap<usize, ast::JoinType>,
+    pub tables: BTreeMap<usize, (usize, Relation)>,
+    pub subqueries: BTreeMap<usize, TypedQuery>,
+}
+
+#[derive(Clone)]
+struct Typer<'a> {
+    catalog: &'a dyn Catalog,
+    read_literal: Option<&'a dyn LiteralReader>,
+    context: Option<&'a dyn TypingContext>,
+    relations: &'a [Relation],
+    params: &'a RefCell<BTreeMap<u32, u32>>,
+    bound: &'a RefCell<BoundStatement>,
+}
+impl<'a> Typer<'a> {
+    fn new(
+        catalog: &'a dyn Catalog,
+        inputs: Inputs<'a>,
+        params: &'a RefCell<BTreeMap<u32, u32>>,
+        bound: &'a RefCell<BoundStatement>,
+    ) -> Self {
+        Self {
+            catalog,
+            read_literal: inputs.read_literal,
+            context: inputs.bound,
+            relations: inputs.relations,
+            params,
+            bound,
+        }
+    }
+    fn node(&self, kind: Kind, oid: i64, children: Vec<TypedExpr>) -> Result<TypedExpr> {
+        let argument_types = children.iter().map(|e| e.ty.id.0).collect();
+        self.node_with_signature(kind, oid, children, argument_types)
+    }
+
+    fn node_with_signature(
+        &self,
+        kind: Kind,
+        oid: i64,
+        children: Vec<TypedExpr>,
+        argument_types: Vec<u32>,
+    ) -> Result<TypedExpr> {
+        if matches!(oid, 142 | 143) {
+            return Err(reject("0A000", "XML"));
+        }
+        let default = self
+            .catalog
+            .pg_type(oid)
+            .ok_or(Unsupported::TypeName)?
+            .collation;
+        let InputCollation {
+            oid: input,
+            explicit,
+            conflict,
+        } = Self::input_collation(&kind, &children[..argument_types.len()])?;
+        let collation = if default == 0 || conflict {
+            0
+        } else if input == 0 {
+            default
+        } else {
+            input
+        };
+        let collation_conflict = conflict && default != 0 && !matches!(kind, Kind::Collate);
+        Ok(TypedExpr(Arc::new(Node {
+            kind,
+            ty: ty(oid),
+            collation,
+            input_collation: if conflict { 0 } else { input },
+            explicit: explicit && collation != 0,
+            collation_conflict,
+            arity: children.len(),
+            argument_types,
+            children,
+        })))
+    }
+    fn input_collation(kind: &Kind, args: &[TypedExpr]) -> Result<InputCollation> {
+        // parse_collate.c. A row and a query keep independent collations.
+        if matches!(
+            kind,
+            Kind::Row
+                | Kind::Subquery { .. }
+                | Kind::Construct("exists" | "and" | "or" | "between" | "row comparison")
+        ) {
+            return Ok(InputCollation::default());
+        }
+        // An aggregate's extra ORDER BY keys and FILTER have their own
+        // collations. Only the arguments select the aggregate's collation.
+        let mut input = InputCollation::default();
+        for arg in args {
+            input.merge(arg)?;
+        }
+        Ok(input)
+    }
+
+    fn type_row(&self, id: i64) -> Result<TypeRow> {
+        self.catalog
+            .pg_type(id)
+            .ok_or_else(|| Unsupported::TypeName.into())
+    }
+    fn array_type(&self, elem: i64) -> Result<i64> {
+        let oid = self.type_row(elem)?.array_type;
+        if oid == 0 {
+            return Err(reject("42704", "array type"));
+        }
+        Ok(oid)
+    }
+}
+
+fn ty(oid: i64) -> DialectType {
+    DialectType {
+        id: TypeId(oid.try_into().expect("pg_type oid")),
+        modifier: TypeMod::NONE,
+    }
 }
 
 fn reject(code: &'static str, step: impl Into<String>) -> Error {
@@ -208,5 +375,34 @@ impl From<resolve::Reason> for Error {
             resolve::Reason::MissingArrayType => reject("42704", "array type"),
             _ => Error::Unsupported(Unsupported::Resolution(r)),
         }
+    }
+}
+
+#[derive(Default)]
+struct InputCollation {
+    oid: u32,
+    explicit: bool,
+    conflict: bool,
+}
+
+impl InputCollation {
+    fn merge(&mut self, e: &TypedExpr) -> Result<()> {
+        if e.collation_conflict && !self.explicit {
+            self.conflict = true;
+        }
+        if e.collation == 0 {
+            return Ok(());
+        }
+        if e.explicit && self.explicit && e.collation != self.oid {
+            return Err(reject("42P21", "explicit collations"));
+        }
+        if e.explicit || (!self.explicit && !self.conflict && (self.oid == 0 || self.oid == 100)) {
+            self.oid = e.collation;
+            self.explicit = e.explicit;
+            self.conflict = false;
+        } else if !self.explicit && e.collation != self.oid && e.collation != 100 {
+            self.conflict = true;
+        }
+        Ok(())
     }
 }
