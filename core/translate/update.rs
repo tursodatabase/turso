@@ -362,7 +362,13 @@ pub(super) fn bind_update(
             &table.legacy_name_ref(),
             table.columns(),
             ast::Privilege::Update,
-            || bound.set_clauses.iter().map(|set| set.column_index).collect(),
+            || {
+                bound
+                    .set_clauses
+                    .iter()
+                    .map(|set| set.column_index)
+                    .collect()
+            },
             &reads,
         );
         bound.row_checks =
@@ -699,8 +705,14 @@ fn bind_update_clauses(
     let set_aggregates = query.aggregates.take();
     let set_queries = query.subqueries.take();
     let target = &read_scope_tables.joined_tables()[0].table;
-    let set_clauses =
-        collect_update_set_clauses(&mut body.sets, target, &target.legacy_name_ref(), resolver)?;
+    // Nothing reads the SET items of the statement after this, so their
+    // expressions and names move into the SET clauses.
+    let set_clauses = collect_update_set_clauses(
+        std::mem::take(&mut body.sets),
+        target,
+        &target.legacy_name_ref(),
+        resolver,
+    )?;
     let returning = if body.returning.is_empty() {
         None
     } else {
@@ -898,7 +910,7 @@ pub(super) fn bind_set_expr(
 }
 
 fn collect_update_set_clauses(
-    sets: &mut [ast::Set],
+    sets: Vec<ast::Set>,
     table: &Table,
     table_name: &str,
     resolver: &Resolver,
@@ -914,11 +926,10 @@ fn collect_update_set_clauses(
         .collect();
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 
-    for set in sets {
-        let expr = std::mem::replace(&mut set.expr, Box::new(Expr::Literal(ast::Literal::Null)));
-        let values = split_update_set_values(expr, set.col_names.len())?;
+    for ast::Set { col_names, expr } in sets {
+        let values = split_update_set_values(expr, col_names.len())?;
 
-        for (col_name, mut expr) in set.col_names.iter().zip(values) {
+        for (col_name, mut expr) in col_names.into_iter().zip(values) {
             let ident = rules.key(col_name.as_str());
 
             let col_index = match column_lookup.get(ident.as_ref()) {
@@ -939,7 +950,7 @@ fn collect_update_set_clauses(
                 },
             };
 
-            set_clauses.push(UpdateSetClause::new(col_index, col_name.clone(), expr));
+            set_clauses.push(UpdateSetClause::new(col_index, col_name, expr));
         }
     }
 
