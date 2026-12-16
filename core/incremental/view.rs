@@ -539,6 +539,16 @@ impl TransactionChanges {
             .then(|| self.view_subscription(view_name))
     }
 
+    #[cfg(feature = "live-queries")]
+    pub(crate) fn live_batch(&self) -> Option<(Arc<Vec<ChangeEvent>>, usize)> {
+        let log = self.change_log.get()?;
+        let changes = log.changes.lock();
+        changes
+            .spilled
+            .is_empty()
+            .then(|| (changes.tail.clone(), changes.in_memory_bytes))
+    }
+
     /// Clear the transaction-wide stream and all subscriptions.
     pub fn clear(&self) {
         let Some(change_log) = self.change_log.get() else {

@@ -93,11 +93,6 @@ fn validate_stream_expr(
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            ast::Expr::Parameter(_) => {
-                return Err(LimboError::ParseError(
-                    "materialized views with bound parameters are not supported".to_string(),
-                ));
-            }
             ast::Expr::Id(_) | ast::Expr::Qualified(_, _) | ast::Expr::DoublyQualified(_, _, _) => {
                 return Err(LimboError::InternalError(
                     "maintenance expression contains an unresolved identifier".to_string(),
@@ -833,7 +828,7 @@ impl OperatorStateCatalog {
         Ok(state)
     }
 
-    fn hidden_tables(&self) -> impl Iterator<Item = &HiddenTableDef> {
+    pub(super) fn hidden_tables(&self) -> impl Iterator<Item = &HiddenTableDef> {
         self.nodes.iter().flat_map(OperatorStateDef::hidden_tables)
     }
 }
@@ -993,6 +988,25 @@ pub(crate) fn plan_view(
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<MaintenancePlan> {
+    // Persistent definitions cannot retain a caller's statement bindings.
+    crate::util::walk_select_expressions(select, &mut |e| {
+        if matches!(e, ast::Expr::Parameter(_)) {
+            return Err(LimboError::ParseError(
+                "materialized views with bound parameters are not supported".into(),
+            ));
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    plan_bound_view(view_name, select, resolver, connection, "")
+}
+
+pub(super) fn plan_bound_view(
+    view_name: &str,
+    select: &ast::Select,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    state_prefix: &str,
+) -> Result<MaintenancePlan> {
     let mut planner_program =
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
@@ -1023,7 +1037,7 @@ pub(crate) fn plan_view(
         connection,
     )?;
     let dag = build_dag_from_plan(&relational_plan, resolver)?;
-    let operator_states = plan_operator_states(view_name, &dag, resolver)?;
+    let operator_states = plan_operator_states(view_name, state_prefix, &dag, resolver)?;
     let output_arity = dag.root_schema().len();
     let version_marker = version_marker_table(view_name);
     Ok(MaintenancePlan {
@@ -1592,6 +1606,7 @@ fn node_requires_output_arrangement(
 /// storage selection depends only on node and edge contracts.
 fn plan_operator_states(
     view_name: &str,
+    state_prefix: &str,
     dag: &dag::MaintenanceDag,
     resolver: &Resolver,
 ) -> Result<OperatorStateCatalog> {
@@ -1607,7 +1622,7 @@ fn plan_operator_states(
         let needs_state = node_requires_primary_state(dag, node_id);
         let state_table = if needs_state {
             let table_name = format!(
-                "{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
+                "{state_prefix}{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
                 crate::schema::DBSP_TABLE_PREFIX,
             );
             Some(HiddenTableDef {
@@ -1620,6 +1635,7 @@ fn plan_operator_states(
         };
         let auxiliary_tables = plan_auxiliary_tables(
             view_name,
+            state_prefix,
             node_id,
             node,
             dag.output_schema(node_id).len(),
@@ -1629,7 +1645,7 @@ fn plan_operator_states(
             if node_requires_output_arrangement(dag, node_id, output.emitted_identity) {
                 let identity_width = output.emitted_identity.width();
                 let table_name = format!(
-                    "{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
+                    "{state_prefix}{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
                     crate::schema::DBSP_ARRANGEMENT_TABLE_PREFIX,
                 );
                 Some(HiddenTableDef {
@@ -1677,6 +1693,7 @@ fn plan_operator_states(
 
 fn plan_auxiliary_tables(
     view_name: &str,
+    state_prefix: &str,
     node_id: dag::NodeId,
     node: &dag::OpNode,
     output_width: usize,
@@ -1686,7 +1703,7 @@ fn plan_auxiliary_tables(
 
     let table_name = |suffix: &str| {
         format!(
-            "{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}{suffix}",
+            "{state_prefix}{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}{suffix}",
             crate::schema::DBSP_MULTISET_TABLE_PREFIX,
         )
     };

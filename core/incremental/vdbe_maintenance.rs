@@ -132,6 +132,12 @@ impl MaintenanceProgramCache {
     }
 }
 
+enum Destination<'a> {
+    Stored(&'a ViewSink),
+    #[cfg(feature = "live-queries")]
+    Live,
+}
+
 pub(crate) fn compile_maintenance_program(
     view_name: &str,
     select: &ast::Select,
@@ -160,10 +166,10 @@ pub(crate) fn compile_maintenance_program(
     let program = compiler.compile_plan(
         &plan,
         input,
-        &ViewSink {
+        Destination::Stored(&ViewSink {
             root_page: view_root_page,
             num_columns: num_view_columns,
-        },
+        }),
     )?;
     connection
         .maintenance_program_cache
@@ -246,7 +252,7 @@ impl MaintenanceCompiler<'_> {
         &self,
         plan: &MaintenancePlan,
         input: MaintenanceInput,
-        sink: &ViewSink,
+        sink: Destination<'_>,
     ) -> Result<Program> {
         let mut program = new_program_builder(
             self.connection,
@@ -258,7 +264,7 @@ impl MaintenanceCompiler<'_> {
                     None,
                     ProgramBuilderOpts {
                         num_cursors: 13,
-                        approx_num_insns: 128 + 64 * sink.num_columns,
+                        approx_num_insns: 128 + 64 * plan.output_arity(),
                         approx_num_labels: 48,
                     },
                     self.connection.mvcc_enabled(),
@@ -284,14 +290,21 @@ impl MaintenanceCompiler<'_> {
         program: &mut ProgramBuilder,
         plan: &MaintenancePlan,
         input: MaintenanceInput,
-        sink: &ViewSink,
+        sink: Destination<'_>,
     ) -> Result<()> {
         let view_name = self.view_name;
         let node_output = self.emit_plan_nodes(program, plan, input)?;
         let root = plan.dag().root;
         let stream = materialize_node_output(program, view_name, root, &node_output, input)?;
-        let stream = consolidate_delta(program, &format!("{view_name}_sink_input"), &stream)?;
-        emit_terminal_delta(program, view_name, &stream, sink)
+        match sink {
+            Destination::Stored(table) => {
+                let stream =
+                    consolidate_delta(program, &format!("{view_name}_sink_input"), &stream)?;
+                emit_terminal_delta(program, view_name, &stream, table)
+            }
+            #[cfg(feature = "live-queries")]
+            Destination::Live => sink::emit_live_rows(program, &stream),
+        }
     }
 
     /// Emit every node once in DAG topological order.
@@ -499,4 +512,59 @@ fn operator_table_and_index(
             ))
         })?;
     Ok((table, index))
+}
+
+#[cfg(feature = "live-queries")]
+/// Bind source columns against main. Compile the resulting DAG against the
+/// private operator store. Only delta cursors may read from a source.
+pub(crate) fn compile_live(
+    source: &Arc<Connection>,
+    worker: &Arc<Connection>,
+    select: &ast::Select,
+) -> Result<(Arc<BTreeTable>, Program, bool)> {
+    let view_name = "live";
+    let plan = {
+        let schema = source.schema.read().clone();
+        let compiler = MaintenanceCompiler {
+            view_name,
+            schema: &schema,
+            connection: source,
+        };
+        let syms = source.syms.read();
+        let qualifiers = source.qualifiers(&schema);
+        let resolver = compiler.resolver(&qualifiers, &syms);
+        // Avoid reserved names. The schema loader associates those tables and
+        // their primary key indexes with a persistent view.
+        plan::plan_bound_view(view_name, select, &resolver, source, "private")?
+    };
+    let mut base = None;
+    for node in &plan.dag().nodes {
+        match node {
+            dag::OpNode::Scan { table, .. } if base.is_none() => base = Some(table.clone()),
+            dag::OpNode::Filter { .. }
+            | dag::OpNode::Project { .. }
+            | dag::OpNode::Aggregate { scalar: false, .. } => (),
+            _ => {
+                return Err(LimboError::NotSupported(
+                    "live: only one base table, filters, projections and grouped aggregates".into(),
+                ))
+            }
+        }
+    }
+    let base = base.ok_or_else(|| LimboError::NotSupported("live: missing source".into()))?;
+    // Skip the storage-version marker. This store lives exactly as long as the watch.
+    let mut stateful = false;
+    for def in plan.operator_states().hidden_tables() {
+        worker.execute(&def.create_sql)?;
+        stateful = true;
+    }
+    let schema = worker.schema.read().clone();
+    let compiler = MaintenanceCompiler {
+        view_name,
+        schema: &schema,
+        connection: worker,
+    };
+    let program =
+        compiler.compile_plan(&plan, MaintenanceInput::TransactionDelta, Destination::Live)?;
+    Ok((base, program, stateful))
 }

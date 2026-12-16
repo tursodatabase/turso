@@ -154,6 +154,8 @@ impl TempDbContext {
 #[derive(Debug, Clone)]
 pub(crate) struct NamedSavepointFrame {
     pub(crate) name: String,
+    #[cfg(feature = "live-queries")]
+    pub(crate) live_offset: usize,
     pub(crate) starts_transaction: bool,
     pub(crate) deferred_fk_violations: isize,
     /// Snapshot of `conn.schema` taken at SAVEPOINT begin. Used by
@@ -608,6 +610,8 @@ pub struct Connection {
     #[cfg(any(test, injected_yields))]
     yield_instance_id_counter: AtomicU64,
 
+    #[cfg(feature = "live-queries")]
+    pub(crate) live: crate::live::Pending,
     /// Ordered row changes captured once per connection transaction, with
     /// consumer indexes for materialized-view maintenance.
     pub(crate) transaction_changes: crate::incremental::view::TransactionChanges,
@@ -874,6 +878,8 @@ impl Connection {
             failure_injector: RwLock::new(None),
             #[cfg(any(test, injected_yields))]
             yield_instance_id_counter: AtomicU64::new(1),
+            #[cfg(feature = "live-queries")]
+            live: Default::default(),
             transaction_changes: TransactionChanges::with_io(db.io.clone()),
             maintenance_program_cache:
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
@@ -5210,6 +5216,8 @@ impl Connection {
         };
         // ROLLBACK TO keeps the target savepoint itself on the stack;
         // only nested savepoints above it are discarded.
+        #[cfg(feature = "live-queries")]
+        self.live.rewind(frame.live_offset);
         savepoints.truncate(target_idx + 1);
         Some(info)
     }

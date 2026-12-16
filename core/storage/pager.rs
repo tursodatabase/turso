@@ -3567,6 +3567,13 @@ impl Pager {
                         _ => false,
                     };
 
+                    #[cfg(feature = "live-queries")]
+                    // WAL publication succeeded. Preserve commit order across local writers.
+                    if update_transaction_state {
+                        connection
+                            .live
+                            .publish(&connection.db.live, schema_did_change);
+                    }
                     wal.end_write_tx();
                     wal.end_read_tx();
 
@@ -3610,6 +3617,10 @@ impl Pager {
             TransactionState::Write { schema_did_change } => (true, schema_did_change),
             _ => (false, false),
         };
+        #[cfg(feature = "live-queries")]
+        if std::ptr::eq(self, connection.get_pager().as_ref()) {
+            connection.live.discard();
+        }
         tracing::trace!("rollback_tx(schema_did_change={})", schema_did_change);
         if is_write {
             self.clear_savepoints()
