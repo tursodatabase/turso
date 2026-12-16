@@ -7790,7 +7790,12 @@ impl SequenceDataType {
     /// The type as the statement that makes the sequence names it.
     fn ast_type(self) -> ast::Type {
         ast::Type {
-            name: self.name().to_string(),
+            name: match self {
+                Self::Smallint => "int2",
+                Self::Integer => "int4",
+                Self::Bigint => "int8",
+            }
+            .to_string(),
             size: None,
             array_dimensions: 0,
         }
