@@ -281,72 +281,27 @@ impl PostgreSQLTranslator {
         if !range_var.catalogname.is_empty() {
             return Err(ParseError::not_supported("a cross-database reference"));
         }
-        let is_information_schema_view = range_var.schemaname == "information_schema"
-            && is_information_schema_view(&range_var.relname);
-        let mapped_name = if is_information_schema_view {
-            format!("pg_information_schema_{}", range_var.relname)
+        let schema = &range_var.schemaname;
+        let name = &range_var.relname;
+        let namespace = if schema.is_empty() {
+            is_catalog_table_name(name).then(|| exact_name("main"))
         } else {
-            self.map_table_name(&range_var.relname)
+            Some(exact_name(schema_qualifier(schema)?))
         };
-        let name = exact_name(mapped_name);
-        let alias = range_var
-            .alias
-            .as_ref()
-            .filter(|a| !a.aliasname.is_empty())
-            .map(|a| exact_name(&a.aliasname));
-        let schema = if range_var.schemaname.is_empty() {
-            is_catalog_table_name(name.as_str()).then_some("main")
+        let name = if schema == "information_schema" && is_information_schema_view(name) {
+            exact_name(format!("pg_information_schema_{name}"))
         } else {
-            Some(schema_qualifier(&range_var.schemaname)?)
+            exact_name(name)
         };
-        let mut qn = match schema {
-            Some(schema) => ast::QualifiedName::fullname(exact_name(schema), name),
-            None => ast::QualifiedName::single(name),
-        };
-        qn.alias = alias;
-        Ok(qn)
-    }
-
-    /// Maps PostgreSQL system table names to their Turso equivalents.
-    /// pg_class, pg_namespace, and pg_attribute have virtual table implementations
-    /// and are passed through as-is. Other information_schema names are mapped
-    /// to SQLite equivalents.
-    fn map_table_name(&self, table_name: &str) -> String {
-        match table_name {
-            // These have virtual table implementations in pg_catalog.rs - pass through
-            "pg_class"
-            | "pg_namespace"
-            | "pg_attribute"
-            | "pg_roles"
-            | "pg_auth_members"
-            | "pg_am"
-            | "pg_database"
-            | "pg_proc"
-            | "pg_policy"
-            | "pg_trigger"
-            | "pg_index"
-            | "pg_constraint"
-            | "pg_statistic_ext"
-            | "pg_inherits"
-            | "pg_rewrite"
-            | "pg_foreign_table"
-            | "pg_partitioned_table"
-            | "pg_type"
-            | "pg_collation"
-            | "pg_attrdef"
-            | "pg_description"
-            | "pg_seclabels"
-            | "pg_publication"
-            | "pg_publication_namespace"
-            | "pg_publication_rel"
-            | "pg_get_tabledef"
-            | "pg_settings"
-            | "pg_extension"
-            | "pg_tables"
-            | "pg_indexes" => table_name.to_string(),
-            // Default: keep original name
-            _ => table_name.to_string(),
-        }
+        Ok(ast::QualifiedName {
+            namespace,
+            name,
+            alias: range_var
+                .alias
+                .as_ref()
+                .filter(|a| !a.aliasname.is_empty())
+                .map(|a| exact_name(&a.aliasname)),
+        })
     }
 
     /// Prepare a single executable statement, such as a stored definition.
@@ -2139,7 +2094,7 @@ impl PostgreSQLTranslator {
             .relation
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE INDEX missing table name"))?;
-        let tbl_name = exact_name(self.map_table_name(&relation.relname));
+        let tbl_name = exact_name(&relation.relname);
 
         if !idx.access_method.is_empty() && !idx.access_method.eq_ignore_ascii_case("btree") {
             let error =
