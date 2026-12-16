@@ -105,6 +105,7 @@ pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, A
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
+pub(crate) use binding::{finish_window_expression, implement_expression};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub use condition::translate_condition_expr;

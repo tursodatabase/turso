@@ -752,7 +752,7 @@ fn prepare_recursive_cte_plan(
         &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
-        false,
+        super::select::SelectSource::RecursiveTerm,
     )?;
 
     let input_table_id =
@@ -776,7 +776,7 @@ fn prepare_recursive_cte_plan(
         &body_scope.nested(),
         QueryDestination::placeholder_for_subquery(),
         connection,
-        false,
+        super::select::SelectSource::RecursiveTerm,
     );
     cte_definition.recursive_input.replace(None);
 

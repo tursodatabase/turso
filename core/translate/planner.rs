@@ -1174,6 +1174,8 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
         };
         let argument_scope = if reads_only_earlier_tables {
             BindScope {
+                table_argument: true,
+                clause: SubqueryOrigin::ExprWithoutFromClause,
                 aliases: &[],
                 hidden_tables: &hidden_tables,
                 ..*scope

@@ -841,39 +841,32 @@ pub fn plan_bound_update_subqueries<'e>(
     update_column_used_masks(table_references, non_from_clause_subqueries)
 }
 
-/// Binds the names and the subqueries of the rows of a VALUES clause. The
-/// subqueries go to `bound`, and are planned with the query.
+/// Each row of VALUES has the scope of a SELECT list. Bind all rows
+/// before selecting a common type for each column.
 #[allow(clippy::vec_box)]
-pub fn bind_subqueries_from_values(
+pub(crate) fn bind_subqueries_from_values(
     program: &mut ProgramBuilder,
-    bound: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     values: &mut [Vec<Box<ast::Expr>>],
     scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let query = QueryBindContext::default();
-    // Like SQLite, a row of VALUES is bound as the result columns of a
-    // SELECT. VALUES computes no aggregate of its own, so only an aggregate
-    // of an enclosing query can be in it.
-    let scope = BindScope {
-        clause: SubqueryOrigin::SelectList,
-        query: Some(&query),
-        allows_aggregates: true,
-        ..*scope
-    };
-    for expr in values.iter_mut().flatten() {
-        bind_names_and_subqueries(
-            expr,
-            Some(table_references),
-            &scope,
-            resolver,
-            program,
-            connection,
-        )?;
+    for row in values {
+        for expr in row {
+            bind_names_and_subqueries(
+                expr,
+                Some(table_references),
+                scope,
+                resolver,
+                program,
+                connection,
+            )?;
+        }
+        if let Some(typing) = resolver.statement {
+            typing.values_row()?;
+        }
     }
-    bound.extend(query.subqueries.into_inner());
     Ok(())
 }
 

@@ -99,6 +99,12 @@ pub struct BindScope<'a> {
     /// here. It fails when a statement translates the call.
     pub(crate) stored_schema: bool,
 
+    /// A value in the single-row fast path of INSERT VALUES.
+    pub(crate) insert_value: bool,
+    /// The argument was bound and typed in FROM. Its hidden-column
+    /// constraint is only used by the virtual table implementation.
+    pub(crate) table_argument: bool,
+
     // Outputs.
     /// The lists of the query that the clause belongs to. Binding the clause
     /// adds to them. It is `None` when there is no query: in a schema
@@ -136,6 +142,9 @@ pub(crate) struct QueryBindContext {
     /// The aggregates of the query, as SQLite's AggInfo. Binding an aggregate
     /// call that the query computes adds it here.
     pub(crate) aggregates: std::cell::RefCell<Vec<crate::translate::plan::Aggregate>>,
+    /// SELECT clauses can constrain each other's types. Keep their
+    /// syntax until the whole arm has been checked.
+    pub(crate) defer_implementation: bool,
     /// The windows and named windows of the query. Binding a window function
     /// call links it to its window here, as sqlite3WindowLink.
     #[allow(clippy::type_complexity)]
@@ -612,18 +621,87 @@ fn bind_names(
     resolver: &Resolver<'_>,
     planning: Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
 ) -> Result<()> {
-    let binding = NameBinding {
+    let mut binding = NameBinding {
         tables: referenced_tables,
         planning,
-        error: None,
-        inlined_call: false,
-        has_call_of_sql_function: false,
-        binds_sql_function_body: false,
+        ..Default::default()
     };
+    if let Some(typing) = resolver.statement.filter(|_| {
+        binding.planning.is_some() && scope.self_reference.is_none() && !scope.table_argument
+    }) {
+        typing.expression(
+            top_level_expr,
+            scope.clause,
+            scope.insert_value,
+            &mut |node| bind_operand(&mut binding, node, scope, resolver, typing),
+        )?;
+    }
+    if resolver.statement.is_some() && scope.query.is_some_and(|q| q.defer_implementation) {
+        return Ok(());
+    }
     bind_for_execution(binding, top_level_expr, scope, resolver)
 }
 
+/// Window keys use parameters constrained by the targets and LIMIT.
+pub(crate) fn finish_window_expression(
+    expr: &mut Expr,
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    if !contains_over_clause(expr) {
+        return Ok(());
+    }
+    let typing = resolver.statement.expect("deferred window");
+    let mut binding = NameBinding {
+        tables: Some(tables),
+        planning: Some((program, connection)),
+        ..Default::default()
+    };
+    typing.window_definitions(expr, &mut |node| {
+        bind_operand(&mut binding, node, scope, resolver, typing)
+    })
+}
+
+/// The expression already contains bound columns and planned subqueries.
+pub(crate) fn implement_expression(
+    expr: &mut Expr,
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let binding = NameBinding {
+        tables: Some(tables),
+        planning: Some((program, connection)),
+        ..Default::default()
+    };
+    bind_for_execution(binding, expr, scope, resolver)
+}
+
 fn bind_for_execution(
+    binding: NameBinding<'_, '_, '_>,
+    top_level_expr: &mut ast::Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    if let Some(typing) = resolver.statement {
+        if typing.has_execution_error() {
+            return Ok(());
+        }
+        let depth = typing.query_depth();
+        return typing
+            .lower_expression(top_level_expr)
+            .and_then(|()| bind_implementation(binding, top_level_expr, scope, resolver))
+            .or_else(|error| typing.execution_error(depth, error));
+    }
+    bind_implementation(binding, top_level_expr, scope, resolver)
+}
+
+fn bind_implementation(
     mut binding: NameBinding<'_, '_, '_>,
     top_level_expr: &mut ast::Expr,
     scope: &BindScope<'_>,
@@ -636,31 +714,24 @@ fn bind_for_execution(
     if let Some(error) = binding.error.take() {
         return Err(error);
     }
-    type_bound_expr(top_level_expr, binding.tables.as_deref(), resolver)?;
     if binding.has_call_of_sql_function {
         choose_sql_functions(&mut binding, top_level_expr, scope, resolver)?;
         crate::translate::catalog::check_inlined_depth(top_level_expr)?;
         if let Some(error) = binding.error.take() {
             return Err(error);
         }
-        type_bound_expr(top_level_expr, binding.tables.as_deref(), resolver)?;
     }
+    let context = BoundNames {
+        tables: binding.tables.as_deref(),
+        resolver,
+    };
+    let typing = resolver.catalog.dialect.typing();
+    typing.type_expr(top_level_expr, &context)?;
     read_literal_operands(top_level_expr, binding.tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)
 }
 
-fn type_bound_expr(
-    expr: &mut ast::Expr,
-    tables: Option<&TableReferences>,
-    resolver: &Resolver<'_>,
-) -> Result<()> {
-    let context = BoundNames { tables, resolver };
-    resolver.catalog.dialect.typing().type_expr(expr, &context)
-}
-
-/// [choose_sql_functions] for `expr`, a bound expression that the dialect has
-/// not typed yet. Does nothing when the binding met no call of an SQL
-/// function.
+/// Inline calls before the query stores a window or aggregate expression.
 fn inline_bound_calls(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
@@ -670,7 +741,6 @@ fn inline_bound_calls(
     if !binding.has_call_of_sql_function {
         return Ok(());
     }
-    type_bound_expr(expr, binding.tables.as_deref(), resolver)?;
     choose_sql_functions(binding, expr, scope, resolver)?;
     // The query keeps `expr` apart from the expression that holds it, so
     // bind_names does not check its depth.
@@ -678,9 +748,7 @@ fn inline_bound_calls(
 }
 
 /// Puts the body of an SQL function in place of each call of one in `expr`.
-/// The dialect chooses the function from the types of the arguments. A call
-/// inside an argument is done before the call that takes the argument, so
-/// each call has arguments with types.
+/// Inline the arguments first so each substitution uses their bound expressions.
 ///
 /// Returns the number of expressions that the bodies added to `expr`. The
 /// bodies that take the place of the calls in the arguments of a call count
@@ -863,6 +931,7 @@ pub(crate) fn column_dialect_type(
 
 /// The state of one [bind_names] call. The function calls in the expression
 /// bind their parts with nested walks, which share it.
+#[derive(Default)]
 struct NameBinding<'t, 'p, 'c> {
     tables: Option<&'t mut TableReferences>,
     planning: Option<(&'p mut ProgramBuilder, &'c Arc<crate::Connection>)>,
@@ -872,7 +941,7 @@ struct NameBinding<'t, 'p, 'c> {
     /// Whether a call of an SQL function in the expression was inlined.
     inlined_call: bool,
     /// Whether the expression has a call of an SQL function, which stays a
-    /// call until its arguments have types.
+    /// call until its arguments are bound.
     has_call_of_sql_function: bool,
     /// Whether the binding binds the body of an SQL function, before the
     /// arguments of the call take the place of its parameters.
@@ -883,9 +952,44 @@ struct NameBinding<'t, 'p, 'c> {
 enum SqlFunctionCall {
     /// It is not a call of an SQL function, or it is one that stays a call.
     No,
-    /// The types of the arguments choose the function, so the call stays
-    /// until the arguments are bound.
+    /// Bind the arguments before substituting them into the function body.
     ChosenLater,
+}
+
+/// The active dialect calls this at the operand it is typing. A subquery
+/// is planned in place, with the parameters known at that point.
+fn bind_operand(
+    binding: &mut NameBinding<'_, '_, '_>,
+    node: &mut Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    typing: &dyn crate::dialect::StatementTyping,
+) -> Result<()> {
+    if matches!(node, Expr::FunctionCall { .. }) {
+        bind_row_arguments(node, binding.tables.as_deref_mut(), scope, resolver)?;
+    }
+    if matches!(
+        node,
+        Expr::Id(_)
+            | Expr::Qualified(..)
+            | Expr::DoublyQualified(..)
+            | Expr::Subquery(_)
+            | Expr::Exists(_)
+            | Expr::InSelect { .. }
+            | Expr::InTable { .. }
+    ) {
+        bind_node(binding, node, scope, resolver)?;
+    }
+    if let Expr::Column { table, .. } | Expr::RowId { table, .. } = node {
+        typing.column(
+            *table,
+            &BoundNames {
+                tables: binding.tables.as_deref(),
+                resolver,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Binds the expression `expr` of `scope` as SQLite's sqlite3WalkExpr walks
@@ -914,8 +1018,7 @@ fn bind_expr(
             SqlFunctionCall::ChosenLater => {
                 binding.has_call_of_sql_function = true;
                 // The walk binds the arguments. choose_sql_functions puts the
-                // body of the function in place of the call once they have
-                // their types.
+                // body in place of the call after binding.
                 return Ok(WalkControl::Continue);
             }
             SqlFunctionCall::No => {}
@@ -995,9 +1098,7 @@ fn inline_call(
     }
     let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
     if clauses.within_group == 0 {
-        // PostgreSQL chooses the function of a call from the types of its
-        // arguments (ParseFuncOrColumn), so the call stays until they are
-        // bound and typed.
+        // Bind column references in the arguments before substituting them.
         return Ok(
             match resolver.catalog.find_sql_function(
                 name.as_str(),
@@ -1505,6 +1606,10 @@ fn bind_node(
         ..
     } = binding;
     match expr {
+        Expr::Resolved {
+            expr: _expr,
+            ty: _ty,
+        } => unreachable!("unlowered expression"),
         Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
             let Some((program, connection)) = planning.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");
@@ -2591,7 +2696,7 @@ fn bind_subquery(
         .nested(),
         query_destination,
         connection,
-        false,
+        crate::translate::select::SelectSource::Query,
     )?;
     let column_count = plan.select_result_columns().len();
     let query_type = if is_exists {

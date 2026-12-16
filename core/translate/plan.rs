@@ -3481,7 +3481,11 @@ pub(super) fn query_output_columns(
         // compound itself removes duplicates with the collation of
         // `compound_column_collation`, which looks at every SELECT.
         let result_type = query_column_type(plan, column_index, resolver);
-        let text_collation = expr_text_collation(result_expr, &context, context.catalog())?;
+        let text_collation = Some(expr_text_collation(
+            result_expr,
+            &context,
+            context.catalog(),
+        )?);
         let dimensions = result_type.array_dimensions();
         if dimensions > ast::MAX_ARRAY_DIMENSIONS {
             crate::bail_parse_error!(
@@ -3491,7 +3495,7 @@ pub(super) fn query_output_columns(
             );
         }
         column.set_array_dimensions(dimensions);
-        column.set_collation(Some(text_collation));
+        column.set_collation(text_collation);
         column.set_type_ordering(type_ordering(&result_type, resolver.schema()));
         column_types.try_push(result_type)?;
     }
@@ -4200,6 +4204,13 @@ pub(crate) fn query_dialect_column_types(
     plan: &Plan,
     resolver: &Resolver,
 ) -> Result<alloc::Vec<Option<ast::DialectType>>> {
+    let columns = naming_select(plan).0;
+    if columns.iter().all(|col| col.dialect_type.is_some()) {
+        return Ok(columns
+            .iter()
+            .map(|col| col.dialect_type)
+            .try_collect::<alloc::Vec<_>>()?);
+    }
     let arms: Vec<&SelectPlan> = match plan {
         Plan::Select(select) => vec![select],
         Plan::CompoundSelect {
