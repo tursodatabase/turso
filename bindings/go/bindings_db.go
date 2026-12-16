@@ -176,6 +176,7 @@ var (
 	c_turso_connection_get_autocommit        func(self TursoConnection) bool
 	c_turso_connection_set_busy_timeout_ms   func(self TursoConnection, timeout_ms int64)
 	c_turso_connection_last_insert_rowid     func(self TursoConnection) int64
+	c_turso_connection_interrupt             func(self TursoConnection)
 	c_turso_connection_prepare_single        func(self TursoConnection, sql string, statement **turso_statement_t, error_opt_out **byte) turso_status_code_t
 	c_turso_connection_prepare_first         func(self TursoConnection, sql string, statement **turso_statement_t, tail_idx *uintptr, error_opt_out **byte) turso_status_code_t
 	c_turso_connection_close                 func(self TursoConnection, error_opt_out **byte) turso_status_code_t
@@ -218,6 +219,7 @@ func registerTursoDb(handle uintptr) error {
 	purego.RegisterLibFunc(&c_turso_connection_get_autocommit, handle, "turso_connection_get_autocommit")
 	purego.RegisterLibFunc(&c_turso_connection_set_busy_timeout_ms, handle, "turso_connection_set_busy_timeout_ms")
 	purego.RegisterLibFunc(&c_turso_connection_last_insert_rowid, handle, "turso_connection_last_insert_rowid")
+	purego.RegisterLibFunc(&c_turso_connection_interrupt, handle, "turso_connection_interrupt")
 	purego.RegisterLibFunc(&c_turso_connection_prepare_single, handle, "turso_connection_prepare_single")
 	purego.RegisterLibFunc(&c_turso_connection_prepare_first, handle, "turso_connection_prepare_first")
 	purego.RegisterLibFunc(&c_turso_connection_close, handle, "turso_connection_close")
@@ -462,6 +464,12 @@ func turso_connection_set_busy_timeout_ms(self TursoConnection, timeoutMs int64)
 // turso_connection_last_insert_rowid returns last insert rowid.
 func turso_connection_last_insert_rowid(self TursoConnection) int64 {
 	return c_turso_connection_last_insert_rowid(self)
+}
+
+// turso_connection_interrupt interrupts the statement running on the connection.
+// It is safe to call from another goroutine while a statement is running.
+func turso_connection_interrupt(self TursoConnection) {
+	c_turso_connection_interrupt(self)
 }
 
 // turso_connection_prepare_single prepares a single statement in a connection.

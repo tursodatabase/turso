@@ -451,6 +451,10 @@ unsafe extern "C" {
     pub fn turso_connection_last_insert_rowid(self_: *const turso_connection_t) -> i64;
 }
 unsafe extern "C" {
+    #[doc = " Interrupt the statement running on the connection; its turso_statement_step/execute call then returns TURSO_INTERRUPT\n Does nothing if no statement is running\n Safe to call from another thread while a statement is running"]
+    pub fn turso_connection_interrupt(self_: *const turso_connection_t);
+}
+unsafe extern "C" {
     #[doc = " Register or replace a per-connection managed scalar function."]
     pub fn turso_connection_register_scalar_function(
         self_: *const turso_connection_t,

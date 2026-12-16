@@ -2,6 +2,7 @@ package turso
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -414,6 +415,17 @@ func TestColumnMetadata(t *testing.T) {
 	require.False(t, stepRow(t, stmt))
 }
 
+const longQuery = "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t) SELECT count(*) FROM t"
+
+func execError(t *testing.T, conn TursoConnection, sql string) error {
+	t.Helper()
+	stmt, err := turso_connection_prepare_single(conn, sql)
+	require.NoError(t, err)
+	defer turso_statement_deinit(stmt)
+	_, _, err = turso_statement_execute(stmt)
+	return err
+}
+
 func TestStatementStatus(t *testing.T) {
 	db, cleanup := openInMemory(t)
 	defer cleanup()
@@ -428,4 +440,21 @@ func TestStatementStatus(t *testing.T) {
 	require.Equal(t, int64(3), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, false))
 	require.Equal(t, int64(3), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, true))
 	require.Equal(t, int64(0), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, false))
+}
+
+func TestConnectionInterrupt(t *testing.T) {
+	db, cleanup := openInMemory(t)
+	defer cleanup()
+
+	result := make(chan error, 1)
+	go func() { result <- execError(t, db.conn, longQuery) }()
+	for {
+		turso_connection_interrupt(db.conn)
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, ErrTursoInterrupt)
+			return
+		case <-time.After(time.Millisecond):
+		}
+	}
 }

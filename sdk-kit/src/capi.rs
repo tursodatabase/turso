@@ -128,6 +128,14 @@ pub extern "C" fn turso_connection_set_busy_timeout_ms(
 
 #[no_mangle]
 #[signature(c)]
+pub extern "C" fn turso_connection_interrupt(connection: *const c::turso_connection_t) {
+    if let Ok(connection) = unsafe { TursoConnection::ref_from_capi(connection) } {
+        connection.interrupt();
+    }
+}
+
+#[no_mangle]
+#[signature(c)]
 pub extern "C" fn turso_connection_get_autocommit(
     connection: *const c::turso_connection_t,
 ) -> bool {
@@ -1798,6 +1806,9 @@ mod tests {
         }
     }
 
+    const LONG_QUERY: &CStr =
+        c"WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t) SELECT count(*) FROM t";
+
     struct MemoryConnection {
         db: *const c::turso_database_t,
         connection: *mut c::turso_connection_t,
@@ -1885,6 +1896,31 @@ mod tests {
             assert!(c::turso_statement_status(select, vm_step, false) > 0);
             assert_eq!(c::turso_statement_status(select, 9999, false), 0);
             turso_statement_deinit(select);
+        }
+    }
+
+    #[test]
+    fn interrupt_stops_a_statement_running_on_another_thread() {
+        unsafe {
+            let db = MemoryConnection::open();
+            let connection = db.connection as usize;
+            let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let interrupter = std::thread::spawn({
+                let finished = finished.clone();
+                move || {
+                    while !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                        c::turso_connection_interrupt(connection as *const c::turso_connection_t);
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            let status = db.execute(LONG_QUERY);
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            interrupter.join().unwrap();
+
+            assert_eq!(status, turso_status_code_t::TURSO_INTERRUPT);
+            assert_eq!(db.execute(c"SELECT 1"), turso_status_code_t::TURSO_DONE);
         }
     }
 }
