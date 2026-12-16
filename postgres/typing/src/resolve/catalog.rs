@@ -61,6 +61,8 @@ pub struct TypeRow {
     pub collation: u32,
     pub category: char,
     pub is_preferred: bool,
+    /// Whether the type input function skips NULL constants.
+    pub input_strict: bool,
     pub kind: TypeKind,
     /// `typelem` when the type subscripts as an array, 0 for any other type.
     pub array_element: i64,

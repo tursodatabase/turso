@@ -4,10 +4,11 @@
 use crate::{
     catalog::{Column, Relation},
     resolve::{self, catalog::*, ResolveError},
-    Catalog, Error, Unsupported,
+    Catalog, Coercion, Error, Unsupported,
 };
 use std::sync::Arc;
 use std::{cell::RefCell, collections::BTreeMap};
+use turso_ast::Quantifier;
 use turso_ast::{self as ast, DialectType, Expr, Literal, TypeId, TypeMod, TypingContext};
 
 mod calls;
@@ -105,7 +106,7 @@ pub enum Kind {
         set: bool,
     },
     Operator {
-        quantifier: Option<ast::Quantifier>,
+        quantifier: Option<Quantifier>,
         oid: u32,
         function: u32,
     },
@@ -160,6 +161,19 @@ pub struct Node {
     explicit: bool,
     collation_conflict: bool,
     arity: usize,
+}
+impl TypedExpr {
+    fn attach(&self, expr: &mut Expr) {
+        if let Expr::Resolved { ty, .. } = expr {
+            // Target-list conversion of an unknown literal.
+            *ty = self.ty;
+        } else {
+            *expr = Expr::Resolved {
+                expr: Box::new(std::mem::take(expr)),
+                ty: self.ty,
+            };
+        }
+    }
 }
 
 impl Analysis {
@@ -230,6 +244,14 @@ impl TypedExpr {
     }
     fn oid(&self) -> i64 {
         i64::from(self.ty.id.0)
+    }
+    // nodeFuncs.c exprTypmod. A common modifier survives only when all
+    // converted alternatives have the same type and modifier.
+    fn common_modifier(values: &[Self]) -> TypeMod {
+        match values.first() {
+            Some(first) if values.iter().all(|e| e.ty == first.ty) => first.ty.modifier,
+            _ => TypeMod::NONE,
+        }
     }
     fn with_modifier(mut self, modifier: i32) -> Self {
         self.ty.modifier = TypeMod(modifier);
@@ -342,10 +364,24 @@ impl<'a> Typer<'a> {
         Ok(input)
     }
 
+    fn construct(&self, name: &'static str, oid: i64, args: Vec<TypedExpr>) -> Result<TypedExpr> {
+        let modifier = match name {
+            "case" | "coalesce" | "minmax" | "values" | "set operation" | "join" => {
+                TypedExpr::common_modifier(&args)
+            }
+            _ => TypeMod::NONE,
+        };
+        Ok(self
+            .node(Kind::Construct(name), oid, args)?
+            .with_modifier(modifier.0))
+    }
     fn type_row(&self, id: i64) -> Result<TypeRow> {
         self.catalog
             .pg_type(id)
             .ok_or_else(|| Unsupported::TypeName.into())
+    }
+    fn base(&self, id: i64) -> Result<i64> {
+        Ok(get_base_type(self.catalog, id)?)
     }
     fn array_type(&self, elem: i64) -> Result<i64> {
         let oid = self.type_row(elem)?.array_type;

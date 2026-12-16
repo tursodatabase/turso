@@ -34,6 +34,12 @@ impl Catalog for Builtins {
             .find(|t| t.typisdefined && t.typname == name && i64::from(t.typnamespace) == namespace)
             .map(|t| t.oid)
     }
+    fn collation(&self, ns: Option<i64>, name: &str) -> Option<u32> {
+        turso_pg_catalog::PG_COLLATION
+            .iter()
+            .find(|c| c.collname == name && ns.is_none_or(|n| n == i64::from(c.collnamespace)))
+            .map(|c| c.oid)
+    }
     fn returns_set(&self, function: u32) -> bool {
         PgProc::by_oid(function).is_some_and(|p| p.proretset)
     }
@@ -235,6 +241,7 @@ impl ResolverCatalog for Builtins {
             collation: ty.typcollation,
             category: ty.typcategory,
             is_preferred: ty.typispreferred,
+            input_strict: PgProc::by_oid(ty.typinput)?.proisstrict,
             kind: match ty.typtype {
                 'c' => TypeKind::Composite,
                 'd' => TypeKind::Domain,

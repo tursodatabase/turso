@@ -326,6 +326,51 @@ fn an_argument_that_the_typer_cannot_type_leaves_the_call_unjudged() {
 }
 
 #[test]
+fn an_input_function_receives_the_resolved_type_and_only_constant_text() {
+    use turso_pg_typing::{analyze_expr, Inputs};
+    let seen = std::cell::RefCell::new(Vec::new());
+    let read = |oid, raw: &str| {
+        seen.borrow_mut().push((oid, raw.to_owned()));
+        Ok(())
+    };
+    let analyze = |expr| {
+        analyze_expr(
+            &expr,
+            &Builtins,
+            Inputs {
+                read_literal: Some(&read),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(analyze(string("1")).ty.id.0, 705);
+    assert_eq!(analyze(cast(string("can''t"), "text")).ty.id.0, 25);
+    assert_eq!(analyze(cast(cast(string("9"), "text"), "int4")).ty.id.0, 23);
+    assert_eq!(
+        analyze(cast(ast::Expr::Literal(ast::Literal::Null), "uuid"))
+            .ty
+            .id
+            .0,
+        2950
+    );
+    assert_eq!(
+        seen.into_inner(),
+        [(25, "can't".to_owned()), (25, "9".to_owned())]
+    );
+}
+
+#[test]
+fn a_catalog_type_needs_no_runtime_input_function() {
+    use turso_pg_typing::{analyze_expr, Inputs};
+    for (name, oid) in [("point", 600), ("money", 790)] {
+        let tree =
+            analyze_expr(&cast(string("unread"), name), &Builtins, Inputs::default()).unwrap();
+        assert_eq!(tree.ty.id.0, oid);
+    }
+}
+
+#[test]
 fn unknown_inputs_have_text_as_their_common_type() {
     let unknown = ty(705);
     assert_eq!(

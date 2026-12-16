@@ -3,7 +3,7 @@
 
 pub(crate) mod candidates;
 pub mod catalog;
-mod coerce;
+pub(crate) mod coerce;
 pub(crate) mod error;
 pub(crate) mod function;
 pub(crate) mod generic;
@@ -29,6 +29,7 @@ pub enum ArgType {
 /// What PostgreSQL does to an argument to make it the type of its parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgCoercion {
+    Array,
     None,
     Relabel,
     /// Calls the cast function with this oid.

@@ -10,6 +10,7 @@ pub trait Catalog: resolve::Catalog {
     fn namespace(&self, name: &str) -> Option<i64>;
     fn database(&self) -> Option<&str>;
     fn qualified_type(&self, namespace: i64, name: &str) -> Option<u32>;
+    fn collation(&self, ns: Option<i64>, name: &str) -> Option<u32>;
     fn returns_set(&self, function: u32) -> bool;
 
     /// The oid of the type that the written type name `name` stands for.
