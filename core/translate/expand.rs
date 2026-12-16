@@ -77,6 +77,7 @@ pub(super) fn expand_select(
     columns: Vec<ResultColumn>,
     from: Option<FromClause>,
     scope: &BindScope,
+    query: &QueryBindContext,
     table_references: &mut TableReferences,
     where_predicates: &mut Vec<WhereTerm>,
     vtab_predicates: &mut Vec<Expr>,
@@ -96,6 +97,7 @@ pub(super) fn expand_select(
     }
 
     let from_scope = BindScope {
+        from_query: Some(query),
         ctes: scope.ctes,
         nested_from_clause: true,
         ..scope.parent.copied().unwrap_or_else(|| scope.root())
@@ -1660,6 +1662,27 @@ fn parse_table(
         if let Some(definition) = definition {
             bind_materialized_view(definition, id, &table, resolver, program, connection)?;
         }
+        // The projected columns of a table function can depend on its
+        // operands. Bind them while only earlier FROM items are visible.
+        let mut operands;
+        let args = if let Some(typing) = resolver
+            .statement
+            .filter(|_| !args.is_empty() && matches!(table.as_ref(), Table::Virtual(_)))
+        {
+            operands = args.to_vec();
+            super::expr::bind_table_operands(
+                &mut operands,
+                table_references,
+                from_scope,
+                resolver,
+                program,
+                connection,
+                |args, bind| typing.table_function(id, &table, args, bind),
+            )?;
+            operands.as_slice()
+        } else {
+            args
+        };
         return add_schema_table(
             table_references,
             resolver,
@@ -2677,6 +2700,41 @@ pub(super) fn expand_result_columns(
         match column {
             ResultColumn::Star => {
                 expand_star(table_references, &mut expanded, long_names, resolver)?
+            }
+            ResultColumn::TableStar(name)
+                if resolver.statement.is_some()
+                    && !table_references
+                        .joined_tables()
+                        .iter()
+                        .any(|t| t.identifier == name.as_str()) =>
+            {
+                let outer = table_references
+                    .outer_query_refs()
+                    .iter()
+                    .find(|t| t.identifier == name.as_str());
+                let Some(outer) = outer else {
+                    crate::bail_parse_error!("no such table: {}", name.as_str());
+                };
+                let id = outer.internal_id;
+                let columns = outer
+                    .table
+                    .columns()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, c.name.clone(), c.is_rowid_alias()))
+                    .collect::<Vec<_>>();
+                for (column, label, is_rowid_alias) in columns {
+                    table_references.mark_column_used(id, column);
+                    expanded.push(ResultColumn::Expr(
+                        Box::new(Expr::Column {
+                            database: None,
+                            table: id,
+                            column,
+                            is_rowid_alias,
+                        }),
+                        Some(As::As(ast::Name::exact(label))),
+                    ));
+                }
             }
             ResultColumn::TableStar(name) => expand_table_star(
                 resolver.schema().ident_rules(),

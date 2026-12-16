@@ -341,18 +341,21 @@ fn prepare_update_plan(
     let mut from_tables = TableReferences::new_empty();
     let mut where_clause = vec![];
     let mut vtab_predicates = vec![];
+    let query = QueryBindContext::default();
     parse_from(
         body.from.take(),
         resolver,
         program,
-        scope,
+        &BindScope {
+            from_query: Some(&query),
+            ..*scope
+        },
         &mut where_clause,
         &mut vtab_predicates,
         &mut from_tables,
         connection,
     )?;
     plan_from_clause_subqueries(program, &mut from_tables, resolver)?;
-    let query = QueryBindContext::default();
     let where_scope = BindScope {
         clause: SubqueryOrigin::DmlWhere,
         query: Some(&query),

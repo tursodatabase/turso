@@ -111,6 +111,9 @@ pub struct BindScope<'a> {
     /// expression, which cannot have a subquery, and in the scope of a
     /// statement before it binds one of its clauses.
     pub(crate) query: Option<&'a QueryBindContext>,
+    /// A derived table sees the enclosing scope, but subqueries in a
+    /// table function's arguments belong to the query that owns FROM.
+    pub(crate) from_query: Option<&'a QueryBindContext>,
     /// The cell that holds the error of a misused aggregate call in the
     /// clause, in place of [QueryBindContext::codegen_error]. ORDER BY has
     /// its own, as SQLite drops the error of a term that it does not code.
@@ -159,16 +162,6 @@ pub(crate) struct QueryBindContext {
     /// reported only when the query is coded. Only a SELECT moves the error
     /// into its plan. Another context drops it.
     pub(crate) codegen_error: std::cell::RefCell<Option<LimboError>>,
-}
-
-impl QueryBindContext {
-    /// The context of a SELECT whose WINDOW clause has `named_windows`.
-    pub(crate) fn select(named_windows: Vec<crate::translate::plan::NamedWindowDef>) -> Self {
-        QueryBindContext {
-            windows: std::cell::RefCell::new((Vec::new(), named_windows)),
-            ..QueryBindContext::default()
-        }
-    }
 }
 
 /// How SQLite's sqlite3NotPureFunc names `kind`, the place of a call that
@@ -604,6 +597,16 @@ fn bind_self_reference_of(
         qualified |= matches!(e, Expr::Qualified(..) | Expr::DoublyQualified(..));
         Ok(WalkControl::Continue)
     })?;
+    if resolver.statement.is_some() {
+        let mut binding = NameBinding {
+            tables: Some(&mut tables),
+            ..Default::default()
+        };
+        walk_expr_mut(expr, &mut |node| {
+            bind_node(&mut binding, node, &scope, resolver)
+        })?;
+        return Ok(());
+    }
     bind_names(expr, Some(&mut tables), &scope, resolver, None)?;
     if let Some(place) = place.filter(|_| qualified) {
         crate::bail_parse_error!("the \".\" operator prohibited in {place}")
@@ -984,6 +987,20 @@ fn bind_operand(
     resolver: &Resolver<'_>,
     typing: &dyn crate::dialect::StatementTyping,
 ) -> Result<()> {
+    if let Expr::FunctionCall {
+        name,
+        args,
+        schema_expr,
+        ..
+    } = node
+    {
+        if schema_expr.field_notation && matches!(*args[0], Expr::Id(_)) {
+            bind_id(&mut args[0], binding, scope, resolver, Some(name))?;
+            if matches!(*args[0], Expr::Qualified(..)) {
+                *node = std::mem::take(&mut args[0]);
+            }
+        }
+    }
     if matches!(node, Expr::FunctionCall { .. }) {
         bind_row_arguments(node, binding.tables.as_deref_mut(), scope, resolver)?;
     }
@@ -1036,6 +1053,33 @@ fn bind_operand(
         )?;
     }
     Ok(())
+}
+
+pub(crate) fn bind_table_operands<T>(
+    args: &mut [Box<Expr>],
+    tables: &mut TableReferences,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+    resolve: impl FnOnce(&mut [Box<Expr>], &mut crate::dialect::BindOperand<'_>) -> Result<T>,
+) -> Result<T> {
+    let mut binding = NameBinding {
+        tables: Some(tables),
+        planning: Some((program, connection)),
+        ..Default::default()
+    };
+    let arguments = BindScope {
+        query: scope.from_query,
+        parent: Some(scope),
+        hidden_tables: scope.hidden_tables,
+        clause: SubqueryOrigin::ExprWithoutFromClause,
+        ..scope.root()
+    };
+    let typing = resolver.statement.unwrap();
+    resolve(args, &mut |node| {
+        bind_operand(&mut binding, node, &arguments, resolver, typing)
+    })
 }
 
 /// Binds the expression `expr` of `scope` as SQLite's sqlite3WalkExpr walks
@@ -1672,7 +1716,7 @@ fn bind_node(
             )?;
         }
         Expr::Id(_) => {
-            return bind_id(expr, binding, scope, resolver);
+            return bind_id(expr, binding, scope, resolver, None);
         }
         Expr::Qualified(..) => {
             return bind_qualified(expr, referenced_tables, excluded, scope, resolver);
@@ -1717,6 +1761,7 @@ fn bind_id(
     binding: &mut NameBinding<'_, '_, '_>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
+    field: Option<&ast::Name>,
 ) -> Result<WalkControl> {
     let excluded = scope.hidden_tables;
     let NameBinding {
@@ -1886,6 +1931,36 @@ fn bind_id(
         return Ok(WalkControl::Continue);
     }
 
+    if field.is_some() || resolver.statement.is_some() {
+        let source = referenced_tables
+            .joined_tables()
+            .iter()
+            .find(|t| {
+                !excluded.contains(&t.internal_id) && alias_or_stored_name(t) == normalized_id
+            })
+            .map(|t| t.internal_id)
+            .or_else(|| {
+                referenced_tables
+                    .outer_query_refs()
+                    .iter()
+                    .find(|t| t.identifier == normalized_id)
+                    .map(|t| t.internal_id)
+            });
+        if let Some(table) = source {
+            // Only a name that did not match a column can denote a table row.
+            if let Some(field) = field {
+                *expr = Expr::Qualified(id.clone(), field.clone());
+                return Ok(WalkControl::Continue);
+            }
+            *expr = Expr::Column {
+                database: None,
+                table,
+                column: usize::MAX,
+                is_rowid_alias: false,
+            };
+            return Ok(WalkControl::SkipChildren);
+        }
+    }
     // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
     // when DQS is enabled for DML statements. SQLite always does it in a
     // stored schema expression, and in a new one when DQS is enabled for

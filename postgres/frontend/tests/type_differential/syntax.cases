@@ -87,3 +87,15 @@ SELECT ((SELECT ROW(1,2))).f1
 SELECT key, value FROM json_each('{"a":1}')
 SELECT * FROM jsonb_each_text('{}') WITH ORDINALITY
 SELECT v FROM json_each('{}') AS j(k,v)
+SELECT x FROM ty TABLESAMPLE SYSTEM((SELECT 1))
+SELECT x FROM ty TABLESAMPLE SYSTEM((SELECT current_timestamp))
+SELECT x FROM ty TABLESAMPLE BERNOULLI(1) REPEATABLE ((SELECT $1::int))
+SELECT * FROM generate_series((SELECT 1), 2)
+SELECT t.x, g FROM ty t, generate_series(1, (SELECT t.x)) AS g
+UPDATE ty SET x = g FROM generate_series((SELECT 1),2) AS g RETURNING x
+SELECT x FROM ty, ty s TABLESAMPLE SYSTEM((SELECT ty.x))
+SELECT (SELECT count(*) FROM generate_series(1, (SELECT t.x))) FROM ty t
+SELECT 1 FROM generate_series($1::int,(SELECT $1::bigint))
+SELECT 1 FROM generate_series($1::int,(SELECT $1::bigint),1)
+SELECT 1 FROM generate_series(1,$1::int+(SELECT $1::bigint))
+SELECT 1 FROM generate_series(1,(SELECT $1::bigint) + $1::int)
