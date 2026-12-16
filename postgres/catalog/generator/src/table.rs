@@ -124,7 +124,7 @@ impl<'a> Table<'a> {
                 "a unique index is on oid alone, and oid is not the first column".to_string(),
             ));
         }
-        let sql = TableSql::of_catalog(catalog, &fields).map_err(in_catalog)?;
+        let sql = TableSql::of_catalog(catalog, &fields, oid_is_key).map_err(in_catalog)?;
 
         let left_out = ROWS_LEFT_OUT
             .iter()

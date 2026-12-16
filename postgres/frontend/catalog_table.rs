@@ -286,15 +286,6 @@ impl Catalog {
         self.table.columns().len()
     }
 
-    /// The position of the column `oid`, when it alone is the key of the
-    /// catalog: a row is then an object, and its oid identifies it.
-    pub(crate) fn oid_column(&self) -> Option<usize> {
-        match self.key() {
-            [column] if self.columns()[*column] == "oid" => Some(*column),
-            _ => None,
-        }
-    }
-
     /// The positions of the key columns.
     fn key(&self) -> &'static [usize] {
         self.rows.key_columns()
@@ -1087,8 +1078,6 @@ mod tests {
         // pg_collation is not on the list, but its stored table would have
         // this SQL.
         let collation = Catalog::of::<PgCollation>();
-        assert_eq!(collation.oid_column(), Some(0));
-        assert_eq!(description.oid_column(), None);
         assert!(collation.table.get_rowid_alias_column().is_none());
         assert!(
             collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid int4 PRIMARY KEY,")

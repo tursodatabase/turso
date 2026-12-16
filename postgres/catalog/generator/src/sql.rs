@@ -17,15 +17,15 @@ pub(crate) struct TableSql {
 }
 
 impl TableSql {
-    /// The SQL of `catalog`, whose columns are `fields`.
-    pub(crate) fn of_catalog(catalog: &Catalog, fields: &[Field]) -> Result<Self, String> {
-        // The column `oid` of a catalog with a unique index on `oid` alone
-        // is the PRIMARY KEY of the table. Its type can be the rowid of a
-        // table, so the oid of a row is its rowid.
-        let oid_is_key = catalog
-            .indexes
-            .iter()
-            .any(|index| is_oid_key(index.unique, &index.columns));
+    /// The SQL of `catalog`, whose columns are `fields`. `oid_is_key` says
+    /// that a unique index is on `oid` alone: `oid` is then the PRIMARY KEY
+    /// of the table. Its type can be the rowid of a table, so the oid of a
+    /// row is its rowid.
+    pub(crate) fn of_catalog(
+        catalog: &Catalog,
+        fields: &[Field],
+        oid_is_key: bool,
+    ) -> Result<Self, String> {
         let mut columns = Vec::with_capacity(fields.len());
         for field in fields {
             let column_type = column_type(field.bki_type).ok_or_else(|| {
@@ -53,7 +53,7 @@ impl TableSql {
         let mut index_sql = Vec::with_capacity(catalog.indexes.len());
         for index in &catalog.indexes {
             // The PRIMARY KEY is the index on `oid`.
-            if is_oid_key(index.unique, &index.columns) {
+            if oid_is_key && index.unique && index.columns == ["oid"] {
                 continue;
             }
             for column in &index.columns {
@@ -77,11 +77,6 @@ impl TableSql {
             index_sql,
         })
     }
-}
-
-/// Whether an index is the unique index on `oid` alone.
-fn is_oid_key(unique: bool, columns: &[impl AsRef<str>]) -> bool {
-    unique && matches!(columns, [column] if column.as_ref() == "oid")
 }
 
 /// The column type of a bki type: a type of PostgreSQL that the frontend
@@ -154,7 +149,11 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
     fn table_sql(bki: &str) -> Result<TableSql, String> {
         let catalogs = parse(bki).unwrap();
         let fields = Field::of_catalog(&catalogs[0]).unwrap();
-        TableSql::of_catalog(&catalogs[0], &fields)
+        TableSql::of_catalog(
+            &catalogs[0],
+            &fields,
+            catalogs[0].has_unique_index_on("oid"),
+        )
     }
 
     /// The unique index on `oid` is the PRIMARY KEY, and has no statement.
