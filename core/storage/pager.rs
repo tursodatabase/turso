@@ -1306,6 +1306,11 @@ enum CommitState {
     ScanAndIssueReads { db_size: u32 },
     /// Wait for all batched reads of evicted pages to complete.
     WaitBatchedReads { db_size: u32 },
+    /// Recompute the checksums that spills made stale when they wrote over
+    /// frames of this transaction, because the commit frames continue the
+    /// chain. This runs after the last step that can insert a page into the
+    /// cache, since an insert can spill and make checksums stale again.
+    RewriteStaleChecksums { db_size: u32 },
     /// Collect pages (now all available) and prepare WAL frames.
     PrepareFrames { db_size: u32 },
     /// All frames prepared, writes are in flight
@@ -1410,12 +1415,18 @@ struct CommitInfo {
     /// The built `group`, cached so re-entries wait on the same completion.
     completion_group: Option<Completion>,
     /// The fsync in flight, if `WaitSync` has submitted one.
-    pending_sync: Option<Completion>,
+    pending_sync: Option<PendingSync>,
     state: CommitState,
     collected_pages: Vec<PageRef>,
     page_sources: Vec<PageSource>,
     page_source_cursor: usize,
     prepared_frames: Vec<PreparedFrames>,
+}
+
+/// A WAL fsync of a commit, with the `data_sync_retry` setting of that commit.
+struct PendingSync {
+    completion: Completion,
+    data_sync_retry: bool,
 }
 
 /// Represents a dirty page that will be committed to the log.
@@ -1430,7 +1441,18 @@ impl CommitInfo {
     fn reset(&mut self) {
         self.group = None;
         self.completion_group = None;
-        self.pending_sync = None;
+        // A commit fsync that fails after it was submitted can end the
+        // statement before the commit steps again. The statement reset waits
+        // for the fsync before it rolls back, so the reset of the commit state
+        // is the first code that checks `data_sync_retry` for the failure.
+        if let Some(pending) = self.pending_sync.take() {
+            if let Some(err) = pending.completion.get_error() {
+                assert_sync_error_may_retry(
+                    pending.data_sync_retry,
+                    &LimboError::CompletionError(err),
+                );
+            }
+        }
         self.state = CommitState::PrepareWal;
         self.collected_pages.clear();
         self.page_sources.clear();
@@ -1776,8 +1798,8 @@ pub struct Pager {
     /// `cache_insert` has not yet succeeded because the cache was full and we
     /// yielded waiting for a spill to complete. The next call to
     /// `read_page_nonblock(idx)` reuses the stored `(page, disk_read)` pair
-    /// instead of issuing a duplicate disk read. Each read from disk adds and
-    /// removes an entry, so the map hashes with FxHash, not SipHash.
+    /// instead of issuing a duplicate disk read. Only a read that yields for a
+    /// spill adds an entry, so the map of most pagers never allocates.
     pending_reads: RwLock<rustc_hash::FxHashMap<i64, PendingRead>>,
     /// True while `pending_reads` may hold an entry. Set before an entry is
     /// added and cleared after the last one is removed, both under the write
@@ -1787,7 +1809,7 @@ pub struct Pager {
     #[cfg(any(test, feature = "test_helper"))]
     spill_yield: SpillYieldHook,
     /// Dirty pages as a bitmap, naturally sorted by page number.
-    dirty_pages: Arc<RwLock<RoaringBitmap>>,
+    dirty_pages: RwLock<RoaringBitmap>,
     /// Counts every `add_dirty` call, monotonically: the dirty-page set
     /// itself cannot tell whether a page was dirtied in a time window,
     /// because spills shrink it.
@@ -2045,7 +2067,7 @@ impl Pager {
             has_pending_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
-            dirty_pages: Arc::new(RwLock::new(RoaringBitmap::new())),
+            dirty_pages: RwLock::new(RoaringBitmap::new()),
             pages_dirtied_count: AtomicU64::new(0),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
@@ -2275,7 +2297,7 @@ impl Pager {
                     .fetch_add(page_size as u64 + 4, Ordering::SeqCst);
             })
         };
-        let c = Completion::new_write(write_complete);
+        let c = Completion::new_write_boxed(write_complete);
 
         let subjournal = self.subjournal.read();
         let subjournal = subjournal.as_ref().unwrap();
@@ -3774,6 +3796,7 @@ impl Pager {
         } else {
             None
         };
+        let is_pending = pending.is_some();
         let (page, c_disk) = if let Some(pending) = pending {
             // Re-entry: previous call yielded on spill before completing
             // `cache_insert`. Reuse the same PageRef and in-flight disk read
@@ -3811,25 +3834,30 @@ impl Pager {
 
             tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
             let (page, c) = self.read_page_no_cache(page_idx, None, false, group)?;
-            self.insert_pending_read(
-                page_idx,
-                PendingRead {
-                    page: page.clone(),
-                    disk_read: Some(c.clone()),
-                },
-            );
             (page, Some(c))
         };
 
         match self.cache_insert(page_idx as usize, page.clone())? {
             IOResult::Done(()) => {
-                self.remove_pending_read(page_idx);
+                if is_pending {
+                    self.remove_pending_read(page_idx);
+                }
                 Ok(IOResult::Done((page, c_disk)))
             }
             IOResult::IO(IOCompletions(spill_c)) => {
-                // Leave the pending entry in place; the next call to
-                // `read_page_nonblock(page_idx)` will recover it and retry
+                // Only a re-entry needs the pending entry, so a read whose
+                // `cache_insert` is done at once makes none. The next call to
+                // `read_page_nonblock(page_idx)` recovers the entry and retries
                 // `cache_insert` without re-issuing the disk read.
+                if !is_pending {
+                    self.insert_pending_read(
+                        page_idx,
+                        PendingRead {
+                            page,
+                            disk_read: c_disk,
+                        },
+                    );
+                }
                 io_yield_one!(spill_c);
             }
         }
@@ -4289,7 +4317,7 @@ impl Pager {
         !state.collected_pages.is_empty() && (at_capacity || at_end)
     }
 
-    /// Writes accumulated pages to WAL as a single vectored append.
+    /// Writes accumulated pages to the WAL before the commit.
     #[inline]
     fn flush_page_batch(
         &self,
@@ -4302,13 +4330,15 @@ impl Pager {
         for page in &pages {
             page.set_write_pending();
         }
-        match wal.append_frames_vectored(pages, page_sz) {
+        match wal.write_frames_before_commit(pages, page_sz) {
             Ok(completion) => {
                 state.completions.push(completion);
                 Ok(())
             }
             Err(e) => {
-                self.io.cancel(&state.completions)?;
+                // Wait for the earlier batches instead of aborting them: an
+                // abort does not stop a write that started, and each batch
+                // is a group whose children may still run.
                 self.io.drain_completions(&state.completions)?;
                 Err(e)
             }
@@ -4367,8 +4397,8 @@ impl Pager {
                                         continue;
                                     }
                                     None => {
-                                        // WAL already initialized — append directly.
-                                        return self.spill_append_frames_to_wal(pages);
+                                        // WAL already initialized — write directly.
+                                        return self.spill_write_frames_to_wal(pages);
                                     }
                                 }
                             } else {
@@ -4407,8 +4437,8 @@ impl Pager {
                     if !completion.succeeded() {
                         io_yield_one!(completion);
                     }
-                    // WAL is now initialized; append the spill frames.
-                    return self.spill_append_frames_to_wal(pages);
+                    // WAL is now initialized; write the spill frames.
+                    return self.spill_write_frames_to_wal(pages);
                 }
                 SpillState::WritingToWal { pages, completions } => {
                     for c in &completions {
@@ -4473,16 +4503,16 @@ impl Pager {
         }
     }
 
-    /// Append the prepared spill `pages` as WAL frames. Returns `Done` if
-    /// the write completed synchronously, otherwise transitions to
+    /// Write the prepared spill `pages` to the WAL as frames. Returns `Done`
+    /// if the write completed synchronously, otherwise transitions to
     /// `SpillState::WritingToWal` and yields the write completion. The WAL
     /// must already be initialized (callers route through `PreparingWal*`
     /// first).
-    fn spill_append_frames_to_wal(&self, pages: Vec<PinGuard>) -> IOResultOr<()> {
+    fn spill_write_frames_to_wal(&self, pages: Vec<PinGuard>) -> IOResultOr<()> {
         let wal = self
             .wal
             .as_ref()
-            .expect("spill_append_frames_to_wal requires a WAL");
+            .expect("spill_write_frames_to_wal requires a WAL");
         let page_sz = self.get_page_size().unwrap_or_default();
         let wal_pages: Vec<PageRef> = pages
             .iter()
@@ -4494,7 +4524,7 @@ impl Pager {
                 Ok(p.to_page())
             })
             .collect::<Result<Vec<_>>>()?;
-        let c = wal.append_frames_vectored(wal_pages, page_sz)?;
+        let c = wal.write_frames_before_commit(wal_pages, page_sz)?;
 
         if c.succeeded() {
             // Synchronous completion, WAL tags already set by callback.
@@ -4661,6 +4691,19 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     #[aristo::intent("A commit frame must reach stable storage via fsync before the transaction is reported as durable\n", id = "aristos:wal_commit_requires_fsync", verify = "full", parent = "wal_protocol_correctness")]
+    #[aristo::intent(
+        "With data_sync_retry off, a failed WAL fsync of a commit panics before the \
+         commit reports success. The check runs where Wal::sync returns the error, \
+         where WaitSync reads the finished completion, and in CommitInfo::reset when \
+         the rollback runs after the commit yielded. A failed fsync can make the \
+         kernel drop dirty WAL pages, so a later fsync that succeeds does not make the \
+         earlier frames durable. An aborted completion comes from IO::cancel, not \
+         from the kernel, so it is not a failure. The WAL header fsync, the \
+         checkpoint fsyncs and wal_insert_end do not follow this rule yet.",
+        verify = "neural",
+        id = "wal_commit_fsync_failure_is_fatal",
+        parent = "wal_protocol_correctness"
+    )]
     fn commit_wal_inner(
         &self,
         allowed_auto_actions: WalAutoActions,
@@ -4748,7 +4791,7 @@ impl Pager {
                         commit_info.state = CommitState::WaitBatchedReads { db_size };
                         continue;
                     }
-                    commit_info.state = CommitState::PrepareFrames { db_size };
+                    commit_info.state = CommitState::RewriteStaleChecksums { db_size };
                 }
                 CommitState::WaitBatchedReads { db_size } => {
                     let reads = self.commit_completion();
@@ -4764,7 +4807,11 @@ impl Pager {
                     }
                     // All reads complete and successful, proceed to frame preparation
                     commit_info.completion_group = None;
-                    commit_info.state = CommitState::PrepareFrames { db_size };
+                    commit_info.state = CommitState::RewriteStaleChecksums { db_size };
+                }
+                CommitState::RewriteStaleChecksums { db_size } => {
+                    return_if_io!(wal.rewrite_stale_checksums());
+                    self.commit_info.write().state = CommitState::PrepareFrames { db_size };
                 }
                 CommitState::PrepareFrames { db_size } => {
                     let page_sz = self.get_page_size_unchecked();
@@ -4870,14 +4917,26 @@ impl Pager {
                     // A pending fsync means a previous entry into this state
                     // already submitted it; wait on it instead of submitting
                     // a second one.
-                    let pending = self.commit_info.read().pending_sync.clone();
+                    let pending = self
+                        .commit_info
+                        .read()
+                        .pending_sync
+                        .as_ref()
+                        .map(|pending| pending.completion.clone());
                     let need_fsync =
                         !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
                     let sync_c = match pending {
                         Some(c) => Some(c),
                         None if sync_mode == SyncMode::Full && need_fsync => {
-                            let sync_c = wal.sync(self.get_sync_type())?;
-                            self.commit_info.write().pending_sync = Some(sync_c.clone());
+                            // UnixIO, WindowsIO and GenericIO return a failed fsync
+                            // here instead of failing the completion.
+                            let sync_c = wal.sync(self.get_sync_type()).inspect_err(|err| {
+                                assert_sync_error_may_retry(data_sync_retry, err)
+                            })?;
+                            self.commit_info.write().pending_sync = Some(PendingSync {
+                                completion: sync_c.clone(),
+                                data_sync_retry,
+                            });
                             Some(sync_c)
                         }
                         None => None,
@@ -4889,16 +4948,14 @@ impl Pager {
                         }
                         // Check for fsync error as we might need to panic on data_sync_retry=off
                         let mut commit_info = self.commit_info.write();
-                        if !sync_c.succeeded() {
+                        if let Some(err) = sync_c.get_error() {
                             commit_info.pending_sync = None;
                             commit_info.prepared_frames.clear();
 
-                            if !data_sync_retry {
-                                panic!(
-                                    "fsync error (data_sync_retry=off): {:?}",
-                                    sync_c.get_error()
-                                );
-                            }
+                            assert_sync_error_may_retry(
+                                data_sync_retry,
+                                &LimboError::CompletionError(err),
+                            );
                             return Err(LimboError::CompletionError(CompletionError::IOError(
                                 std::io::ErrorKind::Other,
                                 "sync",
@@ -6769,6 +6826,17 @@ pub(crate) mod ptrmap {
         let entry_index_on_page = (db_page_no_to_query - first_data_page_mapped) as usize;
         Ok(entry_index_on_page * PTRMAP_ENTRY_SIZE)
     }
+}
+
+/// With `data_sync_retry` off, a failed fsync stops the process. After a
+/// failed fsync the kernel can drop the dirty pages that it did not write, so
+/// a later fsync that succeeds does not make them durable. An aborted fsync
+/// comes from `IO::cancel`, not from the kernel, so it does not stop the process.
+pub(crate) fn assert_sync_error_may_retry(data_sync_retry: bool, err: &LimboError) {
+    assert!(
+        data_sync_retry || matches!(err, LimboError::CompletionError(CompletionError::Aborted)),
+        "fsync error (data_sync_retry=off): {err:?}"
+    );
 }
 
 #[cfg(test)]

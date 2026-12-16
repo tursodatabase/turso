@@ -14,7 +14,7 @@ use sql_generation::{
     generation::{Arbitrary, ArbitraryFrom, GenerationContext, query::SelectFree},
     model::{
         query::{
-            Create, CreateIndex, Delete, DropIndex, Insert, Select,
+            Create, CreateIndex, CreateTrigger, Delete, DropIndex, Insert, Select,
             alter_table::AlterTable,
             pragma::{CheckpointMode, Pragma, VacuumMode},
             update::Update,
@@ -84,6 +84,13 @@ fn random_create_index<R: rand::Rng + ?Sized>(
     }
 
     Query::CreateIndex(create_index)
+}
+
+fn random_create_trigger<R: rand::Rng + ?Sized>(
+    rng: &mut R,
+    conn_ctx: &impl GenerationContext,
+) -> Query {
+    Query::CreateTrigger(CreateTrigger::arbitrary(rng, conn_ctx))
 }
 
 fn random_pragma<R: rand::Rng + ?Sized>(
@@ -243,6 +250,7 @@ impl QueryDiscriminants {
             QueryDiscriminants::Update => Some(random_update),
             QueryDiscriminants::Drop => Some(random_drop),
             QueryDiscriminants::CreateIndex => Some(random_create_index),
+            QueryDiscriminants::CreateTrigger => Some(random_create_trigger),
             QueryDiscriminants::AlterTable => Some(random_alter_table),
             QueryDiscriminants::DropIndex => Some(random_drop_index),
             QueryDiscriminants::Pragma => None,
@@ -279,6 +287,7 @@ impl QueryDiscriminants {
             QueryDiscriminants::Update => remaining.update,
             QueryDiscriminants::Drop => remaining.drop,
             QueryDiscriminants::CreateIndex => remaining.create_index,
+            QueryDiscriminants::CreateTrigger => remaining.create_trigger,
             QueryDiscriminants::AlterTable => remaining.alter_table,
             QueryDiscriminants::DropIndex => remaining.drop_index,
             QueryDiscriminants::Pragma => remaining.pragma_count,

@@ -11,6 +11,7 @@ mod bytea_functions;
 mod datetime;
 mod float;
 mod float_operators;
+mod format_parser;
 mod integer;
 mod integer_casts;
 mod integer_comparisons;
@@ -18,14 +19,17 @@ mod integer_operators;
 mod json;
 mod length;
 mod macaddr;
+mod money;
 mod name;
 mod network;
 mod network_functions;
+mod number_format;
 mod numeric;
 mod numeric_operators;
 mod oid;
 mod oid_alias;
 mod operator_function;
+mod ordinal;
 mod pseudo;
 mod regclass;
 mod regtype;
@@ -39,15 +43,17 @@ pub use bpchar::BpChar;
 pub(crate) use byte_char::{char_from_int4, char_input, char_text, char_to_int4};
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};
 pub(crate) use datetime::interval::{
-    interval_text, interval_to_time, interval_truncate, register_interval_aggregates,
+    interval_text, interval_to_time, register_interval_aggregates,
     register_interval_operator_functions, time_to_interval, timestamp_age, Interval,
     IntervalOperator, StoredInterval, INTERVAL_AVG, INTERVAL_SUM,
 };
 pub(crate) use datetime::{
-    date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
-    register_datetime_functions, time_out_of_range, time_text, timestamp_from_unix,
+    date_finite, date_out_of_range, date_text, date_to_timestamp, foreign_key_conversion,
+    interval_finite, register_date_operator_functions, register_datetime_functions,
+    time_out_of_range, time_text, timestamp_at_zone, timestamp_finite, timestamp_from_unix,
     timestamp_json_text, timestamp_out_of_range, timestamp_text, timestamp_to_date,
-    timestamp_to_time, timestamptz_json_text, timestamptz_text, truncate_timestamp, DateOperator,
+    timestamp_to_time, timestamptz_at_zone, timestamptz_json_text, timestamptz_text,
+    truncate_timestamp, DateOperator,
 };
 pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
@@ -62,6 +68,7 @@ pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;
+pub(crate) use number_format::register_number_format_functions;
 pub(crate) use numeric::numeric_modifier_coercion;
 pub use numeric::NumericType;
 pub(crate) use numeric_operators::{
@@ -76,11 +83,16 @@ pub(crate) use resolve::{
     type_exists, type_has_array, ResolvedType,
 };
 pub use text::Text;
-pub(crate) use uuid::{random_uuid, uuid_bytes, uuid_output};
+pub(crate) use uuid::{random_uuid, uuid_output};
 pub use varchar::Varchar;
 pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
 
 /// Whether `byte` is white space as C's `isspace` says in the C locale.
+/// PostgreSQL's FLOAT8_FITS_IN_INT64: whether `value` converts to an `i64`.
+pub(crate) fn fits_in_i64(value: f64) -> bool {
+    value >= i64::MIN as f64 && value < -(i64::MIN as f64)
+}
+
 fn is_c_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
@@ -89,9 +101,11 @@ use crate::error::sqlstate_error;
 use std::sync::Arc;
 use turso_core::schema::SchemaBuilder;
 use turso_core::types::{Order, TextInput, Type};
-use turso_core::{Connection, Result};
-use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_SYNTAX_ERROR};
-use turso_pg_parser::WrittenTypeName;
+use turso_core::{Connection, LimboError, Result};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
+};
+use turso_pg_parser::{ParseError, WrittenTypeName};
 
 /// What information_schema.columns says about the size of the values of a type: the
 /// length, the precision, the scale and the radix of the digits.
@@ -215,11 +229,12 @@ pub(crate) trait RegisteredType: Type {
 
     /// The type modifier that the modifiers written after the name of the type
     /// make, as the `typmodin` function of its pg_type row does: the 5 of
-    /// `varchar(5)` make 9. `None` for a type that takes no modifier.
+    /// `varchar(5)` make 9. Fails with 22023 when the type does not allow the
+    /// modifiers. `None` for a type that takes no modifier.
     ///
     /// FIXME(pg-catalog): The `typmodin` column of pg_type names a function for each type that takes a modifier (`varchartypmodin`, `numerictypmodin`), which tursopg does not have. This stands for them. The functions of pg_proc replace it.
-    fn type_modifier(&self, _modifiers: &[i64]) -> Option<i64> {
-        None
+    fn type_modifier(&self, _modifiers: &[i64]) -> Result<Option<i64>, InvalidModifier> {
+        Ok(None)
     }
 }
 
@@ -227,10 +242,57 @@ pub(crate) trait RegisteredType: Type {
 /// modifier of a string type adds to its length.
 pub(crate) const VARHDRSZ: i64 = 4;
 
+/// The longest value of a string type (`MaxAttrSize`), which limits the length
+/// that `varchar(n)` and `char(n)` take.
+const MAX_STRING_LENGTH: i64 = 10_485_760;
+
+/// The type modifier of a string type, as `anychar_typmodin` makes it, where
+/// `type_name` is the name PostgreSQL gives in its error.
+pub(crate) fn string_length_modifier(
+    type_name: &str,
+    modifiers: &[i64],
+) -> Result<Option<i64>, InvalidModifier> {
+    let [length] = modifiers else {
+        return Err(InvalidModifier("invalid type modifier".to_string()));
+    };
+    if *length < 1 {
+        return Err(InvalidModifier(format!(
+            "length for type {type_name} must be at least 1"
+        )));
+    }
+    if *length > MAX_STRING_LENGTH {
+        return Err(InvalidModifier(format!(
+            "length for type {type_name} cannot exceed {MAX_STRING_LENGTH}"
+        )));
+    }
+    Ok(Some(length + VARHDRSZ))
+}
+
+/// The message of the error that a `typmodin` function gives for modifiers
+/// that its type does not allow, with SQLSTATE 22023.
+#[derive(Debug)]
+pub(crate) struct InvalidModifier(pub(crate) String);
+
+impl From<InvalidModifier> for LimboError {
+    fn from(error: InvalidModifier) -> Self {
+        sqlstate_error(SQLSTATE_INVALID_PARAMETER_VALUE, error.0, None)
+    }
+}
+
+impl From<InvalidModifier> for ParseError {
+    fn from(error: InvalidModifier) -> Self {
+        ParseError::sqlstate(SQLSTATE_INVALID_PARAMETER_VALUE, error.0)
+    }
+}
+
 /// The type modifier that the modifiers written after the type with the pg_type
-/// oid `oid` make, `None` when the type takes none.
-pub(crate) fn type_modifier(oid: i64, modifiers: &[i64]) -> Option<i64> {
-    built_in_type(oid)?.support.type_modifier(modifiers)
+/// oid `oid` make, `None` when there are none or the type takes none. Fails
+/// with 22023 when the type does not allow the modifiers.
+pub(crate) fn type_modifier(oid: i64, modifiers: &[i64]) -> Result<Option<i64>, InvalidModifier> {
+    match built_in_type(oid) {
+        Some(ty) if !modifiers.is_empty() => ty.support.type_modifier(modifiers),
+        _ => Ok(None),
+    }
 }
 
 macro_rules! built_in_types {
@@ -382,6 +444,16 @@ pub fn type_input(oid: i64) -> Option<TextInput> {
     built_in_type(oid)?.support.input()
 }
 
+/// The INPUT of the built-in type that a column declared as `declared_type`
+/// has, when the type does not store its values as text. None for a type
+/// that stores text, such as `name`, and for a name of no built-in type.
+pub(crate) fn input_of_type_that_stores_no_text(declared_type: &str) -> Option<TextInput> {
+    let ty = built_in_type(crate::catalog::pg_type_oid(declared_type)?)?;
+    (!ty.support.base().eq_ignore_ascii_case("text"))
+        .then(|| ty.support.input())
+        .flatten()
+}
+
 // FIXME(pg-catalog): `lookup_type_name` is the one place that says what a type name written as text is. The names written in a statement do not come here yet: the translator of turso_pg_parser maps them by its own lists (`map_pg_type`, `cast_target_type`, and `BASE_TYPES`, `PSEUDO_TYPES` and `POLYMORPHIC_TYPES` in create_function.rs) and passes a name it does not know on. A cast is the exception: the translator asks `resolve_user_type` what the name of its type means, which refuses `1::nosuchtype`. `pg_type_oid` of catalog.rs is not a lookup of a written name: it reads the type of a stored column, and knows names of SQLite such as `tinyint`. When casts, column types and function signatures resolve their type names here, those lists go away.
 
 /// A type that a name written in SQL stands for.
@@ -416,6 +488,15 @@ pub(crate) enum NamedTypeKind {
 /// 42704, and a type of PostgreSQL that tursopg does not have with 0A000.
 pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<NamedType> {
     let written = turso_pg_parser::parse_type_name(text).map_err(crate::error::sql_parse_error)?;
+    lookup_written_type_name(conn, written)
+}
+
+/// The type that a name already read from a statement stands for, found as
+/// `lookup_type_name` finds the type of a name written as text.
+pub(crate) fn lookup_written_type_name(
+    conn: &Arc<Connection>,
+    written: WrittenTypeName,
+) -> Result<NamedType> {
     let written_name = written.qualified_name();
     let Some((kind, array_dimensions)) = lookup_type(conn, &written) else {
         let schema = written.schema.as_deref();
@@ -448,6 +529,9 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
             None,
         ));
     }
+    if let (false, NamedTypeKind::BuiltIn { oid, .. }) = (written.modifiers.is_empty(), &kind) {
+        type_modifier(*oid, &written.modifiers)?;
+    }
     Ok(NamedType {
         written_name,
         modifiers: written.modifiers,
@@ -472,21 +556,42 @@ pub(crate) fn has_array_form(oid: i64) -> bool {
         .is_some_and(|ty| !ty.support.is_pseudo() && !matches!(ty.support.order(), Order::Own(_)))
 }
 
-/// Whether the type written `name` takes no modifier: its `typmodin` in
-/// `pg_type` is 0, so a modifier after its name is a syntax error. An array
-/// such as `text[]` is the row `_text`. False for a name that `pg_type` does
-/// not have.
-pub(crate) fn takes_no_type_modifier(name: &str) -> bool {
+/// Refuses the modifiers written after the type `name` of a column or a cast:
+/// with 42601 when the `typmodin` of its `pg_type` row is 0, so that a modifier
+/// is a syntax error, and with 22023 when the type does not allow them. An
+/// array such as `text[]` is the row `_text`, and its modifiers go to the
+/// element type. A name that `pg_type` does not have takes any modifier.
+pub(crate) fn check_written_modifiers(name: &str, modifiers: &[i64]) -> Result<(), ParseError> {
+    if modifiers.is_empty() {
+        return Ok(());
+    }
     let element = name.trim_end_matches("[]");
-    let typname = if element.len() == name.len() {
-        element.to_string()
-    } else {
-        format!("_{element}")
+    let is_array = element.len() != name.len();
+    let row_named = |typname: &str| {
+        turso_pg_catalog::PG_TYPE
+            .iter()
+            .find(|row| row.typname == typname)
     };
-    turso_pg_catalog::PG_TYPE
-        .iter()
-        .find(|row| row.typname == typname)
-        .is_some_and(|row| type_modifier_input(i64::from(row.oid)).is_none())
+    let Some(element_row) = row_named(element) else {
+        return Ok(());
+    };
+    let array_name = format!("_{element}");
+    let row = if is_array {
+        row_named(&array_name).unwrap_or(element_row)
+    } else {
+        element_row
+    };
+    if type_modifier_input(i64::from(row.oid)).is_none() {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_SYNTAX_ERROR,
+            format!(
+                "type modifier is not allowed for type \"{element}{}\"",
+                if is_array { "[]" } else { "" }
+            ),
+        ));
+    }
+    type_modifier(i64::from(element_row.oid), modifiers)?;
+    Ok(())
 }
 
 /// Whether PostgreSQL 18 has a type named `typname` in the schema `namespace`.

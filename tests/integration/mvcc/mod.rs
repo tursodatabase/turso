@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use turso_core::{
     mvcc::persistent_storage::logical_log::LogTxFrameInfo, Clock, Completion, ConnectOpts,
-    Database, DatabaseOpts, EncryptionKey, EncryptionOpts, File, MonotonicInstant, OpenFlags,
-    OpenOptions, SessionRole, StepResult, WallClockInstant, IO,
+    Database, DatabaseOpts, EncryptionKey, EncryptionOpts, File, OpenFlags, OpenOptions,
+    SessionRole, StepResult, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -67,26 +67,8 @@ impl RecordingDurableStorage {
     }
 }
 
+#[turso_macros::delegate(to = *self.inner)]
 impl turso_core::mvcc::persistent_storage::DurableStorage for RecordingDurableStorage {
-    fn serialize_row_version(
-        &self,
-        log_record: &mut turso_core::mvcc::database::LogRecord,
-        row_id: &turso_core::mvcc::database::RowID,
-        row_version: &turso_core::mvcc::database::RowVersion,
-        portable_extension: Option<&[u8]>,
-    ) -> turso_core::Result<()> {
-        self.inner
-            .serialize_row_version(log_record, row_id, row_version, portable_extension)
-    }
-
-    fn serialize_database_header(
-        &self,
-        log_record: &mut turso_core::mvcc::database::LogRecord,
-        header: &turso_core::storage::sqlite3_ondisk::DatabaseHeader,
-    ) -> turso_core::Result<()> {
-        self.inner.serialize_database_header(log_record, header)
-    }
-
     fn log_tx(
         &self,
         m: turso_core::mvcc::database::LogRecord,
@@ -97,79 +79,6 @@ impl turso_core::mvcc::persistent_storage::DurableStorage for RecordingDurableSt
         self.used_log_tx
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.inner.log_tx(m, on_serialization_complete)
-    }
-
-    fn sync(
-        &self,
-        sync_type: turso_core::io::FileSyncType,
-    ) -> turso_core::Result<turso_core::Completion> {
-        self.inner.sync(sync_type)
-    }
-
-    fn update_header(&self) -> turso_core::Result<turso_core::Completion> {
-        self.inner.update_header()
-    }
-
-    fn truncate(
-        &self,
-        checkpointed_through_ts: u64,
-    ) -> turso_core::Result<(
-        turso_core::Completion,
-        turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
-    )> {
-        self.inner.truncate(checkpointed_through_ts)
-    }
-
-    fn finish_truncate(&self) {
-        self.inner.finish_truncate()
-    }
-
-    fn reset_to_fresh_header(&self) -> turso_core::Result<turso_core::Completion> {
-        self.inner.reset_to_fresh_header()
-    }
-
-    fn get_logical_log_file(&self) -> Arc<dyn turso_core::File> {
-        self.inner.get_logical_log_file()
-    }
-
-    fn logical_log_offset(&self) -> u64 {
-        self.inner.logical_log_offset()
-    }
-
-    fn should_checkpoint(&self) -> bool {
-        self.inner.should_checkpoint()
-    }
-
-    fn set_checkpoint_threshold(&self, threshold: i64) {
-        self.inner.set_checkpoint_threshold(threshold)
-    }
-
-    fn checkpoint_threshold(&self) -> i64 {
-        self.inner.checkpoint_threshold()
-    }
-
-    fn upgrade_header_for_log_tx(
-        &self,
-        m: &turso_core::mvcc::database::LogRecord,
-    ) -> turso_core::Result<Option<turso_core::Completion>> {
-        self.inner.upgrade_header_for_log_tx(m)
-    }
-
-    fn advance_logical_log_offset_after_success(&self, bytes: u64) -> turso_core::Result<()> {
-        self.inner.advance_logical_log_offset_after_success(bytes)
-    }
-
-    fn discard_pending_log_write(&self) -> turso_core::Result<()> {
-        self.inner.discard_pending_log_write()
-    }
-
-    fn restore_logical_log_state_after_recovery(&self, offset: u64, running_crc: u32) {
-        self.inner
-            .restore_logical_log_state_after_recovery(offset, running_crc)
-    }
-
-    fn set_header(&self, header: turso_core::mvcc::persistent_storage::logical_log::LogHeader) {
-        self.inner.set_header(header)
     }
 }
 
@@ -1955,15 +1864,8 @@ impl CheckpointYieldIo {
     }
 }
 
-impl Clock for CheckpointYieldIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl Clock for CheckpointYieldIo {}
 
 impl IO for CheckpointYieldIo {
     fn open_file(

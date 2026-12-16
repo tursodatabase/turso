@@ -641,24 +641,24 @@ pub fn insn_to_row(
                 let column_name: Option<&String> = match cursor_type {
                     CursorType::BTreeTable(table) => table
                         .column_at_physical_offset(*column)
-                        .and_then(|v| v.name.as_ref()),
+                        .map(|v| &v.name),
                     CursorType::BTreeIndex(index) => {
                         let name = index.columns.get(*column).map(|c| &c.name);
                         name
                     }
                     CursorType::MaterializedView(table, _) => {
-                        let name = table.columns().get(*column).and_then(|v| v.name.as_ref());
+                        let name = table.columns().get(*column).map(|v| &v.name);
                         name
                     }
                     CursorType::ViewDelta { table, .. } => {
                         // The trailing weight column has no schema entry.
-                        table.columns().get(*column).and_then(|v| v.name.as_ref())
+                        table.columns().get(*column).map(|v| &v.name)
                     }
                     CursorType::Pseudo(_) => None,
                     CursorType::Sorter => None,
                     CursorType::IndexMethod(..) => None,
                     CursorType::VirtualTable(v) => {
-                        let name = v.columns.get(*column).and_then(|c| c.name.as_ref());
+                        let name = v.columns.get(*column).map(|c| &c.name);
                         name
                     }
                 };
@@ -689,7 +689,7 @@ pub fn insn_to_row(
                     let name: Option<&String> = match cursor_type {
                         CursorType::BTreeTable(table) => table
                             .column_at_physical_offset(column)
-                            .and_then(|v| v.name.as_ref()),
+                            .map(|v| &v.name),
                         CursorType::BTreeIndex(index) => index.columns.get(column).map(|c| &c.name),
                         _ => {
                             None
@@ -1092,6 +1092,24 @@ pub fn insn_to_row(
                 0,
                 0,
                 Value::build_text(denial.to_string()),
+                0,
+                "".to_string(),
+            ),
+            Insn::CheckPermissions { relation } => (
+                "CheckPermissions",
+                0,
+                0,
+                0,
+                Value::build_text(relation.object.to_string()),
+                0,
+                format!("needs {:?}", relation.required),
+            ),
+            Insn::NotSupported { message } => (
+                "NotSupported",
+                0,
+                0,
+                0,
+                Value::build_text(message.clone()),
                 0,
                 "".to_string(),
             ),
@@ -2101,6 +2119,7 @@ pub fn insn_to_row(
                 db,
                 path_kind_reg,
                 saved_outer_reg,
+                ..
             } => (
                 "SequenceBeginInnerTx",
                 *db as i64,
@@ -2117,6 +2136,7 @@ pub fn insn_to_row(
                 path_kind_reg,
                 saved_outer_reg,
                 status_reg,
+                ..
             } => (
                 "SequenceCommitInnerTx",
                 *db as i64,

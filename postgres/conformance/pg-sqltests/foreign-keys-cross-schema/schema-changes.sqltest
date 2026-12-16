@@ -1,0 +1,102 @@
+# DROP and ALTER statements on the tables and schemas of a foreign key
+# between two schemas.
+
+@database :memory:
+
+setup users_and_profiles {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY, email text);
+    CREATE TABLE profiles (id int PRIMARY KEY, user_id int REFERENCES auth.users (id));
+    INSERT INTO auth.users VALUES (1, 'ada@example.com'), (2, 'bob@example.com');
+    INSERT INTO profiles VALUES (10, 1);
+}
+
+@setup users_and_profiles
+test drop-of-the-parent-table-is-accepted-after-drop-of-the-child-table {
+    DROP TABLE profiles;
+    DROP TABLE auth.users;
+    SELECT count(*) FROM pg_class WHERE relname = 'users';
+}
+expect {
+    0
+}
+
+test drop-schema-cascade-of-the-schema-of-the-child-frees-the-parent {
+    CREATE SCHEMA app;
+    CREATE TABLE customers (id int PRIMARY KEY);
+    CREATE TABLE app.orders (id int PRIMARY KEY, customer_id int REFERENCES public.customers (id));
+    INSERT INTO customers VALUES (1);
+    INSERT INTO app.orders VALUES (100, 1);
+    DROP SCHEMA app CASCADE;
+    SELECT count(*) FROM pg_constraint WHERE contype = 'f';
+    DELETE FROM customers WHERE id = 1;
+    SELECT count(*) FROM customers;
+}
+expect {
+    0
+    0
+}
+
+# As in PostgreSQL, no ON DELETE RESTRICT key stops the drop.
+test drop-schema-cascade-runs-no-foreign-key-action-inside-the-schema {
+    CREATE SCHEMA org;
+    CREATE TABLE org.employees (
+        id int PRIMARY KEY,
+        manager_id int REFERENCES org.employees (id) ON DELETE RESTRICT
+    );
+    INSERT INTO org.employees VALUES (1, 1), (2, 1);
+    CREATE TABLE org.reviews (
+        employee_id int REFERENCES org.employees (id) ON DELETE RESTRICT
+    );
+    INSERT INTO org.reviews VALUES (2);
+    DROP SCHEMA org CASCADE;
+    SELECT count(*) FROM pg_class WHERE relname IN ('employees', 'reviews');
+}
+expect {
+    0
+}
+
+setup users_renamed_to_accounts {
+    ALTER TABLE auth.users RENAME TO accounts;
+    INSERT INTO profiles VALUES (12, 2);
+}
+
+# The insert of profile 12 in the setup shows that the foreign key finds
+# user 2 in the renamed table.
+@setup users_and_profiles
+@setup users_renamed_to_accounts
+test foreign-key-follows-the-parent-table-when-it-is-renamed {
+    INSERT INTO profiles VALUES (11, 99);
+}
+@sqlstate 23503
+expect error {
+    insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
+}
+
+setup user_id_renamed_to_owner_id {
+    ALTER TABLE profiles RENAME COLUMN user_id TO owner_id;
+    INSERT INTO profiles (id, owner_id) VALUES (12, 2);
+}
+
+# The insert of profile 12 in the setup shows that the foreign key checks the
+# renamed column. The message is not compared, because tursopg names the
+# foreign key after the new name of the column: see E-121 in
+# gaps/foreign-keys-cross-schema.sqltest.
+@setup users_and_profiles
+@setup user_id_renamed_to_owner_id
+test foreign-key-follows-the-child-column-when-it-is-renamed {
+    INSERT INTO profiles VALUES (11, 99);
+}
+@sqlstate 23503
+expect error {
+}
+
+@setup users_and_profiles
+test drop-of-the-column-of-a-foreign-key-to-another-schema-drops-the-foreign-key {
+    ALTER TABLE profiles DROP COLUMN user_id;
+    SELECT id FROM profiles;
+    DELETE FROM auth.users WHERE id = 1;
+}
+expect {
+    10
+}

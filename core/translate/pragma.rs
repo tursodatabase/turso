@@ -1220,10 +1220,7 @@ fn query_pragma(
                             for (seqno, (pos, col)) in (index.columns.len()..).zip(other_columns) {
                                 program.emit_int(seqno as i64, base_reg);
                                 program.emit_int(pos as i64, base_reg + 1);
-                                program.emit_string8(
-                                    col.name.clone().unwrap_or_default(),
-                                    base_reg + 2,
-                                );
+                                program.emit_string8(col.name.clone(), base_reg + 2);
                                 program.emit_int(0, base_reg + 3);
                                 program.emit_string8("BINARY".to_string(), base_reg + 4);
                                 program.emit_int(0, base_reg + 5);
@@ -1378,8 +1375,7 @@ fn query_pragma(
                             // name as the foreign key wrote it.
                             let from = table
                                 .get_column(child_column)
-                                .and_then(|(_, column)| column.name.as_deref())
-                                .unwrap_or(child_column);
+                                .map_or(child_column.as_str(), |(_, column)| column.name.as_str());
                             program.emit_string8(from.to_owned(), base_reg + 3);
                             // A foreign key that names no parent column refers to the
                             // primary key of the parent. SQLite reports NULL in "to" for it.
@@ -2034,7 +2030,7 @@ fn column_pk_index(
     column: &crate::schema::Column,
     primary_key_columns: &[(String, crate::ast::SortOrder)],
 ) -> Option<usize> {
-    let name = column.name.as_deref()?;
+    let name = column.name.as_str();
     primary_key_columns
         .iter()
         .position(|(pk_name, _)| name.eq_ignore_ascii_case(pk_name))
@@ -2084,7 +2080,7 @@ fn emit_columns_for_table_info(
         cid += 1;
 
         // name
-        program.emit_string8(column.name.clone().unwrap_or_default(), base_reg + 1);
+        program.emit_string8(column.name.clone(), base_reg + 1);
 
         // type
         program.emit_string8(column.declared_type(), base_reg + 2);

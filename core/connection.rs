@@ -6,6 +6,7 @@ use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
+use crate::schema::ident::Ident;
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
 use crate::statement::{SqlText, StatementOrigin};
@@ -16,6 +17,7 @@ use crate::sync::{
     },
     Arc, Mutex, RwLock,
 };
+use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
 use crate::types::IOResult;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::types::{WalFrameInfo, WalState};
@@ -370,6 +372,34 @@ impl StorageStatsRead {
     }
 }
 
+/// The objects that the running statement removes together with its
+/// target. A dependent object in the scope does not stop the removal,
+/// because the same statement removes it too. The order in which the
+/// statement removes the objects does not matter.
+#[derive(Clone, Debug)]
+pub enum RemovalScope {
+    /// Every object of the namespace, for `DROP SCHEMA ... CASCADE`.
+    Namespace(NamespaceId),
+    /// The tables and views of the main database that one `DROP` or
+    /// `TRUNCATE` of several relations, or `DROP ... CASCADE`, drops or
+    /// empties.
+    Relations(Arc<[(NamespaceId, Ident)]>),
+}
+
+impl RemovalScope {
+    /// Whether the statement removes the table or view `relation` of
+    /// `namespace`: drops it with what it owns, or for `TRUNCATE` deletes
+    /// all of its rows.
+    pub(crate) fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
+        match self {
+            Self::Namespace(removed) => *removed == namespace,
+            Self::Relations(relations) => relations.iter().any(|(removed_namespace, removed)| {
+                *removed_namespace == namespace && removed.is(relation)
+            }),
+        }
+    }
+}
+
 /// A stack of triggers. A connection has one stack for the triggers that it
 /// compiles and one for the triggers that it executes.
 pub struct TriggerStack {
@@ -618,9 +648,9 @@ pub struct Connection {
     is_mvcc_bootstrap_connection: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
     fk_pragma: CompiledFlag,
-    /// The namespace whose objects this connection is dropping one statement
-    /// at a time.
-    namespace_being_dropped: RwLock<Option<NamespaceId>>,
+    /// What the statements that this connection prepares remove together
+    /// with their targets.
+    removal_scope: RwLock<Option<RemovalScope>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
     defer_fk_pragma: CompiledFlag,
     pub(crate) fk_deferred_violations: AtomicIsize,
@@ -872,8 +902,8 @@ impl Connection {
                 crate::connection::SubqueryUnnestingMode::Auto,
             ),
             enable_load_extension: AtomicBool::new(db.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(false),
-            namespace_being_dropped: RwLock::new(None),
+            fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
+            removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
             fk_deferred_violations: AtomicIsize::new(0),
             triggers_enabled: CompiledFlag::new(true),
@@ -1886,16 +1916,23 @@ impl Connection {
         self.fk_pragma.get()
     }
 
-    /// Names the namespace whose objects the statements prepared from now on
-    /// drop one at a time, or None. An object of that namespace that depends
-    /// on a dropped object does not stop the drop, because it is dropped too.
-    pub fn set_namespace_being_dropped(&self, namespace: Option<NamespaceId>) {
-        *self.namespace_being_dropped.write() = namespace;
-        self.bump_prepare_context_generation();
+    /// Sets what the statements prepared from now on remove together with
+    /// their targets, or None. A dependent object in `scope` does not stop
+    /// such a statement.
+    ///
+    /// Unlike the other settings that statements are compiled with, this
+    /// does not make the prepared statements of the connection prepare again:
+    /// a caller sets the scope only around the preparing and stepping of the
+    /// statements that it removes the objects with, and clears it before the
+    /// connection runs any other statement. So no statement prepared with one
+    /// scope runs with another, and a `TRUNCATE` of several tables does not
+    /// make every prepared statement of the connection prepare again.
+    pub fn set_removal_scope(&self, scope: Option<RemovalScope>) {
+        *self.removal_scope.write() = scope;
     }
 
-    pub(crate) fn namespace_being_dropped(&self) -> Option<NamespaceId> {
-        *self.namespace_being_dropped.read()
+    pub(crate) fn removal_scope(&self) -> Option<RemovalScope> {
+        self.removal_scope.read().clone()
     }
 
     /// Turns non-TEMP triggers on or off for statements prepared from now on.
@@ -2333,9 +2370,9 @@ impl Connection {
                     .sync(pager.get_sync_type())
                     .and_then(|c| pager.io.wait_for_completion(c));
                 if let Err(err) = &synced {
-                    assert!(
+                    crate::storage::pager::assert_sync_error_may_retry(
                         self.get_data_sync_retry(),
-                        "fsync error (data_sync_retry=off): {err:?}"
+                        err,
                     );
                 }
                 synced.err()
@@ -3641,10 +3678,23 @@ impl Connection {
 
     /// The namespaces that a name without a namespace is looked up in, in
     /// order. The first one is where CREATE puts an object whose name has
-    /// no namespace.
+    /// no namespace. As for a statement, a namespace of the main database
+    /// that the current role has no USAGE on is left out.
     pub fn search_order(&self) -> Vec<Qualifier> {
-        self.current_qualifiers()
-            .search_order(self.search_path.read().as_deref())
+        let mut order = self
+            .current_qualifiers()
+            .search_order(self.search_path.read().as_deref());
+        let role = self.current_role();
+        let dialect = self.db.dialect();
+        self.with_schema(MAIN_DB_ID, |schema| {
+            if dialect.role_is_superuser(schema, role) {
+                return;
+            }
+            order.retain(|namespace| {
+                role_may_use_namespace(&*dialect, schema, namespace.target, role)
+            });
+        });
+        order
     }
 
     pub fn session_role(&self) -> RoleId {
@@ -3678,6 +3728,32 @@ impl Connection {
         translate::create_table_if_not_exists_is_noop(self, tbl_name)
     }
 
+    /// Fails as DROP TABLE or DROP VIEW of relation `name` of `namespace`
+    /// fails when the current role may not act as its owner. `object` names
+    /// the relation in the refusal. Outside a transaction, this sees role
+    /// changes that other connections committed.
+    pub fn check_drop_privilege(
+        self: &Arc<Self>,
+        namespace: NamespaceRef,
+        name: &str,
+        object: crate::security::permission::Object,
+    ) -> Result<()> {
+        self.maybe_update_schema();
+        translate::check_drop_privilege(self, namespace, name, object)
+    }
+
+    /// Fails as TRUNCATE of table `name` of `namespace` fails when the
+    /// current role has no TRUNCATE privilege on it. Outside a transaction,
+    /// this sees role changes that other connections committed.
+    pub fn check_truncate_privilege(
+        self: &Arc<Self>,
+        namespace: NamespaceRef,
+        name: &str,
+    ) -> Result<()> {
+        self.maybe_update_schema();
+        translate::check_truncate_privilege(self, namespace, name)
+    }
+
     /// Whether the current role may read the value of `sequence` of
     /// `namespace`, which needs SELECT or USAGE on it, as in PostgreSQL.
     pub fn may_read_sequence(&self, namespace: NamespaceRef, sequence: &str) -> bool {
@@ -3696,7 +3772,8 @@ impl Connection {
     }
 
     /// Statements prepared under the previous role are prepared again, because
-    /// privileges are checked when a statement is prepared.
+    /// a statement is compiled for one role: the checks that run when it is
+    /// prepared, and the row-level security that limits it, are of that role.
     pub fn set_current_role(&self, role: RoleId) {
         *self.current_role.write() = role;
         self.bump_prepare_context_generation();
@@ -4023,6 +4100,33 @@ impl Connection {
             .into_iter()
             .find_map(|namespace| get(namespace, &seq_name))
             .ok_or_else(|| not_found(&seq_name))
+    }
+
+    /// Fails with `permission denied for schema` when `name`, the text of a
+    /// sequence name that a statement computed when it ran, gives a
+    /// namespace that the current role has no USAGE on. PostgreSQL reads
+    /// such a text as a regclass when the statement runs, and that lookup
+    /// needs USAGE before it looks for the sequence.
+    pub(crate) fn check_usage_of_sequence_name(&self, name: &str) -> Result<()> {
+        let rules = self.ident_rules();
+        let names = rules.names_in_text(name);
+        let Some([qualifier, _]) = names.as_deref() else {
+            return Ok(());
+        };
+        let qualifier = crate::util::normalize_ident(rules, qualifier);
+        let Some(namespace) = self.current_qualifiers().get(&qualifier) else {
+            return Ok(());
+        };
+        let role = self.current_role();
+        let dialect = self.db.dialect();
+        let may_use = self.with_schema(MAIN_DB_ID, |schema| {
+            dialect.role_is_superuser(schema, role)
+                || role_may_use_namespace(&*dialect, schema, namespace.target, role)
+        });
+        if may_use {
+            return Ok(());
+        }
+        Err(namespace_usage_denied(&qualifier))
     }
 
     /// Record that this connection has seen a value from the named sequence (for currval).
@@ -4708,7 +4812,7 @@ impl Connection {
         callback: crate::ContextCollationFunction,
         context_destructor: Option<crate::ContextDestructor>,
     ) {
-        let normalized_name = crate::util::fold_ascii_case(&name);
+        let normalized_name = crate::util::fold_ascii_case(&name).into_owned();
         Arc::make_mut(&mut self.syms.write().collations).insert(
             normalized_name.clone(),
             function::ExternalCollation::new(
@@ -4723,7 +4827,7 @@ impl Connection {
 
     pub fn unregister_external_collation(&self, name: &str) {
         if Arc::make_mut(&mut self.syms.write().collations)
-            .remove(&crate::util::fold_ascii_case(name))
+            .remove(crate::util::fold_ascii_case(name).as_ref())
             .is_some()
         {
             self.bump_prepare_context_generation();
@@ -5596,14 +5700,15 @@ impl SymbolTable {
     /// The function with the name `name`, whatever number of arguments it
     /// takes.
     pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
-        self.functions
-            .get(name)
-            .or_else(|| self.functions.get(&crate::util::fold_ascii_case(name)))
+        self.functions.get(name).or_else(|| {
+            self.functions
+                .get(crate::util::fold_ascii_case(name).as_ref())
+        })
     }
 
     pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
         self.collations
-            .get(&crate::util::fold_ascii_case(name))
+            .get(crate::util::fold_ascii_case(name).as_ref())
             .map(|external| external.collation)
     }
 

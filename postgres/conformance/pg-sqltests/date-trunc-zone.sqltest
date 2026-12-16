@@ -1,0 +1,1146 @@
+# `date_trunc(field, timestamptz, zone)`, which cuts the time down in the zone.
+# The answers are those of PostgreSQL 18, from generated cases with every field,
+# the changes of daylight saving time, infinities, the ends of the range, zone
+# names, abbreviations and names that are no zone. The session time zone is UTC.
+
+@database :memory:
+
+test date-trunc-zone-1 {
+    SELECT date_trunc('fortnight', timestamptz '2026-03-08 03:00+00', 'Europe/Minsk')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-2 {
+    SELECT date_trunc('century', timestamptz '2026-11-01 02:00+00', 'Etc/GMT-9')::text;
+}
+expect {
+    2000-12-31 15:00:00+00
+}
+
+test date-trunc-zone-3 {
+    SELECT date_trunc('month', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Winnipeg')::text;
+}
+expect {
+    2026-07-01 05:00:00+00
+}
+
+test date-trunc-zone-4 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'Etc/GMT+5')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-5 {
+    SELECT date_trunc('', timestamptz '2026-01-31 23:59:59.999999+00', 'Pacific/Honolulu')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-6 {
+    SELECT date_trunc('timezone', timestamptz '2026-04-05 02:30+00', 'ab5')::text;
+}
+@sqlstate 0A000
+expect error {}
+
+test date-trunc-zone-7 {
+    SELECT date_trunc('', timestamptz 'infinity', 'WET')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-8 {
+    SELECT date_trunc('week', timestamptz '2026-03-29 02:30+00', 'Europe/Vatican')::text;
+}
+expect {
+    2026-03-22 23:00:00+00
+}
+
+test date-trunc-zone-9 {
+    SELECT date_trunc('hour', timestamptz '2026-10-25 03:30+00', 'Atlantic/Bermuda')::text;
+}
+expect {
+    2026-10-25 03:00:00+00
+}
+
+test date-trunc-zone-10 {
+    SELECT date_trunc('month', timestamptz '0044-03-15 12:00 BC', 'America/Recife')::text;
+}
+expect {
+    0044-03-01 02:19:36+00 BC
+}
+
+test date-trunc-zone-11 {
+    SELECT date_trunc('Hours', timestamptz '2026-03-29 02:30+00', 'a1b,M3.2.0,M11.1.0')::text;
+}
+expect {
+    2026-03-29 02:00:00+00
+}
+
+test date-trunc-zone-12 {
+    SELECT date_trunc('month', timestamptz '2026-07-01 10:20:30.123456+00', 'Asia/Oral')::text;
+}
+expect {
+    2026-06-30 19:00:00+00
+}
+
+test date-trunc-zone-13 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Argentina/Cordoba')::text;
+}
+expect {
+    2026-07-01 03:00:00+00
+}
+
+test date-trunc-zone-14 {
+    SELECT date_trunc('month', timestamptz 'infinity', 'Pacific/Niue')::text;
+}
+expect {
+    infinity
+}
+
+test date-trunc-zone-15 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Winnipeg')::text;
+}
+expect {
+    2026-07-01 05:00:00+00
+}
+
+test date-trunc-zone-16 {
+    SELECT date_trunc('year', timestamptz '2026-10-04 02:30+00', 'CET')::text;
+}
+expect {
+    2025-12-31 23:00:00+00
+}
+
+test date-trunc-zone-17 {
+    SELECT date_trunc('milliseconds', timestamptz '1999-12-31 23:59:59.999999+00', 'America/Miquelon')::text;
+}
+expect {
+    1999-12-31 23:59:59.999+00
+}
+
+test date-trunc-zone-18 {
+    SELECT date_trunc('epoch', timestamptz '2026-11-01 02:00+00', 'America/Anchorage')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-19 {
+    SELECT date_trunc('month', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Anchorage')::text;
+}
+expect {
+    2026-07-01 08:00:00+00
+}
+
+test date-trunc-zone-20 {
+    SELECT date_trunc('month', timestamptz '4712-12-31 23:59:59 BC', 'PDT')::text;
+}
+expect {
+    4712-12-01 07:00:00+00 BC
+}
+
+test date-trunc-zone-21 {
+    SELECT date_trunc('Hours', timestamptz '1999-12-31 23:59:59.999999+00', 'Asia/Aqtobe')::text;
+}
+expect {
+    1999-12-31 23:00:00+00
+}
+
+test date-trunc-zone-22 {
+    SELECT date_trunc('quarter', timestamptz '2026-10-04 02:30+00', 'Europe/Tirane')::text;
+}
+expect {
+    2026-09-30 22:00:00+00
+}
+
+test date-trunc-zone-23 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'Asia/Dili')::text;
+}
+expect {
+    2026-06-28 15:00:00+00
+}
+
+test date-trunc-zone-24 {
+    SELECT date_trunc('', timestamptz '1999-12-31 23:59:59.999999+00', 'Asia/Aqtobe')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-25 {
+    SELECT date_trunc('decade', timestamptz '4713-01-01 00:00:00 BC', 'America/Winnipeg')::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-trunc-zone-26 {
+    SELECT date_trunc('minute', timestamptz '0044-03-15 12:00 BC', 'America/Recife')::text;
+}
+expect {
+    0044-03-15 11:59:36+00 BC
+}
+
+test date-trunc-zone-27 {
+    SELECT date_trunc('dow', timestamptz '2026-03-29 02:30+00', 'a1b,M3.2.0,M11.1.0')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-28 {
+    SELECT date_trunc('epoch', timestamptz '2050-11-06 01:30+00', 'BST')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-29 {
+    SELECT date_trunc('epoch', timestamptz '294276-12-31 23:59:59+00', 'Asia/Almaty')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-30 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'Atlantic/Bermuda')::text;
+}
+expect {
+    2026-07-01 03:00:00+00
+}
+
+test date-trunc-zone-31 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'WET')::text;
+}
+expect {
+    2026-07-01 00:00:00+00
+}
+
+test date-trunc-zone-32 {
+    SELECT date_trunc('', timestamptz '2026-10-25 02:30+00', 'America/Recife')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-34 {
+    SELECT date_trunc('fortnight', timestamptz '2026-01-01 10:00+00', 'America/Regina')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-35 {
+    SELECT date_trunc('second', timestamptz '294276-12-31 23:59:59+00', 'Asia/Novosibirsk')::text;
+}
+expect {
+    294276-12-31 23:59:59+00
+}
+
+test date-trunc-zone-36 {
+    SELECT date_trunc('millennium', timestamptz '2026-11-01 01:30+00', 'America/Recife')::text;
+}
+expect {
+    2001-01-01 03:00:00+00
+}
+
+test date-trunc-zone-37 {
+    SELECT date_trunc('year', timestamptz '1999-12-31 23:59:59.999999+00', 'Asia/Aqtobe')::text;
+}
+expect {
+    1999-12-31 19:00:00+00
+}
+
+test date-trunc-zone-38 {
+    SELECT date_trunc('milliseconds', timestamptz '-infinity', 'EUROPE/HELSINKI')::text;
+}
+expect {
+    -infinity
+}
+
+test date-trunc-zone-39 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'nowhere')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-40 {
+    SELECT date_trunc('year', timestamptz '1800-01-01 00:00+00', 'Asia/Barnaul')::text;
+}
+expect {
+    1799-12-31 18:25:00+00
+}
+
+test date-trunc-zone-41 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'x')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-42 {
+    SELECT date_trunc('', timestamptz '1883-11-18 12:05+00', 'a1b,M3.2.0,M11.1.0')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-43 {
+    SELECT date_trunc('second', timestamptz '2026-10-25 03:30+00', 'America/Caracas')::text;
+}
+expect {
+    2026-10-25 03:30:00+00
+}
+
+test date-trunc-zone-44 {
+    SELECT date_trunc('milliseconds', timestamptz '2026-10-25 03:30+00', 'America/Caracas')::text;
+}
+expect {
+    2026-10-25 03:30:00+00
+}
+
+test date-trunc-zone-45 {
+    SELECT date_trunc('minute', timestamptz 'infinity', 'Pacific/Niue')::text;
+}
+expect {
+    infinity
+}
+
+test date-trunc-zone-46 {
+    SELECT date_trunc('week', timestamptz '1999-12-31 23:59:59.999999+00', 'Africa/Dar_es_Salaam')::text;
+}
+expect {
+    1999-12-26 21:00:00+00
+}
+
+test date-trunc-zone-47 {
+    SELECT date_trunc('epoch', timestamptz '4713-01-01 00:00:00 BC', 'MET')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-48 {
+    SELECT date_trunc('minute', timestamptz '2026-03-08 02:30+00', 'Asia/Oral')::text;
+}
+expect {
+    2026-03-08 02:30:00+00
+}
+
+test date-trunc-zone-49 {
+    SELECT date_trunc('second', timestamptz '2026-10-04 02:30+00', 'pst8')::text;
+}
+expect {
+    2026-10-04 02:30:00+00
+}
+
+test date-trunc-zone-50 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Recife')::text;
+}
+expect {
+    2026-06-29 03:00:00+00
+}
+
+test date-trunc-zone-51 {
+    SELECT date_trunc('timezone', timestamptz '2026-01-31 23:59:59.999999+00', 'UTC')::text;
+}
+@sqlstate 0A000
+expect error {}
+
+test date-trunc-zone-52 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'WET')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-53 {
+    SELECT date_trunc('hour', timestamptz '2026-03-29 02:30+00', 'Europe/Vatican')::text;
+}
+expect {
+    2026-03-29 02:00:00+00
+}
+
+test date-trunc-zone-54 {
+    SELECT date_trunc('quarter', timestamptz '2026-07-01 10:00+00', 'CEST')::text;
+}
+expect {
+    2026-06-30 22:00:00+00
+}
+
+test date-trunc-zone-55 {
+    SELECT date_trunc('decade', timestamptz '2026-03-08 02:30+00', 'Asia/Oral')::text;
+}
+expect {
+    2019-12-31 19:00:00+00
+}
+
+test date-trunc-zone-56 {
+    SELECT date_trunc('day', timestamptz '2026-11-01 00:59:59+00', 'America/Santa_Isabel')::text;
+}
+expect {
+    2026-10-31 07:00:00+00
+}
+
+test date-trunc-zone-57 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'Pacific/Niue')::text;
+}
+expect {
+    2026-06-29 11:00:00+00
+}
+
+test date-trunc-zone-58 {
+    SELECT date_trunc('epoch', timestamptz '2026-04-05 02:30+00', 'ab5')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-59 {
+    SELECT date_trunc('', timestamptz '2026-03-08 01:59:59+00', 'ACT')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-60 {
+    SELECT date_trunc('month', timestamptz '294276-12-31 23:59:59+00', 'Asia/Novosibirsk')::text;
+}
+expect {
+    294276-12-31 17:00:00+00
+}
+
+test date-trunc-zone-61 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'Africa/Abidjan')::text;
+}
+expect {
+    2026-06-29 00:00:00+00
+}
+
+test date-trunc-zone-62 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Argentina/Buenos_Aires')::text;
+}
+expect {
+    2026-07-01 03:00:00+00
+}
+
+test date-trunc-zone-63 {
+    SELECT date_trunc('millennium', timestamptz '2026-04-05 02:30+00', 'America/Argentina/Tucuman')::text;
+}
+expect {
+    2001-01-01 03:00:00+00
+}
+
+test date-trunc-zone-64 {
+    SELECT date_trunc('dow', timestamptz '2026-03-08 03:00+00', 'America/Regina')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-65 {
+    SELECT date_trunc('month', timestamptz '2026-07-01 10:20:30.123456+00', 'Etc/GMT-9')::text;
+}
+expect {
+    2026-06-30 15:00:00+00
+}
+
+test date-trunc-zone-66 {
+    SELECT date_trunc('', timestamptz '2026-01-31 23:59:59.999999+00', 'Etc/GMT+12')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-67 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'Europe/Tallinn')::text;
+}
+expect {
+    2026-06-30 21:00:00+00
+}
+
+test date-trunc-zone-68 {
+    SELECT date_trunc('second', timestamptz '2026-03-08 03:00+00', 'America/Regina')::text;
+}
+expect {
+    2026-03-08 03:00:00+00
+}
+
+test date-trunc-zone-69 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'Europe/Minsk')::text;
+}
+expect {
+    2026-06-30 21:00:00+00
+}
+
+test date-trunc-zone-71 {
+    SELECT date_trunc('fortnight', timestamptz '2050-03-13 02:30+00', 'America/Ensenada')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-72 {
+    SELECT date_trunc('epoch', timestamptz '4712-12-31 23:59:59 BC', 'America/Caracas')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-73 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'EUROPE/HELSINKI')::text;
+}
+expect {
+    2026-06-30 21:00:00+00
+}
+
+test date-trunc-zone-74 {
+    SELECT date_trunc('month', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Ensenada')::text;
+}
+expect {
+    2026-07-01 07:00:00+00
+}
+
+test date-trunc-zone-75 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'Pacific/Honolulu')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-76 {
+    SELECT date_trunc('Hours', timestamptz '2026-04-05 02:30+00', 'America/Argentina/Tucuman')::text;
+}
+expect {
+    2026-04-05 02:00:00+00
+}
+
+test date-trunc-zone-77 {
+    SELECT date_trunc('Hours', timestamptz '0044-03-15 12:00 BC', 'America/Campo_Grande')::text;
+}
+expect {
+    0044-03-15 11:38:28+00 BC
+}
+
+test date-trunc-zone-78 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Ensenada')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-79 {
+    SELECT date_trunc('decade', timestamptz '4713-01-01 00:00:00 BC', 'Etc/GMT+5')::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-trunc-zone-80 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'HST')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-81 {
+    SELECT date_trunc('minute', timestamptz '294276-12-31 23:59:59+00', 'Asia/Novosibirsk')::text;
+}
+expect {
+    294276-12-31 23:59:00+00
+}
+
+test date-trunc-zone-82 {
+    SELECT date_trunc('year', timestamptz '2026-03-08 01:59:59+00', 'Africa/Dar_es_Salaam')::text;
+}
+expect {
+    2025-12-31 21:00:00+00
+}
+
+test date-trunc-zone-83 {
+    SELECT date_trunc('epoch', timestamptz 'infinity', 'Africa/Conakry')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-84 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'Asia/Barnaul')::text;
+}
+expect {
+    2026-06-30 17:00:00+00
+}
+
+test date-trunc-zone-85 {
+    SELECT date_trunc('millennium', timestamptz '2026-03-08 03:00+00', 'Zulu')::text;
+}
+expect {
+    2001-01-01 00:00:00+00
+}
+
+test date-trunc-zone-86 {
+    SELECT date_trunc('century', timestamptz '2026-03-08 02:30+00', 'America/Regina')::text;
+}
+expect {
+    2001-01-01 06:00:00+00
+}
+
+test date-trunc-zone-87 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'Asia/Qatar')::text;
+}
+expect {
+    2026-06-28 21:00:00+00
+}
+
+test date-trunc-zone-88 {
+    SELECT date_trunc('microseconds', timestamptz '2026-03-08 02:30+00', 'Asia/Oral')::text;
+}
+expect {
+    2026-03-08 02:30:00+00
+}
+
+test date-trunc-zone-89 {
+    SELECT date_trunc('millennium', timestamptz '2026-03-29 03:30+00', 'acst')::text;
+}
+expect {
+    2000-12-31 14:30:00+00
+}
+
+test date-trunc-zone-90 {
+    SELECT date_trunc('minute', timestamptz '2026-03-29 03:30+00', 'est')::text;
+}
+expect {
+    2026-03-29 03:30:00+00
+}
+
+test date-trunc-zone-91 {
+    SELECT date_trunc('century', timestamptz '2026-11-01 00:59:59+00', 'America/Anchorage')::text;
+}
+expect {
+    2001-01-01 09:00:00+00
+}
+
+test date-trunc-zone-92 {
+    SELECT date_trunc('quarter', timestamptz '2050-03-13 02:30+00', 'EET')::text;
+}
+expect {
+    2049-12-31 22:00:00+00
+}
+
+test date-trunc-zone-93 {
+    SELECT date_trunc('minute', timestamptz '2000-01-01 00:00:00+00', 'Europe/Vatican')::text;
+}
+expect {
+    2000-01-01 00:00:00+00
+}
+
+test date-trunc-zone-94 {
+    SELECT date_trunc('milliseconds', timestamptz '2026-07-01 10:00+00', 'CEST')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-95 {
+    SELECT date_trunc('second', timestamptz '2026-03-08 02:30+00', '<+03>-3')::text;
+}
+expect {
+    2026-03-08 02:30:00+00
+}
+
+test date-trunc-zone-96 {
+    SELECT date_trunc('epoch', timestamptz '2026-11-01 00:59:59+00', 'NZ')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-99 {
+    SELECT date_trunc('microseconds', timestamptz '2050-11-06 01:30+00', 'Africa/Dar_es_Salaam')::text;
+}
+expect {
+    2050-11-06 01:30:00+00
+}
+
+test date-trunc-zone-100 {
+    SELECT date_trunc('microseconds', timestamptz '2026-11-01 00:59:59+00', 'America/Santa_Isabel')::text;
+}
+expect {
+    2026-11-01 00:59:59+00
+}
+
+test date-trunc-zone-101 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'Asia/Novosibirsk')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-102 {
+    SELECT date_trunc('month', timestamptz '2026-03-29 03:30+00', 'est')::text;
+}
+expect {
+    2026-03-01 05:00:00+00
+}
+
+test date-trunc-zone-103 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'UTC')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-104 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'America/Argentina/Buenos_Aires')::text;
+}
+expect {
+    2026-06-29 03:00:00+00
+}
+
+test date-trunc-zone-105 {
+    SELECT date_trunc('century', timestamptz '1800-01-01 00:00+00', 'America/Chihuahua')::text;
+}
+expect {
+    1701-01-01 07:04:20+00
+}
+
+test date-trunc-zone-106 {
+    SELECT date_trunc('week', timestamptz '2026-11-01 01:30+00', 'HST')::text;
+}
+expect {
+    2026-10-26 10:00:00+00
+}
+
+test date-trunc-zone-107 {
+    SELECT date_trunc('day', timestamptz '2026-03-08 03:00+00', 'Europe/Minsk')::text;
+}
+expect {
+    2026-03-07 21:00:00+00
+}
+
+test date-trunc-zone-108 {
+    SELECT date_trunc('second', timestamptz '0044-03-15 12:00 BC', '')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-109 {
+    SELECT date_trunc('milliseconds', timestamptz '2026-10-25 02:30+00', 'America/Anchorage')::text;
+}
+expect {
+    2026-10-25 02:30:00+00
+}
+
+test date-trunc-zone-110 {
+    SELECT date_trunc('minute', timestamptz '2026-01-01 10:00+00', 'America/Regina')::text;
+}
+expect {
+    2026-01-01 10:00:00+00
+}
+
+test date-trunc-zone-111 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'EDT')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-112 {
+    SELECT date_trunc('second', timestamptz '294276-12-31 00:00:00+00', 'Europe/Vatican')::text;
+}
+expect {
+    294276-12-31 00:00:00+00
+}
+
+test date-trunc-zone-113 {
+    SELECT date_trunc('year', timestamptz '2026-09-06 01:30+00', 'Europe/Minsk')::text;
+}
+expect {
+    2025-12-31 21:00:00+00
+}
+
+test date-trunc-zone-114 {
+    SELECT date_trunc('day', timestamptz '2026-01-01 10:00+00', 'Africa/Maputo')::text;
+}
+expect {
+    2025-12-31 22:00:00+00
+}
+
+test date-trunc-zone-115 {
+    SELECT date_trunc('dow', timestamptz '2026-03-08 01:59:59+00', 'ACT')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-116 {
+    SELECT date_trunc('decade', timestamptz '2026-11-01 02:00+00', 'Etc/GMT-9')::text;
+}
+expect {
+    2019-12-31 15:00:00+00
+}
+
+test date-trunc-zone-117 {
+    SELECT date_trunc('milliseconds', timestamptz '0044-03-15 12:00 BC', 'Etc/GMT+12')::text;
+}
+expect {
+    0044-03-15 12:00:00+00 BC
+}
+
+test date-trunc-zone-118 {
+    SELECT date_trunc('millennium', timestamptz '2026-11-01 02:00+00', 'America/Anchorage')::text;
+}
+expect {
+    2001-01-01 09:00:00+00
+}
+
+test date-trunc-zone-119 {
+    SELECT date_trunc('week', timestamptz '2026-07-01 10:20:30.123456+00', 'CET')::text;
+}
+expect {
+    2026-06-28 23:00:00+00
+}
+
+test date-trunc-zone-120 {
+    SELECT date_trunc('Hours', timestamptz '294276-12-31 23:59:59+00', 'Asia/Novosibirsk')::text;
+}
+expect {
+    294276-12-31 23:00:00+00
+}
+
+test date-trunc-zone-121 {
+    SELECT date_trunc('hour', timestamptz '2026-09-06 01:30+00', 'America/Argentina/Buenos_Aires')::text;
+}
+expect {
+    2026-09-06 01:00:00+00
+}
+
+test date-trunc-zone-122 {
+    SELECT date_trunc('week', timestamptz '2026-10-25 02:30+00', 'America/Recife')::text;
+}
+expect {
+    2026-10-19 03:00:00+00
+}
+
+test date-trunc-zone-124 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'GMT')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-125 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'Etc/GMT-9')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-126 {
+    SELECT date_trunc('timezone', timestamptz '4712-12-31 23:59:59 BC', 'PDT')::text;
+}
+@sqlstate 0A000
+expect error {}
+
+test date-trunc-zone-127 {
+    SELECT date_trunc('timezone', timestamptz '4712-12-31 23:59:59 BC', '')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-128 {
+    SELECT date_trunc('year', timestamptz '2050-11-06 01:30+00', 'Africa/Dar_es_Salaam')::text;
+}
+expect {
+    2049-12-31 21:00:00+00
+}
+
+test date-trunc-zone-129 {
+    SELECT date_trunc('day', timestamptz '2026-07-01 10:20:30.123456+00', 'PST')::text;
+}
+expect {
+    2026-07-01 08:00:00+00
+}
+
+test date-trunc-zone-130 {
+    SELECT date_trunc('hour', timestamptz '2026-07-01 10:20:30.123456+00', 'Etc/GMT+12')::text;
+}
+expect {
+    2026-07-01 10:00:00+00
+}
+
+test date-trunc-zone-a-local-time-before-the-first-timestamp-second {
+    SELECT date_trunc('second', timestamptz '4714-11-24 00:00+00 BC', 'EST')::text;
+}
+expect {
+    4714-11-24 00:00:00+00 BC
+}
+
+test date-trunc-zone-a-local-time-before-the-first-timestamp-minute {
+    SELECT date_trunc('minute', timestamptz '4714-11-24 00:00:30+00 BC', 'EST')::text;
+}
+expect {
+    4714-11-24 00:00:00+00 BC
+}
+
+test date-trunc-zone-a-local-time-before-the-first-timestamp-hour {
+    SELECT date_trunc('hour', timestamptz '4714-11-24 04:59:59+00 BC', 'EST')::text;
+}
+expect {
+    4714-11-24 04:00:00+00 BC
+}
+
+test date-trunc-zone-a-result-before-the-first-timestamp-fails {
+    SELECT date_trunc('day', timestamptz '4714-11-24 00:00+00 BC', 'EST')::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-trunc-zone-a-result-at-the-first-day-in-the-zone {
+    SELECT date_trunc('day', timestamptz '4714-11-24 06:00+00 BC', 'EST')::text;
+}
+expect {
+    4714-11-24 05:00:00+00 BC
+}
+
+test date-trunc-zone-a-month-before-the-first-timestamp-fails {
+    SELECT date_trunc('month', timestamptz '4714-11-24 06:00+00 BC', 'Asia/Tokyo')::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-trunc-zone-the-offset-of-the-hour-is-kept-at-the-first-1-30 {
+    SELECT date_trunc('hour', timestamptz '2024-11-03 05:30+00', 'America/New_York')::text;
+}
+expect {
+    2024-11-03 05:00:00+00
+}
+
+test date-trunc-zone-the-offset-of-the-hour-is-kept-at-the-second-1-30 {
+    SELECT date_trunc('hour', timestamptz '2024-11-03 06:30+00', 'America/New_York')::text;
+}
+expect {
+    2024-11-03 06:00:00+00
+}
+
+test date-trunc-zone-the-offset-of-the-day-is-looked-up-from-the-first-1-30 {
+    SELECT date_trunc('day', timestamptz '2024-11-03 05:30+00', 'America/New_York')::text;
+}
+expect {
+    2024-11-03 04:00:00+00
+}
+
+test date-trunc-zone-the-offset-of-the-day-is-looked-up-from-the-second-1-30 {
+    SELECT date_trunc('day', timestamptz '2024-11-03 06:30+00', 'America/New_York')::text;
+}
+expect {
+    2024-11-03 04:00:00+00
+}
+
+test date-trunc-zone-the-offset-of-the-week-is-looked-up {
+    SELECT date_trunc('week', timestamptz '2024-11-05 06:30+00', 'America/New_York')::text;
+}
+expect {
+    2024-11-04 05:00:00+00
+}
+
+test date-trunc-zone-an-infinity-with-a-zone-that-does-not-exist {
+    SELECT date_trunc('day', timestamptz 'infinity', 'nowhere')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-the-last-microsecond-in-a-zone-east-of-utc {
+    SELECT date_trunc('microseconds', timestamptz '294276-12-31 23:59:59.999999+00', 'Asia/Tokyo')::text;
+}
+expect {
+    294276-12-31 23:59:59.999999+00
+}
+
+test date-trunc-zone-the-last-day-in-a-zone-east-of-utc {
+    SELECT date_trunc('day', timestamptz '294276-12-31 23:59:59.999999+00', 'Asia/Tokyo')::text;
+}
+expect {
+    294276-12-31 15:00:00+00
+}
+
+test date-trunc-zone-a-timestamp-is-cast-to-timestamptz {
+    SELECT date_trunc('day', timestamp '2024-07-01 22:40', 'UTC')::text;
+}
+expect {
+    2024-07-01 00:00:00+00
+}
+
+test date-trunc-zone-a-date-is-cast-to-timestamptz {
+    SELECT date_trunc('day', date '2024-07-01', 'Asia/Tokyo')::text;
+}
+expect {
+    2024-06-30 15:00:00+00
+}
+
+test date-trunc-zone-an-untyped-literal-is-read-as-timestamptz {
+    SELECT date_trunc('day', '2024-07-01 10:00', 'Asia/Tokyo')::text;
+}
+expect {
+    2024-06-30 15:00:00+00
+}
+
+test date-trunc-zone-an-integer-zone-finds-no-function {
+    SELECT date_trunc('day', timestamptz '2024-04-01 03:00+00', 5)::text;
+}
+@sqlstate 42883
+expect error {}
+
+test date-trunc-zone-a-null-integer-zone-finds-no-function {
+    SELECT date_trunc('day', timestamptz '2024-04-01 03:00+00', NULL::integer)::text;
+}
+@sqlstate 42883
+expect error {}
+
+test date-trunc-zone-an-interval-with-a-zone-finds-no-function {
+    SELECT date_trunc('day', interval '2 days 3 hours', 'UTC')::text;
+}
+@sqlstate 42883
+expect error {}
+
+test date-trunc-zone-a-time-with-a-zone-finds-no-function {
+    SELECT date_trunc('day', time '10:00', 'UTC')::text;
+}
+@sqlstate 42883
+expect error {}
+
+test date-trunc-zone-an-integer-unit-finds-no-function {
+    SELECT date_trunc(5, timestamptz '2024-04-01 03:00+00', 'UTC')::text;
+}
+@sqlstate 42883
+expect error {}
+
+test date-trunc-zone-the-zone-is-looked-up-before-the-unit {
+    SELECT date_trunc(repeat('X', 70), timestamptz '2024-07-01', 'x')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-an-unknown-unit-of-a-timestamp {
+    SELECT date_trunc(repeat('X', 70), timestamp '2024-07-01')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-an-unknown-unit-of-an-interval {
+    SELECT date_trunc(repeat('X', 70), interval '1 day')::text;
+}
+@sqlstate 22023
+expect error {}
+
+test date-trunc-zone-the-unit-timezone-is-not-supported {
+    SELECT date_trunc('timezone', timestamptz '2024-07-01', 'UTC')::text;
+}
+@sqlstate 0A000
+expect error {}
+
+test date-trunc-zone-the-unit-week-of-an-interval-is-not-supported {
+    SELECT date_trunc('week', interval '1 day')::text;
+}
+@sqlstate 0A000
+expect error {}
+
+test date-trunc-zone-a-unit-in-capitals-and-a-zone-in-lower-case {
+    SELECT date_trunc('DAY', timestamptz '2024-07-01 12:00+00', 'utc')::text;
+}
+expect {
+    2024-07-01 00:00:00+00
+}
+
+test date-trunc-zone-131 {
+    SELECT date_trunc('day', 'infinity'::timestamptz, 'IRKT')::text;
+}
+expect {
+    infinity
+}
+
+test date-trunc-zone-132 {
+    SELECT date_trunc('quarter', '2011-03-27 02:30+00'::timestamptz, 'NOVST')::text;
+}
+expect {
+    2010-12-31 18:00:00+00
+}
+
+test date-trunc-zone-133 {
+    SELECT date_trunc('day', '2026-11-01 01:30+00'::timestamptz, 'LHDT')::text;
+}
+expect {
+    2026-10-31 13:00:00+00
+}
+
+test date-trunc-zone-134 {
+    SELECT date_trunc('year', '2026-03-08 02:30+00'::timestamptz, 'FKST')::text;
+}
+expect {
+    2026-01-01 03:00:00+00
+}
+
+test date-trunc-zone-135 {
+    SELECT date_trunc('day', '2026-07-01 10:00+00'::timestamptz, 'TKT')::text;
+}
+expect {
+    2026-06-30 11:00:00+00
+}
+
+test date-trunc-zone-136 {
+    SELECT date_trunc('day', 'infinity'::timestamptz, 'NOVST')::text;
+}
+expect {
+    infinity
+}
+
+test date-trunc-zone-137 {
+    SELECT date_trunc('week', '2037-12-31 23:59+00'::timestamptz, 'MAGST')::text;
+}
+expect {
+    2037-12-27 13:00:00+00
+}
+
+test date-trunc-zone-138 {
+    SELECT date_trunc('year', '2014-10-26 02:30+00'::timestamptz, 'NOVST')::text;
+}
+expect {
+    2013-12-31 17:00:00+00
+}
+
+test date-trunc-zone-139 {
+    SELECT date_trunc('year', '1900-06-01 12:00+00'::timestamptz, 'LINT')::text;
+}
+expect {
+    1900-01-01 10:29:20+00
+}
+
+test date-trunc-zone-140 {
+    SELECT date_trunc('minute', '2050-07-01 10:00+00'::timestamptz, 'IRKST')::text;
+}
+expect {
+    2050-07-01 10:00:00+00
+}
+
+test date-trunc-zone-141 {
+    SELECT date_trunc('year', '1996-03-31 02:30+00'::timestamptz, 'AZST')::text;
+}
+expect {
+    1995-12-31 20:00:00+00
+}
+
+test date-trunc-zone-142 {
+    SELECT date_trunc('hour', '1970-01-01 00:00+00'::timestamptz, 'AZST')::text;
+}
+expect {
+    1970-01-01 00:00:00+00
+}
+
+test date-trunc-zone-143 {
+    SELECT date_trunc('hour', '3000-07-01 10:00+00'::timestamptz, 'OMST')::text;
+}
+expect {
+    3000-07-01 10:00:00+00
+}
+
+test date-trunc-zone-144 {
+    SELECT date_trunc('minute', '1970-01-01 00:00+00'::timestamptz, 'VLAST')::text;
+}
+expect {
+    1970-01-01 00:00:00+00
+}
+
+test date-trunc-zone-145 {
+    SELECT date_trunc('year', '1970-01-01 00:00+00'::timestamptz, 'IRKST')::text;
+}
+expect {
+    1969-12-31 16:00:00+00
+}
+
+test date-trunc-zone-146 {
+    SELECT date_trunc('minute', '2010-03-28 02:30+00'::timestamptz, 'PYT')::text;
+}
+expect {
+    2010-03-28 02:30:00+00
+}

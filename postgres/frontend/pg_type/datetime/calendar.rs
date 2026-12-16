@@ -11,6 +11,8 @@ pub(super) const HOURS_PER_DAY: i32 = 24;
 
 pub(super) const POSTGRES_EPOCH_JDATE: i32 = 2_451_545;
 pub(super) const UNIX_EPOCH_JDATE: i32 = 2_440_588;
+pub(super) const UNIX_TO_POSTGRES_SECONDS: i64 =
+    (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) as i64 * 86_400;
 
 const JULIAN_MINYEAR: i32 = -4713;
 const JULIAN_MINMONTH: i32 = 11;
@@ -52,16 +54,18 @@ pub(super) fn days_in_month(year: i32, month: i32) -> i32 {
     DAYS[usize::from(is_leap(year))][(month - 1) as usize]
 }
 
+/// `date2j`. The arithmetic wraps as the C `int` arithmetic does, because the
+/// fields of an interval can hold any `int`.
 pub(super) fn date2j(year: i32, month: i32, day: i32) -> i32 {
     let (month, year) = if month > 2 {
-        (month + 1, year + 4800)
+        (month + 1, year.wrapping_add(4800))
     } else {
-        (month + 13, year + 4799)
+        (month + 13, year.wrapping_add(4799))
     };
     let century = year / 100;
-    let mut julian = year * 365 - 32167;
-    julian += year / 4 - century + century / 4;
-    julian += 7834 * month / 256 + day;
+    let mut julian = year.wrapping_mul(365).wrapping_sub(32167);
+    julian = julian.wrapping_add(year / 4 - century + century / 4);
+    julian = julian.wrapping_add((7834 * month / 256).wrapping_add(day));
     julian
 }
 
@@ -116,16 +120,9 @@ pub(super) fn tm_to_days(tm: &Tm) -> Option<i32> {
 /// `tm2timestamp`: the microseconds since 2000-01-01 of `tm` and `fsec`, moved
 /// by `tz` seconds (west of UTC is positive) when it is given.
 pub(super) fn tm_to_timestamp(tm: &Tm, fsec: i32, tz: Option<i32>) -> Option<i64> {
-    if !is_valid_julian(tm.year, tm.mon) {
-        return None;
-    }
-    let days = i64::from(date2j(tm.year, tm.mon, tm.mday) - POSTGRES_EPOCH_JDATE);
-    let time = ((i64::from(tm.hour) * 60 + i64::from(tm.min)) * 60 + i64::from(tm.sec))
-        * USECS_PER_SEC
-        + i64::from(fsec);
-    let mut result = days.checked_mul(USECS_PER_DAY)?.checked_add(time)?;
+    let mut result = tm_to_local(tm, fsec)?;
     if let Some(tz) = tz {
-        result += i64::from(tz) * USECS_PER_SEC;
+        result = result.checked_add(i64::from(tz) * USECS_PER_SEC)?;
     }
     is_valid_timestamp(result).then_some(result)
 }
@@ -133,13 +130,19 @@ pub(super) fn tm_to_timestamp(tm: &Tm, fsec: i32, tz: Option<i32>) -> Option<i64
 /// `timestamp2tm` without a time zone conversion: the fields of a finite
 /// timestamp and its microseconds.
 pub(super) fn timestamp_to_tm(micros: i64) -> Option<(Tm, i32)> {
-    let mut date = micros.div_euclid(USECS_PER_DAY);
-    let time = micros.rem_euclid(USECS_PER_DAY);
-    date += i64::from(POSTGRES_EPOCH_JDATE);
-    let date = i32::try_from(date).ok().filter(|date| *date >= 0)?;
-    let (year, mon, mday) = j2date(date);
-    let (hour, min, sec, fsec) = split_time(time);
-    Some((
+    let date = micros.div_euclid(USECS_PER_DAY) + i64::from(POSTGRES_EPOCH_JDATE);
+    i32::try_from(date)
+        .is_ok_and(|date| date >= 0)
+        .then(|| local_to_tm(micros))
+}
+
+/// The fields of a local time, `micros` since 2000-01-01 as if it were UTC. A
+/// local time can be before the first timestamp, so the range of the type is
+/// not checked.
+pub(super) fn local_to_tm(micros: i64) -> (Tm, i32) {
+    let (year, mon, mday) = date_of_days(micros.div_euclid(USECS_PER_DAY));
+    let (hour, min, sec, fsec) = split_time(micros.rem_euclid(USECS_PER_DAY));
+    (
         Tm {
             year,
             mon,
@@ -150,7 +153,36 @@ pub(super) fn timestamp_to_tm(micros: i64) -> Option<(Tm, i32)> {
             yday: 0,
         },
         fsec,
-    ))
+    )
+}
+
+/// The date of a day count since 2000-01-01, which can be before the first
+/// Julian day: the days are moved by whole 400-year cycles of the Gregorian
+/// calendar, which have the same number of days, to where `j2date` works.
+fn date_of_days(days: i64) -> (i32, i32, i32) {
+    const DAYS_PER_CYCLE: i64 = 146_097;
+    let julian = days + i64::from(POSTGRES_EPOCH_JDATE);
+    let cycles = if julian < 0 {
+        -julian / DAYS_PER_CYCLE + 1
+    } else {
+        0
+    };
+    let (year, mon, mday) = j2date((julian + cycles * DAYS_PER_CYCLE) as i32);
+    (year - 400 * cycles as i32, mon, mday)
+}
+
+/// The microseconds since 2000-01-01 of a local time, or `None` when its
+/// month is outside the Julian range or the number overflows. The range of the
+/// type is not checked.
+pub(super) fn tm_to_local(tm: &Tm, fsec: i32) -> Option<i64> {
+    if !is_valid_julian(tm.year, tm.mon) {
+        return None;
+    }
+    let days = i64::from(date2j(tm.year, tm.mon, tm.mday) - POSTGRES_EPOCH_JDATE);
+    let time = ((i64::from(tm.hour) * 60 + i64::from(tm.min)) * 60 + i64::from(tm.sec))
+        * USECS_PER_SEC
+        + i64::from(fsec);
+    days.checked_mul(USECS_PER_DAY)?.checked_add(time)
 }
 
 pub(super) fn days_to_tm(days: i32) -> Tm {
@@ -200,4 +232,51 @@ pub(super) fn time_overflows(hour: i32, min: i32, sec: i32, fsec: i32) -> bool {
     let time = ((i64::from(hour) * 60 + i64::from(min)) * 60 + i64::from(sec)) * USECS_PER_SEC
         + i64::from(fsec);
     time > USECS_PER_DAY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_time_has_the_fields_that_a_timestamp_has() {
+        for micros in [
+            MIN_TIMESTAMP,
+            -USECS_PER_DAY,
+            -1,
+            0,
+            USECS_PER_DAY * 366 + 123_456,
+            END_TIMESTAMP - 1,
+        ] {
+            let (tm, fsec) = local_to_tm(micros);
+            let (expected, expected_fsec) = timestamp_to_tm(micros).unwrap();
+            assert_eq!(
+                (tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec, fsec),
+                (
+                    expected.year,
+                    expected.mon,
+                    expected.mday,
+                    expected.hour,
+                    expected.min,
+                    expected.sec,
+                    expected_fsec
+                )
+            );
+            assert_eq!(tm_to_local(&tm, fsec), Some(micros));
+        }
+    }
+
+    #[test]
+    fn a_local_time_can_be_the_day_before_the_first_timestamp() {
+        let (tm, fsec) = local_to_tm(MIN_TIMESTAMP - 5 * USECS_PER_HOUR);
+        assert_eq!(
+            (tm.year, tm.mon, tm.mday, tm.hour, fsec),
+            (-4713, 11, 23, 19, 0)
+        );
+        assert!(timestamp_to_tm(MIN_TIMESTAMP - 5 * USECS_PER_HOUR).is_none());
+        assert_eq!(
+            tm_to_local(&tm, fsec),
+            Some(MIN_TIMESTAMP - 5 * USECS_PER_HOUR)
+        );
+    }
 }

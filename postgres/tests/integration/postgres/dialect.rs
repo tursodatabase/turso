@@ -511,11 +511,11 @@ fn test_postgres_create_schema_with_empty_search_path(db: TempDatabase) {
         ))
         .unwrap();
         conn.execute("DROP SCHEMA IF EXISTS s CASCADE").unwrap();
-        conn.execute("CREATE SCHEMA s CREATE TABLE t (a int) CREATE VIEW v AS SELECT a FROM t")
+        conn.execute("CREATE SCHEMA s CREATE TABLE t (a int) CREATE INDEX t_a ON t (a)")
             .unwrap();
         conn.execute("INSERT INTO s.t VALUES (1)").unwrap();
         let rows = conn
-            .prepare("SELECT a FROM s.v")
+            .prepare("SELECT a FROM s.t")
             .unwrap()
             .run_collect_rows()
             .unwrap();
@@ -601,7 +601,6 @@ fn schemas_are_stored_in_the_main_database(db: TempDatabase) {
     conn.execute("SET search_path TO app").unwrap();
     conn.execute("CREATE TABLE u (x int)").unwrap();
     conn.execute("CREATE INDEX u_x ON u (x)").unwrap();
-    conn.execute("CREATE VIEW v AS SELECT 3 AS x").unwrap();
     conn.execute("INSERT INTO u VALUES (2)").unwrap();
 
     let path = db.path.clone();
@@ -624,14 +623,14 @@ fn schemas_are_stored_in_the_main_database(db: TempDatabase) {
     .unwrap();
     let conn = turso_pg::Connection::connect(&db).unwrap();
     let mut rows = conn
-        .query("SELECT x FROM app.t UNION ALL SELECT x FROM app.u UNION ALL SELECT x FROM app.v")
+        .query("SELECT x FROM app.t UNION ALL SELECT x FROM app.u")
         .unwrap()
         .unwrap();
     let mut values = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {
         values.push(rows.row().unwrap().get_value(0).to_string());
     }
-    assert_eq!(values, ["1", "2", "3"]);
+    assert_eq!(values, ["1", "2"]);
     conn.execute("DROP INDEX app.u_x").unwrap();
     assert!(conn.execute("CREATE SCHEMA empty").is_err());
 }
@@ -666,32 +665,6 @@ fn altering_the_columns_of_a_table_of_a_schema_survives_reopening(db: TempDataba
     assert_eq!(rows_of(&conn, "SELECT * FROM app.u"), ["3"]);
     conn.execute("INSERT INTO t VALUES (5)").unwrap();
     assert_eq!(rows_of(&conn, "SELECT * FROM t"), ["5"]);
-}
-
-#[turso_macros::test]
-fn a_view_with_distinct_on_survives_a_column_rename_and_reopening(db: TempDatabase) {
-    let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE t (a int, b int)").unwrap();
-    conn.execute("INSERT INTO t VALUES (1, 10), (1, 20), (2, 5), (2, 30)")
-        .unwrap();
-    conn.execute("CREATE VIEW v AS SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC")
-        .unwrap();
-    conn.execute("ALTER TABLE t RENAME COLUMN a TO z").unwrap();
-    assert_eq!(rows_of(&conn, "SELECT * FROM v"), ["1|20", "2|30"]);
-
-    let path = db.path.clone();
-    let io = db.io.clone();
-    drop(conn);
-    drop(db);
-    let db = turso_pg::open_database_with_io(
-        io,
-        path.to_str().unwrap(),
-        turso_core::OpenFlags::default(),
-        turso_core::DatabaseOpts::new(),
-    )
-    .unwrap();
-    let conn = turso_pg::Connection::connect(&db).unwrap();
-    assert_eq!(rows_of(&conn, "SELECT * FROM v"), ["1|20", "2|30"]);
 }
 
 fn rows_of(conn: &turso_pg::Connection, sql: &str) -> Vec<String> {
@@ -951,7 +924,6 @@ fn a_user_cannot_name_an_object_like_a_schema_stores_its_objects(db: TempDatabas
         "CREATE TABLE __turso_ns1_u (x int)",
         "CREATE TABLE public.__turso_ns1_u (x int)",
         "CREATE TABLE app.__turso_ns2_u (x int)",
-        "CREATE VIEW __turso_ns1_v AS SELECT 1 AS x",
         "CREATE INDEX __turso_ns1_i ON app.t (x)",
         "CREATE SEQUENCE __turso_ns1_s",
         "ALTER TABLE app.t RENAME TO __turso_ns1_u",
@@ -3979,14 +3951,14 @@ fn test_postgres_update_with_alias(db: TempDatabase) {
 fn test_postgres_booleq_boolne(db: TempDatabase) {
     let conn = db.connect_postgres();
 
-    conn.execute("CREATE TABLE booltbl (f1 INTEGER)").unwrap();
-    conn.execute("INSERT INTO booltbl VALUES (1)").unwrap();
-    conn.execute("INSERT INTO booltbl VALUES (0)").unwrap();
-    conn.execute("INSERT INTO booltbl VALUES (1)").unwrap();
+    conn.execute("CREATE TABLE booltbl (f1 BOOLEAN)").unwrap();
+    conn.execute("INSERT INTO booltbl VALUES (true)").unwrap();
+    conn.execute("INSERT INTO booltbl VALUES (false)").unwrap();
+    conn.execute("INSERT INTO booltbl VALUES (true)").unwrap();
 
-    // booleq: select rows where f1 equals 0 (false)
+    // booleq: select rows where f1 equals false
     let mut rows = conn
-        .query("SELECT f1 FROM booltbl WHERE booleq(0, f1)")
+        .query("SELECT f1 FROM booltbl WHERE booleq(false, f1)")
         .unwrap()
         .unwrap();
     let StepResult::Row = rows.step().unwrap() else {
@@ -3998,9 +3970,9 @@ fn test_postgres_booleq_boolne(db: TempDatabase) {
     };
     drop(rows);
 
-    // boolne: select rows where f1 is not equal to 0
+    // boolne: select rows where f1 is not equal to false
     let mut rows = conn
-        .query("SELECT f1 FROM booltbl WHERE boolne(f1, 0)")
+        .query("SELECT f1 FROM booltbl WHERE boolne(f1, false)")
         .unwrap()
         .unwrap();
     let StepResult::Row = rows.step().unwrap() else {
@@ -4699,7 +4671,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_init_privs', 'pg_class', 'pg_namespace') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_attrdef', 'pg_description', 'pg_enum', 'pg_index', 'pg_init_privs', 'pg_class', 'pg_namespace', 'pg_policy', 'pg_sequence') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {

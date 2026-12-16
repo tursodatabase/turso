@@ -76,8 +76,8 @@ use crate::{
         insn::{IdxInsertFlags, Insn, SavepointOp},
     },
     CaptureDataChangesInfo, CdcVersion, CheckpointMode, Clock, Completion, ConnectOpts, Connection,
-    Database, DatabaseStorage, Double, IOExt, MonotonicInstant, MvCursor, OpenFlags, QueryMode,
-    Statement, TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
+    Database, DatabaseStorage, Double, IOExt, MvCursor, OpenFlags, QueryMode, Statement,
+    TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
 };
 use crate::{
     error::{
@@ -1312,6 +1312,21 @@ pub fn op_open_read(
 
     invalidate_deferred_seeks_for_cursor(state, *cursor_id);
 
+    // A subquery that runs once for each row of the outer query opens its
+    // cursors again each time. As op_open_write does, the cursor that is
+    // still open on the same b-tree is used again. It forgets its position,
+    // as OP_ReopenIdx of SQLite does with sqlite3BtreeClearCursor, so that it
+    // gives no row until the next Rewind, Last or seek, as a new cursor.
+    if open_read_can_reuse_cursor(program, state, *cursor_id, *root_page, *db) {
+        match state.cursors[*cursor_id].as_mut() {
+            Some(Cursor::BTree(cursor, ..)) => cursor.clear_position(),
+            Some(Cursor::Dyn(cursor, ..)) => cursor.clear_position(),
+            _ => unreachable!("only a b-tree cursor is used again"),
+        }
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+
     let pager = pager_for_db(connection, pager, *db)?;
     let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
@@ -1494,6 +1509,29 @@ pub fn op_open_read(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether the cursor in slot `cursor_id` is a b-tree cursor that is still
+/// open on `root_page` of database `db`, so that an OpenRead of this b-tree
+/// can use it again. The schema table is not reused: a new cursor on it reads
+/// whether the database is initialized, and a statement can initialize it.
+fn open_read_can_reuse_cursor(
+    program: &Program,
+    state: &ProgramState,
+    cursor_id: crate::vdbe::CursorID,
+    root_page: i64,
+    db: usize,
+) -> bool {
+    if root_page == 1 || state.cursor_databases[cursor_id] != Some(db) {
+        return false;
+    }
+    if !matches!(
+        program.cursor_ref[cursor_id].1,
+        CursorType::BTreeTable(_) | CursorType::BTreeIndex(_)
+    ) {
+        return false;
+    }
+    is_btree_cursor_on_root_page(state.cursors[cursor_id].as_ref(), root_page)
 }
 
 pub fn op_vopen(
@@ -2708,7 +2746,7 @@ pub fn op_type_check(
                             value_type,
                             col.ty_str,
                             table_reference.name.as_str(),
-                            col.name.as_deref().unwrap_or("")
+                            col.name.as_str()
                         )));
                     }
                 }
@@ -4472,6 +4510,30 @@ pub fn op_row_security_violation(
 ) -> InsnResult {
     load_insn!(RowSecurityViolation { denial }, insn);
     Err(LimboError::PermissionDenied(denial.clone()).into())
+}
+
+pub fn op_check_permissions(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(CheckPermissions { relation }, insn);
+    crate::translate::roles::check_relation_permissions(connection, relation)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+pub(super) fn op_not_supported(
+    _program: &Program,
+    _state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(NotSupported { message }, insn);
+    Err(LimboError::NotSupported(message.clone()).into())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -11823,11 +11885,8 @@ impl<'a> StatementClock<'a> {
     }
 }
 
+#[turso_macros::delegate(to = *self.io)]
 impl Clock for StatementClock<'_> {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.io.current_time_monotonic()
-    }
-
     fn current_time_wall_clock(&self) -> WallClockInstant {
         let now = self
             .now
@@ -13802,7 +13861,7 @@ pub fn op_open_write(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
+    pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         OpenWrite {
@@ -13816,8 +13875,10 @@ pub fn op_open_write(
     if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
-    let pager = connection.get_pager_from_database_index(db)?;
-    let mv_store = connection.mv_store_for_db(*db);
+    // A multi-row INSERT runs OpenWrite on its indexes for each row, so the
+    // main database takes the fast paths that op_open_read also uses.
+    let pager = pager_for_db(connection, pager, *db)?;
+    let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
 
     if let (_, CursorType::IndexMethod(module)) = &program.cursor_ref[*cursor_id] {
@@ -13879,11 +13940,8 @@ pub fn op_open_write(
     };
 
     // Reuse the existing cursor if the root_page matches (same table/index)
-    let can_reuse_cursor = match cursors.get(*cursor_id) {
-        Some(Some(Cursor::BTree(btree_cursor, ..))) => btree_cursor.root_page() == root_page,
-        Some(Some(Cursor::Dyn(btree_cursor, ..))) => btree_cursor.root_page() == root_page,
-        _ => false,
-    };
+    let can_reuse_cursor =
+        is_btree_cursor_on_root_page(cursors.get(*cursor_id).and_then(Option::as_ref), root_page);
 
     if !can_reuse_cursor {
         let cursor_work = state.cursor_work.clone();
@@ -13983,6 +14041,17 @@ pub fn op_open_write(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether `cursor` is a b-tree cursor on `root_page`: a [Cursor::BTree], or a cursor behind a
+/// trait object such as the MVCC cursor. An OpenRead or an OpenWrite of this b-tree can use the
+/// cursor again.
+fn is_btree_cursor_on_root_page(cursor: Option<&Cursor>, root_page: i64) -> bool {
+    match cursor {
+        Some(Cursor::BTree(cursor, ..)) => cursor.root_page() == root_page,
+        Some(Cursor::Dyn(cursor, ..)) => cursor.root_page() == root_page,
+        _ => false,
+    }
 }
 
 pub fn op_copy(
@@ -14703,10 +14772,16 @@ pub fn op_sequence_compute_next(
                     // autoinc path.
                     return Err(crate::LimboError::DatabaseFull.into());
                 } else {
-                    return Err(crate::LimboError::SequenceExhausted {
-                        name: seq.name.clone(),
-                        ascending: seq.increment_by > 0,
-                    }
+                    let ascending = seq.increment_by > 0;
+                    return Err(crate::LimboError::sequence_exhausted(
+                        seq.name.clone(),
+                        ascending,
+                        if ascending {
+                            seq.max_value
+                        } else {
+                            seq.min_value
+                        },
+                    )
                     .into());
                 }
             } else {
@@ -14981,12 +15056,13 @@ pub fn op_sequence_begin_inner_tx(
             db,
             path_kind_reg,
             saved_outer_reg,
+            read_only,
         },
         insn
     );
 
     let conn = connection.clone();
-    if conn.is_tx_read_only() {
+    if !read_only && conn.is_tx_read_only() {
         return Err(LimboError::ReadOnly.into());
     }
     let Some(mv_store) = conn.mv_store_for_db(*db) else {
@@ -15078,6 +15154,7 @@ pub fn op_sequence_commit_inner_tx(
             path_kind_reg,
             saved_outer_reg,
             status_reg,
+            read_only,
         },
         insn
     );
@@ -15116,6 +15193,21 @@ pub fn op_sequence_commit_inner_tx(
             .into());
         }
     };
+
+    if *read_only {
+        if let Some((inner_tx_id, _)) = conn.get_mv_tx_for_db(*db) {
+            if mv_store.is_tx_rollbackable(inner_tx_id) {
+                mv_store.rollback_tx(inner_tx_id, pager.clone(), &conn, *db);
+            }
+        }
+        state.sequence_inner_tx_pending = None;
+        conn.set_mv_tx_for_db(*db, saved_outer);
+        state
+            .registers
+            .set_value(*status_reg, Value::from_i64(SEQ_COMMIT_STATUS_OK));
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
 
     // First entry for this opcode invocation: build the
     // CommitStateMachine. On subsequent re-entries (after a yielded
@@ -17583,8 +17675,6 @@ pub fn op_drop_column(
             .get_column_at(*column_index)
             .expect("column being ALTERed should be in schema")
             .name
-            .as_ref()
-            .expect("column being ALTERed should be named")
             .clone()
     });
 
@@ -17695,20 +17785,22 @@ fn views_broken_by_dropped_column(
         .relation_dependents(schema, namespace, table)
         .iter()
         .rev()
-        .filter(|dependent| {
-            let DependentObject::View { namespace, name } = &dependent.object;
-            let view_select_sql = select_from_view_sql(conn, db, schema, *namespace, name);
+        .filter_map(|dependent| match &dependent.object {
+            DependentObject::View { namespace, name } => Some((dependent, *namespace, name)),
+            // The foreign keys that reference the table do not read its
+            // columns.
+            DependentObject::ForeignKey { .. } => None,
+        })
+        .filter(|(_, view_namespace, name)| {
+            let view_select_sql = select_from_view_sql(conn, db, schema, *view_namespace, name);
             conn.prepare_sqlite(view_select_sql.as_str()).is_err()
         })
-        .map(|dependent| {
-            let DependentObject::View {
-                namespace: view_namespace,
-                name,
-            } = &dependent.object;
+        .map(|(dependent, view_namespace, name)| {
             if dependent.depends_on.0 == namespace && dependent.depends_on.1 == table {
                 let view_name =
                     conn.dialect()
-                        .relation_name_in_messages(conn, schema, *view_namespace, name);
+                        .relation_name_in_messages(conn, schema, view_namespace, name);
+
                 format!("view {view_name} depends on {dropped}")
             } else {
                 crate::translate::view::describe_dependent(conn, schema, dependent)
@@ -17810,8 +17902,6 @@ pub fn op_alter_column(
             .get_column_at(*column_index)
             .expect("column being ALTERed should be in schema")
             .name
-            .as_ref()
-            .expect("column being ALTERed should be named")
             .clone();
         let new_column = table
             .btree()
@@ -17926,7 +18016,9 @@ pub fn op_alter_column(
                     }
                 }
                 if *rename {
-                    btree.columns_mut()[*column_index].name = Some(new_name.clone());
+                    btree.columns_mut()[*column_index]
+                        .name
+                        .clone_from(&new_name);
                 } else {
                     btree.columns_mut()[*column_index] = new_column.clone();
                 }
@@ -17953,9 +18045,7 @@ pub fn op_alter_column(
                                 .columns()
                                 .get(ic.pos_in_table)
                                 .expect("indexed column position should exist");
-                            if let Some(name) = &table_column.name {
-                                ic.name.clone_from(name);
-                            }
+                            ic.name.clone_from(&table_column.name);
                             ic.default.clone_from(&table_column.default);
                             ic.expr = table_column
                                 .generated_expr()
@@ -18030,6 +18120,18 @@ pub fn op_alter_column(
                     if domain_not_null {
                         btree.columns_mut()[*column_index].set_notnull(true);
                     }
+
+                    // The REFERENCES clauses of the new definition replace
+                    // those of the old one, as in the stored SQL. Do this
+                    // before the loop below. A new clause can name the old
+                    // column of this table, as in `a TO a2 REFERENCES c(a)`,
+                    // and the loop renames that column to a2, as ALTER COLUMN
+                    // does in the stored SQL.
+                    btree.replace_column_foreign_keys(
+                        &new_name,
+                        &definition.constraints,
+                        conn.dialect().supports_namespaces(),
+                    )?;
                 }
 
                 // Update this table's OWN foreign keys: if self-referencing, rename the
@@ -18629,26 +18731,15 @@ pub fn op_hash_distinct(
         .get_mut(&data.hash_table_id)
         .expect("hash table exists");
 
-    // Stage the key values in a per-statement scratch Vec; try_clone_from
-    // reuses each slot's allocation across rows.
+    // Stage the key values in a per-statement scratch Vec, which the refill
+    // reuses across rows.
+    refill_from_registers(
+        &mut state.distinct_key_values,
+        &state.registers,
+        data.key_start_reg,
+        data.num_keys,
+    )?;
     let key_values = &mut state.distinct_key_values;
-    key_values.truncate(data.num_keys);
-    for (i, dst) in key_values.iter_mut().enumerate() {
-        dst.try_clone_from(state.registers[data.key_start_reg + i].get_value())?;
-    }
-    // Clone new values
-    if key_values.len() < data.num_keys {
-        key_values.try_reserve(data.num_keys)?;
-        for i in key_values.len()..data.num_keys {
-            key_values
-                .push_within_capacity(
-                    state.registers[data.key_start_reg + i]
-                        .get_value()
-                        .try_clone()?,
-                )
-                .unwrap();
-        }
-    }
 
     let mut key_refs: SmallVec<[ValueRef; 2]> = SmallVec::with_capacity(data.num_keys);
     key_refs.extend(key_values.iter().map(|v| v.as_ref()));
@@ -18736,32 +18827,19 @@ pub fn op_hash_probe<C, P>(
     let num_payload = *num_payload as usize;
     let probe_rowid_reg = probe_rowid_reg.map(|r| r as usize);
     let (probe_keys, partition_idx, probe_buffered) =
-        if let Some(op_state) = state.active_op_state.hash_probe().take() {
-            if op_state.hash_table_id == hash_table_id {
-                (
-                    op_state.probe_keys,
-                    Some(op_state.partition_idx),
-                    op_state.probe_buffered,
-                )
-            } else {
-                // Different hash table, read fresh keys
-                let keys = (0..num_keys)
-                    .map(|i| {
-                        let reg = &state.registers[key_start_reg + i];
-                        reg.get_value().clone()
-                    })
-                    .try_collect()?;
-                (keys, None, false)
-            }
-        } else {
-            // First entry, read probe keys from registers
-            let keys = (0..num_keys)
-                .map(|i| {
-                    let reg = &state.registers[key_start_reg + i];
-                    reg.get_value().clone()
-                })
-                .try_collect()?;
-            (keys, None, false)
+        match state.active_op_state.hash_probe().take() {
+            Some(op_state) if op_state.hash_table_id == hash_table_id => (
+                op_state.probe_keys,
+                Some(op_state.partition_idx),
+                op_state.probe_buffered,
+            ),
+            // A first entry, or the state of a different hash table: read the keys
+            // from the registers.
+            _ => (
+                read_probe_keys(state, hash_table_id, key_start_reg, num_keys)?,
+                None,
+                false,
+            ),
         };
 
     let Some(hash_table) = state.hash_tables.get_mut(&hash_table_id) else {
@@ -18870,6 +18948,47 @@ pub fn op_hash_probe<C, P>(
             }
         }
     }
+}
+
+/// Reads the probe keys of [Insn::HashProbe] from their registers. A new probe
+/// of an in-memory table does not use the keys of the last probe again, so the
+/// new keys replace them in their list, and a probe does not allocate a new
+/// list for each row.
+fn read_probe_keys(
+    state: &mut ProgramState,
+    hash_table_id: usize,
+    key_start_reg: usize,
+    num_keys: usize,
+) -> Result<crate::alloc::Vec<Value>> {
+    let mut keys = state
+        .hash_tables
+        .get_mut(&hash_table_id)
+        .and_then(HashTable::take_probe_keys)
+        .unwrap_or_else(|| crate::alloc::vec![]);
+    refill_from_registers(&mut keys, &state.registers, key_start_reg, num_keys)?;
+    Ok(keys)
+}
+
+/// Sets `values` to a copy of the values of the `count` registers from
+/// `start`, written over the values that are there. `try_clone_from` reuses
+/// the text or blob allocation of each old value, so a refill for each row
+/// allocates only when a value needs more room than the old one had.
+fn refill_from_registers(
+    values: &mut crate::alloc::Vec<Value>,
+    registers: &super::registers::Registers,
+    start: usize,
+    count: usize,
+) -> Result<()> {
+    values.truncate(count);
+    values.try_reserve_exact(count - values.len())?;
+    for i in 0..count {
+        let value = registers[start + i].get_value();
+        match values.get_mut(i) {
+            Some(old) => old.try_clone_from(value)?,
+            None => values.push(value.try_clone()?),
+        }
+    }
+    Ok(())
 }
 
 pub fn op_hash_next(

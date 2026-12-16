@@ -1,8 +1,9 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    Distinctness, InSeekSource, JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation,
-    OuterQueryReference, QueryDestination, Search, TableReferences, Window,
+    default_column_name, result_column_name_from_subquery, Distinctness, InSeekSource,
+    JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation, OuterQueryReference,
+    QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
@@ -25,7 +26,7 @@ use crate::translate::insert::expr_contains_subquery;
 use crate::translate::optimizer::{optimize_plan, Optimizable};
 use crate::translate::plan::SubqueryOrigin;
 use crate::translate::plan::{
-    GroupBy, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
+    GroupBy, NameSource, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
 };
 use crate::translate::planner::{
     append_vtab_predicates_to_where_clause, bind_join_conditions,
@@ -434,18 +435,21 @@ fn prepare_first_compound_arm(
     query_destination: &QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Box<SelectPlan>> {
-    prepare_one_select_plan(
-        first_arm,
-        resolver,
-        program,
-        None,
-        vec![],
-        scope,
-        outer_query_refs,
-        query_destination.clone(),
-        connection,
-        false,
-    )
+    // As in PostgreSQL, each arm is a query inside the compound SELECT.
+    resolver.required_permissions.in_query(|| {
+        prepare_one_select_plan(
+            first_arm,
+            resolver,
+            program,
+            None,
+            vec![],
+            scope,
+            outer_query_refs,
+            query_destination.clone(),
+            connection,
+            false,
+        )
+    })
 }
 
 /// Plans a compound SELECT: the plan of its first arm and the compound arms
@@ -475,18 +479,20 @@ fn prepare_compound_select_plan(
     } in compound_arms
     {
         push_compound_arm(&mut left, last, operator);
-        last = prepare_one_select_plan(
-            compound_select,
-            resolver,
-            program,
-            None,
-            vec![],
-            scope,
-            outer_query_refs,
-            query_destination.clone(),
-            connection,
-            false,
-        )?;
+        last = resolver.required_permissions.in_query(|| {
+            prepare_one_select_plan(
+                compound_select,
+                resolver,
+                program,
+                None,
+                vec![],
+                scope,
+                outer_query_refs,
+                query_destination.clone(),
+                connection,
+                false,
+            )
+        })?;
     }
 
     finish_compound_select_plan(
@@ -693,11 +699,11 @@ fn finish_select_plan(
     let SelectHead {
         columns,
         where_clause,
-        mut group_by,
-        mut distinctness,
+        group_by,
+        distinctness,
         window_clause,
         where_predicates,
-        mut vtab_predicates,
+        vtab_predicates,
         table_references,
         limit,
         order_by,
@@ -778,168 +784,97 @@ fn finish_select_plan(
             .catalog
             .dialect
             .exists_drops_result_columns(&exists_query);
-    let mut named_windows: Vec<NamedWindowDef> = Vec::with_capacity(window_clause.len());
-    {
-        trace_stack!("bind_windows");
-        for window_def in window_clause.iter() {
-            let name = normalize_ident(resolver.schema().ident_rules(), window_def.name.as_str());
-            let mut partition_by: Vec<_> = window_def
-                .window
-                .partition_by
-                .iter()
-                .map(|arg| *arg.clone())
-                .collect();
-            let mut order_by: Vec<_> = window_def
-                .window
-                .order_by
-                .iter()
-                .map(|col| {
-                    (
-                        *col.expr.clone(),
-                        col.order.unwrap_or(SortOrder::Asc),
-                        col.nulls,
-                    )
-                })
-                .collect();
-            // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
-            // (sqlite3WindowChain, window.c:1276). SQLite's grammar
-            // only chains within the WINDOW clause, so:
-            // - only EARLIER definitions are candidates, and
-            // - the first definition is never chained — its base
-            //   name (or a forward reference) is silently ignored,
-            //   not an error.
-            if let Some(base) = &window_def.window.base {
-                if !named_windows.is_empty() {
-                    let base_name = normalize_ident(resolver.schema().ident_rules(), base.as_str());
-                    let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
-                        crate::bail_parse_error!("no such window: {}", base_name);
-                    };
-                    if !window_def.window.partition_by.is_empty() {
-                        crate::bail_parse_error!(
-                            "cannot override PARTITION clause of window: {}",
-                            base_name
-                        );
-                    }
-                    let base_bound = base_def
-                        .bound
-                        .as_ref()
-                        .expect("named defs retain bound until function resolution");
-                    if !base_bound.order_by.is_empty() && !order_by.is_empty() {
-                        crate::bail_parse_error!(
-                            "cannot override ORDER BY clause of window: {}",
-                            base_name
-                        );
-                    }
-                    if base_def.user_frame_clause.is_some() {
-                        crate::bail_parse_error!(
-                            "cannot override frame specification of window: {}",
-                            base_name
-                        );
-                    }
-                    partition_by.clone_from(&base_bound.partition_by);
-                    if order_by.is_empty() {
-                        order_by.clone_from(&base_bound.order_by);
-                    }
-                }
-            }
-            named_windows.push(NamedWindowDef {
-                name,
-                user_frame_clause: window_def.window.frame_clause.clone(),
-                bound: Some(NamedWindowBound {
-                    partition_by,
-                    order_by,
-                }),
-                names_bound: false,
-            });
-        }
-        // SQLite resolves the names in a named window only when a call uses
-        // the window: sqlite3WindowUpdate copies the window into the call,
-        // and resolveExprStep then resolves the copy (resolve.c:1315-1320).
-        // resolveSelectStep resolves the WINDOW clause itself only when it
-        // renames objects (resolve.c:1997). So a window that no call uses
-        // is dropped: it reports no error and computes no aggregate. The
-        // first call that uses a window binds it (bind_named_window).
-        let mut used_names = used_window_names(
-            program.ident_rules(),
-            columns
-                .iter()
-                .filter_map(|column| match column {
-                    ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
-                    _ => None,
-                })
-                .chain(order_by.iter().map(|column| column.expr.as_ref())),
-        )?;
-        // SQLite's parser puts each window at the front of the list, and
-        // windowFind (window.c:631) takes the first match, so a call uses the
-        // last window with its name. An earlier one is never resolved.
-        // A scan from the end keeps that window, and removes its name.
-        named_windows.reverse();
-        named_windows.retain(|named_window| used_names.remove(&named_window.name));
-        named_windows.reverse();
-    }
+    let named_windows = bind_window_clause(&window_clause, &columns, &order_by, resolver, program)?;
     let query = QueryBindContext::select(named_windows);
+    let outer_scope = scope;
     let scope = &BindScope {
         query: Some(&query),
         allows_aggregates: true,
-        ..*scope
+        ..*outer_scope
     };
 
-    {
-        trace_stack!("bind_result_columns");
-        for column in columns.into_iter() {
-            match column {
-                ResultColumn::Star | ResultColumn::TableStar(_) => {
-                    unreachable!("expand_select replaces every * in the result columns")
-                }
-                ResultColumn::Expr(mut expr, maybe_alias) => {
-                    // Take the name before binding replaces the identifier.
-                    let written_name =
-                        column_reference_name(&expr).map(|name| name.as_str().to_string());
-                    bind_names_and_subqueries(
-                        &mut expr,
-                        Some(&mut plan.table_references),
-                        &BindScope {
-                            clause: SubqueryOrigin::SelectList,
-                            never_evaluated: bind_as_never_evaluated,
-                            computes_aggregates: true,
-                            allows_windows: true,
-                            ..*scope
-                        },
-                        resolver,
-                        program,
-                        connection,
-                    )?;
-                    let contains_aggregates =
-                        first_aggregate_without_over_clause(&expr, resolver)?.is_some();
-                    let (alias, implicit_column_name, written_name) = match maybe_alias {
-                        Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                            (Some(name.into_string()), None, None)
-                        }
-                        Some(ast::As::ImplicitColumnName(name)) => {
-                            (None, Some(name.into_string()), written_name)
-                        }
-                        Some(ast::As::ReplacedColumnName(name)) => {
-                            (None, None, Some(name.into_string()))
-                        }
-                        None => (None, None, written_name),
-                    };
-                    plan.result_columns.push(ResultSetColumn {
-                        alias,
-                        implicit_column_name,
-                        written_name,
-                        expr: *expr,
-                        contains_aggregates,
-                        values_type: None,
-                    });
-                }
-            }
-        }
-    }
+    bind_result_columns(
+        columns,
+        &mut plan,
+        scope,
+        bind_as_never_evaluated,
+        resolver,
+        program,
+        connection,
+    )?;
 
     if plan.result_columns.len() > crate::types::MAX_COLUMN {
         crate::bail_parse_error!("too many columns in result set");
     }
 
+    bind_clauses_and_plan(
+        plan,
+        query,
+        SelectClauses {
+            where_clause,
+            group_by,
+            distinctness,
+            vtab_predicates,
+            order_by,
+            limit,
+            bind_as_never_evaluated,
+            columns_never_evaluated,
+            exists_query,
+        },
+        outer_scope,
+        resolver,
+        program,
+        connection,
+    )
+}
+
+/// The clauses of a SELECT core that [bind_clauses_and_plan] binds.
+struct SelectClauses {
+    where_clause: Option<Box<ast::Expr>>,
+    group_by: Option<ast::GroupBy>,
+    distinctness: Option<ast::SelectDistinctness>,
+    vtab_predicates: Vec<ast::Expr>,
+    order_by: Vec<ast::SortedColumn>,
+    limit: Option<ast::Limit>,
+    /// The ORDER BY is bound as never evaluated, as in an EXISTS query.
+    bind_as_never_evaluated: bool,
+    columns_never_evaluated: bool,
+    exists_query: ExistsQuery,
+}
+
+/// Binds the names of the WHERE, HAVING, GROUP BY, ORDER BY, DISTINCT ON and
+/// LIMIT clauses of `plan`, whose result columns are bound, and then plans
+/// these clauses. `scope` is the scope that [finish_select_plan] was given.
+///
+/// [finish_select_plan] is on the stack one time for each level of nested
+/// subquery. This function is not inlined, so that its values are in the
+/// stack only while a subquery in one of these clauses is bound.
+#[inline(never)]
+fn bind_clauses_and_plan(
+    mut plan: SelectPlan,
+    query: QueryBindContext,
+    clauses: SelectClauses,
+    scope: &BindScope,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<Box<SelectPlan>> {
+    let SelectClauses {
+        where_clause,
+        mut group_by,
+        mut distinctness,
+        mut vtab_predicates,
+        order_by,
+        limit,
+        bind_as_never_evaluated,
+        columns_never_evaluated,
+        exists_query,
+    } = clauses;
+    let scope = &BindScope {
+        query: Some(&query),
+        allows_aggregates: true,
+        ..*scope
+    };
     let mut having_predicates = None;
     let mut key = Vec::with_capacity(order_by.len());
     let aggregates_before_order_by;
@@ -1158,7 +1093,72 @@ fn finish_select_plan(
     } = query;
     plan.non_from_clause_subqueries = subqueries.into_inner();
     plan.aggregates = aggregates.into_inner();
-    let (mut windows, _) = windows.into_inner();
+    let (windows, _) = windows.into_inner();
+    plan_bound_select(
+        plan,
+        BoundSelectClauses {
+            group_by,
+            having_predicates,
+            distinctness,
+            key,
+            order_by_errors,
+            order_by_codegen_error,
+            codegen_error,
+            windows,
+            aggregates_before_order_by,
+            columns_never_evaluated,
+            exists_query,
+        },
+        resolver,
+        program,
+    )
+}
+
+/// The clauses of a SELECT core after [finish_select_plan] has bound their
+/// names, for [plan_bound_select].
+struct BoundSelectClauses {
+    group_by: Option<ast::GroupBy>,
+    having_predicates: Option<Vec<ast::Expr>>,
+    distinctness: Option<ast::SelectDistinctness>,
+    /// The ORDER BY terms.
+    key: Vec<(Box<ast::Expr>, ast::SortOrder, Option<ast::NullsOrder>)>,
+    /// The error that the code of each ORDER BY term reports, in the order of
+    /// `key`.
+    order_by_errors: Vec<Option<crate::LimboError>>,
+    order_by_codegen_error: std::cell::RefCell<Option<crate::LimboError>>,
+    codegen_error: std::cell::RefCell<Option<crate::LimboError>>,
+    windows: Vec<crate::translate::plan::Window>,
+    aggregates_before_order_by: usize,
+    columns_never_evaluated: bool,
+    exists_query: ExistsQuery,
+}
+
+/// Plans the GROUP BY, ORDER BY, DISTINCT ON and windows of `plan`, whose
+/// names are bound.
+///
+/// [finish_select_plan] is on the stack one time for each level of nested
+/// subquery. This function is not inlined, so that its values are not in that
+/// frame while the nested subqueries are bound.
+#[inline(never)]
+fn plan_bound_select(
+    mut plan: SelectPlan,
+    clauses: BoundSelectClauses,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+) -> Result<Box<SelectPlan>> {
+    let BoundSelectClauses {
+        group_by,
+        having_predicates,
+        distinctness,
+        mut key,
+        mut order_by_errors,
+        order_by_codegen_error,
+        codegen_error,
+        mut windows,
+        aggregates_before_order_by,
+        columns_never_evaluated,
+        exists_query,
+    } = clauses;
 
     {
         trace_stack!("process_group_by");
@@ -1177,7 +1177,7 @@ fn finish_select_plan(
                     .filter(|having| !having.is_empty()),
                     None => None,
                 };
-                plan.group_by = Some(GroupBy {
+                plan.group_by = Some(Box::new(GroupBy {
                     sort_order: Vec::new(),
                     nulls_order: Vec::new(),
                     exprs,
@@ -1185,10 +1185,10 @@ fn finish_select_plan(
                     having,
                     columns_read_by_group_subqueries: Vec::new(),
                     synthesized: false,
-                });
+                }));
             } else {
                 // HAVING without GROUP BY: treat as ungrouped aggregation with filter
-                plan.group_by = Some(GroupBy {
+                plan.group_by = Some(Box::new(GroupBy {
                     sort_order: Vec::new(),
                     nulls_order: Vec::new(),
                     sort_elided: false,
@@ -1196,7 +1196,7 @@ fn finish_select_plan(
                     having: having_predicates,
                     columns_read_by_group_subqueries: Vec::new(),
                     synthesized: false,
-                });
+                }));
             }
         }
     }
@@ -1492,6 +1492,200 @@ fn finish_select_plan(
     Ok(Box::new(plan))
 }
 
+/// Binds the result columns `columns` of `plan` and adds them to it.
+///
+/// [finish_select_plan] is on the stack one time for each level of nested
+/// subquery. This function is not inlined, so that its values are in the
+/// stack only while a subquery in a result column is bound.
+#[inline(never)]
+fn bind_result_columns(
+    columns: Vec<ResultColumn>,
+    plan: &mut SelectPlan,
+    scope: &BindScope,
+    bind_as_never_evaluated: bool,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    trace_stack!("bind_result_columns");
+    for column in columns.into_iter() {
+        match column {
+            ResultColumn::Star | ResultColumn::TableStar(_) => {
+                unreachable!("expand_select replaces every * in the result columns")
+            }
+            ResultColumn::Expr(mut expr, maybe_alias) => {
+                // Take the name before binding replaces the identifier.
+                let written_name =
+                    column_reference_name(&expr).map(|name| name.as_str().to_string());
+                bind_names_and_subqueries(
+                    &mut expr,
+                    Some(&mut plan.table_references),
+                    &BindScope {
+                        clause: SubqueryOrigin::SelectList,
+                        never_evaluated: bind_as_never_evaluated,
+                        computes_aggregates: true,
+                        allows_windows: true,
+                        ..*scope
+                    },
+                    resolver,
+                    program,
+                    connection,
+                )?;
+                let contains_aggregates =
+                    first_aggregate_without_over_clause(&expr, resolver)?.is_some();
+                let (alias, implicit_column_name, written_name) = match maybe_alias {
+                    Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
+                        (Some(name.into_string()), None, None)
+                    }
+                    Some(ast::As::ImplicitColumnName(name)) => {
+                        (None, Some(name.into_string()), written_name)
+                    }
+                    Some(ast::As::ReplacedColumnName(name)) => {
+                        (None, None, Some(name.into_string()))
+                    }
+                    None => {
+                        // A dialect can name a column without a name after a
+                        // scalar subquery in it. Binding the expression added
+                        // the subquery, with its plan, to the query.
+                        let alias = match (&written_name, scope.query) {
+                            (None, Some(query)) => result_column_name_from_subquery(
+                                &expr,
+                                &query.subqueries.borrow(),
+                                resolver,
+                            ),
+                            _ => None,
+                        };
+                        (alias, None, written_name)
+                    }
+                };
+                plan.result_columns.push(ResultSetColumn {
+                    alias,
+                    implicit_column_name,
+                    written_name,
+                    name_source: NameSource::of(&expr, Some(&plan.table_references)),
+                    expr: *expr,
+                    contains_aggregates,
+                    values_type: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+/// The named windows of `window_clause` that a result column or an ORDER BY
+/// term of the query uses, with their bases resolved.
+///
+/// [finish_select_plan] is on the stack one time for each level of nested
+/// subquery. This function is not inlined, so that its values are not in that
+/// frame while the nested subqueries are bound.
+#[inline(never)]
+fn bind_window_clause(
+    window_clause: &[ast::WindowDef],
+    columns: &[ResultColumn],
+    order_by: &[ast::SortedColumn],
+    resolver: &Resolver,
+    program: &ProgramBuilder,
+) -> Result<Vec<NamedWindowDef>> {
+    let mut named_windows: Vec<NamedWindowDef> = Vec::with_capacity(window_clause.len());
+    trace_stack!("bind_windows");
+    for window_def in window_clause.iter() {
+        let name = normalize_ident(resolver.schema().ident_rules(), window_def.name.as_str());
+        let mut partition_by: Vec<_> = window_def
+            .window
+            .partition_by
+            .iter()
+            .map(|arg| *arg.clone())
+            .collect();
+        let mut order_by: Vec<_> = window_def
+            .window
+            .order_by
+            .iter()
+            .map(|col| {
+                (
+                    *col.expr.clone(),
+                    col.order.unwrap_or(SortOrder::Asc),
+                    col.nulls,
+                )
+            })
+            .collect();
+        // Chain a `w2 AS (w1 ORDER BY ...)` definition to its base
+        // (sqlite3WindowChain, window.c:1276). SQLite's grammar
+        // only chains within the WINDOW clause, so:
+        // - only EARLIER definitions are candidates, and
+        // - the first definition is never chained — its base
+        //   name (or a forward reference) is silently ignored,
+        //   not an error.
+        if let Some(base) = &window_def.window.base {
+            if !named_windows.is_empty() {
+                let base_name = normalize_ident(resolver.schema().ident_rules(), base.as_str());
+                let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
+                    crate::bail_parse_error!("no such window: {}", base_name);
+                };
+                if !window_def.window.partition_by.is_empty() {
+                    crate::bail_parse_error!(
+                        "cannot override PARTITION clause of window: {}",
+                        base_name
+                    );
+                }
+                let base_bound = base_def
+                    .bound
+                    .as_ref()
+                    .expect("named defs retain bound until function resolution");
+                if !base_bound.order_by.is_empty() && !order_by.is_empty() {
+                    crate::bail_parse_error!(
+                        "cannot override ORDER BY clause of window: {}",
+                        base_name
+                    );
+                }
+                if base_def.user_frame_clause.is_some() {
+                    crate::bail_parse_error!(
+                        "cannot override frame specification of window: {}",
+                        base_name
+                    );
+                }
+                partition_by.clone_from(&base_bound.partition_by);
+                if order_by.is_empty() {
+                    order_by.clone_from(&base_bound.order_by);
+                }
+            }
+        }
+        named_windows.push(NamedWindowDef {
+            name,
+            user_frame_clause: window_def.window.frame_clause.clone(),
+            bound: Some(NamedWindowBound {
+                partition_by,
+                order_by,
+            }),
+            names_bound: false,
+        });
+    }
+    // SQLite resolves the names in a named window only when a call uses
+    // the window: sqlite3WindowUpdate copies the window into the call,
+    // and resolveExprStep then resolves the copy (resolve.c:1315-1320).
+    // resolveSelectStep resolves the WINDOW clause itself only when it
+    // renames objects (resolve.c:1997). So a window that no call uses
+    // is dropped: it reports no error and computes no aggregate. The
+    // first call that uses a window binds it (bind_named_window).
+    let mut used_names = used_window_names(
+        program.ident_rules(),
+        columns
+            .iter()
+            .filter_map(|column| match column {
+                ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
+                _ => None,
+            })
+            .chain(order_by.iter().map(|column| column.expr.as_ref())),
+    )?;
+    // SQLite's parser puts each window at the front of the list, and
+    // windowFind (window.c:631) takes the first match, so a call uses the
+    // last window with its name. An earlier one is never resolved.
+    // A scan from the end keeps that window, and removes its name.
+    named_windows.reverse();
+    named_windows.retain(|named_window| used_names.remove(&named_window.name));
+    named_windows.reverse();
+    Ok(named_windows)
+}
+
 /// Whether a LIMIT is the constant 0, or is not a constant: it reads a
 /// subquery or calls a function such as random() that is not deterministic.
 // FIXME(pg-const-fold): PostgreSQL folds a constant LIMIT before it decides
@@ -1604,11 +1798,12 @@ fn prepare_values_plan(
         result_columns.push(ResultSetColumn {
             // these result_columns work as placeholders for the values, so the expr doesn't matter
             expr: ast::Expr::Literal(ast::Literal::Numeric(i.to_string())),
-            alias: Some(format!("column{}", i + 1)),
+            alias: Some(default_column_name(i)),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
@@ -1673,11 +1868,19 @@ fn prepare_values_plan(
     Ok(Box::new(plan))
 }
 
-fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
+/// Records the type of each column of a VALUES list in its result column,
+/// which holds only a placeholder. A step that casts the rows afterwards
+/// calls it again.
+pub(crate) fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
         let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
-        plan.result_columns[column].values_type = (is_condition || ty.is_array()).then_some(ty);
+        let is_registered = matches!(
+            ty,
+            crate::translate::expr::expr_type::ExprType::Custom { .. }
+        );
+        plan.result_columns[column].values_type =
+            (is_condition || is_registered || ty.is_array()).then(|| Box::new(ty));
     }
 }
 
@@ -2462,7 +2665,13 @@ fn estimate_num_instructions_for_simple_select(select: &SelectPlan) -> usize {
         })
         .sum();
 
-    20 + table_instructions
+    // The instructions that each SELECT has: Transaction, Goto, Halt and the
+    // ResultRow of its loop. The program has its Init before the estimate.
+    // `SELECT 1` has 5 instructions.
+    let select_instructions = 4;
+
+    select_instructions
+        + table_instructions
         + group_by_instructions
         + order_by_instructions
         + condition_instructions
@@ -2560,6 +2769,9 @@ pub fn emit_simple_count(
         .aggregates
         .first()
         .expect("simple count requires exactly one aggregate");
+    // An entry of the register cache is large, and the first push to a Vec
+    // makes room for 4 entries, so make room for this one only.
+    t_ctx.resolver.expr_to_reg_cache.reserve_exact(1);
     t_ctx
         .resolver
         .cache_aggregate_reg(Cow::Owned(agg.original_expr.clone()), target_reg);

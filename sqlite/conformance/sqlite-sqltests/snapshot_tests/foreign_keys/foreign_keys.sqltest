@@ -1,0 +1,110 @@
+# Foreign Key Bytecode Snapshots
+# These snapshots capture the bytecode of the foreign key checks and actions of
+# INSERT, UPDATE and DELETE, so that a change to how the checks are emitted
+# shows up as a changed snapshot.
+
+@database :memory:
+@skip-file-if mvcc "mvcc has slightly different cursor ids, so skipping it for now"
+
+setup schema {
+    PRAGMA foreign_keys = ON;
+
+    -- A parent key that is the rowid, with a CASCADE child and a deferred child.
+    CREATE TABLE p_rowid (id INTEGER PRIMARY KEY, v TEXT);
+    CREATE TABLE c_rowid (
+        id INTEGER PRIMARY KEY,
+        pid INTEGER REFERENCES p_rowid ON DELETE CASCADE ON UPDATE CASCADE
+    );
+    CREATE TABLE c_deferred (pid INTEGER REFERENCES p_rowid DEFERRABLE INITIALLY DEFERRED);
+
+    -- A NOCASE parent key, and a child key with an index of another collation.
+    CREATE TABLE p_nocase (k TEXT COLLATE NOCASE PRIMARY KEY);
+    CREATE TABLE c_nocase (k TEXT REFERENCES p_nocase ON DELETE SET NULL);
+    CREATE INDEX c_nocase_k ON c_nocase (k);
+
+    -- A composite key with SET DEFAULT.
+    CREATE TABLE p_pair (a INTEGER, b TEXT, UNIQUE (a, b));
+    CREATE TABLE c_pair (
+        a INTEGER DEFAULT 0,
+        b TEXT DEFAULT '',
+        FOREIGN KEY (a, b) REFERENCES p_pair (a, b) ON UPDATE SET DEFAULT
+    );
+
+    -- STRICT tables, with an index on the child key.
+    CREATE TABLE p_strict (k TEXT PRIMARY KEY) STRICT;
+    CREATE TABLE c_strict (k TEXT REFERENCES p_strict) STRICT;
+    CREATE INDEX c_strict_k ON c_strict (k);
+
+    -- A table whose rows reference its own key.
+    CREATE TABLE tree (id INTEGER PRIMARY KEY, k TEXT UNIQUE, parent_k TEXT REFERENCES tree (k));
+}
+
+@setup schema
+snapshot insert-child-of-rowid-parent {
+    INSERT INTO c_rowid VALUES (1, 1);
+}
+
+@setup schema
+snapshot update-child-key-of-rowid-parent {
+    UPDATE c_rowid SET pid = 2 WHERE id = 1;
+}
+
+@setup schema
+snapshot delete-rowid-parent-with-cascade-and-deferred-children {
+    DELETE FROM p_rowid WHERE id = 1;
+}
+
+@setup schema
+snapshot update-rowid-parent-key-with-cascade {
+    UPDATE p_rowid SET id = 2 WHERE id = 1;
+}
+
+@setup schema
+snapshot insert-deferred-child {
+    INSERT INTO c_deferred VALUES (1);
+}
+
+@setup schema
+snapshot insert-child-of-nocase-parent {
+    INSERT INTO c_nocase VALUES ('a');
+}
+
+@setup schema
+snapshot delete-nocase-parent-with-set-null {
+    DELETE FROM p_nocase WHERE k = 'a';
+}
+
+@setup schema
+snapshot insert-composite-child {
+    INSERT INTO c_pair VALUES (1, 'x');
+}
+
+@setup schema
+snapshot update-composite-parent-with-set-default {
+    UPDATE p_pair SET b = 'y' WHERE a = 1;
+}
+
+@setup schema
+snapshot insert-strict-child {
+    INSERT INTO c_strict VALUES ('a');
+}
+
+@setup schema
+snapshot delete-strict-parent-with-indexed-child {
+    DELETE FROM p_strict WHERE k = 'a';
+}
+
+@setup schema
+snapshot insert-row-that-references-itself {
+    INSERT INTO tree VALUES (1, 'a', 'a');
+}
+
+@setup schema
+snapshot update-key-of-row-that-references-itself {
+    UPDATE tree SET k = 'b', parent_k = 'b' WHERE id = 1;
+}
+
+@setup schema
+snapshot delete-row-that-references-itself {
+    DELETE FROM tree WHERE id = 1;
+}

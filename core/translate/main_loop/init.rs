@@ -2,6 +2,7 @@ use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::function::AggFunc;
 use crate::schema::ident::Ident;
+use crate::translate::emitter::delete::indexes_written_by_delete;
 use crate::translate::expr_context::ExprContext;
 
 pub fn init_distinct(
@@ -47,10 +48,9 @@ impl InitLoop {
             "meta_right_joins length must match tables length"
         );
 
-        if matches!(
-            &mode,
-            OperationMode::INSERT | OperationMode::UPDATE { .. } | OperationMode::DELETE
-        ) {
+        // A DELETE prepares its own CDC cursor in emit_row_loop_delete, because a
+        // RowSet DELETE can skip InitLoop.
+        if matches!(&mode, OperationMode::INSERT | OperationMode::UPDATE { .. }) {
             turso_assert_eq!(tables.joined_tables().len(), 1);
             let changed_table = match mode {
                 OperationMode::UPDATE(UpdateRowSource::PrebuiltEphemeralTable {
@@ -63,7 +63,7 @@ impl InitLoop {
                 program,
                 t_ctx.resolver.schema(),
                 changed_table.namespace.database_id,
-                Some(&changed_table.table.legacy_name()),
+                Some(&changed_table.table.legacy_name_ref()),
             )?;
             if let Some((cdc_cursor_id, _)) = prepared {
                 t_ctx.cdc_cursor_id = Some(cdc_cursor_id);
@@ -203,15 +203,16 @@ impl InitLoop {
                                 db: table.namespace.database_id,
                             });
                         }
-                        // For delete, we need to open all the other indexes too for writing
-                        let indices: Vec<_> =
-                            t_ctx
-                                .resolver
-                                .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.name())
-                                        .cloned()
-                                        .collect()
-                                });
+
+                        // Open for writing the other indexes that the DELETE
+                        // writes.
+                        let indices = indexes_written_by_delete(
+                            program,
+                            &t_ctx.resolver,
+                            table.namespace,
+                            table.table.name(),
+                        );
+
                         for index in &indices {
                             if table
                                 .op
@@ -593,11 +594,8 @@ fn right_join_metadata(
             .iter()
             .enumerate()
             .map(|(key_position, &column_position)| {
-                let name = table.table.columns()[column_position]
-                    .name
-                    .clone()
-                    .unwrap_or_default();
-                IndexColumn::new(&name, key_position, CollationSeq::BINARY)
+                let name = &table.table.columns()[column_position].name;
+                IndexColumn::new(name, key_position, CollationSeq::BINARY)
             })
             .try_collect::<crate::alloc::Vec<_>>()?,
         None => crate::alloc::vec![IndexColumn::new("rowid", 0, CollationSeq::BINARY)],

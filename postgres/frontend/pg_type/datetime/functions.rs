@@ -1,16 +1,22 @@
 //! The functions of PostgreSQL's date and time types that are not operators,
 //! registered under the `prosrc` of their `pg_proc` rows.
 
-use super::arithmetic::is_infinite_timestamp;
+use super::arithmetic::{is_infinite_timestamp, truncate_timestamp};
 use super::calendar::{
     date2j, float_time_overflows, is_valid_julian, is_valid_timestamp, Tm, DATE_NOBEGIN,
-    DATE_NOEND, POSTGRES_EPOCH_JDATE, USECS_PER_DAY, USECS_PER_SEC,
+    DATE_NOEND, POSTGRES_EPOCH_JDATE, TIMESTAMP_END_JULIAN, UNIX_EPOCH_JDATE, USECS_PER_DAY,
+    USECS_PER_SEC,
 };
 use super::input::{validate_date, DATE_MASK};
-use super::interval::Interval;
+use super::interval::{interval_truncate, Interval, StoredInterval};
 use super::part::{part_of, Part, Source};
+use super::to_char::{interval_to_char, timestamp_to_char};
+use super::unit::{not_supported, truncation_unit};
+use super::zone_argument::{truncate_timestamptz_in_zone, truncation_zone_argument};
 use crate::error::sqlstate_error;
-use crate::functions::{pg_scalar_function, StoredNumeric, Timestamp, Timestamptz};
+use crate::functions::{
+    pg_scalar_function, resolved_function, to_char_arguments, StoredNumeric, Timestamp, Timestamptz,
+};
 use turso_core::native_ext::FunctionArity;
 use turso_core::{LimboError, Numeric, OpenOptions, Register, Result, Value};
 use turso_pg_catalog::printf_g;
@@ -20,41 +26,12 @@ use turso_pg_parser::sqlstate::{
 
 pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
     options
-        .extension_function(pg_scalar_function(
-            "isfinite",
-            FunctionArity::Exact(1),
-            true,
-            |_, _| isfinite_not_resolved(),
-        ))
-        .extension_function(pg_scalar_function(
-            "date_finite",
-            FunctionArity::Exact(1),
-            true,
-            |_, args| date_finite(args),
-        ))
-        .extension_function(pg_scalar_function(
-            "timestamp_finite",
-            FunctionArity::Exact(1),
-            true,
-            |_, args| timestamp_finite(args),
-        ))
-        .extension_function(pg_scalar_function(
-            "interval_finite",
-            FunctionArity::Exact(1),
-            true,
-            |_, args| interval_finite(args),
-        ))
-        .extension_function(pg_scalar_function(
-            "extract",
-            FunctionArity::Exact(2),
-            true,
-            |_, _| part_not_resolved("extract"),
-        ))
-        .extension_function(pg_scalar_function(
+        .extension_function(resolved_function("isfinite", FunctionArity::Exact(1), true))
+        .extension_function(resolved_function("extract", FunctionArity::Exact(2), true))
+        .extension_function(resolved_function(
             "date_part",
             FunctionArity::Exact(2),
             true,
-            |_, _| part_not_resolved("date_part"),
         ))
         .extension_function(pg_scalar_function(
             "extract_date",
@@ -104,6 +81,69 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             true,
             |_, args| date_part(Source::Interval, args),
         ))
+        .extension_function(resolved_function(
+            "date_trunc",
+            FunctionArity::OneOf(&[2, 3]),
+            true,
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamp_trunc",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| truncate(Source::Timestamp, args).map(|micros| micros.map(Timestamp)),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_trunc",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| truncate(Source::Timestamptz, args).map(|micros| micros.map(Timestamptz)),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_trunc_zone",
+            FunctionArity::Exact(3),
+            true,
+            |_, args| truncate_in_zone(args).map(|micros| micros.map(Timestamptz)),
+        ))
+        .extension_function(pg_scalar_function(
+            "interval_trunc",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| truncate_interval(args),
+        ))
+        .extension_function(resolved_function(
+            "to_timestamp",
+            FunctionArity::OneOf(&[1, 2]),
+            true,
+        ))
+        .extension_function(resolved_function(
+            "timezone",
+            FunctionArity::OneOf(&[1, 2]),
+            true,
+        ))
+        .extension_function(pg_scalar_function(
+            "float8_timestamptz",
+            FunctionArity::Exact(1),
+            true,
+            |_, args| float8_timestamptz(args).map(|micros| micros.map(Timestamptz)),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamp_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| timestamp_to_char_of(args, false),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| timestamp_to_char_of(args, true),
+        ))
+        .extension_function(pg_scalar_function(
+            "interval_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| interval_to_char_of(args),
+        ))
         .extension_function(pg_scalar_function(
             "make_timestamp",
             FunctionArity::Exact(6),
@@ -119,15 +159,6 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
         ))
 }
 
-/// The name `isfinite` has to exist when the statement is bound. The resolver
-/// replaces it with the `prosrc` of the row it chooses, so this runs only for
-/// a call that the resolver did not choose.
-fn isfinite_not_resolved() -> Result<Option<bool>> {
-    Err(LimboError::InternalError(
-        "isfinite was not resolved to a row of pg_proc".to_string(),
-    ))
-}
-
 fn stored_integer(name: &str, args: &[Register]) -> Result<Option<i64>> {
     match args[0].get_value() {
         Value::Null => Ok(None),
@@ -138,23 +169,25 @@ fn stored_integer(name: &str, args: &[Register]) -> Result<Option<i64>> {
     }
 }
 
-/// `date_finite`.
-fn date_finite(args: &[Register]) -> Result<Option<bool>> {
-    Ok(stored_integer("date_finite", args)?
-        .map(|days| days != i64::from(DATE_NOBEGIN) && days != i64::from(DATE_NOEND)))
+pub(crate) fn date_finite(args: &[Value]) -> Result<Value> {
+    let days = super::stored_integer(&args[0])?;
+    Ok(boolean(
+        days != i64::from(DATE_NOBEGIN) && days != i64::from(DATE_NOEND),
+    ))
 }
 
-/// `timestamp_finite`, which `isfinite(timestamptz)` runs too.
-fn timestamp_finite(args: &[Register]) -> Result<Option<bool>> {
-    Ok(stored_integer("timestamp_finite", args)?.map(|micros| !is_infinite_timestamp(micros)))
+/// `isfinite(timestamptz)` runs it too.
+pub(crate) fn timestamp_finite(args: &[Value]) -> Result<Value> {
+    let micros = super::stored_integer(&args[0])?;
+    Ok(boolean(!is_infinite_timestamp(micros)))
 }
 
-/// `interval_finite`.
-fn interval_finite(args: &[Register]) -> Result<Option<bool>> {
-    match args[0].get_value() {
-        Value::Null => Ok(None),
-        value => Ok(Some(Interval::from_value(value)?.is_finite())),
-    }
+pub(crate) fn interval_finite(args: &[Value]) -> Result<Value> {
+    Ok(boolean(Interval::from_value(&args[0])?.is_finite()))
+}
+
+fn boolean(value: bool) -> Value {
+    Value::from_i64(i64::from(value))
 }
 
 /// `make_timestamp` and `make_timestamptz`, which agree in UTC: the arguments
@@ -238,14 +271,6 @@ fn make_timestamp_internal(
         .ok_or_else(|| overflow(format!("timestamp out of range: {date_text} {time_text}")))
 }
 
-/// The name `extract` and `date_part` have to exist when the statement is
-/// bound. The resolver replaces each with the `prosrc` of the row it chooses.
-fn part_not_resolved(name: &str) -> Result<Option<f64>> {
-    Err(LimboError::InternalError(format!(
-        "{name} was not resolved to a row of pg_proc"
-    )))
-}
-
 /// `extract_date`, `extract_timestamp`, `extract_timestamptz` and
 /// `extract_interval`.
 fn extract(source: Source, args: &[Register]) -> Result<Option<StoredNumeric>> {
@@ -276,4 +301,108 @@ fn part_of_arguments(source: Source, args: &[Register], numeric: bool) -> Result
             "extract got {other}, which is not text"
         ))),
     }
+}
+
+/// `timestamp_trunc` and `timestamptz_trunc`. The session time zone is UTC, so
+/// a timestamptz is cut like a timestamp.
+fn truncate(source: Source, args: &[Register]) -> Result<Option<i64>> {
+    let (Value::Text(field), Value::Numeric(Numeric::Integer(stored))) =
+        (args[0].get_value(), args[1].get_value())
+    else {
+        return Ok(None);
+    };
+    let (unit, name) = truncation_unit(field.as_str(), source.type_name())?;
+    truncate_timestamp(unit, *stored)?
+        .map(Some)
+        .ok_or_else(|| not_supported(&name, source.type_name(), None))
+}
+
+/// `timestamptz_trunc_zone`: the zone is looked up before the unit, as
+/// PostgreSQL does.
+fn truncate_in_zone(args: &[Register]) -> Result<Option<i64>> {
+    let (Value::Text(field), Value::Numeric(Numeric::Integer(instant)), Value::Text(zone)) = (
+        args[0].get_value(),
+        args[1].get_value(),
+        args[2].get_value(),
+    ) else {
+        return Ok(None);
+    };
+    let zone = truncation_zone_argument(zone.as_str())?;
+    let type_name = Source::Timestamptz.type_name();
+    let (unit, name) = truncation_unit(field.as_str(), type_name)?;
+    truncate_timestamptz_in_zone(unit, *instant, &zone)?
+        .map(Some)
+        .ok_or_else(|| not_supported(&name, type_name, None))
+}
+
+/// `interval_trunc`.
+fn truncate_interval(args: &[Register]) -> Result<Option<StoredInterval>> {
+    let (Value::Text(field), value) = (args[0].get_value(), args[1].get_value()) else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let (unit, name) = truncation_unit(field.as_str(), Source::Interval.type_name())?;
+    interval_truncate(unit, &name, Interval::from_value(value)?)
+        .map(|truncated| Some(StoredInterval(truncated.to_value())))
+}
+
+/// `float8_timestamptz`: the timestamptz of the seconds since 1970-01-01.
+fn float8_timestamptz(args: &[Register]) -> Result<Option<i64>> {
+    let seconds = match args[0].get_value() {
+        Value::Null => return Ok(None),
+        Value::Numeric(Numeric::Float(seconds)) => f64::from(*seconds),
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "float8_timestamptz got {other}, which is not a float"
+            )))
+        }
+    };
+    let out_of_range = || {
+        sqlstate_error(
+            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            format!("timestamp out of range: \"{}\"", printf_g(seconds, 0)),
+            None,
+        )
+    };
+    if seconds.is_nan() {
+        return Err(sqlstate_error(
+            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            "timestamp cannot be NaN",
+            None,
+        ));
+    }
+    if seconds.is_infinite() {
+        return Ok(Some(if seconds < 0.0 { i64::MIN } else { i64::MAX }));
+    }
+    let seconds_per_day = (USECS_PER_DAY / USECS_PER_SEC) as f64;
+    if seconds < seconds_per_day * f64::from(-UNIX_EPOCH_JDATE)
+        || seconds >= seconds_per_day * (TIMESTAMP_END_JULIAN - i64::from(UNIX_EPOCH_JDATE)) as f64
+    {
+        return Err(out_of_range());
+    }
+    let postgres_seconds =
+        seconds - f64::from(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * seconds_per_day;
+    let micros = (postgres_seconds * USECS_PER_SEC as f64).round_ties_even() as i64;
+    if !is_valid_timestamp(micros) {
+        return Err(out_of_range());
+    }
+    Ok(Some(micros))
+}
+
+/// `timestamp_to_char` and `timestamptz_to_char`.
+fn timestamp_to_char_of(args: &[Register], with_zone: bool) -> Result<Option<String>> {
+    let Some((value, format)) = to_char_arguments(args)? else {
+        return Ok(None);
+    };
+    timestamp_to_char(super::stored_integer(value)?, format, with_zone)
+}
+
+/// `interval_to_char`.
+fn interval_to_char_of(args: &[Register]) -> Result<Option<String>> {
+    let Some((value, format)) = to_char_arguments(args)? else {
+        return Ok(None);
+    };
+    interval_to_char(Interval::from_value(value)?, format)
 }

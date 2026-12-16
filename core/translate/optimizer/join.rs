@@ -1485,7 +1485,14 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // a few searches of 6 tables. Reserve them at once: each time the arena
     // doubles, all of its access methods are copied. The reserved memory that
     // the search does not use is never written.
-    access_methods_arena.reserve(4 << num_tables);
+    //
+    // The search of one table keeps only the naive plan, which adds one
+    // access method. `reserve` would make room for at least 4.
+    if num_tables == 1 {
+        access_methods_arena.reserve_exact(1);
+    } else {
+        access_methods_arena.reserve(4 << num_tables);
+    }
 
     // The member of each table in a join order does not depend on where the
     // table is in the order. The search builds many join orders, so it copies
@@ -2445,30 +2452,31 @@ fn build_where_term_info(
     subqueries: &[NonFromClauseSubquery],
     resolver: &Resolver,
 ) -> Result<Vec<WhereTermInfo>> {
-    where_clause
-        .iter()
-        .map(|term| {
-            let equal_tables = if term.consumed {
-                None
-            } else {
-                tables_in_hashable_equal_test(&term.expr, table_references, subqueries, resolver)?
-            };
-            Ok(WhereTermInfo {
-                table_mask: table_mask_from_expr(&term.expr, table_references, subqueries)?,
-                // FIXME: The row cost also includes one simple condition. Give row work
-                // and condition work separate costs so this does not need to subtract one.
-                extra_steps: where_expr_steps(&term.expr).saturating_sub(1),
-                equal_tables: equal_tables.map(|(left, right)| {
-                    (
-                        left,
-                        right,
-                        term.origin.join_origin().and_then(JoinOrigin::outer_table),
-                    )
-                }),
-                reads_an_outer_query: Cell::new(None),
-            })
-        })
-        .collect()
+    // A collect into a `Result` does not know the number of terms, so its
+    // list starts with room for 4 entries, also for one term.
+    let mut terms = Vec::with_capacity(where_clause.len());
+    for term in where_clause {
+        let equal_tables = if term.consumed {
+            None
+        } else {
+            tables_in_hashable_equal_test(&term.expr, table_references, subqueries, resolver)?
+        };
+        terms.push(WhereTermInfo {
+            table_mask: table_mask_from_expr(&term.expr, table_references, subqueries)?,
+            // FIXME: The row cost also includes one simple condition. Give row work
+            // and condition work separate costs so this does not need to subtract one.
+            extra_steps: where_expr_steps(&term.expr).saturating_sub(1),
+            equal_tables: equal_tables.map(|(left, right)| {
+                (
+                    left,
+                    right,
+                    term.origin.join_origin().and_then(JoinOrigin::outer_table),
+                )
+            }),
+            reads_an_outer_query: Cell::new(None),
+        });
+    }
+    Ok(terms)
 }
 
 /// The terms that [ready_where_work] gives when the table `rhs_table_number`
@@ -4517,7 +4525,7 @@ mod tests {
 
     fn _create_column(c: &TestColumn) -> Column {
         Column::new(
-            Some(c.name.clone()),
+            c.name.clone(),
             c.ty.to_string(),
             None,
             None,

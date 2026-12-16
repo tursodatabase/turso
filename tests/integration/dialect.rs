@@ -107,19 +107,8 @@ impl turso_core::native_ext::ScalarCall for TestMax {
     }
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for TestDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
     fn is_value_keyword(&self, word: &str) -> bool {
         word == TEST_KEYWORD
     }
@@ -136,10 +125,6 @@ impl Dialect for TestDialect {
         };
         type_name.name.eq_ignore_ascii_case("INTEGER")
             && matches!(&**expr, Expr::Literal(Literal::Numeric(_)))
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
     }
 
     fn type_of(
@@ -159,28 +144,6 @@ impl Dialect for TestDialect {
 
     fn name(&self) -> &'static str {
         "test"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
     }
 
     fn typing(&self) -> &dyn DialectTyping {
@@ -240,6 +203,13 @@ impl Dialect for TestDialect {
         Ok(format!("/* test */ {input}"))
     }
 
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
+    }
+
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         if name.eq_ignore_ascii_case("nvl") {
             return turso_core::dialect::resolve_builtin_function("coalesce", arg_count);
@@ -255,11 +225,12 @@ impl Dialect for TestDialect {
         _scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<SqlFunction>> {
+        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+    ) -> Result<SqlFunctionLookup> {
         use turso_core::ast::{Literal, Name, Operator, Parameter};
 
         if argument_count != 1 {
-            return Ok(None);
+            return Ok(SqlFunctionLookup::None);
         }
         let parameter = || {
             Box::new(Expr::Parameter(Parameter::indexed(
@@ -336,9 +307,9 @@ impl Dialect for TestDialect {
                 Operator::Add,
                 Box::new(call_again("test_fork")),
             ),
-            _ => return Ok(None),
+            _ => return Ok(SqlFunctionLookup::None),
         };
-        Ok(Some(SqlFunction {
+        Ok(SqlFunctionLookup::Found(SqlFunction {
             qualified_name: name.to_string(),
             return_type: turso_core::ast::Type {
                 name: "INTEGER".to_string(),
@@ -479,76 +450,10 @@ impl StrictTestDialect {
     const PREFIX: &'static str = "strict: ";
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for StrictTestDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "strict-test"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -577,6 +482,13 @@ impl Dialect for StrictTestDialect {
         _body: &CreateTableBody,
     ) -> Result<String> {
         Ok(format!("{}{input}", Self::PREFIX))
+    }
+
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -911,76 +823,10 @@ fn create_table_stores_dialect_formatted_sql() {
 /// not the engine — owns the function name surface of user SQL.
 struct NoFunctionsDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for NoFunctionsDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "nofuncs"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -1012,6 +858,13 @@ impl Dialect for NoFunctionsDialect {
         ))
     }
 
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
+    }
+
     fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
         Ok(None)
     }
@@ -1022,76 +875,10 @@ impl Dialect for NoFunctionsDialect {
 /// dialect.
 struct ShoutingUpperDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for ShoutingUpperDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "shouting"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -1117,6 +904,13 @@ impl Dialect for ShoutingUpperDialect {
         body: &CreateTableBody,
     ) -> Result<String> {
         turso_core::dialect::format_table_sql(tbl_name, body)
+    }
+
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -1167,48 +961,8 @@ fn dialect_owns_builtin_scalar_function_behavior() {
 /// and reads a string literal next to an integer as an integer.
 struct NoMinusForTextDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for NoMinusForTextDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "no-minus-for-text"
     }
@@ -1223,32 +977,6 @@ impl Dialect for NoMinusForTextDialect {
     ) -> Result<turso_core::schema::SchemaBuilder> {
         turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?
             .builtin_type(&Loud)
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -1274,6 +1002,13 @@ impl Dialect for NoMinusForTextDialect {
         body: &CreateTableBody,
     ) -> Result<String> {
         turso_core::dialect::format_table_sql(tbl_name, body)
+    }
+
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -1391,6 +1126,7 @@ impl Dialect for NoMinusForTextDialect {
                 OperandType::Untyped => "untyped".to_string(),
                 OperandType::Record => "record".to_string(),
                 OperandType::Unnamed => "unnamed".to_string(),
+                OperandType::Null => "null".to_string(),
             })
             .collect();
         if op == "=" && type_names.iter().any(|name| name.starts_with("enum ")) {
@@ -2434,76 +2170,10 @@ fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
 /// A dialect with namespaces that overrides `schema_builder`.
 struct NamespacesAndOwnBuilderDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for NamespacesAndOwnBuilderDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "namespaces-and-own-builder"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -2659,81 +2329,14 @@ struct DialectWithCatalog<C> {
     namespaces: bool,
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "catalog-test"
     }
 
     fn requires_custom_types(&self) -> bool {
         true
-    }
-
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse(sql)
-    }
-
-    fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> Result<turso_core::ast::ColumnDefinition> {
-        SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
@@ -3182,77 +2785,10 @@ fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
 
 struct DialectThatKeepsNan;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for DialectThatKeepsNan {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "nan-test"
-    }
-
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse(sql)
-    }
-
-    fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> Result<turso_core::ast::ColumnDefinition> {
-        SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn nan_is_a_value(&self) -> bool {
@@ -3412,76 +2948,10 @@ impl Type for Labelled {
 /// A dialect with the type `labelled`, whose order is that of `ordering`.
 struct LabelledDialect(TypeOrdering);
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for LabelledDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "labelled"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -3652,5 +3122,57 @@ impl Type for Loud {
 
     fn order(&self) -> Order {
         Order::Stored
+    }
+}
+
+/// A declared parameter names its type in the type registry. A name that is
+/// not in it is an error when the statement is compiled.
+#[test]
+fn a_declared_parameter_of_an_unregistered_type_is_refused() {
+    use turso_core::ast;
+
+    let db = Database::open_file(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    for name in ["no_such_type", "integer"] {
+        let mut parser = turso_parser::parser::Parser::new(b"SELECT ?1 + 1");
+        let Some(ast::Cmd::Stmt(ast::Stmt::Select(mut select))) = parser.next_cmd().unwrap() else {
+            panic!("a SELECT parses to a SELECT");
+        };
+        let ast::OneSelect::Select { columns, .. } = &mut select.body.select else {
+            panic!("a plain SELECT");
+        };
+        let ast::ResultColumn::Expr(expr, _) = &mut columns[0] else {
+            panic!("an expression column");
+        };
+        let ast::Expr::Binary(parameter, ..) = expr.as_mut() else {
+            panic!("a sum");
+        };
+        **parameter = ast::Expr::Parameter(ast::Parameter::declared(
+            std::num::NonZeroU32::new(1).unwrap(),
+            ast::Type {
+                name: name.to_string(),
+                size: None,
+                array_dimensions: 0,
+            },
+        ));
+
+        let err = conn
+            .prepare_ast_stmt(ast::Stmt::Select(select))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "the type {name} of parameter $1 is not a registered type"
+            )),
+            "{err}"
+        );
     }
 }

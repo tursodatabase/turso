@@ -429,14 +429,8 @@ struct ConnectFaultIo {
     inner: Arc<crate::queued_io::QueuedIo>,
     fail_read_offset: std::sync::atomic::AtomicU64,
 }
-impl turso_core::Clock for ConnectFaultIo {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl turso_core::Clock for ConnectFaultIo {}
 impl IO for ConnectFaultIo {
     fn open_file(
         &self,

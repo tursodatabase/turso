@@ -1,11 +1,10 @@
-# The functions auth.uid(), auth.email() and auth.jwt().
+# The Supabase functions auth.uid(), auth.email() and auth.jwt(), created
+# with CREATE FUNCTION.
 
 @database :memory:
 
 # The SQL definitions of the functions, and USAGE on their schema for every
-# role, as Supabase grants it. tursopg has the functions built in, so this
-# setup runs only on PostgreSQL.
-@backend postgres
+# role, as Supabase has them.
 setup auth_functions {
     create schema auth;
     grant usage on schema auth to public;
@@ -354,7 +353,6 @@ expect {
 }
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-of-claims-that-are-objects-or-arrays-prints-them-as-jsonb {
     SELECT set_config('request.jwt.claims', '{"email": {"b": 1, "a": [1, "x", null]}}', false);
     SELECT auth.email();
@@ -363,13 +361,8 @@ expect {
     {"email": {"b": 1, "a": [1, "x", null]}}
     {"a": [1, "x", null], "b": 1}
 }
-expect @tursopg {
-    {"email": {"b": 1, "a": [1, "x", null]}}
-    {"a":[1,"x",null],"b":1}
-}
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-of-claims-that-are-numbers-prints-them-as-jsonb {
     SELECT set_config('request.jwt.claims', '{"email": 1.50}', false);
     SELECT auth.email();
@@ -385,14 +378,6 @@ expect {
     100
     {"email": 100000000000000000000}
     100000000000000000000
-}
-expect @tursopg {
-    {"email": 1.50}
-    1.5
-    {"email": 1e2}
-    100.0
-    {"email": 100000000000000000000}
-    1e20
 }
 
 @setup auth_functions
@@ -602,7 +587,6 @@ expect error {
 }
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-of-claims-with-a-number-outside-the-range-of-a-double {
     SELECT set_config('request.jwt.claims', '{"n": 1e400, "email": "user@example.com"}', false);
     SELECT auth.email();
@@ -611,13 +595,8 @@ expect {
     {"n": 1e400, "email": "user@example.com"}
     user@example.com
 }
-@sqlstate 22P02
-expect @tursopg error {
-    invalid input syntax for type json
-}
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-functions-of-claims-with-numbers-at-the-limits-of-numeric {
     SELECT set_config('request.jwt.claims', '{"a": 1e131071, "b": 1e-16383, "email": "user@example.com"}', false);
     SELECT auth.email(), length(auth.jwt()::text);
@@ -626,13 +605,8 @@ expect {
     {"a": 1e131071, "b": 1e-16383, "email": "user@example.com"}
     user@example.com|147500
 }
-@sqlstate 22P02
-expect @tursopg error {
-    invalid input syntax for type json
-}
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-of-claims-with-a-number-too-large-for-numeric-errors {
     SELECT set_config('request.jwt.claims', '{"n": 1e131072, "email": "user@example.com"}', false);
     SELECT auth.email();
@@ -641,13 +615,8 @@ test auth-email-of-claims-with-a-number-too-large-for-numeric-errors {
 expect error {
     value overflows numeric format
 }
-@sqlstate 22P02
-expect @tursopg error {
-    invalid input syntax for type json
-}
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-of-claims-with-a-number-too-small-for-numeric-errors {
     SELECT set_config('request.jwt.claims', '{"n": 1e-16384, "email": "user@example.com"}', false);
     SELECT auth.email();
@@ -656,13 +625,8 @@ test auth-email-of-claims-with-a-number-too-small-for-numeric-errors {
 expect error {
     value overflows numeric format
 }
-expect @tursopg {
-    {"n": 1e-16384, "email": "user@example.com"}
-    user@example.com
-}
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-of-claims-with-an-exponent-too-large-for-numeric-errors {
     SELECT set_config('request.jwt.claims', '{"n": 0e1073741824, "email": "user@example.com"}', false);
     SELECT auth.email();
@@ -670,10 +634,6 @@ test auth-email-of-claims-with-an-exponent-too-large-for-numeric-errors {
 @sqlstate 22003
 expect error {
     value overflows numeric format
-}
-expect @tursopg {
-    {"n": 0e1073741824, "email": "user@example.com"}
-    user@example.com
 }
 
 @setup auth_functions
@@ -692,7 +652,6 @@ expect @tursopg error {
 }
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-email-of-claims-nested-200-levels-deep {
     SELECT set_config('request.jwt.claims', '{"x": {{repeat:200:[}}{{repeat:200:]}}, "email": "user@example.com"}', false);
     SELECT auth.email();
@@ -700,10 +659,6 @@ test auth-email-of-claims-nested-200-levels-deep {
 expect {
     {"x": {{repeat:200:[}}{{repeat:200:]}}, "email": "user@example.com"}
     user@example.com
-}
-@sqlstate 22P02
-expect @tursopg error {
-    invalid input syntax for type json
 }
 
 @setup auth_functions
@@ -716,9 +671,9 @@ expect {
     10036
     user@example.com|10036
 }
-@sqlstate 22P02
+@sqlstate 54001
 expect @tursopg error {
-    invalid input syntax for type json
+    stack depth limit exceeded
 }
 
 @setup auth_functions
@@ -850,6 +805,7 @@ expect {
 }
 
 @setup auth_functions
+@compat-gap "syntax:create-view"
 test auth-uid-in-a-view {
     CREATE TABLE todos (user_id uuid, task text);
     INSERT INTO todos VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'mine'), ('11111111-1111-1111-1111-111111111111', 'theirs');
@@ -861,6 +817,8 @@ expect {
     11111111-1111-1111-1111-111111111111
     theirs
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup auth_functions
 test auth-uid-finds-the-user-in-a-table-of-the-auth-schema {
@@ -876,9 +834,9 @@ expect {
     user@example.com
 }
 
-# tursopg refuses a function that is not deterministic, such as random(), in
-# CREATE INDEX with the SQLSTATE 42601, not 42P17. So the tursopg blocks of
-# the next two tests differ from PostgreSQL in the SQLSTATE.
+# tursopg refuses every function that a user defined in CREATE INDEX, with
+# the SQLSTATE 0A000, not 42P17. So the tursopg blocks of the next two tests
+# differ from PostgreSQL in the SQLSTATE.
 @setup auth_functions
 @compat-gap "syntax:create-index"
 test auth-uid-in-an-index-expression-errors {
@@ -889,7 +847,7 @@ test auth-uid-in-an-index-expression-errors {
 expect error {
     index
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
     index
 }
@@ -904,7 +862,7 @@ test auth-uid-in-a-partial-index-predicate-errors {
 expect error {
     index
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
     index
 }
@@ -1116,15 +1074,14 @@ expect {
 
 # This test was a gap test of gaps/ddl-catalog.sqltest, and keeps the setup
 # that it had there.
-@backend postgres
-setup auth_uid_from_claims_on_postgres {
+setup auth_uid_from_claims {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'))::uuid $$;
 }
 
 # pg_get_expr prints a default with the schema of the function, so a client
 # that reads the default back gets a name that finds the function.
-@setup auth_uid_from_claims_on_postgres
+@setup auth_uid_from_claims
 test default-auth-uid-in-pg-attrdef {
     CREATE TABLE t (owner uuid DEFAULT auth.uid());
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');

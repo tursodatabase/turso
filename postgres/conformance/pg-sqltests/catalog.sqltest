@@ -2,6 +2,7 @@
 
 @database :memory:
 
+@compat-gap "syntax:create-view"
 test pg-attribute-index-and-view-columns-do-not-inherit-not-null {
     CREATE TABLE source (id int PRIMARY KEY, value text NOT NULL);
     CREATE INDEX source_value_idx ON source(value);
@@ -20,6 +21,8 @@ expect {
     source_view|id|f
     source_view|value|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-collation-pgdump-columns {
     SELECT tableoid, oid, collname, collnamespace, collowner, collencoding
@@ -28,6 +31,7 @@ test pg-collation-pgdump-columns {
 }
 expect {}
 
+@compat-gap "syntax:create-view"
 test pg-attribute-view-and-index-user-types {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
     CREATE DOMAIN label AS text;
@@ -49,6 +53,8 @@ expect {
     typed_view|m|mood
     typed_view|l|label
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 setup indexed_tables {
     CREATE TABLE items (id int, name text, price int);
@@ -1398,6 +1404,152 @@ expect {
     public|items|items_price_idx||CREATE UNIQUE INDEX items_price_idx ON items USING btree (price) WHERE price > 0
 }
 
+# pg_get_indexdef and pg_indexes print the expressions and the predicate of
+# an index as pg_get_expr does. A key that is not a function call is in
+# parentheses.
+test pg-get-indexdef-prints-expressions-and-predicate-as-postgresql {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_expr_idx ON t (lower(name), (a + 1)) WHERE a > 0 AND name IS NOT NULL;
+    SELECT pg_get_indexdef(i.indexrelid), pg_get_expr(i.indexprs, i.indrelid), pg_get_expr(i.indpred, i.indrelid), x.indexdef = pg_get_indexdef(i.indexrelid)
+    FROM pg_index i JOIN pg_indexes x ON x.indexname = 't_expr_idx'
+    WHERE i.indexrelid = 't_expr_idx'::regclass;
+}
+expect {
+    CREATE INDEX t_expr_idx ON public.t USING btree (lower(name), ((a + 1))) WHERE ((a > 0) AND (name IS NOT NULL))|lower(name), (a + 1)|((a > 0) AND (name IS NOT NULL))|t
+}
+
+test pg-get-indexdef-pretty-names-a-visible-table-without-its-schema {
+    CREATE SCHEMA other;
+    CREATE TABLE items (id int, name text);
+    CREATE TABLE other.hidden (id int);
+    CREATE UNIQUE INDEX items_idx ON items (name DESC, id);
+    CREATE INDEX hidden_idx ON other.hidden (id);
+    SELECT pg_get_indexdef('items_idx'::regclass, 0, true), pg_get_indexdef('items_idx'::regclass, 0, false);
+    SELECT pg_get_indexdef('other.hidden_idx'::regclass, 0, true);
+}
+expect {
+    CREATE UNIQUE INDEX items_idx ON items USING btree (name DESC, id)|CREATE UNIQUE INDEX items_idx ON public.items USING btree (name DESC, id)
+    CREATE INDEX hidden_idx ON other.hidden USING btree (id)
+}
+
+test pg-get-indexdef-of-a-column-is-the-key-without-its-order {
+    CREATE TABLE t (a int, name text, b int);
+    CREATE INDEX t_idx ON t (lower(name), (a + 1) DESC, b NULLS FIRST) WHERE a > 0;
+    SELECT quote_literal(pg_get_indexdef('t_idx'::regclass, -1, false)),
+           pg_get_indexdef('t_idx'::regclass, 0, false),
+           pg_get_indexdef('t_idx'::regclass, 1, false),
+           pg_get_indexdef('t_idx'::regclass, 2, false),
+           pg_get_indexdef('t_idx'::regclass, 3, false),
+           quote_literal(pg_get_indexdef('t_idx'::regclass, 4, false));
+}
+expect {
+    ''|CREATE INDEX t_idx ON public.t USING btree (lower(name), ((a + 1)) DESC, b NULLS FIRST) WHERE (a > 0)|lower(name)|((a + 1))|b|''
+}
+
+test pg-get-indexdef-reads-string-literals-as-the-types-of-its-arguments {
+    CREATE TABLE t (a int, b text);
+    CREATE INDEX t_idx ON t (a, b);
+    SELECT pg_get_indexdef('t_idx'::regclass, '2', 't'), pg_get_indexdef('t_idx'::regclass, '0', 'f');
+}
+expect {
+    b|CREATE INDEX t_idx ON public.t USING btree (a, b)
+}
+
+test pg-get-indexdef-has-no-form-with-a-bigint-column {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1::bigint, true);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, bigint, boolean\) does not exist
+}
+
+test pg-get-indexdef-has-no-form-with-an-integer-for-pretty {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1, 1);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, integer, integer\) does not exist
+}
+
+# tursopg does not know the type of a scalar subquery when it chooses the
+# function.
+@compat-gap "function:pg_get_indexdef"
+test pg-get-indexdef-of-a-scalar-subquery {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef((SELECT oid FROM pg_class WHERE relname = 't_idx'));
+}
+expect {
+    CREATE INDEX t_idx ON public.t USING btree (a)
+}
+@sqlstate 42P18
+expect @tursopg error {
+    could not determine data type of argument 1 of pg_get_indexdef\(\)
+}
+
+test pg-get-indexdef-of-a-null-argument-is-null {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, NULL, true) IS NULL,
+           pg_get_indexdef('t_idx'::regclass, 0, NULL) IS NULL,
+           pg_get_indexdef(NULL, 0, true) IS NULL,
+           pg_get_indexdef('t'::regclass, 0, true) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test pg-get-indexdef-has-no-form-with-two-arguments {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, true);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, boolean\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: pg_get_indexdef
+}
+
+# tursopg prints the expressions and the predicate of an index with all their
+# parentheses when pretty is true.
+@compat-gap "function:pg_get_indexdef"
+test pg-get-indexdef-pretty-prints-expressions-with-fewer-parentheses {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_idx ON t ((a + 1)) WHERE a > 0 AND name IS NOT NULL;
+    SELECT pg_get_indexdef('t_idx'::regclass, 0, true);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1, true);
+}
+expect {
+    CREATE INDEX t_idx ON t USING btree ((a + 1)) WHERE a > 0 AND name IS NOT NULL
+    (a + 1)
+}
+expect @tursopg {
+    CREATE INDEX t_idx ON t USING btree (((a + 1))) WHERE ((a > 0) AND (name IS NOT NULL))
+    ((a + 1))
+}
+
+test psql-describe-table-index-list {
+    CREATE TABLE t (id integer PRIMARY KEY, name text);
+    CREATE INDEX t_name_idx ON t (name);
+    SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+      pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, false AS conperiod
+    FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
+      LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))
+    WHERE c.oid = 't'::regclass AND c.oid = i.indrelid AND i.indexrelid = c2.oid
+    ORDER BY i.indisprimary DESC, c2.relname;
+}
+expect {
+    t_pkey|t|t|f|t|CREATE UNIQUE INDEX t_pkey ON t USING btree (id)|PRIMARY KEY (id)|p|f|f|f|0|f
+    t_name_idx|f|f|f|t|CREATE INDEX t_name_idx ON t USING btree (name)|||||f|0|f
+}
+
 test pg-indexes-and-pg-get-indexdef-name-the-schema-of-the-table {
     CREATE TABLE items (id int, name text);
     CREATE INDEX items_name_idx ON items (name);
@@ -1521,6 +1673,22 @@ expect {
     child|p|1|1
     parent|p|1|1
     parent|u|1|1
+}
+
+test pg-dump-table-name-lookup {
+    CREATE TABLE t (id integer PRIMARY KEY);
+    CREATE TABLE t2 (id integer);
+    SELECT c.relname
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n
+         ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+    WHERE c.relkind OPERATOR(pg_catalog.=) ANY
+        (array['r', 'S', 'v', 'm', 'f', 'p'])
+      AND c.relname OPERATOR(pg_catalog.~) '^(t)$' COLLATE pg_catalog.default
+      AND pg_catalog.pg_table_is_visible(c.oid);
+}
+expect {
+    t
 }
 
 test pg-get-indexdef {
@@ -2255,6 +2423,7 @@ expect {
     0|mixed table
 }
 
+@compat-gap "syntax:create-view"
 test comment-on-view-is-stored-and-dropped-with-the-view {
     CREATE TABLE commented_view_base (a int);
     CREATE VIEW commented_view AS SELECT a FROM commented_view_base;
@@ -2267,6 +2436,8 @@ expect {
     0|a commented view
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test comment-is-rolled-back-with-its-transaction {
     CREATE TABLE comment_rolled_back (a int);
@@ -2416,17 +2587,6 @@ test comment-on-constraint-is-not-supported {
 @sqlstate 0A000
 expect error {
     COMMENT ON CONSTRAINT is not supported
-}
-
-@skip-if postgres "PostgreSQL stores comments on the columns of views"
-test comment-on-view-column-is-not-supported {
-    CREATE TABLE comment_view_base (a int);
-    CREATE VIEW comment_view AS SELECT a FROM comment_view_base;
-    COMMENT ON COLUMN comment_view.a IS 'x';
-}
-@sqlstate 0A000
-expect error {
-    COMMENT ON COLUMN of a view is not supported
 }
 
 @skip-if postgres "a PostgreSQL superuser may comment on a catalog relation"
@@ -2879,6 +3039,7 @@ expect error {
     relation "zz_rn_seq" already exists
 }
 
+@compat-gap "syntax:create-view"
 test rename-onto-a-views-name-is-an-error {
     CREATE TABLE zz_rn_table2 (a int);
     CREATE VIEW zz_rn_view AS SELECT 1 AS a;
@@ -2888,6 +3049,8 @@ test rename-onto-a-views-name-is-an-error {
 expect error {
     relation "zz_rn_view" already exists
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test constraint-oids-are-not-relation-oids {
     CREATE TABLE zz_con_t (a int PRIMARY KEY, b int UNIQUE);
@@ -2998,6 +3161,7 @@ expect error {
     permission denied: "pg_description" is a system catalog
 }
 
+@compat-gap "syntax:create-view"
 test pg-depend-has-the-relations-that-a-view-reads {
     CREATE TABLE dep_base (a int);
     CREATE TABLE dep_other (a int);
@@ -3015,6 +3179,8 @@ expect {
     dep_base|n
     dep_other|n
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-table-is-visible-missing-oid {
     SELECT pg_table_is_visible(0), pg_table_is_visible(NULL);
@@ -3023,6 +3189,7 @@ expect {
     |
 }
 
+@compat-gap "syntax:create-view"
 test pg-table-is-visible-search-path {
     CREATE SCHEMA visible_first;
     CREATE SCHEMA visible_second;
@@ -3050,7 +3217,10 @@ expect {
     visible_second|other_name|t
     visible_second|same_name|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test pg-table-is-visible-catalog-search-path {
     CREATE VIEW public.pg_class AS SELECT 1 AS x;
     SELECT n.nspname, pg_table_is_visible(c.oid)
@@ -3076,6 +3246,8 @@ expect {
     pg_catalog|t
     public|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-class-ctas-reads-existing-relations {
     CREATE TABLE catalog_source (x int);
@@ -3095,6 +3267,7 @@ expect {
     catalog_self|1
 }
 
+@compat-gap "syntax:create-view"
 test pg-class-initial-relation-statistics {
     CREATE TABLE stats_source (x int);
     CREATE INDEX stats_ix ON stats_source(x);
@@ -3113,6 +3286,8 @@ expect {
     stats_view|0|-1
     0|-1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-class-builtin-view-statistics {
     SELECT relname, relpages, reltuples::int FROM pg_class
@@ -3215,4 +3390,37 @@ test regclass-of-integer-primary-key-index-has-no-schema {
 }
 expect {
     t_pkey
+}
+
+# The catalogs that have a stored table declare the types of PostgreSQL
+# for these columns.
+test pg-attribute-types-of-stored-catalogs {
+    SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod)
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'pg_catalog'
+      AND c.relname IN ('pg_description', 'pg_enum', 'pg_init_privs', 'pg_namespace')
+      AND a.attname IN ('objsubid', 'description', 'enumsortorder', 'enumlabel',
+                        'privtype', 'nspname')
+    ORDER BY c.relname, a.attnum;
+}
+expect {
+    pg_description|objsubid|integer
+    pg_description|description|text
+    pg_enum|enumsortorder|real
+    pg_enum|enumlabel|name
+    pg_init_privs|objsubid|integer
+    pg_init_privs|privtype|"char"
+    pg_namespace|nspname|name
+}
+
+# A "char" column of a catalog that has a stored table compares with a
+# string literal, and prints as its character.
+test stored-catalog-char-column-compares-with-a-literal {
+    SELECT DISTINCT privtype FROM pg_init_privs WHERE privtype = 'i' AND objoid = 1259;
+    SELECT count(*) FROM pg_init_privs WHERE privtype = 'e';
+}
+expect {
+    i
+    0
 }

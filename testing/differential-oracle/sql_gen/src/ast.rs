@@ -5,7 +5,7 @@
 
 use crate::context::Context;
 use crate::functions::AGGREGATE_FUNCTIONS;
-use crate::schema::{DataType, Schema};
+use crate::schema::{DataType, FkAction, Schema};
 use std::fmt;
 
 // =============================================================================
@@ -117,6 +117,37 @@ impl Stmt {
         match self {
             Stmt::Select(s) => s.non_unique_order_by_reason(schema),
             _ => None,
+        }
+    }
+
+    /// The table that the statement writes to, as the statement names it:
+    /// the target of an INSERT (also an upsert), UPDATE or DELETE, or the
+    /// table of a DROP TABLE. Triggers and foreign key actions may write to
+    /// other tables as well.
+    pub fn written_table(&self) -> Option<&str> {
+        match self {
+            Stmt::Insert(s) => Some(&s.table),
+            Stmt::Update(s) => Some(&s.table),
+            Stmt::Delete(s) => Some(&s.table),
+            Stmt::DropTable(s) => Some(&s.table),
+            Stmt::Select(_)
+            | Stmt::CreateTable(_)
+            | Stmt::AlterTable(_)
+            | Stmt::CreateIndex(_)
+            | Stmt::DropIndex(_)
+            | Stmt::PragmaForeignKeyList(_)
+            | Stmt::CreateTrigger(_)
+            | Stmt::DropTrigger(_)
+            | Stmt::Begin
+            | Stmt::Commit
+            | Stmt::Rollback(_)
+            | Stmt::Savepoint(_)
+            | Stmt::Release(_)
+            | Stmt::CreateView
+            | Stmt::DropView
+            | Stmt::Vacuum
+            | Stmt::Reindex
+            | Stmt::Analyze => None,
         }
     }
 }
@@ -1035,6 +1066,8 @@ pub struct InsertStmt {
     pub columns: Vec<String>,
     pub values: Vec<Vec<Expr>>,
     pub conflict: Option<ConflictClause>,
+    /// `ON CONFLICT (...) DO ...`, printed after the VALUES rows.
+    pub upsert: Option<UpsertClause>,
 }
 
 impl fmt::Display for InsertStmt {
@@ -1074,7 +1107,52 @@ impl fmt::Display for InsertStmt {
             write!(f, ")")?;
         }
 
+        if let Some(upsert) = &self.upsert {
+            write!(f, " {upsert}")?;
+        }
+
         Ok(())
+    }
+}
+
+/// An `ON CONFLICT` clause of an INSERT. It always names its conflict target,
+/// because PostgreSQL requires one for DO UPDATE and SQLite accepts it.
+#[derive(Debug, Clone)]
+pub struct UpsertClause {
+    /// The columns of a PRIMARY KEY, UNIQUE constraint or unique index.
+    pub target: Vec<String>,
+    pub action: UpsertAction,
+}
+
+/// What an `ON CONFLICT` clause does with the conflicting row.
+#[derive(Debug, Clone)]
+pub enum UpsertAction {
+    Nothing,
+    Update {
+        sets: Vec<(String, Expr)>,
+        where_clause: Option<Expr>,
+    },
+}
+
+impl fmt::Display for UpsertClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ON CONFLICT ({})", self.target.join(", "))?;
+        match &self.action {
+            UpsertAction::Nothing => write!(f, " DO NOTHING"),
+            UpsertAction::Update { sets, where_clause } => {
+                write!(f, " DO UPDATE SET ")?;
+                for (i, (col, val)) in sets.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{col} = {val}")?;
+                }
+                if let Some(where_clause) = where_clause {
+                    write!(f, " WHERE {where_clause}")?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
@@ -1234,6 +1312,8 @@ impl fmt::Display for DeleteStmt {
 pub struct CreateTableStmt {
     pub table: String,
     pub columns: Vec<ColumnDefStmt>,
+    /// Table constraints, printed after the column definitions.
+    pub constraints: Vec<TableConstraint>,
     pub if_not_exists: bool,
     pub strict: bool,
     pub temporary: Option<TemporaryKeyword>,
@@ -1258,12 +1338,86 @@ impl fmt::Display for CreateTableStmt {
             write!(f, "{col}")?;
         }
 
+        for constraint in &self.constraints {
+            write!(f, ", {constraint}")?;
+        }
+
         write!(f, ")")?;
 
         if self.strict {
             write!(f, " STRICT")?;
         }
 
+        Ok(())
+    }
+}
+
+/// A table constraint of a CREATE TABLE statement.
+#[derive(Debug, Clone)]
+pub enum TableConstraint {
+    /// `PRIMARY KEY (a, b)`.
+    PrimaryKey(Vec<String>),
+    /// `UNIQUE (a, b)`.
+    Unique(Vec<String>),
+    /// `FOREIGN KEY (a, b) REFERENCES ...`.
+    ForeignKey {
+        columns: Vec<String>,
+        references: ForeignKeyClause,
+    },
+}
+
+impl fmt::Display for TableConstraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TableConstraint::PrimaryKey(columns) => {
+                write!(f, "PRIMARY KEY ({})", columns.join(", "))
+            }
+            TableConstraint::Unique(columns) => write!(f, "UNIQUE ({})", columns.join(", ")),
+            TableConstraint::ForeignKey {
+                columns,
+                references,
+            } => write!(f, "FOREIGN KEY ({}) {references}", columns.join(", ")),
+        }
+    }
+}
+
+/// The `REFERENCES` part of a foreign key: the parent key and the actions.
+#[derive(Debug, Clone)]
+pub struct ForeignKeyClause {
+    /// The schema of the parent table. Only the PostgreSQL dialect sets it,
+    /// because SQLite looks the parent up in the child's database and does
+    /// not accept a qualified name here.
+    pub parent_schema: Option<String>,
+    pub parent_table: String,
+    /// The parent key columns. Empty means the parent's primary key.
+    pub parent_columns: Vec<String>,
+    /// `None` omits the clause, which means NO ACTION.
+    pub on_delete: Option<FkAction>,
+    /// `None` omits the clause, which means NO ACTION.
+    pub on_update: Option<FkAction>,
+    /// `DEFERRABLE INITIALLY DEFERRED`. Only the SQLite dialect sets it.
+    pub deferred: bool,
+}
+
+impl fmt::Display for ForeignKeyClause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "REFERENCES ")?;
+        if let Some(schema) = &self.parent_schema {
+            write!(f, "{schema}.")?;
+        }
+        write!(f, "{}", self.parent_table)?;
+        if !self.parent_columns.is_empty() {
+            write!(f, "({})", self.parent_columns.join(", "))?;
+        }
+        if let Some(action) = self.on_delete {
+            write!(f, " ON DELETE {action}")?;
+        }
+        if let Some(action) = self.on_update {
+            write!(f, " ON UPDATE {action}")?;
+        }
+        if self.deferred {
+            write!(f, " DEFERRABLE INITIALLY DEFERRED")?;
+        }
         Ok(())
     }
 }
@@ -1300,6 +1454,8 @@ pub struct ColumnDefStmt {
     /// `GENERATED ALWAYS AS (<expr>) STORED`. `None` means a regular column.
     /// When this is `Some`, `default`, `not_null`, and `unique` must all be unset.
     pub generated: Option<Expr>,
+    /// A column `REFERENCES` clause.
+    pub references: Option<ForeignKeyClause>,
 }
 
 impl fmt::Display for ColumnDefStmt {
@@ -1334,6 +1490,10 @@ impl fmt::Display for ColumnDefStmt {
 
         if let Some(expr) = &self.generated {
             write!(f, " GENERATED ALWAYS AS ({expr}) STORED")?;
+        }
+
+        if let Some(references) = &self.references {
+            write!(f, " {references}")?;
         }
 
         Ok(())
@@ -1667,9 +1827,9 @@ impl fmt::Display for Expr {
             Expr::ArrayLiteral(a) => write!(f, "{a}"),
             Expr::ArraySubscript(a) => write!(f, "{a}"),
             Expr::WindowFunction(w) => write!(f, "{w}"),
+            Expr::Raise(r) => write!(f, "{r}"),
             // Stubs
             Expr::Collate(_) => todo!("COLLATE expression generation"),
-            Expr::Raise(_) => todo!("RAISE expression generation"),
         }
     }
 }
@@ -1793,7 +1953,27 @@ impl Expr {
     /// Create a CAST expression (records to context).
     pub fn cast(ctx: &mut Context, expr: Expr, target_type: DataType) -> Self {
         ctx.record(ExprKind::Cast);
-        Expr::Cast(Box::new(CastExpr { expr, target_type }))
+        Expr::Cast(Box::new(CastExpr {
+            expr,
+            target_type,
+            type_name: None,
+        }))
+    }
+
+    /// Create a CAST expression that writes `type_name`, such as
+    /// `double precision`, as the target type (records to context).
+    pub fn cast_as(
+        ctx: &mut Context,
+        expr: Expr,
+        target_type: DataType,
+        type_name: &'static str,
+    ) -> Self {
+        ctx.record(ExprKind::Cast);
+        Expr::Cast(Box::new(CastExpr {
+            expr,
+            target_type,
+            type_name: Some(type_name),
+        }))
     }
 
     /// Create a BETWEEN expression (records to context).
@@ -1869,10 +2049,11 @@ impl Expr {
         todo!("COLLATE expression generation")
     }
 
-    /// Create a RAISE expression (stub — records to context).
-    pub fn raise(ctx: &mut Context) -> Self {
+    /// Create a `RAISE(...)` expression, which only a trigger body can run
+    /// (records to context).
+    pub fn raise(ctx: &mut Context, action: RaiseAction) -> Self {
         ctx.record(ExprKind::Raise);
-        todo!("RAISE expression generation")
+        Expr::Raise(Box::new(RaiseExpr { action }))
     }
 
     /// Create an array literal expression (records to context).
@@ -1912,6 +2093,8 @@ pub enum Literal {
     Real(f64),
     Text(String),
     Blob(Vec<u8>),
+    /// `TRUE` or `FALSE`. Only the PostgreSQL dialect generates it.
+    Boolean(bool),
 }
 
 impl fmt::Display for Literal {
@@ -1943,6 +2126,7 @@ impl fmt::Display for Literal {
                 }
                 write!(f, "'")
             }
+            Literal::Boolean(b) => f.write_str(if *b { "TRUE" } else { "FALSE" }),
         }
     }
 }
@@ -2016,6 +2200,10 @@ pub enum BinOp {
     // Null-safe comparison
     Is,
     IsNot,
+    /// PostgreSQL's form of `IS NOT`.
+    IsDistinctFrom,
+    /// PostgreSQL's form of `IS`.
+    IsNotDistinctFrom,
     // Pattern matching (stub — weight 0)
     Regexp,
     // Array operators
@@ -2050,6 +2238,8 @@ impl fmt::Display for BinOp {
             BinOp::RightShift => write!(f, ">>"),
             BinOp::Is => write!(f, "IS"),
             BinOp::IsNot => write!(f, "IS NOT"),
+            BinOp::IsDistinctFrom => write!(f, "IS DISTINCT FROM"),
+            BinOp::IsNotDistinctFrom => write!(f, "IS NOT DISTINCT FROM"),
             BinOp::Regexp => write!(f, "REGEXP"),
             BinOp::ArrayContains => write!(f, "@>"),
             BinOp::ContainedBy => write!(f, "<@"),
@@ -2119,6 +2309,8 @@ impl BinOp {
                 | BinOp::Ge
                 | BinOp::Is
                 | BinOp::IsNot
+                | BinOp::IsDistinctFrom
+                | BinOp::IsNotDistinctFrom
         )
     }
 
@@ -2238,11 +2430,16 @@ impl fmt::Display for CaseExpr {
 pub struct CastExpr {
     pub expr: Expr,
     pub target_type: DataType,
+    /// The type name to write in place of the name of `target_type`.
+    pub type_name: Option<&'static str>,
 }
 
 impl fmt::Display for CastExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CAST({} AS {})", self.expr, self.target_type)
+        match self.type_name {
+            Some(type_name) => write!(f, "CAST({} AS {type_name})", self.expr),
+            None => write!(f, "CAST({} AS {})", self.expr, self.target_type),
+        }
     }
 }
 
@@ -2476,9 +2673,35 @@ impl fmt::Display for WindowFunctionExpr {
 #[derive(Debug, Clone)]
 pub struct CollateExpr;
 
-/// A RAISE expression for triggers (stub).
+/// A `RAISE(...)` expression of a trigger body.
 #[derive(Debug, Clone)]
-pub struct RaiseExpr;
+pub struct RaiseExpr {
+    pub action: RaiseAction,
+}
+
+/// What a `RAISE` does to the statement that fired the trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RaiseAction {
+    /// Skip the rest of the trigger and the change of the row that fired
+    /// it; the statement goes on.
+    Ignore,
+    /// Fail the statement with the message and undo its changes.
+    Abort(String),
+    /// Fail the statement with the message and roll back the transaction.
+    Rollback(String),
+}
+
+impl fmt::Display for RaiseExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (keyword, message) = match &self.action {
+            RaiseAction::Ignore => return write!(f, "RAISE(IGNORE)"),
+            RaiseAction::Abort(message) => ("ABORT", message),
+            RaiseAction::Rollback(message) => ("ROLLBACK", message),
+        };
+        let message = Literal::Text(message.clone());
+        write!(f, "RAISE({keyword}, {message})")
+    }
+}
 
 /// An array literal expression: ARRAY[expr, expr, ...]
 #[derive(Debug, Clone)]
@@ -2586,6 +2809,7 @@ mod tests {
             default: None,
             check: None,
             generated: None,
+            references: None,
         };
         assert_eq!(column(DataType::Any, None).to_string(), "c NOT NULL");
         assert_eq!(
@@ -2855,6 +3079,7 @@ mod tests {
                 Expr::literal(&mut ctx, Literal::Integer(30)),
             ]],
             conflict: None,
+            upsert: None,
         };
 
         assert_eq!(
@@ -3291,6 +3516,7 @@ mod tests {
             columns: vec!["id".to_string()],
             values: vec![vec![Expr::literal(&mut ctx, Literal::Integer(1))]],
             conflict: None,
+            upsert: None,
         };
 
         let sql = insert.to_string();
@@ -3553,7 +3779,9 @@ mod tests {
                 default: None,
                 check: None,
                 generated: None,
+                references: None,
             }],
+            constraints: Vec::new(),
             if_not_exists: false,
             strict: false,
             temporary: Some(TemporaryKeyword::Temp),

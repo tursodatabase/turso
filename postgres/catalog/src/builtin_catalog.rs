@@ -29,8 +29,9 @@ pub trait CatalogTable: 'static {
     const INDEX_SQL: &'static [&'static str];
     /// The type of each column in PostgreSQL, as `postgres.bki` names it
     /// (`name`, `oidvector`, `_oid` for `oid[]`), in the order of the
-    /// columns of `CREATE_SQL`. `CREATE_SQL` declares SQLite types, so this
-    /// is where the PostgreSQL type of a column is.
+    /// columns of `CREATE_SQL`. `CREATE_SQL` declares a SQLite type for a
+    /// type that the PostgreSQL frontend does not register, so this is
+    /// where the PostgreSQL type of each column is.
     const COLUMN_TYPES: &'static [&'static str];
     /// The object that a row belongs to. None for a catalog without `oid`
     /// whose rows the generator gave no object, which has no built-in rows.

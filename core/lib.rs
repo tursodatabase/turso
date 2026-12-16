@@ -137,7 +137,7 @@ pub use cdc::{
 pub use connection::SubqueryUnnestingMode;
 pub(crate) use connection::TransactionState;
 pub use connection::{
-    resolve_ext_path, Connection, ReparseSchemaState, Row, StepResult, StorageStats,
+    resolve_ext_path, Connection, RemovalScope, ReparseSchemaState, Row, StepResult, StorageStats,
     StorageStatsRead, SymbolTable,
 };
 pub use connection_hooks::{ConnectionHooks, SavepointMemo};
@@ -159,8 +159,8 @@ pub use dialect::{
     CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
     DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
     DropType, DropView, EnumLabelChange, FunctionScope, NewOwner, OwnerColumn, RelationName,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqlFunction, SqliteCatalog,
-    StatementTimes, TableText, TempTriggerOfRenamedTable,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqlFunction, SqlFunctionLookup,
+    SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
@@ -190,7 +190,8 @@ pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 pub use numeric::{
     decimal::{
         fit_stored_numeric, format_numeric_text, numeric_arithmetic, numeric_function,
-        stored_numeric_from_text, stored_numeric_text, Decimal, NumericFunction, NumericOperator,
+        numeric_typmod_error, stored_numeric_from_text, stored_numeric_text, Decimal,
+        NumericFunction, NumericOperator,
     },
     double::Double,
     Numeric,
