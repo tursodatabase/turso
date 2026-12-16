@@ -48,7 +48,7 @@ pub(crate) struct CatalogContext<'a> {
     /// order, from the connection's search path. Temp comes before them.
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
-    search_order: Vec<NamespaceRef>,
+    search_order: crate::namespace::SearchOrder,
     /// The role that needs USAGE on a namespace of the main database to look
     /// an object up in it, or None when no role does: the statement is the
     /// engine's, or its role is a superuser. See
@@ -149,7 +149,7 @@ impl<'a> CatalogContext<'a> {
     pub(crate) fn limit_to_usable_namespaces(&mut self, role: RoleId) {
         let (schema, dialect) = (self.schema, self.dialect.clone());
         self.search_order
-            .retain(|&namespace| role_may_use_namespace(&*dialect, schema, namespace, role));
+            .retain(|namespace| role_may_use_namespace(&*dialect, schema, *namespace, role));
         self.usage_role.set(Some(role));
     }
 
