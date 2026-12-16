@@ -68,10 +68,10 @@ pub(crate) const CLASSES_TABLE_NAME: &str = "__turso_internal_classes";
 pub(crate) const CREATE_CLASSES_TABLE_SQL: &str = "CREATE TABLE __turso_internal_classes (\
     oid INTEGER PRIMARY KEY, \
     relname TEXT NOT NULL, \
-    relenginenamespace INTEGER NOT NULL, \
+    relenginenamespace bigint NOT NULL, \
     relkind TEXT NOT NULL, \
-    relowner INTEGER NOT NULL, \
-    relownedby INTEGER NOT NULL, \
+    relowner oid NOT NULL, \
+    relownedby oid NOT NULL, \
     relprivileges TEXT, \
     relrowsecurity BOOLEAN NOT NULL, \
     relownedbycolumn TEXT, \

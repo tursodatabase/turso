@@ -457,7 +457,7 @@ impl turso_core::InternalVirtualTable for PageReader {
     }
 
     fn columns(&self) -> Vec<turso_core::ast::ColumnDefinition> {
-        vec![turso_core::vtab::column_definition("data", "BLOB")]
+        vec![turso_core::vtab::column_definition("data", "bytea")]
     }
 
     fn superuser_only(&self) -> bool {

@@ -52,9 +52,9 @@ pub(crate) const AUTHID_TABLE_NAME: &str = "__turso_internal_authid";
 const CREATE_AUTHID_TABLE_SQL: &str = "CREATE TABLE __turso_internal_authid (\
     id INTEGER PRIMARY KEY, \
     rolname TEXT NOT NULL, \
-    rolsuper INTEGER NOT NULL, \
-    rolinherit INTEGER NOT NULL, \
-    rolbypassrls INTEGER NOT NULL)";
+    rolsuper boolean NOT NULL, \
+    rolinherit boolean NOT NULL, \
+    rolbypassrls boolean NOT NULL)";
 
 /// Keeps role names unique in the stored table, whatever writes it.
 const CREATE_AUTHID_NAME_INDEX_SQL: &str =

@@ -1636,15 +1636,9 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         Some(pos) => &ty_str[..pos],
         None => ty_str,
     };
-    let name = base.to_lowercase();
-    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, bytea as BLOB. A column keeps the PostgreSQL type when the translator stops lowering.
-    let lowered = match name.as_str() {
-        "integer" => Some(23),
-        "real" => Some(701),
-        "blob" => Some(17),
-        _ => None,
-    };
-    lowered.or_else(|| registered_type_oid(&name))
+    // The parser has already canonicalized SQL aliases such as integer
+    // and real. A storage class cannot recover the original declaration.
+    registered_type_oid(&base.to_lowercase())
 }
 
 /// The oid of the built-in type that tursopg registers under `name`: its
@@ -7248,6 +7242,21 @@ pub(crate) fn unique_set_is_primary_key(table: &BTreeTable, set: &UniqueSet) -> 
 mod tests {
     use super::*;
     use crate::{Database, Numeric, PlatformIO, StepResult};
+
+    #[test]
+    fn storage_classes_are_not_postgres_type_declarations() {
+        for storage in ["INTEGER", "REAL", "BLOB"] {
+            assert_eq!(pg_type_oid(storage), None, "{storage}");
+        }
+        for (name, oid) in [
+            ("int4", 23),
+            ("float4", 700),
+            ("float8", 701),
+            ("bytea", 17),
+        ] {
+            assert_eq!(pg_type_oid(name), Some(oid));
+        }
+    }
 
     #[test]
     fn builtin_schemas_are_the_rows_of_pg_namespace_with_the_same_oids() {

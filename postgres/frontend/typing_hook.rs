@@ -1508,8 +1508,20 @@ impl SessionCatalog<'_> {
     fn column(&self, name: &str, col: &turso_core::schema::Column) -> Result<Column> {
         let missing =
             || crate::error::not_supported(format!("column type {} in {name}", col.ty_str));
-        let ty =
-            crate::catalog::stored_column_type(self.source.schema(), col).ok_or_else(missing)?;
+        // The catalog writers use INTEGER PRIMARY KEY for the OID
+        // because it must alias the rowid of the stored table.
+        let ty = if col.is_rowid_alias()
+            && matches!(
+                name,
+                crate::roles::AUTHID_TABLE_NAME | crate::classes::CLASSES_TABLE_NAME
+            ) {
+            ast::DialectType {
+                id: ast::TypeId(26),
+                modifier: ast::TypeMod::NONE,
+            }
+        } else {
+            crate::catalog::stored_column_type(self.source.schema(), col).ok_or_else(missing)?
+        };
         let row = self.pg_type(i64::from(ty.id.0)).ok_or_else(missing)?;
         Ok(Column {
             name: col.name.clone(),

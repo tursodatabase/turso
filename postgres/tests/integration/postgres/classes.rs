@@ -974,6 +974,21 @@ fn stored_policy_oids(conn: &Arc<Connection>, relname: &str) -> Vec<(String, i64
     .collect()
 }
 
+#[test]
+fn a_storage_class_alone_does_not_identify_a_postgres_column() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.inner()
+        .prepare_engine_schema_statement("CREATE TABLE engine_state (x INTEGER)")
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    let error = conn
+        .execute("SELECT x FROM pg_catalog.engine_state")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "0A000");
+}
+
 /// A table without a class row is one the engine made for itself. Nobody
 /// granted a role anything on it.
 #[test]
@@ -981,7 +996,7 @@ fn a_table_without_a_class_row_is_only_readable_by_superusers() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
     conn.inner()
-        .prepare_engine_schema_statement("CREATE TABLE engine_state (x INTEGER)")
+        .prepare_engine_schema_statement("CREATE TABLE engine_state (x int4)")
         .unwrap()
         .run_ignore_rows()
         .unwrap();
