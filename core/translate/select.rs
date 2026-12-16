@@ -402,7 +402,7 @@ pub(crate) fn bind_select_plan_from_arms(
         let compound = compound_arms.len() != 0 || matches!(source, SelectSource::RecursiveTerm);
         typing.start_query(compound, is_insert_source);
     }
-    let mut plan = if compound_arms.len() == 0 {
+    let plan = if compound_arms.len() == 0 {
         Plan::Select(prepare_one_select_plan(
             first_arm,
             resolver,
@@ -439,12 +439,7 @@ pub(crate) fn bind_select_plan_from_arms(
         )?
     };
     if let Some(typing) = resolver.statement {
-        let types = typing.finish_query(&mut program.statement_types)?;
-        if let Plan::CompoundSelect { left, .. } = &mut plan {
-            for (col, ty) in left[0].0.result_columns.iter_mut().zip(types) {
-                col.dialect_type = Some(ty);
-            }
-        }
+        typing.finish_query(&mut program.statement_types)?;
     }
     Ok(plan)
 }
@@ -522,7 +517,12 @@ fn prepare_compound_select_plan(
             )
         })?;
         if let Some(typing) = resolver.statement {
-            typing.combine(operator)?;
+            let types = typing.combine(operator)?;
+            if !typing.has_execution_error() {
+                for arm in left.iter_mut().map(|(plan, _)| plan).chain([&mut *last]) {
+                    crate::translate::collate::convert_arm(arm, &types, resolver);
+                }
+            }
         }
     }
 
@@ -567,7 +567,9 @@ fn finish_compound_select_plan(
             );
         }
     }
-    crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
+    if resolver.statement.is_none() {
+        crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
+    }
     let root = scope.root();
     // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
     // the compound.
@@ -2081,8 +2083,12 @@ fn prepare_values_plan(
     )?;
     if let Some(typing) = resolver.statement {
         finish_arm(typing, &mut plan, program)?;
-        for expr in plan.values.iter_mut().flatten() {
-            if !matches!(**expr, Expr::Default) {
+        for row in &mut plan.values {
+            for (expr, column) in row.iter_mut().zip(&plan.result_columns) {
+                if matches!(**expr, Expr::Default) {
+                    continue;
+                }
+                let source = expr.dialect_type();
                 super::expr::implement_expression(
                     expr,
                     &mut plan.table_references,
@@ -2091,6 +2097,17 @@ fn prepare_values_plan(
                     program,
                     connection,
                 )?;
+                if !is_insert_source && !typing.has_execution_error() {
+                    let from = source.expect("bound VALUES input");
+                    let to = column.dialect_type.expect("bound VALUES column");
+                    crate::translate::collate::convert_result(
+                        expr,
+                        from,
+                        to,
+                        &plan.table_references,
+                        resolver,
+                    );
+                }
             }
         }
     }
@@ -2104,11 +2121,13 @@ fn prepare_values_plan(
     // The values of a column are one result, so they have one type.
     // An INSERT converts each row to its target column, so its rows may differ in type.
     if !is_insert_source {
-        crate::translate::collate::cast_values_columns(
-            &mut plan.values,
-            &plan.table_references,
-            resolver,
-        )?;
+        if resolver.statement.is_none() {
+            crate::translate::collate::cast_values_columns(
+                &mut plan.values,
+                &plan.table_references,
+                resolver,
+            )?;
+        }
         let context = crate::translate::expr_context::ExprContext::new(
             Some(&plan.table_references),
             resolver,

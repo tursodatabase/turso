@@ -618,10 +618,6 @@ impl DialectTyping for DialectThatCannotParse {
         crate::dialect::CastSource::Unnamed
     }
 
-    fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
-        unreachable!("DialectThatCannotParse assigns no dialect types")
-    }
-
     fn coerce(
         &self,
         _expr: &crate::ast::Expr,

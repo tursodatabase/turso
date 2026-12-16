@@ -85,11 +85,6 @@ pub trait DialectTyping {
         schema: &crate::schema::Schema,
     ) -> crate::dialect::CastSource;
 
-    /// The common type of values of types `inputs`, as of a column of a UNION
-    /// or a VALUES list, or None to leave the column to the engine's rules.
-    /// The engine calls it only with types that this dialect assigned.
-    fn common_type(&self, inputs: &[ast::DialectType]) -> Option<ast::DialectType>;
-
     /// `expr`, of type `from`, converted to `to` as the dialect does in
     /// `context`, or None to leave the conversion to the engine's rules.
     /// The engine calls it only with types that this dialect assigned.
@@ -132,11 +127,6 @@ pub enum Volatility {
 /// rules would type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Untyped {
-    /// A column of a compound SELECT or of a VALUES list that has an input
-    /// with no dialect type.
-    SetInput,
-    /// Inputs of these two types, which the dialect gives no common type.
-    CommonType(ast::DialectType, ast::DialectType),
     /// A conversion that the dialect doesn't make.
     Conversion {
         from: ast::DialectType,
@@ -183,8 +173,8 @@ pub trait StatementTyping {
         names: Vec<String>,
         sources: &[(ast::TableInternalId, &str, &str)],
     ) -> Result<Vec<ast::DialectType>>;
-    fn combine(&self, operator: ast::CompoundOperator) -> Result<()>;
-    fn finish_query(&self, signature: &mut StatementTypes) -> Result<Vec<ast::DialectType>>;
+    fn combine(&self, operator: ast::CompoundOperator) -> Result<Vec<ast::DialectType>>;
+    fn finish_query(&self, signature: &mut StatementTypes) -> Result<()>;
     fn values_row(&self) -> Result<()>;
     fn group_target(&self, index: usize) -> Result<()>;
     fn lower_limit(&self, value: &mut ast::Expr, offset: bool);

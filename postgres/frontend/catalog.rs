@@ -1070,13 +1070,6 @@ impl DialectTyping for PostgresDialect {
         )
     }
 
-    fn common_type(
-        &self,
-        inputs: &[turso_core::ast::DialectType],
-    ) -> Option<turso_core::ast::DialectType> {
-        turso_pg_typing::common_type(inputs, &turso_pg_typing::Builtins)
-    }
-
     fn coerce(
         &self,
         expr: &turso_core::ast::Expr,
@@ -1085,6 +1078,13 @@ impl DialectTyping for PostgresDialect {
         context: turso_core::dialect::CastContext,
         engine: &dyn turso_core::ast::TypingContext,
     ) -> Option<turso_core::ast::Expr> {
+        // Combining two arms can be the first use to constrain a parameter.
+        // Its value arrives in the chosen type, without a cast from text.
+        if from.id.0 == 705 {
+            if let ast::Expr::Parameter(p) = expr {
+                return Some(ast::Expr::Parameter(ast::Parameter::declared(p.index, to)));
+            }
+        }
         let context = match context {
             turso_core::dialect::CastContext::Implicit => turso_pg_typing::Coercion::Implicit,
             turso_core::dialect::CastContext::Assignment => turso_pg_typing::Coercion::Assignment,

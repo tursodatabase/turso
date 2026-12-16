@@ -417,15 +417,6 @@ impl DialectTyping for TestDialect {
             .then_some(TestDialect::TYPED)
     }
 
-    /// The dialect has one type, so it is the common type of any inputs.
-    fn common_type(
-        &self,
-        inputs: &[turso_core::ast::DialectType],
-    ) -> Option<turso_core::ast::DialectType> {
-        assert!(inputs.iter().all(|ty| *ty == TestDialect::TYPED));
-        Some(TestDialect::TYPED)
-    }
-
     /// The dialect has one type, so a conversion changes nothing.
     fn coerce(
         &self,

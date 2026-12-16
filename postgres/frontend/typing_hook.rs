@@ -758,7 +758,7 @@ impl StatementTyping for Statement {
         }
         Ok(types)
     }
-    fn combine(&self, op: ast::CompoundOperator) -> Result<()> {
+    fn combine(&self, op: ast::CompoundOperator) -> Result<Vec<ast::DialectType>> {
         let mut state = self.state.borrow_mut();
         let State { queries, .. } = &mut *state;
         let q = queries.last_mut().unwrap();
@@ -766,17 +766,12 @@ impl StatementTyping for Statement {
             .combine(&mut q.left, std::mem::take(&mut q.arm.query), op)
             .map_err(analysis_error)?;
         q.arm.query = std::mem::take(&mut q.left);
-        Ok(())
+        Ok(q.arm.query.targets.iter().map(|e| e.ty).collect())
     }
-    fn finish_query(&self, signature: &mut StatementTypes) -> Result<Vec<ast::DialectType>> {
+    fn finish_query(&self, signature: &mut StatementTypes) -> Result<()> {
         let mut state = self.state.borrow_mut();
         let q = state.queries.pop().unwrap();
         let mut result = q.arm.query;
-        let types = if q.compound {
-            result.targets.iter().map(|e| e.ty).collect()
-        } else {
-            vec![]
-        };
         if q.insert {
             let State {
                 returning, insert, ..
@@ -802,7 +797,7 @@ impl StatementTyping for Statement {
                 self.check_execution()?;
             }
         }
-        Ok(types)
+        Ok(())
     }
 
     fn lower_limit(&self, expr: &mut ast::Expr, offset: bool) {
