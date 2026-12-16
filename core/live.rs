@@ -12,8 +12,8 @@ use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::{Arc, Mutex};
 use crate::types::{ImmutableRecord, ValueBlob};
 use crate::{
-    ConnectOpts, Database, LimboError, MemoryIO, QueryMode, Result, SessionRole, Statement,
-    StepResult, TransactionState, Value,
+    ConnectOpts, Database, LimboError, MemoryIO, OpenOptions, QueryMode, Result, SessionRole,
+    Statement, StepResult, TransactionState, Value,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroUsize;
@@ -47,8 +47,15 @@ pub struct LiveQuery {
     inbox: Reader,
     wake: Receiver<()>,
     program: Statement,
-    stateful: bool,
+    transaction: Option<Box<WorkerTransaction>>,
     initial: Option<Vec<LiveRow>>,
+}
+
+// The private database has a single owner and a fixed schema. Reuse its
+// transaction programs instead of parsing two SQL strings for every patch.
+struct WorkerTransaction {
+    begin: Statement,
+    commit: Statement,
 }
 
 impl Statement {
@@ -96,8 +103,52 @@ impl Statement {
         }
 
         let connect = || ConnectOpts::new(SessionRole::Superuser);
-        let worker = Database::open_file(Arc::new(MemoryIO::new()), ":memory:", source.dialect())?
-            .connect(connect())?;
+        let worker = Database::open(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            OpenOptions::new(source.dialect()),
+        )?
+        .connect(connect())?;
+        // Plan and create private state before reserving the WAL writer.
+        // Recheck the schema after pinning the snapshot in case DDL raced us.
+        source.maybe_update_schema();
+        let schema = source.current_schema();
+        let generation = source.prepare_context_generation();
+        let (table, code, stateful) =
+            crate::incremental::vdbe_maintenance::compile_live(&source, &worker, &select)?;
+        if !table.name.as_str().eq_ignore_ascii_case(name.name.as_str())
+            || schema.is_materialized_view(NamespaceId::ROOT, table.name.as_str())
+            || !schema
+                .get_btree_table(NamespaceId::ROOT, table.name.as_str())
+                .is_some_and(|t| Arc::ptr_eq(&t, &table))
+            || table.get_column("_rowid_").is_some()
+            || table.columns().iter().any(|c| c.hidden())
+        {
+            return Err(unsupported(
+                "expected an ordinary main table with an accessible rowid",
+            ));
+        }
+        let mut program = Statement::new_with_origin(
+            code,
+            worker.clone(),
+            worker.get_pager(),
+            QueryMode::Normal,
+            0,
+            StatementOrigin::Subprogram,
+            false,
+        )?;
+        for i in 1..=self.parameters_count() {
+            let index = NonZeroUsize::new(i).expect("parameter indices start at one");
+            program.bind_at(index, self.parameter_value(index))?;
+        }
+        let transaction = if stateful {
+            Some(Box::new(WorkerTransaction {
+                begin: worker.prepare("BEGIN IMMEDIATE")?,
+                commit: worker.prepare("COMMIT")?,
+            }))
+        } else {
+            None
+        };
         // Reserve the WAL writer while pinning the source snapshot and
         // registering. Release the reservation before scanning the table.
         let barrier = source.db.connect(connect())?;
@@ -108,33 +159,12 @@ impl Statement {
             if source.get_tx_state() != TransactionState::Read {
                 return Err(unsupported("could not pin source snapshot"));
             }
-            let (table, code, stateful) =
-                crate::incremental::vdbe_maintenance::compile_live(&source, &worker, &select)?;
-            let schema = source.schema.read().clone();
-            if !table.name.as_str().eq_ignore_ascii_case(name.name.as_str())
-                || schema.is_materialized_view(NamespaceId::ROOT, table.name.as_str())
-                || !schema
-                    .get_btree_table(NamespaceId::ROOT, table.name.as_str())
-                    .is_some_and(|t| Arc::ptr_eq(&t, &table))
-                || table.get_column("_rowid_").is_some()
-                || table.columns().iter().any(|c| c.hidden())
+            if source.mvcc_enabled()
+                || generation != source.prepare_context_generation()
+                || !Arc::ptr_eq(&schema, &source.current_schema())
+                || source.read_current_schema_cookie()? != schema.schema_version
             {
-                return Err(unsupported(
-                    "expected an ordinary main table with an accessible rowid",
-                ));
-            }
-            let mut program = Statement::new_with_origin(
-                code,
-                worker.clone(),
-                worker.get_pager(),
-                QueryMode::Normal,
-                0,
-                StatementOrigin::Subprogram,
-                false,
-            )?;
-            for i in 1..=self.parameters_count() {
-                let index = NonZeroUsize::new(i).expect("parameter indices start at one");
-                program.bind_at(index, self.parameter_value(index))?;
+                return Err(LimboError::SchemaUpdated);
             }
             let (notify, wake) = sync_channel(1);
             let inbox = Arc::new(Mutex::new(Inbox {
@@ -151,7 +181,7 @@ impl Statement {
                 inbox,
                 wake,
                 program,
-                stateful,
+                transaction,
                 initial: None,
             };
             barrier.execute("COMMIT")?;
@@ -287,8 +317,9 @@ impl LiveQuery {
 
     fn evaluate(&mut self, input: Batch, changes: &mut Changes) -> Result<()> {
         let worker = self.program.get_connection().clone();
-        if self.stateful {
-            worker.execute("BEGIN IMMEDIATE")?;
+        if let Some(tx) = &mut self.transaction {
+            tx.begin.reset()?;
+            tx.begin.run_ignore_rows()?;
         }
         *worker.live.input.lock() = Some(CapturedDelta {
             tail: input,
@@ -298,8 +329,13 @@ impl LiveQuery {
         let result = self.run_delta(changes);
         self.program.reset_for_subprogram_reuse();
         worker.live.input.lock().take();
-        if self.stateful {
-            worker.execute(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        if let Some(tx) = &mut self.transaction {
+            if result.is_ok() {
+                tx.commit.reset()?;
+                tx.commit.run_ignore_rows()?;
+            } else {
+                worker.execute("ROLLBACK")?;
+            }
         }
         result
     }

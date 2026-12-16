@@ -731,3 +731,78 @@ fn rollback_to_savepoint_restores_all_table_queues() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn concurrent_writers_deliver_patches_in_commit_order() -> Result<()> {
+    let (first, r) = fixture()?;
+    let second = r.db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    first.execute("INSERT INTO t(id,points) VALUES(1,0)")?;
+    let mut live = r.prepare("SELECT points FROM t WHERE id=1")?.watch()?;
+    assert_eq!(live.take_initial().unwrap()[0].values[0].as_int(), Some(0));
+
+    // The next writer can only read the increment after its predecessor commits.
+    // Each old value must therefore equal the previous patch's new value.
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let writers = [first, second].map(|conn| {
+        let start = start.clone();
+        std::thread::spawn(move || -> Result<()> {
+            conn.set_busy_timeout(Duration::from_secs(5));
+            start.wait();
+            for _ in 0..10 {
+                conn.execute("UPDATE t SET points=points+1 WHERE id=1")?;
+            }
+            Ok(())
+        })
+    });
+    for writer in writers {
+        writer.join().unwrap()?;
+    }
+    for before in 0..20 {
+        let patch = live.try_next()?.unwrap();
+        assert_eq!(patch.len(), 2);
+        for (weight, value) in [(-1, before), (1, before + 1)] {
+            assert!(patch
+                .iter()
+                .any(|row| row.weight == weight && row.values[0].as_int() == Some(value)));
+        }
+    }
+    assert!(live.try_next()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn watch_does_not_end_a_callers_transaction() -> Result<()> {
+    let (w, r) = fixture()?;
+    r.execute("BEGIN")?;
+    r.execute("INSERT INTO t(id) VALUES(1)")?;
+    assert!(r.prepare("SELECT id FROM t")?.watch().is_err());
+    assert!(!r.get_auto_commit());
+    assert!(w
+        .prepare("SELECT id FROM t")?
+        .run_collect_rows()?
+        .is_empty());
+    r.execute("COMMIT")?;
+    let mut live = w.prepare("SELECT id FROM t")?.watch()?;
+    assert_eq!(live.take_initial().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn deferred_constraint_keeps_failed_commit_private() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("PRAGMA foreign_keys=ON")?;
+    w.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")?;
+    w.execute("CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")?;
+    let mut live = r.prepare("SELECT id FROM child")?.watch()?;
+    w.execute("BEGIN")?;
+    w.execute("INSERT INTO child VALUES(8,1)")?;
+    assert!(w.execute("COMMIT").is_err());
+    assert!(live.try_next()?.is_none());
+    w.execute("INSERT INTO parent VALUES(1)")?;
+    w.execute("COMMIT")?;
+    let patch = live.try_next()?.unwrap();
+    assert_eq!(patch.len(), 1);
+    assert_eq!(patch[0].values[0].as_int(), Some(8));
+    assert!(live.try_next()?.is_none());
+    Ok(())
+}

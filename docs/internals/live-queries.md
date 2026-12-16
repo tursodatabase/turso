@@ -48,18 +48,44 @@ to release the registration, its queue and the private database.
   The incremental compiler supports filters, projections, DISTINCT and
   grouped aggregates. Joins, scalar aggregates, ORDER BY and LIMIT are
   outside this first version.
-- Startup briefly reserves the writer to register against a pinned snapshot.
-  It releases the reservation before the initial scan. Grouped queries scan
-  the source in batches of 1,024 rows. The initial result and group state
-  can still grow with the data.
+- The watch compiles the query and builds private state before it reserves
+  the WAL writer. It then pins the snapshot, checks that the schema still
+  matches, registers and releases the writer before scanning. If another
+  writer holds the reservation, startup can return `LimboError::Busy`.
+- A filter or projection runs the original SELECT for its snapshot. Grouped
+  queries scan the source in batches of 1,024 rows to seed the accumulators.
+  The initial result and group state can grow with the data.
 - Writers capture input rows for watched tables. The reader evaluates filters,
-  so even rows outside the result can use queue space. A transaction can
-  stage up to 128 input batches. Each reader can queue up to 32 commits and
-  4 MiB of serialized input. These limits exclude allocation overhead.
-- A schema change, a gap in capture (including a spill of the change log or
-  a previously prepared truncate), an overflow or an evaluation error ends
-  the stream. On error, drop the handle and replace the local result with
-  a fresh watch's snapshot. There is no durable replay position.
+  so even rows outside the result can use queue space. Each transaction can
+  stage up to 128 input batches and 4 MiB of serialized rows per watched table.
+  Each reader can queue up to 32 commits and 4 MiB of input. These limits
+  exclude allocation overhead. A batch shared by several tables counts
+  against each table's budget.
 
-Run the example cases with
-`cargo test -p core_tester --features live-queries --test integration_tests -- live_dbsp::`.
+## Recover from a gap
+
+If the watch loses input, `try_next()` and `recv_timeout()` return
+`LimboError::LiveQueryInvalidated`. The engine removes the registration
+immediately. Drop the handle, prepare the query again and replace the client
+collection with the new snapshot. Use the same recovery if the incremental
+program fails, for example on integer overflow. The first call returns the
+evaluation error. There is no durable replay position.
+
+- Queue overflow affects only the reader that fell behind.
+- A transaction over budget, a spill of the change log, a previously prepared
+  truncate or an incremental BLOB write can leave a gap for a table. Only
+  watches of affected tables expire when the transaction commits.
+- A schema change, in-place VACUUM, WAL import, external database restore or
+  a switch to MVCC can invalidate the whole database's watches.
+
+## Verify the behavior and cost
+
+```sh
+cargo test -p core_tester --features live-queries --test integration_tests -- live_dbsp::
+cargo bench -p turso_benches --features live-queries --bench live_queries
+```
+
+The benchmark uses an in-memory WAL database with four groups. Each timed
+update changes one row. It measures startup separately and compares the cost
+of a write alone, a write followed by a fresh SELECT and a write followed by
+consuming the next patch.
