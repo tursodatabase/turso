@@ -783,11 +783,10 @@ fn a_failed_run_clears_its_row_id_and_an_interrupted_run_resumes() {
     inserted.run_ignore_rows().unwrap();
     assert_eq!(inserted.last_insert_rowid(), Some(3));
 
-    // A step after Done runs the statement again, as sqlite3_step does.
+    // A step after Done repeats Done until reset, as on main.
     let mut selected = conn.prepare("SELECT id FROM parent WHERE id = 3").unwrap();
     assert!(matches!(selected.step().unwrap(), StepResult::Row));
     assert!(matches!(selected.step().unwrap(), StepResult::Done));
-    assert!(matches!(selected.step().unwrap(), StepResult::Row));
     assert!(matches!(selected.step().unwrap(), StepResult::Done));
 }
 

@@ -1559,8 +1559,7 @@ impl ProgramState {
     /// resumes at the instruction that stopped it, as after a busy or I/O
     /// pause; `mark_failed` has cleared the insert row ID, so a run that
     /// then completes does not report the failed attempt as a success. A
-    /// done run starts again from the first instruction, as `sqlite3_step`
-    /// does after `SQLITE_DONE`.
+    /// done run repeats Done until reset, as on main.
     fn begin_step(&mut self) -> Option<ProgramStep> {
         self.result_row = None;
         match self.execution_state {
@@ -1570,12 +1569,7 @@ impl ProgramState {
             }
             // A pending interrupt stays set until the next instruction checks it.
             ProgramExecutionState::Interrupting => None,
-            ProgramExecutionState::Done => {
-                self.pc = 0;
-                self.last_insert_rowid = None;
-                self.execution_state = ProgramExecutionState::Running;
-                None
-            }
+            ProgramExecutionState::Done => Some(ProgramStep::Done),
             ProgramExecutionState::Interrupted | ProgramExecutionState::Failed => {
                 self.execution_state = ProgramExecutionState::Running;
                 None
@@ -1596,14 +1590,7 @@ impl ProgramState {
         self.execution_state = ProgramExecutionState::Interrupted;
     }
 
-    fn mark_failed(&mut self) {
-        self.execution_state = ProgramExecutionState::Failed;
-        self.last_insert_rowid = None;
-    }
-
-    /// Mark a subprogram statement failed after the parent aborts it. The
-    /// parent resets subprograms before reuse.
-    pub(crate) fn mark_aborted(&mut self) {
+    pub(crate) fn mark_failed(&mut self) {
         self.execution_state = ProgramExecutionState::Failed;
         self.last_insert_rowid = None;
     }
