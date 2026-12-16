@@ -407,6 +407,7 @@ fn prepare_rejects_unsupported_syntax() {
             "SELECT xml_is_well_formed('<x/>')",
             "SELECT 1 IS DOCUMENT",
             "CREATE TABLE xml_value(v xml)",
+            "SELECT JSON_OBJECT('x' VALUE 1)",
         ] {
             let error = conn.execute(sql).expect_err(sql);
             assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");

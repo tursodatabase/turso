@@ -4145,6 +4145,11 @@ impl PostgreSQLTranslator {
         use pg_query::protobuf::node::Node;
         match &node.node {
             Some(Node::XmlExpr(_) | Node::XmlSerialize(_)) => Err(ParseError::not_supported("XML")),
+            Some(
+                Node::JsonObjectConstructor(_)
+                | Node::JsonArrayConstructor(_)
+                | Node::JsonValueExpr(_),
+            ) => Err(ParseError::not_supported("SQL/JSON constructor")),
             Some(Node::GroupingFunc(_)) => Err(ParseError::not_supported("GROUPING")),
             Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) => {
                 self.translate_column_ref(col_ref)
