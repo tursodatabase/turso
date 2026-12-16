@@ -42,7 +42,7 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use turso_core::ast;
-use turso_core::dialect::parse_statement;
+use turso_core::dialect::{parse_statement, Dialect};
 use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule};
 use turso_core::schema::{BTreeTable, Column, Schema};
 use turso_core::types::{IOCompletions, IOResultOr, TextInput};
@@ -58,9 +58,9 @@ use turso_pg_catalog::{
     PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence, RowObject, RowSink,
 };
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
-use turso_sqlite::SqliteDialect;
 
 use crate::casts::CastType;
+use crate::catalog::{PostgresDialect, TypingMode};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
@@ -191,8 +191,10 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
-        // The generator writes the SQL for the parser of the engine.
-        let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
+        // The dialect reads the SQL as it reads the SQL of the stored
+        // table when it loads the schema of a database.
+        let table = catalog_dialect()
+            .parse_table_sql(C::CREATE_SQL, 0)
             .unwrap_or_else(|error| {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
             });
@@ -532,15 +534,21 @@ impl BuiltinReader {
 /// the generator writes for a catalog.
 ///
 /// FIXME(registered-types): The generator writes the SQL of a catalog in
-/// the syntax of the engine, so it is parsed with the SQLite dialect. Each
-/// column has a type of PostgreSQL that the frontend registers, but not
-/// always the type of the column in PostgreSQL: an `oid` is an `int4`.
-/// Once each column has its type, the PostgreSQL dialect parses this SQL.
+/// the syntax of the engine, as the engine stores the SQL of an internal
+/// table, so the internal dialect of the PostgreSQL dialect parses it.
+/// Each column has a type of PostgreSQL that the frontend registers, but
+/// not always the type of the column in PostgreSQL: an `oid` is an `int4`.
+/// Once each column has its type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
-    match parse_statement(&SqliteDialect, sql) {
+    match parse_statement(catalog_dialect().get_internal_dialect().as_ref(), sql) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
         other => panic!("the generated statement {sql:?} does not parse: {other:?}"),
     }
+}
+
+/// The dialect that reads the SQL of a catalog.
+fn catalog_dialect() -> PostgresDialect {
+    PostgresDialect::with_typing(TypingMode::default())
 }
 
 /// `sql`, a `CREATE INDEX` statement that the generator writes for the
