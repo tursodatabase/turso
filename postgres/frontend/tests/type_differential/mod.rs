@@ -1,17 +1,19 @@
-//! Run with PG_DSN set.
+//! Run with PG_DSN set and ORACLE_CATALOG=production or postgres.
 //! cargo test -p turso_pg --lib type_differential::generated -- --ignored --nocapture
 //! Set SEED, GEN_CASES, WRONG_ARGS and GUIDED to reproduce a run. SAVE_CASES
 //! writes the table definition and queries. REPLAY_CASES reads the same file
-//! for replay. Only the fixture DDL and catalog probes run.
+//! with either catalog. Only the fixture DDL and catalog probes run.
 
 mod coverage;
 pub(super) mod generator;
 pub(super) mod live_pg;
+mod snapshot;
 mod source;
 
 use crate::{Connection, DatabaseOpts, OpenFlags};
 use coverage::Coverage;
 use live_pg::LivePg;
+use snapshot::Snapshot;
 use std::sync::Mutex;
 use turso_pg_typing::Analysis;
 
@@ -19,6 +21,7 @@ use turso_pg_typing::Analysis;
 /// The comparator sees only the public result of prepare.
 #[derive(Default)]
 pub(crate) struct Observation {
+    catalog: Option<Snapshot>,
     tree: Mutex<Option<Analysis>>,
 }
 
@@ -26,6 +29,10 @@ fn observation(conn: &turso_core::Connection) -> Option<&Observation> {
     conn.context::<crate::settings::PgSessionState>()?
         .oracle
         .get()
+}
+
+pub(crate) fn snapshot(conn: &turso_core::Connection) -> Option<&Snapshot> {
+    observation(conn)?.catalog.as_ref()
 }
 
 pub(crate) fn observe(conn: &turso_core::Connection, tree: Analysis) {
@@ -40,7 +47,7 @@ fn open() -> Connection {
     Connection::connect(&db).unwrap()
 }
 
-fn fixture(pg: &LivePg, ddl: &str) -> Connection {
+fn fixture(pg: &LivePg, ddl: &str, postgres: bool) -> Connection {
     let conn = open();
     // A temporary table creates the pg_temp namespace, changing the
     // meaning of explicit pg_temp references on just one side. Give
@@ -59,6 +66,7 @@ fn fixture(pg: &LivePg, ddl: &str) -> Connection {
     state
         .oracle
         .set(Observation {
+            catalog: postgres.then(|| Snapshot::read(pg, conn.inner(), &schema)),
             ..Default::default()
         })
         .unwrap_or_else(|_| unreachable!());
@@ -128,7 +136,9 @@ fn run<'a>(label: &str, ddl: &str, mut cases: impl Iterator<Item = &'a str>) -> 
 fn run_with(label: &str, ddl: &str, mut next: impl FnMut(&Coverage) -> Option<String>) -> usize {
     let pg = LivePg::connect_from_env().expect("PG_DSN must name PostgreSQL 18");
     pg.query("SET statement_timeout='2s'").unwrap();
-    let conn = fixture(&pg, ddl);
+    let postgres = use_postgres();
+    let catalog = if postgres { "postgres" } else { "production" };
+    let conn = fixture(&pg, ddl, postgres);
     let tree = &observation(conn.inner()).unwrap().tree;
     let mut coverage = Coverage::default();
     let (mut count, mut matched, mut rejected, mut skipped, mut failed) = (0, 0, 0, 0, 0);
@@ -156,7 +166,7 @@ fn run_with(label: &str, ddl: &str, mut next: impl FnMut(&Coverage) -> Option<St
         }
     }
     assert!(count > 0);
-    println!("summary {label} catalog=production cases={count} matched={matched} rejected={rejected} skipped={skipped} failed={failed} edges={}",coverage.edges.len());
+    println!("summary {label} catalog={catalog} cases={count} matched={matched} rejected={rejected} skipped={skipped} failed={failed} edges={}",coverage.edges.len());
     assert_eq!(failed, 0, "{label}");
     skipped
 }
@@ -238,6 +248,14 @@ fn run_generated(
         Some(sql)
     });
     println!("distinct {label} count={}", seen.len());
+}
+
+fn use_postgres() -> bool {
+    match std::env::var("ORACLE_CATALOG").as_deref() {
+        Ok("production") | Err(std::env::VarError::NotPresent) => false,
+        Ok("postgres") => true,
+        _ => panic!("ORACLE_CATALOG must be production or postgres"),
+    }
 }
 
 fn generator(seed: u64, wrong: bool) -> generator::Generator {

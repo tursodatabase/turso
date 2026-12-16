@@ -265,6 +265,19 @@ impl Statement {
     }
 
     fn typer(&self) -> Typer<'_> {
+        #[cfg(test)]
+        if let Some(snapshot) = crate::type_differential::snapshot(&self.connection) {
+            return Typer::new(
+                snapshot,
+                Inputs {
+                    relations: &snapshot.relations,
+                    read_literal: Some(snapshot),
+                    ..Default::default()
+                },
+                &self.params,
+                &self.bound,
+            );
+        }
         Typer::new(
             &self.catalog,
             Inputs {
@@ -306,6 +319,10 @@ impl Statement {
             return Ok(Column::rowid());
         }
         let column = &table.columns()[index];
+        #[cfg(test)]
+        if let Some(snapshot) = crate::type_differential::snapshot(&self.connection) {
+            return Ok(snapshot.column(table.name(), &column.name));
+        }
         self.catalog.column(table.name(), column)
     }
 
@@ -316,6 +333,12 @@ impl Statement {
         context: &dyn BoundColumns,
     ) -> Result<Relation> {
         let name = table.name();
+        #[cfg(test)]
+        if let Some(snapshot) = crate::type_differential::snapshot(&self.connection) {
+            if !matches!(table, turso_core::schema::Table::FromClauseSubquery(_)) {
+                return Ok(snapshot.descriptor(table));
+            }
+        }
         let mut relation = Relation {
             name: name.into(),
             ..Default::default()

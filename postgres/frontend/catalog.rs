@@ -3768,8 +3768,8 @@ pub(crate) fn custom_type(schema: &Schema, oid: i64) -> Option<UserType<'_>> {
 }
 
 pub(crate) fn user_types(schema: &Schema) -> impl Iterator<Item = UserType<'_>> {
-    schema.type_registry().user_types().map(|(_, def)| {
-        let (oid, array_oid) = user_type_oids(def);
+    schema.type_registry().user_types().map(move |(_, def)| {
+        let (oid, array_oid) = user_type_oids(schema, def);
         UserType {
             def,
             oid,
@@ -3778,7 +3778,13 @@ pub(crate) fn user_types(schema: &Schema) -> impl Iterator<Item = UserType<'_>> 
     })
 }
 
-fn user_type_oids(def: &TypeDef) -> (i64, i64) {
+fn user_type_oids(_schema: &Schema, def: &TypeDef) -> (i64, i64) {
+    #[cfg(test)]
+    if let Some(oids) =
+        crate::schema_state::schema_state(_schema).and_then(|state| state.oracle_type_oids.get())
+    {
+        return oids[def.stored_name()];
+    }
     let oid = user_type_oid(def.stored_name());
     let array_oid = if def.is_domain || def.enum_values().is_some() {
         user_array_type_oid(oid)
@@ -3829,7 +3835,7 @@ pub(crate) fn stored_type_oid(schema: &Schema, name: &str) -> Option<i64> {
 
 fn stored_user_type_oid(schema: &Schema, name: &str) -> Option<i64> {
     let td = schema.get_type_def_unchecked(name)?;
-    (!td.is_builtin).then(|| user_type_oids(td).0)
+    (!td.is_builtin).then(|| user_type_oids(schema, td).0)
 }
 
 /// Whether the search path reaches `type_def` before any other type of its name.
