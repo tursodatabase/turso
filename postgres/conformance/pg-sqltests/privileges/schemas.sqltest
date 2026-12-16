@@ -1216,10 +1216,6 @@ test the-search-path-skips-a-function-of-a-schema-without-usage {
 expect error {
     function answer\(\) does not exist
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: answer
-}
 
 @setup usage_objects
 test the-search-path-finds-a-table-of-a-schema-with-usage {

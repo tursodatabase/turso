@@ -230,6 +230,14 @@ expect error {
     relation "other.nosuch" does not exist
 }
 
+test regclass-treats-an-engine-name-as-a-sql-name {
+    SELECT '__turso_ns17_s'::regclass;
+}
+@sqlstate 42P01
+expect error {
+    relation "__turso_ns17_s" does not exist
+}
+
 @setup relations
 test regclass-of-a-missing-schema-fails {
     SELECT 'nosuch.t'::regclass;

@@ -195,6 +195,39 @@ impl Statement {
         &self.types.parameters
     }
 
+    /// The result of parse analysis, with the storage information from the planner.
+    pub fn get_column_type_info(
+        &self,
+        index: usize,
+    ) -> turso_core::Result<Option<turso_core::ColumnTypeInfo>> {
+        let info = self.inner.get_column_type_info(index)?;
+        let Some(&ty) = self.types.results.get(index) else {
+            if self.result_kind == StatementResultKind::Rows && index < self.num_columns() {
+                return Err(crate::error::not_supported(
+                    "a result without a PostgreSQL type",
+                ));
+            }
+            return Ok(info);
+        };
+        let info = match info {
+            Some(mut info) => {
+                info.dialect_type = Some(ty);
+                info
+            }
+            None => {
+                let oid = i64::from(ty.id.0);
+                let element = crate::pg_type::built_in_array_element(oid);
+                let name = match turso_pg_catalog::PgType::by_oid(ty.id.0) {
+                    Some(row) => element.map_or(row.typname, |t| t.name).to_string(),
+                    None => crate::catalog::custom_type_name(self.inner.get_connection(), oid)
+                        .ok_or_else(|| crate::error::not_supported(format!("result type {oid}")))?,
+                };
+                turso_core::ColumnTypeInfo::from_dialect(name, u32::from(element.is_some()), ty)
+            }
+        };
+        Ok(Some(info))
+    }
+
     /// Result semantics independent of core columns and read/write policy.
     pub fn result_kind(&self) -> StatementResultKind {
         self.result_kind

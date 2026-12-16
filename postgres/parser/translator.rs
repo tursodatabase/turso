@@ -2794,13 +2794,6 @@ impl PostgreSQLTranslator {
             }
         }
 
-        reject_duplicate_columns(
-            sets.iter()
-                .flat_map(|s| s.col_names.iter().map(|n| n.as_str())),
-            "UPDATE",
-            SQLSTATE_SYNTAX_ERROR,
-        )?;
-
         // Translate WHERE clause
         let where_clause = if let Some(where_node) = &update.where_clause {
             Some(Box::new(self.translate_expr(where_node)?))

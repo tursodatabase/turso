@@ -453,6 +453,8 @@ fn prepare_statement_inner(
     parameters: &[u32],
 ) -> Result<crate::Statement> {
     let TranslatedStatement {
+        query,
+        types,
         translated,
         sql,
         result_kind,
@@ -470,9 +472,12 @@ fn prepare_statement_inner(
     if translated.prereqs.is_empty() && translated.postreqs.is_empty() {
         let labels_checked_first = enum_labels.is_err()
             && creates_type_with_free_name(&pg_conn.conn, translated.cmd.stmt());
-        let prepared = pg_conn
-            .conn
-            .prepare_translated_cmd(translated.cmd, &sql)
+        let prepared =
+            if !query && matches!(translated.cmd, ast::Cmd::Stmt(ast::Stmt::Select(_))) {
+                pg_conn.conn.prepare_generated_cmd(translated.cmd, &sql)
+            } else {
+                pg_conn.conn.prepare_translated_cmd(translated.cmd, &sql)
+            }
             .map_err(schema_error);
         let stmt = match (labels_checked_first, enum_labels) {
             (true, Err(labels_error)) => {
@@ -485,6 +490,7 @@ fn prepare_statement_inner(
             }
         };
         return Ok(crate::Statement::new(stmt)
+            .with_types(types)
             .with_result_kind(result_kind)
             .with_tx_tracking(conn, tx, role)
             .with_query_start_marking(marks_query_start)
@@ -520,6 +526,7 @@ fn prepare_statement_inner(
             },
         ),
     )
+    .with_types(types)
     .with_result_kind(result_kind)
     .with_tx_tracking(conn, tx, role)
     .with_query_start_marking(marks_query_start)
@@ -536,6 +543,8 @@ enum Translation<'a> {
 
 /// A PostgreSQL statement translated to the statements that run it.
 struct TranslatedStatement<'a> {
+    query: bool,
+    types: turso_core::dialect::StatementTypes,
     translated: TranslateResult,
     /// The SQL text of the statement, rewritten when the frontend named
     /// what the statement creates.
@@ -685,6 +694,10 @@ fn translate_statement<'a>(
             ));
         }
     }
+    let types = turso_core::dialect::StatementTypes {
+        parameters: parameters.to_vec(),
+        results: vec![],
+    };
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_functions = Arc::clone(&pg_conn.conn);
     let conn_for_types = Arc::clone(&pg_conn.conn);
@@ -788,6 +801,8 @@ fn translate_statement<'a>(
         _ => {}
     }
     Ok(Translation::Translated(Box::new(TranslatedStatement {
+        query: turso_pg_parser::is_query(&parse_result),
+        types,
         translated,
         sql,
         result_kind,

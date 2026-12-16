@@ -651,15 +651,6 @@ fn choose_row_to_json(args: &[OperandType]) -> Result<FunctionChoice> {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         return Err(undefined_function("row_to_json", &names));
     }
-    if matches!(record, OperandType::StringLiteral(_)) {
-        // PostgreSQL reads the literal as the text of a record, and it has
-        // no input for a record whose type is not declared.
-        return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "input of anonymous composite types is not implemented",
-            None,
-        ));
-    }
     Ok(FunctionChoice::LeftToTheEngine)
 }
 

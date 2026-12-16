@@ -1108,3 +1108,20 @@ that they appear in `USING`.
 A subquery can use columns from an enclosing query in `LIMIT` and
 `OFFSET`. The frontend checks `OFFSET` before `LIMIT` when it infers
 parameter types, including after a set operation.
+
+### Prepared statements
+
+The frontend resolves the types of parameters and results when it prepares
+a query. For example, in `SELECT $1 + 1`, the parameter and the result
+both have type `integer`. The frontend reports an error if it cannot
+determine the type of a result.
+
+When preparing a query, the frontend looks up functions in the PostgreSQL
+catalog. Engine functions such as `zeroblob`, `median` and
+`array_set_element` have no entry there. Calling them with or without
+the `pg_catalog` prefix reports SQLSTATE `42883` (undefined function).
+
+An unqualified column name can refer to an outer query. For example,
+`SELECT (SELECT x FROM (SELECT 1 AS y) AS x) FROM (SELECT 2 AS x) AS t`
+returns the integer `2`. The outer column takes precedence over the inner
+table alias.

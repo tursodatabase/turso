@@ -237,11 +237,9 @@ fn typed_strict_call_turns_an_outer_join_into_an_inner_join() {
     );
 }
 
-/// Strict typing refuses a statement with a part that the typer can't type,
-/// and says which part. Fallback typing runs the same statement with the
-/// hand-written rules.
+/// Strict mode requires a native implementation after successful analysis.
 #[test]
-fn strict_typing_refuses_a_part_that_the_typer_cant_type() {
+fn strict_typing_requires_native_execution() {
     let strict = connect_with(TypingMode::Strict);
     let fallback = connect();
     for conn in [&strict, &fallback] {
@@ -249,9 +247,13 @@ fn strict_typing_refuses_a_part_that_the_typer_cant_type() {
     }
     assert_typed(&strict, "SELECT n::int4 * 2 FROM t");
     for (sql, part) in [
-        // The typer has no rule for ||.
-        ("SELECT n || 'a' FROM t", "(Node(\"Concat\"))"),
-        // A column with a type modifier has no type.
+        // Concatenation runs as a storage operation.
+        ("SELECT n || 'a' FROM t", "Concat"),
+        ("SELECT length(n || 'a') FROM t", "Concat"),
+        ("SELECT COALESCE(n || 'a', '') FROM t", "Concat"),
+        ("SELECT n::text FROM t", "cast"),
+        ("SELECT 'abc' LIKE 'a%'", "pattern"),
+        // The assignment uses the column modifier at execution.
         ("INSERT INTO u VALUES (1)", "(Assignment)"),
     ] {
         let error = strict.execute(sql).expect_err(sql);
@@ -366,6 +368,9 @@ fn prepare_rejects_unsupported_syntax() {
     for mode in [TypingMode::Fallback, TypingMode::Strict] {
         let conn = connect_with(mode);
         for sql in [
+            "SELECT a.z FROM t AS a(z)",
+            "CREATE DOMAIN d AS int[] CHECK (VALUE[1] > 0)",
+            "CREATE DOMAIN d AS varchar(4) DEFAULT 'test'",
             "SELECT XMLPARSE(DOCUMENT '<root/>')",
             "SELECT '<'::xml",
             "SELECT '<x/>'::pg_catalog.xml",
@@ -377,6 +382,160 @@ fn prepare_rejects_unsupported_syntax() {
             let error = conn.execute(sql).expect_err(sql);
             assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");
         }
+    }
+}
+
+#[test]
+fn prepared_expression_types() {
+    let conn = connect();
+    for (sql, oid) in [
+        ("SELECT $1 + 1", 23),
+        ("SELECT NULL + 1", 23),
+        ("SELECT NULL", 25),
+        ("SELECT 1.25", 1700),
+        ("SELECT ARRAY[1, 2]", 1007),
+        ("SELECT CASE WHEN true THEN n ELSE 1::bigint END FROM t", 20),
+        ("SELECT (SELECT n FROM t LIMIT 1) + 1", 23),
+    ] {
+        let stmt = conn
+            .prepare(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(
+            stmt.parameter_types(),
+            if sql.contains("$1") { &[23][..] } else { &[] },
+            "{sql}"
+        );
+        let ty = stmt
+            .get_column_type_info(0)
+            .unwrap()
+            .and_then(|info| info.dialect_type);
+        assert_eq!(ty.map(|t| t.id.0), Some(oid), "{sql}");
+    }
+}
+
+#[test]
+fn catalog_star_matches_named_columns() {
+    let conn = connect();
+    for table in [
+        "pg_class",
+        "pg_type",
+        "pg_proc",
+        "pg_attribute",
+        "pg_namespace",
+        "pg_constraint",
+    ] {
+        let stmt = conn
+            .prepare(format!("SELECT * FROM pg_catalog.{table}"))
+            .unwrap();
+        assert_eq!(stmt.result_type(stmt.num_columns()), None, "{table}");
+        for index in 0..stmt.num_columns() {
+            let name = stmt.get_column_name(index);
+            let by_name = conn
+                .prepare(format!("SELECT \"{name}\" FROM pg_catalog.{table}"))
+                .unwrap();
+            assert_eq!(
+                stmt.result_type(index).unwrap(),
+                by_name.result_type(0).unwrap(),
+                "{table}.{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inferred_array_parameters_keep_their_dimensions() {
+    let conn = connect();
+    conn.execute("CREATE TABLE arrays(a int[])").unwrap();
+    for (expression, expected) in [("coalesce($1, a)", 1007), ("$1 = a", 16)] {
+        let stmt = conn
+            .prepare(format!("SELECT {expression}, $1 FROM arrays"))
+            .unwrap();
+        assert_eq!(stmt.parameter_types(), &[1007]);
+        assert_eq!(stmt.result_type(0).unwrap().id.0, expected);
+        assert_eq!(stmt.result_type(1).unwrap().id.0, 1007);
+    }
+}
+
+#[test]
+fn a_numeric_operator_cannot_use_a_uuid_operand() {
+    let conn = connect();
+    let sql = "SELECT 1.5 * NULL::uuid";
+    assert_eq!(conn.execute(sql).expect_err(sql).sqlstate, "42883");
+}
+
+#[test]
+fn string_constants_use_the_target_input_during_prepare() {
+    let conn = connect();
+    let mut failures = Vec::new();
+    for (expr, want) in [
+        ("'0x1p2'::float8", Ok(701)),
+        ("'0x1p0'::float4", Ok(700)),
+        ("'0x0a'::cidr", Ok(650)),
+        ("'0x0a/8'::cidr", Ok(650)),
+        (
+            "' 00000000-0000-0000-0000-000000000000'::uuid",
+            Err("22P02"),
+        ),
+        (
+            "'00000000-0000-0000-0000-000000000000 '::uuid",
+            Err("22P02"),
+        ),
+        ("' 0.1'::float8", Ok(701)),
+        ("'1:2:3:4:5:6'::macaddr8", Err("22P02")),
+        ("'aa-bb:cc-dd:ee-ff'::macaddr", Err("22P02")),
+        ("'1e+2'::numeric", Ok(1700)),
+        ("'[2:4]={1,2,3}'::int[]", Ok(1007)),
+        (r"'\xZZ'::bytea", Err("22023")),
+        (r#"'"\ud800"'::json"#, Ok(114)),
+        (r#"'"\ud800"'::jsonb"#, Err("22P02")),
+        (r#"'"\u0000"'::jsonb"#, Err("22P05")),
+        ("'1e400'::json", Ok(114)),
+        ("'32768'::int2", Err("22003")),
+        ("'bad'::date", Err("22007")),
+        ("'bad'::int", Err("22P02")),
+        ("'bad'::bool", Err("22P02")),
+        ("'{1,bad}'::int[]", Err("22P02")),
+        ("'{1,2'::int[]", Err("22P02")),
+        ("'can''t'::text", Ok(25)),
+        ("'bad'::text::int", Ok(23)),
+        ("NULL::uuid", Ok(2950)),
+        ("$1::uuid", Ok(2950)),
+    ] {
+        let sql = format!("SELECT {expr}");
+        let got = conn
+            .prepare(&sql)
+            .map(|s| s.result_type(0).unwrap().id.0)
+            .map_err(|e| e.sqlstate);
+        if got != want {
+            failures.push(format!("{sql} expected {want:?}, got {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_string_coerced_to_a_local_array_uses_array_input() {
+    let conn = connect();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad')").unwrap();
+    conn.execute("CREATE TABLE moods (ms mood[])").unwrap();
+    for sql in ["SELECT 'sad'::mood[]", "SELECT ms || 'sad' FROM moods"] {
+        let error = conn.prepare(sql).err().expect(sql);
+        assert_eq!(error.sqlstate, "22P02", "{sql}");
+    }
+}
+
+#[test]
+fn local_enum_constants_use_the_declared_labels() {
+    let conn = connect();
+    conn.execute("CREATE TYPE mood AS ENUM ('sad')").unwrap();
+    conn.prepare("SELECT 'sad'::mood").unwrap();
+    for sql in [
+        "SELECT 'SAD'::mood",
+        "SELECT ARRAY['1','2']::mood[]",
+        "SELECT '{sad,bad}'::mood[]",
+    ] {
+        let error = conn.prepare(sql).err().expect(sql);
+        assert_eq!(error.sqlstate, "22P02", "{sql}");
     }
 }
 
@@ -402,6 +561,509 @@ fn limit_can_reference_an_outer_column() {
 }
 
 #[test]
+fn rowid_has_the_same_type_in_a_target_and_an_assignment() {
+    let conn = connect();
+    for sql in [
+        "INSERT INTO t (rowid, n) VALUES ($1, 1) RETURNING rowid",
+        "UPDATE t SET rowid = $1 RETURNING rowid",
+    ] {
+        let stmt = conn
+            .prepare(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(stmt.parameter_types(), [20], "{sql}");
+        let info = stmt.get_column_type_info(0).unwrap().unwrap();
+        assert_eq!(info.dialect_type.unwrap().id.0, 20, "{sql}");
+    }
+    conn.execute("CREATE TABLE named (rowid text)").unwrap();
+    let stmt = conn
+        .prepare("UPDATE named SET rowid = $1 RETURNING rowid")
+        .unwrap();
+    assert_eq!(stmt.parameter_types(), [25]);
+    let info = stmt.get_column_type_info(0).unwrap().unwrap();
+    assert_eq!(info.dialect_type.unwrap().id.0, 25);
+}
+
+#[test]
+fn returning_star_keeps_its_position_in_the_signature() {
+    let conn = connect();
+    conn.execute("CREATE TABLE target (i int, t text)").unwrap();
+    for sql in [
+        "INSERT INTO target VALUES (1, 'a') RETURNING true, *, i",
+        "UPDATE target SET i = 2 RETURNING true, *, i",
+        "DELETE FROM target RETURNING true, *, i",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let types = (0..4)
+            .map(|i| stmt.result_type(i).unwrap().id.0)
+            .collect::<Vec<_>>();
+        assert_eq!(types, [16, 23, 25, 23], "{sql}");
+        let row = stmt.run_collect_rows().unwrap().remove(0);
+        assert_eq!(row[2].to_text(), Some("a"));
+    }
+}
+
+#[test]
+fn window_keys_use_the_bound_operands() {
+    let conn = connect();
+    for sql in [
+        "SELECT row_number() OVER (ORDER BY i+1) FROM (VALUES (1)) t(i)",
+        "SELECT row_number() OVER w FROM (VALUES (1)) t(i) WINDOW w AS (ORDER BY i+1)",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        assert_eq!(stmt.result_type(0).unwrap().id.0, 20);
+        assert_eq!(stmt.run_collect_rows().unwrap()[0][0].as_int(), Some(1));
+    }
+}
+
+#[test]
+fn rewritten_operators_keep_the_selected_result() {
+    let conn = connect();
+    for (sql, oid) in [
+        ("SELECT '{}'::json -> 'x'", 114),
+        ("SELECT '{}'::jsonb -> 'x'", 3802),
+        ("SELECT '{}'::jsonb ->> 'x'", 25),
+        ("SELECT 1 = ANY('{1}')", 16),
+        ("SELECT 'abc' ILIKE 'A%'", 16),
+        ("SELECT (ARRAY[[1,2]])[1][2]", 23),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(stmt.result_type(0).unwrap().id.0, oid, "{sql}");
+        assert_eq!(stmt.run_collect_rows().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn table_functions_publish_the_selected_columns() {
+    let conn = connect();
+    for (sql, types) in [
+        (
+            "SELECT * FROM unnest(ARRAY[1], ARRAY[true]) t(i,b)",
+            &[23, 16][..],
+        ),
+        ("SELECT * FROM generate_series(1,2)", &[23][..]),
+        ("SELECT key,value FROM json_each('{}')", &[25, 114][..]),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        for (i, &oid) in types.iter().enumerate() {
+            assert_eq!(stmt.result_type(i).unwrap().id.0, oid, "{sql}");
+        }
+        stmt.run_collect_rows().unwrap();
+    }
+}
+
+#[test]
+fn integer_separators_preserve_the_selected_overload() {
+    let conn = connect();
+    let mut stmt = conn.prepare("SELECT pg_catalog.inetpl(('10.0.0.1'::inet - 9000000000::bigint), 10_000_000_000) IS DISTINCT FROM '10.0.0.1'::inet").unwrap();
+    assert_eq!(stmt.result_type(0).unwrap().id.0, 16);
+    assert_eq!(stmt.run_collect_rows().unwrap_err().sqlstate, "22003");
+}
+
+#[test]
+fn the_default_collation_still_requires_a_collatable_input() {
+    let conn = connect();
+    for sql in [
+        r#"SELECT 1 COLLATE "default""#,
+        r#"SELECT (-0.5)::real COLLATE pg_catalog."default""#,
+    ] {
+        assert_eq!(conn.execute(sql).expect_err(sql).sqlstate, "42804");
+    }
+}
+
+#[test]
+fn grouping_and_parameter_checks_precede_execution_checks() {
+    let conn = connect();
+    for (sql, state) in [
+        ("SELECT n, bit_xor(n) FROM t", "42803"),
+        ("SELECT nameeqtext($3::name, 'a'::text)", "42P18"),
+        ("SELECT point_out($3::point)", "42P18"),
+        ("SELECT 1 IN (SELECT pg_catalog.name(1), 2)", "42601"),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
+    }
+    assert!(conn.prepare("SELECT bit_xor(n) FROM t").is_err());
+}
+
+#[test]
+fn the_parent_expression_sees_a_record_subquery() {
+    let conn = connect();
+    let sql = "SELECT length((SELECT ROW(1, 2)))";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42883");
+    assert!(conn.prepare("SELECT (SELECT ROW(1, 2))").is_err());
+}
+
+#[test]
+fn a_row_comparison_checks_a_subquery_before_the_left_row() {
+    let conn = connect();
+    for sql in [
+        "SELECT (n, 1) = (SELECT nope.i, 2) FROM t, t u",
+        "SELECT (nope.col, 1) = missing",
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42P01");
+    }
+}
+
+#[test]
+fn parameter_gaps_precede_storage_type_checks() {
+    let conn = connect();
+    let sql = "SELECT ARRAY[$2::inet]::inet[]";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42P18");
+}
+
+#[test]
+fn a_compound_query_checks_parameters_in_its_limit() {
+    let sql = "SELECT 1 UNION ALL SELECT 2 LIMIT CASE WHEN $1 IS NULL THEN 1 ELSE $1::int END";
+    assert_eq!(connect().prepare(sql).err().expect(sql).sqlstate, "42P08");
+}
+
+#[test]
+fn offset_determines_parameter_types_before_limit() {
+    let conn = connect();
+    for query in ["SELECT 1", "SELECT 1 UNION ALL SELECT 2"] {
+        let sql = format!("{query} LIMIT $1::int OFFSET ($1 IS NULL)::int");
+        assert_eq!(conn.prepare(&sql).err().expect(&sql).sqlstate, "42P08");
+        let sql = format!("{query} LIMIT ($1 IS NULL)::int OFFSET $1::int");
+        let stmt = conn.prepare(&sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(stmt.parameter_types(), &[23]);
+    }
+}
+
+#[test]
+fn table_function_subqueries_keep_their_plan() {
+    let conn = connect();
+    let mut stmt = conn
+        .prepare("SELECT * FROM generate_series((SELECT 1), 2)")
+        .unwrap();
+    assert_eq!(stmt.result_type(0).unwrap().id.0, 23);
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][0].as_int(), Some(1));
+    assert_eq!(rows[1][0].as_int(), Some(2));
+}
+
+#[test]
+fn recursive_union_resolves_its_parameter_from_the_initial_term() {
+    let conn = connect();
+    let stmt = conn
+        .prepare("WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT $1 FROM r WHERE false) SELECT k FROM r")
+        .unwrap();
+    assert_eq!(stmt.parameter_types(), [23]);
+    assert_eq!(stmt.result_type(0).unwrap().id.0, 23);
+}
+
+#[test]
+fn update_resolves_parameters_in_postgres_clause_order() {
+    let conn = connect();
+    for (sql, parameter, result) in [
+        ("UPDATE t SET n=1 WHERE n=$1 RETURNING $1::bigint", 23, 20),
+        ("UPDATE t SET n=$1::int RETURNING $1::bigint", 20, 20),
+        ("UPDATE t SET n=$1 WHERE n=$1 RETURNING $1", 23, 23),
+    ] {
+        let stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(stmt.parameter_types(), [parameter], "{sql}");
+        assert_eq!(stmt.result_type(0).unwrap().id.0, result, "{sql}");
+    }
+}
+
+#[test]
+fn assignments_read_unknown_literals_with_the_column_input_function() {
+    let conn = connect();
+    for sql in [
+        "INSERT INTO t VALUES ('abc')",
+        "INSERT INTO t VALUES ('1'),('abc')",
+        "INSERT INTO t SELECT 'abc'",
+        "UPDATE t SET n='abc'",
+        "SELECT 1 UNION ALL SELECT 'abc'",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "22P02",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn conflicting_assignment_parameters_report_inconsistent_types() {
+    let conn = connect();
+    conn.execute("CREATE TABLE u(i integer, s text)").unwrap();
+    for sql in ["UPDATE u SET i=$1, s=$1", "INSERT INTO u SELECT $1,$1"] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "42P08",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn each_insert_row_constrains_the_next_row() {
+    let conn = connect();
+    conn.execute("CREATE TABLE u(i integer, s text)").unwrap();
+    let sql = "INSERT INTO u VALUES ($1,$1)";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42P08");
+    let stmt = conn
+        .prepare("INSERT INTO u VALUES ($1,'ok'),(2,$1)")
+        .unwrap();
+    assert_eq!(stmt.parameter_types(), [23]);
+}
+
+#[test]
+fn insert_checks_the_result_of_a_set_operation() {
+    let conn = connect();
+    let sql = "INSERT INTO t SELECT '1' UNION ALL SELECT '2'";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42804");
+}
+
+#[test]
+fn window_keys_see_the_parameters_of_the_select() {
+    let conn = connect();
+    for sql in [
+        "SELECT row_number() OVER (ORDER BY missing) FROM t",
+        "SELECT n FROM t ORDER BY row_number() OVER (ORDER BY missing)",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "42703",
+            "{sql}"
+        );
+    }
+    for (sql, parameter) in [
+        ("SELECT row_number() OVER (ORDER BY $1), $1::int FROM t", 23),
+        (
+            "SELECT row_number() OVER (PARTITION BY $1), $1::int FROM t",
+            23,
+        ),
+        ("SELECT row_number() OVER (ORDER BY $1) FROM t WHERE $1", 16),
+        ("SELECT row_number() OVER (ORDER BY $1) FROM t LIMIT $1", 20),
+    ] {
+        let stmt = conn.prepare(sql).unwrap();
+        assert_eq!(stmt.parameter_types(), [parameter], "{sql}");
+    }
+}
+
+#[test]
+fn window_keys_use_the_final_parameter_in_the_plan() {
+    let conn = connect();
+    conn.execute("INSERT INTO t VALUES (2), (1)").unwrap();
+    for sql in [
+        "SELECT row_number() OVER (ORDER BY $1+n) AS r, $1::int, n FROM t ORDER BY r",
+        "SELECT row_number() OVER (ORDER BY $1+n), $1::int, n FROM t ORDER BY 1",
+        "SELECT row_number() OVER w, $1::int, n FROM t WINDOW w AS (ORDER BY $1+n) ORDER BY 1",
+        "SELECT row_number() OVER (ORDER BY n), $1::int, n FROM t ORDER BY row_number() OVER (ORDER BY $1*n)",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(stmt.parameter_types(), [23], "{sql}");
+        stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(7))
+            .unwrap();
+        let rows = stmt.run_collect_rows().unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(rows.len(), 2, "{sql}");
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row[0].as_int(), Some(i as i64 + 1), "{sql}");
+            assert_eq!(row[1].as_int(), Some(7), "{sql}");
+            assert_eq!(row[2].as_int(), Some(i as i64 + 1), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn input_of_an_anonymous_record_precedes_parameter_checks() {
+    let conn = connect();
+    for sql in [
+        "SELECT 'x' = (SELECT ROW(1, $2::int))",
+        "SELECT 'x' NOT BETWEEN 'a' AND (SELECT ROW(1, $2::int))",
+        "SELECT 'x'::record, $2::int",
+        "SELECT row_to_json('(1,2)')",
+    ] {
+        let error = conn.prepare(sql).err().expect(sql);
+        assert_eq!(error.sqlstate, "0A000", "{sql} {error:?}");
+    }
+}
+
+#[test]
+fn in_list_uses_the_array_parameter_type_for_column_comparisons() {
+    let conn = connect();
+    conn.execute("INSERT INTO t VALUES (7)").unwrap();
+    for (sql, parameter, answer) in [
+        ("SELECT $1 IN (1::bigint, n, 2::bigint) FROM t", 20, 1),
+        ("SELECT $1 NOT IN (n, 1::bigint, 2::bigint) FROM t", 20, 0),
+        ("SELECT $1 IN (1, 2::smallint, n::bigint) FROM t", 23, 1),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(stmt.parameter_types(), [parameter], "{sql}");
+        stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(7))
+            .unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows[0][0].as_int(), Some(answer), "{sql}");
+    }
+}
+
+#[test]
+fn an_in_list_separates_correlated_columns_from_constants() {
+    let conn = connect();
+    for sql in [
+        "SELECT $1 IN (1::bigint, (SELECT n)) FROM t",
+        "SELECT $1 IN (1::bigint, (SELECT (SELECT n))) FROM t",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "42P08",
+            "{sql}"
+        );
+    }
+    let stmt = conn
+        .prepare("SELECT $1 IN (1::bigint, (SELECT n FROM t))")
+        .unwrap();
+    assert_eq!(stmt.parameter_types(), [20]);
+}
+
+#[test]
+fn in_list_without_an_array_compares_items_in_order() {
+    let conn = connect();
+    for (sql, state) in [
+        ("SELECT 1 IN ('x', n::text) FROM t", "22P02"),
+        ("SELECT 1 IN (n::text, 'x') FROM t", "42883"),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
+    }
+}
+
+#[test]
+fn exists_still_needs_the_input_function_of_a_literal() {
+    let conn = connect();
+    for sql in [
+        "SELECT EXISTS (SELECT 'a' * '(1,2)'::point)",
+        "SELECT EXISTS (SELECT 'bad'::point)",
+        "SELECT EXISTS (SELECT 'bad'::point[])",
+        "SELECT EXISTS (SELECT 'x'::int4range)",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "0A000",
+            "{sql}"
+        );
+    }
+    let invalid = "SELECT EXISTS (SELECT 'bad'::int)";
+    assert_eq!(
+        conn.prepare(invalid).err().expect(invalid).sqlstate,
+        "22P02"
+    );
+    conn.prepare("SELECT EXISTS (SELECT '42'::int)").unwrap();
+}
+
+#[test]
+fn a_missing_input_function_does_not_hide_a_type_error() {
+    let conn = connect();
+    for (sql, state) in [
+        ("SELECT '(1,2)'::point + true", "42883"),
+        ("SELECT '(1,2)'::point, $2::int", "42P18"),
+        ("SELECT EXISTS (SELECT 'bad'::point, 1+false)", "42883"),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
+    }
+}
+
+#[test]
+fn scalar_subqueries_see_parameters_from_earlier_operands() {
+    let conn = connect();
+    for (sql, param, result) in [
+        ("SELECT $1::int + (SELECT $1::bigint)", 23, 20),
+        ("SELECT $1::bigint + (SELECT $1::int)", 20, 20),
+        ("SELECT (SELECT $1::bigint) + $1::int", 20, 20),
+        ("SELECT coalesce($1::int, (SELECT $1::bigint))", 23, 20),
+        ("SELECT $1::int BETWEEN 1 AND (SELECT $1::bigint)", 23, 16),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(stmt.parameter_types(), [param], "{sql}");
+        assert_eq!(stmt.result_type(0).unwrap().id.0, result, "{sql}");
+        stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(1))
+            .unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+    let sql = "SELECT $1 IN (1::bigint, (SELECT $1::int))";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42P08");
+}
+
+#[test]
+fn subqueries_in_window_keys_see_parameters_from_the_targets() {
+    let conn = connect();
+    for sql in [
+        "SELECT row_number() OVER (ORDER BY $1, (SELECT $1::bigint)), $1::int",
+        "SELECT row_number() OVER (ORDER BY $1::int, (SELECT $1::bigint))",
+        "SELECT row_number() OVER (PARTITION BY (SELECT $1::bigint) ORDER BY $1::int)",
+        "SELECT row_number() OVER (ORDER BY (SELECT $1::bigint)), $1::int",
+        "SELECT sum($1::int) OVER (ORDER BY (SELECT $1::bigint))",
+        "SELECT $1::int + row_number() OVER (ORDER BY (SELECT $1::bigint))",
+    ] {
+        let stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(stmt.parameter_types(), [23], "{sql}");
+    }
+}
+
+#[test]
+fn a_refused_call_keeps_its_subqueries_for_analysis() {
+    let conn = connect();
+    for (sql, code) in [
+        ("SELECT f2(ROW($1::int,(SELECT $1::bigint)))", "0A000"),
+        ("SELECT f2(ROW((SELECT 1), sum(1) OVER ()))", "0A000"),
+        (
+            "SELECT f2(ROW((SELECT 1), sum(1) OVER (ORDER BY 1+true)))",
+            "42883",
+        ),
+        ("SELECT f2(ROW($2::int,(SELECT $2::bigint)))", "42P18"),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, code, "{sql}");
+    }
+}
+
+#[test]
+fn table_arguments_constrain_parameters_before_their_subqueries() {
+    let conn = connect();
+    for (sql, oid) in [
+        (
+            "SELECT 1 FROM generate_series($1::int,(SELECT $1::bigint))",
+            23,
+        ),
+        (
+            "SELECT 1 FROM generate_series(1,$1::int+(SELECT $1::bigint))",
+            23,
+        ),
+        (
+            "SELECT 1 FROM generate_series(1,(SELECT $1::bigint)+$1::int)",
+            20,
+        ),
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+        assert_eq!(stmt.parameter_types(), [oid], "{sql}");
+        stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(1))
+            .unwrap();
+        assert!(!stmt.run_collect_rows().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn hypothetical_aggregates_check_their_arguments_before_refusing_execution() {
+    let conn = connect();
+    for (sql, code) in [
+        ("SELECT rank($1) WITHIN GROUP (ORDER BY 1)", "0A000"),
+        ("SELECT dense_rank('1') WITHIN GROUP (ORDER BY 1)", "0A000"),
+        ("SELECT rank(1,2) WITHIN GROUP (ORDER BY 1)", "42883"),
+        (
+            "SELECT percent_rank('x') WITHIN GROUP (ORDER BY 1)",
+            "22P02",
+        ),
+        (
+            "SELECT cume_dist($1,$1) WITHIN GROUP (ORDER BY 1,2::bigint)",
+            "42P08",
+        ),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, code, "{sql}");
+    }
+    conn.prepare("SELECT rank() OVER (ORDER BY 1)").unwrap();
+}
+
+#[test]
 fn group_by_checks_an_alias_only_when_no_input_column_matches() {
     let conn = connect();
     conn.execute("CREATE TABLE grouping(i integer)").unwrap();
@@ -411,6 +1073,80 @@ fn group_by_checks_an_alias_only_when_no_input_column_matches() {
         .unwrap();
     conn.prepare("SELECT i AS z, i AS z FROM grouping GROUP BY z")
         .unwrap();
+}
+
+#[test]
+fn group_by_reuses_the_calls_in_a_bound_target() {
+    let conn = connect();
+    conn.execute("CREATE TABLE grouping(i integer)").unwrap();
+    for sql in [
+        "SELECT sqrt(i) AS z FROM grouping GROUP BY z",
+        "SELECT i + '1' AS z FROM grouping GROUP BY z",
+        "SELECT abs(i + '1') AS z FROM grouping GROUP BY z",
+    ] {
+        conn.prepare(sql).unwrap_or_else(|e| panic!("{sql} {e:?}"));
+    }
+}
+
+#[test]
+fn matching_scalar_subqueries_can_share_an_alias() {
+    let conn = connect();
+    conn.prepare("SELECT (SELECT 1) AS z, (SELECT 1) AS z ORDER BY z")
+        .unwrap();
+    let sql = "SELECT (SELECT 1) AS z, (SELECT 2) AS z ORDER BY z";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42702");
+}
+
+#[test]
+fn jsonb_concatenation_cannot_run_as_text() {
+    let conn = connect();
+    for sql in [
+        "SELECT COALESCE('{}'::jsonb, '{}'::jsonb || '{}'::jsonb)",
+        "SELECT LEAST('{}'::jsonb, '{}'::jsonb || '{}'::jsonb)",
+        "SELECT CASE WHEN true THEN '{}'::jsonb ELSE '{}'::jsonb || '{}'::jsonb END",
+        "SELECT NULLIF('{}'::jsonb, '{}'::jsonb || '{}'::jsonb)",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "0A000",
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn not_ilike_keeps_the_negated_operator() {
+    let conn = connect();
+    for (sql, state) in [
+        (
+            "SELECT DISTINCT 'x' NOT ILIKE 'y' ORDER BY NOT ('x' ILIKE 'y')",
+            "42P10",
+        ),
+        (
+            "SELECT 'x' NOT ILIKE 'y' AS z, NOT ('x' ILIKE 'y') AS z ORDER BY z",
+            "42702",
+        ),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
+    }
+    let sql = "SELECT 'a' NOT ILIKE string_to_table('a,b',',')";
+    let direct = "SELECT 'a' ILIKE string_to_table('a,b',',')";
+    assert_eq!(
+        conn.prepare(sql).err().expect(sql).sqlstate,
+        conn.prepare(direct).err().expect(direct).sqlstate,
+    );
+}
+
+#[test]
+fn update_binds_the_right_hand_side_before_rejecting_a_duplicate() {
+    let conn = connect();
+    conn.execute("CREATE TABLE p(v int)").unwrap();
+    for (sql, state) in [
+        ("UPDATE p SET v = 1, v = 2", "42601"),
+        ("UPDATE p SET v = 1, v = missing", "42703"),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
+    }
 }
 
 #[test]
@@ -428,6 +1164,22 @@ fn postgres_parser_diagnostics_keep_their_sqlstate() {
         ),
     ] {
         assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
+    }
+}
+
+#[test]
+fn nested_operators_use_the_resolved_null_type() {
+    let conn = connect();
+    for sql in [
+        "SELECT interval '1 day' - (NULL - time '01:00')",
+        "SELECT interval '1 day' - (time '01:00' - NULL)",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(stmt.result_type(0).unwrap().id.0, 1186);
+        assert_eq!(
+            stmt.run_collect_rows().unwrap()[0][0],
+            turso_core::Value::Null
+        );
     }
 }
 

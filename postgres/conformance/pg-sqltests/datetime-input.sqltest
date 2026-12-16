@@ -374,19 +374,12 @@ expect {
     1
 }
 
-# PostgreSQL has no = operator for timestamp[] with timestamptz[], so tursopg
-# keeps refusing it although it allows the scalar comparison.
-@compat-gap "operator:timestamp[] = timestamptz[]"
 test datetime-compare-timestamp-array-eq-timestamptz-array {
     SELECT ARRAY['2024-01-05 10:00:00'::timestamp] = ARRAY['2024-01-05 10:00:00+00'::timestamptz];
 }
 @sqlstate 42883
 expect error {
     operator does not exist: timestamp without time zone\[\] = timestamp with time zone\[\]
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamp\[\] with type timestamptz\[\]
 }
 
 # A date compared with a timestamp or a timestamptz fails in tursopg, where
@@ -928,10 +921,6 @@ expect error {
     operator does not exist
 }
 
-# lag's result is one type in PostgreSQL: the timestamp rows convert to
-# timestamptz, in the session time zone (UTC). tursopg refuses a result column
-# that mixes the two types.
-@compat-gap "function:lag"
 test datetime-lag-timestamp-with-timestamptz-default {
     CREATE TABLE lg (i int, ts timestamp, tz timestamptz);
     INSERT INTO lg VALUES (1, '2024-01-01 00:00:00', '2024-06-01 00:00:00+00');
@@ -942,15 +931,7 @@ expect {
     2024-06-01 00:00:00+00
     2024-01-01 00:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamp with type timestamptz
-}
 
-# lead's result is one type in PostgreSQL: the timestamp rows convert to
-# timestamptz, in the session time zone (UTC). tursopg refuses a result column
-# that mixes the two types.
-@compat-gap "function:lead"
 test datetime-lead-timestamp-with-timestamptz-default {
     CREATE TABLE ld (i int, ts timestamp, tz timestamptz);
     INSERT INTO ld VALUES (1, '2024-01-01 00:00:00', '2024-06-01 00:00:00+00');
@@ -960,10 +941,6 @@ test datetime-lead-timestamp-with-timestamptz-default {
 expect {
     2024-01-02 00:00:00+00
     2024-06-02 00:00:00+00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamp with type timestamptz
 }
 
 # PostgreSQL has no casts between date or time types and numbers: the text of a

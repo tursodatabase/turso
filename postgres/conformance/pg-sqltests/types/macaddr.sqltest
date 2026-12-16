@@ -354,17 +354,12 @@ expect @tursopg error {
     operator does not exist: macaddr & macaddr
 }
 
-@compat-gap "operator:macaddr = macaddr8"
 test macaddr-equals-macaddr8-is-not-unique {
     SELECT '08:00:2b:01:02:03'::macaddr = '08:00:2b:ff:fe:01:02:03'::macaddr8;
 }
 @sqlstate 42725
 expect error {
     operator is not unique: macaddr = macaddr8
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: macaddr = macaddr8
 }
 
 @compat-gap "function:trunc"

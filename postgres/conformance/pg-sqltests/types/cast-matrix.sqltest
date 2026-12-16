@@ -1359,14 +1359,11 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "cast:int4 -> point"
 test cast-int4-to-point {
     SELECT 5::point;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A value written to a column, between each pair of the types of pg_cast.
 

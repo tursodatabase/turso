@@ -913,14 +913,14 @@ expect {
 expect @tursopg error {}
 
 # B-122: jsonb_set / || / - operators
-@compat-gap "function:jsonb_set"
+@compat-gap "operator:jsonb || jsonb"
 test jsonb-set-operators {
     SELECT jsonb_set('{"a":1}', '{a}', '2'), '{"a":1}'::jsonb || '{"b":2}'::jsonb, '{"a":1,"b":2}'::jsonb - 'a';
 }
 expect {
     {"a": 2}|{"a": 1, "b": 2}|{"b": 2}
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-123: jsonb_typeof / jsonb_array_length
@@ -1118,7 +1118,6 @@ expect {
 }
 
 # B-128: jsonb || concatenates two objects
-# B-122 also uses ||. tursopg concatenates the text of the two values.
 @compat-gap "operator:jsonb || jsonb"
 test jsonb-concatenates-two-objects {
     SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb;
@@ -1126,9 +1125,8 @@ test jsonb-concatenates-two-objects {
 expect {
     {"a": 1, "b": 2}
 }
-expect @tursopg {
-    {"a": 1}{"b": 2}
-}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # B-130: 16 nested scalar subqueries
 # Same cause as B-124. tursopg accepts 15 levels, so this is the first depth that fails.
@@ -1256,25 +1254,37 @@ expect {
 @sqlstate 42883
 expect @tursopg error {}
 
-@compat-gap "function:mode"
 test mode-of-an-untyped-literal {
     SELECT mode() WITHIN GROUP (ORDER BY 'a');
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    a
-}
 
-@compat-gap "function:mode"
 test mode-of-a-null-literal {
     SELECT mode() WITHIN GROUP (ORDER BY NULL) IS NULL;
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
+
+@compat-gap "syntax:window before IN subquery"
+test window-result-in-a-subquery {
+    SELECT min(1) OVER () IN (SELECT 1);
+}
+expect {
     t
 }
+@sqlstate 42P20
+expect @tursopg error {}
+
+@compat-gap "syntax:window in row comparison"
+test compare-a-row-with-a-window-to-a-subquery {
+    SELECT (1, min(1) OVER ()) = (SELECT 1, 1);
+}
+expect {
+    t
+}
+@sqlstate 42601
+expect @tursopg error {}
 
 @compat-gap "function:percentile_cont"
 test ordered-set-argument-aggregates-an-outer-column {

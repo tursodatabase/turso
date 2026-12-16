@@ -77,16 +77,13 @@ pub struct PostgresDialect {
     typing: TypingMode,
 }
 
-/// What the PostgreSQL frontend does with a part of a statement that its
-/// typer can't type from the PostgreSQL catalog.
+/// Whether the planner requires native implementations of typed operations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TypingMode {
-    /// The hand-written rules type the part.
+    /// Allow storage operations for expressions that have no native implementation.
     #[default]
     Fallback,
-    /// The statement fails with SQLSTATE 0A000 (feature_not_supported). A
-    /// test that compares the typer with PostgreSQL uses this mode, so that
-    /// only the typer gives types.
+    /// Require a native implementation or return SQLSTATE 0A000.
     Strict,
 }
 
@@ -949,18 +946,35 @@ impl Dialect for PostgresDialect {
 impl DialectTyping for PostgresDialect {
     fn begin_statement(
         &self,
-        _connection: &std::sync::Arc<turso_core::Connection>,
-        _statement: &turso_core::ast::Stmt,
+        connection: &std::sync::Arc<turso_core::Connection>,
+        statement: &turso_core::ast::Stmt,
     ) -> turso_core::Result<Option<Box<dyn turso_core::dialect::StatementTyping>>> {
-        Ok(None)
+        crate::typing_hook::begin_statement(connection, statement)
     }
 
     fn type_expr(
         &self,
         expr: &mut turso_core::ast::Expr,
-        context: &dyn turso_core::ast::TypingContext,
+        _context: &dyn turso_core::ast::TypingContext,
     ) -> Result<()> {
-        crate::typing_hook::type_expr(expr, context, self.typing)
+        if self.typing != TypingMode::Strict {
+            return Ok(());
+        }
+        // A typed parent can still contain an operation left for storage execution.
+        walk_expr(expr, &mut |node| {
+            let operation = match node {
+                ast::Expr::Binary(_, op, _) => <&str>::from(op),
+                ast::Expr::Unary(ast::UnaryOperator::Not, _) => return Ok(WalkControl::Continue),
+                ast::Expr::Unary(op, _) => <&str>::from(op),
+                ast::Expr::Like { .. } => "pattern comparison",
+                ast::Expr::Cast { .. } => "cast",
+                _ => return Ok(WalkControl::Continue),
+            };
+            Err(crate::error::not_supported(format!(
+                "{operation} without a typed implementation"
+            )))
+        })?;
+        Ok(())
     }
 
     fn check_constraint(

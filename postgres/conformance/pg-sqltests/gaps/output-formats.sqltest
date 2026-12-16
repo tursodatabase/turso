@@ -501,10 +501,7 @@ test json-object-two-arguments-of-timestamptz {
 @sqlstate 42883
 expect error {}
 
-# json_group_array is a SQLite aggregate. PostgreSQL has no such function and
-# errors. tursopg runs SQLite's aggregate and writes the timestamptz as the
-# number it is stored as.
-@compat-gap "function:json_group_array"
+# PostgreSQL has no json_group_array aggregate.
 test json-group-array-of-timestamptz {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-10-08 12:00:00.123456+00');
@@ -512,9 +509,6 @@ test json-group-array-of-timestamptz {
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    [844776000123456]
-}
 
 # json_object(keys text[], values text[]) is PostgreSQL's json_object.
 @compat-gap "function:json_object"

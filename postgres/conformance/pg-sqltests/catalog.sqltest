@@ -1475,9 +1475,6 @@ expect error {
     function pg_get_indexdef\(regclass, integer, integer\) does not exist
 }
 
-# tursopg does not know the type of a scalar subquery when it chooses the
-# function.
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef-of-a-scalar-subquery {
     CREATE TABLE t (a int);
     CREATE INDEX t_idx ON t (a);
@@ -1485,10 +1482,6 @@ test pg-get-indexdef-of-a-scalar-subquery {
 }
 expect {
     CREATE INDEX t_idx ON public.t USING btree (a)
-}
-@sqlstate 42P18
-expect @tursopg error {
-    could not determine data type of argument 1 of pg_get_indexdef\(\)
 }
 
 test pg-get-indexdef-of-a-null-argument-is-null {
@@ -1511,10 +1504,6 @@ test pg-get-indexdef-has-no-form-with-two-arguments {
 @sqlstate 42883
 expect error {
     function pg_get_indexdef\(regclass, boolean\) does not exist
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: pg_get_indexdef
 }
 
 # tursopg prints the expressions and the predicate of an index with all their

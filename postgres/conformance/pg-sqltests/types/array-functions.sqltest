@@ -412,12 +412,13 @@ test array-agg-of-arrays-of-six-dimensions-is-refused {
 @sqlstate 54000
 expect error {}
 
-@skip-if postgres "array_set_element is a Turso function that PostgreSQL does not have"
-test array-set-element-of-an-array-of-two-dimensions-is-refused {
+test array-set-element-requires-a-catalog-entry {
     SELECT array_set_element(ARRAY[ARRAY[1,2],ARRAY[3,4]], 1, 9);
 }
-@sqlstate 2202E
-expect error {}
+@sqlstate 42883
+expect error {
+    does not exist
+}
 
 test union-of-arrays-prints-arrays {
     SELECT ARRAY[1,2] UNION SELECT ARRAY[3] ORDER BY 1;

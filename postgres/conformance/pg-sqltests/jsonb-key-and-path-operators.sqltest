@@ -368,27 +368,17 @@ test text-has-key {
 @sqlstate 42883
 expect error {}
 
-# tursopg reads a json value on the left of ?| and ?& as jsonb, where
-# PostgreSQL has these operators only for jsonb.
-@compat-gap "operator:json ?| _text"
 test json-has-any-key {
     SELECT '{"a":1}'::json ?| array['a'];
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
-@compat-gap "operator:json ?& _text"
 test json-has-all-keys {
     SELECT '{"a":1}'::json ?& array['a'];
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 test jsonb-has-integer-key {
     SELECT '{"1":0}'::jsonb ? 1;
@@ -408,15 +398,11 @@ expect @tursopg {
     1
 }
 
-@compat-gap "operator:unknown #>> unknown"
 test text-path-of-two-string-literals {
     SELECT '{"a":{"b":1}}' #>> '{a,b}';
 }
 @sqlstate 42725
 expect error {}
-expect @tursopg {
-    1
-}
 
 test jsonb-has-any-key-of-text-value {
     SELECT '{"a":1}'::jsonb ?| '{a}'::text;
@@ -424,17 +410,11 @@ test jsonb-has-any-key-of-text-value {
 @sqlstate 42883
 expect error {}
 
-# tursopg reads a text value on the right of #> and #>> as a text array
-# literal, where PostgreSQL has these operators only for text arrays.
-@compat-gap "operator:jsonb #> text"
 test jsonb-path-of-text-value {
     SELECT '{"a":1}'::jsonb #> '{a}'::text;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    1
-}
 
 test jsonb-path-with-unquoted-element-with-a-space {
     SELECT coalesce('[1,2]'::jsonb #>> '{- 1}', 'none');
@@ -450,18 +430,15 @@ expect {
     t
 }
 
-# #> returns text in tursopg, not jsonb, as -> does, so || joins text on its
-# result, where PostgreSQL joins jsonb values.
-@compat-gap "operator:jsonb #> _text"
-test jsonb-path-result-is-text {
+@compat-gap "operator:jsonb || jsonb"
+test jsonb-concatenates-the-path-result {
     SELECT ('{"a":[1]}'::jsonb #> '{a}') || '[2]';
 }
 expect {
     [1, 2]
 }
-expect @tursopg {
-    [1][2]
-}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test path-text-of-a-json-boolean-is-the-text-true-or-false {
     SELECT '{"a": true}'::jsonb #>> '{a}', '{"a": false}'::json #>> '{a}';

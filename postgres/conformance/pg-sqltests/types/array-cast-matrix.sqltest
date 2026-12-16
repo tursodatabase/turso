@@ -7939,14 +7939,11 @@ test lit-text-explicit-char {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:array constructor -> int2vector"
 test lit-text-explicit-int2vector {
     SELECT ((ARRAY['a','b'])::int2vector)::text;
 }
 @sqlstate 22P02
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 test lit-text-explicit-mood {
     CREATE TYPE mood AS ENUM ('a', 'b');

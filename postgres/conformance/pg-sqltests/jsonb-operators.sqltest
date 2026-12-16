@@ -347,38 +347,24 @@ expect {
     100
 }
 
-# tursopg checks the types of the operands of -> and ->> for each value when
-# the query runs. Thus a text left operand and a bigint key work, and a table
-# without rows gives no error, where PostgreSQL fails with 42883.
-@compat-gap "operator:text -> text"
 test text-arrow {
     SELECT '{"a":1}'::text -> 'a';
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    1
-}
 
-@compat-gap "operator:jsonb -> int8"
 test jsonb-arrow-with-bigint-key {
     SELECT '[1,2]'::jsonb -> 1::bigint;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    2
-}
 
-@compat-gap "operator:int4 -> text"
 test integer-arrow-on-a-table-without-rows {
     CREATE TABLE no_rows (n int);
     SELECT n -> 'a' FROM no_rows;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-}
 
 # jsonb of PostgreSQL reads a scalar as an array with one element, so the
 # index 0 finds the scalar. tursopg finds nothing, as PostgreSQL does for json.
@@ -393,18 +379,15 @@ expect @tursopg {
     none
 }
 
-# -> returns text in tursopg, not jsonb, so || joins text on its result,
-# where PostgreSQL joins jsonb values.
-@compat-gap "operator:jsonb -> text"
-test jsonb-arrow-result-is-text {
+@compat-gap "operator:jsonb || jsonb"
+test jsonb-concatenates-the-arrow-result {
     SELECT ('{"a":[1]}'::jsonb -> 'a') || '[2]';
 }
 expect {
     [1, 2]
 }
-expect @tursopg {
-    [1][2]
-}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # @>
 
@@ -896,19 +879,11 @@ expect @tursopg error {
     operator does not exist: json = integer
 }
 
-# Known differences of @> and <@
-
-# tursopg compares a json or text value as jsonb, where PostgreSQL has @> only
-# for jsonb and for arrays.
-@compat-gap "operator:json @> json"
 test json-contains {
     SELECT '{"a":1}'::json @> '{"a":1}';
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 test text-contains {
     SELECT '{"a":1}'::text @> '{"a":1}';
@@ -916,30 +891,17 @@ test text-contains {
 @sqlstate 42883
 expect error {}
 
-# PostgreSQL has @> for jsonb and for arrays, so it cannot choose one for two
-# string literals. tursopg compares them as jsonb.
-@compat-gap "operator:unknown @> unknown"
 test contains-of-two-string-literals {
     SELECT '{"a":1}' @> '{"a":1}';
 }
 @sqlstate 42725
 expect error {}
-expect @tursopg {
-    t
-}
 
-# tursopg compares two values that are arrays and not JSON documents as
-# arrays. `{}` is also an empty array, so `'{}'::jsonb @> '{a}'` is false,
-# where PostgreSQL reads `{a}` as jsonb and fails with 22P02.
-@compat-gap "operator:jsonb @> jsonb"
 test jsonb-contains-of-array-literal-that-is-not-json {
     SELECT ('{}'::jsonb @> '{a}')::int;
 }
 @sqlstate 22P02
 expect error {}
-expect @tursopg {
-    0
-}
 
 # Operators and functions of jsonb that tursopg does not have
 

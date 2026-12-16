@@ -30,36 +30,25 @@ expect @tursopg {
     0
 }
 
-@compat-gap "type:char"
 test char-regex {
     select 'a'::"char" ~ 'a', 'a'::"char" !~ 'b', 'a'::"char" ~* 'A'
 }
 expect {
     t|t|t
 }
-expect @tursopg {
-    f|t|f
-}
 
-@compat-gap "type:char"
 test char-similar-to {
     select 'a'::"char" similar to 'a', 'a'::"char" not similar to 'b'
 }
 expect {
     t|t
 }
-expect @tursopg {
-    f|t
-}
 
-@compat-gap "type:char"
 test char-column-regex {
     create table t (c "char"); insert into t values ('r'), ('p'); select c from t where c ~ 'r'
 }
 expect {
     r
-}
-expect @tursopg {
 }
 
 test char-in-a-subquery {

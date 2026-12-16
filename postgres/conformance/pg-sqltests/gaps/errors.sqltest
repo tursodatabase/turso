@@ -578,14 +578,11 @@ expect @tursopg error {
 }
 
 # D-45: wrong arg type to function
-@compat-gap "function:lower"
 test wrong-arg-type-to-function {
     SELECT lower(1, 2);
 }
 @sqlstate 42883
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
 
 # D-46: column count mismatch on insert
 @setup t_id

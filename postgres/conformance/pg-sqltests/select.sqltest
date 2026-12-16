@@ -2589,17 +2589,12 @@ expect @tursopg error {
     frame ending offset must be a non-negative number
 }
 
-@compat-gap "syntax:window-range-offset"
 test window-range-offset-over-date-is-an-error {
     CREATE TABLE range_dates(d date);
     SELECT count(*) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range_dates;
 }
 @sqlstate 0A000
 expect error {
-    RANGE with offset PRECEDING/FOLLOWING is not supported for column type date
-}
-@sqlstate 42601
-expect @tursopg error {
     RANGE with offset PRECEDING/FOLLOWING is not supported for column type date
 }
 
@@ -3358,4 +3353,74 @@ expect {
     1.5
     1
     1.5
+}
+
+test analysis-distinct-orders-an-unknown-output {
+    SELECT DISTINCT 'a' AS x ORDER BY x;
+    SELECT DISTINCT 'b' AS x ORDER BY 1;
+}
+expect {
+    a
+    b
+}
+
+test analysis-groups-by-the-primary-key {
+    CREATE TABLE typed_pk (i int PRIMARY KEY, t text);
+    INSERT INTO typed_pk VALUES (1, 'v');
+    SELECT i, t FROM typed_pk GROUP BY i;
+}
+expect {
+    1|v
+}
+
+test analysis-groups-by-the-inner-join-key {
+    CREATE TABLE typed_join (i int);
+    INSERT INTO typed_join VALUES (1);
+    SELECT l.i FROM typed_join l JOIN typed_join r USING (i) GROUP BY i;
+}
+expect {
+    1
+}
+
+test analysis-does-not-expose-engine-median {
+    SELECT median(1);
+}
+@sqlstate 42883
+expect error {
+    does not exist
+}
+
+test analysis-does-not-publish-median-in-pg-catalog {
+    SELECT pg_catalog.median(1);
+}
+@sqlstate 42883
+expect error {
+    does not exist
+}
+
+test analysis-does-not-expose-engine-array-set-element {
+    SELECT array_set_element(ARRAY[1,2], 1, 5);
+}
+@sqlstate 42883
+expect error {
+    does not exist
+}
+
+test analysis-does-not-publish-array-set-element-in-pg-catalog {
+    SELECT pg_catalog.array_set_element(ARRAY[1,2], 1, 5);
+}
+@sqlstate 42883
+expect error {
+    does not exist
+}
+
+test analysis-preserves-values-through-implicit-coercion {
+    CREATE TABLE typed_coercion (i int, flag boolean, f float8, n numeric);
+    INSERT INTO typed_coercion VALUES (NULL, true, 2.5, 2.5);
+    SELECT COALESCE(i, '05'), CASE WHEN flag THEN '05' ELSE 5 END,
+           f + 1, n + 1, 1::float4 + 1.5::numeric
+    FROM typed_coercion;
+}
+expect {
+    5|5|3.5|3.5|2.5
 }

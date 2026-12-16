@@ -2,14 +2,13 @@
 
 use std::sync::Arc;
 use turso_core::schema::Schema;
-use turso_core::{ast, walk_expr_mut, Connection, Result, SymbolTable, WalkControl};
+use turso_core::{ast, Connection, Result, SymbolTable};
 use turso_pg_parser::ParseError;
 use turso_pg_typing::catalog::{Column, Relation};
 use turso_pg_typing::resolve::Catalog as ResolverCatalog;
 use turso_pg_typing::resolve::{ProcRow, TypeRow};
 use turso_pg_typing::{Builtins, Catalog, Error, Kind, TypedExpr};
 
-use crate::catalog::TypingMode;
 use crate::function_resolution::resolve_error;
 use crate::resolve::PgCatalog;
 use std::{cell::RefCell, collections::BTreeMap};
@@ -56,55 +55,6 @@ pub(crate) fn check_constraint(
     .map_err(analysis_error)
 }
 
-/// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
-/// `expr`, strict `typing` refuses `expr`, and fallback `typing` types each
-/// operator and cast in `expr` that the typer can type.
-///
-/// PostgreSQL types an operator or a cast from its operands only
-/// (transformExpr works from the leaves up). A string literal or a parameter
-/// is the exception: it gets its type from where it is used. The typer types
-/// neither, so a subexpression that it types has the type that PostgreSQL
-/// gives it in any place.
-///
-/// An expression that PostgreSQL rejects fails with the error of PostgreSQL in
-/// both modes.
-pub(crate) fn type_expr(
-    expr: &mut ast::Expr,
-    context: &dyn ast::TypingContext,
-    typing: TypingMode,
-) -> Result<()> {
-    match turso_pg_typing::type_expr(expr, &RegisteredNames, context) {
-        Ok((typed, _)) => {
-            *expr = typed;
-            return Ok(());
-        }
-        Err(Error::Rejected(error)) => return Err(resolve_error(&error)),
-        Err(Error::Unsupported(reason)) if typing == TypingMode::Strict => {
-            return Err(crate::error::not_supported(format_args!(
-                "an expression that the PostgreSQL typer can't type ({reason:?})"
-            )));
-        }
-        Err(Error::Unsupported(_)) => {}
-    }
-    // FIXME(pg-catalog): the parts that the typer can't type fall back to the
-    // hand-written rules (read_literal_operands, check_custom_types,
-    // typing::type_of). Remove TypingMode::Fallback once the typer covers every
-    // node, so that strict typing is the only mode.
-    walk_expr_mut(expr, &mut |node| {
-        // A constant or a column alone keeps its node, because the
-        // hand-written rules of the expression that holds it read that node.
-        match turso_pg_typing::type_expr(node, &RegisteredNames, context) {
-            Ok((typed @ ast::Expr::TypedCall { .. }, _)) => {
-                *node = typed;
-                Ok(WalkControl::SkipChildren)
-            }
-            Err(Error::Rejected(error)) => Err(resolve_error(&error)),
-            _ => Ok(WalkControl::Continue),
-        }
-    })?;
-    Ok(())
-}
-
 /// The type that a column declared as `name` has: the built-in type that
 /// tursopg registers under that name.
 pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {
@@ -130,6 +80,28 @@ impl Catalog for RegisteredNames {
 
 #[turso_macros::delegate(to = PgCatalog)]
 impl ResolverCatalog for RegisteredNames {}
+
+pub(crate) fn begin_statement(
+    conn: &Arc<Connection>,
+    stmt: &ast::Stmt,
+) -> Result<Option<Box<dyn StatementTyping>>> {
+    if !matches!(
+        stmt,
+        ast::Stmt::Select(_)
+            | ast::Stmt::Insert { .. }
+            | ast::Stmt::Delete { .. }
+            | ast::Stmt::Update(_)
+    ) {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(Statement {
+        catalog: SessionCatalog::new(conn)?,
+        connection: conn.clone(),
+        state: RefCell::new(State::new(stmt)),
+        bound: RefCell::default(),
+        params: Default::default(),
+    })))
+}
 
 struct Statement {
     catalog: SessionCatalog<'static>,
@@ -331,7 +303,7 @@ impl Statement {
     }
 }
 
-impl Statement {
+impl StatementTyping for Statement {
     fn execution_error(&self, depth: usize, error: turso_core::LimboError) -> Result<()> {
         use turso_pg_parser::sqlstate::{
             SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
