@@ -254,6 +254,13 @@ fn is_reserved_role_name_error(message: &str) -> bool {
 
 /// Whether the statement has a query to analyze for result and parameter types.
 pub fn is_query(parsed: &ParseResult) -> bool {
+    if let Some(NodeEnum::AlterTableStmt(alter)) = first_statement(parsed) {
+        use pg_query::protobuf::AlterTableType;
+        return alter.cmds.iter().any(|cmd| {
+            matches!(cmd.node.as_ref(), Some(NodeEnum::AlterTableCmd(cmd))
+                if cmd.subtype() == AlterTableType::AtAddConstraint)
+        });
+    }
     matches!(
         first_statement(parsed),
         Some(

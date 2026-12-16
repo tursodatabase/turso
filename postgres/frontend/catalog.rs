@@ -967,6 +967,15 @@ impl DialectTyping for PostgresDialect {
         crate::typing_hook::type_expr(expr, context, self.typing)
     }
 
+    fn check_constraint(
+        &self,
+        connection: &std::sync::Arc<turso_core::Connection>,
+        expr: &turso_core::ast::Expr,
+        table: &turso_core::schema::Table,
+    ) -> Result<()> {
+        crate::typing_hook::check_constraint(connection, expr, table)
+    }
+
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
         // The typer takes each function of a typed call from
         // pg_operator.oprcode or pg_cast.castfunc, so pg_proc has it.

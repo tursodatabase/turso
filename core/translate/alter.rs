@@ -2071,6 +2071,11 @@ fn translate_add_constraint(
                 SelfReference::Check,
                 resolver,
             )?;
+            resolver.catalog.dialect.typing().check_constraint(
+                connection,
+                &bound_expr,
+                &Table::BTree(resolved_table.clone()),
+            )?;
             // CREATE TABLE can also compare the types of the two sides of each
             // comparison in a CHECK of a STRICT table. It does this only if the
             // dialect asks for it. Only the PostgreSQL translator makes ADD

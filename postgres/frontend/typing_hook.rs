@@ -18,6 +18,44 @@ use turso_core::dialect::{
 };
 use turso_pg_typing::{Analysis, Arm, BoundStatement, Inputs, Place, TypedQuery, Typer};
 
+/// ADD CHECK has no result signature. Its predicate already refers to
+/// the exact table and column numbers that core will check on each write.
+pub(crate) fn check_constraint(
+    conn: &Arc<Connection>,
+    expr: &ast::Expr,
+    table: &turso_core::schema::Table,
+) -> Result<()> {
+    let catalog = SessionCatalog::new(conn)?;
+    let mut bound = BoundStatement::default();
+    let columns = table
+        .columns()
+        .iter()
+        .map(|c| catalog.column(table.name(), c))
+        .collect::<Result<_>>()?;
+    bound.tables.insert(
+        ast::TableInternalId::SELF_TABLE.into(),
+        (
+            0,
+            Relation {
+                name: table.name().into(),
+                columns,
+                ..Default::default()
+            },
+        ),
+    );
+    Typer::new(
+        &catalog,
+        Inputs {
+            read_literal: Some(&catalog),
+            ..Default::default()
+        },
+        &RefCell::default(),
+        &RefCell::new(bound),
+    )
+    .check_constraint(&mut expr.clone())
+    .map_err(analysis_error)
+}
+
 /// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
 /// `expr`, strict `typing` refuses `expr`, and fallback `typing` types each
 /// operator and cast in `expr` that the typer can type.

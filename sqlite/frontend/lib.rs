@@ -578,6 +578,15 @@ impl DialectTyping for SqliteDialect {
         Ok(())
     }
 
+    fn check_constraint(
+        &self,
+        _connection: &std::sync::Arc<turso_core::Connection>,
+        _expr: &turso_core::ast::Expr,
+        _table: &turso_core::schema::Table,
+    ) -> turso_core::Result<()> {
+        Ok(())
+    }
+
     fn function(&self, _function: ast::FunctionId) -> turso_core::dialect::FunctionInfo {
         unreachable!("SqliteDialect writes no typed calls")
     }

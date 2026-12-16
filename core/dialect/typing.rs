@@ -24,6 +24,14 @@ pub trait DialectTyping {
     /// them.
     fn type_expr(&self, expr: &mut ast::Expr, context: &dyn ast::TypingContext) -> Result<()>;
 
+    /// Check a predicate after ADD CONSTRAINT binds the target row.
+    fn check_constraint(
+        &self,
+        connection: &std::sync::Arc<crate::Connection>,
+        expr: &ast::Expr,
+        table: &crate::schema::Table,
+    ) -> Result<()>;
+
     /// What the engine knows of `function` (its pg_proc row in PostgreSQL).
     /// The engine calls it only with functions of typed calls that this
     /// dialect wrote.

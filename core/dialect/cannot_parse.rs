@@ -567,6 +567,15 @@ impl DialectTyping for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_constraint(
+        &self,
+        _connection: &std::sync::Arc<crate::Connection>,
+        _expr: &crate::ast::Expr,
+        _table: &crate::schema::Table,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+
     fn function(&self, _function: crate::ast::FunctionId) -> crate::dialect::FunctionInfo {
         unreachable!("DialectThatCannotParse writes no typed calls")
     }
