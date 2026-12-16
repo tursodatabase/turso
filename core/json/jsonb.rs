@@ -1165,7 +1165,11 @@ impl Jsonb {
         self.data.append(&mut data);
     }
 
-    pub fn finalize_unsafe(&mut self, element_type: ElementType, binary: bool) -> Result<()> {
+    pub(crate) fn finalize_unsafe(
+        &mut self,
+        element_type: ElementType,
+        binary: bool,
+    ) -> Result<()> {
         let payload_size = self
             .len()
             .checked_sub(1)
