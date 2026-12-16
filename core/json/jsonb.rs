@@ -3687,58 +3687,67 @@ fn parse_error(msg: &str, location: usize) -> PError {
     }
 }
 
+/// The number of bytes of the JSONB string element for `text`.
+pub(crate) fn string_literal_element_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut element_type = ElementType::TEXT;
+    let mut escapes = 0usize;
+    for &byte in bytes {
+        if byte == b'\\' || byte == b'"' {
+            escapes += 1;
+            if element_type == ElementType::TEXT {
+                element_type = ElementType::TEXTJ;
+            }
+        } else if byte <= 0x1F {
+            element_type = ElementType::TEXT5;
+        }
+    }
+    let payload_size = bytes.len() + escapes;
+    JsonbHeader::new(element_type, payload_size)
+        .into_bytes()
+        .as_bytes()
+        .len()
+        + payload_size
+}
+
 /// The number of bytes that [super::append_dbtype_as_jsonb] appends for
-/// `val`. The scan of a string and the digit conversion of a number allocate
-/// nothing, so the caller can reject an oversized aggregate before it grows.
-pub(crate) fn sql_value_element_len(val: ValueRef<'_>, strict: Conv) -> Result<usize> {
+/// `val`, when the element is copied or encoded in place without allocating.
+/// `None` means the value needs [super::convert_ref_dbtype_to_jsonb].
+pub(super) fn sql_value_element_len(val: ValueRef<'_>, strict: Conv) -> Result<Option<usize>> {
     match val {
         ValueRef::Text(text)
             if matches!(strict, Conv::ToString)
                 || (text.subtype != crate::types::TextSubtype::Json
                     && !matches!(strict, Conv::Strict)) =>
         {
-            let bytes = text.as_str().as_bytes();
-            let mut element_type = ElementType::TEXT;
-            let mut escapes = 0usize;
-            for &byte in bytes {
-                if byte == b'\\' || byte == b'"' {
-                    escapes += 1;
-                    if element_type == ElementType::TEXT {
-                        element_type = ElementType::TEXTJ;
-                    }
-                } else if byte <= 0x1F {
-                    element_type = ElementType::TEXT5;
-                }
-            }
-            let payload_size = bytes.len() + escapes;
-            Ok(JsonbHeader::new(element_type, payload_size)
-                .into_bytes()
-                .as_bytes()
-                .len()
-                + payload_size)
+            Ok(Some(string_literal_element_len(text.as_str())))
         }
         ValueRef::Numeric(crate::Numeric::Integer(int)) if !matches!(strict, Conv::ToString) => {
             let mut digits = [0u8; 20];
             let digits = crate::numeric::write_decimal_digits(&mut digits, int.unsigned_abs());
             let payload_size = digits.len() + usize::from(int < 0);
-            Ok(JsonbHeader::new(ElementType::INT, payload_size)
-                .into_bytes()
-                .as_bytes()
-                .len()
-                + payload_size)
+            Ok(Some(
+                JsonbHeader::new(ElementType::INT, payload_size)
+                    .into_bytes()
+                    .as_bytes()
+                    .len()
+                    + payload_size,
+            ))
         }
         ValueRef::Numeric(crate::Numeric::Float(float)) if !matches!(strict, Conv::ToString) => {
             let text = super::float_json_text(float.into(), strict);
             let payload_size = text.len();
-            Ok(JsonbHeader::new(ElementType::FLOAT, payload_size)
-                .into_bytes()
-                .as_bytes()
-                .len()
-                + payload_size)
+            Ok(Some(
+                JsonbHeader::new(ElementType::FLOAT, payload_size)
+                    .into_bytes()
+                    .as_bytes()
+                    .len()
+                    + payload_size,
+            ))
         }
-        _ => Ok(super::convert_ref_dbtype_to_jsonb(val, strict)?
-            .data()
-            .len()),
+        ValueRef::Null => Ok(Some(JsonbHeader::make_null().into_bytes().as_bytes().len())),
+        ValueRef::Blob(blob) if super::is_jsonb_blob(blob) => Ok(Some(blob.len())),
+        _ => Ok(None),
     }
 }
 

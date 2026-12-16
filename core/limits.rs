@@ -28,6 +28,7 @@ impl SqlLimits {
     }
 
     /// The effective limit for one text or blob.
+    #[turso_macros::keep_visibility("public API for embedded drivers")]
     pub const fn value_bytes(&self) -> usize {
         const ENGINE_MAX: usize = Value::MAX_BLOB_LENGTH as usize;
         match self.max_value_bytes {

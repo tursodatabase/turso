@@ -128,10 +128,13 @@ impl Value {
     /// The text of this value, converted as `CAST(value AS TEXT)` converts it.
     /// A lossy BLOB conversion is measured before it allocates, so a result
     /// over `limit` returns `TooBig` without a large allocation.
-    pub(crate) fn try_text_ref(&self, limit: usize) -> Result<Option<Cow<'_, str>>> {
+    fn try_text_ref(&self, limit: usize) -> Result<Option<Cow<'_, str>>> {
         match self {
             Self::Null => Ok(None),
-            Self::Text(text) => Ok(Some(Cow::Borrowed(text.as_str()))),
+            Self::Text(text) => {
+                check_length(text.as_str().len(), limit)?;
+                Ok(Some(Cow::Borrowed(text.as_str())))
+            }
             Self::Blob(blob) => {
                 let len = lossy_utf8_len(blob);
                 check_length(len, limit)?;
@@ -158,7 +161,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn check_value_limit(&self, limits: &SqlLimits) -> Result<()> {
+    pub(super) fn check_value_limit(&self, limits: &SqlLimits) -> Result<()> {
         limits.check_value(self)
     }
 }
@@ -686,6 +689,7 @@ impl Value {
         }
     }
 
+    #[turso_macros::keep_visibility("public API for Value operations")]
     pub fn exec_unistr_quote(&self) -> Self {
         self.exec_unistr_quote_with_limit(SqlLimits::new().value_bytes())
             .expect("the default limit is the engine ceiling")
@@ -1656,6 +1660,7 @@ impl Value {
         Ok(true)
     }
 
+    #[turso_macros::keep_visibility("public API for Value operations")]
     pub fn exec_concat_into(&self, rhs: &Value, dest: &mut Text) -> Result<bool> {
         self.exec_concat_into_with_limit(rhs, dest, SqlLimits::new().value_bytes())
     }
@@ -1975,9 +1980,10 @@ impl Value {
         };
         let rendered = match other {
             Value::Text(text) => Cow::Borrowed(text.as_str()),
+            Value::Null => Cow::Borrowed(""),
             other => other
                 .try_text_ref(limit)?
-                .expect("a NULL value returns before group_concat"),
+                .expect("only NULL converts to text without a value"),
         };
         let len = acc
             .len()
@@ -2056,41 +2062,50 @@ impl Value {
         // SQLite inserts the separator only after at least one byte of an
         // earlier argument, so an empty leading argument does not start the
         // result but an empty later one still gets a separator.
-        let parts: SmallVec<[Cow<'_, str>; 8]> = {
-            let mut parts = SmallVec::new();
-            for value in registers {
-                let Some(part) = value.try_text_ref(limit)? else {
-                    continue;
-                };
-                parts.push(part);
+        // Measure every part first, without converting a BLOB to text, so the
+        // total limit rejects the result before any part is materialized.
+        let mut parts: SmallVec<[(&Self, usize); 8]> = SmallVec::new();
+        for value in registers {
+            if matches!(value, Value::Null) {
+                continue;
             }
-            parts
-        };
+            let len = match value {
+                Value::Null => unreachable!("NULL parts are skipped"),
+                Value::Text(text) => text.as_str().len(),
+                Value::Blob(blob) => lossy_utf8_len(blob),
+                Value::Numeric(Numeric::Integer(i)) => IntegerText::new(*i).as_str().len(),
+                Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)).len(),
+            };
+            parts.push((value, len));
+        }
         // Everything before the first non-empty argument joins to an empty
         // string, so joining from that argument on emits the same separators
         // in one allocation.
         let first_non_empty = parts
             .iter()
-            .position(|part| !part.is_empty())
+            .position(|(_, len)| *len > 0)
             .unwrap_or(parts.len());
         let parts = &parts[first_non_empty..];
         let separators = separator
             .len()
             .checked_mul(parts.len().saturating_sub(1))
             .ok_or(LimboError::TooBig)?;
-        let result_len = parts.iter().try_fold(separators, |n, part| {
-            n.checked_add(part.len()).ok_or(LimboError::TooBig)
+        let result_len = parts.iter().try_fold(separators, |n, (_, len)| {
+            n.checked_add(*len).ok_or(LimboError::TooBig)
         })?;
         check_length(result_len, limit)?;
         let mut result = String::new();
         result
             .try_reserve_exact(result_len)
             .map_err(|_| LimboError::OutOfMemory)?;
-        for (index, part) in parts.iter().enumerate() {
+        for (index, (value, _)) in parts.iter().enumerate() {
             if index > 0 {
                 result.push_str(&separator);
             }
-            result.push_str(part);
+            let part = value
+                .try_text_ref(limit)?
+                .expect("non-NULL concat_ws part converts to text");
+            result.push_str(&part);
         }
         Ok(Value::build_text(result))
     }

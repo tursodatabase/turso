@@ -1190,8 +1190,11 @@ pub struct ProgramState {
     once: SmallVec<[u32; 4]>,
     pub execution_state: ProgramExecutionState,
     /// Byte limits copied from the connection for this execution. The VM
-    /// reads them instead of the connection, so one step sees one snapshot.
+    /// reads them instead of the connection, so the whole statement execution
+    /// sees one snapshot.
     pub(crate) sql_limits: SqlLimits,
+    /// Whether a statement execution already took its limit snapshot.
+    sql_limits_snapshot: bool,
     returning_bytes: u64,
     /// Per-execution statement deadline derived from the connection query timeout.
     /// `None` means no timeout.
@@ -1406,6 +1409,7 @@ impl ProgramState {
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
             sql_limits: SqlLimits::new(),
+            sql_limits_snapshot: false,
             returning_bytes: 0,
             query_deadline: None,
             explicit_checkpoint_guard: None,
@@ -1459,6 +1463,16 @@ impl ProgramState {
     pub(crate) fn set_sql_limits(&mut self, limits: SqlLimits) {
         self.sql_limits = limits;
         self.registers.set_value_limit(limits.value_bytes());
+    }
+
+    /// Take the byte-limit snapshot of this statement execution once.
+    pub(crate) fn snapshot_sql_limits(&mut self, limits: SqlLimits) {
+        self.set_sql_limits(limits);
+        self.sql_limits_snapshot = true;
+    }
+
+    pub(crate) const fn has_sql_limits_snapshot(&self) -> bool {
+        self.sql_limits_snapshot
     }
 
     pub fn set_register(&mut self, idx: usize, value: Register) {
@@ -1628,6 +1642,7 @@ impl ProgramState {
         self.ended_coroutine.clear();
         self.once.clear();
         self.execution_state = ProgramExecutionState::Init;
+        self.sql_limits_snapshot = false;
         self.returning_bytes = 0;
         self.query_deadline = None;
         self.explicit_checkpoint_guard = None;
@@ -4886,7 +4901,7 @@ fn start_blob_register(dest: &mut Register, blob_data: &[u8]) -> Result<()> {
 /// Decodes the value of `serial_type` at the front of `data` into `dest`
 /// and moves `data` past it. A NaN follows `nan_policy`.
 #[inline(always)]
-pub(crate) fn decode_serial_type_into_register(
+fn decode_serial_type_into_register(
     serial_type: u64,
     data: &mut &[u8],
     dest: &mut Register,

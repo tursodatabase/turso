@@ -2086,7 +2086,7 @@ mod immutable_record {
         /// [Self::build] with an explicit maximum record size. The size is
         /// computed before the buffer allocates.
         #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::RecordBuild)]
-        pub(crate) fn build_with_limit<'a>(
+        fn build_with_limit<'a>(
             values: impl IntoIterator<Item = impl AsValueRef + 'a> + Clone,
             buf: RecordBuf,
             limit: usize,

@@ -29,7 +29,7 @@ impl Registers {
         self.nan_policy
     }
 
-    pub(crate) fn set_value_limit(&mut self, limit: usize) {
+    pub(super) fn set_value_limit(&mut self, limit: usize) {
         self.value_limit = limit;
     }
 

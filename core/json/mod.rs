@@ -252,13 +252,26 @@ pub(crate) fn append_dbtype_as_jsonb_bounded(
     strict: Conv,
     limit: usize,
 ) -> crate::Result<()> {
-    let element_len = jsonb::sql_value_element_len(val, strict)?;
+    if let Some(element_len) = jsonb::sql_value_element_len(val, strict)? {
+        let total = data
+            .len()
+            .checked_add(element_len)
+            .ok_or(LimboError::TooBig)?;
+        crate::vdbe::value::check_length(total, limit)?;
+        return append_dbtype_as_jsonb(data, val, strict);
+    }
+    if data.len() >= limit {
+        return Err(LimboError::TooBig);
+    }
+    let converted = convert_ref_dbtype_to_jsonb(val, strict)?.data();
     let total = data
         .len()
-        .checked_add(element_len)
+        .checked_add(converted.len())
         .ok_or(LimboError::TooBig)?;
     crate::vdbe::value::check_length(total, limit)?;
-    append_dbtype_as_jsonb(data, val, strict)
+    data.try_reserve(converted.len())?;
+    data.extend_from_slice(&converted);
+    Ok(())
 }
 
 pub(crate) fn append_dbtype_as_jsonb(

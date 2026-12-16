@@ -276,6 +276,68 @@ async fn a_size_error_rolls_back_only_the_failing_statement_in_mvcc() -> turso::
 }
 
 #[tokio::test]
+async fn configured_value_limit_does_not_cap_packed_records() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(a BLOB, b BLOB)", ()).await?;
+    conn.set_sql_limits(limits(Some(64), None, Some(1000)))?;
+    // Each value is 40 bytes, but the packed row record is larger than 64.
+    conn.execute("INSERT INTO t VALUES (zeroblob(40), zeroblob(40))", ())
+        .await?;
+    let mut rows = conn
+        .query(
+            "INSERT INTO t VALUES (zeroblob(40), zeroblob(40)) RETURNING a, b",
+            (),
+        )
+        .await?;
+    let row = rows.next().await?.unwrap();
+    assert!(matches!(row.get_value(0)?, turso::Value::Blob(_)));
+    assert!(matches!(row.get_value(1)?, turso::Value::Blob(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn parameter_bound_before_a_lower_limit_is_checked_at_execution() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let mut stmt = conn.prepare("SELECT ?").await?;
+    let mut rows = stmt.query([vec![0u8; 100]]).await?;
+    conn.set_sql_limits(limits(Some(64), None, None))?;
+    let result = rows.next().await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_statement_keeps_its_limit_snapshot_across_rows() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(x TEXT)", ()).await?;
+    conn.execute("INSERT INTO t VALUES ('aaa'), ('bbb')", ())
+        .await?;
+    conn.set_sql_limits(limits(Some(10), None, None))?;
+    let mut rows = conn.query("SELECT x FROM t", ()).await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "aaa");
+    conn.set_sql_limits(limits(Some(1), None, None))?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "bbb");
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_concat_null_separator_is_empty() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    let mut rows = conn
+        .query(
+            "SELECT group_concat(x, NULL) FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3)",
+            (),
+        )
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "123");
+    Ok(())
+}
+
+#[tokio::test]
 async fn lossy_conversions_apply_the_same_limit() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
     let conn = db.connect()?;

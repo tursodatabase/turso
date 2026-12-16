@@ -3567,7 +3567,6 @@ pub fn op_make_record<C, P>(
     _connection: &C,
     _pager: &P,
 ) -> InsnResult {
-    let value_limit = state.sql_limits.value_bytes();
     load_insn!(
         MakeRecord {
             start_reg,
@@ -3621,16 +3620,17 @@ pub fn op_make_record<C, P>(
             || !regs.iter().any(|register| register.get_value().is_nan()),
         "a NaN is about to be written to a record in a dialect that has no NaN"
     );
+    const RECORD_MAX_BYTES: usize = crate::Value::MAX_BLOB_LENGTH as usize;
     let record_limit = if *returning {
         match state.sql_limits.returning_bytes() {
             Some(returning_limit) => {
                 let used = usize::try_from(state.returning_bytes).unwrap_or(usize::MAX);
-                value_limit.min(returning_limit.saturating_sub(used))
+                RECORD_MAX_BYTES.min(returning_limit.saturating_sub(used))
             }
-            None => value_limit,
+            None => RECORD_MAX_BYTES,
         }
     } else {
-        value_limit
+        RECORD_MAX_BYTES
     };
     let record = ImmutableRecord::build_from_registers_with_limit(regs, buf, record_limit)?;
     if *returning && state.sql_limits.returning_bytes().is_some() {
@@ -3734,6 +3734,7 @@ pub fn op_blob_read(
         }
         Err(err) => return Err(err),
     }
+    state.sql_limits.check_value_bytes(out.len())?;
     state.registers.set_value(*dest, Value::Blob(out));
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -3831,18 +3832,29 @@ pub fn op_result_row(
             decode_array_register(state, *start_reg + column, element_output, connection)?;
         }
     }
-    if let Some(limit) = state.sql_limits.row_bytes() {
+    let limits = state.sql_limits;
+    let row_limit = limits.row_bytes();
+    if row_limit.is_some() {
         let mut bytes = 0u64;
         for index in *start_reg..*start_reg + *count {
             let value = state.registers[index].get_value();
+            value.check_value_limit(&limits)?;
             bytes = bytes.saturating_add(match value {
                 Value::Numeric(_) => 8,
                 Value::Null => 1,
                 _ => u64::try_from(value.payload_bytes()).unwrap_or(u64::MAX),
             });
         }
-        if bytes > limit as u64 {
-            return Err(LimboError::TooBig.into());
+        if let Some(limit) = row_limit {
+            if bytes > limit as u64 {
+                return Err(LimboError::TooBig.into());
+            }
+        }
+    } else {
+        for index in *start_reg..*start_reg + *count {
+            state.registers[index]
+                .get_value()
+                .check_value_limit(&limits)?;
         }
     }
     let row = Row {
@@ -8098,6 +8110,15 @@ fn update_agg_payload_with_limit(
             // fails, the payload goes back to its length before the row.
             let len = vec.len();
             let appended = (|| {
+                let label = sqlite_text_prefix(&label);
+                let label_len = jsonb::string_literal_element_len(label);
+                let header_len = usize::from(vec.is_empty());
+                let total = vec
+                    .len()
+                    .checked_add(header_len)
+                    .and_then(|len| len.checked_add(label_len))
+                    .ok_or(LimboError::TooBig)?;
+                super::value::check_length(total, limit)?;
                 if vec.is_empty() {
                     vec.try_reserve(1)?;
                     // bits for obj header
@@ -8105,7 +8126,7 @@ fn update_agg_payload_with_limit(
                 }
                 // Like jsonObjectStep in SQLite, the label is the text of the
                 // value up to its first NUL, while json_object() keeps the NUL.
-                jsonb::append_string_literal(vec, sqlite_text_prefix(&label))?;
+                jsonb::append_string_literal(vec, label)?;
                 append_dbtype_as_jsonb_bounded(vec, value.as_value_ref(), Conv::NotStrict, limit)
             })();
             if appended.is_err() {
@@ -16192,9 +16213,9 @@ pub fn op_variable(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Variable { index, dest }, insn);
-    state
-        .registers
-        .set_value(*dest, state.get_parameter(*index));
+    let value = state.get_parameter(*index);
+    state.sql_limits.check_value(&value)?;
+    state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -16212,6 +16233,7 @@ pub fn op_param(
         .as_ref()
         .expect("only a subprogram has a Param opcode, and its caller lends its registers")
         .parameter(*index);
+    state.sql_limits.check_value(&value)?;
     state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
