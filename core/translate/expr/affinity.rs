@@ -67,6 +67,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             ..
         }) => Affinity::Integer,
         ast::Expr::Cast {
+            binding: _,
             type_name,
             expr: _expr,
         } => {

@@ -882,7 +882,10 @@ fn translate_cast_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let ast::Expr::Cast { expr, type_name } = expr else {
+    let ast::Expr::Cast {
+        expr, type_name, ..
+    } = expr
+    else {
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
     let applied = apply_dialect_cast(

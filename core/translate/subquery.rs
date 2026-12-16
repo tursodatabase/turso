@@ -749,6 +749,7 @@ fn cast_in_subquery_operands(
         if let Some(type_name) = lhs_cast {
             let value = std::mem::replace(lhs, ast::Expr::Literal(ast::Literal::Null));
             *lhs = ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(value),
                 type_name: Some(type_name),
             };

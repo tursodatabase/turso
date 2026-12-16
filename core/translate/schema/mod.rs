@@ -216,6 +216,7 @@ fn resolve_check_expr_type(
         }
         ast::Expr::Collate(inner, _) => resolve_check_expr_type(inner, columns, resolver),
         ast::Expr::Cast {
+            binding: _binding,
             type_name,
             expr: _expr,
         } => {

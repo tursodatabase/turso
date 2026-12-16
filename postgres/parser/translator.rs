@@ -3614,6 +3614,7 @@ impl PostgreSQLTranslator {
                 schema_expr: Default::default(),
             };
             let cast = ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(call),
                 type_name: Some(ast::Type {
                     name: "TEXT".to_string(),
@@ -3997,6 +3998,7 @@ impl PostgreSQLTranslator {
                     // The column type reads the field from its text, as in
                     // PostgreSQL: 1.5 is not an integer.
                     ast::Expr::Cast {
+                        binding: None,
                         expr: Box::new(extract(ast::Operator::ArrowRightShift)),
                         type_name: Some(ast::Type {
                             name: "text".to_string(),
@@ -4006,6 +4008,7 @@ impl PostgreSQLTranslator {
                     }
                 };
                 let cast = ast::Expr::Cast {
+                    binding: None,
                     expr: Box::new(value),
                     type_name: cast_type,
                 };
@@ -4501,6 +4504,7 @@ impl PostgreSQLTranslator {
             .unwrap_or_default();
         type_name.size = type_size_of_modifiers(&params);
         Ok(ast::Expr::Cast {
+            binding: None,
             expr,
             type_name: Some(type_name),
         })
@@ -4705,6 +4709,7 @@ impl PostgreSQLTranslator {
             // CURRENT_DATE is the date of now(), the time the
             // transaction started, in the session time zone (UTC).
             Ok(SqlValueFunctionOp::SvfopCurrentDate) => Ok(ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(function_call("now", vec![])),
                 type_name: Some(ast::Type {
                     name: "date".to_string(),
@@ -4718,6 +4723,7 @@ impl PostgreSQLTranslator {
             }
             Ok(SqlValueFunctionOp::SvfopLocaltime | SqlValueFunctionOp::SvfopLocaltimeN) => {
                 Ok(ast::Expr::Cast {
+                    binding: None,
                     expr: Box::new(function_call("now", vec![])),
                     type_name: Some(ast::Type {
                         name: "time".to_string(),
@@ -4736,6 +4742,7 @@ impl PostgreSQLTranslator {
             Ok(
                 SqlValueFunctionOp::SvfopLocaltimestamp | SqlValueFunctionOp::SvfopLocaltimestampN,
             ) => Ok(ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(function_call("now", vec![])),
                 type_name: Some(ast::Type {
                     name: "timestamp".to_string(),
@@ -4948,6 +4955,7 @@ impl PostgreSQLTranslator {
                         return Ok(ast::Expr::Literal(ast::Literal::Numeric(text)));
                     }
                     Ok(ast::Expr::Cast {
+                        binding: None,
                         expr: Box::new(ast::Expr::Literal(ast::Literal::String(format!(
                             "'{text}'"
                         )))),
@@ -4959,6 +4967,7 @@ impl PostgreSQLTranslator {
                     })
                 }
                 pg_query::protobuf::a_const::Val::Boolval(b) => Ok(ast::Expr::Cast {
+                    binding: None,
                     expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
                         if b.boolval { "1" } else { "0" }.to_string(),
                     ))),
@@ -4990,6 +4999,7 @@ impl PostgreSQLTranslator {
         let is_number = |expr: &ast::Expr| match expr {
             ast::Expr::Literal(ast::Literal::Numeric(_)) => true,
             ast::Expr::Cast {
+                binding: _,
                 expr,
                 type_name: Some(type_name),
             } if type_name.name == "numeric"
@@ -5007,6 +5017,7 @@ impl PostgreSQLTranslator {
                 operand,
             ) => is_number(operand),
             ast::Expr::Cast {
+                binding: _,
                 expr,
                 type_name: Some(type_name),
             } if type_name.name == "boolean"
@@ -5309,6 +5320,7 @@ impl PostgreSQLTranslator {
                     if matches!(op_name, "->" | "#>") =>
                 {
                     ast::Expr::Cast {
+                        binding: None,
                         expr: Box::new(literal),
                         type_name: Some(ast::Type {
                             name: "json".to_string(),
@@ -5836,6 +5848,7 @@ impl PostgreSQLTranslator {
         if crate::takes_sequence_name(&func_name, args.len()) {
             if let Some(name) = args.first_mut() {
                 if let ast::Expr::Cast {
+                    binding: _,
                     expr,
                     type_name: Some(type_name),
                 } = name.as_ref()
@@ -5856,6 +5869,7 @@ impl PostgreSQLTranslator {
                     ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
                 ) {
                     *document = Box::new(ast::Expr::Cast {
+                        binding: None,
                         expr: document.clone(),
                         type_name: Some(ast::Type {
                             name: "jsonb".to_string(),
@@ -5927,6 +5941,7 @@ impl PostgreSQLTranslator {
                     operand = Box::new(int8_cast_operand(&func_call.args[0], *operand));
                 }
                 return Ok(ast::Expr::Cast {
+                    binding: None,
                     expr: operand,
                     type_name: Some(ast::Type {
                         name: type_name.to_string(),
@@ -5962,6 +5977,7 @@ impl PostgreSQLTranslator {
                         return fraction;
                     }
                     Box::new(ast::Expr::Cast {
+                        binding: None,
                         expr: fraction,
                         type_name: Some(ast::Type {
                             name: "float8".to_string(),
@@ -6624,6 +6640,7 @@ impl PostgreSQLTranslator {
             _ => {}
         }
         let value = ast::Expr::Cast {
+            binding: None,
             expr: Box::new(value),
             type_name: Some(ast::Type {
                 name: "bigint".to_string(),
@@ -7211,7 +7228,11 @@ impl PostgreSQLTranslator {
         Ok(ast::Stmt::CreateDomain {
             if_not_exists: false,
             domain_name,
-            base_type,
+            base_type: ast::Type {
+                name: base_type,
+                size: None,
+                array_dimensions: 0,
+            },
             default,
             not_null,
             constraints,
@@ -7364,6 +7385,7 @@ const REWRITTEN_FUNCTIONS: [RewrittenFunction; 3] = [
         },
         columns: |_| {
             let cast = |name: &str, type_name: &str| ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(ast::Expr::Id(exact_name(name))),
                 type_name: Some(ast::Type {
                     name: type_name.to_string(),
@@ -7521,6 +7543,7 @@ fn function_select(
 
 fn bigint(expr: ast::Expr) -> ast::Expr {
     ast::Expr::Cast {
+        binding: None,
         expr: Box::new(expr),
         type_name: Some(ast::Type {
             name: "BIGINT".to_string(),
@@ -12364,6 +12387,7 @@ fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
 /// `CAST(expr AS TEXT)`.
 fn text_cast(expr: ast::Expr) -> ast::Expr {
     ast::Expr::Cast {
+        binding: None,
         expr: Box::new(expr),
         type_name: Some(ast::Type {
             name: "TEXT".to_string(),
@@ -13977,7 +14001,10 @@ mod tests {
 
                 // A decimal literal is a numeric, as in PostgreSQL
                 if let ast::ResultColumn::Expr(expr, _) = &columns[2] {
-                    if let ast::Expr::Cast { expr, type_name } = &**expr {
+                    if let ast::Expr::Cast {
+                        expr, type_name, ..
+                    } = &**expr
+                    {
                         assert!(matches!(
                             &**expr,
                             ast::Expr::Literal(ast::Literal::String(s)) if s == "'3.14'"

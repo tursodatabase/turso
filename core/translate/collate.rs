@@ -759,6 +759,7 @@ pub fn cast_values_columns(
             };
             let inner = std::mem::replace(&mut **value, Expr::Literal(ast::Literal::Null));
             **value = Expr::Cast {
+                binding: None,
                 expr: Box::new(inner),
                 type_name: Some(ty.clone()),
             };

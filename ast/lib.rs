@@ -268,8 +268,8 @@ pub enum Stmt {
         if_not_exists: bool,
         /// domain name
         domain_name: String,
-        /// base type (primitive or another domain/custom type)
-        base_type: String,
+        /// Base type including any written type modifier and array bounds.
+        base_type: Type,
         /// default expression
         default: Option<Box<Expr>>,
         /// NOT NULL constraint
@@ -551,6 +551,21 @@ pub struct DialectType {
     pub modifier: TypeMod,
 }
 
+/// The types on the two sides of an analyzed cast. PostgreSQL keeps
+/// these on the argument and result of a RelabelType, CoerceViaIO or FuncExpr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CastBinding {
+    /// The selected cast function, when the conversion is a call.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub function: Option<FunctionId>,
+    pub source: DialectType,
+    pub result: DialectType,
+}
+
 /// A dialect's function id (a pg_proc oid in PostgreSQL). A typed call runs
 /// the function that the dialect registered under this id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -630,6 +645,8 @@ pub enum Expr {
     },
     /// CAST expression
     Cast {
+        /// Set by the dialect after it selects the conversion.
+        binding: Option<CastBinding>,
         /// expression
         expr: Box<Expr>,
         /// `AS` type name
@@ -1053,6 +1070,7 @@ impl Expr {
 
     pub fn cast(expr: Expr, type_name: Option<Type>) -> Expr {
         Expr::Cast {
+            binding: None,
             expr: Box::new(expr),
             type_name,
         }

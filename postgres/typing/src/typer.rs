@@ -127,6 +127,7 @@ impl Typer<'_> {
                 self.operator(name, None, operand)
             }
             ast::Expr::Cast {
+                binding: _,
                 expr: operand,
                 type_name: Some(type_name),
             } => {
@@ -238,6 +239,7 @@ impl Typer<'_> {
                 Ok(ArgType::Known(i64::from(self.builtin("bool")?.id.0)))
             }
             ast::Expr::Cast {
+                binding: _,
                 expr: operand,
                 type_name: Some(type_name),
             } => {

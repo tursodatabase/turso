@@ -539,6 +539,7 @@ pub(crate) fn type_of_for_tests(expr: &ast::Expr, typer: &ExprTyper) -> ExprType
             .unwrap_or_else(|| typer.affinity_type(register)),
         Expr::Id(name) | Expr::Name(name) => typer.name_type(name.as_str()),
         Expr::Cast {
+            binding: _binding,
             expr: _expr,
             type_name: Some(type_name),
         } => cast_type(type_name, typer.schema()),

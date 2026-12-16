@@ -143,6 +143,7 @@ pub(crate) fn read_literal_operands(
             };
             let literal = std::mem::replace(*operand, ast::Expr::Literal(ast::Literal::Null));
             **operand = ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(literal),
                 type_name: Some(ty),
             };
@@ -150,6 +151,7 @@ pub(crate) fn read_literal_operands(
         if let Some(ty) = cast_to {
             let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
             *expr = ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(wrapped_expr),
                 type_name: Some(ty),
             };
@@ -192,6 +194,7 @@ fn cast_case_results(
     for result in results {
         let value = std::mem::replace(&mut **result, ast::Expr::Literal(ast::Literal::Null));
         **result = ast::Expr::Cast {
+            binding: None,
             expr: Box::new(value),
             type_name: Some(ty.clone()),
         };
@@ -247,6 +250,7 @@ fn choose_function_call(
         };
         let value = std::mem::replace(arg.as_mut(), ast::Expr::Literal(ast::Literal::Null));
         **arg = ast::Expr::Cast {
+            binding: None,
             expr: Box::new(value),
             type_name: Some(ty),
         };

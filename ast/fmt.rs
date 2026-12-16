@@ -800,7 +800,7 @@ impl WriteSql for Stmt {
                 }
                 s.text(domain_name)?;
                 s.keyword("AS")?;
-                s.text(base_type)?;
+                base_type.write_sql(s, context)?;
                 if let Some(ref def) = default {
                     s.keyword("DEFAULT")?;
                     def.write_sql(s, context)?;
@@ -1048,7 +1048,9 @@ impl WriteSql for Expr {
                 }
                 s.keyword("END")
             }
-            Self::Cast { expr, type_name } => {
+            Self::Cast {
+                expr, type_name, ..
+            } => {
                 s.keyword("CAST")?;
                 s.punct("(")?;
                 expr.write_sql(s, context)?;

@@ -68,6 +68,7 @@ fn column(index: usize) -> ast::Expr {
 
 fn cast(expr: ast::Expr, name: &str) -> ast::Expr {
     ast::Expr::Cast {
+        binding: None,
         expr: Box::new(expr),
         type_name: Some(ast::Type {
             name: name.to_string(),

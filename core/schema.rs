@@ -2706,7 +2706,7 @@ impl Schema {
             }))) => {
                 let type_def = TypeDef::from_domain(
                     &domain_name,
-                    &base_type,
+                    &base_type.name,
                     not_null,
                     &constraints,
                     default,

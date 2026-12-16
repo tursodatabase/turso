@@ -668,13 +668,16 @@ fn exprs_match(
             Expr::Cast {
                 expr: expr1,
                 type_name: type1,
+                binding: binding1,
             },
             Expr::Cast {
                 expr: expr2,
                 type_name: type2,
+                binding: binding2,
             },
         ) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
+            binding1 == binding2
+                && exprs_match(expr1, expr2, operands_can_swap, self_table)
                 && match (type1, type2) {
                     (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
                     _ => false,
@@ -3176,6 +3179,7 @@ pub mod tests {
     #[test]
     fn test_cast_exprs_equivalent() {
         let cast1 = Expr::Cast {
+            binding: None,
             expr: Box::new(Expr::Literal(Literal::Numeric("123".to_string()))),
             type_name: Some(Type {
                 name: "INTEGER".to_string(),
@@ -3185,6 +3189,7 @@ pub mod tests {
         };
 
         let cast2 = Expr::Cast {
+            binding: None,
             expr: Box::new(Expr::Literal(Literal::Numeric("123".to_string()))),
             type_name: Some(Type {
                 name: "integer".to_string(),

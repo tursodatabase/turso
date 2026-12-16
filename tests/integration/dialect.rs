@@ -117,6 +117,7 @@ impl Dialect for TestDialect {
     fn is_constant_that_cannot_fail(&self, expr: &turso_core::ast::Expr) -> bool {
         use turso_core::ast::Literal;
         let Expr::Cast {
+            binding: _,
             expr,
             type_name: Some(type_name),
         } = expr

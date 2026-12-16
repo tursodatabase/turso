@@ -1304,6 +1304,7 @@ impl SelectPlan {
         let cast = |expr: &mut Expr| {
             let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
             *expr = Expr::Cast {
+                binding: None,
                 expr: Box::new(value),
                 type_name: Some(type_name.clone()),
             };

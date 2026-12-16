@@ -1735,6 +1735,7 @@ fn parse_sequence_table(
     let column = |expr: ast::Expr, type_name: &str, alias: &str| {
         ast::ResultColumn::Expr(
             Box::new(ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(expr),
                 type_name: Some(ast::Type {
                     name: type_name.to_string(),
