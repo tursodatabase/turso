@@ -428,6 +428,13 @@ impl<'a> CatalogContext<'a> {
         };
         clauses.check_scalar_function(name)?;
         check_sql_function_body(name, &function.body, &*self.dialect, self.symbol_table)?;
+        // A stored call keeps its binding. Names in the SQL body must
+        // still be checked as the caller, before substitution introduces
+        // arguments from the stored definition.
+        crate::translate::expr::walk_expr(&function.body, &mut |expr| {
+            crate::translate::expr::check_sequence_namespace_usage(expr, self)?;
+            Ok(crate::translate::expr::WalkControl::Continue)
+        })?;
         let mut body = function.body;
         count_added_expressions(added, expression_count(&body)?, called)?;
         let uses = parameter_uses(&body, args.len())?;

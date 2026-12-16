@@ -1487,6 +1487,20 @@ expect error {
 }
 
 @setup usage_objects
+test default-values-checks-schema-usage-in-a-function-body {
+    CREATE FUNCTION public.next_s() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''su.s'')';
+    CREATE TABLE public.df (id bigint DEFAULT public.next_s(), x int);
+    GRANT INSERT ON public.df TO PUBLIC;
+    CREATE ROLE su_default_body_seq;
+    SET ROLE su_default_body_seq;
+    INSERT INTO public.df DEFAULT VALUES;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
 test drop-of-a-function-of-a-schema-without-usage-is-refused {
     CREATE ROLE su_probe_role_3;
     SET ROLE su_probe_role_3;
