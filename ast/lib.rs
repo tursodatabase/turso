@@ -832,11 +832,15 @@ pub enum Expr {
     /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
     TypedConst { value: Literal, ty: DialectType },
     /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
-    /// Operators and casts are calls too. Not SQL syntax. The arguments are
-    /// typed nodes or columns.
+    /// Operators and casts are calls too. An argument can be a subquery.
     TypedCall {
+        /// The operator that selected the function, if any. A reference
+        /// to this target in GROUP BY must still denote the same operator.
+        operator: Option<(u32, OperatorSyntax)>,
         function: FunctionId,
         args: Vec<Box<Expr>>,
+        /// Types carried by the arguments before planner rewrites.
+        argument_types: Box<[Option<DialectType>]>,
         /// The result type. PostgreSQL keeps no modifier for it.
         result: TypeId,
         /// The engine's comparison operator that gives the same result as
@@ -1006,6 +1010,32 @@ pub enum SubqueryType {
 }
 
 impl Expr {
+    /// Save only types attached directly to an argument. A column or
+    /// subquery gets its type from the plan and can change shape.
+    pub fn typed_call(
+        function: FunctionId,
+        args: Vec<Box<Expr>>,
+        result: TypeId,
+        comparison: Option<Operator>,
+    ) -> Self {
+        let argument_types = args
+            .iter()
+            .map(|arg| match &**arg {
+                // Binding still replaces SQL functions with their bodies.
+                Self::FunctionCall { schema_expr, .. } if !schema_expr.lowered => None,
+                _ => arg.dialect_type(),
+            })
+            .collect();
+        Self::TypedCall {
+            operator: None,
+            function,
+            args,
+            argument_types,
+            result,
+            comparison,
+        }
+    }
+
     /// The type on the node itself, independent of a table scope.
     pub fn dialect_type(&self) -> Option<DialectType> {
         match self {
@@ -1197,6 +1227,15 @@ pub enum LikeOperator {
     Match,
     /// `REGEXP`
     Regexp,
+}
+
+/// The engine can implement the selected operator as an instruction
+/// even when it has no separately callable function for it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum OperatorSyntax {
+    Binary(Operator),
+    Prefix(UnaryOperator),
 }
 
 /// SQL operators

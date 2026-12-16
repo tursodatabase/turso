@@ -802,6 +802,46 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "a rewrite changed a typed argument")]
+    fn a_rewrite_cannot_strip_a_call_argument_type() {
+        let mut call = ast::Expr::typed_call(
+            ast::FunctionId(177),
+            vec![
+                Box::new(constant(ast::Literal::Numeric("40".into()), 23)),
+                Box::new(constant(ast::Literal::Numeric("2".into()), 23)),
+            ],
+            ast::TypeId(23),
+            None,
+        );
+        let ast::Expr::TypedCall { args, .. } = &mut call else {
+            unreachable!()
+        };
+        *args[1] = ast::Expr::Literal(ast::Literal::Numeric("2".into()));
+        // Simulate a rewrite after statement typing. Running the typer
+        // again would restore the type of the numeric literal.
+        let cmd = ast::Cmd::Stmt(ast::Stmt::Select(select(call)));
+        let _ = connect()
+            .inner()
+            .prepare_translated_cmd(cmd, "SELECT int4pl(40, 2)")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_typed_call_can_take_a_scalar_subquery() {
+        let query = select(ast::Expr::Literal(ast::Literal::Numeric("40".into())));
+        let mut stmt = prepare(ast::Expr::typed_call(
+            ast::FunctionId(177), // int4pl
+            vec![
+                Box::new(ast::Expr::Subquery(Box::new(query))),
+                Box::new(constant(ast::Literal::Numeric("2".into()), 23)),
+            ],
+            ast::TypeId(23),
+            None,
+        ));
+        assert_eq!(stmt.run_collect_rows().unwrap()[0][0].as_int(), Some(42));
+    }
+
+    #[test]
     fn the_cast_target_cannot_lose_its_information_schema_qualifier() {
         let conn = connect();
         let result = crate::pg_type::resolve_user_type(

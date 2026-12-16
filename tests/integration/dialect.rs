@@ -392,12 +392,12 @@ impl DialectTyping for TestDialect {
                 value: value.clone(),
                 ty,
             };
-            *expr = Expr::TypedCall {
+            *expr = Expr::typed_call(
                 function,
-                args: vec![left.clone(), Box::new(constant)],
-                result: ty.id,
-                comparison: None,
-            };
+                vec![left.clone(), Box::new(constant)],
+                ty.id,
+                None,
+            );
             Ok(turso_core::WalkControl::SkipChildren)
         })?;
         Ok(())

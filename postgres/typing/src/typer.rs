@@ -336,12 +336,40 @@ fn call(
     if !engine.has_function(function, args.len()) {
         return Err(Unsupported::NotImplemented);
     }
-    Ok(ast::Expr::TypedCall {
+    assert!(
+        args.iter().all(|arg| matches!(
+            arg,
+            ast::Expr::TypedConst { .. }
+                | ast::Expr::Cast {
+                    binding: Some(_),
+                    ..
+                }
+                | ast::Expr::TypedCall { .. }
+                | ast::Expr::Column { .. }
+                | ast::Expr::Register { .. }
+                | ast::Expr::FunctionCall {
+                    schema_expr: ast::CallBinding {
+                        result: Some(_),
+                        ..
+                    },
+                    ..
+                }
+                | ast::Expr::FunctionCallStar {
+                    schema_expr: ast::CallBinding {
+                        result: Some(_),
+                        ..
+                    },
+                    ..
+                }
+        )),
+        "an operator or cast has an untyped argument"
+    );
+    Ok(ast::Expr::typed_call(
         function,
-        args: args.into_iter().map(Box::new).collect(),
-        result: TypeId(result),
+        args.into_iter().map(Box::new).collect(),
+        TypeId(result),
         comparison,
-    })
+    ))
 }
 
 /// The type of an integer constant (make_const in parse_node.c): int4 if it

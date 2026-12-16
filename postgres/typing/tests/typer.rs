@@ -90,12 +90,12 @@ fn typed_const(text: &str, id: u32) -> ast::Expr {
 }
 
 fn call(function: FunctionId, args: Vec<ast::Expr>, id: u32) -> ast::Expr {
-    ast::Expr::TypedCall {
+    ast::Expr::typed_call(
         function,
-        args: args.into_iter().map(Box::new).collect(),
-        result: TypeId(id),
-        comparison: None,
-    }
+        args.into_iter().map(Box::new).collect(),
+        TypeId(id),
+        None,
+    )
 }
 
 fn typed(expr: ast::Expr, columns: &'static [u32]) -> Result<(ast::Expr, DialectType), Error> {
@@ -214,12 +214,12 @@ fn a_btree_comparison_records_the_comparison_it_makes() {
     assert_eq!(ty_of, ty(16));
     assert_eq!(
         expr,
-        ast::Expr::TypedCall {
-            function: proc("int84lt", &[INT8, INT4]),
-            args: vec![Box::new(column(0)), Box::new(typed_const("2", INT4))],
-            result: TypeId(16),
-            comparison: Some(ast::Operator::Less),
-        }
+        ast::Expr::typed_call(
+            proc("int84lt", &[INT8, INT4]),
+            vec![Box::new(column(0)), Box::new(typed_const("2", INT4))],
+            TypeId(16),
+            Some(ast::Operator::Less),
+        )
     );
     let (expr, _) = typed(
         compare(column(0), ast::Operator::NotEquals, number("2")),

@@ -2604,6 +2604,8 @@ fn where_term_rejects_null_row(
         // A strict function returns NULL for a NULL argument, so one argument
         // that rejects is enough.
         ast::Expr::TypedCall {
+            operator: _operator,
+            argument_types: _argument_types,
             function,
             args,
             result: _result,

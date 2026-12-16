@@ -283,11 +283,17 @@ fn translate_expr_by_kind(
         ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
             emit_literal(program, lit, target_register)
         }
-        ast::Expr::TypedCall { function, args, .. } => translate_typed_call(
+        ast::Expr::TypedCall {
+            function,
+            args,
+            argument_types,
+            ..
+        } => translate_typed_call(
             program,
             referenced_tables,
             *function,
             args,
+            argument_types,
             target_register,
             resolver,
         ),
@@ -3467,26 +3473,24 @@ fn translate_typed_call(
     referenced_tables: Option<&TableReferences>,
     function: ast::FunctionId,
     args: &[Box<ast::Expr>],
+    argument_types: &[Option<ast::DialectType>],
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    // The typer types all nodes of an expression or none. An untyped argument
-    // means a rewrite broke that. A register holds a value that a statement
-    // assigns to a column. Its type is the dialect type of the expression that
-    // computed the value (dialect_assignment_cast).
-    turso_assert!(
-        args.iter().all(|arg| matches!(
-            arg.as_ref(),
-            ast::Expr::TypedConst { .. }
-                | ast::Expr::TypedCall { .. }
-                | ast::Expr::Column { .. }
-                | ast::Expr::Register { .. }
-        )),
-        "a typed call has an untyped argument"
+    crate::turso_assert!(
+        args.len() == argument_types.len(),
+        "a rewrite changed the number of arguments"
     );
     let func = resolver.resolve_function_id(function, args.len())?;
     let start = program.alloc_registers(args.len());
-    for (i, arg) in args.iter().enumerate() {
+    for (i, (arg, expected)) in args.iter().zip(argument_types).enumerate() {
+        // A register holds the value already computed for this argument.
+        if let Some(ty) = expected {
+            crate::turso_assert!(
+                matches!(&**arg, ast::Expr::Register { .. }) || arg.dialect_type() == Some(*ty),
+                "a rewrite changed a typed argument"
+            );
+        }
         translate_expr(program, referenced_tables, arg, start + i, resolver)?;
     }
     let func_ctx = FuncCtx {
