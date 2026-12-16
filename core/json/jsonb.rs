@@ -2158,14 +2158,19 @@ impl Jsonb {
         if let Some(rest) = input.get(pos + 1..) {
             let len = plain_part_len(rest, b'"');
             if rest.get(len) == Some(&b'"') {
-                if let Some(&header) = TEXT_HEADERS.get(len) {
-                    self.data.push(header);
+                let (header, header_len) = if let Some(&header) = TEXT_HEADERS.get(len) {
+                    (header, 1)
                 } else if len <= 0xFF {
-                    self.data
-                        .push(ElementType::TEXT as u8 | (SIZE_MARKER_8BIT << 4));
-                    self.data.push(len as u8);
+                    (ElementType::TEXT as u8 | (SIZE_MARKER_8BIT << 4), 2)
                 } else {
                     return self.deserialize_string(input, pos, info);
+                };
+                self.data
+                    .try_reserve(header_len + len)
+                    .map_err(TryReserveError::from)?;
+                self.data.push(header);
+                if header_len == 2 {
+                    self.data.push(len as u8);
                 }
                 self.data.extend_from_slice(&rest[..len]);
                 return Ok(pos + len + 2);
@@ -5223,6 +5228,15 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         let empty = Jsonb::from_str_with_mode_bounded("[]", Conv::NotStrict, 1).unwrap();
         assert_eq!(empty.len(), 1);
+    }
+
+    #[test]
+    fn plain_string_after_numeric_headers_reserves_capacity() {
+        let numbers = ["123456789012"; 10].join(",");
+        let input = format!("[{numbers},\"x\"]");
+        let parsed = Jsonb::from_str(&input).unwrap();
+        assert_eq!(parsed.len(), 144);
+        assert_eq!(parsed.to_string().unwrap(), input);
     }
 
     /// The inline path for double-quoted strings writes the same bytes as
