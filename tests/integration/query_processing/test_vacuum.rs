@@ -415,8 +415,10 @@ fn test_auto_vacuum_pragma_on_temp_database_leaves_main_unchanged() -> anyhow::R
 
 /// A connection opened while the file is empty must use the auto-vacuum mode
 /// that another connection sets later. With a stale NONE, the second
-/// connection put table pages on pointer-map page 822, and the next root page
-/// written to the pointer map overwrote part of one of them.
+/// connection put table pages on the second pointer-map page, and the next
+/// root page written to the pointer map overwrote part of one of them. The
+/// page checksums of `--all-features` reserve bytes at the end of each page,
+/// which moves the pointer-map pages, as in SQLite.
 #[test]
 fn test_auto_vacuum_mode_set_by_another_connection_applies_to_inserts() -> anyhow::Result<()> {
     let opts = DatabaseOpts::new().with_autovacuum(true);
