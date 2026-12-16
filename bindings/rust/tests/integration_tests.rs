@@ -960,13 +960,14 @@ async fn test_clone_cannot_write_while_scan_waits_for_io() -> turso::Result<()> 
                 Poll::Ready(value) => value?,
                 Poll::Pending => {
                     waits += 1;
-                    assert!(matches!(insert.execute(()).await, Err(Error::Misuse(_))));
-                    assert!(matches!(
-                        writer.execute("DELETE FROM t", ()).await,
-                        Err(Error::Misuse(_))
-                    ));
-                    assert!(matches!(held.next().await, Err(Error::Misuse(_))));
-                    assert!(matches!(insert.reset(), Err(Error::Misuse(_))));
+                    for error in [
+                        insert.execute(()).await.unwrap_err(),
+                        writer.execute("DELETE FROM t", ()).await.unwrap_err(),
+                        held.next().await.unwrap_err(),
+                        insert.reset().unwrap_err(),
+                    ] {
+                        assert_connection_busy(error);
+                    }
                     next.await?
                 }
             };
@@ -980,7 +981,12 @@ async fn test_clone_cannot_write_while_scan_waits_for_io() -> turso::Result<()> 
         if in_transaction {
             conn.execute("COMMIT", ()).await?;
         }
-        assert_eq!(query_i64(&conn, "SELECT count(*) FROM t").await, 801);
+        let observer = db.connect()?;
+        assert_eq!(query_i64(&observer, "SELECT count(*) FROM t").await, 801);
+        assert_eq!(
+            collect_values(&observer, "PRAGMA integrity_check").await,
+            vec![vec![Value::Text("ok".into())]]
+        );
     }
     Ok(())
 }
@@ -1391,15 +1397,20 @@ async fn test_clone_retries_while_dropped_commit_waits_for_io() -> turso::Result
             .unwrap_err(),
         held.next().await.unwrap_err(),
     ] {
-        assert!(
-            matches!(&error, Error::Misuse(msg) if msg == "connection is busy with another operation"),
-            "{error}"
-        );
+        assert_connection_busy(error);
     }
     cleanup.await?;
     assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 1);
     assert_eq!(other.execute("INSERT INTO t VALUES (2)", ()).await?, 1);
     Ok(())
+}
+
+#[cfg(feature = "io_memory_yield")]
+fn assert_connection_busy(error: Error) {
+    assert!(
+        matches!(&error, Error::Misuse(msg) if msg == "connection is busy with another operation"),
+        "{error}"
+    );
 }
 
 #[cfg(feature = "io_memory_yield")]
