@@ -740,7 +740,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 versions,
             } => {
                 if self.reusable_immutable_record.is_none() {
-                    self.reusable_immutable_record = Some(ImmutableRecord::new(1024)?);
+                    // Each read below reserves the size of its row, so an empty record
+                    // gets the room of the first row, not a guess.
+                    self.reusable_immutable_record = Some(ImmutableRecord::new(0)?);
                 }
                 let record = self.reusable_immutable_record.as_mut().unwrap();
 
