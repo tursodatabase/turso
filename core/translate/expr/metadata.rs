@@ -45,6 +45,10 @@ pub(super) fn translate_between_expr(
     let lhs_reg = program.alloc_registers(lhs_len);
     translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
 
+    // Cache the left-side components so each comparison reuses the registers
+    // above instead of evaluating the left side again. Bounds are translated
+    // with the plain resolver: a bound that equals the left side is a
+    // separate evaluation and must not reuse a cached register.
     let mut between_resolver = resolver.fork_with_expr_cache();
     between_resolver.enable_expr_to_reg_cache();
     for idx in 0..lhs_len {
@@ -52,27 +56,38 @@ pub(super) fn translate_between_expr(
         between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
     }
 
-    let (lower_expr, upper_expr, combine_op) = build_between_terms(
-        std::mem::take(lhs),
-        not,
-        std::mem::take(start),
-        std::mem::take(end),
-    );
-    let lower_reg = program.alloc_register();
-    translate_expr(
+    let (lower_op, upper_op, combine_op) = if not {
+        (
+            ast::Operator::Less,
+            ast::Operator::Greater,
+            ast::Operator::Or,
+        )
+    } else {
+        (
+            ast::Operator::GreaterEquals,
+            ast::Operator::LessEquals,
+            ast::Operator::And,
+        )
+    };
+    let lower_reg = emit_between_comparison(
         program,
         referenced_tables,
-        &lower_expr,
-        lower_reg,
+        lhs,
+        start,
+        &lower_op,
+        lhs_len,
         &between_resolver,
+        resolver,
     )?;
-    let upper_reg = program.alloc_register();
-    translate_expr(
+    let upper_reg = emit_between_comparison(
         program,
         referenced_tables,
-        &upper_expr,
-        upper_reg,
+        lhs,
+        end,
+        &upper_op,
+        lhs_len,
         &between_resolver,
+        resolver,
     )?;
 
     program.emit_insn(match combine_op {
@@ -92,28 +107,103 @@ pub(super) fn translate_between_expr(
     Ok(target_register)
 }
 
-pub(super) fn build_between_terms(
-    lhs: ast::Expr,
-    not: bool,
-    start: ast::Expr,
-    end: ast::Expr,
-) -> (ast::Expr, ast::Expr, ast::Operator) {
-    let (lower_op, upper_op, combine_op) = if not {
-        (
-            ast::Operator::Less,
-            ast::Operator::Greater,
-            ast::Operator::Or,
-        )
-    } else {
-        (
-            ast::Operator::GreaterEquals,
-            ast::Operator::LessEquals,
-            ast::Operator::And,
-        )
-    };
-    let lower_expr = ast::Expr::Binary(Box::new(lhs.clone()), lower_op, Box::new(start));
-    let upper_expr = ast::Expr::Binary(Box::new(lhs), upper_op, Box::new(end));
-    (lower_expr, upper_expr, combine_op)
+/// Emits one side of a BETWEEN comparison (`lhs >= bound` or `lhs <= bound`,
+/// flipped for NOT BETWEEN) into a fresh register. The left side is resolved
+/// through `lhs_resolver`, whose cache holds the registers that
+/// `translate_between_expr` filled with the left side's values; the bound is
+/// resolved through `resolver`, so a bound equal to the left side is
+/// evaluated again instead of reusing the cached register.
+#[expect(clippy::too_many_arguments)]
+#[inline(never)]
+fn emit_between_comparison(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    bound: &ast::Expr,
+    op: &ast::Operator,
+    lhs_len: usize,
+    lhs_resolver: &Resolver,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let target_register = program.alloc_register();
+    if lhs_len == 1 {
+        let lhs_component = row_value_component_expr(lhs, 0)?;
+        let bound_component = row_value_component_expr(bound, 0)?;
+        let lhs_reg = resolve_compared_value(
+            program,
+            referenced_tables,
+            &lhs_component,
+            &bound_component,
+            lhs_resolver,
+        )?;
+        let bound_reg = resolve_compared_value(
+            program,
+            referenced_tables,
+            &bound_component,
+            &lhs_component,
+            resolver,
+        )?;
+        emit_binary_insn(
+            program,
+            op,
+            lhs_reg,
+            bound_reg,
+            target_register,
+            &lhs_component,
+            &bound_component,
+            referenced_tables,
+            resolver,
+        )?;
+        return Ok(target_register);
+    }
+
+    let lhs_regs = program.alloc_registers(lhs_len);
+    let bound_regs = program.alloc_registers(lhs_len);
+    for idx in 0..lhs_len {
+        let lhs_component = row_value_component_expr(lhs, idx)?;
+        let bound_component = row_value_component_expr(bound, idx)?;
+        let lhs_reg = resolve_compared_value(
+            program,
+            referenced_tables,
+            &lhs_component,
+            &bound_component,
+            lhs_resolver,
+        )?;
+        if lhs_reg != lhs_regs + idx {
+            program.emit_insn(Insn::Copy {
+                src_reg: lhs_reg,
+                dst_reg: lhs_regs + idx,
+                extra_amount: 0,
+            });
+        }
+        let bound_reg = resolve_compared_value(
+            program,
+            referenced_tables,
+            &bound_component,
+            &lhs_component,
+            resolver,
+        )?;
+        if bound_reg != bound_regs + idx {
+            program.emit_insn(Insn::Copy {
+                src_reg: bound_reg,
+                dst_reg: bound_regs + idx,
+                extra_amount: 0,
+            });
+        }
+    }
+    emit_binary_expr_row_valued(
+        program,
+        op,
+        lhs_regs,
+        bound_regs,
+        lhs_len,
+        target_register,
+        lhs,
+        bound,
+        referenced_tables,
+        resolver,
+    )?;
+    Ok(target_register)
 }
 
 #[instrument(skip_all, level = Level::DEBUG)]

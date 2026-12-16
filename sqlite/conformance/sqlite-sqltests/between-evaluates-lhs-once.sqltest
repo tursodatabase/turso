@@ -48,7 +48,27 @@ snapshot between_subquery_lhs_literal_bounds {
 }
 
 @setup between_schema
+test between_row_subquery_column_bounds {
+    SELECT count(*) FROM t WHERE (SELECT 2, 4) BETWEEN (1, 1) AND (2, 4);
+}
+expect {
+    3
+}
+
+@setup between_schema
 @skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
 snapshot between_nondeterministic_lhs_column_bounds {
     SELECT id FROM t WHERE abs(random()) % 10 BETWEEN lo AND hi;
+}
+
+@setup between_schema
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+snapshot between_row_subquery_column_bounds {
+    SELECT id FROM t WHERE (SELECT 2, 4) BETWEEN (1, 1) AND (2, 4);
+}
+
+@setup between_schema
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+snapshot between_nondeterministic_lhs_and_bound {
+    SELECT id FROM t WHERE random() BETWEEN lo AND random();
 }
