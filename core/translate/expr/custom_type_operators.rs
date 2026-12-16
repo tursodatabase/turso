@@ -5,6 +5,7 @@
 //! `type_of` calls it to know the type of the result, so the two always agree.
 //! Nothing is written into the expression tree.
 
+use super::binary::is_null_literal;
 use super::*;
 use crate::dialect::{
     ChosenOperator, Dialect, EngineType, FunctionChoice, OperandType, OperatorChoice,
@@ -231,7 +232,7 @@ fn choose_function_call(
         args.iter()
             .map(|arg| arg.as_ref())
             .chain(within_group.iter().map(|sorted| sorted.expr.as_ref()))
-            .map(|arg| operand_type(arg, &env, OperandType::Unnamed))
+            .map(|arg| operand_type(arg, &env, OperandType::Null))
             .collect()
     })?;
     let FunctionChoice::Chosen(chosen) = choice else {
@@ -256,21 +257,23 @@ fn choose_function_call(
 /// Asks the dialect to choose the `=` of `lhs IN (SELECT rhs ...)`, where
 /// `rhs` is a column of the subquery and `rhs_type` its type. A string literal
 /// selected by the subquery is text, as in PostgreSQL, so it is not read as the
-/// type of `lhs`.
-pub(crate) fn check_in_subquery_operator(
+/// type of `lhs`. Returns the type that the operator casts `lhs` to, and the
+/// type that it casts `rhs` to, each None for an operand that it does not
+/// cast.
+pub(crate) fn in_subquery_operator_casts(
     lhs: &ast::Expr,
     lhs_env: &TypeEnv,
     rhs: &ast::Expr,
     rhs_env: &TypeEnv,
     rhs_type: ExprType,
     resolver: &Resolver<'_>,
-) -> Result<()> {
+) -> Result<[Option<ast::Type>; 2]> {
     if resolver.schema().type_registry().is_empty() {
-        return Ok(());
+        return Ok([None, None]);
     }
     let lhs_type = type_of(lhs, lhs_env);
     if matches!(lhs_type, ExprType::Null) || matches!(rhs_type, ExprType::Null) {
-        return Ok(());
+        return Ok([None, None]);
     }
     let operand_types = || {
         let rhs_operand = match dialect_operand_type(rhs, rhs_type.clone(), rhs_env) {
@@ -289,19 +292,17 @@ pub(crate) fn check_in_subquery_operator(
         .catalog
         .dialect
         .choose_operator("=", &operand_types)?;
-    // FIXME(registered-types): Only the comparison of an expression with an
-    // expression is cast, so an operand of an IN subquery that the choice says
-    // to cast is refused. The comparison of two values has no single place
-    // that all comparisons go through yet. Once it has, the subquery's result
-    // column is cast there.
-    if let OperatorChoice::Chosen(chosen) = &choice {
-        if chosen.cast_operands.iter().any(|cast| *cast) {
-            return Err(LimboError::ParseError(format!(
-                "cannot compare type {lhs_type} with type {rhs_type}"
-            )));
-        }
-    }
-    Ok(())
+    let OperatorChoice::Chosen(chosen) = choice else {
+        return Ok([None, None]);
+    };
+    let cast_type = |operand: usize| {
+        chosen
+            .cast_operands
+            .get(operand)
+            .is_some_and(|cast| *cast)
+            .then(|| chosen.operands[operand].clone())
+    };
+    Ok([cast_type(0), cast_type(1)])
 }
 
 /// Asks the dialect to choose `operator` and records, for each string literal
@@ -358,9 +359,36 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
         return OperandType::Unnamed;
     }
     match type_of(expr, env) {
-        ExprType::Null => null,
+        ExprType::Null if is_null_literal(without_wrappers(expr)) => null,
         ty => dialect_operand_type(expr, ty, env),
     }
+}
+
+/// The types of the bound arguments `args` of a function call, as the dialect
+/// sees them.
+pub(crate) fn argument_types(
+    args: &[Box<ast::Expr>],
+    tables: Option<&TableReferences>,
+    resolver: &Resolver<'_>,
+) -> Vec<OperandType> {
+    let context = ExprContext::new(tables, resolver);
+    let env = context.type_env();
+    args.iter()
+        .map(|arg| match operand_type(arg, &env, OperandType::Null) {
+            // Only a parameter takes its type from where it is used. Another
+            // value with the engine's type ANY, such as a column of a table
+            // function, has a type that nothing declares.
+            OperandType::Untyped
+                if !matches!(
+                    super::expr_type::without_wrappers(arg),
+                    ast::Expr::Parameter(_)
+                ) =>
+            {
+                OperandType::Unnamed
+            }
+            ty => ty,
+        })
+        .collect()
 }
 
 /// The type of `expr` as the dialect sees an input of a construct that gives

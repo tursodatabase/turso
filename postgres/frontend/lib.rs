@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod acl;
-mod auth_functions;
+mod attrdefs;
 mod auth_members;
 mod cast_planning;
 mod casts;
@@ -14,30 +14,37 @@ mod deparse;
 mod descriptions;
 mod enum_labels;
 mod error;
+mod foreign_keys;
 mod function_catalog;
 mod function_choice;
 mod function_resolution;
 mod functions;
 mod identifiers;
-mod namespaces;
+mod indexes;
+mod namespace;
 mod oids;
 mod open;
+mod operator_classes;
 mod operators;
 mod options;
 mod pg_type;
 mod policies;
+mod proc_functions;
 mod procs;
 mod resolve;
 mod role_keywords;
 mod roles;
 mod schema_init;
 mod schema_state;
+mod sequence_rows;
 mod session;
+mod set_returning;
 mod settings;
 mod sql_functions;
 mod statement;
 mod text;
 mod text_functions;
+mod time_zone;
 mod typing;
 mod typing_hook;
 mod unnest;
@@ -54,6 +61,7 @@ pub use session::{
 };
 pub use statement::{Statement, StatementResultKind};
 pub use text::{value_text, TextType};
+pub use time_zone::check_time_zone;
 pub use turso_core::{
     types, Database, DatabaseOpts, Func, LimboError, Numeric, OpenFlags, PlatformIO, StepResult,
 };

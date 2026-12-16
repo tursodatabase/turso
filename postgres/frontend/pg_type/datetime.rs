@@ -7,15 +7,21 @@
 
 mod arithmetic;
 mod calendar;
+mod foreign_keys;
+mod formatting;
 mod functions;
 mod input;
 pub(super) mod interval;
 mod operators;
 mod part;
+mod to_char;
+mod unit;
+mod zone_argument;
 mod zones;
 
 use super::{FormatName, RegisteredType};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
+use crate::time_zone::session_zone;
 pub(crate) use arithmetic::{
     date_out_of_range, date_to_timestamp, time_out_of_range, timestamp_from_unix,
     timestamp_out_of_range, timestamp_to_date, timestamp_to_time, truncate_timestamp,
@@ -25,7 +31,10 @@ use calendar::{
     POSTGRES_EPOCH_JDATE, TIMESTAMP_NOBEGIN, TIMESTAMP_NOEND, UNIX_EPOCH_JDATE, USECS_PER_DAY,
     USECS_PER_SEC,
 };
-pub(crate) use functions::register_datetime_functions;
+pub(crate) use foreign_keys::foreign_key_conversion;
+pub(crate) use functions::{
+    date_finite, interval_finite, register_datetime_functions, timestamp_finite,
+};
 use input::{DateTimeError, Decoded};
 pub(crate) use operators::{register_date_operator_functions, DateOperator};
 use std::sync::Arc;
@@ -37,6 +46,7 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
 };
+pub(crate) use zone_argument::{timestamp_at_zone, timestamptz_at_zone};
 
 const DATE_BUFFER_LEN: usize = 128 + 1;
 const TIMESTAMP_BUFFER_LEN: usize = 128 + 25;
@@ -148,7 +158,8 @@ impl RegisteredType for DateTime {
 }
 
 fn date_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
-    let days = match input::decode(text, DATE_BUFFER_LEN, clock(connection))
+    let zone = session_zone(connection.map(|connection| &**connection));
+    let days = match input::decode(text, DATE_BUFFER_LEN, clock(connection), zone.zone())
         .map_err(|error| parse_error(error, text, DateTime::Date))?
     {
         Decoded::Date { tm, .. } => tm_to_days(&tm).ok_or_else(|| out_of_range("date", text))?,
@@ -160,7 +171,8 @@ fn date_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value>
 }
 
 fn time_input(connection: Option<&Arc<Connection>>, text: &str) -> Result<Value> {
-    input::decode_time_of_day(text, TIMESTAMP_BUFFER_LEN, clock(connection))
+    let zone = session_zone(connection.map(|connection| &**connection));
+    input::decode_time_of_day(text, TIMESTAMP_BUFFER_LEN, clock(connection), zone.zone())
         .map(Value::from_i64)
         .map_err(|error| parse_error(error, text, DateTime::Time))
 }
@@ -170,7 +182,8 @@ fn timestamp_value(
     text: &str,
     kind: DateTime,
 ) -> Result<Value> {
-    let micros = match input::decode(text, TIMESTAMP_BUFFER_LEN, clock(connection))
+    let zone = session_zone(connection.map(|connection| &**connection));
+    let micros = match input::decode(text, TIMESTAMP_BUFFER_LEN, clock(connection), zone.zone())
         .map_err(|error| parse_error(error, text, kind))?
     {
         Decoded::Date { tm, fsec, tz } => {
@@ -550,10 +563,11 @@ mod tests {
             ("2024-01-05 10:00 +16", DateTime::TimestampTz, "22009"),
             ("2024-01-05 10:00 amutc+", DateTime::TimestampTz, "22023"),
             (
-                "2024-01-05 10:00 Europe/Helsinki",
+                "2024-01-05 10:00 Nowhere/Land",
                 DateTime::TimestampTz,
-                "0A000",
+                "22023",
             ),
+            ("10:00 Europe/Helsinki", DateTime::Time, "22007"),
             ("now", DateTime::Timestamp, "0A000"),
         ] {
             assert_eq!(sqlstate(text, kind), expected, "{text}");
@@ -561,8 +575,19 @@ mod tests {
     }
 
     #[test]
-    fn a_posix_zone_with_daylight_saving_rules_is_not_supported() {
-        assert!(stored(DateTime::TimestampTz, "2024-01-05 est5edt").is_err());
+    fn a_zone_name_is_read_with_its_rules() {
+        assert_eq!(
+            stored(DateTime::TimestampTz, "2024-01-05 est5edt"),
+            stored(DateTime::Timestamp, "2024-01-05 05:00:00")
+        );
+        assert_eq!(
+            stored(DateTime::TimestampTz, "2024-07-05 10:00 Europe/Helsinki"),
+            stored(DateTime::Timestamp, "2024-07-05 07:00:00")
+        );
+        assert_eq!(
+            stored(DateTime::TimestampTz, "2024-01-05 10:00 europe/helsinki"),
+            stored(DateTime::Timestamp, "2024-01-05 08:00:00")
+        );
         assert_eq!(
             stored(DateTime::TimestampTz, "2024-01-05 10:00 utc+3"),
             stored(DateTime::Timestamp, "2024-01-05 13:00:00")

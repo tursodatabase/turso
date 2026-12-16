@@ -22,6 +22,7 @@ pub enum LogicalLogTruncateOutcome {
     Retained,
 }
 
+#[turso_macros::delegatable(module = crate::mvcc::persistent_storage)]
 pub trait DurableStorage: Send + Sync + Debug {
     /// Append one row-version op to `log_record`'s payload buffer, in the
     /// on-disk wire format used by the logical log. Updates `op_count`.

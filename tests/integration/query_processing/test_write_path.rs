@@ -1,4 +1,4 @@
-use crate::assertions::NULL;
+use crate::assertions::{AssertProgram, NULL};
 use crate::common::{
     self, compute_dbhash, limbo_exec_rows, maybe_setup_tracing, rusqlite_integrity_check, ExecRows,
 };
@@ -609,17 +609,24 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
     )?;
     conn.execute("CREATE TABLE plain_parent(id INTEGER PRIMARY KEY)")?;
     conn.execute(
-        "CREATE TABLE plain_child(id INTEGER PRIMARY KEY, \
+        "CREATE TABLE plain_child(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, \
          a INTEGER REFERENCES plain_parent(id) ON DELETE NO ACTION, \
          b INTEGER REFERENCES plain_parent(id) ON DELETE RESTRICT)",
     )?;
+    conn.execute("CREATE TABLE no_fks(id INTEGER PRIMARY KEY)")?;
+    // Look only at the main program, because an FK action program can have its
+    // own RowSetAdd. EXPLAIN lists the main program first, and its addresses are
+    // the row numbers. The FK action programs that follow start again at
+    // address 0.
     let delete_uses_rowset = |conn: &Arc<Connection>, table: &str, where_clause: &str| {
         limbo_exec_rows(
             conn,
             &format!("EXPLAIN DELETE FROM {table} WHERE {where_clause}"),
         )
         .iter()
-        .any(|row| row[1] == RValue::Text("RowSetAdd".to_string()))
+        .enumerate()
+        .take_while(|(addr, row)| row[0] == RValue::Integer(*addr as i64))
+        .any(|(_, row)| row[1] == RValue::Text("RowSetAdd".to_string()))
     };
 
     assert!(!delete_uses_rowset(&conn, "parent", "id > 5"));
@@ -635,7 +642,13 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
         "parent",
         "id = 1 + (random() & 1)"
     ));
-    assert!(!delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+    // Like SQLite, a DELETE from any parent or child table collects the rowids
+    // first, also for NO ACTION and RESTRICT keys, unless the WHERE clause
+    // finds at most one row.
+    assert!(delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+    assert!(delete_uses_rowset(&conn, "plain_child", "id > 5"));
+    assert!(!delete_uses_rowset(&conn, "plain_child", "u = 5"));
+    assert!(!delete_uses_rowset(&conn, "no_fks", "id > 5"));
 
     conn.execute("INSERT INTO parent(id) VALUES (1), (2)")?;
     conn.execute("INSERT INTO child(id, pid) VALUES (1, 1), (2, 2)")?;
@@ -1073,6 +1086,20 @@ pub fn insert_returning_qualified_quoted_table(limbo: TempDatabase) {
         r#"INSERT INTO "users" ("name") VALUES ('ret') RETURNING "users"."id", "users"."name""#,
     ))
     .is_equal_to(vec![row![1, "ret"]]);
+}
+
+#[turso_macros::test(
+    init_sql = "CREATE TABLE t(a INT, b INT, v INT GENERATED ALWAYS AS (a*2+b) VIRTUAL, c TEXT, d INT);"
+)]
+fn insert_select_temp_table_names_the_rowid_column(limbo: TempDatabase) {
+    // A value for the rowid has no column in the table. Its column of the
+    // ephemeral table gets the name that the column list gives it.
+    let conn = limbo.connect_limbo();
+    assert_that!(limbo_exec_rows(
+        &conn,
+        "EXPLAIN INSERT INTO t(rowid, d) SELECT rowid + 10, a FROM t",
+    ))
+    .has_comment_containing("=ephemeral(t).rowid");
 }
 
 #[turso_macros::test]

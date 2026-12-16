@@ -1,6 +1,6 @@
 //! Foreign keys to another schema in transaction blocks.
 
-use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use super::{connect_to_users_and_profiles, rows};
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
@@ -112,7 +112,7 @@ fn rollback_to_a_savepoint_recovers_from_a_foreign_key_error(db: TempDatabase) {
 fn rollback_restores_the_rows_that_a_cascade_deleted_in_another_schema(db: TempDatabase) {
     // GIVEN: a profile in `public` that references user 1 in `auth` with
     // `ON DELETE CASCADE`, and an open transaction that has deleted user 1.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -144,7 +144,7 @@ fn gap_e_115_tursopg_returns_wrong_result_deferrable_foreign_key_to_another_sche
     db: TempDatabase,
 ) {
     // GIVEN: a `users` table in `auth`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);",

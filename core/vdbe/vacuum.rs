@@ -1155,12 +1155,7 @@ pub(crate) fn build_copy_sql(
         if col.is_rowid_alias() {
             rowid_alias_col_idx = Some(i);
         }
-        let Some(name) = col.name.as_deref() else {
-            return Err(LimboError::Corrupt(format!(
-                "missing column name for table \"{escaped_table_name}\""
-            )));
-        };
-        let escaped = name.replace('"', "\"\"");
+        let escaped = col.name.replace('"', "\"\"");
         data_columns.push(format!("\"{escaped}\""));
     }
 
@@ -2509,8 +2504,7 @@ mod tests {
     use crate::storage::pager::Page;
     use crate::util::IOExt;
     use crate::{
-        Buffer, Clock, Completion, ConnectOpts, DatabaseOpts, File, MemoryIO, MonotonicInstant,
-        OpenFlags, WallClockInstant, IO,
+        Buffer, Clock, Completion, ConnectOpts, DatabaseOpts, File, MemoryIO, OpenFlags, IO,
     };
     use std::sync::atomic::{AtomicUsize, Ordering as StdOrdering};
 
@@ -2551,15 +2545,8 @@ mod tests {
         }
     }
 
-    impl Clock for SyncCountingIo {
-        fn current_time_monotonic(&self) -> MonotonicInstant {
-            self.inner.current_time_monotonic()
-        }
-
-        fn current_time_wall_clock(&self) -> WallClockInstant {
-            self.inner.current_time_wall_clock()
-        }
-    }
+    #[turso_macros::delegate(to = *self.inner)]
+    impl Clock for SyncCountingIo {}
 
     impl IO for SyncCountingIo {
         fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {

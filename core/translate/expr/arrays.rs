@@ -167,19 +167,16 @@ pub(crate) fn emit_array_leaf_loop(
 /// `col` stores: parse text input, run the element type's ENCODE and COERCE on
 /// each leaf element, check each element against the type's storage type, and
 /// serialize to a native record-format BLOB.
-pub(super) fn emit_array_encode(
+fn emit_array_encode(
     program: &mut ProgramBuilder,
     reg: usize,
     col: &Column,
     resolver: &Resolver,
     table_name: &str,
 ) -> Result<()> {
-    let Some(col_name) = col.name.as_deref() else {
-        crate::bail_parse_error!("array column of table {table_name} has no name");
-    };
     let target = ArrayEncodeTarget::Column {
         table_name: table_name.into(),
-        col_name: col_name.into(),
+        col_name: col.name.as_str().into(),
     };
     let resolved = resolve_array_element_type(col, resolver)?;
     emit_array_encode_as(program, reg, col, resolved.as_ref(), resolver, target)
@@ -299,7 +296,7 @@ fn resolve_array_element_type(
         // the column is created or altered.
         None => Err(LimboError::InternalError(format!(
             "array column {} has element type \"{}\", which is not a known type",
-            col.name.as_deref().unwrap_or(""),
+            col.name.as_str(),
             col.ty_str
         ))),
     }

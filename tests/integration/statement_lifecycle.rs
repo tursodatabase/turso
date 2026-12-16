@@ -394,15 +394,8 @@ impl NoPumpInsideStepIo {
 }
 
 #[cfg(any(feature = "fts", feature = "io_memory_yield"))]
-impl turso_core::Clock for NoPumpInsideStepIo {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl turso_core::Clock for NoPumpInsideStepIo {}
 
 #[cfg(any(feature = "fts", feature = "io_memory_yield"))]
 impl turso_core::IO for NoPumpInsideStepIo {

@@ -1152,8 +1152,9 @@ pub struct ProgramState {
     pub pc: InsnReference,
     pub(crate) cursors: Vec<Option<Cursor>>,
     /// Database id associated with each opened cursor. Ephemeral and pseudo
-    /// cursors have no database id.
-    cursor_databases: Vec<Option<usize>>,
+    /// cursors have no database id. Most statements have one cursor, which
+    /// the list keeps inline with no allocation, in the size of a Vec.
+    cursor_databases: SmallVec<[Option<usize>; 1]>,
     /// Immutable execution/storage context captured when each index-method
     /// cursor is first opened for this statement.
     pub(crate) index_method_contexts:
@@ -1248,9 +1249,13 @@ pub struct ProgramState {
     /// Marker which tells about auto transaction cleanup necessary for that connection in case of reset
     /// This is used when statement in auto-commit mode reseted after previous uncomplete execution - in which case we may need to rollback transaction started on previous attempt
     pub(crate) auto_txn_cleanup: TxnCleanup,
-    pub explain_state: RwLock<ExplainState>,
-    /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations.
-    distinct_key_values: Vec<Value>,
+    /// The state of an EXPLAIN that also shows its subprograms. Only EXPLAIN uses it, and a
+    /// prepared statement keeps its program state for as long as it exists, so the first
+    /// EXPLAIN step makes it.
+    pub explain_state: RwLock<Option<Box<ExplainState>>>,
+    /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations. It has the
+    /// type of the probe keys of a hash table, because one function refills both.
+    distinct_key_values: crate::alloc::Vec<Value>,
     hash_tables: FxHashMap<usize, HashTable>,
     /// TempFile handles for ephemeral cursors, keyed by cursor_id.
     /// Dropping removes the temp file from disk.
@@ -1371,7 +1376,7 @@ impl ProgramState {
         nan_policy: NanPolicy,
     ) -> Self {
         let cursors: Vec<Option<Cursor>> = (0..max_cursors).map(|_| None).collect();
-        let cursor_databases = vec![None; max_cursors];
+        let cursor_databases = smallvec::smallvec![None; max_cursors];
         let registers = registers::Registers::new(max_registers, nan_policy);
         Self {
             check_countdown: 1,
@@ -1414,7 +1419,7 @@ impl ProgramState {
             seek_state: OpSeekState::Start,
             metrics: StatementMetrics::new(),
             cursor_work: new_cursor_work_handle(),
-            distinct_key_values: Vec::new(),
+            distinct_key_values: crate::alloc::vec![],
             op_vacuum_state: VacuumOpState::None,
             view_delta_state: ViewDeltaApplyState::NotStarted,
             populate_matviews_state: None,
@@ -1436,7 +1441,7 @@ impl ProgramState {
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
-            explain_state: RwLock::new(ExplainState::default()),
+            explain_state: RwLock::new(None),
             pending_fail_error: None,
             halt_in_progress: false,
             pending_cdc_info: None,
@@ -1670,7 +1675,9 @@ impl ProgramState {
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
         // reset has exclusive access, so no lock or atomic store is needed.
-        self.explain_state.get_mut().clear();
+        if let Some(explain_state) = self.explain_state.get_mut() {
+            explain_state.clear();
+        }
         self.pending_fail_error = None;
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
@@ -1753,7 +1760,15 @@ impl ProgramState {
         if self.mv_store(connection).is_some() {
             // MVCC keeps one tx id on the connection. A writer waits for
             // sibling readers, and a reader waits for sibling readers/writers.
-            return self.auto_txn_cleanup == TxnCleanup::RollbackTxn
+            // The last active statement also ends an attached MVCC
+            // transaction that is open in autocommit mode, like the rule for
+            // attached pagers below. A statement can leave one open: when the
+            // begin on the main database fails, the begin on the attached
+            // database has already run, and a sibling statement that is still
+            // active keeps the abort from ending the transaction.
+            let ends_txn = self.auto_txn_cleanup == TxnCleanup::RollbackTxn
+                || (connection.get_auto_commit() && connection.next_attached_mv_tx().is_some());
+            return ends_txn
                 && connection.n_active_root_statements.load(Ordering::SeqCst)
                     == i32::from(self_counted)
                 && (self.is_active_write || active_writers == 0);
@@ -2732,6 +2747,7 @@ impl Program {
         state.metrics.vm_steps = state.metrics.vm_steps.wrapping_add(1);
 
         let mut explain_state = state.explain_state.write();
+        let explain_state = explain_state.get_or_insert_with(Box::default);
 
         // Advance to the next subprogram if the current one is finished
         loop {

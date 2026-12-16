@@ -1,13 +1,13 @@
 //! The forms of a foreign key to a table of another schema, and the table
 //! that the name of the parent means.
 
-use super::{connect_with_foreign_keys, rows};
+use super::rows;
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
 fn foreign_key_of_a_table_of_a_schema_to_a_public_table_is_enforced(db: TempDatabase) {
     // GIVEN: an order in `app` that references a customer in `public`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA app;
          CREATE TABLE customers (id int PRIMARY KEY);
@@ -37,7 +37,7 @@ fn foreign_key_of_a_table_of_a_schema_to_a_public_table_is_enforced(db: TempData
 #[turso_macros::test]
 fn foreign_key_between_tables_of_two_schemas_is_enforced(db: TempDatabase) {
     // GIVEN: an invoice in `billing` that references a user in `auth`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE SCHEMA billing;
@@ -68,7 +68,7 @@ fn foreign_key_between_tables_of_two_schemas_is_enforced(db: TempDatabase) {
 #[turso_macros::test]
 fn named_foreign_key_to_another_schema_is_reported_by_its_name(db: TempDatabase) {
     // GIVEN: a table constraint named `profiles_owner` from `public` to `auth`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -99,7 +99,7 @@ fn named_foreign_key_to_another_schema_is_reported_by_its_name(db: TempDatabase)
 fn foreign_key_without_parent_columns_uses_the_primary_key_of_the_other_schema(db: TempDatabase) {
     // GIVEN: a foreign key to `auth.users` that names no parent column. The
     // parent has a primary key and a unique column.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY, code int UNIQUE);
@@ -126,7 +126,7 @@ fn foreign_key_without_parent_columns_uses_the_primary_key_of_the_other_schema(d
 fn foreign_key_to_a_unique_column_of_another_schema_is_enforced(db: TempDatabase) {
     // GIVEN: a subscription that references the unique `email` of a user in
     // `auth`, which is not the primary key.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY, email text UNIQUE);
@@ -153,7 +153,7 @@ fn foreign_key_to_a_unique_column_of_another_schema_is_enforced(db: TempDatabase
 fn composite_foreign_key_to_another_schema_is_enforced(db: TempDatabase) {
     // GIVEN: a sales line in `sales` that references an item in `inventory`
     // by its two key columns.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA inventory;
          CREATE SCHEMA sales;
@@ -189,7 +189,7 @@ fn composite_foreign_key_to_another_schema_is_enforced(db: TempDatabase) {
 #[turso_macros::test]
 fn composite_foreign_key_with_a_null_column_is_not_checked(db: TempDatabase) {
     // GIVEN: a composite foreign key from `sales` to `inventory`, and no item.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA inventory;
          CREATE SCHEMA sales;
@@ -223,7 +223,7 @@ fn foreign_key_of_an_int_column_to_a_bigint_identity_key_of_another_schema_is_en
 ) {
     // GIVEN: users in `auth` with a generated `bigint` key, and a session
     // with an `int` column that references user 1.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email text);
@@ -250,7 +250,7 @@ fn foreign_key_of_an_int_column_to_a_bigint_identity_key_of_another_schema_is_en
 fn each_foreign_key_of_a_table_checks_its_own_schema(db: TempDatabase) {
     // GIVEN: memberships that reference a user in `auth` and a team in `org`.
     // User 1 and team 7 exist.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE SCHEMA org;
@@ -290,7 +290,7 @@ fn two_foreign_keys_of_a_table_to_one_parent_in_another_schema_are_checked_separ
 ) {
     // GIVEN: messages in `public` whose sender and recipient reference
     // `auth.users`. Users 1 and 2 exist.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -325,7 +325,7 @@ fn two_foreign_keys_of_a_table_to_one_parent_in_another_schema_are_checked_separ
 fn foreign_key_to_a_quoted_table_of_a_quoted_schema_is_enforced(db: TempDatabase) {
     // GIVEN: a profile that references a user in `"Auth"."Users"`, whose
     // names have capital letters.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         r#"CREATE SCHEMA "Auth";
            CREATE TABLE "Auth"."Users" ("Id" int PRIMARY KEY);
@@ -351,7 +351,7 @@ fn foreign_key_to_a_quoted_table_of_a_quoted_schema_is_enforced(db: TempDatabase
 #[turso_macros::test]
 fn foreign_key_to_a_table_of_a_missing_schema_fails(db: TempDatabase) {
     // GIVEN: a database without a schema `nope`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
 
     // WHEN: a table is created with a foreign key to `nope.users`.
     let error = conn
@@ -376,7 +376,7 @@ fn foreign_key_to_a_table_of_a_missing_schema_fails(db: TempDatabase) {
 fn foreign_key_checks_the_schema_it_names_among_tables_with_one_name(db: TempDatabase) {
     // GIVEN: tables `a.t`, `b.t` and `public.t`, and a foreign key to `b.t`.
     // Key 1 is in `a.t` and in `public.t`, but not in `b.t`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA a;
          CREATE SCHEMA b;
@@ -406,7 +406,7 @@ fn foreign_key_checks_the_schema_it_names_among_tables_with_one_name(db: TempDat
 fn tables_with_the_name_of_the_parent_in_other_schemas_are_not_referenced(db: TempDatabase) {
     // GIVEN: tables `a.t`, `b.t` and `public.t` that all have key 2, and a
     // row that references key 2 of `b.t`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA a;
          CREATE SCHEMA b;
@@ -439,7 +439,7 @@ fn tables_with_the_name_of_the_parent_in_other_schemas_are_not_referenced(db: Te
 fn child_and_parent_with_one_name_in_two_schemas_are_two_tables(db: TempDatabase) {
     // GIVEN: `public.accounts`, whose primary key references the key of
     // `auth.accounts`. Account 1 is in the two tables.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.accounts (id int PRIMARY KEY);
@@ -468,7 +468,7 @@ fn unqualified_parent_is_the_table_on_the_search_path_at_create_table(db: TempDa
     // GIVEN: `auth.users` with user 1 and `public.users` with user 2. A
     // foreign key to `users` is created while `auth` is first on the search
     // path. Then the search path is `public` again.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -500,7 +500,7 @@ fn unqualified_parent_of_a_table_of_a_schema_is_not_looked_up_in_that_schema(db:
     // GIVEN: `public.customers` with customer 1 and `app.customers` with
     // customer 2. `app.orders` has a foreign key to `customers`, and `app`
     // is not on the search path.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA app;
          CREATE TABLE customers (id int PRIMARY KEY);

@@ -370,17 +370,11 @@ expect {
     1
 }
 
-# count(*) has the type bigint in PostgreSQL, and no type in core. So it is
-# read as text, as a parameter is, and the text 1 deletes no number.
-@compat-gap "operator:jsonb - int8"
 test jsonb-delete-of-count {
     SELECT '[1,2]'::jsonb - count(*);
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    [1, 2]
-}
 
 test jsonb-delete-function-of-boolean {
     SELECT jsonb_delete('[1,2]'::jsonb, 1 = 1);

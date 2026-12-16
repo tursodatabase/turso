@@ -3,11 +3,11 @@
 //! PostgreSQL, the checks and the actions of a foreign key read and change
 //! the other table without the privileges and the policies of the role.
 //!
-//! In PostgreSQL, alice also needs `GRANT USAGE ON SCHEMA auth TO alice` for
-//! each statement of hers that names a table of `auth`. tursopg has no
-//! schema privileges and refuses that GRANT, so the tests do not run it.
+//! As in PostgreSQL, alice needs `GRANT USAGE ON SCHEMA auth TO alice` for
+//! each statement of hers that names a table of `auth`. The checks and the
+//! actions of a foreign key need no USAGE on the schema of the other table.
 
-use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
+use super::{connect_to_users_and_profiles, rows};
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
@@ -68,7 +68,7 @@ fn delete_by_a_role_without_privileges_on_the_child_cascades_into_a_schema(db: T
     // GIVEN: orders in `app` that reference customers in `public` with
     // `ON DELETE CASCADE`. The role alice can delete customers and has no
     // privilege on `app.orders`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA app;
          CREATE TABLE customers (id int PRIMARY KEY);
@@ -100,7 +100,7 @@ fn delete_by_a_role_without_privileges_on_the_child_is_checked(db: TempDatabase)
     // GIVEN: an order in `app` that references customer 1 in `public`
     // without an action. The role alice can delete customers and has no
     // privilege on `app.orders`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA app;
          CREATE TABLE customers (id int PRIMARY KEY);
@@ -133,6 +133,7 @@ fn row_security_on_the_parent_does_not_hide_its_rows_from_the_check(db: TempData
     conn.execute(
         "ALTER TABLE auth.users ENABLE ROW LEVEL SECURITY;
          CREATE ROLE alice;
+         GRANT USAGE ON SCHEMA auth TO alice;
          GRANT SELECT ON auth.users TO alice;
          GRANT INSERT ON profiles TO alice;
          SET ROLE alice;",
@@ -160,6 +161,7 @@ fn row_security_on_the_child_does_not_hide_its_rows_from_the_check(db: TempDatab
     conn.execute(
         "ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
          CREATE ROLE alice;
+         GRANT USAGE ON SCHEMA auth TO alice;
          GRANT SELECT, DELETE ON auth.users TO alice;
          GRANT SELECT ON profiles TO alice;
          SET ROLE alice;",
@@ -187,7 +189,7 @@ fn cascade_deletes_rows_of_another_schema_that_row_security_hides(db: TempDataba
     // GIVEN: a profile in `public` that references user 1 in `auth` with
     // `ON DELETE CASCADE`. `profiles` has row-level security and no policy,
     // so the role alice sees no profile. Alice can delete users.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY);
@@ -199,6 +201,7 @@ fn cascade_deletes_rows_of_another_schema_that_row_security_hides(db: TempDataba
          INSERT INTO profiles VALUES (10, 1);
          ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
          CREATE ROLE alice;
+         GRANT USAGE ON SCHEMA auth TO alice;
          GRANT SELECT, DELETE ON auth.users TO alice;
          GRANT SELECT ON profiles TO alice;
          SET ROLE alice;",

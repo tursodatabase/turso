@@ -10,17 +10,14 @@ use super::calendar::{
 };
 use super::interval::{Fields, Interval};
 use super::stored_integer;
+use super::unit::{lower_identifier, not_recognized, not_supported};
 use crate::error::sqlstate_error;
 use turso_core::{
     fit_stored_numeric, numeric_arithmetic, stored_numeric_from_text, NumericOperator, Result,
     Value,
 };
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_PARAMETER_VALUE,
-};
-use turso_pg_parser::translator::clip_to_identifier_length;
+use turso_pg_parser::sqlstate::SQLSTATE_DATETIME_FIELD_OVERFLOW;
 
 const SECS_PER_DAY: i64 = 86_400;
 const NUMERIC_MAX_PRECISION: i64 = 1000;
@@ -36,7 +33,7 @@ pub(crate) enum Source {
 
 impl Source {
     /// `format_type_be` of the type.
-    fn type_name(self) -> &'static str {
+    pub(super) fn type_name(self) -> &'static str {
         match self {
             Self::Date => "date",
             Self::Timestamp => "timestamp without time zone",
@@ -140,11 +137,6 @@ pub(crate) fn part_of(source: Source, units: &str, value: &Value, numeric: bool)
     }
 }
 
-/// `downcase_truncate_identifier`.
-fn lower_identifier(units: &str) -> String {
-    clip_to_identifier_length(&units.to_ascii_lowercase()).to_string()
-}
-
 struct Context<'a> {
     source: Source,
     lowunits: &'a str,
@@ -154,27 +146,11 @@ struct Context<'a> {
 
 impl Context<'_> {
     fn not_supported(&self) -> turso_core::LimboError {
-        sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!(
-                "unit \"{}\" not supported for type {}",
-                self.lowunits,
-                self.source.type_name()
-            ),
-            None,
-        )
+        not_supported(self.lowunits, self.source.type_name(), None)
     }
 
     fn not_recognized(&self) -> turso_core::LimboError {
-        sqlstate_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
-            format!(
-                "unit \"{}\" not recognized for type {}",
-                self.lowunits,
-                self.source.type_name()
-            ),
-            None,
-        )
+        not_recognized(self.lowunits, self.source.type_name())
     }
 
     fn integer(&self, value: i64) -> Result<Part> {

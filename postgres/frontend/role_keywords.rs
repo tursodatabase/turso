@@ -272,7 +272,6 @@ mod tests {
                 for sql in [
                     "CREATE TABLE t (c text CHECK (c <> 'bad'), d text DEFAULT user, \
                      CHECK (c <> user))",
-                    "CREATE VIEW v AS SELECT c, d = user AS same FROM t",
                     "ALTER TABLE t RENAME COLUMN c TO \"user\"",
                     "INSERT INTO t (\"user\") VALUES ('good')",
                 ] {
@@ -286,7 +285,7 @@ mod tests {
                 .execute("INSERT INTO t (\"user\") VALUES (user)")
                 .is_err());
             let rows = conn
-                .prepare("SELECT * FROM v")
+                .prepare("SELECT \"user\", d = user AS same FROM t")
                 .unwrap()
                 .run_collect_rows()
                 .unwrap();

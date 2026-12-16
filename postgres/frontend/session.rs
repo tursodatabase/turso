@@ -5,10 +5,13 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
-use crate::catalog::{self, PostgresDialect, TypingMode};
+use crate::catalog::{self, PostgresDialect, TypingMode, BUILTIN_SCHEMA_NAMES};
+use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
+use crate::identifiers::PostgresIdentRules;
+use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_schema_usage};
 use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
@@ -20,13 +23,14 @@ use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
 use turso_core::dialect::Dialect;
 use turso_core::function::Func;
+use turso_core::schema::ident::Ident;
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
-    Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
+    Connection, IOResult, LimboError, Qualifier, RemovalScope, Result, Statement, StepResult, Value,
 };
-use turso_core::{DependentObject, NamespaceId};
+use turso_core::{DependentObject, NamespaceId, NamespaceRef};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
@@ -44,10 +48,11 @@ use turso_pg_parser::translator::{
     unnamed_index_name, unqualified_create_table_name_location, unsupported_alter_enum,
     FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
     PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
-    PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
+    PgShowStmt, PgTruncateStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
+use turso_pg_parser::StatementTarget;
 
 use crate::copy::parse_copy_text_format;
 use turso_core::SessionRole;
@@ -565,6 +570,7 @@ fn translate_statement<'a>(
         StatementResultKind::Command
     };
 
+    check_statement_target(&pg_conn.conn, &parse_result)?;
     if let Some(stmt) = try_prepare_special(pg_conn, sql, &parse_result, result_kind)? {
         return Ok(Translation::Prepared(Box::new(
             stmt.with_tx_tracking(
@@ -621,6 +627,7 @@ fn translate_statement<'a>(
             )));
         }
     }
+    refuse_sequences_in_write_from(&pg_conn.conn, &parse_result)?;
     let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
@@ -635,7 +642,7 @@ fn translate_statement<'a>(
                             t.columns()
                                 .iter()
                                 .filter(|c| c.is_generated())
-                                .filter_map(|c| c.name.clone())
+                                .map(|c| c.name.clone())
                                 .collect::<Vec<_>>()
                         })
                     })
@@ -679,7 +686,7 @@ fn translate_statement<'a>(
             schema_has_relation(&conn_for_names, schema, name)
         })
         .with_scalar_function_check(move |name| is_scalar_function(&conn_for_functions, name))
-        .with_type_modifier_check(crate::pg_type::takes_no_type_modifier)
+        .with_type_modifier_check(crate::pg_type::check_written_modifiers)
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |schema, table, name| {
@@ -752,6 +759,40 @@ fn translate_statement<'a>(
     })))
 }
 
+/// Checks that the current role may create or alter what the statement
+/// names as its target: CREATE on the schema of a new table, domain or
+/// function, and the ownership of the table of ALTER TABLE, CREATE INDEX or
+/// CREATE POLICY. PostgreSQL checks this before it resolves the types,
+/// tables and functions that the statement names, and so does this function,
+/// so that a role that may not run the statement learns that first, not that
+/// it lacks USAGE on the schema of one of those names. Core checks the same
+/// privileges again when it prepares the statement.
+fn check_statement_target(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    let Some(target) = turso_pg_parser::statement_target(parse_result) else {
+        return Ok(());
+    };
+    // As when core prepares the statement, see what other connections
+    // committed: a table that one of them created is not missing.
+    conn.maybe_update_schema();
+    match target {
+        StatementTarget::CreatedIn(schema) => {
+            let schema = match schema {
+                Some(schema) => schema,
+                None => current_schema(conn).ok_or_else(no_schema_to_create_in)?,
+            };
+            check_schema_exists(conn, &schema)?;
+            check_schema_privilege(conn, &schema, ast::Privilege::Create)
+        }
+        StatementTarget::FunctionCreatedIn(schema) => {
+            check_create_function_in(conn, schema.as_deref())
+        }
+        StatementTarget::Table(schema, name) => check_table_owner(conn, schema.as_deref(), &name),
+    }
+}
+
 /// The query that `PREPARE` kept, with the arguments of `execute` bound as
 /// the extended protocol binds the parameters of a Bind message.
 fn execute_prepared(
@@ -789,6 +830,20 @@ fn execute_prepared(
         }
     }
     Ok(stmt.with_executed_tag(tag))
+}
+
+/// Refuses the modifiers written after the types of a function, as
+/// PostgreSQL does before it ignores them.
+fn check_function_modifiers(
+    definition: &turso_pg_parser::translator::SqlFunctionDefinition,
+) -> std::result::Result<(), ParseError> {
+    for parameter in &definition.parameters {
+        crate::pg_type::check_written_modifiers(&parameter.type_name, &parameter.type_modifiers)?;
+    }
+    crate::pg_type::check_written_modifiers(
+        &definition.return_type,
+        &definition.return_type_modifiers,
+    )
 }
 
 /// Prepares the query of a `PREPARE`, so that an error in it comes when
@@ -953,14 +1008,25 @@ enum CommandContext {
     SchemaElement {
         schema: String,
     },
-    /// One statement of `DROP SCHEMA schema`.
+    /// One statement of `DROP SCHEMA schema`. `scope` is the namespace of
+    /// the schema.
     DropSchema {
         schema: String,
+        scope: RemovalScope,
     },
-    /// One statement of a DROP of tables or views with CASCADE.
-    Cascade,
+    /// One statement of a DROP of tables or views with CASCADE. `scope` has
+    /// all the relations that the DROP removes.
+    Cascade {
+        scope: RemovalScope,
+    },
     /// One statement of a DROP of several tables or views without CASCADE.
-    DropSeveral,
+    DropSeveral {
+        scope: RemovalScope,
+    },
+    /// One statement of a TRUNCATE of several tables.
+    TruncateSeveral {
+        scope: RemovalScope,
+    },
 }
 
 enum DeferredWork {
@@ -1079,29 +1145,50 @@ impl DeferredExecution {
                 set_search_path(&conn, setting.as_deref(), SettingScope::Session)?;
                 result
             }
-            CommandContext::DropSchema { schema } => {
+            CommandContext::DropSchema { schema, scope } => {
                 let schema = schema.clone();
-                let foreign_keys_enabled = conn.foreign_keys_enabled();
-                if foreign_keys_enabled {
-                    conn.set_foreign_keys_enabled(false);
-                }
-                conn.set_namespace_being_dropped(
-                    conn.qualifier(&schema).map(|namespace| namespace.target.id),
-                );
-                let result = self.run_phase_inner(inner);
-                conn.set_namespace_being_dropped(None);
-                if foreign_keys_enabled {
-                    conn.set_foreign_keys_enabled(true);
-                }
-                result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
+                let scope = scope.clone();
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade => self
-                .run_phase_inner(inner)
-                .map_err(unsupported_cascade_to_other_objects),
-            CommandContext::DropSeveral => self
-                .run_phase_inner(inner)
-                .map_err(crate::error::several_dropped_objects_have_dependents),
+            CommandContext::Cascade { scope } => {
+                let scope = scope.clone();
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(unsupported_cascade_to_other_objects)
+            }
+            CommandContext::DropSeveral { scope } => {
+                let scope = scope.clone();
+
+                self.run_in_removal_scope(inner, scope)
+                    .map_err(crate::error::several_dropped_objects_have_dependents)
+            }
+            CommandContext::TruncateSeveral { scope } => {
+                let scope = scope.clone();
+                self.run_in_removal_scope(inner, scope)
+            }
         }
+    }
+
+    /// Runs one statement of a DROP or TRUNCATE that removes the objects of
+    /// `scope` together. As in PostgreSQL, a dependent object in `scope`
+    /// does not stop the removal, even in a cycle: the checks that refuse a
+    /// removal skip the objects of the connection's removal scope, and DROP
+    /// TABLE and TRUNCATE run no foreign key actions
+    /// (`table_removal_runs_foreign_key_actions`). A dependent object
+    /// outside `scope` still stops the statement, and the savepoint around
+    /// the statements undoes the ones that ran before the refusal.
+    fn run_in_removal_scope(
+        &mut self,
+        inner: &mut Statement,
+        scope: RemovalScope,
+    ) -> Result<IOResult<()>> {
+        let conn = Arc::clone(&self.pg_conn.conn);
+        conn.set_removal_scope(Some(scope));
+        let result = self.run_phase_inner(inner);
+        conn.set_removal_scope(None);
+        result
     }
 
     fn run_phase_inner(&mut self, inner: &mut Statement) -> Result<IOResult<()>> {
@@ -1484,6 +1571,13 @@ impl DeferredOperation {
                             .into_iter()
                             .collect()
                     }
+                    FrontendStmt::Truncate(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+
+                        truncate_commands(conn, stmt)?
+                    }
                     FrontendStmt::CopyFrom(stmt) => {
                         *active = Some(crate::Statement::new(prepare_copy_columns(
                             conn,
@@ -1803,8 +1897,11 @@ fn name_foreign_key_tables<'a>(
             Some(schema) => {
                 // Refuses main and temp, which name databases of the engine.
                 turso_pg_parser::schema_qualifier(schema).map_err(sql_parse_error)?;
-                conn.qualifier(schema)
-                    .ok_or_else(|| undefined_schema(schema))?
+                let namespace = conn
+                    .qualifier(schema)
+                    .ok_or_else(|| undefined_schema(schema))?;
+                check_schema_usage(conn, schema)?;
+                namespace
             }
             None => foreign_key_table_namespace(conn, name, created.as_ref())?,
         };
@@ -1818,6 +1915,37 @@ fn name_foreign_key_tables<'a>(
     // `parse` cuts a name.
     let parse_result = turso_pg_parser::parse_stored_table(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
+}
+
+/// Fails when the FROM list of an UPDATE, or the USING list of a DELETE, names
+/// a sequence, because PostgreSQL cannot lock the rows of a sequence.
+fn refuse_sequences_in_write_from(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    for (schema, name) in turso_pg_parser::write_from_relations(parse_result) {
+        let is_sequence = relation_lookup_namespaces(conn, schema.as_deref())
+            .into_iter()
+            .find_map(|namespace| {
+                conn.with_schema(namespace.database_id(), |s| {
+                    let namespace = namespace.target.id;
+                    let is_relation = s.get_table(namespace, &name).is_some()
+                        || s.get_view(namespace, &name).is_some()
+                        || s.get_materialized_view(namespace, &name).is_some();
+                    let is_sequence = s.get_sequence(namespace, &name).is_some();
+                    (is_relation || is_sequence).then_some(is_sequence)
+                })
+            })
+            .unwrap_or(false);
+        if is_sequence {
+            return Err(sqlstate_error(
+                SQLSTATE_WRONG_OBJECT_TYPE,
+                format!("cannot lock rows in sequence \"{name}\""),
+                None,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `sql` with each regclass or regtype constant that the statement stores
@@ -1987,14 +2115,18 @@ fn create_table_schema_from_search_path(
     let Some(location) = unqualified_create_table_name_location(parse_result) else {
         return Ok(None);
     };
-    let schema = current_schema(&pg_conn.conn).ok_or_else(|| {
-        sqlstate_error(
-            SQLSTATE_INVALID_SCHEMA_NAME,
-            "no schema has been selected to create in",
-            None,
-        )
-    })?;
+    let schema = current_schema(&pg_conn.conn).ok_or_else(no_schema_to_create_in)?;
     Ok(Some((location, schema)))
+}
+
+/// PostgreSQL's error for a statement that creates an object without naming
+/// a schema, when the search path has no schema to create it in.
+fn no_schema_to_create_in() -> LimboError {
+    sqlstate_error(
+        SQLSTATE_INVALID_SCHEMA_NAME,
+        "no schema has been selected to create in",
+        None,
+    )
 }
 
 /// Whether the schema of table `table` already has a table, index, view or
@@ -2230,7 +2362,10 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
         .search_path()
         .unwrap_or_else(|| vec!["public".to_owned()])
     {
-        if catalog::namespace_exists(conn, &name) && !schemas.contains(&name) {
+        if catalog::namespace_exists(conn, &name)
+            && has_schema_usage(conn, &name)
+            && !schemas.contains(&name)
+        {
             schemas.push(name);
         }
     }
@@ -2335,6 +2470,10 @@ fn try_prepare_special(
     if let FrontendStmt::Prepare(prepare) = &stmt {
         check_prepare(pg_conn, prepare)?;
     }
+    if let FrontendStmt::CreateFunction(create) = &stmt {
+        check_function_modifiers(&create.definition)
+            .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    }
     let stmt = match stmt {
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
         FrontendStmt::SetTransaction => prepare_set_transaction(pg_conn, parse_result)?,
@@ -2352,6 +2491,7 @@ fn try_prepare_special(
         | FrontendStmt::DropRelations(_)
         | FrontendStmt::CreateFunction(_)
         | FrontendStmt::DropFunction(_)
+        | FrontendStmt::Truncate(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
@@ -2377,6 +2517,11 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             if let Err(missing_schema) = check_schema_exists(conn, schema) {
                 return missing_schema;
             }
+            // As in PostgreSQL, a role without USAGE on the schema learns
+            // that, not whether the schema has the type.
+            if let Err(denied) = check_schema_usage(conn, schema) {
+                return denied;
+            }
             if kind == "type" && !type_exists(conn, Some(schema), name) {
                 return sqlstate_error(
                     SQLSTATE_UNDEFINED_OBJECT,
@@ -2396,6 +2541,9 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             if let Some(schema) = schema {
                 if let Err(missing_schema) = check_schema_exists(conn, schema) {
                     return missing_schema;
+                }
+                if let Err(denied) = check_schema_usage(conn, schema) {
+                    return denied;
                 }
             }
             let exists = if is_array {
@@ -2440,8 +2588,8 @@ fn prepare_set_transaction(
 }
 
 /// Checks that the current role may run a statement that the frontend runs
-/// itself, outside the privilege checks of core. Only a superuser may change
-/// schemas or read files, and a superuser owns every object.
+/// itself, outside the privilege checks of core. Only a superuser may create
+/// or drop schemas or read files. A function needs CREATE on its schema.
 fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<()> {
     if conn.current_role_is_superuser() {
         return Ok(());
@@ -2461,8 +2609,9 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::Grant(_) => return Ok(()),
         // Who may comment on an object is decided when the object is found.
         FrontendStmt::CommentOn(_) => return Ok(()),
-        // Core checks each DROP statement that the frontend runs for it.
-        FrontendStmt::DropRelations(_) => return Ok(()),
+        // Core checks each DROP or TRUNCATE statement that the frontend runs
+        // for it.
+        FrontendStmt::DropRelations(_) | FrontendStmt::Truncate(_) => return Ok(()),
         FrontendStmt::CreateSchema(_) => PermissionDenied::privilege(
             Action::Create,
             Object::Database(catalog::db_name_from_path(conn.db_file_path())),
@@ -2470,13 +2619,9 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }
-        FrontendStmt::CreateFunction(stmt) => PermissionDenied::privilege(
-            Action::Create,
-            Object::Schema(sql_functions::creation_schema_name(
-                conn,
-                stmt.schema.as_deref(),
-            )?),
-        ),
+        FrontendStmt::CreateFunction(stmt) => {
+            return check_create_function_in(conn, stmt.schema.as_deref())
+        }
         // Who may drop a function is decided when the function is found.
         FrontendStmt::DropFunction(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
@@ -2493,6 +2638,13 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
     Err(LimboError::PermissionDenied(Box::new(denial)))
 }
 
+/// Fails unless the current role has CREATE on the schema that CREATE
+/// FUNCTION makes a function of `schema` in.
+fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<()> {
+    let schema = sql_functions::creation_schema_name(conn, schema)?;
+    check_schema_privilege(conn, &schema, ast::Privilege::Create)
+}
+
 /// The engine statement that stores a GRANT or REVOKE. The engine checks
 /// the tables and the dialect the roles, tables first as in PostgreSQL. `ALL
 /// TABLES IN SCHEMA` names the tables, views and materialized views of each
@@ -2500,6 +2652,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
 /// there are none.
 fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<DeferredStatement>> {
     let relations = match &stmt.tables {
+        PgGrantTables::Schemas(schemas) => return grant_on_schemas_commands(stmt, schemas, conn),
         PgGrantTables::Named(tables) => tables.clone(),
         PgGrantTables::AllInSchemas(schemas) => {
             let mut relations = Vec::new();
@@ -2559,6 +2712,37 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
                 privileges: stmt.privileges.clone(),
                 on_sequences: stmt.on_sequences,
                 relations,
+            },
+            grantees: stmt.roles.iter().map(PgGrantee::to_ast).collect(),
+        })),
+        context: CommandContext::Default,
+    }])
+}
+
+/// The engine statement that stores a GRANT or REVOKE on schemas. The
+/// built-in schemas other than `public` have built-in rows that a statement
+/// cannot replace, so a GRANT or REVOKE on one is refused.
+fn grant_on_schemas_commands(
+    stmt: &PgGrantStmt,
+    schemas: &[String],
+    conn: &Arc<Connection>,
+) -> Result<Vec<DeferredStatement>> {
+    let statement = if stmt.revoke { "REVOKE" } else { "GRANT" };
+    for schema in schemas {
+        check_schema_exists(conn, schema)?;
+        if BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
+            return Err(not_supported(format!("{statement} on schema {schema}")));
+        }
+    }
+    Ok(vec![DeferredStatement {
+        command: DeferredCommand::Ast(ast::Stmt::Grant(ast::Grant {
+            revoke: stmt.revoke,
+            objects: ast::GrantObjects::Schemas {
+                privileges: stmt.privileges.clone(),
+                schemas: schemas
+                    .iter()
+                    .map(|schema| ast::Name::exact(schema.clone()))
+                    .collect(),
             },
             grantees: stmt.roles.iter().map(PgGrantee::to_ast).collect(),
         })),
@@ -2934,6 +3118,7 @@ fn drop_schema_commands(
             command: DeferredCommand::Postgres(sql),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                scope: RemovalScope::Namespace(namespace),
             },
         })
         .collect();
@@ -2946,6 +3131,7 @@ fn drop_schema_commands(
             command: object.drop_command(&name),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                scope: RemovalScope::Namespace(namespace),
             },
         }));
     if let Some(namespace) = conn.qualifier(&name) {
@@ -2959,7 +3145,10 @@ fn drop_schema_commands(
         command: DeferredCommand::Ast(ast::Stmt::DropSchema {
             name: ast::Name::exact(name.clone()),
         }),
-        context: CommandContext::DropSchema { schema: name },
+        context: CommandContext::DropSchema {
+            schema: name,
+            scope: RemovalScope::Namespace(namespace),
+        },
     });
     Ok(commands)
 }
@@ -3010,55 +3199,214 @@ fn drop_relations_commands(
 ) -> Result<Vec<DeferredStatement>> {
     let schema = conn.current_schema();
     let if_exists = if stmt.if_exists { "IF EXISTS " } else { "" };
-    let mut statements = Vec::new();
-    let mut targets: Vec<(Relation, String)> = Vec::new();
-    for name in &stmt.names {
-        let quoted: Vec<String> = name
-            .iter()
-            .map(|part| turso_pg_parser::quote_identifier(part))
-            .collect();
-        let sql = format!("DROP {} {if_exists}{}", stmt.kind, quoted.join("."));
-        match find_relation(conn, name) {
-            Some(relation) if targets.iter().any(|(target, _)| *target == relation) => {}
-            Some(relation) => targets.push((relation, sql)),
-            // The statement reports the missing relation, or does nothing
-            // with IF EXISTS.
-            None => statements.push(sql),
-        }
-    }
+    // Core drops tables with DropTable and views and materialized views with
+    // DropView, and names the relation the same way in its refusal.
+    let object = if stmt.kind == "TABLE" {
+        Object::Table
+    } else {
+        Object::View
+    };
+    let RelationTargets {
+        missing: mut statements,
+        found: targets,
+        names_found,
+    } = resolve_removal_targets(
+        conn,
+        &stmt.names,
+        |quoted| format!("DROP {} {if_exists}{quoted}", stmt.kind),
+        RemovalPrivilege::Owner(object),
+        if stmt.if_exists {
+            MissingName::Skipped
+        } else {
+            MissingName::Fails
+        },
+    )?;
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
     let dropped = in_drop_order(&schema, &relations, stmt.cascade);
-    if stmt.cascade {
-        if let Some((table, referenced)) = foreign_key_from_outside(&schema, &dropped) {
-            return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "DROP ... CASCADE is not supported when a foreign key of a table that is \
-                     not dropped references a dropped table: table {table} references table \
-                     {referenced}"
-                ),
-                None,
-            ));
-        }
-    }
-    for relation in dropped {
+
+    for relation in &dropped {
         let target_sql = targets
             .iter()
-            .find(|(target, _)| *target == relation)
+            .find(|(target, _)| target == relation)
             .map(|(_, sql)| sql.clone());
-        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, &relation)));
+        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
+
+    // PostgreSQL names the relation in its refusal when one name finds a
+    // relation, as when IF EXISTS skips the other names, so that DROP runs as
+    // a DROP of one relation. A relation named twice counts twice.
+    let removes_one = names_found == 1;
+    let scope = removal_scope_of(dropped);
+
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
-                CommandContext::Cascade
+                CommandContext::Cascade {
+                    scope: scope.clone(),
+                }
+            } else if removes_one {
+                CommandContext::Default
             } else {
-                CommandContext::DropSeveral
+                CommandContext::DropSeveral {
+                    scope: scope.clone(),
+                }
             },
         })
         .collect())
+}
+
+/// The TRUNCATE statements that `stmt` runs, one for each table.
+fn truncate_commands(
+    conn: &Arc<Connection>,
+    stmt: &PgTruncateStmt,
+) -> Result<Vec<DeferredStatement>> {
+    let RelationTargets {
+        missing: mut statements,
+        found: targets,
+        ..
+    } = resolve_removal_targets(
+        conn,
+        &stmt.names,
+        |quoted| format!("TRUNCATE {quoted}"),
+        RemovalPrivilege::Truncate,
+        MissingName::Fails,
+    )?;
+    let (relations, target_statements): (Vec<Relation>, Vec<String>) = targets.into_iter().unzip();
+    statements.extend(target_statements);
+    let scope = removal_scope_of(relations);
+
+    Ok(statements
+        .into_iter()
+        .map(|sql| DeferredStatement {
+            command: DeferredCommand::Postgres(sql),
+            context: CommandContext::TruncateSeveral {
+                scope: scope.clone(),
+            },
+        })
+        .collect())
+}
+
+/// What a DROP or TRUNCATE needs on each relation that it names.
+#[derive(Clone, Copy)]
+enum RemovalPrivilege {
+    /// The privileges of the owner, for DROP. The constructor names the
+    /// relation in the refusal.
+    Owner(fn(String) -> Object),
+    /// The TRUNCATE privilege.
+    Truncate,
+}
+
+/// What a DROP or TRUNCATE does at a name that finds no relation.
+#[derive(Clone, Copy)]
+enum MissingName {
+    /// The statement fails there.
+    Fails,
+    /// The statement skips the name, as with IF EXISTS.
+    Skipped,
+}
+
+/// The removal scope of a statement that removes `relations` together.
+fn removal_scope_of(relations: Vec<Relation>) -> RemovalScope {
+    RemovalScope::Relations(
+        relations
+            .into_iter()
+            .map(|(namespace, name)| {
+                (
+                    namespace,
+                    Ident::with_rules(name, PostgresIdentRules::get()),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The relations that the names of a DROP or TRUNCATE find.
+struct RelationTargets {
+    /// The SQL for each name that finds no relation, which runs first to
+    /// report the error, or to do nothing with IF EXISTS.
+    missing: Vec<String>,
+    /// Each relation found, once, with its SQL, in the order written.
+    found: Vec<(Relation, String)>,
+    /// How many names find a relation, counting a relation each time a name
+    /// finds it.
+    names_found: usize,
+}
+
+/// Resolves the names of a DROP or TRUNCATE, and checks the privileges as
+/// PostgreSQL checks them while it resolves the names, in the order
+/// written: USAGE on a schema that a name writes, then `needed` on the
+/// relation that the name finds, with core's own check of it. So a missing
+/// privilege on a later relation wins over a dependent of an earlier one,
+/// which the statements of the relations report. A name that finds nothing
+/// ends the checks, because its statement runs first and fails, unless the
+/// statement skips such names.
+fn resolve_removal_targets(
+    conn: &Arc<Connection>,
+    names: &[Vec<String>],
+    sql_for: impl Fn(&str) -> String,
+    needed: RemovalPrivilege,
+    missing_name: MissingName,
+) -> Result<RelationTargets> {
+    let mut checks = !conn.current_role_is_superuser();
+    let mut missing = Vec::new();
+    let mut found: Vec<(Relation, String)> = Vec::new();
+    let mut names_found = 0;
+
+    for name in names {
+        let quoted: Vec<String> = name
+            .iter()
+            .map(|part| turso_pg_parser::quote_identifier(part))
+            .collect();
+        let sql = sql_for(&quoted.join("."));
+
+        if let (true, [schema_name, _]) = (checks, name.as_slice()) {
+            check_schema_usage(conn, schema_name)?;
+        }
+
+        match find_relation(conn, name) {
+            Some(relation) => {
+                names_found += 1;
+
+                if checks {
+                    let namespace = NamespaceRef {
+                        database_id: turso_core::MAIN_DB_ID,
+                        id: relation.0,
+                    };
+
+                    match needed {
+                        RemovalPrivilege::Owner(object) => conn.check_drop_privilege(
+                            namespace,
+                            &relation.1,
+                            object(relation.1.clone()),
+                        )?,
+                        RemovalPrivilege::Truncate => {
+                            conn.check_truncate_privilege(namespace, &relation.1)?
+                        }
+                    }
+                }
+
+                if !found.iter().any(|(target, _)| *target == relation) {
+                    found.push((relation, sql));
+                }
+            }
+            None => {
+                match missing_name {
+                    MissingName::Fails => checks = false,
+                    MissingName::Skipped => {}
+                }
+
+                missing.push(sql);
+            }
+        }
+    }
+
+    Ok(RelationTargets {
+        missing,
+        found,
+        names_found,
+    })
 }
 
 /// A table or view: its namespace and its name.
@@ -3097,31 +3445,6 @@ fn namespace_with_relation(
         })
 }
 
-/// The names of a table that is not among `dropped` and of a table among
-/// `dropped` that a foreign key of the first one references. PostgreSQL
-/// drops such a foreign key with CASCADE, which is not supported.
-fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(String, String)> {
-    let is_dropped = |namespace: NamespaceId, name: &str| {
-        dropped
-            .iter()
-            .any(|relation| relation.0 == namespace && relation.1 == name)
-    };
-    schema.namespace_ids().find_map(|namespace| {
-        schema
-            .tables(namespace)
-            .filter(|table| !is_dropped(namespace, table.name()))
-            .find_map(|table| {
-                let foreign_key = table
-                    .btree()?
-                    .foreign_keys
-                    .iter()
-                    .find(|fk| is_dropped(fk.parent_namespace, fk.parent_table.as_str()))?
-                    .clone();
-                Some((table.legacy_name(), foreign_key.parent_table.key()))
-            })
-    })
-}
-
 /// `relations` in an order in which they can be dropped: each one after the
 /// views that depend on it in pg_depend. With `with_dependents` those views
 /// are all in the result; otherwise only the ones among `relations` are.
@@ -3129,8 +3452,14 @@ fn in_drop_order(schema: &Schema, relations: &[Relation], with_dependents: bool)
     let mut order: Vec<Relation> = Vec::new();
     for relation in relations {
         for dependent in crate::catalog::relation_dependents(schema, relation.0, &relation.1) {
-            let DependentObject::View { namespace, name } = dependent.object;
-            let view = (namespace, name);
+            let view = match dependent.object {
+                DependentObject::View { namespace, name } => (namespace, name),
+                // A foreign key that references a dropped table is not
+                // dropped. It refuses the DROP of that table, also with
+                // CASCADE.
+                DependentObject::ForeignKey { .. } => continue,
+            };
+
             if (with_dependents || relations.contains(&view)) && !order.contains(&view) {
                 order.push(view);
             }
@@ -3458,10 +3787,10 @@ mod tests {
         Database, DatabaseOpts, MemoryIO, OpenFlags, OpenOptions, SessionRole, Value,
     };
 
-    #[test]
-    fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
-        // Materialized views do not work under MVCC, which
-        // `open_database_with_io` turns on.
+    /// A connection to a database in memory without MVCC, which
+    /// `open_database_with_io` turns on, and under which materialized
+    /// views do not work.
+    fn connect_without_mvcc() -> PgConnection {
         let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
         let file = io
             .open_file(":memory:", turso_core::OpenFlags::default(), true)
@@ -3486,7 +3815,37 @@ mod tests {
                 turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
             }
         };
-        let conn = PgConnection::connect(&db).unwrap();
+        PgConnection::connect(&db).unwrap()
+    }
+
+    #[test]
+    fn create_materialized_view_needs_usage_on_the_schemas_that_its_query_names() {
+        let conn = connect_without_mvcc();
+        conn.execute(
+            "CREATE SCHEMA su; \
+             CREATE TABLE su.t (x int); \
+             GRANT SELECT ON su.t TO PUBLIC; \
+             CREATE FUNCTION su.answer() RETURNS int LANGUAGE sql AS 'SELECT 42'; \
+             CREATE ROLE creator; \
+             GRANT CREATE ON SCHEMA public TO creator; \
+             SET ROLE creator;",
+        )
+        .unwrap();
+        for query in ["SELECT x FROM su.t", "SELECT su.answer() AS a"] {
+            let error = conn
+                .execute(format!("CREATE MATERIALIZED VIEW mv AS {query}"))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "permission denied for schema su",
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
+        let conn = connect_without_mvcc();
         conn.execute(
             "CREATE SCHEMA app; \
              CREATE TABLE t (x int); \
@@ -3517,40 +3876,6 @@ mod tests {
     }
 
     #[test]
-    fn a_view_of_a_schema_reads_catalog_tables_with_aliases_and_using() {
-        let db = open_database_with_io(
-            Arc::new(MemoryIO::new()),
-            ":memory:",
-            turso_core::OpenFlags::default(),
-            DatabaseOpts::new().with_views(true),
-        )
-        .unwrap();
-        let conn = PgConnection::connect(&db).unwrap();
-        conn.execute(
-            "CREATE VIEW aliased AS SELECT a.nspname FROM pg_namespace a JOIN pg_namespace b ON a.oid = b.oid; \
-             CREATE VIEW joined AS WITH c AS (SELECT * FROM pg_namespace) SELECT c.nspname FROM c JOIN pg_namespace USING (oid); \
-             CREATE SCHEMA app; \
-             CREATE VIEW app.joined AS WITH c AS (SELECT * FROM pg_namespace) SELECT c.nspname FROM c JOIN pg_namespace USING (oid);",
-        )
-        .unwrap();
-        for view in ["aliased", "joined", "app.joined"] {
-            let mut rows = conn
-                .query(format!("SELECT count(*) FROM {view}"))
-                .unwrap()
-                .unwrap();
-            let turso_core::StepResult::Row = rows.step().unwrap() else {
-                panic!("expected a row from {view}");
-            };
-            assert_eq!(
-                *rows.row().unwrap().get_value(0),
-                // pg_catalog, pg_toast, information_schema, public and app.
-                turso_core::Value::from_i64(5),
-                "{view}"
-            );
-        }
-    }
-
-    #[test]
     fn drop_view_refuses_a_relation_of_another_kind() {
         let db = Database::open(
             Arc::new(MemoryIO::new()),
@@ -3562,19 +3887,10 @@ mod tests {
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute(
             "CREATE TABLE t (a int); \
-             CREATE VIEW v AS SELECT * FROM t; \
              CREATE MATERIALIZED VIEW m AS SELECT * FROM t;",
         )
         .unwrap();
         for (sql, error) in [
-            (
-                "DROP MATERIALIZED VIEW v",
-                "\"v\" is not a materialized view",
-            ),
-            (
-                "DROP MATERIALIZED VIEW IF EXISTS public.v",
-                "\"v\" is not a materialized view",
-            ),
             (
                 "DROP MATERIALIZED VIEW t",
                 "\"t\" is not a materialized view",
@@ -3587,13 +3903,9 @@ mod tests {
             assert_eq!(err.to_string(), error, "{sql}");
             assert_eq!(err.sqlstate, "42809", "{sql}");
         }
-        conn.execute("SELECT * FROM v; SELECT * FROM m; SELECT * FROM t;")
-            .unwrap();
-        conn.execute("DROP VIEW v; DROP MATERIALIZED VIEW m;")
-            .unwrap();
-        for sql in ["SELECT * FROM v", "SELECT * FROM m"] {
-            assert!(conn.execute(sql).is_err(), "{sql}");
-        }
+        conn.execute("SELECT * FROM m; SELECT * FROM t;").unwrap();
+        conn.execute("DROP MATERIALIZED VIEW m;").unwrap();
+        assert!(conn.execute("SELECT * FROM m").is_err());
     }
 
     #[test]

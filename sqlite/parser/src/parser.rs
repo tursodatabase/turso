@@ -5446,6 +5446,7 @@ impl<'a> Parser<'a> {
             min_value,
             max_value,
             cycle,
+            data_type: None,
         })
     }
 
@@ -14029,6 +14030,7 @@ mod tests {
                 min_value,
                 max_value,
                 cycle,
+                data_type,
             }) => {
                 assert!(!if_not_exists);
                 assert_eq!(seq_name.name.to_string(), "foo");
@@ -14037,6 +14039,7 @@ mod tests {
                 assert_eq!(min_value, None);
                 assert_eq!(max_value, None);
                 assert!(!cycle);
+                assert_eq!(data_type, None);
             }
             _ => panic!("expected CreateSequence"),
         }

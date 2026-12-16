@@ -11,8 +11,8 @@ use crate::model::query::select::{
 };
 use crate::model::query::update::{SetValue, Update};
 use crate::model::query::{
-    Create, CreateIndex, Delete, Drop, DropIndex, Insert, InsertColumns, OnConflict, Select,
-    UpdateSetItem,
+    Create, CreateIndex, CreateTrigger, Delete, Drop, DropIndex, Insert, InsertColumns, OnConflict,
+    Select, TriggerEvent, UpdateSetItem,
 };
 use crate::model::table::{
     Column, ColumnType, Index, JoinType, JoinedTable, Name, SimValue, Table, TableContext,
@@ -29,6 +29,31 @@ impl Arbitrary for Create {
     fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, context: &C) -> Self {
         Create {
             table: Table::arbitrary(rng, context),
+        }
+    }
+}
+
+impl Arbitrary for CreateTrigger {
+    fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, context: &C) -> Self {
+        let table = pick(context.tables(), rng);
+        Self::for_table(rng, &table.name)
+    }
+}
+
+impl CreateTrigger {
+    pub fn for_table<R: Rng + ?Sized>(rng: &mut R, table_name: &str) -> Self {
+        let event = *pick(
+            &[
+                TriggerEvent::Insert,
+                TriggerEvent::Update,
+                TriggerEvent::Delete,
+            ],
+            rng,
+        );
+        Self {
+            name: format!("trigger_{:016x}", rng.random::<u64>()),
+            table_name: table_name.to_owned(),
+            event,
         }
     }
 }

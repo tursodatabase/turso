@@ -2,15 +2,14 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    Dialect, DropColumn, DropColumnInTableForeignKey, ForeignKeyColumnCountCheck, NewOwner,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    Dialect, DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
-use crate::security::permission::Object;
 use crate::sync::Arc;
-use crate::translate::{roles, row_security};
+use crate::translate::row_security;
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 
@@ -45,7 +44,10 @@ use crate::{
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
-    util::{normalize_ident, parse_numeric_literal, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX},
+    util::{
+        normalize_ident, parse_negated_numeric_literal, parse_numeric_literal,
+        PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    },
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
@@ -194,7 +196,7 @@ pub(crate) fn eval_constant_default_value(expr: &ast::Expr) -> Result<Value> {
                 (op, inner.as_ref())
             {
                 if !text.starts_with("0x") && !text.starts_with("0X") {
-                    return parse_numeric_literal(&format!("-{text}"));
+                    return parse_negated_numeric_literal(text);
                 }
             }
             let value = eval_constant_default_value(inner)?;
@@ -409,10 +411,7 @@ fn emit_column_constraints_validation(
     let mut resolved_table = table.clone();
     resolved_table.prepare_generated_columns()?;
     resolved_table.bind_expressions(namespace, resolver)?;
-    let new_column_name = column
-        .name
-        .as_deref()
-        .ok_or_else(|| LimboError::ParseError("generated column name is missing".to_string()))?;
+    let new_column_name = column.name.as_str();
     let (new_column_idx, _) = resolved_table.get_column(new_column_name).ok_or_else(|| {
         LimboError::ParseError(format!(
             "new generated column unexpectedly missing from table {}",
@@ -645,26 +644,40 @@ pub fn translate_alter_table(
             // Tables always have at least one column.
             turso_assert_ne!(btree.columns().len(), 0);
 
+            let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
+                LimboError::ParseError(format!("no such column: \"{column_name}\""))
+            })?;
+
+            // PostgreSQL can drop the only column of a table, but it refuses
+            // to drop a column that a foreign key references. That refusal
+            // must come before the refusal below.
+            resolver.with_schema(database_id, |schema| {
+                connection.dialect().checks().check_column_removal(
+                    connection,
+                    schema,
+                    namespace.id,
+                    &btree,
+                    dropped_index,
+                )
+            })?;
+
             if btree.columns().len() == 1 {
                 return Err(LimboError::ParseError(format!(
                     "cannot drop column \"{column_name}\": no other columns exist"
                 )));
             }
 
-            let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
-                LimboError::ParseError(format!("no such column: \"{column_name}\""))
-            })?;
-
             // Column cannot be dropped if:
-            // The column is a PRIMARY KEY or part of one.
-            // The column has a UNIQUE constraint.
-            // The column is indexed.
-            // The column is referenced in an expression index.
-            // The column is named in the WHERE clause of a partial index.
-            // The column is named in a table or column CHECK constraint not associated with the column being dropped.
-            // The column is named in a table-level foreign key constraint.
-            // The column is used in the expression of a generated column.
-            // The column appears in a trigger or view.
+            // - The column is a PRIMARY KEY or part of one.
+            // - The column has a UNIQUE constraint.
+            // - The column is indexed.
+            // - The column is referenced in an expression index.
+            // - The column is named in the WHERE clause of a partial index.
+            // - The column is named in a table or column CHECK constraint not
+            //   associated with the column being dropped.
+            // - The column is named in a table-level foreign key constraint.
+            // - The column is used in the expression of a generated column.
+            // - The column appears in a trigger or view.
 
             if column.primary_key() {
                 return Err(LimboError::ParseError(format!(
@@ -941,6 +954,7 @@ pub fn translate_alter_table(
                     namespace: namespace.id,
                     name: &table_name_norm,
                     table: &btree,
+                    column_index: dropped_index,
                     statement: input,
                 }),
             )?;
@@ -1020,11 +1034,7 @@ pub fn translate_alter_table(
                 )));
             }
 
-            let new_column_name = column.name.clone().ok_or_else(|| {
-                LimboError::ParseError(
-                    "column name is missing in ALTER TABLE ADD COLUMN".to_string(),
-                )
-            })?;
+            let new_column_name = column.name.clone();
             if btree.get_column(&new_column_name).is_some() {
                 return Err(LimboError::ParseError(
                     "duplicate column name: ".to_string() + &new_column_name,
@@ -1077,28 +1087,20 @@ pub fn translate_alter_table(
                 )?;
             }
 
-            // Add foreign key constraints and CHECK constraints to the btree table
+            btree.replace_column_foreign_keys(
+                &new_column_name,
+                &constraints,
+                resolver.catalog.dialect.supports_namespaces(),
+            )?;
+
             for constraint in &constraints {
-                match &constraint.constraint {
-                    ast::ColumnConstraint::ForeignKey { .. } => {
-                        add_column_foreign_key(
-                            &mut btree,
-                            &new_column_name,
-                            constraint,
-                            resolver.catalog.dialect.supports_namespaces(),
-                        )?;
-                    }
-                    ast::ColumnConstraint::Check { expr, source } => {
-                        btree.check_constraints.push(CheckConstraint::new(
-                            constraint.name.as_ref(),
-                            expr,
-                            source.as_deref(),
-                            Some(&new_column_name),
-                        ));
-                    }
-                    _ => {
-                        // Other constraints (PRIMARY KEY, NOT NULL, etc.) are handled elsewhere
-                    }
+                if let ast::ColumnConstraint::Check { expr, source } = &constraint.constraint {
+                    btree.check_constraints.push(CheckConstraint::new(
+                        constraint.name.as_ref(),
+                        expr,
+                        source.as_deref(),
+                        Some(&new_column_name),
+                    ));
                 }
             }
             let new_column = btree
@@ -1432,10 +1434,7 @@ pub fn translate_alter_table(
             };
 
             // Built here so a name an index method cannot use fails before anything is written
-            let old_column_name = btree.columns()[column_index]
-                .name
-                .as_deref()
-                .expect("column being ALTERed should be named");
+            let old_column_name = btree.columns()[column_index].name.as_str();
             let mut renamed_index_methods = Vec::new();
             for index in &table_indexes {
                 let Some(index_method) = &index.index_method else {
@@ -1608,28 +1607,19 @@ pub fn translate_alter_table(
 
             let altered_table = if let Some(replacement_column) = &replacement_column {
                 let mut table = btree.clone();
-                if let (Some(old_name), Some(new_name)) = (
-                    btree.columns()[column_index].name.as_deref(),
-                    replacement_column.name.as_deref(),
-                ) {
-                    table.rename_column_in_keys(old_name, new_name);
-                }
+                table.rename_column_in_keys(
+                    &btree.columns()[column_index].name,
+                    &replacement_column.name,
+                );
                 table.columns_mut()[column_index] = replacement_column.clone();
-                // An inline REFERENCES in the new definition is a new FOREIGN KEY
-                // of the table, so the key checks below see it.
-                for constraint in &definition.constraints {
-                    if matches!(
-                        constraint.constraint,
-                        ast::ColumnConstraint::ForeignKey { .. }
-                    ) {
-                        add_column_foreign_key(
-                            &mut table,
-                            col_name,
-                            constraint,
-                            resolver.catalog.dialect.supports_namespaces(),
-                        )?;
-                    }
-                }
+                // The REFERENCES clauses of the new definition replace those
+                // of the old one, so `is_key_column` below sees the keys that
+                // the stored SQL has.
+                table.replace_column_foreign_keys(
+                    col_name,
+                    &definition.constraints,
+                    resolver.catalog.dialect.supports_namespaces(),
+                )?;
                 let column = &table.columns()[column_index];
                 let ty = column_type(column, table.is_strict, resolver.schema());
                 key_collation(column.text_collation(), &ty, resolver.schema())?;
@@ -1988,6 +1978,9 @@ fn translate_add_constraint(
     let database_id = namespace.database_id;
     let mut automatic_index = None;
     let mut automatic_index_data = None;
+    // The position in `btree.unique_sets` of the set of a new UNIQUE
+    // constraint.
+    let mut new_set_position = None;
     match &constraint.constraint {
         ast::TableConstraint::Unique { .. } => {
             let set = UniqueSet::from_table_constraint(&constraint)?;
@@ -1999,6 +1992,7 @@ fn translate_add_constraint(
                 &set,
                 table_indexes,
             )?;
+            new_set_position = Some(btree.unique_sets.len());
             btree.unique_sets.push(set);
             automatic_index_data = Some((index, automatic.root_reg));
             automatic_index = Some(automatic);
@@ -2019,24 +2013,17 @@ fn translate_add_constraint(
             dialect.checks().check_foreign_key_target(&|| {
                 schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
             })?;
-            // The check of the rows reads the parent table, so the role needs
-            // the REFERENCES privilege on it, as in PostgreSQL.
-            let parent = resolver.with_schema(database_id, |s| {
-                s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-            });
-            if let Some(parent) = parent {
-                roles::check_privilege(
-                    resolver,
-                    connection,
-                    NamespaceRef {
-                        database_id,
-                        id: fk.parent_namespace,
-                    },
-                    parent.name.as_str(),
-                    ast::Privilege::References,
-                    || Object::Table(parent.name.as_str().to_string()),
-                )?;
-            }
+            schema::check_references_privilege(&fk, database_id, resolver, connection)?;
+            // PostgreSQL checks the privilege before the types.
+            resolver.with_schema(database_id, |s| {
+                let Some(parent) = s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+                else {
+                    return Ok(());
+                };
+                dialect
+                    .checks()
+                    .check_foreign_key_column_types(s, &fk, &btree, &parent)
+            })?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row
@@ -2148,6 +2135,7 @@ fn translate_add_constraint(
             table: &btree,
             constraint_name: constraint.name.as_ref().map(|name| name.as_str()),
             automatic_index: automatic_index.as_ref(),
+            unique_set: new_set_position.map(|position| &btree.unique_sets[position]),
             statement: input,
         }),
     )?;
@@ -2296,7 +2284,7 @@ fn column_checks(
                     c.name.as_ref(),
                     expr,
                     source.as_deref(),
-                    column.name.as_deref(),
+                    Some(column.name.as_str()),
                 ))
             } else {
                 None
@@ -2566,49 +2554,6 @@ pub(crate) fn owned_relation(
         .map(|kind| (namespace, kind))
 }
 
-/// Adds the FOREIGN KEY of an inline `REFERENCES` clause on column
-/// `column_name` to `table`. `constraint` must be a
-/// [ast::ColumnConstraint::ForeignKey].
-///
-/// The key comes after the keys of the other columns and before the
-/// `FOREIGN KEY` table constraints, where it is when the schema is read from
-/// the stored SQL again: ADD COLUMN puts the new column before the table
-/// constraints, as SQLite does.
-fn add_column_foreign_key(
-    table: &mut BTreeTable,
-    column_name: &str,
-    constraint: &ast::NamedColumnConstraint,
-    supports_namespaces: bool,
-) -> Result<()> {
-    let decl_order = table
-        .foreign_keys
-        .iter()
-        .filter(|fk| fk.placement == ConstraintPlacement::Column)
-        .map(|fk| fk.decl_order)
-        .max()
-        .map_or(0, |order| order + 1);
-
-    for fk in &mut table.foreign_keys {
-        if fk.decl_order >= decl_order {
-            let mut later = ForeignKey::clone(fk);
-            later.decl_order += 1;
-            *fk = Arc::new(later);
-        }
-    }
-
-    let fk = ForeignKey::from_column_constraint(
-        column_name,
-        constraint,
-        decl_order,
-        supports_namespaces,
-        table.name.rules(),
-        // ALTER TABLE does not check the referenced table and columns.
-        ForeignKeyColumnCountCheck::WhenParsed,
-    )?;
-    table.foreign_keys.push(Arc::new(fk));
-    Ok(())
-}
-
 /// The declaration order of the foreign key that ALTER TABLE ADD CONSTRAINT
 /// adds to `table`. The new key comes after the keys that the table has. The
 /// stored SQL writes it after the other FOREIGN KEY table constraints, so a
@@ -2679,10 +2624,7 @@ fn reject_change_of_indexed_column_order(
     syms: &SymbolTable,
     dialect: &dyn Dialect,
 ) -> Result<()> {
-    let column_name = original_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN target must be named");
+    let column_name = original_table.columns()[column_index].name.as_str();
     let new_column = &rewritten_table.columns()[column_index];
     for index in indexes {
         for (pos, index_column) in index.columns.iter().enumerate() {
@@ -2741,14 +2683,8 @@ fn indexes_affected_by_column_rewrite(
     let mut affected_columns = original_table.columns_affected_by_update([column_index])?;
     affected_columns.union_with(&rewritten_table.columns_affected_by_update([column_index])?)?;
     let affected_names = affected_column_names(original_table, rewritten_table, &affected_columns);
-    let old_column_name = original_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN target must be named");
-    let new_column_name = rewritten_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN replacement must be named");
+    let old_column_name = original_table.columns()[column_index].name.as_str();
+    let new_column_name = rewritten_table.columns()[column_index].name.as_str();
 
     Ok(indexes
         .iter()
@@ -2775,9 +2711,7 @@ fn affected_column_names(
     for table in [original_table, rewritten_table] {
         for (idx, column) in table.columns().iter().enumerate() {
             if affected_columns.get(idx) {
-                if let Some(name) = &column.name {
-                    names.insert(normalize_ident(original_table.name.rules(), name));
-                }
+                names.insert(normalize_ident(original_table.name.rules(), &column.name));
             }
         }
     }
@@ -2849,9 +2783,7 @@ fn rewrite_index_for_column_rewrite(
 
         if column.pos_in_table != EXPR_INDEX_SENTINEL {
             let table_column = &rewritten_table.columns()[column.pos_in_table];
-            if let Some(name) = &table_column.name {
-                column.name = normalize_ident(rewritten_table.name.rules(), name);
-            }
+            column.name = normalize_ident(rewritten_table.name.rules(), &table_column.name);
             column.default.clone_from(&table_column.default);
             column.expr = table_column
                 .generated_expr()
@@ -3683,9 +3615,11 @@ fn trigger_from_table_has_column(
             .get_view(namespace.id, &table_name_norm)
             .is_some_and(|view| {
                 view.columns.iter().any(|column| {
-                    column.name.as_deref().is_some_and(|name| {
-                        crate::schema::ident::same(resolver.schema().ident_rules(), name, col_norm)
-                    })
+                    crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        &column.name,
+                        col_norm,
+                    )
                 })
             })
     })
@@ -5232,11 +5166,7 @@ fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
     let mut names: Vec<String> = table
         .columns()
         .iter()
-        .filter_map(|c| {
-            c.name
-                .as_deref()
-                .map(|name| normalize_ident(table.name.rules(), name))
-        })
+        .map(|c| normalize_ident(table.name.rules(), &c.name))
         .collect();
     if table.has_rowid {
         for rowid_name in ROWID_STRS {

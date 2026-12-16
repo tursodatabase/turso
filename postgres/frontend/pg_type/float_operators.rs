@@ -3,10 +3,10 @@
 //! `real * double precision`.
 
 use super::operator_function::{evaluate, operator_arity, register_functions, Step};
-use crate::error::sqlstate_error;
+use crate::error::{division_by_zero, sqlstate_error};
 use std::sync::Arc;
 use turso_core::{LimboError, Numeric, OpenOptions, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE};
+use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FloatType {
@@ -162,7 +162,7 @@ impl Kind {
 /// (src/include/utils/float.h), and the same for float8.
 macro_rules! float_arithmetic {
     ($float:ty, $pl:ident, $mi:ident, $mul:ident, $div:ident) => {
-        fn $pl(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $pl(val1: $float, val2: $float) -> Result<$float> {
             let result = val1 + val2;
             if result.is_infinite() && !val1.is_infinite() && !val2.is_infinite() {
                 return Err(float_overflow_error());
@@ -170,7 +170,7 @@ macro_rules! float_arithmetic {
             Ok(result)
         }
 
-        fn $mi(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $mi(val1: $float, val2: $float) -> Result<$float> {
             let result = val1 - val2;
             if result.is_infinite() && !val1.is_infinite() && !val2.is_infinite() {
                 return Err(float_overflow_error());
@@ -178,7 +178,7 @@ macro_rules! float_arithmetic {
             Ok(result)
         }
 
-        fn $mul(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $mul(val1: $float, val2: $float) -> Result<$float> {
             let result = val1 * val2;
             if result.is_infinite() && !val1.is_infinite() && !val2.is_infinite() {
                 return Err(float_overflow_error());
@@ -189,9 +189,9 @@ macro_rules! float_arithmetic {
             Ok(result)
         }
 
-        fn $div(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $div(val1: $float, val2: $float) -> Result<$float> {
             if val2 == 0.0 && !val1.is_nan() {
-                return Err(float_zero_divide_error());
+                return Err(division_by_zero());
             }
             let result = val1 / val2;
             if result.is_infinite() && !val1.is_infinite() {
@@ -222,10 +222,6 @@ fn float_underflow_error() -> LimboError {
         "value out of range: underflow",
         None,
     )
-}
-
-fn float_zero_divide_error() -> LimboError {
-    sqlstate_error(SQLSTATE_DIVISION_BY_ZERO, "division by zero", None)
 }
 
 /// FIXME(pg-catalog): The functions are registered in the engine by name only. They are not rows of pg_proc with PostgreSQL's oids, argument types and return types, so `oprcode` of their pg_operator rows is 0 and a direct call such as `float8pl(1, 2)` returns an untyped REAL. pg_proc rows under PostgreSQL's oids replace this.

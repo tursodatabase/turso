@@ -23,9 +23,9 @@ use super::{
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
         resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
-        JoinType as PlanJoinType, JoinedTable, Operation, OuterQueryReference, OutputColumnNames,
-        Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan, TableReferences, WhereTerm,
-        WhereTermOrigin,
+        JoinType as PlanJoinType, JoinedTable, NameSource, Operation, OuterQueryReference,
+        OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
+        TableReferences, WhereTerm, WhereTermOrigin,
     },
     planner::{break_predicate_at_and_boundaries, parse_limit},
     select::{bind_select_plan, bind_select_plan_from_arms},
@@ -1459,9 +1459,7 @@ fn parenthesized_join_output_columns(
             .then_some(source_table.namespace.database_id);
         let source_join_columns = source_table.table.parenthesized_join_columns();
         for (column_index, column) in source_table.columns().iter().enumerate() {
-            let Some(column_name) = column.name.as_deref() else {
-                continue;
-            };
+            let column_name = column.name.as_str();
             let mut join_column = match source_join_columns {
                 // SQLite does not copy rowid entries through a second join group.
                 Some(saved) if saved[column_index].source.is_rowid() => continue,
@@ -1533,10 +1531,7 @@ fn parenthesized_join_output_columns(
         query_output_columns(plan, None, OutputColumnNames::AsWritten, resolver)?;
     assert_eq!(columns.len(), join_columns.len());
     for column_index in 0..columns.len() {
-        let original_name = columns[column_index]
-            .name
-            .clone()
-            .expect("each generated join column has an alias");
+        let original_name = columns[column_index].name.clone();
         let mut column_name = original_name.clone();
         let mut suffix = 0;
         let base_name = original_name
@@ -1544,9 +1539,7 @@ fn parenthesized_join_output_columns(
             .filter(|(_, suffix)| suffix.chars().all(|ch| ch.is_ascii_digit()))
             .map_or(original_name.as_str(), |(base, _)| base);
         while let Some(previous_index) = columns[..column_index].iter().position(|column| {
-            column.name.as_deref().is_some_and(|name| {
-                crate::schema::ident::same(resolver.schema().ident_rules(), name, &column_name)
-            })
+            crate::schema::ident::same(resolver.schema().ident_rules(), &column.name, &column_name)
         }) {
             // SQLite omits every later collision from `*`. It also hides a
             // repeated merged value from bare-name lookup. An unrelated source
@@ -1563,7 +1556,7 @@ fn parenthesized_join_output_columns(
             suffix += 1;
             column_name = format!("{base_name}:{suffix}");
         }
-        columns[column_index].name = Some(column_name);
+        columns[column_index].name = column_name;
     }
     Ok((columns, column_types, join_columns))
 }
@@ -1576,6 +1569,7 @@ fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetC
         written_name: None,
         contains_aggregates: false,
         values_type: None,
+        name_source: NameSource::Expression,
     }
 }
 
@@ -1644,7 +1638,6 @@ fn parse_table(
             maybe_alias,
             args,
             indexed,
-            connection,
         );
     }
 
@@ -1677,6 +1670,23 @@ fn parse_table(
             normalized_qualified_name,
             table_name,
             maybe_alias,
+        );
+    }
+
+    let sequence = resolver.with_schema(database_id, |schema| {
+        schema
+            .get_sequence(namespace.id, table_name.as_str())
+            .cloned()
+    });
+    if let Some(sequence) = sequence {
+        return parse_sequence_table(
+            table_references,
+            resolver,
+            program,
+            &sequence,
+            namespace,
+            table_name,
+            maybe_alias,
             connection,
         );
     }
@@ -1686,6 +1696,106 @@ fn parse_table(
         namespace,
         qualified_name,
         &normalized_qualified_name,
+    )
+}
+
+/// Adds the state of `sequence` to `table_references` as the one-row relation
+/// `(last_value, log_cnt, is_called)` that a sequence is in PostgreSQL.
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn parse_sequence_table(
+    table_references: &mut TableReferences,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    sequence: &crate::schema::Sequence,
+    namespace: NamespaceRef,
+    table_name: &ast::Name,
+    maybe_alias: Option<&As>,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    roles::require_privilege(
+        resolver,
+        namespace,
+        &sequence.name,
+        ast::Privilege::Select,
+        || Object::Sequence(sequence.name.clone()),
+    );
+    let value_reg = program.alloc_register();
+    let is_called_reg = program.alloc_register();
+    crate::translate::sequence::emit_sequence_state_read(
+        program,
+        resolver,
+        namespace,
+        &sequence.name,
+        sequence,
+        value_reg,
+        is_called_reg,
+    )?;
+    let column = |expr: ast::Expr, type_name: &str, alias: &str| {
+        ast::ResultColumn::Expr(
+            Box::new(ast::Expr::Cast {
+                expr: Box::new(expr),
+                type_name: Some(ast::Type {
+                    name: type_name.to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            }),
+            Some(ast::As::As(ast::Name::exact(alias.to_string()))),
+        )
+    };
+    let register = |register| ast::Expr::Register {
+        register,
+        custom_type: None,
+    };
+    let select = ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: vec![
+                    column(register(value_reg), "BIGINT", "last_value"),
+                    column(
+                        ast::Expr::Literal(ast::Literal::Numeric("0".to_string())),
+                        "BIGINT",
+                        "log_cnt",
+                    ),
+                    column(register(is_called_reg), "BOOLEAN", "is_called"),
+                ],
+                from: None,
+                where_clause: None,
+                group_by: None,
+                window_clause: vec![],
+            },
+            compounds: vec![],
+        },
+        order_by: vec![],
+        limit: None,
+    };
+    let view = View {
+        name: sequence.name.clone(),
+        sql: select.to_string(),
+        select_stmt: select.clone(),
+        columns: crate::alloc::vec![],
+        explicit_columns: crate::alloc::vec![],
+    };
+    let view_plan = bind_select_plan(
+        select,
+        resolver,
+        program,
+        table_references.outer_query_refs(),
+        &BindScope::default(),
+        QueryDestination::placeholder_for_subquery(),
+        connection,
+    )?;
+    add_view_table(
+        table_references,
+        resolver,
+        program,
+        &view,
+        view_plan,
+        table_name,
+        maybe_alias,
     )
 }
 
@@ -1813,7 +1923,6 @@ fn add_schema_table(
     maybe_alias: Option<&As>,
     args: &[Box<Expr>],
     indexed: Option<ast::Indexed>,
-    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let alias =
         maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
@@ -1829,14 +1938,13 @@ fn add_schema_table(
         if !args.is_empty() {
             crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
         }
-        roles::check_privilege(
+        roles::require_privilege(
             resolver,
-            connection,
             namespace,
             &table.name.key(),
             ast::Privilege::Select,
             || Object::Table(table.name.key()),
-        )?;
+        );
         match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
                 // The statement reads the overlay, and its cursor reads the
@@ -1947,14 +2055,13 @@ fn parse_view_table(
     maybe_alias: Option<&As>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    roles::check_privilege(
+    roles::require_privilege(
         resolver,
-        connection,
         namespace,
         &view.name,
         ast::Privilege::Select,
         || Object::View(view.name.clone()),
-    )?;
+    );
     // Views are essentially query aliases, so just Expand the view as a subquery.
 
     // A persistent view's unqualified table names resolve within the
@@ -2034,7 +2141,6 @@ fn add_materialized_view_table(
     normalized_qualified_name: String,
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
-    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let database_id = namespace.database_id;
     // Every materialized view carries an explicit storage-version marker,
@@ -2063,14 +2169,13 @@ fn add_materialized_view_table(
         ));
     }
 
-    roles::check_privilege(
+    roles::require_privilege(
         resolver,
-        connection,
         namespace,
         view_guard.name(),
         ast::Privilege::Select,
         || Object::View(view_guard.name().to_string()),
-    )?;
+    );
 
     // This is a materialized view with storage - treat it as a regular BTree table
     // Create a BTreeTable from the view's metadata
@@ -2283,18 +2388,13 @@ fn plan_join_constraint(
             let mut found_match = false;
             for left_table in visible_left_tables {
                 for left_col in left_table.columns().iter().filter(|col| !col.hidden()) {
-                    if left_col
-                        .name
-                        .as_deref()
-                        .zip(right_col.name.as_deref())
-                        .is_some_and(|(l, r)| {
-                            crate::schema::ident::same(resolver.schema().ident_rules(), l, r)
-                        })
-                    {
+                    if crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        &left_col.name,
+                        &right_col.name,
+                    ) {
                         // SQLite keeps the right column's spelling in the generated USING list.
-                        distinct_names.push(ast::Name::exact(
-                            right_col.name.clone().expect("column name is None"),
-                        ));
+                        distinct_names.push(ast::Name::exact(right_col.name.clone()));
                         found_match = true;
                         break;
                     }
@@ -2338,13 +2438,11 @@ fn plan_join_constraint(
                     // This order decides which error an invalid USING clause reports.
                     let Some((right_col_idx, right_col)) =
                         right_table.columns().iter().enumerate().find(|(_, col)| {
-                            col.name.as_deref().is_some_and(|name| {
-                                crate::schema::ident::same(
-                                    resolver.schema().ident_rules(),
-                                    name,
-                                    &name_normalized,
-                                )
-                            })
+                            crate::schema::ident::same(
+                                resolver.schema().ident_rules(),
+                                &col.name,
+                                &name_normalized,
+                            )
                         })
                     else {
                         crate::bail_parse_error!(
@@ -2444,13 +2542,11 @@ fn find_left_using_column(
             // NATURAL ignores hidden columns. An explicit USING clause can name one.
             table.columns().iter().position(|column| {
                 (!ignore_hidden_columns || !column.hidden())
-                    && column.name.as_deref().is_some_and(|name| {
-                        crate::schema::ident::same(
-                            crate::translate::plan::rules_of_tables(tables),
-                            name,
-                            column_name,
-                        )
-                    })
+                    && crate::schema::ident::same(
+                        crate::translate::plan::rules_of_tables(tables),
+                        &column.name,
+                        column_name,
+                    )
             })
         },
     )?;
@@ -2498,8 +2594,17 @@ fn expand_result_columns(
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
 ) -> Result<Vec<ResultColumn>> {
+    // A list without a star does not change.
+    if !columns
+        .iter()
+        .any(|column| matches!(column, ResultColumn::Star | ResultColumn::TableStar(_)))
+    {
+        return Ok(columns);
+    }
     let long_names = connection.get_full_column_names() && !connection.get_short_column_names();
-    let mut expanded = Vec::with_capacity(columns.len());
+    // A star reserves the room for all of its columns, so an initial room for
+    // the list would grow again at once.
+    let mut expanded = Vec::new();
     for column in columns {
         match column {
             ResultColumn::Star => {
@@ -2559,24 +2664,23 @@ pub(super) fn expand_star(
                 .flat_map(|ji| ji.using.iter().map(|u| u.as_str()))
                 .collect();
             for (_, col) in table.columns_for_star() {
-                if let Some(col_name) = &col.name {
-                    let in_using = using_cols.iter().any(|u| {
-                        crate::schema::ident::same(resolver.schema().ident_rules(), u, col_name)
-                    });
-                    let matching_columns = tables
-                        .iter()
-                        .filter(|other| {
-                            other.identifier == table.identifier
-                                && other.table.get_column_by_name(col_name).is_some()
-                        })
-                        .count();
-                    if !in_using && matching_columns > 1 {
-                        crate::bail_parse_error!(
-                            "ambiguous column name: {}.{}",
-                            table.identifier,
-                            col_name
-                        );
-                    }
+                let col_name = &col.name;
+                let in_using = using_cols.iter().any(|u| {
+                    crate::schema::ident::same(resolver.schema().ident_rules(), u, col_name)
+                });
+                let matching_columns = tables
+                    .iter()
+                    .filter(|other| {
+                        other.identifier == table.identifier
+                            && other.table.get_column_by_name(col_name).is_some()
+                    })
+                    .count();
+                if !in_using && matching_columns > 1 {
+                    crate::bail_parse_error!(
+                        "ambiguous column name: {}.{}",
+                        table.identifier,
+                        col_name
+                    );
                 }
             }
         }
@@ -2587,10 +2691,7 @@ pub(super) fn expand_star(
             }
         }
         for (mut column_index, column) in table.columns_for_star() {
-            let Some(column_name) = column.name.as_deref() else {
-                // Star expansion needs a name for its output and for later USING lookups.
-                continue;
-            };
+            let column_name = column.name.as_str();
             if table
                 .join_info
                 .as_ref()
@@ -2676,8 +2777,7 @@ pub(crate) fn append_table_star(
             .columns()
             .iter()
             .find(|column| !column.hidden())
-            .and_then(|column| column.name.as_deref())
-            .unwrap_or("?");
+            .map_or("?", |column| column.name.as_str());
         crate::bail_parse_error!("ambiguous column name: {}.{}", table_name, column_name);
     }
 
@@ -2686,7 +2786,7 @@ pub(crate) fn append_table_star(
     if let Some(column_name) = first_direct_match.and_then(|(table_index, table)| {
         table
             .columns_for_star()
-            .filter_map(|(_, column)| column.name.as_deref())
+            .map(|(_, column)| column.name.as_str())
             .find(|column_name| {
                 parenthesized_star_source_match(tables, table_index, column_name)
                     == StarSourceMatch::Ambiguous
@@ -2730,10 +2830,7 @@ pub(crate) fn append_table_star(
     let mut used_columns = Vec::with_capacity(matching_columns.len());
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
-        // SQLite cannot add a nameless column to a qualified star result.
-        let Some(column_name) = table.columns()[column_index].name.as_deref() else {
-            continue;
-        };
+        let column_name = table.columns()[column_index].name.as_str();
         if tables.len() == 1 && table.table.parenthesized_join_columns().is_some() {
             // SQLite emits a bare generated name in this case. Rebinding that
             // name can find several sources, or none after a numeric suffix.
@@ -2877,13 +2974,10 @@ fn star_result_column(
     let column = &table.columns()[column_index];
     // SQLite gives star outputs explicit names. This bypasses the normal
     // short-name and full-name rules for expression results.
-    let alias = column.name.as_ref().map(|column_name| {
-        let alias = if long_names {
-            format!("{}.{}", table.identifier, column_name)
-        } else {
-            column_name.clone()
-        };
-        ast::As::As(ast::Name::exact(alias))
-    });
-    ResultColumn::Expr(Box::new(expr), alias)
+    let alias = if long_names {
+        format!("{}.{}", table.identifier, column.name)
+    } else {
+        column.name.clone()
+    };
+    ResultColumn::Expr(Box::new(expr), Some(ast::As::As(ast::Name::exact(alias))))
 }

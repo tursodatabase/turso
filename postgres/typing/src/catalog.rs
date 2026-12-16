@@ -1,7 +1,9 @@
+use crate::resolve;
 use turso_ast as ast;
 
-/// The system catalog rows the typer reads.
-pub trait Catalog {
+/// The system catalog rows the typer reads. The rows of pg_type, pg_cast and
+/// pg_proc are the resolver's.
+pub trait Catalog: resolve::Catalog {
     /// The oid of the type that the written type name `name` stands for.
     fn type_oid(&self, name: &str) -> Option<u32>;
 

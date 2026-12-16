@@ -137,8 +137,8 @@ use crate::translate::{
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
-        QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences, WhereTerm,
-        WhereTermOrigin,
+        NameSource, QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences,
+        WhereTerm, WhereTermOrigin,
     },
 };
 use crate::util::exprs_are_equivalent;
@@ -602,10 +602,11 @@ fn try_rewrite_single_value_aggregate(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
     let column_count = group_columns.len();
-    inner_plan.group_by = Some(GroupBy {
+    inner_plan.group_by = Some(Box::new(GroupBy {
         exprs: group_columns,
         sort_order: vec![SortOrder::Asc; column_count],
         nulls_order: vec![None; column_count],
@@ -613,7 +614,7 @@ fn try_rewrite_single_value_aggregate(
         having: None,
         columns_read_by_group_subqueries: Vec::new(),
         synthesized: true,
-    });
+    }));
 
     let mut grouped_table = JoinedTable::new_subquery(
         format!("scalar_subquery_{subquery_id}"),
@@ -790,18 +791,18 @@ fn rewrite_aggregate_as_join_then_group(
         table: inner_table_id,
     }));
     for aggregate in &mut inner_plan.aggregates {
-        aggregate.filter_expr = Some(match aggregate.filter_expr.take() {
+        aggregate.filter_expr = Some(Box::new(match aggregate.filter_expr.take() {
             Some(filter) => Expr::Binary(
                 Box::new(inner_row_exists.clone()),
                 ast::Operator::And,
-                Box::new(filter),
+                filter,
             ),
             None => inner_row_exists.clone(),
-        });
+        }));
     }
     plan.aggregates.extend(inner_plan.aggregates);
     plan.where_clause.remove(where_index);
-    plan.group_by = Some(GroupBy {
+    plan.group_by = Some(Box::new(GroupBy {
         exprs: vec![Expr::RowId {
             database: None,
             table: outer_table_id,
@@ -812,7 +813,7 @@ fn rewrite_aggregate_as_join_then_group(
         having: Some(vec![having]),
         columns_read_by_group_subqueries: Vec::new(),
         synthesized: true,
-    });
+    }));
     plan.non_from_clause_subqueries.remove(subquery_index);
     Ok(Some(AggregateRewrite::Joined))
 }

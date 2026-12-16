@@ -4,7 +4,7 @@ use crate::catalog::{pg_type_name, pg_type_oid};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::{engine_type_oid, operand_type_name};
-use crate::procs::{is_resolved, PROCS, UNIMPLEMENTED_SOURCES};
+use crate::procs::{is_resolved, proc_with_oid, UNIMPLEMENTED_SOURCES};
 use crate::resolve::{resolve_function, ArgCoercion, ArgType, PgCatalog, Resolution, ResolveError};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, FunctionChoice, OperandType};
@@ -34,7 +34,11 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
             None => return Err(no_function()),
         }
     }
-    let call = match resolve_function(&PgCatalog, name, &argument_types) {
+    let call = match resolve_function(
+        &PgCatalog,
+        crate::resolve::FunctionName::built_in(name),
+        &argument_types,
+    ) {
         Resolution::Resolved(call) => call,
         Resolution::Unsupported(reason) => {
             return Err(not_supported(format!(
@@ -43,9 +47,10 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
         }
         Resolution::Error(error) => return Err(resolve_error(&error)),
     };
-    let row = PROCS
-        .iter()
-        .find(|row| row.oid == call.oid)
+    if call.variadic.is_some() {
+        return Err(not_supported(format!("{name}() with a variadic parameter")));
+    }
+    let row = proc_with_oid(call.oid)
         .expect("PROCS has every row that pg_proc has of a resolved function");
     if UNIMPLEMENTED_SOURCES.contains(&row.source) {
         return Err(not_supported(format!(
@@ -76,9 +81,15 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
 /// subquery or a column of a table that is not STRICT, fails here, and an
 /// engine type is read as the PostgreSQL type it most often stands for. Typing
 /// every value removes both.
-fn argument_type(name: &str, index: usize, argument: &OperandType) -> Result<Option<ArgType>> {
+pub(crate) fn argument_type(
+    name: &str,
+    index: usize,
+    argument: &OperandType,
+) -> Result<Option<ArgType>> {
     let (oid, array_dimensions) = match argument {
-        OperandType::StringLiteral(_) | OperandType::Untyped => return Ok(Some(ArgType::Unknown)),
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Null => {
+            return Ok(Some(ArgType::Unknown))
+        }
         OperandType::Registered(ty) => match pg_type_oid(&ty.name) {
             Some(oid) => (oid, ty.array_dimensions),
             None => return Ok(None),
@@ -120,7 +131,7 @@ fn cast_type(oid: i64) -> Option<ast::Type> {
     })
 }
 
-fn resolve_error(error: &ResolveError) -> LimboError {
+pub(crate) fn resolve_error(error: &ResolveError) -> LimboError {
     match error.hint() {
         Some(hint) => sqlstate_error_with_hint(error.sqlstate(), error.message(), hint),
         None => sqlstate_error(error.sqlstate(), error.message(), None),

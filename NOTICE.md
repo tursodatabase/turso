@@ -55,6 +55,11 @@ This project depends on libm, distributed by the rust-lang project:
 * License: licenses/extensions/libm-mit-license.md (MIT License)
 * Homepage: https://github.com/rust-lang/libm
 
+This project depends on memchr, distributed by Andrew Gallant:
+
+* License: licenses/core/memchr-mit-license.md (MIT License)
+* Homepage: https://github.com/BurntSushi/memchr
+
 This project includes a vendored copy of crossbeam-skiplist (in `core/skiplist`), distributed by the Crossbeam project developers:
 
 * License: licenses/core/crossbeam-skiplist-apache-license.md (Apache License v2.0)
@@ -138,6 +143,13 @@ generates from the catalog data files of the PostgreSQL source tree.
 postgres/catalog/upstream/initdb.bki has the rows of the system catalogs of a
 cluster that PostgreSQL's initdb made. postgres/catalog/src/generated.rs is
 generated from those two files:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org/
+
+postgres/tz/upstream/tzdata.zi is copied from the src/timezone/data directory
+of the PostgreSQL source tree. It is the time zone database of the IANA, which
+is in the public domain. postgres/tz/zones.bin is built from it:
 
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org/

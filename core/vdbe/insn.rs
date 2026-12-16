@@ -1314,6 +1314,19 @@ pub enum Insn {
         denial: Box<crate::security::permission::PermissionDenied>,
     },
 
+    /// Fail the statement if the role that runs it does not have every
+    /// privilege that the statement needs on a relation. The statement runs
+    /// this each time it starts, after its transactions start.
+    CheckPermissions {
+        relation: Box<crate::security::permission::RelationPermissions>,
+    },
+
+    /// Fail the statement with [crate::LimboError::NotSupported], because
+    /// it needs what Turso cannot do as its dialect requires.
+    NotSupported {
+        message: String,
+    },
+
     /// Start a transaction.
     Transaction {
         db: usize,                // p1
@@ -1974,6 +1987,9 @@ pub enum Insn {
         db: usize,
         path_kind_reg: usize,
         saved_outer_reg: usize,
+        /// The inner tx only reads: it also begins on a read-only
+        /// connection, and the matching commit rolls it back.
+        read_only: bool,
     },
     /// Commit the autonomous inner transaction started by a matching
     /// `SequenceBeginInnerTx`. Multi-step: drives the inner's
@@ -1997,6 +2013,7 @@ pub enum Insn {
         path_kind_reg: usize,
         saved_outer_reg: usize,
         status_reg: usize,
+        read_only: bool,
     },
     /// Compute the next value of a sequence from the just-read watermark row.
     /// Pure synchronous arithmetic — no I/O. The caller (translator) emits
@@ -2656,6 +2673,8 @@ impl InsnVariants {
             InsnVariants::Halt => execute::op_halt,
             InsnVariants::HaltIfNull => execute::op_halt_if_null,
             InsnVariants::RowSecurityViolation => execute::op_row_security_violation,
+            InsnVariants::CheckPermissions => execute::op_check_permissions,
+            InsnVariants::NotSupported => execute::op_not_supported,
             InsnVariants::Transaction => execute::op_transaction,
             InsnVariants::AutoCommit => execute::op_auto_commit,
             InsnVariants::Savepoint => execute::op_savepoint,
