@@ -781,7 +781,7 @@ fn choose_sql_functions(
     resolver: &Resolver<'_>,
 ) -> Result<usize> {
     let mut added = 0usize;
-    for_each_child_mut(expr, &mut |child| {
+    for_each_child_mut(expr, &mut |child| -> Result<()> {
         added = added.saturating_add(choose_sql_functions(binding, child, scope, resolver)?);
         Ok(())
     })?;

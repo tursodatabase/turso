@@ -3226,3 +3226,173 @@ pub enum FrameExclude {
     /// `TIES`
     Ties,
 }
+
+/// Calls `visit` on each direct sub-expression of `expr`. The caller
+/// visits subqueries separately because they have their own scope.
+pub fn for_each_child_mut<E>(
+    expr: &mut Expr,
+    visit: &mut dyn FnMut(&mut Expr) -> Result<(), E>,
+) -> Result<(), E> {
+    fn over_clause<E>(
+        over: &mut Over,
+        visit: &mut dyn FnMut(&mut Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Over::Window(window) = over else {
+            return Ok(());
+        };
+        for part_expr in window.partition_by.iter_mut() {
+            visit(part_expr)?;
+        }
+        for sort_col in window.order_by.iter_mut() {
+            visit(&mut sort_col.expr)?;
+        }
+        if let Some(frame_clause) = &mut window.frame_clause {
+            frame_bound(&mut frame_clause.start, visit)?;
+            if let Some(end_bound) = &mut frame_clause.end {
+                frame_bound(end_bound, visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn frame_bound<E>(
+        bound: &mut FrameBound,
+        visit: &mut dyn FnMut(&mut Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match bound {
+            FrameBound::Following(expr) | FrameBound::Preceding(expr) => visit(expr),
+            FrameBound::CurrentRow
+            | FrameBound::UnboundedFollowing
+            | FrameBound::UnboundedPreceding => Ok(()),
+        }
+    }
+
+    match expr {
+        Expr::Resolved { expr, .. } => visit(expr)?,
+        Expr::SubqueryResult { lhs, .. } => {
+            if let Some(lhs) = lhs {
+                visit(lhs)?;
+            }
+        }
+        Expr::Between {
+            lhs, start, end, ..
+        } => {
+            visit(lhs)?;
+            visit(start)?;
+            visit(end)?;
+        }
+        Expr::Binary(lhs, _, rhs) => {
+            visit(lhs)?;
+            visit(rhs)?;
+        }
+        Expr::Case {
+            base,
+            when_then_pairs,
+            else_expr,
+        } => {
+            if let Some(base_expr) = base {
+                visit(base_expr)?;
+            }
+            for (when_expr, then_expr) in when_then_pairs.iter_mut() {
+                visit(when_expr)?;
+                visit(then_expr)?;
+            }
+            if let Some(else_expr) = else_expr {
+                visit(else_expr)?;
+            }
+        }
+        Expr::Cast { expr, .. } | Expr::Collate(expr, _) => visit(expr)?,
+        Expr::Exists(_) | Expr::Subquery(_) => {}
+        Expr::FunctionCall {
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+            for sort_col in order_by.iter_mut() {
+                visit(&mut sort_col.expr)?;
+            }
+            for sort_col in within_group.iter_mut() {
+                visit(&mut sort_col.expr)?;
+            }
+            if let Some(filter_clause) = &mut filter_over.filter_clause {
+                visit(filter_clause)?;
+            }
+            if let Some(over) = &mut filter_over.over_clause {
+                over_clause(over, visit)?;
+            }
+        }
+        Expr::TypedCall { args, .. } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+        }
+        Expr::FunctionCallStar { filter_over, .. } => {
+            if let Some(filter_clause) = &mut filter_over.filter_clause {
+                visit(filter_clause)?;
+            }
+            if let Some(over) = &mut filter_over.over_clause {
+                over_clause(over, visit)?;
+            }
+        }
+        Expr::MergedColumn(columns) => {
+            for column in columns.iter_mut() {
+                visit(column)?;
+            }
+        }
+        Expr::InList { lhs, rhs, .. } => {
+            visit(lhs)?;
+            for expr in rhs.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        Expr::InSelect { lhs, .. } => visit(lhs)?,
+        Expr::InTable { lhs, args, .. } => {
+            visit(lhs)?;
+            for expr in args.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        Expr::IsNull(expr) | Expr::NotNull(expr) | Expr::Unary(_, expr) => visit(expr)?,
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            visit(lhs)?;
+            visit(rhs)?;
+            if let Some(esc_expr) = escape {
+                visit(esc_expr)?;
+            }
+        }
+        Expr::Parenthesized(exprs) => {
+            for expr in exprs.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        Expr::Raise(_, expr) => {
+            if let Some(raise_expr) = expr {
+                visit(raise_expr)?;
+            }
+        }
+        Expr::FieldAccess { base, .. } => visit(base)?,
+        Expr::Array { .. } | Expr::Subscript { .. } => {
+            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        }
+        Expr::Id(_)
+        | Expr::Column { .. }
+        | Expr::RowId { .. }
+        | Expr::Literal(_)
+        | Expr::TypedConst { .. }
+        | Expr::DoublyQualified(..)
+        | Expr::Name(_)
+        | Expr::Qualified(..)
+        | Expr::Parameter(_)
+        | Expr::Register { .. }
+        | Expr::AggregateOfEnclosingQuery { .. }
+        | Expr::Default => {}
+    }
+    Ok(())
+}
