@@ -138,3 +138,24 @@ test foreign-key-with-the-default-name-of-a-key-fails {
 }
 @sqlstate 42710
 expect error {constraint "swf_f_pkey" for relation "swf_f" already exists}
+
+# PostgreSQL cuts a default name to 63 bytes. It cuts the longer of the
+# table name and the column name first, and keeps the label and the number.
+test default-check-name-is-cut-to-the-length-of-an-identifier {
+    CREATE TABLE swl_a_table_with_a_long_name_for_default_names (
+        a_column_with_a_long_name_for_default_names int
+            CHECK (a_column_with_a_long_name_for_default_names > 0),
+        b int,
+        CHECK (a_column_with_a_long_name_for_default_names < 9),
+        CHECK (a_column_with_a_long_name_for_default_names < b)
+    );
+    SELECT conname, length(conname) FROM pg_constraint
+    WHERE conrelid = 'swl_a_table_with_a_long_name_for_default_names'::regclass
+        AND contype = 'c'
+    ORDER BY conname;
+}
+expect {
+    swl_a_table_with_a_long_name_a_column_with_a_long_name_f_check1|63
+    swl_a_table_with_a_long_name_a_column_with_a_long_name_fo_check|63
+    swl_a_table_with_a_long_name_for_default_names_check|52
+}
