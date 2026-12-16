@@ -342,6 +342,21 @@ int64_t turso_connection_last_insert_rowid(const turso_connection_t *self);
  */
 void turso_connection_interrupt(const turso_connection_t *self);
 
+/** Progress callback. Return non-zero to interrupt the running statement. Must not use the connection that invoked it. */
+typedef int32_t (*turso_progress_function_t)(uintptr_t context);
+
+/** Set or replace the progress handler of the connection, invoked about every `n` VM steps
+ * A NULL callback or n == 0 removes the handler
+ * If the result is TURSO_OK, turso owns the context and calls context_destructor (can be null) once it no longer needs it
+ */
+turso_status_code_t turso_connection_set_progress_handler(
+    const turso_connection_t *self,
+    uint64_t n,
+    uintptr_t context,
+    turso_progress_function_t callback,
+    turso_context_destructor_t context_destructor,
+    const char **error_opt_out);
+
 
 /** Register or replace a per-connection managed scalar function. */
 turso_status_code_t turso_connection_register_scalar_function(

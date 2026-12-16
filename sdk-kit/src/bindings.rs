@@ -454,6 +454,20 @@ unsafe extern "C" {
     #[doc = " Interrupt the statement running on the connection; its turso_statement_step/execute call then returns TURSO_INTERRUPT\n Does nothing if no statement is running\n Safe to call from another thread while a statement is running"]
     pub fn turso_connection_interrupt(self_: *const turso_connection_t);
 }
+#[doc = " Progress callback. Return non-zero to interrupt the running statement. Must not use the connection that invoked it."]
+pub type turso_progress_function_t =
+    ::std::option::Option<unsafe extern "C" fn(context: usize) -> i32>;
+unsafe extern "C" {
+    #[doc = " Set or replace the progress handler of the connection, invoked about every `n` VM steps\n A NULL callback or n == 0 removes the handler\n If the result is TURSO_OK, turso owns the context and calls context_destructor (can be null) once it no longer needs it"]
+    pub fn turso_connection_set_progress_handler(
+        self_: *const turso_connection_t,
+        n: u64,
+        context: usize,
+        callback: turso_progress_function_t,
+        context_destructor: turso_context_destructor_t,
+        error_opt_out: *mut *const ::std::os::raw::c_char,
+    ) -> turso_status_code_t;
+}
 unsafe extern "C" {
     #[doc = " Register or replace a per-connection managed scalar function."]
     pub fn turso_connection_register_scalar_function(

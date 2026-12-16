@@ -134,6 +134,52 @@ pub extern "C" fn turso_connection_interrupt(connection: *const c::turso_connect
     }
 }
 
+struct CallbackContext {
+    value: usize,
+    destructor: c::turso_context_destructor_t,
+}
+
+impl Drop for CallbackContext {
+    fn drop(&mut self) {
+        if let Some(destructor) = self.destructor {
+            unsafe { destructor(self.value) };
+        }
+    }
+}
+
+#[no_mangle]
+#[signature(c)]
+pub extern "C" fn turso_connection_set_progress_handler(
+    connection: *const c::turso_connection_t,
+    n: u64,
+    context: usize,
+    callback: c::turso_progress_function_t,
+    context_destructor: c::turso_context_destructor_t,
+    error_opt_out: *mut *const std::ffi::c_char,
+) -> c::turso_status_code_t {
+    let connection = match unsafe { TursoConnection::ref_from_capi(connection) } {
+        Ok(connection) => connection,
+        Err(err) => return unsafe { err.to_capi(error_opt_out) },
+    };
+    let context = CallbackContext {
+        value: context,
+        destructor: context_destructor,
+    };
+    match callback {
+        Some(callback) => connection.set_progress_handler(
+            n,
+            Some(Box::new(move || {
+                // Capture the whole struct. Using only `context.value` would copy the field
+                // and run the destructor when this function returns.
+                let context = &context;
+                unsafe { callback(context.value) != 0 }
+            })),
+        ),
+        None => connection.set_progress_handler(0, None),
+    }
+    c::turso_status_code_t::TURSO_OK
+}
+
 #[no_mangle]
 #[signature(c)]
 pub extern "C" fn turso_connection_get_autocommit(
@@ -1803,6 +1849,79 @@ mod tests {
 
             assert_eq!(status, turso_status_code_t::TURSO_INTERRUPT);
             assert_eq!(db.execute(c"SELECT 1"), turso_status_code_t::TURSO_DONE);
+        }
+    }
+
+    #[derive(Default)]
+    struct ProgressState {
+        calls: std::sync::atomic::AtomicUsize,
+        destroyed: std::sync::atomic::AtomicUsize,
+    }
+
+    unsafe extern "C" fn interrupt_on_third_call(context: usize) -> i32 {
+        let state = &*(context as *const ProgressState);
+        (state
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 2) as i32
+    }
+
+    unsafe extern "C" fn count_destroyed(context: usize) {
+        let state = &*(context as *const ProgressState);
+        state
+            .destroyed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    unsafe fn set_progress_handler(
+        db: &MemoryConnection,
+        n: u64,
+        state: &ProgressState,
+        callback: c::turso_progress_function_t,
+    ) {
+        assert_eq!(
+            c::turso_connection_set_progress_handler(
+                db.connection,
+                n,
+                state as *const ProgressState as usize,
+                callback,
+                Some(count_destroyed),
+                std::ptr::null_mut(),
+            ),
+            turso_status_code_t::TURSO_OK
+        );
+    }
+
+    #[test]
+    fn progress_handler_interrupts_the_statement() {
+        unsafe {
+            let state = ProgressState::default();
+            let db = MemoryConnection::open();
+            set_progress_handler(&db, 100, &state, Some(interrupt_on_third_call));
+
+            assert_eq!(db.execute(LONG_QUERY), turso_status_code_t::TURSO_INTERRUPT);
+            assert_eq!(state.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        }
+    }
+
+    #[test]
+    fn progress_handler_context_is_destroyed_once() {
+        unsafe {
+            let destroyed =
+                |state: &ProgressState| state.destroyed.load(std::sync::atomic::Ordering::SeqCst);
+            let states: [ProgressState; 4] = Default::default();
+            let db = MemoryConnection::open();
+
+            set_progress_handler(&db, 100, &states[0], Some(interrupt_on_third_call));
+            assert_eq!(destroyed(&states[0]), 0);
+            set_progress_handler(&db, 0, &states[1], Some(interrupt_on_third_call));
+            assert_eq!((destroyed(&states[0]), destroyed(&states[1])), (1, 1));
+            set_progress_handler(&db, 100, &states[2], None);
+            assert_eq!(destroyed(&states[2]), 1);
+            set_progress_handler(&db, 100, &states[3], Some(interrupt_on_third_call));
+            drop(db);
+
+            assert!(states.iter().all(|state| destroyed(state) == 1));
         }
     }
 }

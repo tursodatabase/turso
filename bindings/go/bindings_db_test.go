@@ -458,3 +458,23 @@ func TestConnectionInterrupt(t *testing.T) {
 		}
 	}
 }
+
+func TestProgressHandler(t *testing.T) {
+	db, cleanup := openInMemory(t)
+	defer cleanup()
+
+	calls := 0
+	require.NoError(t, turso_connection_set_progress_handler(db.conn, 100, func() bool {
+		calls++
+		return calls == 3
+	}))
+	context := lastProgressContext.Load()
+	require.ErrorIs(t, execError(t, db.conn, longQuery), ErrTursoInterrupt)
+	require.Equal(t, 3, calls)
+
+	require.NoError(t, turso_connection_set_progress_handler(db.conn, 0, nil))
+	_, registered := progressHandlers.Load(context)
+	require.False(t, registered)
+	prepExec(t, db.conn, "CREATE TABLE t(x)")
+	require.Equal(t, 3, calls)
+}
