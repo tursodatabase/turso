@@ -356,18 +356,13 @@ pub(super) fn bind_update(
                 &returning.subqueries,
             )?)?;
         }
-        let written: Vec<usize> = bound
-            .set_clauses
-            .iter()
-            .map(|set| set.column_index)
-            .collect();
         roles::require_write_privileges(
             resolver,
             namespace,
             &table.legacy_name_ref(),
             table.columns(),
             ast::Privilege::Update,
-            &written,
+            || bound.set_clauses.iter().map(|set| set.column_index).collect(),
             &reads,
         );
         bound.row_checks =

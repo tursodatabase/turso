@@ -290,7 +290,7 @@ pub(super) fn bind_insert_statement(
         &lowercase_name,
         table.columns(),
         ast::Privilege::Insert,
-        &inserted_columns(&table, &columns, &default_columns, &body),
+        || inserted_columns(&table, &columns, &default_columns, &body),
         &roles::ColumnsRead::default(),
     );
     let allow_dbpage_write = if let Some(virtual_table) = table.virtual_table() {
@@ -2316,7 +2316,7 @@ fn require_upsert_privileges(
             &target.table.legacy_name_ref(),
             target.table.columns(),
             ast::Privilege::Update,
-            &updated,
+            || updated,
             &roles::ColumnsRead::default(),
         );
     }

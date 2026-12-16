@@ -471,7 +471,9 @@ pub(super) fn require_privilege(
 /// DELETE gives no column a value and has no privilege on columns, so
 /// `written` is empty for it. A [ROWID_SENTINEL] in `written` is the rowid of
 /// a table that has no column for it. No column covers that value, so the
-/// statement needs the privilege on the table.
+/// statement needs the privilege on the table. `written` runs only when the
+/// statement records privileges: a statement compiled for a superuser does
+/// not.
 ///
 /// The statement needs SELECT too when it reads the table's columns: on the
 /// table, or on each column of `read`.
@@ -481,7 +483,7 @@ pub(super) fn require_write_privileges(
     name: &str,
     columns: &[Column],
     privilege: ast::Privilege,
-    written: &[usize],
+    written: impl FnOnce() -> Vec<usize>,
     read: &ColumnsRead,
 ) {
     let Some(target) = require_privilege_on_target(resolver, namespace, name, privilege) else {
@@ -493,8 +495,8 @@ pub(super) fn require_write_privileges(
         _ => None,
     };
     if let Some(column_use) = column_use {
-        for column in written {
-            let name = match *column {
+        for column in written() {
+            let name = match column {
                 ROWID_SENTINEL => None,
                 column => Some(columns[column].name.as_str()),
             };
