@@ -8019,8 +8019,7 @@ pub fn create_table(
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
 ) -> Result<BTreeTable> {
-    let table_name = normalize_ident(rules, tbl_name);
-    trace!("Creating table {}", table_name);
+    trace!("Creating table {}", tbl_name);
     let has_rowid;
     let mut has_autoincrement = false;
     let mut primary_key_columns = vec![];

@@ -4972,14 +4972,11 @@ impl DropColumnCheck<'_> {
             if let Some(db_name) = &qualified_name.namespace {
                 let database =
                     normalize_ident(self.resolver.schema().ident_rules(), db_name.as_str());
-                let table = normalize_ident(
-                    self.resolver.schema().ident_rules(),
-                    qualified_name.name.as_str(),
-                );
+                // Without an alias, the qualifier is the name of the table.
                 visible.extend(
                     columns
                         .iter()
-                        .map(|column| format!("{database}.{table}.{column}")),
+                        .map(|column| format!("{database}.{qualifier}.{column}")),
                 );
             }
         }

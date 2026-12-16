@@ -11502,9 +11502,6 @@ pub fn op_function(
                         .dialect()
                         .parse_internal_column_definition(column_def)?;
 
-                    let _rename_to =
-                        normalize_ident(connection.ident_rules(), column_def.col_name.as_str());
-
                     let new_sql = 'sql: {
                         let Value::Text(sql) = sql else {
                             break 'sql None;
