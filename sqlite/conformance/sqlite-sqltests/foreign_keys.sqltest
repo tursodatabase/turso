@@ -7782,3 +7782,18 @@ expect {
     1,NULL
     NULL,NULL
 }
+
+# ci stores '1' as text, so a seek for the parent key 1 would miss it.
+@cross-check-integrity
+test fk-delete-parent-with-text-child-in-index-on-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x INTEGER PRIMARY KEY);
+    CREATE TABLE c(b REFERENCES p(x));
+    CREATE INDEX ci ON c(b);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
