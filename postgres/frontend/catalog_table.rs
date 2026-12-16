@@ -205,7 +205,11 @@ impl Catalog {
             "{} has a type for each column",
             C::NAME
         );
-        let readers = table.columns().iter().map(BuiltinReader::of).collect();
+        let readers = table
+            .columns()
+            .iter()
+            .map(|column| BuiltinReader::of(i64::from(C::OID), column))
+            .collect();
         let key = C::ROWS.key_columns();
         assert!(
             (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
@@ -487,12 +491,15 @@ enum BuiltinReader {
 }
 
 impl BuiltinReader {
-    fn of(column: &Column) -> Self {
+    fn of(relation: i64, column: &Column) -> Self {
         if column.is_array() {
-            let element = crate::catalog::pg_type_oid(&column.ty_str)
-                .and_then(crate::catalog::pg_type_name)
+            // The overlay stores oid[] as int4[]. Only the catalog
+            // tells us which input function reads an element.
+            let element = crate::catalog::catalog_attribute(relation, &column.name)
+                .and_then(|attr| turso_pg_catalog::PgType::by_oid(attr.atttypid))
+                .and_then(|array| crate::catalog::pg_type_name(i64::from(array.typelem)))
                 .and_then(CastType::from_name)
-                .unwrap_or_else(|| panic!("no cast gives an array of {}", column.ty_str));
+                .unwrap_or_else(|| panic!("missing array type for {relation}.{}", column.name));
             return Self::Array(element);
         }
         match crate::pg_type::input_of_type_that_stores_no_text(&column.ty_str) {

@@ -316,9 +316,6 @@ impl Statement {
             name: name.into(),
             ..Default::default()
         };
-        // FIXME(pg-catalog): Some virtual catalogs omit or reorder columns.
-        // Match pg_attribute by name until all catalogs use overlays that
-        // declare the PostgreSQL types. Then use the bound columns directly.
         let class = turso_pg_catalog::PG_CLASS
             .iter()
             .find(|r| matches!(table, turso_core::schema::Table::Virtual(_)) && r.relname == name);
@@ -336,9 +333,7 @@ impl Statement {
                     collation: 0,
                 }
             } else if let Some(a) = class.and_then(|class| {
-                turso_pg_catalog::PG_ATTRIBUTE.iter().find(|a| {
-                    a.attrelid == class.oid && a.attname == column_name && !a.attisdropped
-                })
+                crate::catalog::catalog_attribute(i64::from(class.oid), column_name)
             }) {
                 Column {
                     name: column_name.into(),

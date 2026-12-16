@@ -1628,12 +1628,6 @@ pub(crate) fn is_system_table_name(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// Map a SQLite type string to a PostgreSQL type OID.
-/// Strips parenthesized parameters (e.g. `varchar(100)` -> `VARCHAR`) before matching.
-fn sqlite_type_to_pg_oid(ty_str: &str) -> i64 {
-    pg_type_oid(ty_str).unwrap_or(25) // default to text
-}
-
 /// The oid of the PostgreSQL type of a column declared as `ty_str`, or None
 /// for a type name tursopg does not know. A registered type is found by its
 /// name, its aliases and its name in pg_type.
@@ -2536,18 +2530,18 @@ impl SnapshotRows for InformationSchemaColumnsTable {
             table_schema TEXT,
             table_name TEXT,
             column_name TEXT,
-            ordinal_position INTEGER,
+            ordinal_position int4,
             column_default TEXT,
             is_nullable TEXT,
             data_type TEXT,
-            character_maximum_length INTEGER,
-            character_octet_length INTEGER,
-            numeric_precision INTEGER,
-            numeric_precision_radix INTEGER,
-            numeric_scale INTEGER,
-            datetime_precision INTEGER,
+            character_maximum_length int4,
+            character_octet_length int4,
+            numeric_precision int4,
+            numeric_precision_radix int4,
+            numeric_scale int4,
+            datetime_precision int4,
             interval_type TEXT,
-            interval_precision INTEGER,
+            interval_precision int4,
             character_set_catalog TEXT,
             character_set_schema TEXT,
             character_set_name TEXT,
@@ -2563,7 +2557,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
             scope_catalog TEXT,
             scope_schema TEXT,
             scope_name TEXT,
-            maximum_cardinality INTEGER,
+            maximum_cardinality int4,
             dtd_identifier TEXT,
             is_self_referencing TEXT,
             is_identity TEXT,
@@ -2723,7 +2717,6 @@ impl SnapshotRows for PgAttributeTable {
             attlen INTEGER,
             attnum INTEGER,
             attndims INTEGER,
-            attcacheoff INTEGER,
             atttypmod INTEGER,
             attbyval BOOLEAN,
             attstorage \"char\",
@@ -2768,12 +2761,13 @@ impl SnapshotRows for PgAttributeTable {
                                 role_name_by_oid(roles, oid).unwrap_or_else(|| oid.to_string())
                             }))
                         });
-                let type_oid = attribute_type_oid(&schema, col, table.is_strict());
-                let storage = if col.is_array() {
-                    'x'
-                } else {
-                    type_storage(&schema, &col.ty_str)
-                };
+                let ty = attribute_type(&schema, table_oid, col)?;
+                let type_oid = i64::from(ty.id.0);
+                let storage = type_properties(&schema, type_oid)
+                    .ok_or_else(|| {
+                        crate::error::not_supported(format!("column type OID {type_oid}"))
+                    })?
+                    .typstorage;
                 let attnum = (i + 1) as i64; // 1-based
                 let notnull = i64::from(col.notnull());
                 let has_def = i64::from(
@@ -2794,8 +2788,7 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(-1),                                // attlen
                     Value::from_i64(attnum),                            // attnum
                     Value::from_i64(i64::from(col.array_dimensions())), // attndims
-                    Value::from_i64(-1),                                // attcacheoff
-                    Value::from_i64(attribute_typmod(col)),             // atttypmod
+                    Value::from_i64(i64::from(ty.modifier.0)),          // atttypmod
                     Value::from_i64(1),                                 // attbyval
                     Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("i".into()),                            // attalign (int)
@@ -2824,7 +2817,7 @@ impl SnapshotRows for PgAttributeTable {
                     rule.view_oid,
                     position,
                     column,
-                ));
+                )?);
             }
         }
         for index in catalog_indexes(&schema) {
@@ -2866,18 +2859,18 @@ impl SnapshotRows for PgAttributeTable {
                 // constraint. A stored pg_attribute should own this flag.
                 column.set_notnull(false);
                 column.set_rowid_alias(false);
-                rows.push(simple_attribute_row(&schema, index.oid, position, &column));
+                rows.push(simple_attribute_row(&schema, index.oid, position, &column)?);
             }
         }
         let sequence = PostgresDialect::default().parse_table_sql("CREATE TABLE sequence_columns (last_value BIGINT, log_cnt BIGINT, is_called BOOLEAN)", 0).expect("sequence definition is valid");
         for (oid, _, _) in sequence_catalog_entries(&schema) {
             for (position, column) in sequence.columns().iter().enumerate() {
-                rows.push(simple_attribute_row(&schema, oid, position, column));
+                rows.push(simple_attribute_row(&schema, oid, position, column)?);
             }
         }
         for &(oid, name, _, _) in BUILTIN_CATALOGS {
             for (position, column) in builtin_catalog_columns(&schema, name).iter().enumerate() {
-                rows.push(simple_attribute_row(&schema, oid, position, column));
+                rows.push(simple_attribute_row(&schema, oid, position, column)?);
             }
         }
         Ok(rows)
@@ -2890,17 +2883,17 @@ fn simple_attribute_row(
     oid: i64,
     position: usize,
     column: &turso_core::schema::Column,
-) -> Vec<Value> {
-    vec![
+) -> Result<Vec<Value>> {
+    let ty = attribute_type(schema, oid, column)?;
+    Ok(vec![
         Value::from_i64(oid),
         Value::build_text(column.name.clone()),
-        Value::from_i64(attribute_type_oid(schema, column, true)),
+        Value::from_i64(i64::from(ty.id.0)),
         Value::from_i64(-1),
         Value::from_i64(-1),
         Value::from_i64(position as i64 + 1),
         Value::from_i64(i64::from(column.array_dimensions())),
-        Value::from_i64(-1),
-        Value::from_i64(attribute_typmod(column)),
+        Value::from_i64(i64::from(ty.modifier.0)),
         Value::from_i64(1),
         Value::build_text("p"),
         Value::build_text("i"),
@@ -2918,7 +2911,7 @@ fn simple_attribute_row(
         Value::Null,
         Value::Null,
         Value::Null,
-    ]
+    ])
 }
 
 /// The type modifier of a column, which is -1 when the type has none.
@@ -2930,8 +2923,7 @@ pub(crate) fn attribute_typmod(column: &turso_core::schema::Column) -> i64 {
         .collect();
     parameters
         .and_then(|parameters| {
-            crate::pg_type::type_modifier(sqlite_type_to_pg_oid(&column.ty_str), &parameters)
-                .ok()?
+            crate::pg_type::type_modifier(pg_type_oid(&column.ty_str)?, &parameters).ok()?
         })
         .unwrap_or(-1)
 }
@@ -2971,26 +2963,34 @@ pub(crate) fn stored_column_type(
     })
 }
 
-/// Resolves declared column types for table, view and index attributes.
-fn attribute_type_oid(
+fn attribute_type(
     schema: &Schema,
+    relation: i64,
     column: &turso_core::schema::Column,
-    is_strict: bool,
-) -> i64 {
-    let (element, is_enum) = match schema.get_type_def(&column.ty_str, is_strict) {
-        Some(td) if !td.is_builtin => (user_type_oid(td.stored_name()), td.enum_values().is_some()),
-        _ => (sqlite_type_to_pg_oid(&column.ty_str), false),
-    };
-    if column.array_dimensions() == 0 {
-        return element;
+) -> Result<ast::DialectType> {
+    if let Some(row) = catalog_attribute(relation, &column.name) {
+        return Ok(ast::DialectType {
+            id: ast::TypeId(row.atttypid),
+            modifier: ast::TypeMod(row.atttypmod),
+        });
     }
-    if is_enum {
-        return user_array_type_oid(element);
-    }
-    built_in_type(element)
-        .map(|ty| ty.array_oid)
-        .filter(|array_oid| *array_oid != 0)
-        .unwrap_or(element)
+    stored_column_type(schema, column).ok_or_else(|| {
+        crate::error::not_supported(format!(
+            "type {} of column {} in relation {relation}",
+            column.ty_str, column.name
+        ))
+    })
+}
+
+// FIXME(pg-catalog): Virtual catalogs can omit or reorder columns. Use
+// their own declarations once all catalogs use typed overlay tables.
+pub(crate) fn catalog_attribute(
+    relation: i64,
+    name: &str,
+) -> Option<&'static turso_pg_catalog::PgAttribute> {
+    turso_pg_catalog::PG_ATTRIBUTE
+        .iter()
+        .find(|a| i64::from(a.attrelid) == relation && a.attname == name && !a.attisdropped)
 }
 
 /// The oid of the type that `ty` names without its `[]`: the element type of
@@ -4034,23 +4034,6 @@ pub(crate) fn user_type_oid(name: &str) -> i64 {
 /// 60000..70000.
 fn user_array_type_oid(element_oid: i64) -> i64 {
     element_oid + 10000
-}
-
-fn type_storage<'a>(schema: &'a Schema, mut name: &'a str) -> char {
-    while let Some(ty) = schema.get_type_def_unchecked(name) {
-        if ty.is_builtin {
-            break;
-        }
-        if !ty.is_domain {
-            return 'p';
-        }
-        name = ty.base();
-    }
-    let oid = sqlite_type_to_pg_oid(name);
-    built_in_type(oid)
-        .expect("column type OIDs refer to PostgreSQL base types")
-        .catalog()
-        .typstorage
 }
 
 fn make_type_row(t: &PgType, name: &str, array: i64) -> Vec<Value> {
@@ -7282,7 +7265,7 @@ mod tests {
             RelationRow::KIND_COLUMN
         );
         assert_eq!(column_index::<PgAttributeTable>("attname"), 1);
-        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 26);
+        assert_eq!(column_index::<PgAttributeTable>("tableoid"), 25);
     }
     use tempfile::tempdir;
     use turso_core::{ConnectOpts, SessionRole};

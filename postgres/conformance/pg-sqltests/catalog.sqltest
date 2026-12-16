@@ -3503,3 +3503,16 @@ expect {
     _catalogue_label|array_in|array_out|-1|100
     catalogue_label|domain_in|textout|-1|100
 }
+
+test pg-attribute-uses-the-catalog-types-of-pg-type {
+    SELECT attname, atttypid FROM pg_attribute
+    WHERE attrelid = 'pg_type'::regclass
+      AND attname IN ('oid', 'typinput', 'typarray', 'typname')
+    ORDER BY 1;
+}
+expect {
+    oid|26
+    typarray|26
+    typinput|24
+    typname|19
+}
