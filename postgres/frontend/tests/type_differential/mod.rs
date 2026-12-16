@@ -6,12 +6,13 @@
 
 mod coverage;
 pub(super) mod generator;
+mod guided;
 pub(super) mod live_pg;
 mod snapshot;
 mod source;
 
 use crate::{Connection, DatabaseOpts, OpenFlags};
-use coverage::Coverage;
+use coverage::{Coverage, Edge};
 use live_pg::LivePg;
 use snapshot::Snapshot;
 use std::sync::Mutex;
@@ -203,10 +204,16 @@ fn generated() {
     }
     let (seed, count) = settings();
     let wrong = std::env::var("WRONG_ARGS").unwrap_or_else(|_| "1".into()) != "0";
+    let mut guide = match std::env::var("GUIDED").as_deref() {
+        Ok("1") => Some(guided::Guide::default()),
+        Ok("0") | Err(_) => None,
+        _ => panic!("GUIDED must be 0 or 1"),
+    };
     run_generated(
         seed,
         count,
         wrong,
+        guide.as_mut(),
         std::env::var_os("SAVE_CASES"),
     );
 }
@@ -215,13 +222,15 @@ fn run_generated(
     seed: u64,
     count: usize,
     wrong: bool,
+    mut guide: Option<&mut guided::Guide>,
     save: Option<std::ffi::OsString>,
 ) {
     let mut generator = generator(seed, wrong);
     let ddl = generator.create_table_sql(true);
     let label = format!(
-        "seed={seed} wrong={}",
-        u8::from(wrong)
+        "seed={seed} wrong={} guided={}",
+        u8::from(wrong),
+        u8::from(guide.is_some())
     );
     let mut save = save.map(|path| std::fs::File::create(path).unwrap());
     use std::io::Write;
@@ -230,13 +239,18 @@ fn run_generated(
     }
     let mut seen = std::collections::HashSet::new();
     let mut remaining = count;
-    run_with(&label, &ddl, |_| {
+    run_with(&label, &ddl, |coverage| {
         if remaining == 0 {
+            if let Some(g) = &mut guide {
+                g.report(coverage);
+            }
             return None;
         }
         remaining -= 1;
         generator.wrong_args = wrong && generator.r.one_in(3);
-        let sql = {
+        let sql = if let Some(g) = &mut guide {
+            g.generate(&mut generator, coverage)
+        } else {
             let case = generator.begin_case(true);
             let expr = generator.expression();
             format!("SELECT {expr} AS c{} LIMIT 1", case.from)
