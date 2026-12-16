@@ -1185,6 +1185,25 @@ async fn test_drop_during_clone_write_rolls_back_after_io() -> turso::Result<()>
 }
 
 #[tokio::test]
+async fn test_closing_an_earlier_read_keeps_explicit_writes() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let mut conn = db.connect()?;
+    conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2), (3)")
+        .await?;
+    let mut stmt = conn.prepare("SELECT x FROM t").await?;
+    let mut rows = stmt.query(()).await?;
+    assert!(rows.next().await?.is_some());
+    let tx = conn.transaction().await?;
+    tx.execute("INSERT INTO t VALUES (4)", ()).await?;
+    drop(rows);
+    assert!(!tx.is_autocommit()?);
+    tx.commit().await?;
+    assert_eq!(query_i64(&db.connect()?, "SELECT count(*) FROM t").await, 4);
+    drop(stmt);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_clone_read_after_rollback_does_not_claim_next_begin() -> turso::Result<()> {
     let mut conn = memory_connection().await;
     let other = conn.clone();
