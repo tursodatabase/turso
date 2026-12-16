@@ -1215,37 +1215,19 @@ impl HashTable {
         }
     }
 
-    /// Insert a row into the hash table, returns IOResult because this may spill to disk.
-    /// When memory budget is exceeded, triggers grace hash join by partitioning and spilling.
-    /// Rows with NULL join keys are skipped since NULL != NULL in SQL.
-    /// (This is specific to hash join semantics, not DISTINCT.)
-    ///
-    /// An entry keeps its key values and its payload values in one list, thus
-    /// a row with payload values joins the two lists. [Self::insert_row] takes
-    /// the row as one list, as HashBuild makes it.
-    pub fn insert(
-        &mut self,
-        key_values: Vec<Value>,
-        rowid: i64,
-        payload_values: Vec<Value>,
-        metrics: Option<&mut HashJoinMetrics>,
-    ) -> IOResultOr<()> {
-        let mut values = key_values;
-        if !payload_values.is_empty() {
-            values.try_reserve_exact(payload_values.len())?;
-            values.extend(payload_values);
-        }
-        self.insert_row(values, rowid, metrics)
-    }
-
     /// The number of join keys of the table, which each entry has at the start
     /// of its values.
     pub(super) const fn num_keys(&self) -> usize {
         self.num_keys
     }
 
-    /// As [Self::insert], for a row whose `values` hold the join key values and
-    /// then the payload values. The entry keeps the list as it is.
+    /// Insert a row into the hash table, returns IOResult because this may spill to disk.
+    /// When memory budget is exceeded, triggers grace hash join by partitioning and spilling.
+    /// Rows with NULL join keys are skipped since NULL != NULL in SQL.
+    /// (This is specific to hash join semantics, not DISTINCT.)
+    ///
+    /// `values` holds the join key values of the row, then its payload values,
+    /// as HashBuild makes them. The entry keeps the list as it is.
     pub fn insert_row(
         &mut self,
         values: Vec<Value>,
@@ -3274,12 +3256,16 @@ mod hashtests {
         rowid: i64,
         payload_values: Vec<Value>,
     ) -> HashEntry {
-        let values = key_values
+        HashEntry::from_values(hash, row_values(key_values, payload_values), rowid)
+    }
+
+    /// The values of a row: the join `key_values`, then the `payload_values`.
+    fn row_values(key_values: Vec<Value>, payload_values: Vec<Value>) -> Vec<Value> {
+        key_values
             .into_iter()
             .chain(payload_values)
             .try_collect()
-            .unwrap();
-        HashEntry::from_values(hash, values, rowid)
+            .unwrap()
     }
 
     #[test]
@@ -3436,10 +3422,10 @@ mod hashtests {
 
         // Insert some entries (late materialization - only store rowids)
         let key1 = vec![Value::from_i64(1)];
-        let _ = ht.insert(key1.clone(), 100, vec![], None).unwrap();
+        let _ = ht.insert_row(key1.clone(), 100, None).unwrap();
 
         let key2 = vec![Value::from_i64(2)];
-        let _ = ht.insert(key2.clone(), 200, vec![], None).unwrap();
+        let _ = ht.insert_row(key2.clone(), 200, None).unwrap();
 
         let _ = ht.finalize_build(None);
         let mut metrics = HashJoinMetrics::default();
@@ -3483,7 +3469,7 @@ mod hashtests {
         // Insert multiple entries (late materialization - only store rowids)
         for i in 0..10 {
             let key = vec![Value::from_i64(i)];
-            let _ = ht.insert(key, i * 100, vec![], None).unwrap();
+            let _ = ht.insert_row(key, i * 100, None).unwrap();
         }
 
         let _ = ht.finalize_build(None);
@@ -3515,7 +3501,7 @@ mod hashtests {
         // Insert multiple entries with the same key
         let key = vec![Value::from_i64(42)];
         for i in 0..3 {
-            let _ = ht.insert(key.clone(), 1000 + i, vec![], None).unwrap();
+            let _ = ht.insert_row(key.clone(), 1000 + i, None).unwrap();
         }
 
         let _ = ht.finalize_build(None);
@@ -3560,7 +3546,7 @@ mod hashtests {
             for key in 0..num_keys {
                 let rowid = round * num_keys + key;
                 let _ = ht
-                    .insert(vec![Value::from_i64(key)], rowid, vec![], None)
+                    .insert_row(vec![Value::from_i64(key)], rowid, None)
                     .unwrap();
             }
         }
@@ -3599,9 +3585,7 @@ mod hashtests {
         };
         let mut ht = HashTable::new(config, io).unwrap();
         for i in 0..(MIN_ENTRIES_TO_GROW as i64 + 100) {
-            let _ = ht
-                .insert(vec![Value::from_i64(i)], i, vec![], None)
-                .unwrap();
+            let _ = ht.insert_row(vec![Value::from_i64(i)], i, None).unwrap();
         }
         assert_eq!(ht.buckets.len(), 4);
     }
@@ -3842,7 +3826,7 @@ mod hashtests {
 
         let key = vec![Value::from_i64(1)];
         for i in 0..2048 {
-            match ht.insert(key.clone(), i, vec![], None).unwrap() {
+            match ht.insert_row(key.clone(), i, None).unwrap() {
                 IOResult::Done(()) => {}
                 IOResult::IO(_) => panic!("memory IO"),
             }
@@ -4127,7 +4111,7 @@ mod hashtests {
         for i in 0..count {
             let rowid = start + i;
             let key = vec![Value::from_i64(rowid)];
-            let _ = ht.insert(key, rowid, vec![], None);
+            let _ = ht.insert_row(key, rowid, None);
         }
     }
 
@@ -4616,7 +4600,7 @@ mod hashtests {
 
         let key = vec![Value::from_i64(42)];
         for i in 0..1024 {
-            match ht.insert(key.clone(), 1000 + i, vec![], None).unwrap() {
+            match ht.insert_row(key.clone(), 1000 + i, None).unwrap() {
                 IOResult::Done(()) => {}
                 IOResult::IO(_) => panic!("memory IO"),
             }
@@ -4671,7 +4655,9 @@ mod hashtests {
             Value::from_i64(30),
             Value::from_f64(1000.50),
         ];
-        let _ = ht.insert(key1.clone(), 100, payload1, None).unwrap();
+        let _ = ht
+            .insert_row(row_values(key1.clone(), payload1), 100, None)
+            .unwrap();
 
         let key2 = vec![Value::from_i64(2)];
         let payload2 = vec![
@@ -4679,7 +4665,9 @@ mod hashtests {
             Value::from_i64(25),
             Value::from_f64(2000.75),
         ];
-        let _ = ht.insert(key2.clone(), 200, payload2, None).unwrap();
+        let _ = ht
+            .insert_row(row_values(key2.clone(), payload2), 200, None)
+            .unwrap();
 
         let _ = ht.finalize_build(None);
 
@@ -4721,7 +4709,9 @@ mod hashtests {
         // Insert entry with NULL values in payload
         let key = vec![Value::from_i64(1)];
         let payload = vec![Value::Null, Value::Text("test".into()), Value::Null];
-        let _ = ht.insert(key.clone(), 100, payload, None).unwrap();
+        let _ = ht
+            .insert_row(row_values(key.clone(), payload), 100, None)
+            .unwrap();
 
         let _ = ht.finalize_build(None);
 
@@ -4752,15 +4742,15 @@ mod hashtests {
 
         // Insert entry with NULL key - should be silently skipped
         let null_key = vec![Value::Null, Value::from_i64(1)];
-        let _ = ht.insert(null_key.clone(), 100, vec![], None).unwrap();
+        let _ = ht.insert_row(null_key.clone(), 100, None).unwrap();
 
         // Insert entry with non-NULL keys
         let valid_key = vec![Value::from_i64(1), Value::from_i64(2)];
-        let _ = ht.insert(valid_key.clone(), 200, vec![], None).unwrap();
+        let _ = ht.insert_row(valid_key.clone(), 200, None).unwrap();
 
         // Insert another entry where second key is NULL
         let null_key2 = vec![Value::from_i64(1), Value::Null];
-        let _ = ht.insert(null_key2.clone(), 300, vec![], None).unwrap();
+        let _ = ht.insert_row(null_key2.clone(), 300, None).unwrap();
 
         let _ = ht.finalize_build(None);
 
@@ -4802,7 +4792,9 @@ mod hashtests {
             Value::from_slice(&blob_data).expect(crate::alloc::ALLOC_ERR_MSG),
             Value::from_i64(42),
         ];
-        let _ = ht.insert(key.clone(), 100, payload, None).unwrap();
+        let _ = ht
+            .insert_row(row_values(key.clone(), payload), 100, None)
+            .unwrap();
 
         let _ = ht.finalize_build(None);
 
@@ -4834,26 +4826,32 @@ mod hashtests {
         // Insert multiple entries with the same key but different payloads
         let key = vec![Value::from_i64(42)];
         let _ = ht
-            .insert(
-                key.clone(),
+            .insert_row(
+                row_values(
+                    key.clone(),
+                    vec![Value::Text("first".into()), Value::from_i64(1)],
+                ),
                 100,
-                vec![Value::Text("first".into()), Value::from_i64(1)],
                 None,
             )
             .unwrap();
         let _ = ht
-            .insert(
-                key.clone(),
+            .insert_row(
+                row_values(
+                    key.clone(),
+                    vec![Value::Text("second".into()), Value::from_i64(2)],
+                ),
                 200,
-                vec![Value::Text("second".into()), Value::from_i64(2)],
                 None,
             )
             .unwrap();
         let _ = ht
-            .insert(
-                key.clone(),
+            .insert_row(
+                row_values(
+                    key.clone(),
+                    vec![Value::Text("third".into()), Value::from_i64(3)],
+                ),
                 300,
-                vec![Value::Text("third".into()), Value::from_i64(3)],
                 None,
             )
             .unwrap();
@@ -4990,7 +4988,7 @@ mod hashtests {
             } else {
                 vec![]
             };
-            let _ = ht.insert(keys.clone(), *rowid, payload_values, None);
+            let _ = ht.insert_row(row_values(keys.clone(), payload_values), *rowid, None);
         }
         let _ = ht.finalize_build(None).unwrap();
         ht
@@ -5111,7 +5109,7 @@ mod hashtests {
         };
         let mut ht = HashTable::new(config, io).unwrap();
         for i in 0..10 {
-            let _ = ht.insert(vec![Value::from_i64(i)], i, vec![], None);
+            let _ = ht.insert_row(vec![Value::from_i64(i)], i, None);
         }
         let _ = ht.finalize_build(None).unwrap();
         assert!(!ht.has_spilled(), "should NOT have spilled");
@@ -5320,7 +5318,7 @@ mod hashtests {
 
         for i in 0..400 {
             let key = vec![Value::from_i64(i)];
-            let _ = ht.insert(key, i, vec![], None);
+            let _ = ht.insert_row(key, i, None);
         }
         let _ = ht.finalize_build(None).unwrap();
         assert!(ht.has_spilled(), "should have spilled");
@@ -5467,7 +5465,7 @@ mod hashtests {
         let mut next_rowid = 0i64;
         while !ht.has_spilled() {
             let _ = ht
-                .insert(vec![Value::from_i64(next_rowid)], next_rowid, vec![], None)
+                .insert_row(vec![Value::from_i64(next_rowid)], next_rowid, None)
                 .unwrap();
             next_rowid += 1;
         }
@@ -5514,13 +5512,13 @@ mod hashtests {
 
         for _ in 0..160 {
             let _ = ht
-                .insert(vec![Value::from_i64(hot_key)], next_rowid, vec![], None)
+                .insert_row(vec![Value::from_i64(hot_key)], next_rowid, None)
                 .unwrap();
             next_rowid += 1;
         }
         for _ in 0..6 {
             let _ = ht
-                .insert(vec![Value::from_i64(cold_key)], next_rowid, vec![], None)
+                .insert_row(vec![Value::from_i64(cold_key)], next_rowid, None)
                 .unwrap();
             next_rowid += 1;
         }
@@ -5586,9 +5584,7 @@ mod hashtests {
         let mut join = HashTable::new(config.clone(), Arc::new(MemoryIO::new())).unwrap();
         let mut distinct = HashTable::new(config, Arc::new(MemoryIO::new())).unwrap();
         let canonical = Value::from_f64(f64::NAN);
-        let _ = join
-            .insert(vec![canonical.clone()], 7, vec![], None)
-            .unwrap();
+        let _ = join.insert_row(vec![canonical.clone()], 7, None).unwrap();
         let _ = join.finalize_build(None).unwrap();
         for (index, bits) in [
             0x7ff8_0000_0000_0000u64,

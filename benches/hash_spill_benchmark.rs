@@ -35,7 +35,7 @@ fn create_hash_table(mem_budget: usize) -> HashTable {
 fn insert_integer_entries(ht: &mut HashTable, count: usize) {
     for i in 0..count {
         let key = turso_core::alloc::vec![Value::from_i64(i as i64)];
-        let _ = ht.insert(key, i as i64, turso_core::alloc::vec![], None);
+        let _ = ht.insert_row(key, i as i64, None);
     }
 }
 
@@ -56,7 +56,7 @@ fn insert_entries_with_text_payload(ht: &mut HashTable, count: usize, text_size:
 fn insert_text_key_entries(ht: &mut HashTable, count: usize) {
     for i in 0..count {
         let key = turso_core::alloc::vec![Value::Text(format!("key_{i}").into())];
-        let _ = ht.insert(key, i as i64, turso_core::alloc::vec![], None);
+        let _ = ht.insert_row(key, i as i64, None);
     }
 }
 
@@ -370,7 +370,7 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                     let mut ht = create_in_memory_hash_table_with_collation(CollationSeq::NOCASE);
                     for i in 0..count {
                         let key = turso_core::alloc::vec![Value::Text(format!("Key_{i}").into())];
-                        let _ = ht.insert(key, i as i64, turso_core::alloc::vec![], None);
+                        let _ = ht.insert_row(key, i as i64, None);
                     }
                     let _ = ht.finalize_build(None);
                     let mut found = 0;
@@ -414,7 +414,7 @@ fn bench_in_memory_key_shapes(c: &mut Criterion) {
                     let mut ht = create_in_memory_hash_table();
                     for i in 0..count {
                         let key = turso_core::alloc::vec![Value::from_i64((i / 4) as i64)];
-                        let _ = ht.insert(key, i as i64, turso_core::alloc::vec![], None);
+                        let _ = ht.insert_row(key, i as i64, None);
                     }
                     let _ = ht.finalize_build(None);
                     let mut found = 0;
