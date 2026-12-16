@@ -2299,10 +2299,18 @@ fn check_sort_name_is_one_output_column(
         return Ok(());
     };
     let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
-    let mut columns_with_name = plan
-        .result_columns
+    check_output_column(&name, clause, &plan.result_columns, &plan.table_references)
+}
+
+pub(super) fn check_output_column(
+    name: &str,
+    clause: &str,
+    columns: &[ResultSetColumn],
+    tables: &TableReferences,
+) -> Result<()> {
+    let mut columns_with_name = columns
         .iter()
-        .filter(|column| column.name(&plan.table_references) == Some(name.as_str()));
+        .filter(|column| column.name(tables) == Some(name));
     if let Some(first) = columns_with_name.next() {
         if columns_with_name.any(|other| !exprs_are_equivalent(&first.expr, &other.expr)) {
             crate::bail_parse_error!("{clause} \"{name}\" is ambiguous");
@@ -2377,20 +2385,23 @@ fn replace_column_number_with_copy_of_column_expr(
         // literals like "0.5" and integers past the 32-bit range are valid
         // constant expressions, not column references.
         if let Ok(column_number) = num.parse::<i32>() {
-            if column_number <= 0 || column_number as usize > columns.len() {
-                crate::bail_parse_error!(
-                    "1st {} term out of range - should be between 1 and {}",
-                    clause_name,
-                    columns.len()
-                );
-            }
-            let ResultSetColumn { expr, .. } = &columns[column_number as usize - 1];
+            let index = result_column_index(column_number, columns.len(), clause_name)?;
+            let ResultSetColumn { expr, .. } = &columns[index];
             *order_by_or_group_by_expr = expr.clone();
             return Ok(true);
         }
         // Otherwise, leave the expression as-is (constant expression, case 3 per SQLite docs)
     }
     Ok(false)
+}
+
+fn result_column_index(number: i32, count: usize, clause: &str) -> Result<usize> {
+    if number <= 0 || number as usize > count {
+        crate::bail_parse_error!(
+            "1st {clause} term out of range - should be between 1 and {count}"
+        );
+    }
+    Ok(number as usize - 1)
 }
 
 /// Resolves a compound SELECT ORDER BY term to a 0-based result column index.
