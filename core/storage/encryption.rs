@@ -91,22 +91,53 @@ impl EncryptionKey {
 
     pub fn from_hex_string(s: &str) -> Result<Self> {
         let hex_str = s.trim();
-        let bytes = hex::decode(hex_str)
-            .map_err(|e| LimboError::InvalidArgument(format!("Invalid hex string: {e}")))?;
-
-        match bytes.len() {
-            16 => {
-                let key: [u8; 16] = bytes.try_into().unwrap();
+        // Decode directly into the stack key array so raw key bytes are never
+        // placed in an un-zeroized heap `Vec<u8>`.
+        match hex_str.len() {
+            32 => {
+                let mut key = [0u8; 16];
+                hex::decode_to_slice(hex_str, &mut key).map_err(|e| {
+                    zeroize_bytes(&mut key);
+                    LimboError::InvalidArgument(format!("Invalid hex string: {e}"))
+                })?;
                 Ok(Self::Key128(key))
             }
-            32 => {
-                let key: [u8; 32] = bytes.try_into().unwrap();
+            64 => {
+                let mut key = [0u8; 32];
+                hex::decode_to_slice(hex_str, &mut key).map_err(|e| {
+                    zeroize_bytes(&mut key);
+                    LimboError::InvalidArgument(format!("Invalid hex string: {e}"))
+                })?;
                 Ok(Self::Key256(key))
             }
-            _ => Err(LimboError::InvalidArgument(format!(
-                "Hex string must decode to exactly 16 or 32 bytes, got {}",
-                bytes.len()
-            ))),
+            _ => {
+                // Preserve `hex::decode`'s exact `FromHexError` precedence and formatting
+                // (`OddLength` first, then `InvalidHexCharacter { c, index }`) without
+                // allocating key bytes on the heap.
+                if hex_str.len() % 2 != 0 {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "Invalid hex string: {}",
+                        hex::FromHexError::OddLength
+                    )));
+                }
+                if let Some((index, byte)) = hex_str
+                    .bytes()
+                    .enumerate()
+                    .find(|(_, b)| !b.is_ascii_hexdigit())
+                {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "Invalid hex string: {}",
+                        hex::FromHexError::InvalidHexCharacter {
+                            c: byte as char,
+                            index,
+                        }
+                    )));
+                }
+                Err(LimboError::InvalidArgument(format!(
+                    "Hex string must decode to exactly 16 or 32 bytes, got {}",
+                    hex_str.len() / 2
+                )))
+            }
         }
     }
 
@@ -148,24 +179,23 @@ impl std::fmt::Debug for EncryptionKey {
     }
 }
 
+/// Overwrites `bytes` with zeros using volatile writes and a compiler fence so
+/// the optimizer cannot elide the wipe before memory is freed.
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Drop for EncryptionKey {
     fn drop(&mut self) {
         // securely zero out the key bytes before dropping
         match self {
-            Self::Key128(key) => {
-                for byte in key.iter_mut() {
-                    unsafe {
-                        std::ptr::write_volatile(byte, 0);
-                    }
-                }
-            }
-            Self::Key256(key) => {
-                for byte in key.iter_mut() {
-                    unsafe {
-                        std::ptr::write_volatile(byte, 0);
-                    }
-                }
-            }
+            Self::Key128(key) => zeroize_bytes(key),
+            Self::Key256(key) => zeroize_bytes(key),
         }
     }
 }
@@ -1730,5 +1760,45 @@ mod tests {
         assert_eq!(mode.to_string(), "aegis256x4");
         assert_eq!(mode.required_key_size(), 32);
         assert_eq!(mode.nonce_size(), 32);
+    }
+
+    #[test]
+    fn test_encryption_key_from_hex_string_validation() {
+        let key128 = EncryptionKey::from_hex_string(&format!("  {}  ", "ab".repeat(16))).unwrap();
+        assert_eq!(key128.as_slice(), &[0xab; 16]);
+
+        let key256 = EncryptionKey::from_hex_string(&"cd".repeat(32)).unwrap();
+        assert_eq!(key256.as_slice(), &[0xcd; 32]);
+
+        let bad_len = EncryptionKey::from_hex_string("00112233").unwrap_err();
+        assert!(
+            bad_len
+                .to_string()
+                .contains("Hex string must decode to exactly 16 or 32 bytes, got 4"),
+            "unexpected error: {bad_len}"
+        );
+
+        let bad_hex_short = EncryptionKey::from_hex_string("zz").unwrap_err();
+        assert!(
+            bad_hex_short
+                .to_string()
+                .contains("Invalid hex string: Invalid character 'z' at position 0"),
+            "unexpected error: {bad_hex_short}"
+        );
+
+        let odd_len = EncryptionKey::from_hex_string("abc").unwrap_err();
+        assert!(
+            odd_len
+                .to_string()
+                .contains("Invalid hex string: Odd number of digits"),
+            "unexpected error: {odd_len}"
+        );
+    }
+
+    #[test]
+    fn test_zeroize_bytes_overwrites_buffer() {
+        let mut buf = [0xABu8; 32];
+        zeroize_bytes(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0), "expected buffer to be zeroized");
     }
 }
