@@ -99,7 +99,7 @@ impl ParseError {
     }
 
     /// PostgreSQL's `feature_not_supported` error, reading "`what` is not supported".
-    pub(crate) fn not_supported(what: impl std::fmt::Display) -> Self {
+    pub fn not_supported(what: impl std::fmt::Display) -> Self {
         Self::sqlstate(
             sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
             format!("{what} is not supported"),

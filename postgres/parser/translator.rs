@@ -4442,7 +4442,10 @@ impl PostgreSQLTranslator {
         })?;
         let arg = self.translate_expr(arg)?;
         if is_default_collation(&collate.collname) {
-            return Ok(arg);
+            if self.translating_table_definition.get() {
+                return Ok(arg);
+            }
+            return Ok(ast::Expr::Collate(Box::new(arg), exact_name("default")));
         }
         // The catalogs print COLLATE BINARY as COLLATE "C".
         Ok(ast::Expr::Collate(
@@ -4997,7 +5000,11 @@ impl PostgreSQLTranslator {
     /// constant: only the type knows if it accepts the text.
     pub fn is_constant_that_cannot_fail(expr: &ast::Expr) -> bool {
         let is_number = |expr: &ast::Expr| match expr {
-            ast::Expr::Literal(ast::Literal::Numeric(_)) => true,
+            ast::Expr::Literal(ast::Literal::Numeric(_))
+            | ast::Expr::TypedConst {
+                value: ast::Literal::Numeric(_),
+                ..
+            } => true,
             ast::Expr::Cast {
                 binding: _,
                 expr,
@@ -5024,7 +5031,9 @@ impl PostgreSQLTranslator {
                 && type_name.size.is_none()
                 && type_name.array_dimensions == 0 =>
             {
-                matches!(&**expr, ast::Expr::Literal(ast::Literal::Numeric(value))
+                matches!(&**expr,
+                    ast::Expr::Literal(ast::Literal::Numeric(value))
+                    | ast::Expr::TypedConst { value: ast::Literal::Numeric(value), .. }
                     if value == "0" || value == "1")
             }
             _ => is_number(expr),

@@ -68,6 +68,7 @@ pub(crate) fn choose_aggregate_function(
         args,
         filter_over,
         within_group,
+        schema_expr: ast::CallBinding { lowered: false, .. },
         ..
     } = expr
     else {
@@ -109,6 +110,7 @@ pub(crate) fn read_literal_operands(
             args,
             filter_over,
             within_group,
+            schema_expr: ast::CallBinding { lowered: false, .. },
             ..
         } = expr
         {
