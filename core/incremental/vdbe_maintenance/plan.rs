@@ -1142,7 +1142,9 @@ fn unnest_select_subqueries(plan: &mut SelectPlan, resolver: &Resolver) -> Resul
             unnest_correlated_subqueries(&mut Arc::make_mut(subquery).plan, resolver)?;
         }
     }
-    rewrite_correlated_subqueries(plan, resolver)?;
+    // Incremental maintenance reads joins, not correlated subqueries, so it
+    // asks for every rewrite that applies.
+    rewrite_correlated_subqueries(plan, resolver, &[])?;
     Ok(())
 }
 

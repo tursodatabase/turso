@@ -10,15 +10,21 @@ Execution usually costs much more than planning.
 
 The optimizer processes a query in this order:
 
-1. It plans supported correlated subqueries in their written and unnested forms.
-2. It keeps the form with the lower estimated cost.
-3. It removes constant conditions and rewrites supported expressions.
-4. It changes a left join to an inner join when a later filter rejects null rows.
-5. It builds equality classes for compatible inner-join columns.
-6. It extracts index constraints from `WHERE` and `ON` terms.
-7. It searches for a table order and access methods.
-8. It includes sort work when an order can remove a later sort.
-9. It writes the selected order, methods, costs, and row estimates into the plan.
+1. It plans a query that has correlated subqueries in its written form.
+2. It skips the aggregate rewrites (group-first and join-first) of a one-value
+   subquery when the plan searches the inner table with `=` by a unique key of
+   the only outer table, and ANALYZE stored no row count for the inner table.
+   Each inner row is then read at most one time, while group-first reads all
+   of them. Without statistics, the cost comparison cannot see this.
+3. It applies the other supported rewrites to a copy of the query, plans the
+   copy, and keeps the form with the lower estimated cost.
+4. It removes constant conditions and rewrites supported expressions.
+5. It changes a left join to an inner join when a later filter rejects null rows.
+6. It builds equality classes for compatible inner-join columns.
+7. It extracts index constraints from `WHERE` and `ON` terms.
+8. It searches for a table order and access methods.
+9. It includes sort work when an order can remove a later sort.
+10. It writes the selected order, methods, costs, and row estimates into the plan.
 
 ## Equality classes
 

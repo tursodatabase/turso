@@ -105,6 +105,8 @@
 //! Aggregate rewrites only move direct `=` checks between inner and outer columns.
 //! `NOT IN` stays as a subquery because NULL values can change its result.
 //! A one-value subquery stays as it is unless its result for an empty input is known.
+//! A one-value subquery also stays as it is when its planned search reads few
+//! enough rows. See [subqueries_without_aggregate_rewrite].
 //!
 //! References:
 //! - SQLite subquery results: <https://sqlite.org/lang_expr.html#subquery_expressions>
@@ -137,17 +139,21 @@ use crate::translate::{
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
-        NameSource, QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences,
-        WhereTerm, WhereTermOrigin,
+        NameSource, Operation, QueryDestination, ResultSetColumn, Search, SelectPlan,
+        SubqueryState, TableReferences, WhereTerm, WhereTermOrigin,
     },
 };
 use crate::util::exprs_are_equivalent;
 use crate::Result;
 
 /// Try each supported rewrite and return whether the plan changed.
+///
+/// The one-value subqueries in `keep_correlated` stay as they are. See
+/// [subqueries_without_aggregate_rewrite].
 pub fn rewrite_correlated_subqueries(
     plan: &mut SelectPlan,
     resolver: &Resolver<'_>,
+    keep_correlated: &[TableInternalId],
 ) -> Result<bool> {
     if plan.table_references.has_right_or_full_join() {
         // SQLite keeps correlated subqueries inside the shared join body. A
@@ -188,7 +194,9 @@ pub fn rewrite_correlated_subqueries(
                     continue;
                 }
             }
-            ast::SubqueryType::RowValue { num_regs: 1, .. } => {
+            ast::SubqueryType::RowValue { num_regs: 1, .. }
+                if !keep_correlated.contains(&subquery_id) =>
+            {
                 if let Some(replacement) = same_query
                     .and_then(|same_query| aggregate_replacements.get(&same_query))
                     .cloned()
@@ -214,6 +222,187 @@ pub fn rewrite_correlated_subqueries(
         subquery_index += 1;
     }
     Ok(changed)
+}
+
+/// Return the one-value subqueries that get no aggregate rewrite (group-first
+/// or join-first), because their correlated form is the safer choice.
+///
+/// `plan` is the query as written, after the planner chose its table reads.
+/// A subquery is returned when all of these are true:
+///
+/// - ANALYZE stored no row count for its inner table. With a row count, the
+///   cost comparison of the two forms has real input, so it decides.
+/// - `plan` runs one time. Group-first builds its grouped table one time for
+///   the statement, but the correlated form searches again on each run.
+/// - The plan of the subquery reads one table with an `=` search on the rowid
+///   or on an index, and the search uses every inner `WHERE` term. The search
+///   key contains outer columns, so each call reads only the inner rows that
+///   it returns.
+/// - The outer query reads one B-tree table, and those outer columns hold a
+///   unique key of it in the collation of the search. No two calls then search
+///   for the same key, so all calls together read each inner row at most one
+///   time. Group-first reads every inner row that passes the inner `WHERE`
+///   terms, so it reads at least the same rows.
+///
+/// The correlated form can still cost more, because each call has a fixed
+/// cost. For 100,000 outer rows and a 100-row inner table, it ran 1.3 times as
+/// many instructions as group-first. But group-first can cost much more,
+/// because it reads all inner rows even when the outer query asks for few
+/// keys. For 1,000 of 100,000 outer rows and a 2,000,000-row inner table, it
+/// ran 34 times as many instructions. Without statistics the costs of
+/// both forms come from fixed estimates, so this function takes the choice
+/// whose loss has a limit.
+#[inline(never)]
+pub(super) fn subqueries_without_aggregate_rewrite(
+    plan: &SelectPlan,
+    resolver: &Resolver<'_>,
+) -> Result<SmallVec<[TableInternalId; 2]>> {
+    let mut found = SmallVec::new();
+    let Some(outer_table) = only_outer_table_of_one_run(plan) else {
+        return Ok(found);
+    };
+    for candidate in skip_candidates(plan, resolver) {
+        if candidate
+            .inner_plan
+            .where_clause
+            .iter()
+            .all(|term| term.consumed)
+            && search_key_is_unique_in_outer_table(
+                &candidate.inner_table.op,
+                plan,
+                outer_table,
+                resolver,
+            )?
+        {
+            found.push(candidate.subquery_id);
+        }
+    }
+    Ok(found)
+}
+
+/// Return whether [subqueries_without_aggregate_rewrite] can return a subquery
+/// of `plan`, from the checks that do not need a planned query.
+pub(super) fn may_skip_aggregate_rewrites(plan: &SelectPlan, resolver: &Resolver<'_>) -> bool {
+    only_outer_table_of_one_run(plan).is_some() && !skip_candidates(plan, resolver).is_empty()
+}
+
+/// Return the only table of `plan` when it is a B-tree table and `plan` runs
+/// one time.
+fn only_outer_table_of_one_run(plan: &SelectPlan) -> Option<&JoinedTable> {
+    if plan.input_cardinality_hint.is_some_and(|runs| runs > 1.0) {
+        return None;
+    }
+    let [outer_table] = plan.table_references.joined_tables() else {
+        return None;
+    };
+    outer_table.btree().map(|_| outer_table)
+}
+
+/// A correlated one-value subquery that reads one B-tree table for which
+/// ANALYZE stored no row count.
+struct SkipCandidate<'a> {
+    subquery_id: TableInternalId,
+    inner_plan: &'a SelectPlan,
+    inner_table: &'a JoinedTable,
+}
+
+/// Return the subqueries of `plan` that are a [SkipCandidate].
+fn skip_candidates<'a>(
+    plan: &'a SelectPlan,
+    resolver: &Resolver<'_>,
+) -> SmallVec<[SkipCandidate<'a>; 2]> {
+    let mut candidates = SmallVec::new();
+    for (subquery_index, subquery) in plan.non_from_clause_subqueries.iter().enumerate() {
+        if !subquery.correlated
+            || !matches!(
+                subquery.query_type,
+                ast::SubqueryType::RowValue { num_regs: 1, .. }
+            )
+        {
+            continue;
+        }
+        let Some(inner_plan) = select_subquery_plan(plan, subquery_index) else {
+            continue;
+        };
+        let [inner_table] = inner_plan.table_references.joined_tables() else {
+            continue;
+        };
+        if inner_table.btree().is_some()
+            && super::analyze_row_count(resolver.schema(), inner_table).is_none()
+        {
+            candidates.push(SkipCandidate {
+                subquery_id: subquery.internal_id,
+                inner_plan,
+                inner_table,
+            });
+        }
+    }
+    candidates
+}
+
+/// Return whether an `=` search of the inner table uses outer columns that
+/// hold a unique key of `outer_table`.
+///
+/// Only `=` qualifies. `IS` matches NULL, and a unique index can hold many NULL
+/// keys, so several calls could read the same inner rows. An outer column
+/// counts only when the search compares it in the collation of that column:
+/// a NOCASE search finds the same rows for the different BINARY keys 'a' and
+/// 'A'. A search by the inner rowid compares numbers, so only the outer rowid
+/// counts there.
+fn search_key_is_unique_in_outer_table(
+    inner_access: &Operation,
+    plan: &SelectPlan,
+    outer_table: &JoinedTable,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    // Each `=` value of the search, with the collation of the index column
+    // that the search compares it with. A search by the rowid has none.
+    let key: SmallVec<[(&Expr, Option<_>); 2]> = match inner_access {
+        Operation::Search(Search::RowidEq { cmp_expr }) => smallvec::smallvec![(cmp_expr, None)],
+        Operation::Search(Search::Seek { index, seek_def }) => seek_def
+            .prefix
+            .iter()
+            .enumerate()
+            .filter_map(|(position, constraint)| match &constraint.eq {
+                Some((ast::Operator::Equals, expr, _)) => {
+                    let collation = index
+                        .as_ref()
+                        .and_then(|index| index.columns.get(position))
+                        .map(|column| &column.collation);
+                    Some((expr, collation))
+                }
+                _ => None,
+            })
+            .collect(),
+        Operation::Search(Search::InSeek { .. })
+        | Operation::Scan(_)
+        | Operation::IndexMethodQuery(_)
+        | Operation::HashJoin(_)
+        | Operation::MultiIndexScan(_) => return Ok(false),
+    };
+    let ctx = super::ExprContext::new(Some(&plan.table_references), resolver);
+    let mut outer_key = SmallVec::<[&Expr; 2]>::new();
+    for (expr, search_collation) in key {
+        let compares_like_the_outer_column = match search_collation {
+            Some(collation) => ctx.expr_collation(expr)? == *collation,
+            None => matches!(
+                expr,
+                Expr::RowId { table, .. }
+                    | Expr::Column { table, is_rowid_alias: true, .. }
+                    if *table == outer_table.internal_id
+            ),
+        };
+        if compares_like_the_outer_column {
+            outer_key.push(expr);
+        }
+    }
+    super::exprs_hold_unique_key(
+        &plan.table_references,
+        resolver,
+        outer_table,
+        outer_key,
+        super::NullKeys::MatchNothing,
+    )
 }
 
 /// Return the SELECT plan for a subquery that has not run yet.
