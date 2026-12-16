@@ -81,6 +81,10 @@ impl Catalog for Builtins {
     fn returns_set(&self, function: u32) -> bool {
         PgProc::by_oid(function).is_some_and(|p| p.proretset)
     }
+    fn aggregate(&self, function: u32) -> Option<(char, usize)> {
+        turso_pg_catalog::PgAggregate::by_aggfnoid(function)
+            .map(|a| (a.aggkind, a.aggnumdirectargs as usize))
+    }
 
     fn type_oid(&self, name: &str) -> Option<u32> {
         PG_TYPE

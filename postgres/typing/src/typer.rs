@@ -257,6 +257,17 @@ impl TypedExpr {
     fn has_set(&self) -> bool {
         self.contains(|k| matches!(k, Kind::Function { set: true, .. }))
     }
+    fn has_window(&self) -> bool {
+        self.contains(|k| {
+            matches!(
+                k,
+                Kind::Function {
+                    window: Some(_),
+                    ..
+                }
+            )
+        })
+    }
     // nodeFuncs.c exprTypmod. A common modifier survives only when all
     // converted alternatives have the same type and modifier.
     fn common_modifier(values: &[Self]) -> TypeMod {

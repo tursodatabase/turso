@@ -30,6 +30,15 @@ impl Typer<'_> {
         };
         let filter = filter.map(|f| self.boolean(self.typed(f)?)).transpose()?;
         let mut args = args;
+        let direct = args.len();
+        // transformFuncCall analyzes WITHIN GROUP in ORDER BY context.
+        // Placement checks for the outer call follow overload resolution.
+        if !mods.within.is_empty() {
+            let order = self.clone();
+            for item in mods.within.iter_mut() {
+                args.push(order.typed(&mut item.expr)?)
+            }
+        }
         if args.len() > 100 {
             return Err(reject("54023", "argument count"));
         }
@@ -71,7 +80,11 @@ impl Typer<'_> {
             cast_type,
             literal,
         )?;
+        let aggregate = detail.code == FuncDetailCode::Aggregate;
         let window = over.is_some();
+        if window {
+            return Err(Unsupported::Call.into());
+        }
         let oid = detail.funcid as u32;
         match detail.code {
             FuncDetailCode::NotFound => {
@@ -127,12 +140,39 @@ impl Typer<'_> {
                     return self.convert(args.remove(0), ty(detail.rettype), Coercion::Explicit);
                 }
             }
-            FuncDetailCode::WindowFunc | FuncDetailCode::Aggregate => {
-                return Err(Unsupported::Call.into())
+            FuncDetailCode::WindowFunc => {
+                if !window {
+                    return Err(reject(
+                        "42809",
+                        format!("window function {name} requires an OVER clause"),
+                    ));
+                }
+                if !mods.within.is_empty() {
+                    return Err(reject("42809", "window call"));
+                }
+                if filter.is_some() {
+                    return Err(reject("0A000", "window filter"));
+                }
+            }
+            FuncDetailCode::Aggregate => {
+                if let Some((kind, count)) = self.catalog.aggregate(oid) {
+                    if (kind == 'n') != mods.within.is_empty() {
+                        return Err(reject("42809", "ordered aggregate"));
+                    }
+                    if kind != 'n' && window {
+                        return Err(reject("0A000", "ordered aggregate as window"));
+                    }
+                    if kind != 'n' && detail.nvargs == 0 && count != direct {
+                        return Err(reject("42883", "direct arguments"));
+                    }
+                }
+                if args.is_empty() && !mods.star {
+                    return Err(reject("42809", "aggregate star"));
+                }
             }
         }
         let (targets, result) = self.signature(&actual, &detail.true_typeids, detail.rettype)?;
-        let children = self.arguments(args, &targets)?;
+        let mut children = self.arguments(args, &targets)?;
         if mods.variadic
             && children
                 .last()
@@ -140,25 +180,171 @@ impl Typer<'_> {
         {
             return Err(reject("42804", "VARIADIC argument"));
         }
+        if window && (mods.distinct || !mods.order.is_empty()) {
+            return Err(reject("0A000", "window decoration"));
+        }
+        let mut order = Vec::new();
+        for (index, item) in (direct..).zip(mods.within.iter()) {
+            order.push(self.aggregate_key(index, item, &children[index])?);
+        }
+        if mods.distinct || !mods.order.is_empty() {
+            self.aggregate_order(&mut children, &actual, &mut mods, &mut order)?;
+        }
+        if let Some(f) = filter {
+            children.push(f)
+        }
+        if aggregate || window {
+            if children.iter().any(TypedExpr::has_set) {
+                return Err(reject("0A000", "set in aggregate or window"));
+            }
+            if children.iter().any(TypedExpr::has_window) {
+                return Err(reject(
+                    if window { "42P20" } else { "42803" },
+                    "nested window",
+                ));
+            }
+        }
+        let direct = if mods.within.is_empty() { 0 } else { direct };
+        let aggregate_level = if aggregate && !window {
+            Self::aggregate_level(&children, direct)?
+        } else {
+            0
+        };
         let set = self.catalog.returns_set(oid);
         let kind = Kind::Function {
             oid,
-            aggregate: false,
-            distinct: false,
-            order: Box::default(),
-            aggregate_level: 0,
+            aggregate,
+            distinct: mods.distinct,
+            order: order.into_boxed_slice(),
+            aggregate_level,
             window: None,
             set,
             variadic: detail.nvargs,
-            direct: 0,
+            direct,
         };
-        let call = self.node_with_signature(
-            kind,
-            result,
-            children,
-            targets.into_iter().map(|t| t as u32).collect(),
-        )?;
+        // A sort key can have resolved an unknown argument to text.
+        let argument_types = children[..targets.len()]
+            .iter()
+            .map(|c| c.ty.id.0)
+            .collect();
+        let call = self.node_with_signature(kind, result, children, argument_types)?;
         Ok(call)
+    }
+
+    fn aggregate_order(
+        &self,
+        children: &mut Vec<TypedExpr>,
+        actual: &[i64],
+        mods: &mut Modifiers<'_>,
+        order: &mut Vec<AggregateSortKey>,
+    ) -> Result<()> {
+        // findTargetlistEntrySQL99 compares the entire sort expression with
+        // each argument before the call's implicit cast. A written cast stays.
+        for key in mods.order.iter_mut() {
+            let expr = self.typed(&mut key.expr)?;
+            let index = children.iter().zip(actual).position(|(arg, &source)| {
+                if arg.oid() != source && matches!(arg.kind, Kind::Coerce(_)) {
+                    arg.children[0] == expr
+                } else {
+                    *arg == expr
+                }
+            });
+            let index = index.unwrap_or_else(|| {
+                children.push(expr);
+                children.len() - 1
+            });
+            let value = &mut children[index];
+            // addTargetToSortList resolves unknowns on the matched entry.
+            if value.oid() == UNKNOWNOID {
+                *value = self.output(value.clone())?;
+            }
+            let key = self.aggregate_key(index, key, value)?;
+            if !order.iter().any(|k| k.child == index) {
+                order.push(key);
+            }
+        }
+        if mods.distinct {
+            // transformDistinctClause runs after every ORDER BY key has
+            // a sort operator. Extra keys are not aggregate arguments.
+            if children.len() > actual.len() {
+                return Err(reject("42P10", "distinct aggregate order"));
+            }
+            for value in children {
+                if value.oid() == UNKNOWNOID {
+                    *value = self.output(value.clone())?;
+                }
+                self.require_comparison(value, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn aggregate_key(
+        &self,
+        child: usize,
+        key: &ast::SortedColumn,
+        value: &TypedExpr,
+    ) -> Result<AggregateSortKey> {
+        self.require_comparison(value, true)?;
+        let direction = key.order.unwrap_or(ast::SortOrder::Asc);
+        let nulls = key.nulls.unwrap_or_else(|| {
+            turso_pg_parser::translator::PostgreSQLTranslator::postgres_default_nulls_order(
+                direction,
+            )
+        });
+        Ok(AggregateSortKey {
+            child,
+            direction,
+            nulls,
+        })
+    }
+
+    // parse_agg.c check_agg_arguments. Local references in a subquery
+    // do not contribute to the level of the enclosing aggregate.
+    pub(super) fn aggregate_level(children: &[TypedExpr], direct: usize) -> Result<usize> {
+        let (direct, inputs) = children.split_at(direct);
+        let mut vars = usize::MAX;
+        let mut aggs = usize::MAX;
+        Self::input_levels(inputs, 0, &mut vars, &mut aggs);
+        let level = match vars.min(aggs) {
+            usize::MAX => 0,
+            n => n,
+        };
+        if aggs == level {
+            return Err(reject("42803", "nested aggregate"));
+        }
+        // Direct arguments are evaluated once per group. They cannot
+        // refer to a lower query level or depend on a peer aggregate.
+        if !direct.is_empty() {
+            vars = usize::MAX;
+            aggs = usize::MAX;
+            Self::input_levels(direct, 0, &mut vars, &mut aggs);
+            if vars < level || aggs <= level {
+                return Err(reject("42803", "direct aggregate arguments"));
+            }
+        }
+        Ok(level)
+    }
+
+    fn input_levels(items: &[TypedExpr], sublevels: usize, vars: &mut usize, aggs: &mut usize) {
+        for e in items {
+            match e.kind {
+                Kind::Column { depth, .. } if depth >= sublevels => {
+                    *vars = (*vars).min(depth - sublevels);
+                }
+                Kind::Function {
+                    aggregate: true,
+                    window: None,
+                    aggregate_level,
+                    ..
+                } if aggregate_level >= sublevels => {
+                    *aggs = (*aggs).min(aggregate_level - sublevels);
+                }
+                _ => {}
+            }
+            let inner = sublevels + usize::from(matches!(e.kind, Kind::Subquery { .. }));
+            Self::input_levels(&e.children, inner, vars, aggs);
+        }
     }
 
     pub(super) fn project(&self, row: &TypedExpr, name: &str) -> Result<Option<TypedExpr>> {

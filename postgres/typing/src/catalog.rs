@@ -17,6 +17,8 @@ pub trait Catalog: resolve::Catalog {
     fn default_opclass_types(&self, method: &str) -> Vec<i64>;
     fn negator(&self, operator: u32) -> u32;
     fn returns_set(&self, function: u32) -> bool;
+    /// Aggregate kind and number of direct arguments.
+    fn aggregate(&self, function: u32) -> Option<(char, usize)>;
 
     /// The oid of the type that the written type name `name` stands for.
     fn type_oid(&self, name: &str) -> Option<u32>;

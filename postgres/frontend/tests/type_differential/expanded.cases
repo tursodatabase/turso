@@ -1,5 +1,11 @@
 CREATE TEMP TABLE ty(i int, x float8, d date, a text, j jsonb)
 SELECT least(1::money / NULL, 1::money)
+SELECT percentile_cont(x) WITHIN GROUP (ORDER BY x) FROM ty
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM ty
+SELECT min() WITHIN GROUP (ORDER BY d USING ~<~) FROM ty
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x USING ~<~) OVER () FROM ty
+SELECT min(i ORDER BY i USING ~<~) FROM ty
+SELECT sum(i ORDER BY i USING =) FROM ty
 SELECT int4($1)
 SELECT ($1).int4
 SELECT pg_temp.varchar('a')
@@ -10,9 +16,12 @@ SELECT concat(VARIADIC ARRAY[1,2])
 SELECT jsonb_build_object(VARIADIC 1)
 SELECT 1::missingtype + missing FROM ty
 SELECT (generate_series(1,2), 1) IS DISTINCT FROM (1, 1)
+SELECT min(i ORDER BY 'a'::"char" USING ~<~) FROM ty
+SELECT min(DISTINCT i ORDER BY j::json) FROM ty
 SELECT ('1 day'::interval - '12:30:00+02')
 SELECT 'a'::text ORDER BY 'a'::json
 SELECT (NULL::point IS NULL)
+SELECT min(i ORDER BY NULL::int2vector) FROM ty
 SELECT CASE generate_series(1,2) WHEN 1 THEN true END
 SELECT i(ty), (ty).i FROM ty
 SELECT t.abs FROM (SELECT abs(-1)) AS t
@@ -32,6 +41,7 @@ SELECT 1::int4 = ANY(NULL)
 SELECT NULL = ANY(NULL)
 SELECT (NULL::integer) IS DISTINCT FROM 'nan'
 SELECT (NULL::int) IS NOT DISTINCT FROM 'x'
+SELECT COUNT(*) FILTER (WHERE true) FROM ty
 SELECT GREATEST(ROW(1,2), 'x')
 SELECT 'x'::record
 SELECT NULL::record
@@ -53,6 +63,16 @@ SELECT COALESCE(tsvector_update_trigger(), NULL)
 SELECT NULL::trigger
 SELECT NULL::void
 SELECT plpgsql_call_handler() UNION ALL SELECT NULL
+SELECT (SELECT max(min(i))) FROM ty
+SELECT (SELECT max(min(t.i) + s.i) FROM ty s) FROM ty t
+SELECT max((SELECT min(s.i) FROM ty s)) FROM ty t
+SELECT max((SELECT min(t.i) FROM ty s)) FROM ty t
+SELECT (SELECT max((SELECT min(t.i)))) FROM ty t
+SELECT (SELECT max((SELECT t.i))) FROM ty t GROUP BY 1
+VALUES (bit_and() WITHIN GROUP (ORDER BY bit_and(1)))
+VALUES (percentile_disc(0.5) WITHIN GROUP (ORDER BY min(1)))
+VALUES (bit_and() WITHIN GROUP (ORDER BY row_number() OVER ()))
+VALUES (bit_and() WITHIN GROUP (ORDER BY generate_series(1,3)))
 SELECT int4(DISTINCT '1')
 SELECT int4('1' ORDER BY 1)
 SELECT (1,2) < ((SELECT nosuch(1)),1,2)
@@ -61,6 +81,24 @@ SELECT (SELECT ROW(nosuch(1), nope.i))
 SELECT (SELECT nope.i), nosuch(1)
 SELECT nope.i IN (SELECT nosuch(1))
 SELECT (nope.i, 1) >= (SELECT nosuch(1),1)
+SELECT count(DISTINCT i+1 ORDER BY i+2) FROM ty
+SELECT count(DISTINCT i+1 ORDER BY i+1) FROM ty
+SELECT count(DISTINCT abs(i) ORDER BY abs(i+1)) FROM ty
+SELECT count(DISTINCT a COLLATE "C" ORDER BY a COLLATE "POSIX") FROM ty
+SELECT string_agg(DISTINCT v, ',' ORDER BY v) FROM (SELECT a::varchar AS v FROM ty) s
+SELECT string_agg(DISTINCT v, ',' ORDER BY v::text) FROM (SELECT a::varchar AS v FROM ty) s
+SELECT string_agg(DISTINCT v::text, ',' ORDER BY v) FROM (SELECT a::varchar AS v FROM ty) s
+SELECT string_agg(DISTINCT v::text, ',' ORDER BY v::text) FROM (SELECT a::varchar AS v FROM ty) s
+SELECT count(DISTINCT 'a'::text ORDER BY 'a') FROM ty
+SELECT count(DISTINCT j::json ORDER BY i) FROM ty
+SELECT count(DISTINCT i ORDER BY a, j::json) FROM ty
+SELECT count(DISTINCT $1), count($2 ORDER BY $2)
+SELECT count(DISTINCT 'a' ORDER BY 'a'), count('a')
+SELECT count(DISTINCT 'a' ORDER BY 'b')
+SELECT count(DISTINCT 'a' ORDER BY 'a','a')
+SELECT string_agg(a COLLATE "C", ',' ORDER BY a COLLATE "POSIX") FROM ty
+SELECT count(i ORDER BY a COLLATE "C", a COLLATE "POSIX") FROM ty
+SELECT string_agg(a COLLATE "C", ',' COLLATE "POSIX" ORDER BY i) FROM ty
 WITH RECURSIVE r(k) AS (SELECT 'a'::varchar(5) UNION ALL SELECT k::varchar FROM r) SELECT k FROM r
 WITH RECURSIVE r(k) AS (SELECT 1::numeric(9,2) UNION ALL SELECT k::numeric FROM r) SELECT k FROM r
 WITH RECURSIVE r(k) AS (SELECT 'a'::varchar(5)::varchar UNION ALL SELECT k::varchar FROM r) SELECT k FROM r
@@ -92,6 +130,23 @@ SELECT i AS z, sum(i) AS z FROM ty GROUP BY z
 SELECT i AS z, x AS z FROM ty GROUP BY 1,2
 SELECT i AS z, x AS z FROM ty ORDER BY z
 SELECT i AS z, i AS z FROM ty ORDER BY z
+SELECT min(f1(ROW(NULL, 'a'::text)) ORDER BY 1) OVER ()
+SELECT min(f1(ROW(NULL, 'a'::text))) OVER ()
+SELECT min(DISTINCT f1(ROW(NULL, 'a'::text))) OVER ()
+SELECT min((ROW(NULL,1)).f1 ORDER BY 1) OVER ()
+SELECT sum(DISTINCT 1) OVER ()
+SELECT min('bad' ORDER BY 1) OVER ()
+SELECT count(DISTINCT 'a') OVER ()
+SELECT DISTINCT count(1) ORDER BY count(DISTINCT 1)
+SELECT DISTINCT sum(i ORDER BY i DESC) FROM ty ORDER BY sum(i ORDER BY i)
+SELECT DISTINCT sum(i ORDER BY i) FROM ty ORDER BY sum(i)
+SELECT DISTINCT count(*) FROM ty ORDER BY count(*)
+SELECT DISTINCT sum(i ORDER BY i) FROM ty ORDER BY sum(i ORDER BY i ASC NULLS LAST)
+SELECT DISTINCT sum(i ORDER BY i) FROM ty ORDER BY sum(i ORDER BY i NULLS FIRST)
+SELECT DISTINCT sum(i ORDER BY i,i) FROM ty ORDER BY sum(i ORDER BY i)
+SELECT DISTINCT string_agg(a,a ORDER BY a) FROM ty ORDER BY string_agg(a,a)
+SELECT DISTINCT string_agg(a,i::text ORDER BY a) FROM ty ORDER BY string_agg(a,i::text ORDER BY i::text)
+SELECT DISTINCT rank(1) WITHIN GROUP (ORDER BY i) FROM ty ORDER BY rank(1) WITHIN GROUP (ORDER BY i DESC)
 SELECT sum(i ORDER BY ROW(i,x) USING >) FROM ty
 SELECT 1 FROM ty ORDER BY ROW(i,x) USING <
 SELECT 1 FROM ty ORDER BY ROW(i,x) USING =
@@ -104,6 +159,12 @@ SELECT 1 FROM ty ORDER BY i USING >
 SELECT 1 FROM ty ORDER BY i USING =
 SELECT row_number() OVER (ORDER BY ROW(i,x) USING <) FROM ty
 SELECT ROW(i,j) > ROW(i,j) FROM ty
+SELECT DISTINCT sum(i ORDER BY i USING >) FROM ty ORDER BY sum(i ORDER BY i)
+SELECT DISTINCT sum(i ORDER BY i USING >) FROM ty ORDER BY sum(i ORDER BY i DESC)
+SELECT DISTINCT sum(i ORDER BY i USING < NULLS FIRST) FROM ty ORDER BY sum(i ORDER BY i)
+SELECT DISTINCT sum(i ORDER BY i USING < NULLS LAST) FROM ty ORDER BY sum(i ORDER BY i ASC)
+SELECT DISTINCT string_agg(a,a ORDER BY a USING ~<~) FROM ty ORDER BY string_agg(a,a ORDER BY a)
+SELECT DISTINCT sum(i ORDER BY i ASC,i DESC) FROM ty ORDER BY sum(i ORDER BY i ASC)
 SELECT DISTINCT i IS NULL FROM ty ORDER BY i IS NOT NULL
 SELECT DISTINCT (i=1) IS TRUE FROM ty ORDER BY (i=1) IS FALSE
 SELECT DISTINCT (i=1) IS NOT TRUE FROM ty ORDER BY (i=1) IS TRUE
