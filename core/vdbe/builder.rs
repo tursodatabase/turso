@@ -2958,10 +2958,17 @@ impl ProgramBuilder {
             change_cnt_on,
             readonly: self.flags.readonly(),
             reads_database_file: self.flags.reads_database_file(),
+            // At run time, only the metadata of the result columns reads the
+            // tables (see Statement::get_column_name), so a program without
+            // result columns, such as an INSERT without RETURNING, keeps none.
+            table_references: if self.result_columns.is_empty() {
+                TableReferences::new_empty()
+            } else {
+                self.table_references
+            },
             result_columns: self.result_columns,
             result_column_types: self.result_column_types,
             result_array_decode: self.result_array_decode,
-            table_references: self.table_references,
             sql: sql.to_string(),
             refreshes_analyze_stats: sql
                 .trim_start()
