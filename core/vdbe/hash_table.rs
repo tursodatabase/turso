@@ -143,7 +143,9 @@ pub struct HashEntry {
     /// these are the result columns needed from the build table, stored in
     /// column index order as specified during hash table construction. One
     /// list holds both, so that an entry makes one allocation and not two.
-    values: Vec<Value>,
+    /// The list does not grow, thus a boxed slice holds it without the 8
+    /// bytes of a capacity.
+    values: BoxedSlice<Value>,
     /// The number of join key values at the start of `values`.
     num_keys: usize,
 }
@@ -173,13 +175,14 @@ impl HashEntry {
     }
 
     /// An entry whose `values` hold `num_keys` join key values, then the
-    /// payload values.
+    /// payload values. The callers make `values` with no free room, thus the
+    /// conversion to a boxed slice does not copy it.
     #[turso_macros::spec(requires: num_keys <= values.len())]
     fn from_values(hash: u64, values: Vec<Value>, num_keys: usize, rowid: i64) -> Self {
         Self {
             hash,
             rowid,
-            values,
+            values: values.into_boxed_slice(),
             num_keys,
         }
     }
