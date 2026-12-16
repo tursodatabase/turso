@@ -1213,6 +1213,10 @@ impl HashTable {
     /// When memory budget is exceeded, triggers grace hash join by partitioning and spilling.
     /// Rows with NULL join keys are skipped since NULL != NULL in SQL.
     /// (This is specific to hash join semantics, not DISTINCT.)
+    ///
+    /// An entry keeps its key values and its payload values in one list, thus
+    /// a row with payload values joins the two lists. [Self::insert_row] takes
+    /// the row as one list, as HashBuild makes it.
     pub fn insert(
         &mut self,
         key_values: Vec<Value>,
@@ -1221,8 +1225,26 @@ impl HashTable {
         metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<()> {
         let mut values = key_values;
-        values.try_reserve_exact(payload_values.len())?;
-        values.extend(payload_values);
+        if !payload_values.is_empty() {
+            values.try_reserve_exact(payload_values.len())?;
+            values.extend(payload_values);
+        }
+        self.insert_row(values, rowid, metrics)
+    }
+
+    /// As [Self::insert], for a row whose `values` hold the join key values and
+    /// then the payload values. The entry keeps the list as it is.
+    pub fn insert_row(
+        &mut self,
+        values: Vec<Value>,
+        rowid: i64,
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<()> {
+        turso_assert!(
+            values.len() >= self.num_keys,
+            "a row holds the join key values of the hash table",
+            { "values": values.len(), "num_keys": self.num_keys }
+        );
         let pending = PendingHashInsert { values, rowid };
         match self.insert_pending(pending, metrics)? {
             HashInsertResult::Done => Ok(IOResult::Done(())),

@@ -39,13 +39,16 @@ fn insert_integer_entries(ht: &mut HashTable, count: usize) {
     }
 }
 
-/// Insert entries with integer keys and text payload
+/// Insert entries with integer keys and text payload. Each row is one list of
+/// its key and its payload value, as HashBuild makes it.
 fn insert_entries_with_text_payload(ht: &mut HashTable, count: usize, text_size: usize) {
     let payload_text: String = "x".repeat(text_size);
     for i in 0..count {
-        let key = turso_core::alloc::vec![Value::from_i64(i as i64)];
-        let payload = turso_core::alloc::vec![Value::Text(payload_text.clone().into())];
-        let _ = ht.insert(key, i as i64, payload, None);
+        let values = turso_core::alloc::vec![
+            Value::from_i64(i as i64),
+            Value::Text(payload_text.clone().into())
+        ];
+        let _ = ht.insert_row(values, i as i64, None);
     }
 }
 
