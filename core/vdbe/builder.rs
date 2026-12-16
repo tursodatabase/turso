@@ -360,9 +360,11 @@ pub struct ProgramBuilder {
     write_databases: BitSet,
     /// Set of attached database IDs that need read transactions.
     read_databases: BitSet,
-    /// Schema cookies for attached databases at prepare time.
+    /// Schema cookies for attached databases at prepare time. The main
+    /// database is not in it: its cookie comes from the schema.
     write_database_cookies: HashMap<usize, u32>,
-    /// Schema cookies for attached databases opened for reading.
+    /// Schema cookies for attached databases opened for reading. The main
+    /// database is not in it: its cookie comes from the schema.
     read_database_cookies: HashMap<usize, u32>,
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
@@ -2543,8 +2545,11 @@ impl ProgramBuilder {
         let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         self.txn_mode = TransactionMode::Write;
         self.write_databases.set(database_id)?;
-        self.write_database_cookies
-            .insert(database_id, schema_cookie);
+        // The epilogue reads the cookie of the main database from its schema.
+        if database_id != crate::MAIN_DB_ID {
+            self.write_database_cookies
+                .insert(database_id, schema_cookie);
+        }
         Ok(schema_cookie)
     }
 
@@ -2570,8 +2575,11 @@ impl ProgramBuilder {
             self.txn_mode = TransactionMode::Read;
         }
         self.read_databases.set(database_id)?;
-        self.read_database_cookies
-            .insert(database_id, schema_cookie);
+        // The epilogue reads the cookie of the main database from its schema.
+        if database_id != crate::MAIN_DB_ID {
+            self.read_database_cookies
+                .insert(database_id, schema_cookie);
+        }
         Ok(schema_cookie)
     }
 
