@@ -347,7 +347,7 @@ mod tests {
     ) -> (ast::Stmt, Vec<(usize, String)>) {
         let parsed = crate::parse(sql).unwrap();
         let translator = translator.with_source_text(sql);
-        let stmt = translator.translate(&parsed).unwrap();
+        let stmt = translator.prepare(&parsed).unwrap();
         (stmt, translator.type_name_splices())
     }
 

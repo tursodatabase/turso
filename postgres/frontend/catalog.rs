@@ -117,7 +117,7 @@ impl PostgresDialect {
         };
         let translator =
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
-        match translator.translate_with_prereqs(&parse_result) {
+        match translator.prepare_with_prereqs(&parse_result) {
             Ok(translated) => Ok((Some(translated.cmd), consumed)),
             Err(e) if conn.is_some() && turso_pg_parser::is_query(&parse_result) => {
                 Err(crate::error::sql_parse_error(e))
@@ -231,9 +231,7 @@ impl Dialect for PostgresDialect {
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
         let translator =
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
-        let stmt = translator
-            .translate(&parse_result)
-            .map_err(sql_parse_error)?;
+        let stmt = translator.prepare(&parse_result).map_err(sql_parse_error)?;
         match stmt {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
                 let table = BTreeTable::from_create_table_ast(
@@ -263,9 +261,7 @@ impl Dialect for PostgresDialect {
         let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
         let translator =
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
-        let stmt = translator
-            .translate(&parse_result)
-            .map_err(sql_parse_error)?;
+        let stmt = translator.prepare(&parse_result).map_err(sql_parse_error)?;
         match stmt {
             stmt @ turso_core::ast::Stmt::CreateTable { .. } => Ok(stmt),
             _ => Err(sqlstate_error(
@@ -6143,7 +6139,7 @@ fn ddl_with_user_names(
         return sql.to_string();
     };
     let translator = turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
-    if translator.translate(&parse_result).is_err() {
+    if translator.prepare(&parse_result).is_err() {
         return sql.to_string();
     }
     let mut names: Vec<(usize, NamespaceId, String)> =

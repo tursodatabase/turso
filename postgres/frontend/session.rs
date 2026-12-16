@@ -756,7 +756,7 @@ fn translate_statement<'a>(
             .collect::<Result<_>>()?,
     );
     let translated = translator
-        .translate_with_prereqs(&parse_result)
+        .prepare_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
     sql_functions::check_catalog_qualified_calls(
         &pg_conn.conn,
