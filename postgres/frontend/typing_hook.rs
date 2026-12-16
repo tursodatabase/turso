@@ -226,6 +226,14 @@ impl Statement {
         Ok(())
     }
 
+    fn target_column(&self, table: &turso_core::schema::Table, index: usize) -> Result<Column> {
+        if index == turso_core::schema::ROWID_SENTINEL {
+            return Ok(Column::rowid());
+        }
+        let column = &table.columns()[index];
+        self.catalog.column(table.name(), column)
+    }
+
     fn descriptor(
         &self,
         table: &turso_core::schema::Table,
@@ -428,6 +436,78 @@ impl Statement {
     fn query_depth(&self) -> usize {
         self.state.borrow().queries.len()
     }
+    fn insert_columns(&self, table: &turso_core::schema::Table, columns: &[usize]) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut state = self.state.borrow_mut();
+        for &index in columns {
+            if !seen.insert(index) {
+                return Err(crate::sqlstate_error(
+                    "42701",
+                    "duplicate INSERT column",
+                    None,
+                ));
+            }
+            state.insert.push(self.target_column(table, index)?);
+        }
+        Ok(())
+    }
+    fn update_column(
+        &self,
+        table: &turso_core::schema::Table,
+        index: usize,
+        duplicate: bool,
+        default: bool,
+    ) -> Result<()> {
+        let col = self.target_column(table, index)?;
+        if duplicate {
+            return Err(crate::sqlstate_error(
+                "42601",
+                format!("column \"{}\" specified more than once in UPDATE", col.name),
+                None,
+            ));
+        }
+        let mut state = self.state.borrow_mut();
+        let State {
+            returning,
+            set_values,
+            ..
+        } = &mut *state;
+        let typer = self.typer();
+        let clauses = &mut returning.query.clauses;
+        // DEFAULT has no operands to bind. Its type comes from the target.
+        if default {
+            clauses.push(
+                typer
+                    .assigned(&mut ast::Expr::Default, &col, false)
+                    .map_err(analysis_error)?,
+            );
+        } else {
+            let idx = set_values
+                .pop_front()
+                .ok_or_else(|| crate::error::not_supported("multi-column assignment"))?;
+            clauses[idx] = typer
+                .assign(clauses[idx].clone(), &col)
+                .map_err(analysis_error)?;
+        }
+        Ok(())
+    }
+
+    fn start_query(&self, compound: bool, insert: bool) {
+        self.state.borrow_mut().queries.push(Query {
+            compound,
+            insert,
+            ..Default::default()
+        });
+    }
+    fn start_arm(&self, select: &ast::OneSelect, order_by: &[ast::SortedColumn]) {
+        let mut state = self.state.borrow_mut();
+        let q = state.queries.last_mut().unwrap();
+        q.left = std::mem::take(&mut q.arm.query);
+        q.arm = Arm::new(select, order_by);
+        q.arm.insert = q.insert && !q.compound;
+        q.arm.output = !q.compound && !q.insert;
+    }
+
     fn column(&self, table: ast::TableInternalId, context: &dyn BoundColumns) -> Result<()> {
         let (source, depth) = context
             .source(table)

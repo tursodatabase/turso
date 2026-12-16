@@ -1818,13 +1818,14 @@ fn collect_set_clauses_for_upsert(
     for set in set_items {
         let values = split_update_set_values(set.expr.clone(), set.col_names.len())?;
         for (cn, mut e) in set.col_names.iter().zip(values) {
+            let default = matches!(e.as_ref(), ast::Expr::Default);
             let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
                     let col = &table.columns()[*idx];
                     col.ensure_not_generated("UPDATE", cn.as_str())?;
                     col.ensure_update_value_allowed(&e, cn.as_str())?;
-                    if matches!(e.as_ref(), ast::Expr::Default) {
+                    if default {
                         e = column_default_expr(col, table.is_strict(), resolver)?;
                     }
                     *idx
@@ -1834,7 +1835,11 @@ fn collect_set_clauses_for_upsert(
                     None => bail_parse_error!("no such column: {}", cn),
                 },
             };
-            if let Some(existing) = out.iter_mut().find(|(i, _)| *i == idx) {
+            let existing = out.iter_mut().find(|(i, _)| *i == idx);
+            if let Some(typing) = resolver.statement {
+                typing.update_column(table, idx, existing.is_some(), default)?;
+            }
+            if let Some(existing) = existing {
                 existing.1 = e;
             } else {
                 out.push((idx, e));
