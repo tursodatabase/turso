@@ -297,6 +297,133 @@ async fn configured_value_limit_does_not_cap_packed_records() -> turso::Result<(
 }
 
 #[tokio::test]
+async fn strict_type_check_validates_after_affinity_conversion() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v TEXT) STRICT",
+        (),
+    )
+    .await?;
+    conn.execute("CREATE INDEX idx_t_k ON t(k)", ()).await?;
+    conn.execute("INSERT INTO t VALUES (1, 1, 'x')", ()).await?;
+    conn.execute("BEGIN", ()).await?;
+    conn.execute("UPDATE t SET v = 'changed' WHERE id = 1", ())
+        .await?;
+    conn.set_sql_limits(limits(Some(2), None, None))?;
+    let result = conn
+        .execute("UPDATE t SET k = 2, v = 123 WHERE id = 1", ())
+        .await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+    conn.execute("COMMIT", ()).await?;
+    conn.set_sql_limits(SqlLimits::new())?;
+    let mut rows = conn.query("SELECT k, v FROM t", ()).await?;
+    let row = rows.next().await?.unwrap();
+    assert_eq!(row.get::<i64>(0)?, 1);
+    assert_eq!(row.get::<String>(1)?, "changed");
+    assert!(rows.next().await?.is_none());
+    // The failed statement must not leave index entries for the rejected row.
+    let mut rows = conn
+        .query("SELECT v FROM t INDEXED BY idx_t_k WHERE k = 1", ())
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "changed");
+    assert!(rows.next().await?.is_none());
+    let mut rows = conn
+        .query("SELECT count(*) FROM t INDEXED BY idx_t_k WHERE k = 2", ())
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn packed_cdc_records_are_exempt_from_the_value_limit() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(a BLOB, b BLOB)", ()).await?;
+    conn.execute("PRAGMA capture_data_changes_conn('full')", ())
+        .await?;
+    conn.set_sql_limits(limits(Some(64), None, None))?;
+    // Each column value fits the limit. The CDC row also packs the before and
+    // after records, which are opaque records and larger than the value limit.
+    conn.execute("INSERT INTO t VALUES (zeroblob(40), zeroblob(40))", ())
+        .await?;
+    let mut rows = conn
+        .query("SELECT count(*) FROM turso_cdc WHERE change_type = 1", ())
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn json_aggregates_enforce_the_value_limit_while_parsing() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+
+    // The empty inner array contains no elements, so its final JSONB is one
+    // byte. The aggregate header takes the second byte.
+    conn.set_sql_limits(limits(Some(2), None, None))?;
+    let mut rows = conn
+        .query("SELECT jsonb_group_array(json('[]'))", ())
+        .await?;
+    let row = rows.next().await?.unwrap();
+    assert_eq!(row.get_value(0)?, turso::Value::Blob(vec![0x1b, 0x0b]));
+
+    conn.set_sql_limits(limits(Some(4), None, None))?;
+    let mut rows = conn
+        .query("SELECT jsonb_group_array(json('[1]'))", ())
+        .await?;
+    let row = rows.next().await?.unwrap();
+    assert_eq!(
+        row.get_value(0)?,
+        turso::Value::Blob(vec![0x3b, 0x2b, 0x13, 0x31])
+    );
+
+    // The inner 12-digit number fills the 13-byte parse budget with its
+    // placeholder header. Growing the header to two bytes exceeds the budget
+    // and must report TooBig, not malformed JSON.
+    conn.set_sql_limits(limits(Some(14), None, None))?;
+    let result = conn
+        .query("SELECT jsonb_group_array(json('123456789012'))", ())
+        .await?
+        .next()
+        .await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn json_labels_and_concat_ws_separators_use_lossy_lengths() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+
+    conn.set_sql_limits(limits(Some(64), None, None))?;
+    let result = conn
+        .query("SELECT jsonb_group_object(?, 1)", [vec![0xffu8; 20]])
+        .await?
+        .next()
+        .await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+
+    conn.set_sql_limits(limits(Some(119), None, None))?;
+    let mut rows = conn
+        .query(
+            "SELECT octet_length(concat_ws(?, 'x', 'y'))",
+            [vec![0xffu8; 39]],
+        )
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 119);
+
+    conn.set_sql_limits(limits(Some(118), None, None))?;
+    let result = conn
+        .query("SELECT concat_ws(?, 'x', 'y')", [vec![0xffu8; 39]])
+        .await?
+        .next()
+        .await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn explain_rows_respect_limits() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
     let conn = db.connect()?;
