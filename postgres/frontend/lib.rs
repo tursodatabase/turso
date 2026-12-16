@@ -70,6 +70,10 @@ pub use turso_core::{
 #[path = "tests/type_differential/mod.rs"]
 mod type_differential;
 
+#[cfg(test)]
+#[path = "tests/type_differential/execution.rs"]
+mod type_execution;
+
 pub mod vtab {
     pub use turso_core::VirtualTable;
 }
