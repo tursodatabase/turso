@@ -3,7 +3,7 @@ use crate::alloc::{
     ALLOC_ERR_MSG,
 };
 use crate::ast::SortOrder;
-use crate::mvcc::clock::LogicalClock;
+use crate::mvcc::clock::{ClockLocked, LogicalClock};
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
 use crate::mvcc::sqlite_schema_row::{types_table_root_page, SqliteSchemaRow};
 #[cfg(any(test, injected_yields))]
@@ -73,7 +73,9 @@ mod version_chain;
 pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointStateMachine};
 
 mod group_commit;
+mod protocol;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
+use protocol::{ExclusiveProtocolTx, ExclusiveTx, LastCommittedTs};
 
 #[cfg(feature = "conn_raw_api")]
 use super::persistent_storage::logical_log::{
@@ -1321,63 +1323,10 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     portable_logical_changes: bool,
     /// The write counter and the abort flag. The cursors of the transaction keep a clone.
     shared: Arc<TxSharedState>,
-    /// The state of this transaction in the protocol of `turso_protocols::mvcc`.
-    #[cfg(debug_assertions)]
+    /// The state of this transaction in the protocol of `turso_protocols::mvcc`. It is
+    /// empty in release builds, because they do not step the protocol.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     exclusive_protocol: ExclusiveProtocolTx,
-}
-
-/// The state of a transaction in the protocol of `turso_protocols::mvcc`. Debug builds
-/// step it at each event of the protocol and check that core does only what the
-/// protocol allows. Each step reads the shared values that core read at that event,
-/// not a global copy, because each step of the protocol is one atomic action of core.
-#[cfg(debug_assertions)]
-struct ExclusiveProtocolTx(Mutex<excl::Tx>);
-
-#[cfg(debug_assertions)]
-impl Debug for ExclusiveProtocolTx {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ExclusiveProtocolTx")
-            .field(&self.0.lock().phase)
-            .finish()
-    }
-}
-
-#[cfg(debug_assertions)]
-impl ExclusiveProtocolTx {
-    /// The transaction `tx_id` after the step `BeginTx` at `begin_ts`.
-    fn begin(tx_id: TxID, begin_ts: u64) -> Self {
-        let protocol_tx = ExclusiveProtocolTx(Mutex::new(excl::INITIAL_TX));
-        let begin_shared = excl::Shared {
-            clock: begin_ts,
-            ..excl::INITIAL_SHARED
-        };
-        protocol_tx.step(tx_id, begin_shared, excl::Event::BeginTx, "BeginTx");
-        protocol_tx
-    }
-
-    /// Runs `event` of the transaction `tx_id` on the shared values `shared` and keeps the
-    /// new state. Panics when the protocol does not allow `event` in the current phase.
-    fn step(
-        &self,
-        tx_id: TxID,
-        shared: excl::Shared,
-        event: excl::Event,
-        event_name: &str,
-    ) -> (excl::Shared, excl::Tx, Option<excl::AcquireResult>) {
-        let mut tx = self.0.lock();
-        let Some((shared, next_tx, result)) = excl::step(shared, tx_id, *tx, event) else {
-            panic!(
-                "excl::step refused {event_name} of tx {tx_id} in phase {:?}",
-                tx.phase
-            );
-        };
-        *tx = next_tx;
-        (shared, next_tx, result)
-    }
-
-    fn phase(&self) -> excl::Phase {
-        self.0.lock().phase
-    }
 }
 
 /// The state of a transaction that its cursors read. It is in one `Arc`, so that a cursor
@@ -1405,18 +1354,6 @@ impl TxSharedState {
 }
 
 impl<A: RowVersionAllocator> Transaction<A> {
-    /// Stores `Committed(end_ts)`. This is the step `CommitMarkCommitted` of the protocol.
-    fn mark_committed(&self, end_ts: u64) {
-        self.state.store(TransactionState::Committed(end_ts));
-        #[cfg(debug_assertions)]
-        self.exclusive_protocol.step(
-            self.tx_id,
-            excl::INITIAL_SHARED,
-            excl::Event::CommitMarkCommitted,
-            "CommitMarkCommitted",
-        );
-    }
-
     fn new(
         tx_id: u64,
         begin_ts: u64,
@@ -1441,7 +1378,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             holds_blocking_checkpoint_read: AtomicBool::new(false),
             shared: Arc::new(TxSharedState::new()),
             created_table_ids: Mutex::new(Vec::new()),
-            #[cfg(debug_assertions)]
             exclusive_protocol: ExclusiveProtocolTx::begin(tx_id, begin_ts),
         }
     }
@@ -2364,22 +2300,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             mvcc_store.notify_committed_dependents(tx.value());
             mvcc_store.unlock_commit_lock_if_held(tx.value());
             mvcc_store.publish_committed_tx(tx.value(), end_ts);
-            // Group commit has no exclusive transactions, so this commit holds nothing to
-            // release. The protocol still takes the step that ends the commit.
-            #[cfg(debug_assertions)]
-            {
-                let holder = mvcc_store.exclusive_tx.load(Ordering::Acquire);
-                debug_assert!(!excl::is_holder(holder, owner_tx));
-                tx.value().exclusive_protocol.step(
-                    owner_tx,
-                    excl::Shared {
-                        exclusive_tx: holder,
-                        ..excl::INITIAL_SHARED
-                    },
-                    excl::Event::ReleaseExclusiveTx,
-                    "ReleaseExclusiveTx",
-                );
-            }
+            mvcc_store.exclusive_tx.end_group_commit(tx.value());
         }
         crate::without_allocation_faults!(mvcc_store.remove_tx(owner_tx));
         Ok(())
@@ -3536,7 +3457,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 #[cfg(any(test, injected_yields))]
                 let yield_context = self.yield_context();
 
-                let end_ts = mvcc_store.get_commit_timestamp(|ts| {
+                let end_ts = mvcc_store.get_commit_timestamp(|ts, locked| {
                     turso_assert!(
                         ts > tx.begin_ts,
                         "end_ts must be strictly greater than begin_ts"
@@ -3544,8 +3465,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
 
                     // First we check if there is exclusive conflict, if there is then we won't
                     // commit txn.
-                    let exclusive_holder = mvcc_store.exclusive_tx.load(Ordering::Acquire);
-                    if excl::commit_conflict(exclusive_holder, self.tx_id) {
+                    if mvcc_store
+                        .exclusive_tx
+                        .commit_conflict(locked, tx, ts, read_only)
+                    {
                         // A non-CONCURRENT transaction is holding the exclusive lock, we must abort.
                         turso_assert_reachable!("commit aborted due to exclusive tx conflict");
                         exclusive_conflict = true;
@@ -3599,41 +3522,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         schema_conflict = true;
                     }
 
-                    if let Some(state) =
-                        excl::prepare_state(exclusive_conflict, schema_conflict, read_only, ts)
-                    {
-                        tx.state.store(state);
-                    }
-                    #[cfg(debug_assertions)]
-                    {
-                        let observed = excl::Shared {
-                            clock: ts,
-                            exclusive_tx: exclusive_holder,
-                            ..excl::INITIAL_SHARED
-                        };
-                        let (observed, protocol_tx, _) = tx.exclusive_protocol.step(
-                            self.tx_id,
-                            observed,
-                            excl::Event::CommitTakeTimestamp { read_only },
-                            "CommitTakeTimestamp",
-                        );
-                        debug_assert_eq!(
-                            protocol_tx.phase,
-                            excl::Phase::Prepared {
-                                conflict: exclusive_conflict,
-                                end_ts: ts
-                            },
-                            "CommitTakeTimestamp of tx {} differs from core",
-                            self.tx_id
-                        );
-                        let (_, protocol_tx, _) = tx.exclusive_protocol.step(
-                            self.tx_id,
-                            observed,
-                            excl::Event::CommitStoreState { schema_conflict },
-                            "CommitStoreState",
-                        );
-                        debug_assert_eq!(protocol_tx.state, tx.state.load());
-                    }
+                    tx.prepare(locked, exclusive_conflict, schema_conflict, read_only, ts);
                 });
                 // We allow reads from happening. Exlusive means there is a single writer.
                 if exclusive_conflict && !read_only {
@@ -4925,7 +4814,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// exclusive transactions to support single-writer semantics for compatibility with SQLite.
     ///
     /// If there is no exclusive transaction, the field is set to `NO_EXCLUSIVE_TX`.
-    exclusive_tx: AtomicU64,
+    exclusive_tx: ExclusiveTx,
     commit_coordinator: Arc<CommitCoordinator>,
     global_header: Arc<RwLock<Option<DatabaseHeader>>>,
     /// Held by checkpoints only during the brief in-memory publish phase; the I/O-heavy
@@ -4968,7 +4857,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// The timestamp of the last committed transaction.
     /// If there are two concurrent BEGIN (non-CONCURRENT) transactions, and one tries to promote
     /// to exclusive, it will abort if another transaction committed after its begin timestamp.
-    last_committed_tx_ts: AtomicU64,
+    last_committed_tx_ts: LastCommittedTs,
     /// `end_ts` of the most recent tx whose header was written into
     /// `global_header`. Used to gate header writes at both
     /// `EndCommitLogicalLog` and `FinalizeCommit` so an older commit
@@ -5143,7 +5032,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             next_table_id: AtomicI64::new(-2), // table id -1 / root page 1 is always sqlite_schema.
             clock,
             storage,
-            exclusive_tx: AtomicU64::new(NO_EXCLUSIVE_TX),
+            exclusive_tx: ExclusiveTx::new(),
             commit_coordinator: Arc::new(CommitCoordinator::new()),
             global_header: Arc::new(RwLock::new(None)),
             backfill_floor: Arc::new(RwLock::new(WalPos::ORIGIN)),
@@ -5155,7 +5044,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             checkpoint_full_scan_min_snapshot_ts: AtomicU64::new(0),
             durable_txid_max: AtomicU64::new(0),
             last_committed_schema_change_ts: AtomicU64::new(0),
-            last_committed_tx_ts: AtomicU64::new(0),
+            last_committed_tx_ts: LastCommittedTs::new(),
             last_global_header_ts: AtomicU64::new(0),
             table_id_to_last_rowid: RwLock::new(HashMap::default()),
             sequence_watermarks: Mutex::new(HashMap::default()),
@@ -6867,7 +6756,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             pager.mvcc_refresh_if_db_changed();
             let read_mark = WalPos::from_pair(pager.wal_pos());
             let mut schema_stale = false;
-            let begin_ts = self.clock.get_timestamp(|ts| {
+            let begin_ts = self.clock.get_timestamp(|ts, _| {
                 let schema_generation = self.schema_generation();
                 if expected_schema_generation.is_some_and(|exp| exp != schema_generation) {
                     schema_stale = true;
@@ -6915,17 +6804,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     // that so a failed begin doesn't leave a phantom Active txn
                     // pinning the LWM forever.
                     if maybe_existing_tx_id.is_none() {
-                        #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-                        let removed_tx = self.txs.remove(&tx_id);
-                        #[cfg(debug_assertions)]
-                        if let Some(removed_tx) = removed_tx {
-                            removed_tx.value().exclusive_protocol.step(
-                                tx_id,
-                                excl::INITIAL_SHARED,
-                                excl::Event::RemoveTx,
-                                "RemoveTx",
-                            );
-                        }
+                        self.remove_tx_entry(tx_id);
                     }
                     unlock_checkpoint_guard();
                 })?;
@@ -6955,44 +6834,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     "begin_exclusive_tx: tx_id={} failed with Busy on pager_commit_lock",
                     tx_id
                 );
-                #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-                let removed_tx = if maybe_existing_tx_id.is_none() {
-                    self.txs.remove(&tx_id)
-                } else {
-                    None
-                };
-                if !already_exclusive {
-                    self.release_exclusive_tx(&tx_id);
-                }
-                // A fresh transaction leaves the map before it gives up `exclusive_tx`,
-                // but the protocol gives it up first. No other transaction sees the
-                // difference: only the holder of `exclusive_tx` scans the map.
-                #[cfg(debug_assertions)]
-                {
-                    let tx_entry = removed_tx.or_else(|| self.txs.get(&tx_id));
-                    if let Some(tx_entry) = tx_entry {
-                        let protocol = &tx_entry.value().exclusive_protocol;
-                        if !already_exclusive {
-                            protocol.step(
-                                tx_id,
-                                excl::Shared {
-                                    exclusive_tx: tx_id,
-                                    ..excl::INITIAL_SHARED
-                                },
-                                excl::Event::GiveUpExclusiveTx,
-                                "GiveUpExclusiveTx",
-                            );
-                        }
-                        if maybe_existing_tx_id.is_none() {
-                            protocol.step(
-                                tx_id,
-                                excl::INITIAL_SHARED,
-                                excl::Event::RemoveTx,
-                                "RemoveTx",
-                            );
-                        }
-                    }
-                }
+                self.undo_exclusive_begin(
+                    tx_id,
+                    maybe_existing_tx_id.is_none(),
+                    !already_exclusive,
+                );
                 unlock_checkpoint_guard();
                 return Err(LimboError::Busy);
             }
@@ -7135,7 +6981,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let read_mark = WalPos::from_pair(pager.wal_pos());
         let mut schema_stale = false;
         let mut schema_change_unpublished = false;
-        let begin_ts = self.clock.get_timestamp(|ts| {
+        let begin_ts = self.clock.get_timestamp(|ts, _| {
             // Capture header (cookie) + schema_generation INSIDE the clock so they are
             // consistent with the root map at insert time: a passive publish runs under this
             // same clock, so it cannot interleave between this capture and the insert.
@@ -7235,14 +7081,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "committed writer must be visible in finalized_tx_states before leaving txs",
                 { "tx_id": tx_id }
             );
-            #[cfg(debug_assertions)]
-            tx.exclusive_protocol.step(
-                tx_id,
-                excl::INITIAL_SHARED,
-                excl::Event::RemoveTx,
-                "RemoveTx",
-            );
-            self.txs.remove(&tx_id);
+            self.remove_tx_entry(tx_id);
             // The epoch collector of `txs` frees the removed transaction later,
             // often many transactions later. The write set holds a reference to
             // each version chain that the transaction wrote, so free it now. No
@@ -7591,14 +7430,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 dep_tx.shared.abort_now.store(true, Ordering::Release);
             }
         }
-        tx.state.store(TransactionState::Aborted);
-        #[cfg(debug_assertions)]
-        tx.exclusive_protocol.step(
-            tx_id,
-            excl::INITIAL_SHARED,
-            excl::Event::RollbackTx,
-            "RollbackTx",
-        );
+        tx.mark_aborted();
         drop(dep_set);
         tracing::trace!("abort(tx_id={})", tx_id);
         self.unlock_commit_lock_if_held(tx);
@@ -7789,35 +7621,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // In such case, we should not let older commit to set lower value than previous.
         // This value is used in checkpointing as a watermark boundary, and an incorrect
         // lower value can cause data loss / corruption.
-        let (Ok(last_committed_ts) | Err(last_committed_ts)) = self
-            .last_committed_tx_ts
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
-                excl::publish(last, end_ts)
-            });
-        // `cleanup_dropped_commit` publishes again when the statement stops after the
-        // commit published and released. That publish changes nothing, so it is not a
-        // step of the protocol.
-        #[cfg(debug_assertions)]
-        if tx.exclusive_protocol.phase() == excl::Phase::Finished {
-            debug_assert!(last_committed_ts >= end_ts);
-        } else {
-            debug_assert_eq!(
-                tx.exclusive_protocol.phase(),
-                excl::Phase::Publishing(end_ts),
-                "CommitPublishTimestamp of tx {} differs from core",
-                tx.tx_id
-            );
-            let (observed, _, _) = tx.exclusive_protocol.step(
-                tx.tx_id,
-                excl::Shared {
-                    last_committed: last_committed_ts,
-                    ..excl::INITIAL_SHARED
-                },
-                excl::Event::CommitPublishTimestamp,
-                "CommitPublishTimestamp",
-            );
-            debug_assert_eq!(observed.last_committed, last_committed_ts.max(end_ts));
-        }
+        let last_committed_ts = self.last_committed_tx_ts.publish(tx, end_ts);
         if last_committed_ts <= end_ts {
             global_header.replace(tx_header);
         }
@@ -8158,51 +7962,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Returns true if the given transaction is the exclusive transaction.
     #[inline]
     pub fn is_exclusive_tx(&self, tx_id: &TxID) -> bool {
-        excl::is_holder(self.exclusive_tx.load(Ordering::Acquire), *tx_id)
+        excl::is_holder(self.exclusive_tx.holder(), *tx_id)
     }
 
     /// Returns true if the exclusive transaction is committing a schema cookie other than
     /// `global_schema_cookie`, and has already taken its commit timestamp.
     fn exclusive_tx_has_unpublished_schema_cookie(&self, global_schema_cookie: u32) -> bool {
-        let Some(entry) = self.txs.get(&self.exclusive_tx.load(Ordering::Acquire)) else {
+        let Some(entry) = self.txs.get(&self.exclusive_tx.holder()) else {
             return false;
         };
         let tx = entry.value();
         matches!(tx.state.load(), TransactionState::Preparing(_))
             && tx.header_dirty.load(Ordering::Acquire)
             && tx.header.read().schema_cookie.get() != global_schema_cookie
-    }
-
-    /// Whether a transaction other than `tx_id` is `Preparing` (it will eventually
-    /// commit), or is `Committed` after `tx_id`'s begin timestamp but may not have
-    /// raised `last_committed_tx_ts` yet.
-    /// `holds_exclusive` is true for the scan after the CAS of `acquire_exclusive_tx`. Debug
-    /// builds then take the step `AcquireScanTx` for each entry that the scan reads.
-    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
-    fn has_committing_tx_other_than(&self, tx_id: TxID, holds_exclusive: bool) -> bool {
-        let tx_entry = self.txs.get(&tx_id);
-        let begin_ts = tx_entry.as_ref().map(|tx| tx.value().begin_ts);
-        self.txs.iter().any(|entry| {
-            let other = entry.value().state.load();
-            let blocks = excl::blocks_acquire(tx_id, begin_ts, *entry.key(), other);
-            #[cfg(debug_assertions)]
-            if let (true, Some(tx_entry)) = (holds_exclusive, &tx_entry) {
-                let (_, _, result) = tx_entry.value().exclusive_protocol.step(
-                    tx_id,
-                    excl::Shared {
-                        exclusive_tx: tx_id,
-                        ..excl::INITIAL_SHARED
-                    },
-                    excl::Event::AcquireScanTx {
-                        other_id: *entry.key(),
-                        other: Some(other),
-                    },
-                    "AcquireScanTx",
-                );
-                debug_assert_eq!(result, blocks.then_some(excl::AcquireResult::Busy));
-            }
-            blocks
-        })
     }
 
     /// Acquires the exclusive transaction lock to the given transaction ID.
@@ -8259,33 +8031,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // Without the lock, a commit can check before the CAS and store `Preparing` after
         // the scan, and then commit while this tx holds exclusive access.
         let mut cas_result = Err(NO_EXCLUSIVE_TX);
-        #[cfg(debug_assertions)]
-        let protocol_entry = self.txs.get(tx_id);
-        self.clock.get_timestamp(|_ts| {
-            cas_result =
-                self.exclusive_tx
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |holder| {
-                        excl::acquire(holder, *tx_id)
-                    });
-            #[cfg(debug_assertions)]
-            if let Some(entry) = &protocol_entry {
-                let (Ok(holder) | Err(holder)) = cas_result;
-                let (observed, _, result) = entry.value().exclusive_protocol.step(
-                    *tx_id,
-                    excl::Shared {
-                        clock: _ts,
-                        exclusive_tx: holder,
-                        ..excl::INITIAL_SHARED
-                    },
-                    excl::Event::CallAcquireExclusiveTx,
-                    "CallAcquireExclusiveTx",
-                );
-                debug_assert_eq!(result.is_none(), cas_result.is_ok());
-                debug_assert_eq!(
-                    excl::is_holder(observed.exclusive_tx, *tx_id),
-                    cas_result.is_ok()
-                );
-            }
+        self.clock.get_timestamp(|ts, locked| {
+            cas_result = self.exclusive_tx.acquire(locked, ts, *tx_id, &self.txs);
         });
         match cas_result {
             Ok(_) => {
@@ -8311,30 +8058,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 // because to commit, we make sure that there is no other exclusive txn. Check
                 // `CommitState::Initial`.
                 if let Some(tx) = self.txs.get(tx_id) {
-                    let tx = tx.value();
-                    let last_committed = self.last_committed_tx_ts.load(Ordering::Acquire);
-                    let committed_since_begin =
-                        excl::committed_since_begin(tx.begin_ts, last_committed);
-                    #[cfg(debug_assertions)]
+                    if self
+                        .last_committed_tx_ts
+                        .committed_since_begin_of_holder(tx.value())
                     {
-                        let (_, _, result) = tx.exclusive_protocol.step(
-                            *tx_id,
-                            excl::Shared {
-                                exclusive_tx: *tx_id,
-                                last_committed,
-                                ..excl::INITIAL_SHARED
-                            },
-                            excl::Event::AcquireCheckLastCommit,
-                            "AcquireCheckLastCommit",
-                        );
-                        let expected = if committed_since_begin {
-                            excl::AcquireResult::Busy
-                        } else {
-                            excl::AcquireResult::Ok
-                        };
-                        debug_assert_eq!(result, Some(expected));
-                    }
-                    if committed_since_begin {
                         self.release_exclusive_tx(tx_id);
                         return Err(LimboError::Busy);
                     }
@@ -8351,40 +8078,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Releases `exclusive_tx` when `tx` holds it, and returns true when it held it. This
     /// is the step `ReleaseExclusiveTx` at the end of a commit or of a rollback.
     fn release_exclusive_tx_if_held(&self, tx: &Transaction<A>) -> bool {
-        let holder = self.exclusive_tx.load(Ordering::Acquire);
-        let held = excl::is_holder(holder, tx.tx_id);
-        if held {
-            self.release_exclusive_tx(&tx.tx_id);
-        }
-        // `cleanup_dropped_commit` releases again when the statement stops after the
-        // commit released. That release changes nothing, so it is not a step of the
-        // protocol.
-        #[cfg(debug_assertions)]
-        if tx.exclusive_protocol.phase() == excl::Phase::Finished {
-            debug_assert!(!held);
-        } else {
-            tx.exclusive_protocol.step(
-                tx.tx_id,
-                excl::Shared {
-                    exclusive_tx: holder,
-                    ..excl::INITIAL_SHARED
-                },
-                excl::Event::ReleaseExclusiveTx,
-                "ReleaseExclusiveTx",
-            );
-        }
-        held
+        self.exclusive_tx.release_if_held(tx)
     }
 
     /// Release the exclusive transaction lock if held by the this transaction.
     fn release_exclusive_tx(&self, tx_id: &TxID) {
-        tracing::trace!("release_exclusive_tx(tx_id={})", tx_id);
-        let prev = self
-            .exclusive_tx
-            .fetch_update(Ordering::Release, Ordering::Acquire, |holder| {
-                excl::release(holder, *tx_id)
-            });
-        turso_assert!(prev.is_ok(), "exclusive lock released by wrong tx", { "expected_tx_id": *tx_id, "actual_tx_id": prev.unwrap_or_else(|holder| holder) });
+        self.exclusive_tx.release(*tx_id);
     }
 
     /// Generates next unique transaction id
@@ -8400,7 +8099,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Generate a commit timestamp and call `f` with it while the clock
     /// lock is held, atomically publishing the timestamp before release.
     /// See [`crate::mvcc::clock::MvccClock`] for the full explanation.
-    pub fn get_commit_timestamp<F: FnOnce(u64)>(&self, f: F) -> u64 {
+    pub fn get_commit_timestamp<F: FnOnce(u64, &ClockLocked)>(&self, f: F) -> u64 {
         self.clock.get_timestamp(f)
     }
 
@@ -8419,7 +8118,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// `end_ts` is drawn from the monotonic clock and is therefore `> snapshot_ts`.
     pub fn checkpoint_snapshot_ts(&self) -> u64 {
         let mut snapshot_ts = 0;
-        self.clock.get_timestamp(|_now| {
+        self.clock.get_timestamp(|_now, _| {
             let last_committed = self.last_committed_tx_ts.load(Ordering::Acquire);
             let inflight_floor = self
                 .txs
@@ -8721,7 +8420,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// commit had started and not finished.
     #[cfg(feature = "test_helper")]
     pub fn start_commit_for_testing(&self, tx_id: TxID) {
-        self.get_commit_timestamp(|ts| {
+        self.get_commit_timestamp(|ts, _| {
             self.txs
                 .get(&tx_id)
                 .expect("the transaction is active")
@@ -8765,7 +8464,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// lock deadlocks against Passive publish (`clock` then `versions.write()`).
     pub(crate) fn sample_gc_lwm(&self) -> u64 {
         let mut lwm = u64::MAX;
-        self.clock.get_timestamp(|_| {
+        self.clock.get_timestamp(|_, _| {
             lwm = self.compute_lwm();
         });
         lwm

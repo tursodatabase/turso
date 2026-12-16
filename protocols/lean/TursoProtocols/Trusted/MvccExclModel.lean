@@ -37,10 +37,18 @@ step where the call returns. This file gives only what is outside of
   is not in the map. `step` keeps the position of the scan in the phase
   `AcquireScan`.
 
-The clock lock is explicit. `get_timestamp` (core/mvcc/clock.rs:101-107) holds
+The clock lock is explicit. `get_timestamp` (core/mvcc/clock.rs:108-114) holds
 it while its closure runs. A commit checks `exclusive_tx` and stores
 `Preparing` in one closure, so `step` splits the commit prepare in two events
 and the lock stays held between them.
+
+The closure gets a `ClockLocked` token (core/mvcc/clock.rs:7). Only the clock
+makes it, and the closure cannot keep it. The CAS of the acquire
+(`ExclusiveTx::acquire`), the read of `exclusive_tx` in the commit prepare
+(`ExclusiveTx::commit_conflict`) and the store of `Preparing`
+(`Transaction::prepare`) take this token, so the Rust compiler refuses each of
+them outside of the clock lock. This is why the model makes the CAS one atomic
+step under the clock lock.
 
 `step` leaves out these parts. Each one can only make a step fail with `Busy`
 or an error, so the model has more behaviors than the Rust code:
@@ -68,37 +76,46 @@ def scanAgreesWithMap (s : Sys) (txId : U64) :
 /-- One step: the transaction `txId` does the event `ev`, and the state goes from
 `s` to `s'`. `reply` is `some r` when the call of `acquire_exclusive_tx`
 returns `r` at this step, and `none` at the other steps. -/
-@[rust "core/mvcc/database/mod.rs:5141 tx_ids"
-  "core/mvcc/database/mod.rs:4900 SkipMap"
-  "core/mvcc/database/mod.rs:8185 iter"
-  "core/mvcc/clock.rs:101-107 get_timestamp"
-  "core/mvcc/database/mod.rs:7138 begin_ts"
-  "core/mvcc/database/mod.rs:8264-8269 excl::acquire"
-  "core/mvcc/database/mod.rs:8290-8295 Busy"
-  "core/mvcc/database/mod.rs:8182-8206 has_committing_tx_other_than"
-  "core/mvcc/database/mod.rs:8292-8294 has_committing_tx_other_than"
-  "core/mvcc/database/mod.rs:8315-8340 committed_since_begin"
-  "core/mvcc/database/mod.rs:8342 Ok"
-  "core/mvcc/database/mod.rs:8344-8346 Busy"
-  "core/mvcc/database/mod.rs:8378-8385 excl::release"
-  "core/mvcc/database/mod.rs:6953-6965 release_exclusive_tx"
-  "core/mvcc/database/mod.rs:3532 read_only"
-  "core/mvcc/database/mod.rs:3539 get_commit_timestamp"
-  "core/mvcc/database/mod.rs:3547-3548 excl::commit_conflict"
-  "core/mvcc/database/mod.rs:3602-3606 excl::prepare_state"
-  "core/mvcc/database/mod.rs:3639-3644 WriteWriteConflict"
-  "core/mvcc/database/mod.rs:3730 read_only"
-  "core/mvcc/database/mod.rs:3753 CommitDependencyAborted"
-  "core/mvcc/database/mod.rs:3755-3756 mark_committed"
-  "core/mvcc/database/mod.rs:1409-1410 Committed"
-  "core/mvcc/database/mod.rs:4101 mark_committed"
-  "core/mvcc/database/mod.rs:4131 publish_committed_tx"
-  "core/mvcc/database/mod.rs:4148 release_exclusive_tx_if_held"
-  "core/mvcc/database/mod.rs:8353-8357 release_exclusive_tx"
-  "core/mvcc/database/mod.rs:7791-7796 excl::publish"
-  "core/mvcc/database/mod.rs:7594 Aborted"
-  "core/mvcc/database/mod.rs:7613 release_exclusive_tx_if_held"
-  "core/mvcc/database/mod.rs:7379-7380 remove_tx"]
+@[rust "core/mvcc/database/mod.rs:5030 tx_ids"
+  "core/mvcc/database/mod.rs:4789 SkipMap"
+  "core/mvcc/database/protocol.rs:322 iter"
+  "core/mvcc/clock.rs:108-114 get_timestamp"
+  "core/mvcc/clock.rs:7 ClockLocked"
+  "core/mvcc/database/mod.rs:6984 begin_ts"
+  "core/mvcc/database/mod.rs:8034-8035 acquire"
+  "core/mvcc/database/protocol.rs:45-49 excl::acquire"
+  "core/mvcc/database/mod.rs:8037-8042 Busy"
+  "core/mvcc/database/protocol.rs:319-343 has_committing_tx_other_than"
+  "core/mvcc/database/mod.rs:8039-8041 has_committing_tx_other_than"
+  "core/mvcc/database/mod.rs:8060-8068 committed_since_begin_of_holder"
+  "core/mvcc/database/protocol.rs:230-256 committed_since_begin"
+  "core/mvcc/database/mod.rs:8069 Ok"
+  "core/mvcc/database/mod.rs:8071-8073 Busy"
+  "core/mvcc/database/protocol.rs:162-169 excl::release"
+  "core/mvcc/database/mod.rs:6832-6841 undo_exclusive_begin"
+  "core/mvcc/database/protocol.rs:365-373 release"
+  "core/mvcc/database/mod.rs:3453 read_only"
+  "core/mvcc/database/mod.rs:3460 get_commit_timestamp"
+  "core/mvcc/database/mod.rs:3468-3470 commit_conflict"
+  "core/mvcc/database/protocol.rs:84-85 excl::commit_conflict"
+  "core/mvcc/database/mod.rs:3525 prepare"
+  "core/mvcc/database/protocol.rs:271-274 excl::prepare_state"
+  "core/mvcc/database/mod.rs:3528-3533 WriteWriteConflict"
+  "core/mvcc/database/mod.rs:3619 read_only"
+  "core/mvcc/database/mod.rs:3642 CommitDependencyAborted"
+  "core/mvcc/database/mod.rs:3644-3645 mark_committed"
+  "core/mvcc/database/protocol.rs:288-289 Committed"
+  "core/mvcc/database/mod.rs:3990 mark_committed"
+  "core/mvcc/database/mod.rs:4020 publish_committed_tx"
+  "core/mvcc/database/mod.rs:4037 release_exclusive_tx_if_held"
+  "core/mvcc/database/mod.rs:8080-8081 release_if_held"
+  "core/mvcc/database/protocol.rs:113-118 release"
+  "core/mvcc/database/mod.rs:7624 publish"
+  "core/mvcc/database/protocol.rs:194-198 excl::publish"
+  "core/mvcc/database/mod.rs:7433 mark_aborted"
+  "core/mvcc/database/protocol.rs:300-301 Aborted"
+  "core/mvcc/database/mod.rs:7445 release_exclusive_tx_if_held"
+  "core/mvcc/database/mod.rs:7218-7219 remove_tx"]
 inductive Step :
     Sys → U64 → mvcc.Event → Option mvcc.AcquireResult → Sys → Prop where
   /-- `step` accepts the event `ev` of `txId`. -/

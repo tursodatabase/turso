@@ -2203,7 +2203,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // mvstore. The clock lock excludes concurrent `begin_tx` publication; the publish
         // drain bit excludes new begins before they reach the clock lock.
         let sm = self as *mut Self;
-        self.mvstore.clock.get_timestamp(|ts| {
+        self.mvstore.clock.get_timestamp(|ts, _| {
             // SAFETY: see above. `ts` is this publish's clock timestamp; pass it as the commit ts
             // for passive sequence-compaction deletes (see apply_checkpoint_publish_window).
             if let Err(err) =

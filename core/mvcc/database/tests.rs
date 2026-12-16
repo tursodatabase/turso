@@ -1382,7 +1382,6 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
-        #[cfg(debug_assertions)]
         exclusive_protocol: super::ExclusiveProtocolTx::begin(tx_id, begin_ts),
     }
 }
@@ -2260,7 +2259,7 @@ fn test_update_fails_when_speculatively_read_writer_aborts() {
         } else {
             db.mvcc_store.insert(writer, written).unwrap();
         }
-        db.mvcc_store.get_commit_timestamp(|ts| {
+        db.mvcc_store.get_commit_timestamp(|ts, _| {
             db.mvcc_store
                 .txs
                 .get(&writer)
@@ -2579,7 +2578,7 @@ fn commit_dep_begin_preparing_writer(
 ) -> TxID {
     let tx_id = mvcc_store.begin_tx(conn.pager.load().clone()).unwrap();
     assert!(mvcc_store.update(tx_id, commit_dep_row(1, value)).unwrap());
-    mvcc_store.get_commit_timestamp(|ts| {
+    mvcc_store.get_commit_timestamp(|ts, _| {
         mvcc_store
             .txs
             .get(&tx_id)
@@ -2667,7 +2666,6 @@ fn transaction_display() {
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
-        #[cfg(debug_assertions)]
         exclusive_protocol: super::ExclusiveProtocolTx::begin(tx_id, begin_ts),
     };
 
