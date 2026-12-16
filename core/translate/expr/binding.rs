@@ -612,7 +612,7 @@ fn bind_names(
     resolver: &Resolver<'_>,
     planning: Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
 ) -> Result<()> {
-    let mut binding = NameBinding {
+    let binding = NameBinding {
         tables: referenced_tables,
         planning,
         error: None,
@@ -620,6 +620,15 @@ fn bind_names(
         has_call_of_sql_function: false,
         binds_sql_function_body: false,
     };
+    bind_for_execution(binding, top_level_expr, scope, resolver)
+}
+
+fn bind_for_execution(
+    mut binding: NameBinding<'_, '_, '_>,
+    top_level_expr: &mut ast::Expr,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
     bind_expr(&mut binding, top_level_expr, scope, resolver)?;
     if binding.inlined_call {
         crate::translate::catalog::check_inlined_depth(top_level_expr)?;
@@ -652,7 +661,7 @@ fn type_bound_expr(
 /// [choose_sql_functions] for `expr`, a bound expression that the dialect has
 /// not typed yet. Does nothing when the binding met no call of an SQL
 /// function.
-fn choose_sql_functions_of_typed_arguments(
+fn inline_bound_calls(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
     scope: &BindScope<'_>,
@@ -1270,7 +1279,7 @@ fn bind_named_window(
             .iter_mut()
             .chain(bound.order_by.iter_mut().map(|(expr, _, _)| expr))
         {
-            choose_sql_functions_of_typed_arguments(binding, expr, scope, resolver)?;
+            inline_bound_calls(binding, expr, scope, resolver)?;
             read_literal_operands(expr, binding.tables.as_deref(), resolver)?;
             check_custom_types(expr, binding.tables.as_deref(), resolver)?;
         }
@@ -1386,7 +1395,7 @@ fn settle_call_before_listing(
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     for_each_child_mut(expr, &mut |part| {
-        choose_sql_functions_of_typed_arguments(binding, part, scope, resolver)?;
+        inline_bound_calls(binding, part, scope, resolver)?;
         read_literal_operands(part, binding.tables.as_deref(), resolver)
     })?;
     resolver.catalog.dialect.typing().type_expr(
