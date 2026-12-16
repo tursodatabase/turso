@@ -379,3 +379,21 @@ fn prepare_rejects_unsupported_syntax() {
         }
     }
 }
+
+#[test]
+fn postgres_parser_diagnostics_keep_their_sqlstate() {
+    let conn = connect();
+    for (sql, state) in [
+        (r"SELECT E'\u00'", "22025"),
+        (r"SELECT U&'\ud800'", "42601"),
+        (r"SELECT E'\x00'", "22021"),
+        ("SELECT 1::float(54)", "22023"),
+        ("SELECT sum(1) OVER (ROWS UNBOUNDED FOLLOWING)", "42P20"),
+        (
+            "SELECT sum(1) OVER (ROWS BETWEEN 1 FOLLOWING AND CURRENT ROW)",
+            "42P20",
+        ),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
+    }
+}
