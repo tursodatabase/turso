@@ -3,7 +3,7 @@
 
 use super::Catalog;
 use crate::functions::format_type;
-use turso_pg_typing::Builtins;
+use crate::typer::Builtins;
 
 pub(crate) struct PgCatalog;
 

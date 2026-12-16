@@ -1,5 +1,5 @@
 use crate::resolve;
-use turso_ast as ast;
+use turso_core::ast;
 
 /// The system catalog rows the typer reads. The rows of pg_type, pg_cast and
 /// pg_proc are the resolver's.

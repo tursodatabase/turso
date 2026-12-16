@@ -1348,10 +1348,10 @@ fn common_type(types: &[Option<i64>]) -> Option<i64> {
 /// error holds the two types. When it is in the same category it becomes the
 /// candidate if the candidate is not the preferred type of the category, the
 /// candidate casts implicitly to it in `pg_cast`, and it does not cast back.
-// FIXME(pg-catalog): turso_pg_typing::common_type applies the same rule to
+// FIXME(pg-catalog): crate::typer::common_type applies the same rule to
 // typed expressions, from the pg_cast rows. Move this rule, its inputs of
 // unknown type and its pair of types for the error, and select_candidate,
-// into that crate, so that one copy reads the catalog.
+// into that module, so that one copy reads the catalog.
 fn select_common_type(types: &[Option<i64>]) -> std::result::Result<i64, [i64; 2]> {
     let mut candidate: Option<i64> = None;
     for &ty in types.iter().flatten() {

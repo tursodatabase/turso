@@ -45,6 +45,7 @@ mod statement;
 mod text;
 mod text_functions;
 mod time_zone;
+mod typer;
 mod typing;
 mod typing_hook;
 mod unnest;

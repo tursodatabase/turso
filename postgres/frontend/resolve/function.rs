@@ -12,7 +12,7 @@ use super::coerce::{
 };
 use super::error::{function_does_not_exist, function_is_not_unique};
 use super::{ArgCoercion, ArgType, Reason, ResolveError, ResolvedCall, Variadic};
-use crate::Coercion as CoercionContext;
+use crate::typer::Coercion as CoercionContext;
 
 const FUNC_MAX_ARGS: usize = 100;
 

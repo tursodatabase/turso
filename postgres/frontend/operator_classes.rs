@@ -5,8 +5,8 @@ use crate::resolve::{
     get_element_type, is_preferred_type, type_category, CastMethod, Catalog, PgCatalog,
     ANYARRAYOID, ANYENUMOID, INVALID_OID,
 };
+use crate::typer::Coercion;
 use turso_pg_catalog::{PgOpclass, PG_OPCLASS};
-use turso_pg_typing::Coercion;
 
 /// The default btree operator class of the type with the oid `ty`, or None
 /// when PostgreSQL has no such class. `ty` has no domain at the top, and

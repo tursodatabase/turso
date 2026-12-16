@@ -1,7 +1,7 @@
 // Translated from PostgreSQL 18.6, src/backend/utils/cache/lsyscache.c, src/backend/parser/parse_type.c and src/include/catalog/pg_type.h. See licenses/postgres-license.md.
 
 use super::Reason;
-use crate::Coercion;
+use crate::typer::Coercion;
 
 pub const INVALID_OID: i64 = 0;
 pub const PG_CATALOG_NAMESPACE: i64 = 11;
