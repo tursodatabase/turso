@@ -1,0 +1,14 @@
+@database :memory:
+
+# A dialect can name a function whose call in a trigger assigns to NEW
+# (Dialect::trigger_assign_function). Tests use test_assign. SQLite names no
+# such function, so the call is an ordinary call of a function that does not
+# exist.
+test trigger-marker-call-is-an-ordinary-function {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT test_assign('b', 1); END;
+    INSERT INTO t VALUES (1, 2);
+}
+expect error {
+    no such function: test_assign
+}
