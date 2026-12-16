@@ -297,10 +297,47 @@ async fn configured_value_limit_does_not_cap_packed_records() -> turso::Result<(
 }
 
 #[tokio::test]
+async fn explain_rows_respect_limits() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.set_sql_limits(limits(None, Some(1), None))?;
+    let result = match conn.query("EXPLAIN SELECT 1", ()).await {
+        Ok(mut rows) => rows.next().await,
+        Err(error) => Err(error),
+    };
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn affinity_conversion_respects_the_value_limit() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(x TEXT)", ()).await?;
+    conn.set_sql_limits(limits(Some(2), None, None))?;
+    let result = conn.execute("INSERT INTO t VALUES (123)", ()).await;
+    assert!(matches!(result, Err(Error::TooBig(_))), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unused_concat_ws_separator_is_not_converted() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    // The raw separator fits the value limit, but its lossy conversion does not.
+    conn.set_sql_limits(limits(Some(150), None, None))?;
+    let mut rows = conn
+        .query("SELECT concat_ws(?, 'a')", [vec![0xffu8; 100]])
+        .await?;
+    assert_eq!(rows.next().await?.unwrap().get::<String>(0)?, "a");
+    Ok(())
+}
+
+#[tokio::test]
 async fn parameter_bound_before_a_lower_limit_is_checked_at_execution() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;
     let conn = db.connect()?;
-    let mut stmt = conn.prepare("SELECT ?").await?;
+    let mut stmt = conn.prepare("SELECT length(?)").await?;
     let mut rows = stmt.query([vec![0u8; 100]]).await?;
     conn.set_sql_limits(limits(Some(64), None, None))?;
     let result = rows.next().await;
