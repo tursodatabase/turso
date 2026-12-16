@@ -686,7 +686,9 @@ fn prepare_update_plan(
         set_value_sources(
             columns.len(),
             &read_scope_tables,
-            set_clauses.iter().map(|c| (c.column_index, &*c.expr)),
+            set_clauses
+                .iter()
+                .map(|c| (c.column_index, &*c.expr, c.assignment)),
             resolver,
         )
     } else {
@@ -936,14 +938,16 @@ fn collect_update_set_clauses(
                 },
             };
 
-            if let Some(typing) = resolver.statement {
+            let assignment = if let Some(typing) = resolver.statement {
                 typing.update_column(
                     table,
                     col_index,
                     set_clauses.iter().any(|set| set.column_index == col_index),
                     default,
-                )?;
-            }
+                )?
+            } else {
+                None
+            };
             match set_clauses
                 .iter_mut()
                 .find(|set| set.column_index == col_index)
@@ -952,7 +956,11 @@ fn collect_update_set_clauses(
                     existing.column_names.push(col_name.clone());
                     compose_update_set_clause(existing, expr)
                 }
-                None => set_clauses.push(UpdateSetClause::new(col_index, col_name.clone(), expr)),
+                None => {
+                    let mut set = UpdateSetClause::new(col_index, col_name.clone(), expr);
+                    set.assignment = assignment;
+                    set_clauses.push(set);
+                }
             }
         }
     }

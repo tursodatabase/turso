@@ -606,11 +606,11 @@ impl DialectTyping for SqliteDialect {
     }
 
     // SQLite has no dialect types, so the engine's rules type every part.
-    fn untyped(&self, _part: turso_core::dialect::Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, _name: &str) -> Option<ast::DialectType> {
+    fn declared_type(
+        &self,
+        _column: &turso_core::schema::Column,
+        _schema: &turso_core::schema::Schema,
+    ) -> Option<ast::DialectType> {
         None
     }
 
@@ -637,7 +637,7 @@ impl DialectTyping for SqliteDialect {
         _to: ast::DialectType,
         _context: turso_core::dialect::CastContext,
         _engine: &dyn ast::TypingContext,
-    ) -> Option<ast::Expr> {
+    ) -> turso_core::Result<Option<ast::Expr>> {
         unreachable!("SqliteDialect assigns no dialect types")
     }
 }

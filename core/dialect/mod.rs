@@ -42,7 +42,7 @@ pub use checks::DialectChecks;
 pub use typing::__delegate_DialectTyping;
 pub use typing::{
     BindOperand, BoundColumns, DialectTyping, FunctionInfo, StatementTypes, StatementTyping,
-    SubqueryOrigin, Untyped, Volatility,
+    SubqueryOrigin, Volatility,
 };
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
@@ -1220,12 +1220,16 @@ pub enum CastContext {
 /// What is known about the type of a cast operand.
 #[derive(Debug, Clone)]
 pub enum CastSource {
-    /// A string literal or a parameter. Its type comes from where it is used.
+    /// The value already has the type of its target column.
+    Converted,
+    /// The binder checked both ends of this assignment before lowering.
+    Assignment(ast::CastBinding),
+    /// A string literal, NULL or a parameter that takes its type from context.
     Untyped,
     /// A value of a known type, and the type the dialect assigns to it when
     /// the dialect typed the expression of the value.
     Typed(TypeRef, Option<ast::DialectType>),
-    /// A value that nothing declares a type for, such as NULL.
+    /// A value whose source type is unavailable.
     Unnamed,
 }
 

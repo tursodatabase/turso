@@ -22,13 +22,7 @@ impl Typer<'_> {
             Some(value) => value,
             None => self.typed(operand)?,
         };
-        // An undeclared parameter acquires its type here. Bind decodes
-        // it as that type before the executor evaluates the cast.
-        let source = if input.oid() == UNKNOWNOID && matches!(input.kind, Kind::Parameter(_)) {
-            ty(i64::from(target.id.0))
-        } else {
-            input.ty
-        };
+        let source = input.coercion_source(target);
         Ok((self.convert(input, target, Coercion::Explicit)?, source))
     }
 
@@ -318,5 +312,17 @@ fn modifier(expr: &Expr) -> Result<i32> {
             .checked_neg()
             .ok_or_else(|| reject("22003", "modifier range")),
         _ => Err(reject("42601", "modifier")),
+    }
+}
+
+impl TypedExpr {
+    /// Bind reads a parameter in its inferred type before execution. A
+    /// literal with the same unknown OID still needs the target input.
+    pub fn coercion_source(&self, target: DialectType) -> DialectType {
+        if self.oid() == UNKNOWNOID && matches!(self.kind, Kind::Parameter(_)) {
+            ty(i64::from(target.id.0))
+        } else {
+            self.ty
+        }
     }
 }

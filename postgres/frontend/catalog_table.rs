@@ -60,7 +60,7 @@ use turso_pg_catalog::{
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::casts::CastType;
-use crate::catalog::{PostgresDialect, TypingMode};
+use crate::catalog::PostgresDialect;
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
@@ -193,7 +193,7 @@ impl Catalog {
     fn of<C: CatalogTable>() -> Self {
         // The dialect reads the SQL as it reads the SQL of the stored
         // table when it loads the schema of a database.
-        let table = catalog_dialect()
+        let table = PostgresDialect::default()
             .parse_table_sql(C::CREATE_SQL, 0)
             .unwrap_or_else(|error| {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
@@ -531,15 +531,13 @@ impl BuiltinReader {
 /// not always the type of the column in PostgreSQL: an `oid` is an `int4`.
 /// Once each column has its type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
-    match parse_statement(catalog_dialect().get_internal_dialect().as_ref(), sql) {
+    match parse_statement(
+        PostgresDialect::default().get_internal_dialect().as_ref(),
+        sql,
+    ) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
         other => panic!("the generated statement {sql:?} does not parse: {other:?}"),
     }
-}
-
-/// The dialect that reads the SQL of a catalog.
-fn catalog_dialect() -> PostgresDialect {
-    PostgresDialect::with_typing(TypingMode::default())
 }
 
 /// `sql`, a `CREATE INDEX` statement that the generator writes for the

@@ -1211,7 +1211,7 @@ pub(crate) fn apply_dialect_cast(
 }
 
 /// Emits a CAST of the value in `reg` to the custom type `type_name`, whose
-/// types are `resolved` (see `custom_type_cast_chain`).
+/// types are `resolved` (see `cast_chain`).
 fn emit_custom_type_cast(
     program: &mut ProgramBuilder,
     resolved: crate::schema::ResolvedType,

@@ -738,7 +738,9 @@ pub fn emit_upsert(
             true => crate::translate::emitter::update::set_value_sources(
                 bt.columns().len(),
                 &do_update.tables,
-                set_pairs.iter().map(|set| (set.column_index, &*set.expr)),
+                set_pairs
+                    .iter()
+                    .map(|set| (set.column_index, &*set.expr, set.assignment)),
                 resolver,
             ),
             false => Vec::new(),
@@ -1840,13 +1842,17 @@ fn collect_set_clauses_for_upsert(
                 },
             };
             let existing = out.iter_mut().find(|set| set.column_index == idx);
-            if let Some(typing) = resolver.statement {
-                typing.update_column(table, idx, existing.is_some(), default)?;
-            }
+            let assignment = if let Some(typing) = resolver.statement {
+                typing.update_column(table, idx, existing.is_some(), default)?
+            } else {
+                None
+            };
             if let Some(existing) = existing {
                 existing.expr = e;
+                existing.assignment = assignment;
             } else {
-                let set = super::plan::UpdateSetClause::new(idx, cn.clone(), e);
+                let mut set = super::plan::UpdateSetClause::new(idx, cn.clone(), e);
+                set.assignment = assignment;
                 out.push(set);
             }
         }

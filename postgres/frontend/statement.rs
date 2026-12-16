@@ -210,8 +210,13 @@ impl Statement {
 
     /// SHOW outputs one text field for each setting.
     pub(crate) fn with_text_results(mut self) -> Self {
-        self.types.results =
-            vec![crate::typing_hook::declared_type("text").unwrap(); self.num_columns()];
+        self.types.results = vec![
+            turso_core::ast::DialectType {
+                id: turso_core::ast::TypeId(25),
+                modifier: turso_core::ast::TypeMod::NONE
+            };
+            self.num_columns()
+        ];
         self
     }
 

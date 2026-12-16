@@ -594,11 +594,11 @@ impl DialectTyping for DialectThatCannotParse {
         unreachable!("DialectThatCannotParse writes no typed calls")
     }
 
-    fn untyped(&self, _part: crate::dialect::Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
+    fn declared_type(
+        &self,
+        _column: &crate::schema::Column,
+        _schema: &crate::schema::Schema,
+    ) -> Option<crate::ast::DialectType> {
         None
     }
 
@@ -625,7 +625,7 @@ impl DialectTyping for DialectThatCannotParse {
         _to: crate::ast::DialectType,
         _context: crate::dialect::CastContext,
         _engine: &dyn crate::ast::TypingContext,
-    ) -> Option<crate::ast::Expr> {
+    ) -> Result<Option<crate::ast::Expr>> {
         unreachable!("DialectThatCannotParse assigns no dialect types")
     }
 }

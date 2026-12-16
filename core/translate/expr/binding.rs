@@ -948,17 +948,11 @@ pub(crate) fn column_dialect_type(
     column: &Column,
     resolver: &Resolver,
 ) -> Option<ast::DialectType> {
-    // FIXME(pg-catalog): a column stores only its type name, which drops the
-    // array dimensions and the type modifier. Remove this check when columns
-    // store an oid and a typmod.
-    if !column.ty_params.is_empty() || column.is_array() {
-        return None;
-    }
     resolver
         .catalog
         .dialect
         .typing()
-        .declared_type(&column.ty_str)
+        .declared_type(column, resolver.schema())
 }
 
 /// The state of one [bind_names] call. The function calls in the expression

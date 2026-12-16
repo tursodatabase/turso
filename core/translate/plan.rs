@@ -1456,6 +1456,7 @@ pub struct DeletePlan {
 #[derive(Debug, Clone)]
 pub struct UpdateSetClause {
     pub column_index: usize,
+    pub assignment: Option<ast::CastBinding>,
     /// Names the SET list used for this column, as written. UPDATE OF triggers
     /// match against these, so `SET rowid` and `SET id` differ even when `id` is
     /// the INTEGER PRIMARY KEY.
@@ -1470,6 +1471,7 @@ impl UpdateSetClause {
         Self {
             column_index,
             column_names: vec![column_name],
+            assignment: None,
             expr,
         }
     }

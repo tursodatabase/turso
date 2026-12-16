@@ -359,6 +359,7 @@ pub fn translate_insert(
     }
     let BoundInsertResult {
         mut values,
+        assignments,
         mut upsert_actions,
         inserting_multiple_rows,
     } = bind_insert(
@@ -572,6 +573,10 @@ pub fn translate_insert(
         None,
         namespace,
     )?;
+    ctx.value_sources = assignments
+        .into_iter()
+        .map(crate::dialect::CastSource::Assignment)
+        .collect();
     program
         .flags
         .set_has_statement_conflict(on_conflict.is_some());
@@ -2278,6 +2283,7 @@ fn require_target_reads(
 struct BoundInsertResult {
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
+    assignments: Vec<ast::CastBinding>,
     upsert_actions: Vec<(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)>,
     inserting_multiple_rows: bool,
 }
@@ -2425,6 +2431,7 @@ fn bind_insert(
     alias: Option<&ast::Name>,
 ) -> Result<BoundInsertResult> {
     let mut values: Vec<Box<Expr>> = vec![];
+    let mut assignments = vec![];
     let mut upsert: Option<Box<Upsert>> = None;
     let mut upsert_actions: Vec<(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)> = Vec::new();
     let mut inserting_multiple_rows = false;
@@ -2483,7 +2490,7 @@ fn bind_insert(
                                 )?;
                             }
                             if let Some(typing) = resolver.statement {
-                                typing.values_row()?;
+                                assignments = typing.values_row()?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2518,6 +2525,7 @@ fn bind_insert(
     }
     Ok(BoundInsertResult {
         values,
+        assignments,
         upsert_actions,
         inserting_multiple_rows,
     })
@@ -2660,7 +2668,7 @@ fn init_source_emission<'a>(
     ctx.cursor_id = cursor_id;
     // Only the conversion of the values of a STRICT table reads their sources
     // (see `insert_value_sources`).
-    if ctx.yield_reg_opt.is_none() && ctx.table.is_strict {
+    if ctx.yield_reg_opt.is_none() && ctx.table.is_strict && ctx.value_sources.is_empty() {
         let env = crate::translate::expr::expr_type::TypeEnv::new(None, resolver);
         ctx.value_sources = values
             .iter()

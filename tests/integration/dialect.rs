@@ -412,9 +412,15 @@ impl DialectTyping for TestDialect {
         }
     }
 
-    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
-        name.eq_ignore_ascii_case("INT")
-            .then_some(TestDialect::TYPED)
+    fn declared_type(
+        &self,
+        column: &turso_core::schema::Column,
+        _schema: &turso_core::schema::Schema,
+    ) -> Option<turso_core::ast::DialectType> {
+        (column.ty_params.is_empty()
+            && !column.is_array()
+            && column.ty_str.eq_ignore_ascii_case("INT"))
+        .then_some(TestDialect::TYPED)
     }
 
     /// The dialect has one type, so a conversion changes nothing.
@@ -425,9 +431,9 @@ impl DialectTyping for TestDialect {
         to: turso_core::ast::DialectType,
         _context: turso_core::dialect::CastContext,
         _engine: &dyn turso_core::ast::TypingContext,
-    ) -> Option<turso_core::ast::Expr> {
+    ) -> turso_core::Result<Option<turso_core::ast::Expr>> {
         assert!(from == TestDialect::TYPED && to == TestDialect::TYPED);
-        Some(expr.clone())
+        Ok(Some(expr.clone()))
     }
 }
 

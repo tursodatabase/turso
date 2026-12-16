@@ -58,17 +58,12 @@ pub trait DialectTyping {
     /// dialect wrote.
     fn function(&self, function: ast::FunctionId) -> FunctionInfo;
 
-    /// Called where the engine's rules are about to type a part of a statement
-    /// that this dialect did not type. Returns an error to refuse the
-    /// statement, or Ok to let the engine's rules run.
-    fn untyped(&self, part: Untyped) -> Result<()>;
-
-    /// The type the dialect assigns to the declared type `name` (written
-    /// without parameters), or None.
-    // FIXME(pg-catalog): exists only because columns store a type name.
-    // PostgreSQL stores an oid and a typmod (pg_attribute.atttypid, atttypmod).
-    // Remove it when columns do too.
-    fn declared_type(&self, name: &str) -> Option<ast::DialectType>;
+    /// The type and modifier of a column in the schema.
+    fn declared_type(
+        &self,
+        column: &crate::schema::Column,
+        schema: &crate::schema::Schema,
+    ) -> Option<ast::DialectType>;
 
     /// Resolve a bound target to its storage implementation and parameters.
     fn cast_target(
@@ -95,7 +90,7 @@ pub trait DialectTyping {
         to: ast::DialectType,
         context: CastContext,
         engine: &dyn ast::TypingContext,
-    ) -> Option<ast::Expr>;
+    ) -> Result<Option<ast::Expr>>;
 }
 
 /// What the engine knows of the function of a typed call.
@@ -121,21 +116,6 @@ pub enum Volatility {
     Stable,
     /// Not even for two calls in one statement.
     Volatile,
-}
-
-/// A part of a statement that the dialect did not type, which the engine's
-/// rules would type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Untyped {
-    /// A conversion that the dialect doesn't make.
-    Conversion {
-        from: ast::DialectType,
-        to: ast::DialectType,
-        context: CastContext,
-    },
-    /// A value stored in a column, when the value or the column has no
-    /// dialect type.
-    Assignment,
 }
 
 /// Type decisions made while core binds a statement.
@@ -164,7 +144,7 @@ pub trait StatementTyping {
         index: usize,
         duplicate: bool,
         default: bool,
-    ) -> Result<()>;
+    ) -> Result<Option<ast::CastBinding>>;
     fn start_query(&self, compound: bool, insert: bool);
     fn start_arm(&self, select: &ast::OneSelect, order_by: &[ast::SortedColumn]);
     fn finish_arm(
@@ -175,7 +155,7 @@ pub trait StatementTyping {
     ) -> Result<Vec<ast::DialectType>>;
     fn combine(&self, operator: ast::CompoundOperator) -> Result<Vec<ast::DialectType>>;
     fn finish_query(&self, signature: &mut StatementTypes) -> Result<()>;
-    fn values_row(&self) -> Result<()>;
+    fn values_row(&self) -> Result<Vec<ast::CastBinding>>;
     fn group_target(&self, index: usize) -> Result<()>;
     fn lower_limit(&self, value: &mut ast::Expr, offset: bool);
     fn recursive(&self, id: ast::TableInternalId, operator: ast::CompoundOperator) -> Result<()>;

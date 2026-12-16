@@ -1800,3 +1800,15 @@ expect {
 expect @tursopg error {
     cannot drop column "b": UNIQUE
 }
+
+test table-omitted-and-default-values-take-the-column-type {
+    CREATE TABLE nullable (n int, a int[], t text);
+    INSERT INTO nullable DEFAULT VALUES;
+    INSERT INTO nullable(n) VALUES (1), (NULL);
+    INSERT INTO nullable VALUES (DEFAULT, DEFAULT, DEFAULT);
+    UPDATE nullable SET t = DEFAULT;
+    SELECT count(*) FROM nullable WHERE t IS NULL AND a IS NULL;
+}
+expect {
+    4
+}

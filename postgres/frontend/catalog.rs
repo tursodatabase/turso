@@ -74,22 +74,22 @@ const CONSTRAINT_OID_START: i64 = 1 << 30;
 
 #[derive(Debug, Default)]
 pub struct PostgresDialect {
-    typing: TypingMode,
+    execution: ExecutionMode,
 }
 
 /// Whether the planner requires native implementations of typed operations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum TypingMode {
+pub enum ExecutionMode {
     /// Allow storage operations for expressions that have no native implementation.
     #[default]
-    Fallback,
+    Storage,
     /// Require a native implementation or return SQLSTATE 0A000.
-    Strict,
+    NativeOnly,
 }
 
 impl PostgresDialect {
-    pub fn with_typing(typing: TypingMode) -> Self {
-        PostgresDialect { typing }
+    pub fn with_execution_mode(execution: ExecutionMode) -> Self {
+        PostgresDialect { execution }
     }
 
     fn parse_statement(
@@ -949,7 +949,7 @@ impl DialectTyping for PostgresDialect {
         expr: &mut turso_core::ast::Expr,
         _context: &dyn turso_core::ast::TypingContext,
     ) -> Result<()> {
-        if self.typing != TypingMode::Strict {
+        if self.execution != ExecutionMode::NativeOnly {
             return Ok(());
         }
         // A typed parent can still contain an operation left for storage execution.
@@ -1017,20 +1017,12 @@ impl DialectTyping for PostgresDialect {
         }
     }
 
-    fn untyped(&self, part: turso_core::dialect::Untyped) -> Result<()> {
-        match self.typing {
-            TypingMode::Fallback => Ok(()),
-            TypingMode::Strict => Err(crate::error::not_supported(format_args!(
-                "a part of a statement that the PostgreSQL typer can't type ({part:?})"
-            ))),
-        }
-    }
-
-    // FIXME(pg-catalog): finds the type by the name that the column stores,
-    // because columns don't store an oid and a typmod (pg_attribute.atttypid,
-    // atttypmod). Columns that store them replace this.
-    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
-        crate::typing_hook::declared_type(name)
+    fn declared_type(
+        &self,
+        column: &turso_core::schema::Column,
+        schema: &Schema,
+    ) -> Option<ast::DialectType> {
+        stored_column_type(schema, column)
     }
 
     fn cast_target(
@@ -1077,12 +1069,14 @@ impl DialectTyping for PostgresDialect {
         to: turso_core::ast::DialectType,
         context: turso_core::dialect::CastContext,
         engine: &dyn turso_core::ast::TypingContext,
-    ) -> Option<turso_core::ast::Expr> {
+    ) -> Result<Option<turso_core::ast::Expr>> {
         // Combining two arms can be the first use to constrain a parameter.
         // Its value arrives in the chosen type, without a cast from text.
         if from.id.0 == 705 {
             if let ast::Expr::Parameter(p) = expr {
-                return Some(ast::Expr::Parameter(ast::Parameter::declared(p.index, to)));
+                return Ok(Some(ast::Expr::Parameter(ast::Parameter::declared(
+                    p.index, to,
+                ))));
             }
         }
         let context = match context {
@@ -1090,7 +1084,7 @@ impl DialectTyping for PostgresDialect {
             turso_core::dialect::CastContext::Assignment => turso_pg_typing::Coercion::Assignment,
             turso_core::dialect::CastContext::Explicit => turso_pg_typing::Coercion::Explicit,
         };
-        turso_pg_typing::coerce(
+        let converted = turso_pg_typing::coerce(
             expr.clone(),
             from,
             to,
@@ -1098,7 +1092,13 @@ impl DialectTyping for PostgresDialect {
             &turso_pg_typing::Builtins,
             engine,
         )
-        .ok()
+        .ok();
+        if converted.is_none() && self.execution == ExecutionMode::NativeOnly {
+            return Err(crate::error::not_supported(format!(
+                "a conversion without a native implementation ({context:?})"
+            )));
+        }
+        Ok(converted)
     }
 }
 
@@ -2940,6 +2940,28 @@ pub(crate) fn type_parameter_value(parameter: &ast::Expr) -> Option<i64> {
         ast::Expr::Unary(ast::UnaryOperator::Positive, inner) => type_parameter_value(inner),
         _ => None,
     }
+}
+
+// FIXME(pg-catalog): Until columns store atttypid and atttypmod, look
+// up the declared element type and use its pg_type row for arrays.
+pub(crate) fn stored_column_type(
+    schema: &Schema,
+    column: &turso_core::schema::Column,
+) -> Option<ast::DialectType> {
+    let element = stored_type_oid(schema, &column.ty_str)?;
+    let id = if column.is_array() {
+        let array = type_properties(schema, element)?.typarray;
+        if array == 0 {
+            return None;
+        }
+        array
+    } else {
+        element.try_into().ok()?
+    };
+    Some(ast::DialectType {
+        id: ast::TypeId(id),
+        modifier: ast::TypeMod(attribute_typmod(column).try_into().ok()?),
+    })
 }
 
 /// Resolves declared column types for table, view and index attributes.

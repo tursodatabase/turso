@@ -332,6 +332,9 @@ fn table_cast(
         },
         // A condition check can have no cast operand.
         CastSource::Unnamed => return Ok(None),
+        CastSource::Converted | CastSource::Assignment(_) => {
+            unreachable!("assignment has already selected the target")
+        }
     };
     Ok(Some(TableCast {
         source,

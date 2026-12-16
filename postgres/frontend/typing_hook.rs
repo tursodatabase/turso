@@ -138,32 +138,6 @@ pub(crate) fn bind_column_default(
     lower_expression(syms, expr, &params.into_inner())
 }
 
-/// The type that a column declared as `name` has: the built-in type that
-/// tursopg registers under that name.
-pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {
-    let oid = RegisteredNames.type_oid(name)?;
-    Some(ast::DialectType {
-        id: ast::TypeId(oid),
-        modifier: ast::TypeMod::NONE,
-    })
-}
-
-/// The PostgreSQL catalog, where a type name is found as tursopg registers
-/// it. The translator writes the names of the registered types, such as
-/// bigint, not the pg_type names, such as int8.
-struct RegisteredNames;
-
-#[turso_macros::delegate(to = Builtins)]
-impl Catalog for RegisteredNames {
-    fn type_oid(&self, name: &str) -> Option<u32> {
-        let oid = crate::catalog::registered_type_oid(&name.to_lowercase())?;
-        Some(u32::try_from(oid).expect("a built-in type oid fits in 32 bits"))
-    }
-}
-
-#[turso_macros::delegate(to = PgCatalog)]
-impl ResolverCatalog for RegisteredNames {}
-
 pub(crate) fn begin_statement(
     conn: &Arc<Connection>,
     stmt: &ast::Stmt,
@@ -590,7 +564,7 @@ impl StatementTyping for Statement {
         index: usize,
         duplicate: bool,
         default: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<ast::CastBinding>> {
         let col = self.target_column(table, index)?;
         if duplicate {
             return Err(crate::sqlstate_error(
@@ -614,15 +588,21 @@ impl StatementTyping for Statement {
                     .assigned(&mut ast::Expr::Default, &col, false)
                     .map_err(analysis_error)?,
             );
+            Ok(None)
         } else {
             let idx = set_values
                 .pop_front()
                 .ok_or_else(|| crate::error::not_supported("multi-column assignment"))?;
+            let source = clauses[idx].coercion_source(col.ty);
             clauses[idx] = typer
                 .assign(clauses[idx].clone(), &col)
                 .map_err(analysis_error)?;
+            Ok(Some(ast::CastBinding {
+                function: None,
+                source,
+                result: col.ty,
+            }))
         }
-        Ok(())
     }
 
     fn start_query(&self, compound: bool, insert: bool) {
@@ -803,7 +783,7 @@ impl StatementTyping for Statement {
     fn lower_limit(&self, expr: &mut ast::Expr, offset: bool) {
         turso_pg_parser::translator::PostgreSQLTranslator::lower_limit(expr, offset);
     }
-    fn values_row(&self) -> Result<()> {
+    fn values_row(&self) -> Result<Vec<ast::CastBinding>> {
         let mut state = self.state.borrow_mut();
         let State {
             insert,
@@ -814,7 +794,18 @@ impl StatementTyping for Statement {
         // PostgreSQL transforms every expression in a row before assigning
         // target types. The next row can use parameters resolved by this one.
         let Some(query) = queries.last_mut() else {
-            return assign_insert_row(&self.typer(), &mut returning.query.clauses, insert);
+            let row = &mut returning.query.clauses;
+            let casts = row
+                .iter()
+                .zip(insert.iter())
+                .map(|(e, col)| ast::CastBinding {
+                    function: None,
+                    source: e.coercion_source(col.ty),
+                    result: col.ty,
+                })
+                .collect();
+            assign_insert_row(&self.typer(), row, insert)?;
+            return Ok(casts);
         };
         let arm = &mut query.arm;
         let end = arm.query.targets.len();
@@ -831,7 +822,7 @@ impl StatementTyping for Statement {
         }
         arm.values = Some(width);
         arm.row_start = end;
-        Ok(())
+        Ok(vec![])
     }
     fn group_target(&self, index: usize) -> Result<()> {
         let mut state = self.state.borrow_mut();
@@ -1520,24 +1511,12 @@ impl SessionCatalog<'_> {
     fn column(&self, name: &str, col: &turso_core::schema::Column) -> Result<Column> {
         let missing =
             || crate::error::not_supported(format!("column type {} in {name}", col.ty_str));
-        let element = crate::catalog::stored_type_oid(self.source.schema(), &col.ty_str)
-            .ok_or_else(missing)?;
-        let oid = if col.array_dimensions() > 0 {
-            self.pg_type(element).ok_or_else(missing)?.array_type
-        } else {
-            element
-        };
-        let row = self.pg_type(oid).ok_or_else(missing)?;
+        let ty =
+            crate::catalog::stored_column_type(self.source.schema(), col).ok_or_else(missing)?;
+        let row = self.pg_type(i64::from(ty.id.0)).ok_or_else(missing)?;
         Ok(Column {
             name: col.name.clone(),
-            ty: ast::DialectType {
-                id: ast::TypeId(oid.try_into().expect("a type OID fits in u32")),
-                modifier: ast::TypeMod(
-                    crate::catalog::attribute_typmod(col)
-                        .try_into()
-                        .expect("type modifier fits in i32"),
-                ),
-            },
+            ty,
             collation: row.collation,
         })
     }

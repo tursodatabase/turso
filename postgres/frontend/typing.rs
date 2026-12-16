@@ -13,24 +13,16 @@ use turso_pg_parser::role_keyword::RoleKeyword;
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
+    if let Some(ty) = expr.dialect_type() {
+        return registered_type_of(ty.id, typer);
+    }
     match expr {
-        ast::Expr::Resolved { ty, .. } => registered_type_of(ty.id, typer),
-        ast::Expr::FunctionCall {
-            schema_expr: ast::CallBinding { result: Some(ty), .. },
-            ..
-        }
-        | ast::Expr::FunctionCallStar {
-            schema_expr: ast::CallBinding { result: Some(ty), .. },
-            ..
-        } => registered_type_of(ty.id, typer),
+        ast::Expr::Resolved { .. } | ast::Expr::TypedConst { .. } | ast::Expr::TypedCall { .. } => unreachable!("a typed node has a result type"),
         ast::Expr::Literal(literal) => literal_type(literal, typer),
-        ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),
-        ast::Expr::TypedCall { result, .. } => registered_type_of(*result, typer),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or(ExprType::NotKnownYet),
         ast::Expr::RowId { .. } => ExprType::Builtin(BuiltinType::Integer),
-        ast::Expr::Parameter(ast::Parameter { kind: ast::ParameterKind::Declared(ty), .. }) => registered_type_of(ty.id, typer),
         ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
             match typer.column_custom_type(expr) {
                 Some(ty) => match expr {
@@ -42,7 +34,6 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
                     .unwrap_or(ExprType::NotKnownYet),
             }
         }
-        ast::Expr::Cast { binding: Some(binding), .. } => registered_type_of(binding.result.id, typer),
         ast::Expr::Cast {
             type_name: Some(type_name),
             ..

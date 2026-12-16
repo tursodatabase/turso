@@ -279,7 +279,18 @@ pub fn coerce(
     {
         return Err(Unsupported::Cast);
     }
-    call(oid, vec![expr], to.id.0, None, engine)
+    // A CASE or a register can have no annotation of its own after
+    // lowering. Its source OID was checked against pg_cast above.
+    let function = FunctionId(oid);
+    if !engine.has_function(function, 1) {
+        return Err(Unsupported::NotImplemented);
+    }
+    Ok(ast::Expr::typed_call(
+        function,
+        vec![Box::new(expr)],
+        to.id,
+        None,
+    ))
 }
 
 /// A call of pg_proc row `function`, when the engine runs it. `comparison`
@@ -321,7 +332,7 @@ fn call(
                     ..
                 }
         )),
-        "an operator or cast has an untyped argument"
+        "an operator has an untyped argument"
     );
     Ok(ast::Expr::typed_call(
         function,

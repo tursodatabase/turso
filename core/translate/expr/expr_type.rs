@@ -376,8 +376,10 @@ pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     // A call of an SQL function has the return type of the function. A
     // dialect types a call by the built-in or extension function of that
     // name, which an SQL function comes before.
-    if let Some(ty) = sql_function_call_type(expr, env) {
-        return ty;
+    if expr.dialect_type().is_none() {
+        if let Some(ty) = sql_function_call_type(expr, env) {
+            return ty;
+        }
     }
     env.dialect().type_of(expr, &ExprTyper { env })
 }
@@ -1256,7 +1258,7 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
         )
     };
     match without_domain(ty, schema) {
-        ExprType::Untyped => CastSource::Untyped,
+        ExprType::Null | ExprType::Untyped => CastSource::Untyped,
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
             Some(type_def) => typed(TypeIdentity::Registered(Arc::clone(type_def)), 0),
             None => CastSource::Unnamed,
@@ -1270,6 +1272,9 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
         } => match dialect_cast_source(*element, schema) {
             CastSource::Typed(element, _) => typed(element.identity, dimensions),
             CastSource::Untyped | CastSource::Unnamed => CastSource::Unnamed,
+            CastSource::Converted | CastSource::Assignment(_) => {
+                unreachable!("storage types have no binding")
+            }
         },
         _ => CastSource::Unnamed,
     }

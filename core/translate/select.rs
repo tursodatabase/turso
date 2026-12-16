@@ -95,7 +95,7 @@ pub(super) fn emit_bound_select(
 
 /// The source type of each value of the rows that `plan` gives an INSERT.
 /// The rows of a VALUES list can differ in type, so each of their values is
-/// converted here to its target column, and has no source type left.
+/// converted here to its target column. The write must not cast it again.
 fn insert_value_sources(
     plan: &mut Plan,
     table: &Table,
@@ -107,7 +107,7 @@ fn insert_value_sources(
         if !select.values.is_empty() {
             prepare_insert_values(select, table, columns, cast, resolver)?;
             return Ok(vec![
-                crate::dialect::CastSource::Unnamed;
+                crate::dialect::CastSource::Converted;
                 select.result_columns.len()
             ]);
         }
@@ -180,6 +180,9 @@ fn prepare_insert_values(
                     table.is_strict(),
                     resolver,
                 )?;
+            } else if resolver.statement.is_some() {
+                // The bound VALUES row was converted before lowering lost its input types.
+                continue;
             }
             if !cast {
                 continue;
@@ -520,7 +523,7 @@ fn prepare_compound_select_plan(
             let types = typing.combine(operator)?;
             if !typing.has_execution_error() {
                 for arm in left.iter_mut().map(|(plan, _)| plan).chain([&mut *last]) {
-                    crate::translate::collate::convert_arm(arm, &types, resolver);
+                    crate::translate::collate::convert_arm(arm, &types, resolver)?;
                 }
             }
         }
@@ -2097,16 +2100,30 @@ fn prepare_values_plan(
                     program,
                     connection,
                 )?;
-                if !is_insert_source && !typing.has_execution_error() {
-                    let from = source.expect("bound VALUES input");
-                    let to = column.dialect_type.expect("bound VALUES column");
+                if typing.has_execution_error() {
+                    continue;
+                }
+                let from = source.expect("bound VALUES input");
+                let to = column.dialect_type.expect("bound VALUES column");
+                if is_insert_source {
+                    let cast = ast::CastBinding {
+                        function: None,
+                        source: from,
+                        result: to,
+                    };
+                    if let Some(converted) =
+                        super::emitter::new_values::bound_assignment(expr, cast, resolver)?
+                    {
+                        **expr = converted;
+                    }
+                } else {
                     crate::translate::collate::convert_result(
                         expr,
                         from,
                         to,
                         &plan.table_references,
                         resolver,
-                    );
+                    )?;
                 }
             }
         }

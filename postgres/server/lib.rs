@@ -1840,6 +1840,16 @@ mod tests {
                 Value::from_text("x")
             ]]
         );
+        let rows = bind(
+            "UPDATE w SET ts = $1 WHERE ts IS NOT NULL RETURNING ts::text",
+            "20200102",
+        );
+        assert_eq!(rows, [[Value::from_text("2020-01-02 00:00:00")]]);
+        let rows = bind(
+            "INSERT INTO w (ts) VALUES ($1), ($1) RETURNING ts::text",
+            "20200104",
+        );
+        assert_eq!(rows, vec![vec![Value::from_text("2020-01-04 00:00:00")]; 2]);
     }
 
     #[test]

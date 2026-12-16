@@ -764,7 +764,11 @@ pub fn cast_values_columns(
 
 /// A later arm can widen the result of an earlier set operation. Preserve
 /// each intermediate conversion, including the first arm's column names.
-pub(super) fn convert_arm(arm: &mut SelectPlan, types: &[ast::DialectType], resolver: &Resolver) {
+pub(super) fn convert_arm(
+    arm: &mut SelectPlan,
+    types: &[ast::DialectType],
+    resolver: &Resolver,
+) -> Result<()> {
     assert_eq!(arm.result_columns.len(), types.len());
     let mut changed = false;
     for (i, (column, &to)) in arm.result_columns.iter_mut().zip(types).enumerate() {
@@ -776,10 +780,10 @@ pub(super) fn convert_arm(arm: &mut SelectPlan, types: &[ast::DialectType], reso
             if column.alias.is_none() {
                 column.alias = column.name(&arm.table_references).map(str::to_owned);
             }
-            convert_result(&mut column.expr, from, to, &arm.table_references, resolver);
+            convert_result(&mut column.expr, from, to, &arm.table_references, resolver)?;
         } else {
             for row in &mut arm.values {
-                convert_result(&mut row[i], from, to, &arm.table_references, resolver);
+                convert_result(&mut row[i], from, to, &arm.table_references, resolver)?;
             }
         }
         changed = true;
@@ -787,6 +791,7 @@ pub(super) fn convert_arm(arm: &mut SelectPlan, types: &[ast::DialectType], reso
     if changed && !arm.values.is_empty() {
         crate::translate::select::set_values_types(arm, resolver);
     }
+    Ok(())
 }
 
 /// The binder has already checked this conversion. When it has no direct
@@ -797,16 +802,16 @@ pub(super) fn convert_result(
     to: ast::DialectType,
     tables: &TableReferences,
     resolver: &Resolver,
-) {
+) -> Result<()> {
     if from == to || matches!(value, Expr::Literal(ast::Literal::Null)) {
-        return;
+        return Ok(());
     }
     let engine = typing_context(Some(tables), resolver);
     *value = resolver
         .catalog
         .dialect
         .typing()
-        .coerce(value, from, to, CastContext::Implicit, &engine)
+        .coerce(value, from, to, CastContext::Implicit, &engine)?
         .unwrap_or_else(|| Expr::Cast {
             binding: Some(ast::CastBinding {
                 function: None,
@@ -816,6 +821,7 @@ pub(super) fn convert_result(
             type_name: None,
             expr: Box::new(std::mem::take(value)),
         });
+    Ok(())
 }
 
 /// The collation of a compound SELECT's ORDER BY term `column COLLATE name`,

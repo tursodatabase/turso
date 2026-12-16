@@ -1,16 +1,16 @@
-use turso_pg::{Connection, DatabaseOpts, OpenFlags, TypingMode};
+use turso_pg::{Connection, DatabaseOpts, ExecutionMode, OpenFlags};
 
 fn connect() -> Connection {
-    connect_with(TypingMode::Fallback)
+    connect_with(ExecutionMode::Storage)
 }
 
-fn connect_with(typing: TypingMode) -> Connection {
-    let (_io, db) = turso_pg::open_database_with_typing(
+fn connect_with(execution: ExecutionMode) -> Connection {
+    let (_io, db) = turso_pg::open_database_with_execution_mode(
         ":memory:",
         None,
         OpenFlags::default(),
         DatabaseOpts::new(),
-        typing,
+        execution,
     )
     .unwrap();
     let conn = Connection::connect(&db).unwrap();
@@ -134,6 +134,21 @@ fn assignment_converts_to_the_column_type_with_its_cast() {
 }
 
 #[test]
+fn assignments_keep_the_source_type_of_case_expressions() {
+    let conn = connect();
+    conn.execute("CREATE UNIQUE INDEX key_t ON t(n)").unwrap();
+    for sql in [
+        "INSERT INTO t VALUES (CASE WHEN true THEN 2147483648 ELSE 1 END)",
+        "INSERT INTO t VALUES (1), (CASE WHEN true THEN 2147483648 ELSE 1 END)",
+        "UPDATE t SET n = CASE WHEN n < 2 THEN 2147483648 ELSE 1 END",
+        "INSERT INTO t VALUES (1) ON CONFLICT (n) DO UPDATE SET n = CASE WHEN true THEN 2147483648 ELSE 1 END",
+    ] {
+        let calls = function_calls(&conn, sql);
+        assert!(calls.iter().any(|call| call.contains("int84")), "{sql}: {calls:#?}");
+    }
+}
+
+#[test]
 fn column_of_a_compound_subquery_has_the_common_type() {
     let conn = connect();
     // n runs int48 in the subquery, and x is int8 outside it.
@@ -230,7 +245,7 @@ fn seeks_an_index_on_a_stored_generated_column() {
 
 #[test]
 fn expression_and_partial_indexes_accept_the_same_operands_in_both_modes() {
-    for mode in [TypingMode::Fallback, TypingMode::Strict] {
+    for mode in [ExecutionMode::Storage, ExecutionMode::NativeOnly] {
         let conn = connect_with(mode);
         for sql in [
             "CREATE INDEX ON t ((n * 2))",
@@ -267,10 +282,10 @@ fn typed_strict_call_turns_an_outer_join_into_an_inner_join() {
 
 /// Strict mode requires a native implementation after successful analysis.
 #[test]
-fn strict_typing_requires_native_execution() {
-    let strict = connect_with(TypingMode::Strict);
-    let fallback = connect();
-    for conn in [&strict, &fallback] {
+fn native_only_rejects_storage_operations() {
+    let strict = connect_with(ExecutionMode::NativeOnly);
+    let storage = connect();
+    for conn in [&strict, &storage] {
         conn.execute("CREATE TABLE u (m numeric(10, 2))").unwrap();
     }
     assert_typed(&strict, "SELECT n::int4 * 2 FROM t");
@@ -288,7 +303,7 @@ fn strict_typing_requires_native_execution() {
         let error = strict.execute(sql).expect_err(sql);
         assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");
         assert!(error.to_string().contains(part), "{sql}: {error}");
-        fallback.execute(sql).unwrap();
+        storage.execute(sql).unwrap();
     }
 }
 
@@ -394,7 +409,7 @@ fn typed_comparison_proves_a_partial_index_is_not_null() {
 
 #[test]
 fn prepare_rejects_unsupported_syntax() {
-    for mode in [TypingMode::Fallback, TypingMode::Strict] {
+    for mode in [ExecutionMode::Storage, ExecutionMode::NativeOnly] {
         let conn = connect_with(mode);
         for sql in [
             "SELECT (ROW(1,2)).*",
