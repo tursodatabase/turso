@@ -1103,6 +1103,18 @@ fn insert_select_temp_table_names_the_rowid_column(limbo: TempDatabase) {
 }
 
 #[turso_macros::test]
+fn delete_parent_seeks_child_index_that_starts_with_child_key_columns(limbo: TempDatabase) {
+    let conn = limbo.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE p(x, y, PRIMARY KEY(x, y))")
+        .unwrap();
+    conn.execute("CREATE TABLE c(b, c, x, FOREIGN KEY(b, c) REFERENCES p(x, y))")
+        .unwrap();
+    conn.execute("CREATE INDEX ci ON c(b, c, x)").unwrap();
+    assert_that!(limbo_exec_rows(&conn, "EXPLAIN DELETE FROM p")).has_comment_containing("=ci,");
+}
+
+#[turso_macros::test]
 pub fn concurrent_writes_over_single_connection(limbo: TempDatabase) {
     const COUNT: usize = 16;
     let conn = limbo

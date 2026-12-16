@@ -1115,7 +1115,7 @@ fn emit_fk_parent_key_probe(
     Ok(())
 }
 
-/// An index on exactly the child key columns that can find the child rows of
+/// An index starting with the child key columns that can find the child rows of
 /// a parent key: its key columns must compare as a search of child rows
 /// compares them with a parent key (see
 /// [ForeignKeyColumn::child_search_collation]), otherwise a seek would miss or
@@ -1145,7 +1145,7 @@ pub(super) fn child_index_for_fk(
             .find(|ix| {
                 ix.where_clause.is_none()
                     && ix.index_method.is_none()
-                    && ix.columns.len() == child_cols.len()
+                    && ix.columns.len() >= child_cols.len()
                     && ix
                         .columns
                         .iter()

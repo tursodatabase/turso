@@ -7783,6 +7783,21 @@ expect {
     NULL,NULL
 }
 
+# x + 1 has no column in c, so the probe takes no affinity from it.
+@cross-check-integrity
+test fk-delete-parent-with-child-in-index-with-expression-after-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x, y, PRIMARY KEY(x, y));
+    CREATE TABLE c(b, c, x, FOREIGN KEY(b, c) REFERENCES p(x, y));
+    CREATE INDEX ci ON c(b, c, x + 1);
+    INSERT INTO p VALUES (1, 2);
+    INSERT INTO c VALUES (1, 2, 3);
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
 # ci stores '1' as text, so a seek for the parent key 1 would miss it.
 @cross-check-integrity
 test fk-delete-parent-with-text-child-in-index-on-key {
