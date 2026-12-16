@@ -17,6 +17,17 @@ SELECT (('a')::text, ('b')::text) ~~ (('a')::text, ('b')::text)
 SELECT int4($1)
 SELECT ($1).int4
 SELECT pg_temp.varchar('a')
+SELECT timetz_hash_extended('''', NULL)
+SELECT jsonb_pretty('1 2')
+SELECT '12:30:00+02' + interval '1 day'
+SELECT date_lt_timestamptz(date 'infinity', '\x')
+SELECT '2024-02-29 12:30:00.123456' - 'a'::"char"
+SELECT 'a'::date
+SELECT '2024-02-30'::date
+SELECT 'no'::uuid
+SELECT 'abc'::jsonb
+SELECT '999999999999'::int
+SELECT '0x7f'::integer
 SELECT array_append(ARRAY[1], $1)
 SELECT $1 IS NULL, $1::int
 SELECT $1, $1 + 1
@@ -47,6 +58,16 @@ SELECT var_pop(i) OVER (ORDER BY a RANGE 1 PRECEDING) FROM ty
 SELECT sum(i) OVER (ORDER BY d RANGE '1 day' PRECEDING) FROM ty
 SELECT sum(i) OVER (ORDER BY i RANGE '2' PRECEDING) FROM ty
 SELECT CASE generate_series(1,2) WHEN 1 THEN true END
+SELECT 'it''s'::point
+SELECT '[1,2)'::point
+SELECT oidvectortypes('"x"')
+SELECT $$dollar$$ < ARRAY[CURRENT_DATE]
+SELECT int2_avg_accum_inv('08:00:2b:01:02:03', 1::smallint)
+SELECT cash_ge('x y', NULL)
+SELECT '{x}'::int[]
+SELECT '{1,2,NULL}'::integer[]
+SELECT '{{1,2},{3,4}}'::integer[]
+SELECT 'foo'::int2vector
 SELECT lead(count(*),i) OVER (GROUPS CURRENT ROW) FROM ty
 SELECT count(*) FROM ty ORDER BY i
 SELECT i FROM ty GROUP BY i HAVING x > 0
@@ -64,6 +85,17 @@ WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t WHERE n<3) SELECT
 WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1::bigint FROM t) SELECT * FROM t
 SELECT 'hi' COLLATE pg_catalog."C"
 SELECT ($1 + 1)::int, $1
+SELECT '12_345.6'::numeric
+SELECT '1e400'::float8
+SELECT '1e50'::float4
+SELECT '1.2'::integer
+SELECT '1'::internal
+SELECT 'not an ip'::inet
+SELECT 'not an ip'::cidr
+SELECT 'a'::macaddr
+SELECT 'bogus'::int4range
+SELECT 'not a date'::date
+SELECT 'xabc'::varbit
 SELECT (row(1,'3'::text,now(), 'hi', '{}'::jsonb)::ty).i
 SELECT row(1,2)::ty
 SELECT 1 FROM ty ORDER BY 1::jsonb
@@ -83,6 +115,13 @@ SELECT row_number() OVER() FROM ty GROUP BY row_number() OVER()
 SELECT i FROM ty HAVING row_number() OVER ()=1
 SELECT sum(i) FILTER (WHERE sum(i)>1) FROM ty
 SELECT generate_series(1,2) FROM ty WHERE generate_series(1,2)=1
+SELECT 'ty'::regclass
+SELECT 'no_such_table'::regclass
+SELECT 'no_such_type'::regtype
+SELECT 'x'::bytea
+SELECT b'01' || B'11'
+SELECT 'x'::varchar(0)
+SELECT '1'::numeric(0,1)
 SELECT $1 IS NOT NULL, $1::integer
 SELECT CASE WHEN true THEN $1 ELSE $2 END
 SELECT count(DISTINCT i) OVER() FROM ty
@@ -94,6 +133,7 @@ SELECT (NULL::integer) IS DISTINCT FROM 'nan'
 SELECT (NULL::int) IS NOT DISTINCT FROM 'x'
 SELECT (SELECT 'x') = 1
 SELECT (SELECT 'x') || 'y'
+SELECT '20'::int[][]
 SELECT COUNT(*) FILTER (WHERE true) FROM ty
 SELECT ARRAY(SELECT x FROM ty) || array[1::int]
 SELECT lower(a) = ALL(SELECT 'x') FROM ty

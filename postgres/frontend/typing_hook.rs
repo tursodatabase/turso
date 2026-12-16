@@ -147,6 +147,60 @@ impl<'a> SessionCatalog<'a> {
     }
 }
 
+impl turso_pg_typing::LiteralReader for SessionCatalog<'_> {
+    fn read_literal(
+        &self,
+        oid: i64,
+        text: &str,
+    ) -> std::result::Result<(), turso_pg_typing::resolve::ResolveError> {
+        let error = |e: turso_core::LimboError| {
+            let report = crate::error::ErrorReport::from(&e);
+            turso_pg_typing::resolve::ResolveError::Analysis {
+                code: report.sqlstate,
+                step: report.message,
+            }
+        };
+        if let Some(read) = crate::pg_type::type_input(oid) {
+            return read(Some(self.source.connection()), text)
+                .map(|_| ())
+                .map_err(error);
+        }
+        // A constructor can produce arrays even when columns of that
+        // type are unavailable. Read their literals with the same input.
+        let element = if let Some(ty) = Builtins.pg_type(oid).filter(|t| {
+            t.array_element != 0 && crate::pg_type::built_in_type(t.array_element).is_some()
+        }) {
+            ty.array_element
+        } else {
+            let schema = self.source.schema();
+            let Some(entry) = crate::catalog::custom_type(schema, oid) else {
+                return Ok(());
+            };
+            if entry.oid == oid {
+                let ty = entry.def;
+                if let Some(labels) = ty.enum_values() {
+                    turso_core::types::EnumValue::position_of(labels, text).ok_or_else(|| {
+                        error(turso_core::LimboError::invalid_enum_label(
+                            ty.display_name().to_owned(),
+                            text.to_owned(),
+                        ))
+                    })?;
+                }
+                return Ok(());
+            }
+            entry.oid
+        };
+        let array =
+            turso_core::read_text_array_of_texts(text).map_err(|e| error(e.into_error(text)))?;
+        for item in array.leaves().map_err(error)? {
+            if let turso_core::Value::Text(value) = item {
+                self.read_literal(element, value.as_str())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SessionCatalog<'_> {
     fn column(&self, name: &str, col: &turso_core::schema::Column) -> Result<Column> {
         let missing =
