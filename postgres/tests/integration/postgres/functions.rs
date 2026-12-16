@@ -638,8 +638,7 @@ fn test_pg_backend_pid_is_positive_integer(db: TempDatabase) {
 }
 
 /// `pg_get_expr` prints the expressions of an index only for the table of
-/// the index. The stored form of `indexprs` is text that a user can also
-/// write, so the relation argument must be the table that the form names.
+/// the index. A client cannot supply a text expression as indexprs.
 #[turso_macros::test(mvcc)]
 fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
     let conn = db.connect_limbo();
@@ -647,6 +646,7 @@ fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
         "CREATE TABLE t (a int, name text)",
         "CREATE TABLE u (a int)",
         "CREATE INDEX t_idx ON t (lower(name))",
+        "CREATE INDEX t_name ON t (name)",
     ] {
         conn.execute(sql).unwrap();
     }
@@ -657,12 +657,13 @@ fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
             Value::build_text("lower(name)"),
         ),
         (
-            "SELECT pg_get_expr(indexprs, 'u'::regclass) FROM pg_index \
-             WHERE indexrelid = 't_idx'::regclass",
+            "SELECT pg_get_expr(indexprs, indrelid) FROM pg_index \
+             WHERE indexrelid = 't_name'::regclass",
             Value::Null,
         ),
         (
-            "SELECT pg_get_expr('{\"indexprs\":' || 't_idx'::regclass::oid::text || '}', 'u'::regclass)",
+            "SELECT pg_get_expr(indexprs, 'u'::regclass) FROM pg_index \
+             WHERE indexrelid = 't_idx'::regclass",
             Value::Null,
         ),
     ] {
@@ -672,6 +673,14 @@ fn pg_get_expr_of_an_index_needs_the_table_of_the_index(db: TempDatabase) {
             "{sql}"
         );
     }
+    // Concatenation produces text. Only a pg_node_tree can identify
+    // an expression, even if the text looks like its stored form.
+    let sql = "SELECT pg_get_expr('{\"indexprs\":' || 't_idx'::regclass::oid::text || '}', 'u'::regclass)";
+    let error = conn.prepare(sql).err().expect(sql);
+    assert!(
+        matches!(&error, turso_core::LimboError::Dialect(e) if e.code == "42883"),
+        "{error}"
+    );
 }
 
 #[turso_macros::test(mvcc)]
@@ -1217,4 +1226,58 @@ fn test_pg_key_and_path_operators_with_parameters(db: TempDatabase) {
             "{sql} with $1 = {value}"
         );
     }
+}
+
+#[turso_macros::test]
+fn stored_generated_index_survives_writes_and_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE items (id int PRIMARY KEY, n int, doubled int GENERATED ALWAYS AS (n * 2) STORED)")
+        .unwrap();
+    conn.execute("CREATE INDEX items_doubled ON items (doubled)")
+        .unwrap();
+    conn.execute("INSERT INTO items (id, n) VALUES (1, 3), (2, 4)")
+        .unwrap();
+    conn.execute("UPDATE items SET n = 5 WHERE id = 2").unwrap();
+    conn.execute("DELETE FROM items WHERE id = 1").unwrap();
+    assert_eq!(integrity_check(&conn), ["ok"]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query_integer(&conn, "SELECT id FROM items WHERE doubled = 10"),
+        vec![2]
+    );
+    assert!(query_integer(&conn, "SELECT id FROM items WHERE doubled IN (6, 8)").is_empty());
+    assert_eq!(integrity_check(&conn), ["ok"]);
+}
+
+#[turso_macros::test(mvcc)]
+fn partial_expression_index_checks_only_matching_rows_after_reopen(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY, status text, val int)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX idx_val ON t ((val + 1)) WHERE status = 'active'")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'active', 100), (2, 'inactive', 100)")
+        .unwrap();
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    for (status, id) in [("active", 1), ("inactive", 2)] {
+        let sql = format!("SELECT id FROM t WHERE val + 1 = 101 AND status = '{status}'");
+        assert_eq!(query_integer(&conn, &sql), vec![id]);
+    }
+    conn.execute("UPDATE t SET status = 'inactive' WHERE id = 1")
+        .unwrap();
+    conn.execute("UPDATE t SET status = 'active' WHERE id = 2")
+        .unwrap();
+    assert_eq!(
+        query_integer(
+            &conn,
+            "SELECT id FROM t WHERE val + 1 = 101 AND status = 'active'"
+        ),
+        vec![2]
+    );
+    assert_eq!(integrity_check(&conn), ["ok"]);
 }

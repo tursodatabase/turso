@@ -746,6 +746,23 @@ fn bind_implementation(
         resolver,
     };
     let typing = resolver.catalog.dialect.typing();
+    if let Some(kind @ (SelfReference::IndexExpression | SelfReference::PartialIndexWhere)) =
+        scope.self_reference
+    {
+        let table = &binding
+            .tables
+            .as_ref()
+            .expect("index scope")
+            .joined_tables()[0]
+            .table;
+        typing.bind_index_expression(
+            top_level_expr,
+            table,
+            matches!(kind, SelfReference::PartialIndexWhere),
+            resolver.schema(),
+            resolver.catalog.symbol_table,
+        )?;
+    }
     typing.type_expr(top_level_expr, &context)?;
     read_literal_operands(top_level_expr, binding.tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)

@@ -977,6 +977,17 @@ impl DialectTyping for PostgresDialect {
         Ok(())
     }
 
+    fn bind_index_expression(
+        &self,
+        expr: &mut turso_core::ast::Expr,
+        table: &turso_core::schema::Table,
+        predicate: bool,
+        schema: &turso_core::schema::Schema,
+        syms: &turso_core::SymbolTable,
+    ) -> turso_core::Result<()> {
+        crate::typing_hook::bind_index_expression(expr, table, predicate, schema, syms)
+    }
+
     fn check_constraint(
         &self,
         connection: &std::sync::Arc<turso_core::Connection>,

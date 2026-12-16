@@ -24,6 +24,16 @@ pub trait DialectTyping {
     /// them.
     fn type_expr(&self, expr: &mut ast::Expr, context: &dyn ast::TypingContext) -> Result<()>;
 
+    /// Resolve an index key or predicate after binding its table columns.
+    fn bind_index_expression(
+        &self,
+        expr: &mut crate::ast::Expr,
+        table: &crate::schema::Table,
+        predicate: bool,
+        schema: &crate::schema::Schema,
+        syms: &crate::SymbolTable,
+    ) -> crate::Result<()>;
+
     /// Check a predicate after ADD CONSTRAINT binds the target row.
     fn check_constraint(
         &self,

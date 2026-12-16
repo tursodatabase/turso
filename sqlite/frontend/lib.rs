@@ -574,6 +574,17 @@ impl DialectTyping for SqliteDialect {
         Ok(())
     }
 
+    fn bind_index_expression(
+        &self,
+        _expr: &mut turso_core::ast::Expr,
+        _table: &turso_core::schema::Table,
+        _predicate: bool,
+        _schema: &turso_core::schema::Schema,
+        _syms: &turso_core::SymbolTable,
+    ) -> turso_core::Result<()> {
+        Ok(())
+    }
+
     fn check_constraint(
         &self,
         _connection: &std::sync::Arc<turso_core::Connection>,

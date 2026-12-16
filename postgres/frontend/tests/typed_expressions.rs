@@ -215,6 +215,34 @@ fn comparison_with_a_typed_expression_uses_its_index() {
     );
 }
 
+#[test]
+fn seeks_an_index_on_a_stored_generated_column() {
+    let conn = connect();
+    conn.execute("CREATE TABLE u (n int, doubled int GENERATED ALWAYS AS (n * 2) STORED)")
+        .unwrap();
+    conn.execute("CREATE INDEX ON u (doubled)").unwrap();
+    let program = program(&conn, "SELECT n FROM u WHERE doubled = 4");
+    assert!(
+        program.iter().any(|insn| insn.starts_with("Seek")),
+        "{program:#?}"
+    );
+}
+
+#[test]
+fn expression_and_partial_indexes_accept_the_same_operands_in_both_modes() {
+    for mode in [TypingMode::Fallback, TypingMode::Strict] {
+        let conn = connect_with(mode);
+        for sql in [
+            "CREATE INDEX ON t ((n * 2))",
+            "CREATE UNIQUE INDEX ON t (n, abs(n))",
+            "CREATE INDEX ON t (n) WHERE n IS NOT NULL",
+            "CREATE UNIQUE INDEX ON t (n) WHERE n > 0",
+        ] {
+            conn.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+    }
+}
+
 /// int4mul is strict (pg_proc.proisstrict), so `u.m * 2 > 4` is never true
 /// for the NULL row of u, and the LEFT JOIN runs as an inner join.
 #[test]

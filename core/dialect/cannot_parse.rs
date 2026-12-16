@@ -563,6 +563,17 @@ impl DialectTyping for DialectThatCannotParse {
         Ok(())
     }
 
+    fn bind_index_expression(
+        &self,
+        _expr: &mut crate::ast::Expr,
+        _table: &crate::schema::Table,
+        _predicate: bool,
+        _schema: &crate::schema::Schema,
+        _syms: &crate::SymbolTable,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+
     fn check_constraint(
         &self,
         _connection: &std::sync::Arc<crate::Connection>,

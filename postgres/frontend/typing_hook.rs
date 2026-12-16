@@ -25,6 +25,71 @@ pub(crate) fn check_constraint(
     table: &turso_core::schema::Table,
 ) -> Result<()> {
     let catalog = SessionCatalog::new(conn)?;
+    let bound = RefCell::new(bound_table(&catalog, table)?);
+    Typer::new(
+        &catalog,
+        Inputs {
+            read_literal: Some(&catalog),
+            ..Default::default()
+        },
+        &RefCell::default(),
+        &bound,
+    )
+    .check_constraint(&mut expr.clone())
+    .map_err(analysis_error)
+}
+
+/// The engine persists the SQL of an index. Bind it to the same
+/// implementations as a query each time core loads its definition.
+pub(crate) fn bind_index_expression(
+    expr: &mut ast::Expr,
+    table: &turso_core::schema::Table,
+    predicate: bool,
+    schema: &Schema,
+    syms: &SymbolTable,
+) -> Result<()> {
+    if !predicate && matches!(expr, ast::Expr::Column { .. }) {
+        return Ok(());
+    }
+    // FIXME(pg-stored-expr): The engine parser reads the SQL of an
+    // index without CallBinding. The stored operator tree would keep it.
+    turso_core::walk_expr_mut(expr, &mut |e| {
+        if let ast::Expr::FunctionCall {
+            name, schema_expr, ..
+        } = e
+        {
+            if schema_expr.operator.is_none() {
+                let operator = match name.as_str() {
+                    "~~*" => "~~*",
+                    "array_contains_all" => "@>",
+                    "array_overlap" => "&&",
+                    _ => return Ok(turso_core::WalkControl::Continue),
+                };
+                schema_expr.operator = Some(operator.into());
+            }
+        }
+        Ok(turso_core::WalkControl::Continue)
+    })?;
+    let catalog = SessionCatalog::from_schema(
+        CatalogSource::Stored(schema),
+        Builtins.search_path().to_vec(),
+    )?;
+    let bound = RefCell::new(bound_table(&catalog, table)?);
+    let params = RefCell::default();
+    let typer = Typer::new(&catalog, Inputs::default(), &params, &bound);
+    if predicate {
+        typer.predicate(expr)
+    } else {
+        typer.typed(expr)
+    }
+    .map_err(analysis_error)?;
+    lower_expression(schema, syms, expr, &params.into_inner())
+}
+
+fn bound_table(
+    catalog: &SessionCatalog<'_>,
+    table: &turso_core::schema::Table,
+) -> Result<BoundStatement> {
     let mut bound = BoundStatement::default();
     let columns = table
         .columns()
@@ -42,17 +107,7 @@ pub(crate) fn check_constraint(
             },
         ),
     );
-    Typer::new(
-        &catalog,
-        Inputs {
-            read_literal: Some(&catalog),
-            ..Default::default()
-        },
-        &RefCell::default(),
-        &RefCell::new(bound),
-    )
-    .check_constraint(&mut expr.clone())
-    .map_err(analysis_error)
+    Ok(bound)
 }
 
 /// The type that a column declared as `name` has: the built-in type that
