@@ -188,7 +188,7 @@ impl ExprProperties for ExprContext<'_, '_> {
     }
 
     fn subquery_affinity(&self, query: TableInternalId, column: usize) -> Option<Affinity> {
-        let subquery = self.resolver.row_value_subqueries.get(query)?;
+        let subquery = self.resolver.subqueries.row_value(query)?;
         Some(subquery.column(column)?.affinity)
     }
 

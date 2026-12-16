@@ -553,18 +553,15 @@ pub fn translate_inner(
     // each, and the statement's row-value and IN subqueries are set aside while
     // another statement is compiled. Only such a subprogram has a caller. The
     // resolver of each other statement is new and has nothing to set aside,
-    // and a set-aside for it allocates two empty maps for each prepare.
-    let callers_subqueries = program.flags.is_subprogram().then(|| {
-        (
-            std::mem::take(&mut resolver.row_value_subqueries),
-            std::mem::take(&mut resolver.in_subquery_column_types),
-        )
-    });
+    // and a set-aside for it allocates an empty layer for each prepare.
+    let callers_subqueries = program
+        .flags
+        .is_subprogram()
+        .then(|| std::mem::take(&mut resolver.subqueries));
     let result = analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
         .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input));
-    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
-        resolver.row_value_subqueries = row_value_subqueries;
-        resolver.in_subquery_column_types = in_subquery_column_types;
+    if let Some(subqueries) = callers_subqueries {
+        resolver.subqueries = subqueries;
     }
     result
 }

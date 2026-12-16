@@ -2576,7 +2576,7 @@ fn bind_subquery(
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
     } else if lhs.is_some() {
-        resolver.in_subquery_column_types.insert(
+        resolver.subqueries.insert_in_column_types(
             subquery_id,
             (0..column_count)
                 .map(|i| super::expr_type::query_column_type(&plan, i, resolver))
@@ -2605,7 +2605,7 @@ fn bind_subquery(
         if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables) {
             tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
         }
-        resolver.row_value_subqueries.insert(
+        resolver.subqueries.insert_row_value(
             subquery_id,
             crate::translate::emitter::RowValueSubquery { columns },
         );
@@ -2672,22 +2672,22 @@ fn copy_subqueries_of_alias_value(
             .clone();
         let copy_id = binder.table_reference_counter.next();
         if let Some(columns) = resolver
-            .row_value_subqueries
-            .get(*subquery_id)
+            .subqueries
+            .row_value(*subquery_id)
             .map(|subquery| subquery.columns.clone())
         {
             if let ([column], Some(tables)) = (columns.as_slice(), referenced_tables.as_deref_mut())
             {
                 tables.add_scalar_subquery_affinity(copy_id, column.affinity);
             }
-            resolver.row_value_subqueries.insert(
+            resolver.subqueries.insert_row_value(
                 copy_id,
                 crate::translate::emitter::RowValueSubquery { columns },
             );
         }
-        if let Some(types) = resolver.in_subquery_column_types.get(*subquery_id) {
+        if let Some(types) = resolver.subqueries.in_column_types(*subquery_id) {
             let types = types.to_vec();
-            resolver.in_subquery_column_types.insert(copy_id, types);
+            resolver.subqueries.insert_in_column_types(copy_id, types);
         }
         copy.internal_id = copy_id;
         copy.same_query = None;

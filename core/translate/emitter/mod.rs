@@ -155,11 +155,9 @@ pub struct Resolver<'a> {
     /// operates as a side-channel since limbo rewrites the AST rather than
     /// redirecting column reads at codegen time.
     pub register_columns: HashMap<usize, RegisterColumn>,
-    /// Each planned subquery that gives one row, keyed by its internal ID.
-    pub(crate) row_value_subqueries: Rc<SubqueryMap<RowValueSubquery>>,
-    /// The types of the result columns of each planned IN subquery, keyed by its
-    /// internal ID.
-    pub(crate) in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
+    /// The planned subqueries that give one row, and the types of the result
+    /// columns of the planned IN subqueries.
+    pub(super) subqueries: Rc<PlannedSubqueries>,
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
     /// few expressions set it, for example the keys of expression indexes
@@ -247,43 +245,77 @@ impl RegisterColumn {
     }
 }
 
-/// The planned subqueries of one kind in a resolver, such as the ones that give
-/// one row or the ones on the right of IN. A forked resolver starts a
-/// new, empty layer on top of its parent's layer instead of copying it: deeply nested subqueries fork thousands of times, and copying
-/// every entry on each fork made planning them quadratic. What a fork adds
-/// stays out of its parent, because a fork can compile a separate program
-/// (a trigger or a foreign key action) whose internal IDs repeat the parent's.
-pub(crate) struct SubqueryMap<T> {
-    parent: Option<Rc<SubqueryMap<T>>>,
-    own: RefCell<HashMap<TableInternalId, Rc<T>>>,
+/// The planned subqueries of a resolver: the ones that give one row, and the
+/// types of the result columns of the ones on the right of IN, each keyed by
+/// its internal ID. A forked resolver starts a new, empty layer on top of its
+/// parent's layer instead of copying it: deeply nested subqueries fork
+/// thousands of times, and copying every entry on each fork made planning
+/// them quadratic. What a fork adds stays out of its parent, because a fork
+/// can compile a separate program (a trigger or a foreign key action) whose
+/// internal IDs repeat the parent's. A fork forks both kinds, so one layer
+/// holds both.
+#[derive(Default)]
+pub(super) struct PlannedSubqueries {
+    parent: Option<Rc<PlannedSubqueries>>,
+    row_values: RefCell<HashMap<TableInternalId, Rc<RowValueSubquery>>>,
+    in_column_types: RefCell<HashMap<TableInternalId, Rc<Vec<ExprType>>>>,
 }
 
-impl<T> Default for SubqueryMap<T> {
-    fn default() -> Self {
-        Self {
-            parent: None,
-            own: RefCell::default(),
-        }
-    }
-}
-
-impl<T> SubqueryMap<T> {
-    pub(crate) fn insert(&self, subquery_id: TableInternalId, subquery: T) {
-        self.own.borrow_mut().insert(subquery_id, Rc::new(subquery));
+impl PlannedSubqueries {
+    pub(super) fn insert_row_value(
+        &self,
+        subquery_id: TableInternalId,
+        subquery: RowValueSubquery,
+    ) {
+        self.row_values
+            .borrow_mut()
+            .insert(subquery_id, Rc::new(subquery));
     }
 
-    pub(crate) fn get(&self, subquery_id: TableInternalId) -> Option<Rc<T>> {
-        if let Some(subquery) = self.own.borrow().get(&subquery_id) {
-            return Some(subquery.clone());
-        }
-        self.parent.as_ref()?.get(subquery_id)
+    /// The subquery `subquery_id` that gives one row.
+    pub(super) fn row_value(&self, subquery_id: TableInternalId) -> Option<Rc<RowValueSubquery>> {
+        self.find(|layer| &layer.row_values, subquery_id)
+    }
+
+    pub(super) fn insert_in_column_types(
+        &self,
+        subquery_id: TableInternalId,
+        types: Vec<ExprType>,
+    ) {
+        self.in_column_types
+            .borrow_mut()
+            .insert(subquery_id, Rc::new(types));
+    }
+
+    /// The types of the result columns of the IN subquery `subquery_id`.
+    pub(super) fn in_column_types(
+        &self,
+        subquery_id: TableInternalId,
+    ) -> Option<Rc<Vec<ExprType>>> {
+        self.find(|layer| &layer.in_column_types, subquery_id)
     }
 
     fn fork(self: &Rc<Self>) -> Rc<Self> {
         Rc::new(Self {
             parent: Some(self.clone()),
-            own: RefCell::default(),
+            ..Self::default()
         })
+    }
+
+    /// The entry `subquery_id` of the map that `map` selects, from this layer
+    /// or the nearest parent layer that has it.
+    fn find<T>(
+        &self,
+        map: impl Fn(&Self) -> &RefCell<HashMap<TableInternalId, Rc<T>>>,
+        subquery_id: TableInternalId,
+    ) -> Option<Rc<T>> {
+        let mut layer = self;
+        loop {
+            if let Some(entry) = map(layer).borrow().get(&subquery_id) {
+                return Some(entry.clone());
+            }
+            layer = layer.parent.as_deref()?;
+        }
     }
 }
 
@@ -436,8 +468,7 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
             register_columns: HashMap::default(),
-            row_value_subqueries: Rc::default(),
-            in_subquery_column_types: Rc::default(),
+            subqueries: Rc::default(),
             self_table_scope: RefCell::new(None),
             dqs_dml,
             automatic_index: true,
@@ -490,8 +521,7 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache: Vec::new(),
             query_level: self.query_level,
             register_columns: HashMap::default(),
-            row_value_subqueries: self.row_value_subqueries.fork(),
-            in_subquery_column_types: self.in_subquery_column_types.fork(),
+            subqueries: self.subqueries.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
@@ -514,8 +544,7 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache: self.expr_to_reg_cache.clone(),
             query_level: self.query_level,
             register_columns: self.register_columns.clone(),
-            row_value_subqueries: self.row_value_subqueries.fork(),
-            in_subquery_column_types: self.in_subquery_column_types.fork(),
+            subqueries: self.subqueries.fork(),
             self_table_scope: RefCell::new(self.self_table_scope.borrow().clone()),
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
