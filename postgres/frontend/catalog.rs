@@ -2,8 +2,7 @@ use crate::functions::validate_pg_input;
 use crate::namespace::acl::{check_schema_usage, role_has_namespace_privilege};
 use crate::namespace::namespace_oid;
 use crate::pg_type::{
-    built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
-    InformationSchemaFacts, BUILT_IN_TYPES,
+    built_in_array_element, built_in_type, InformationSchemaFacts, BUILT_IN_TYPES,
 };
 use crate::roles::predefined::{predefined_role_by_oid, predefined_role_oid, predefined_roles};
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
@@ -2684,7 +2683,7 @@ impl SnapshotRows for PgAttributeTable {
                         });
                 let type_oid = attribute_type_oid(&schema, col, table.is_strict());
                 let storage = if col.is_array() {
-                    "x"
+                    'x'
                 } else {
                     type_storage(&schema, &col.ty_str)
                 };
@@ -2711,7 +2710,7 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(-1),                                // attcacheoff
                     Value::from_i64(attribute_typmod(col)),             // atttypmod
                     Value::from_i64(1),                                 // attbyval
-                    Value::build_text(storage),                         // attstorage
+                    Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("i".into()),                            // attalign (int)
                     Value::Text("".into()),
                     Value::from_i64(notnull),      // attnotnull
@@ -3628,60 +3627,6 @@ impl SnapshotRows for PgIndexesTable {
 // pg_type
 // ──────────────────────────────────────────────────────────────────────
 
-/// A pg_type row of a built-in type or of the array of one.
-struct PgTypeInfo {
-    oid: i64,
-    name: String,
-    typtype: &'static str,
-    typcategory: &'static str,
-    typispreferred: bool,
-    typlen: i64,
-    typarray: i64,
-    typelem: i64,
-    typbyval: bool,
-    typalign: &'static str,
-    typstorage: &'static str,
-    typdelim: &'static str,
-}
-
-impl PgTypeInfo {
-    fn of(ty: &BuiltInType) -> Self {
-        Self {
-            oid: ty.oid,
-            name: ty.name.to_string(),
-            typtype: ty.typtype(),
-            typcategory: ty.category,
-            typispreferred: ty.is_preferred,
-            typlen: ty.len,
-            typarray: ty.array_oid,
-            typelem: ty.element_oid(),
-            typbyval: ty.by_value,
-            typalign: ty.align,
-            typstorage: ty.storage,
-            typdelim: ty.delimiter,
-        }
-    }
-
-    /// The row of the array of `element`, as PostgreSQL makes it: a
-    /// varlena type that is aligned as a double when its element is.
-    fn of_array(element: &BuiltInType) -> Self {
-        Self {
-            oid: element.array_oid,
-            name: format!("_{}", element.name),
-            typtype: "b",
-            typcategory: "A",
-            typispreferred: false,
-            typlen: -1,
-            typarray: 0,
-            typelem: element.oid,
-            typbyval: false,
-            typalign: if element.align == "d" { "d" } else { "i" },
-            typstorage: "x",
-            typdelim: element.delimiter,
-        }
-    }
-}
-
 const PG_TYPE_SQL: &str = "CREATE TABLE pg_type (oid INTEGER, typname name, typnamespace INTEGER, typowner INTEGER, typlen INTEGER, typbyval BOOLEAN, typtype \"char\", typcategory \"char\", typispreferred BOOLEAN, typisdefined BOOLEAN, typdelim \"char\", typrelid INTEGER, typsubscript TEXT, typelem INTEGER, typarray INTEGER, typinput TEXT, typoutput TEXT, typreceive TEXT, typsend TEXT, typmodin TEXT, typmodout TEXT, typanalyze TEXT, typalign \"char\", typstorage \"char\", typnotnull BOOLEAN, typbasetype INTEGER, typtypmod INTEGER, typndims INTEGER, typcollation INTEGER, typdefaultbin TEXT, typdefault TEXT, typacl TEXT, tableoid INTEGER HIDDEN) STRICT";
 
 /// The `typname` of the built-in type with this oid.
@@ -3771,10 +3716,11 @@ pub(crate) fn written_type_name(name: &str) -> String {
 
 /// The `typcategory` of the built-in type with this oid: `A` for the array of
 /// a built-in type.
-pub(crate) fn pg_type_category(oid: i64) -> Option<&'static str> {
-    built_in_type(oid)
-        .map(|info| info.category)
-        .or_else(|| built_in_array_element(oid).map(|_| "A"))
+pub(crate) fn pg_type_category(oid: i64) -> Option<char> {
+    if built_in_type(oid).is_none() && built_in_array_element(oid).is_none() {
+        return None;
+    }
+    Some(turso_pg_catalog::PgType::by_oid(oid.try_into().ok()?)?.typcategory)
 }
 
 #[derive(Debug)]
@@ -3790,9 +3736,11 @@ impl SnapshotRows for PgTypeTable {
         let mut rows = Vec::new();
 
         for ty in &BUILT_IN_TYPES {
-            rows.push(make_type_row(&PgTypeInfo::of(ty)));
+            rows.push(make_type_row(ty.catalog(), ty.array_oid));
             if ty.array_oid != 0 {
-                rows.push(make_type_row(&PgTypeInfo::of_array(ty)));
+                let array = turso_pg_catalog::PgType::by_oid(ty.array_oid as u32)
+                    .expect("a registered array has a pg_type row");
+                rows.push(make_type_row(array, 0));
             }
         }
 
@@ -3812,12 +3760,12 @@ impl SnapshotRows for PgTypeTable {
             let (typtype, typcategory, typbasetype) = if td.is_domain {
                 let base_oid = stored_user_type_oid(&schema, td.base())
                     .unwrap_or_else(|| sqlite_type_to_pg_oid(td.base()));
-                let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
+                let base_category = pg_type_category(base_oid).unwrap_or('U');
                 ("d", base_category, base_oid)
             } else if td.enum_values().is_some() {
-                ("e", "E", 0)
+                ("e", 'E', 0)
             } else {
-                ("b", "U", 0)
+                ("b", 'U', 0)
             };
             let oid = ty.oid;
             let storage = type_storage(&schema, td.stored_name());
@@ -3830,7 +3778,7 @@ impl SnapshotRows for PgTypeTable {
                 Value::from_i64(4),                                                  // typlen
                 Value::from_i64(1),                                                  // typbyval
                 Value::build_text(typtype),                                          // typtype
-                Value::build_text(typcategory),                                      // typcategory
+                Value::build_text(typcategory.to_string()),                          // typcategory
                 Value::from_i64(0),     // typispreferred
                 Value::from_i64(1),     // typisdefined
                 Value::build_text(","), // typdelim
@@ -3846,7 +3794,7 @@ impl SnapshotRows for PgTypeTable {
                 Value::Null,            // typmodout
                 Value::Null,            // typanalyze
                 Value::build_text("i"), // typalign
-                Value::build_text(storage), // typstorage
+                Value::build_text(storage.to_string()), // typstorage
                 Value::from_i64(not_null), // typnotnull
                 Value::from_i64(typbasetype), // typbasetype
                 Value::from_i64(-1),    // typtypmod
@@ -3931,56 +3879,60 @@ fn user_array_type_oid(element_oid: i64) -> i64 {
     element_oid + 10000
 }
 
-fn type_storage<'a>(schema: &'a Schema, mut name: &'a str) -> &'static str {
+fn type_storage<'a>(schema: &'a Schema, mut name: &'a str) -> char {
     while let Some(ty) = schema.get_type_def_unchecked(name) {
         if ty.is_builtin {
             break;
         }
         if !ty.is_domain {
-            return "p";
+            return 'p';
         }
         name = ty.base();
     }
     let oid = sqlite_type_to_pg_oid(name);
     built_in_type(oid)
         .expect("column type OIDs refer to PostgreSQL base types")
-        .storage
+        .catalog()
+        .typstorage
 }
 
-fn make_type_row(t: &PgTypeInfo) -> Vec<Value> {
+fn make_type_row(t: &turso_pg_catalog::PgType, array: i64) -> Vec<Value> {
+    // The SQL table exposes regproc columns as their display names.
+    let procedure =
+        |oid| Value::build_text(turso_pg_catalog::PgProc::by_oid(oid).map_or("-", |p| p.proname));
     vec![
-        Value::from_i64(t.oid),                                       // oid
-        Value::build_text(t.name.clone()),                            // typname
-        Value::from_i64(11),                                          // typnamespace (pg_catalog)
-        Value::from_i64(10),                                          // typowner
-        Value::from_i64(t.typlen),                                    // typlen
-        Value::from_i64(i64::from(t.typbyval)),                       // typbyval
-        Value::build_text(t.typtype),                                 // typtype
-        Value::build_text(t.typcategory),                             // typcategory
-        Value::from_i64(i64::from(t.typispreferred)),                 // typispreferred
-        Value::from_i64(1),                                           // typisdefined
-        Value::build_text(t.typdelim),                                // typdelim
-        Value::from_i64(0),                                           // typrelid
-        Value::Null,                                                  // typsubscript
-        Value::from_i64(t.typelem),                                   // typelem
-        Value::from_i64(t.typarray),                                  // typarray
-        Value::Null,                                                  // typinput
-        Value::Null,                                                  // typoutput
-        Value::Null,                                                  // typreceive
-        Value::Null,                                                  // typsend
-        Value::build_text(type_modifier_input(t.oid).unwrap_or("-")), // typmodin
-        Value::Null,                                                  // typmodout
-        Value::Null,                                                  // typanalyze
-        Value::build_text(t.typalign),                                // typalign
-        Value::build_text(t.typstorage),                              // typstorage
-        Value::from_i64(0),                                           // typnotnull
-        Value::from_i64(0),                                           // typbasetype
-        Value::from_i64(-1),                                          // typtypmod
-        Value::from_i64(0),                                           // typndims
-        Value::from_i64(0),                                           // typcollation
-        Value::Null,                                                  // typdefaultbin
-        Value::Null,                                                  // typdefault
-        Value::Null,                                                  // typacl
+        Value::from_i64(i64::from(t.oid)),
+        Value::build_text(t.typname),
+        Value::from_i64(i64::from(t.typnamespace)),
+        Value::from_i64(i64::from(t.typowner)),
+        Value::from_i64(i64::from(t.typlen)),
+        Value::from_i64(i64::from(t.typbyval)),
+        Value::build_text(t.typtype.to_string()),
+        Value::build_text(t.typcategory.to_string()),
+        Value::from_i64(i64::from(t.typispreferred)),
+        Value::from_i64(i64::from(t.typisdefined)),
+        Value::build_text(t.typdelim.to_string()),
+        Value::from_i64(i64::from(t.typrelid)),
+        procedure(t.typsubscript),
+        Value::from_i64(i64::from(t.typelem)),
+        Value::from_i64(array), // typarray
+        procedure(t.typinput),
+        procedure(t.typoutput),
+        procedure(t.typreceive),
+        procedure(t.typsend),
+        procedure(t.typmodin),
+        procedure(t.typmodout),
+        procedure(t.typanalyze),
+        Value::build_text(t.typalign.to_string()),
+        Value::build_text(t.typstorage.to_string()),
+        Value::from_i64(i64::from(t.typnotnull)),
+        Value::from_i64(i64::from(t.typbasetype)),
+        Value::from_i64(i64::from(t.typtypmod)),
+        Value::from_i64(i64::from(t.typndims)),
+        Value::from_i64(i64::from(t.typcollation)),
+        t.typdefaultbin.map_or(Value::Null, Value::build_text),
+        t.typdefault.map_or(Value::Null, Value::build_text),
+        Value::Null, // typacl
     ]
 }
 

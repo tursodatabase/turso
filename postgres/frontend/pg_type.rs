@@ -136,21 +136,13 @@ pub(crate) enum InformationSchemaFacts {
     Timestamp,
 }
 
-/// A row of `pg_type` for a built-in type that is not an array, and how
-/// tursopg has the type.
+/// The implementations that the frontend registers for a built-in type.
 pub(crate) struct BuiltInType {
     pub(crate) oid: i64,
     pub(crate) name: &'static str,
-    pub(crate) category: &'static str,
-    pub(crate) is_preferred: bool,
-    pub(crate) len: i64,
-    pub(crate) by_value: bool,
-    pub(crate) align: &'static str,
-    pub(crate) storage: &'static str,
     /// The oid of the pg_type row of the array of the type, which is named
     /// `_` and the name of the type. 0 when tursopg has no array of the type.
     pub(crate) array_oid: i64,
-    pub(crate) delimiter: &'static str,
     /// The type that the frontend registers in the schema, in place of the
     /// type that core registers under the same name. A pseudo-type is
     /// registered too, and says so with `Type::is_pseudo`.
@@ -159,20 +151,9 @@ pub(crate) struct BuiltInType {
 }
 
 impl BuiltInType {
-    /// The oid of the elements when the values of the type are arrays, else 0.
-    pub(crate) fn element_oid(&self) -> i64 {
-        self.support
-            .array_element()
-            .and_then(crate::catalog::pg_type_oid)
-            .unwrap_or(0)
-    }
-
-    pub(crate) fn typtype(&self) -> &'static str {
-        if self.support.is_pseudo() {
-            "p"
-        } else {
-            "b"
-        }
+    pub(crate) fn catalog(&self) -> &'static turso_pg_catalog::PgType {
+        turso_pg_catalog::PgType::by_oid(self.oid as u32)
+            .expect("each registered type has a pg_type row")
     }
 }
 
@@ -297,102 +278,85 @@ pub(crate) fn type_modifier(oid: i64, modifiers: &[i64]) -> Result<Option<i64>, 
 
 macro_rules! built_in_types {
     ($((
-        $oid:literal, $name:literal, $category:literal, $is_preferred:literal, $len:literal,
-        $by_value:literal, $align:literal, $storage:literal, $array_oid:literal,
-        $delimiter:literal, $support:expr, $information_schema:expr
+        $oid:literal, $name:literal, $array_oid:literal, $support:expr, $information_schema:expr
     ),)*) => {
         [$(BuiltInType {
             oid: $oid,
             name: $name,
-            category: $category,
-            is_preferred: $is_preferred,
-            len: $len,
-            by_value: $by_value,
-            align: $align,
-            storage: $storage,
             array_oid: $array_oid,
-            delimiter: $delimiter,
             support: $support,
             information_schema: $information_schema,
         },)*]
     };
 }
 
-/// The built-in types that tursopg supports, with the values of their pg_type
-/// rows in PostgreSQL 18: oid, typname, typcategory, typispreferred, typlen,
-/// typbyval, typalign, typstorage, typarray and typdelim. The pg_type table
-/// lists these rows and the row of the array of each type that has one.
-///
-/// A type has a row here only when tursopg supports it, so that pg_type says
-/// which types tursopg has. A type that the translator only stores as
-/// another type without reading its text, such as point, xml or money, and a
-/// type that it refuses as the type of a column, such as time,
-/// has no row.
+/// SQL exposes only the types and arrays that tursopg supports. The
+/// other properties come from the same pg_type rows that resolve calls.
 pub(crate) static BUILT_IN_TYPES: [BuiltInType; 54] = built_in_types! {
-    (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", &boolean::Boolean, InformationSchemaFacts::None),
-    (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", &bytea::Bytea, InformationSchemaFacts::None),
-    (18, "char", "Z", false, 1, true, "c", "p", 1002, ",", &byte_char::ByteChar, InformationSchemaFacts::None),
-    (19, "name", "S", false, 64, false, "c", "p", 1003, ",", &name::Name, InformationSchemaFacts::None),
-    (20, "int8", "N", false, 8, true, "d", "p", 1016, ",", &IntegerType::Int8, InformationSchemaFacts::Integer { precision: 64 }),
-    (21, "int2", "N", false, 2, true, "s", "p", 1005, ",", &IntegerType::Int2, InformationSchemaFacts::Integer { precision: 16 }),
+    (16, "bool", 1000, &boolean::Boolean, InformationSchemaFacts::None),
+    (17, "bytea", 1001, &bytea::Bytea, InformationSchemaFacts::None),
+    (18, "char", 1002, &byte_char::ByteChar, InformationSchemaFacts::None),
+    (19, "name", 1003, &name::Name, InformationSchemaFacts::None),
+    (20, "int8", 1016, &IntegerType::Int8, InformationSchemaFacts::Integer { precision: 64 }),
+    (21, "int2", 1005, &IntegerType::Int2, InformationSchemaFacts::Integer { precision: 16 }),
     // FIXME(registered-types): int2vector has no array yet: `int2vector[]` is refused, so typarray is 0 and not the 1006 of PostgreSQL.
-    (22, "int2vector", "A", false, -1, false, "i", "p", 0, ",", &vector::Vector::Int2, InformationSchemaFacts::None),
-    (23, "int4", "N", false, 4, true, "i", "p", 1007, ",", &IntegerType::Int4, InformationSchemaFacts::Integer { precision: 32 }),
-    (25, "text", "S", true, -1, false, "i", "x", 1009, ",", &Text, InformationSchemaFacts::Text),
-    (26, "oid", "N", true, 4, true, "i", "p", 1028, ",", &oid::Oid, InformationSchemaFacts::None),
+    (22, "int2vector", 0, &vector::Vector::Int2, InformationSchemaFacts::None),
+    (23, "int4", 1007, &IntegerType::Int4, InformationSchemaFacts::Integer { precision: 32 }),
+    (25, "text", 1009, &Text, InformationSchemaFacts::Text),
+    (26, "oid", 1028, &oid::Oid, InformationSchemaFacts::None),
     // FIXME(registered-types): oidvector has no array yet: `oidvector[]` is refused, so typarray is 0 and not the 1013 of PostgreSQL.
-    (30, "oidvector", "A", false, -1, false, "i", "p", 0, ",", &vector::Vector::Oid, InformationSchemaFacts::None),
-    (114, "json", "U", false, -1, false, "i", "x", 199, ",", &json::Json, InformationSchemaFacts::None),
-    (650, "cidr", "I", false, -1, false, "i", "m", 651, ",", &network::Network::Cidr, InformationSchemaFacts::None),
-    (700, "float4", "N", false, 4, true, "i", "p", 1021, ",", &float::Float4, InformationSchemaFacts::Float { precision: 24 }),
+    (30, "oidvector", 0, &vector::Vector::Oid, InformationSchemaFacts::None),
+    (114, "json", 199, &json::Json, InformationSchemaFacts::None),
+    (650, "cidr", 651, &network::Network::Cidr, InformationSchemaFacts::None),
+    (700, "float4", 1021, &float::Float4, InformationSchemaFacts::Float { precision: 24 }),
     // FIXME(pg-catalog): A function of a float4 or float8 has no registered result type, so its result is written as a plain REAL. Result types from pg_proc give it the type.
-    (701, "float8", "N", true, 8, true, "d", "p", 1022, ",", &float::Float8, InformationSchemaFacts::Float { precision: 53 }),
-    (774, "macaddr8", "U", false, 8, false, "i", "p", 775, ",", &macaddr::MacAddress::Eight, InformationSchemaFacts::None),
-    (829, "macaddr", "U", false, 6, false, "i", "p", 1040, ",", &macaddr::MacAddress::Six, InformationSchemaFacts::None),
-    (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", &network::Network::Inet, InformationSchemaFacts::None),
-    (1042, "bpchar", "S", false, -1, false, "i", "x", 1014, ",", &BpChar, InformationSchemaFacts::CharacterWithLength),
-    (1043, "varchar", "S", false, -1, false, "i", "x", 1015, ",", &Varchar, InformationSchemaFacts::CharacterWithLength),
+    (701, "float8", 1022, &float::Float8, InformationSchemaFacts::Float { precision: 53 }),
+    (774, "macaddr8", 775, &macaddr::MacAddress::Eight, InformationSchemaFacts::None),
+    (829, "macaddr", 1040, &macaddr::MacAddress::Six, InformationSchemaFacts::None),
+    (869, "inet", 1041, &network::Network::Inet, InformationSchemaFacts::None),
+    (1042, "bpchar", 1014, &BpChar, InformationSchemaFacts::CharacterWithLength),
+    (1043, "varchar", 1015, &Varchar, InformationSchemaFacts::CharacterWithLength),
     // FIXME(registered-types): date has no array yet: `date[]` is refused, so typarray is 0 and not the 1182 of PostgreSQL.
-    (1082, "date", "D", false, 4, true, "i", "p", 0, ",", &datetime::DateTime::Date, InformationSchemaFacts::Date),
+    (1082, "date", 0, &datetime::DateTime::Date, InformationSchemaFacts::Date),
     // FIXME(registered-types): time has no array yet: `time[]` is refused, so typarray is 0 and not the 1183 of PostgreSQL.
-    (1083, "time", "D", false, 8, true, "d", "p", 0, ",", &datetime::DateTime::Time, InformationSchemaFacts::Timestamp),
+    (1083, "time", 0, &datetime::DateTime::Time, InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): timestamp has no array yet: `timestamp[]` is refused, so typarray is 0 and not the 1115 of PostgreSQL.
-    (1114, "timestamp", "D", false, 8, true, "d", "p", 0, ",", &datetime::DateTime::Timestamp, InformationSchemaFacts::Timestamp),
+    (1114, "timestamp", 0, &datetime::DateTime::Timestamp, InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): timestamptz has no array yet: `timestamptz[]` is refused, so typarray is 0 and not the 1185 of PostgreSQL.
-    (1184, "timestamptz", "D", true, 8, true, "d", "p", 0, ",", &datetime::DateTime::TimestampTz, InformationSchemaFacts::Timestamp),
+    (1184, "timestamptz", 0, &datetime::DateTime::TimestampTz, InformationSchemaFacts::Timestamp),
     // FIXME(registered-types): interval has no array yet: `interval[]` is refused, so typarray is 0 and not the 1187 of PostgreSQL.
-    (1186, "interval", "T", false, 16, false, "d", "p", 0, ",", &datetime::interval::IntervalType, InformationSchemaFacts::Timestamp),
-    (1700, "numeric", "N", false, -1, false, "i", "m", 1231, ",", &NumericType, InformationSchemaFacts::Numeric),
-    (2205, "regclass", "N", false, 4, true, "i", "p", 2210, ",", &oid_alias::OidAlias::RegClass, InformationSchemaFacts::None),
-    (2206, "regtype", "N", false, 4, true, "i", "p", 2211, ",", &oid_alias::OidAlias::RegType, InformationSchemaFacts::None),
-    (32, "pg_ddl_command", "P", false, 8, true, "d", "p", 0, ",", &pseudo::Pseudo("pg_ddl_command"), InformationSchemaFacts::None),
-    (269, "table_am_handler", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("table_am_handler"), InformationSchemaFacts::None),
-    (325, "index_am_handler", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("index_am_handler"), InformationSchemaFacts::None),
-    (705, "unknown", "X", false, -2, false, "c", "p", 0, ",", &pseudo::Pseudo("unknown"), InformationSchemaFacts::None),
+    (1186, "interval", 0, &datetime::interval::IntervalType, InformationSchemaFacts::Timestamp),
+    (1700, "numeric", 1231, &NumericType, InformationSchemaFacts::Numeric),
+    (2205, "regclass", 2210, &oid_alias::OidAlias::RegClass, InformationSchemaFacts::None),
+    (2206, "regtype", 2211, &oid_alias::OidAlias::RegType, InformationSchemaFacts::None),
+    (32, "pg_ddl_command", 0, &pseudo::Pseudo("pg_ddl_command"), InformationSchemaFacts::None),
+    (269, "table_am_handler", 0, &pseudo::Pseudo("table_am_handler"), InformationSchemaFacts::None),
+    (325, "index_am_handler", 0, &pseudo::Pseudo("index_am_handler"), InformationSchemaFacts::None),
+    (705, "unknown", 0, &pseudo::Pseudo("unknown"), InformationSchemaFacts::None),
     // FIXME(registered-types): record has no array yet: `record[]` is refused, so typarray is 0 and not the 2287 of PostgreSQL.
-    (2249, "record", "P", false, -1, false, "d", "x", 0, ",", &pseudo::Pseudo("record"), InformationSchemaFacts::None),
+    (2249, "record", 0, &pseudo::Pseudo("record"), InformationSchemaFacts::None),
     // FIXME(registered-types): cstring has no array yet: `cstring[]` is refused, so typarray is 0 and not the 1263 of PostgreSQL.
-    (2275, "cstring", "P", false, -2, false, "c", "p", 0, ",", &pseudo::Pseudo("cstring"), InformationSchemaFacts::None),
-    (2277, "anyarray", "P", false, -1, false, "d", "x", 0, ",", &pseudo::Pseudo("anyarray"), InformationSchemaFacts::None),
-    (2278, "void", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("void"), InformationSchemaFacts::None),
-    (2279, "trigger", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("trigger"), InformationSchemaFacts::None),
-    (2280, "language_handler", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("language_handler"), InformationSchemaFacts::None),
-    (2281, "internal", "P", false, 8, true, "d", "p", 0, ",", &pseudo::Pseudo("internal"), InformationSchemaFacts::None),
-    (2283, "anyelement", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("anyelement"), InformationSchemaFacts::None),
-    (2776, "anynonarray", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("anynonarray"), InformationSchemaFacts::None),
-    (3115, "fdw_handler", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("fdw_handler"), InformationSchemaFacts::None),
-    (3310, "tsm_handler", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("tsm_handler"), InformationSchemaFacts::None),
-    (3500, "anyenum", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("anyenum"), InformationSchemaFacts::None),
-    (3831, "anyrange", "P", false, -1, false, "d", "x", 0, ",", &pseudo::Pseudo("anyrange"), InformationSchemaFacts::None),
-    (3838, "event_trigger", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("event_trigger"), InformationSchemaFacts::None),
-    (4537, "anymultirange", "P", false, -1, false, "d", "x", 0, ",", &pseudo::Pseudo("anymultirange"), InformationSchemaFacts::None),
-    (4538, "anycompatiblemultirange", "P", false, -1, false, "d", "x", 0, ",", &pseudo::Pseudo("anycompatiblemultirange"), InformationSchemaFacts::None),
-    (5077, "anycompatible", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("anycompatible"), InformationSchemaFacts::None),
-    (5078, "anycompatiblearray", "P", false, -1, false, "d", "x", 0, ",", &pseudo::Pseudo("anycompatiblearray"), InformationSchemaFacts::None),
-    (5079, "anycompatiblenonarray", "P", false, 4, true, "i", "p", 0, ",", &pseudo::Pseudo("anycompatiblenonarray"), InformationSchemaFacts::None),
-    (5080, "anycompatiblerange", "P", false, -1, false, "d", "x", 0, ",", &pseudo::Pseudo("anycompatiblerange"), InformationSchemaFacts::None),
-    (2950, "uuid", "U", false, 16, false, "c", "p", 2951, ",", &uuid::Uuid, InformationSchemaFacts::None),
-    (3802, "jsonb", "U", false, -1, false, "i", "x", 3807, ",", &json::Jsonb, InformationSchemaFacts::None),
+    (2275, "cstring", 0, &pseudo::Pseudo("cstring"), InformationSchemaFacts::None),
+    (2277, "anyarray", 0, &pseudo::Pseudo("anyarray"), InformationSchemaFacts::None),
+    (2278, "void", 0, &pseudo::Pseudo("void"), InformationSchemaFacts::None),
+    (2279, "trigger", 0, &pseudo::Pseudo("trigger"), InformationSchemaFacts::None),
+    (2280, "language_handler", 0, &pseudo::Pseudo("language_handler"), InformationSchemaFacts::None),
+    (2281, "internal", 0, &pseudo::Pseudo("internal"), InformationSchemaFacts::None),
+    (2283, "anyelement", 0, &pseudo::Pseudo("anyelement"), InformationSchemaFacts::None),
+    (2776, "anynonarray", 0, &pseudo::Pseudo("anynonarray"), InformationSchemaFacts::None),
+    (3115, "fdw_handler", 0, &pseudo::Pseudo("fdw_handler"), InformationSchemaFacts::None),
+    (3310, "tsm_handler", 0, &pseudo::Pseudo("tsm_handler"), InformationSchemaFacts::None),
+    (3500, "anyenum", 0, &pseudo::Pseudo("anyenum"), InformationSchemaFacts::None),
+    (3831, "anyrange", 0, &pseudo::Pseudo("anyrange"), InformationSchemaFacts::None),
+    (3838, "event_trigger", 0, &pseudo::Pseudo("event_trigger"), InformationSchemaFacts::None),
+    (4537, "anymultirange", 0, &pseudo::Pseudo("anymultirange"), InformationSchemaFacts::None),
+    (4538, "anycompatiblemultirange", 0, &pseudo::Pseudo("anycompatiblemultirange"), InformationSchemaFacts::None),
+    (5077, "anycompatible", 0, &pseudo::Pseudo("anycompatible"), InformationSchemaFacts::None),
+    (5078, "anycompatiblearray", 0, &pseudo::Pseudo("anycompatiblearray"), InformationSchemaFacts::None),
+    (5079, "anycompatiblenonarray", 0, &pseudo::Pseudo("anycompatiblenonarray"), InformationSchemaFacts::None),
+    (5080, "anycompatiblerange", 0, &pseudo::Pseudo("anycompatiblerange"), InformationSchemaFacts::None),
+    (2950, "uuid", 2951, &uuid::Uuid, InformationSchemaFacts::None),
+    (3802, "jsonb", 3807, &json::Jsonb, InformationSchemaFacts::None),
 };
 
 impl BuiltInType {
@@ -436,12 +400,18 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
         .try_fold(builder, |builder, ty| builder.builtin_type(ty.support))
 }
 
-/// FIXME(pg-catalog): This finds the input function of a type (`typinput` of its pg_type row) in `BUILT_IN_TYPES`, for a caller that holds only the oid of a built-in type: the conversions of casts.rs, the parameters of the server and the check of a string literal. A caller that resolves a type name finds the INPUT in the definition of the type (`lookup_type_name`). A type without an INPUT is still read by hand (`hand_written_input_error`, the conversions of casts.rs, the parameters of the server). Each of those copies goes away when its type gets an INPUT, and a lookup of `typinput` in a pg_type table replaces this function (see `Type::input`).
-/// The INPUT of the built-in type whose pg_type row has `oid`: the function
-/// that reads text as a value of the type. None for a type that has no INPUT
-/// yet.
+/// Look up the implementation of pg_type.typinput. The catalog can
+/// describe an input function that the frontend does not implement.
 pub fn type_input(oid: i64) -> Option<TextInput> {
-    built_in_type(oid)?.support.input()
+    static INPUTS: std::sync::LazyLock<rustc_hash::FxHashMap<u32, TextInput>> =
+        std::sync::LazyLock::new(|| {
+            BUILT_IN_TYPES
+                .iter()
+                .filter_map(|ty| Some((ty.catalog().typinput, ty.support.input()?)))
+                .collect()
+        });
+    let row = built_in_type(oid)?.catalog();
+    INPUTS.get(&row.typinput).copied()
 }
 
 /// The INPUT of the built-in type that a column declared as `declared_type`
@@ -450,7 +420,7 @@ pub fn type_input(oid: i64) -> Option<TextInput> {
 pub(crate) fn input_of_type_that_stores_no_text(declared_type: &str) -> Option<TextInput> {
     let ty = built_in_type(crate::catalog::pg_type_oid(declared_type)?)?;
     (!ty.support.base().eq_ignore_ascii_case("text"))
-        .then(|| ty.support.input())
+        .then(|| type_input(ty.oid))
         .flatten()
 }
 
@@ -671,7 +641,26 @@ mod tests {
                 .iter()
                 .find(|row| i64::from(row.oid) == ty.oid)
                 .unwrap_or_else(|| panic!("{} is not in the catalog", ty.name));
-            assert_eq!(ty.typtype(), row.typtype.to_string(), "{}", ty.name);
+            assert_eq!(ty.support.is_pseudo(), row.typtype == 'p', "{}", ty.name);
+            assert_eq!(ty.name, row.typname);
+            if ty.array_oid != 0 {
+                assert_eq!(ty.array_oid, i64::from(row.typarray));
+            }
+        }
+    }
+
+    #[test]
+    fn each_registered_input_implements_the_catalog_function() {
+        for ty in &BUILT_IN_TYPES {
+            let proc = turso_pg_catalog::PgProc::by_oid(ty.catalog().typinput).unwrap();
+            match (ty.support.input(), type_input(ty.oid)) {
+                (Some(expected), Some(input)) => {
+                    assert_eq!(proc.prorettype, ty.oid as u32, "{}", ty.name);
+                    assert!(std::ptr::fn_addr_eq(input, expected), "{}", ty.name);
+                }
+                (None, None) => (),
+                _ => panic!("input mismatch for {}", ty.name),
+            }
         }
     }
 

@@ -3483,3 +3483,16 @@ expect {
     2|2|2
     3|3|3
 }
+
+test pg-type-uses-catalog-functions-and-collations {
+    SELECT typname, typinput, typoutput, typsubscript, typcollation
+    FROM pg_type WHERE typname IN ('int4','text','_int4','_text','jsonb')
+    ORDER BY typname;
+}
+expect {
+    _int4|array_in|array_out|array_subscript_handler|0
+    _text|array_in|array_out|array_subscript_handler|100
+    int4|int4in|int4out|-|0
+    jsonb|jsonb_in|jsonb_out|jsonb_subscript_handler|0
+    text|textin|textout|-|100
+}
