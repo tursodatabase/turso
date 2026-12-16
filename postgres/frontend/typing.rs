@@ -20,11 +20,14 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::TypedCall { result, .. } => registered_type_of(*result, typer),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
-            .unwrap_or_else(|| typer.affinity_type(expr)),
+            .unwrap_or(ExprType::NotKnownYet),
         ast::Expr::RowId { .. } => ExprType::Builtin(BuiltinType::Integer),
         ast::Expr::Register { .. } | ast::Expr::Parameter(_) => {
             match typer.column_custom_type(expr) {
-                Some(ty) => ty,
+                Some(ty) => match expr {
+                    ast::Expr::Parameter(p) => ExprType::array(ty, p.custom_type().unwrap().array_dimensions),
+                    _ => ty,
+                },
                 None => typer
                     .register_column_type(expr)
                     .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -125,16 +128,14 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         // kind to a CASE or coalesce: `coalesce(CAST(value AS integer),
         // RAISE(ABORT, 'bad'))` is an integer.
         ast::Expr::Raise(..) => ExprType::Null,
-        // Expressions whose value is never a custom-type value. SQLite's affinity
-        // gives their built-in type.
         ast::Expr::FunctionCallStar { name, .. } if name.as_str().eq_ignore_ascii_case("count") => {
-            pg_proc_type(name.as_str(), &[], typer).unwrap_or_else(|| typer.affinity_type(expr))
+            pg_proc_type(name.as_str(), &[], typer).unwrap_or(ExprType::NotKnownYet)
         }
         ast::Expr::FunctionCallStar { .. }
         // `CAST(x AS)`, a SQLite cast with no type name.
         | ast::Expr::Cast {
             type_name: None, ..
-        } => typer.affinity_type(expr),
+        } => ExprType::NotKnownYet,
         ast::Expr::Id(name) | ast::Expr::Name(name) => typer.name_type(name.as_str()),
         // Not bound or planned yet: subqueries and `DEFAULT`.
         ast::Expr::Qualified(..)
@@ -185,13 +186,37 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
     }
 }
 
-/// The engine's type for pg_type oid `ty`, looked up by its typname.
-// FIXME(pg-catalog): exists only because the hand-written type_of still runs on
-// typed nodes and the schema registers types by name. Remove it with type_of
-// once the typer types every node.
+/// Map an analyzed OID to the storage type registered in this schema.
+/// A dialect can describe a result even if the engine has no named type for it.
 fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
-    let row = turso_pg_catalog::PgType::by_oid(ty.0).expect("the typer gives only pg_type oids");
-    registered(typer, row.typname)
+    let Some((type_def, dimensions)) = registered_type(ty, typer.schema()) else {
+        return ExprType::NotKnownYet;
+    };
+    ExprType::array(
+        ExprType::Custom {
+            type_def,
+            params: Vec::new(),
+        },
+        dimensions,
+    )
+}
+
+pub(crate) fn registered_type(ty: ast::TypeId, schema: &Schema) -> Option<(Arc<TypeDef>, u32)> {
+    use turso_pg_typing::resolve::Catalog;
+    let oid = i64::from(ty.0);
+    // Vectors have an array subscript handler but their own output function.
+    if let Some(scalar) = turso_pg_catalog::PgType::by_oid(ty.0)
+        .and_then(|row| schema.get_type_def_unchecked(row.typname))
+    {
+        return Some((Arc::clone(scalar), 0));
+    }
+    if let Some(ty) = crate::catalog::custom_type(schema, oid) {
+        return Some((Arc::clone(ty.def), u32::from(ty.array_oid == oid)));
+    }
+    let element = turso_pg_typing::Builtins
+        .pg_type(oid)
+        .and_then(|row| crate::pg_type::built_in_type(row.array_element))?;
+    Some((Arc::clone(schema.get_type_def_unchecked(element.name)?), 1))
 }
 
 fn registered(typer: &ExprTyper, name: &str) -> ExprType {
@@ -215,13 +240,7 @@ fn binary_type(
         | Operator::Divide
         | Operator::Modulus => {
             let types = [typer.type_of(lhs), typer.type_of(rhs)];
-            custom_operator_type(expr, &types, typer).unwrap_or_else(|| {
-                let [lhs_type, rhs_type] = types;
-                arithmetic_type(
-                    &sqlite_operand_type(lhs_type),
-                    &sqlite_operand_type(rhs_type),
-                )
-            })
+            custom_operator_type(expr, &types, typer).unwrap_or(ExprType::NotKnownYet)
         }
         Operator::BitwiseAnd | Operator::BitwiseOr | Operator::LeftShift | Operator::RightShift => {
             custom_operator_type(expr, &[typer.type_of(lhs), typer.type_of(rhs)], typer)
@@ -259,13 +278,13 @@ fn binary_type(
             {
                 return rhs;
             }
-            ExprType::Builtin(BuiltinType::Text)
+            registered(typer, "text")
         }
         // `->` gives the JSON text of what it extracts, or NULL (SQLite's
         // json.c registers it with JSON_JSON, "Result is always JSON").
         Operator::ArrowRight => ExprType::Builtin(BuiltinType::Text),
         // `->>` gives the SQL value it extracts, whose kind varies.
-        Operator::ArrowRightShift => typer.affinity_type(expr),
+        Operator::ArrowRightShift => ExprType::NotKnownYet,
     }
 }
 
@@ -371,7 +390,16 @@ fn declared_function_type(
     };
     match func {
         Func::Scalar(ScalarFunc::Array) => {
-            ExprType::array(common_type(args.iter().map(|arg| arg.as_ref()), typer), 1)
+            let element = common_type(args.iter().map(|arg| arg.as_ref()), typer);
+            ExprType::array(
+                match element {
+                    ExprType::Null | ExprType::Untyped if !args.is_empty() => {
+                        registered(typer, "text")
+                    }
+                    ty => ty,
+                },
+                1,
+            )
         }
         Func::Scalar(ScalarFunc::StringToArray) => {
             ExprType::array(ExprType::Builtin(BuiltinType::Text), 1)
@@ -601,9 +629,9 @@ fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
         (ExprType::Builtin(Decimal), ExprType::Builtin(Integer))
         | (ExprType::Builtin(Integer), ExprType::Builtin(Decimal)) => ExprType::Builtin(Decimal),
         (
-            a @ ExprType::Builtin(Integer | Real | Decimal | Numeric),
-            b @ ExprType::Builtin(Integer | Real | Decimal | Numeric),
-        ) => arithmetic_type(&sqlite_operand_type(a), &sqlite_operand_type(b)),
+            ExprType::Builtin(Integer | Real | Decimal | Numeric),
+            ExprType::Builtin(Integer | Real | Decimal | Numeric),
+        ) => ExprType::NotKnownYet,
         (
             ExprType::Custom {
                 type_def,
@@ -668,19 +696,8 @@ fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
 /// gives a decimal, as `-0.5` is one.
 fn negated_type(ty: ExprType) -> ExprType {
     match ty {
-        ExprType::Builtin(BuiltinType::Decimal) => ty,
-        ExprType::Builtin(_)
-        | ExprType::Custom { .. }
-        | ExprType::Array { .. }
-        | ExprType::Untyped
-        | ExprType::Null
-        | ExprType::Unknown
-        | ExprType::NotKnownYet
-        | ExprType::RowValue
-        | ExprType::Record { .. } => arithmetic_type(
-            &ExprType::Builtin(BuiltinType::Integer),
-            &sqlite_operand_type(ty),
-        ),
+        ExprType::Builtin(BuiltinType::Decimal) | ExprType::Custom { .. } => ty,
+        _ => ExprType::NotKnownYet,
     }
 }
 
@@ -693,71 +710,6 @@ fn call_result_type(type_name: &ast::Type, schema: &Schema) -> ExprType {
             params: Vec::new(),
         },
         None => cast_type(type_name, schema),
-    }
-}
-
-/// The result of SQLite's arithmetic: `INTEGER + INTEGER` is an integer, an
-/// integer or real mixed with a real is a real, and any other mix of built-in
-/// values is some number. With an array, a row value or an unknown value on
-/// either side the result is unknown. Otherwise, with a value whose type is
-/// not known yet on either side, the result's type is not known yet either.
-fn arithmetic_type(lhs: &ExprType, rhs: &ExprType) -> ExprType {
-    use BuiltinType::{Integer, Numeric, Real};
-    let is_custom_or_decimal = |ty: &ExprType| {
-        matches!(
-            ty,
-            ExprType::Custom { .. } | ExprType::Builtin(BuiltinType::Decimal)
-        )
-    };
-    assert!(
-        !is_custom_or_decimal(lhs) && !is_custom_or_decimal(rhs),
-        "operands of SQLite arithmetic must be typed as SQLite sees them first"
-    );
-    let has_no_number_type = |ty: &ExprType| {
-        matches!(
-            ty,
-            ExprType::Array { .. }
-                | ExprType::RowValue
-                | ExprType::Record { .. }
-                | ExprType::Unknown
-        )
-    };
-    if has_no_number_type(lhs) || has_no_number_type(rhs) {
-        return ExprType::Unknown;
-    }
-    if matches!(lhs, ExprType::NotKnownYet) || matches!(rhs, ExprType::NotKnownYet) {
-        return ExprType::NotKnownYet;
-    }
-    ExprType::Builtin(match (lhs, rhs) {
-        (ExprType::Builtin(Integer), ExprType::Builtin(Integer)) => Integer,
-        (ExprType::Builtin(Integer | Real), ExprType::Builtin(Integer | Real)) => Real,
-        _ => Numeric,
-    })
-}
-
-/// The type an operand has for SQLite's own arithmetic. A custom value that no
-/// function of its type runs goes to SQLite's operator as the kind of value its
-/// type stores: `smallint * 2` is an integer. A decimal written in the
-/// statement is a REAL to SQLite.
-fn sqlite_operand_type(ty: ExprType) -> ExprType {
-    operand_type(ty, stored_type)
-}
-
-/// The type an operand has for SQLite's own arithmetic, where `custom_type`
-/// gives the type of a custom value.
-fn operand_type(ty: ExprType, custom_type: impl FnOnce(&TypeDef) -> ExprType) -> ExprType {
-    match &ty {
-        ExprType::Custom { type_def, .. } => custom_type(type_def),
-        ExprType::Builtin(BuiltinType::Decimal) => ExprType::Builtin(BuiltinType::Real),
-        ExprType::Builtin(BuiltinType::Boolean) => ExprType::Builtin(BuiltinType::Integer),
-        ExprType::Builtin(_)
-        | ExprType::Array { .. }
-        | ExprType::Untyped
-        | ExprType::Null
-        | ExprType::Unknown
-        | ExprType::NotKnownYet
-        | ExprType::RowValue
-        | ExprType::Record { .. } => ty,
     }
 }
 
@@ -783,4 +735,115 @@ fn lacks_exact_numbers(ty: &ExprType) -> bool {
 /// The built-in type of the values a custom type stores.
 fn stored_type(type_def: &TypeDef) -> ExprType {
     ExprType::Builtin(type_def.stored_type())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_storage_classes_do_not_imply_a_real_result() {
+        let ty = common_scalar_type(
+            ExprType::Builtin(BuiltinType::Integer),
+            ExprType::Builtin(BuiltinType::Real),
+            &Schema::new(),
+        );
+        assert!(matches!(ty, ExprType::NotKnownYet));
+    }
+
+    #[test]
+    fn negation_needs_more_than_a_storage_class() {
+        assert!(matches!(
+            negated_type(ExprType::Builtin(BuiltinType::Integer)),
+            ExprType::NotKnownYet
+        ));
+    }
+
+    #[test]
+    fn an_unresolved_extraction_cannot_declare_a_table_column() {
+        let conn = connect();
+        // The JSON record scan uses the engine's extraction operator.
+        let sql = "CREATE TABLE result AS SELECT NULL ->> 'key' AS x";
+        let Err(error) = conn.inner().prepare_sqlite(sql) else {
+            panic!("unresolved type accepted")
+        };
+        assert!(
+            error.to_string().contains("type cannot be determined"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn declared_array_parameters_keep_their_dimensions() {
+        let ty = ast::Type {
+            name: "int4".into(),
+            size: None,
+            array_dimensions: 1,
+        };
+        let parameter = ast::Parameter::declared(1.try_into().unwrap(), ty);
+        let stmt = prepare(ast::Expr::Parameter(parameter));
+        let info = stmt.get_column_type_info(0).unwrap().unwrap();
+        assert_eq!(info.array_dimensions, 1);
+    }
+
+    #[test]
+    fn a_typed_array_uses_the_storage_type_of_its_element() {
+        let stmt = prepare(constant(ast::Literal::Null, 1007)); // int4[]
+        let info = stmt.get_column_type_info(0).unwrap().unwrap();
+        assert_eq!(info.declared_name, "int4");
+        assert_eq!(info.array_dimensions, 1);
+    }
+
+    #[test]
+    fn a_dialect_type_can_have_no_storage_name() {
+        let stmt = prepare(constant(ast::Literal::Null, 3904)); // int4range has no storage type.
+        assert!(stmt.get_column_type_info(0).unwrap().is_none());
+    }
+
+    fn connect() -> crate::Connection {
+        let (_io, db) = crate::open_database(
+            ":memory:",
+            None,
+            crate::OpenFlags::default(),
+            crate::DatabaseOpts::new(),
+        )
+        .unwrap();
+        crate::Connection::connect(&db).unwrap()
+    }
+
+    fn prepare(expr: ast::Expr) -> turso_core::Statement {
+        connect()
+            .inner()
+            .prepare_ast_stmt(ast::Stmt::Select(select(expr)))
+            .unwrap()
+    }
+
+    fn select(expr: ast::Expr) -> ast::Select {
+        ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ast::ResultColumn::Expr(Box::new(expr), None)],
+                    from: None,
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: vec![],
+                },
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        }
+    }
+
+    fn constant(value: ast::Literal, oid: u32) -> ast::Expr {
+        ast::Expr::TypedConst {
+            value,
+            ty: ast::DialectType {
+                id: ast::TypeId(oid),
+                modifier: ast::TypeMod::NONE,
+            },
+        }
+    }
 }
