@@ -231,6 +231,17 @@ test number-does-not-cast-to-enum {
 expect error {
 }
 
+# The error names an array type as PostgreSQL does: with one pair of
+# brackets, whatever the number of dimensions.
+@setup moods_and_colors
+test two-dimensional-array-does-not-cast-to-enum {
+    SELECT ARRAY[[1]]::mood;
+}
+@sqlstate 42846
+expect error {
+    cannot cast type integer\[\] to mood
+}
+
 @setup moods_and_colors
 test enum-is-not-compared-with-another-enum {
     SELECT 'sad'::mood = 'red'::color;

@@ -142,6 +142,54 @@ fn dump_of_an_identity_column_keeps_the_next_value() {
     assert!(dump.contains("setval('public.ident_id_seq', 3, true)"));
 }
 
+fn sequence_definition<'a>(dump: &'a str, name: &str) -> &'a str {
+    let start = dump
+        .find(&format!("CREATE SEQUENCE {name}\n"))
+        .unwrap_or_else(|| panic!("the dump has no sequence {name}:\n{dump}"));
+    let rest = &dump[start..];
+    &rest[..rest.find(';').unwrap()]
+}
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_writes_the_type_of_each_sequence() {
+    let dump = dump_after(&[
+        "CREATE SEQUENCE a_small AS smallint",
+        "CREATE SEQUENCE an_integer AS integer",
+        "CREATE SEQUENCE a_bigint AS bigint",
+        "CREATE SEQUENCE untyped",
+        "CREATE SEQUENCE bounded AS smallint MINVALUE 5 MAXVALUE 100 CYCLE",
+        "CREATE SEQUENCE small_down AS smallint INCREMENT -1",
+        "CREATE TABLE t (a smallserial, b serial, c bigserial)",
+    ]);
+    for (name, type_line, no_max) in [
+        ("public.a_small", Some("AS smallint"), true),
+        ("public.an_integer", Some("AS integer"), true),
+        ("public.a_bigint", None, true),
+        ("public.untyped", None, true),
+        ("public.bounded", Some("AS smallint"), false),
+        ("public.small_down", Some("AS smallint"), true),
+        ("public.t_a_seq", Some("AS smallint"), true),
+        ("public.t_b_seq", Some("AS integer"), true),
+        ("public.t_c_seq", None, true),
+    ] {
+        let definition = sequence_definition(&dump, name);
+        assert_eq!(
+            definition.contains("    AS "),
+            type_line.is_some(),
+            "{definition}"
+        );
+        if let Some(type_line) = type_line {
+            assert!(
+                definition.contains(&format!("    {type_line}\n")),
+                "{definition}"
+            );
+        }
+        assert_eq!(definition.contains("NO MAXVALUE"), no_max, "{definition}");
+    }
+    assert!(sequence_definition(&dump, "public.bounded").contains("MAXVALUE 100"));
+}
+
 #[test]
 #[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
 fn dump_writes_sequences_of_other_schemas() {
@@ -190,6 +238,7 @@ fn dump_of_serial_and_sequence_tables_restores_into_postgres() {
         "CREATE TABLE upper_default (id bigint DEFAULT nextval('APP.S_ID_SEQ'))",
         "CREATE TABLE ident (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text)",
         "INSERT INTO ident (v) VALUES ('x'), ('y')",
+        "CREATE SEQUENCE typed AS smallint START 32766",
     ] {
         server.execute(statement);
     }
@@ -220,6 +269,12 @@ fn dump_of_serial_and_sequence_tables_restores_into_postgres() {
                 "INSERT INTO app.s DEFAULT VALUES RETURNING id",
                 "--command",
                 "INSERT INTO ident (v) VALUES ('z') RETURNING id",
+                "--command",
+                "SELECT sequencename, data_type, max_value FROM pg_sequences \
+                 WHERE sequencename IN ('typed', 'small_id_seq', 'small_n_seq', 't_id_seq') \
+                 ORDER BY sequencename",
+                "--command",
+                "SELECT nextval('typed'), nextval('typed')",
             ],
         )
     });
@@ -236,5 +291,17 @@ fn dump_of_serial_and_sequence_tables_restores_into_postgres() {
         .lines()
         .filter(|line| !line.starts_with("INSERT"))
         .collect();
-    assert_eq!(lines, ["3", "2|2", "5", "1", "3"]);
+    assert_eq!(
+        lines,
+        ["3", "2|2", "5", "1", "3"]
+            .into_iter()
+            .chain([
+                "small_id_seq|smallint|32767",
+                "small_n_seq|integer|2147483647",
+                "t_id_seq|bigint|9223372036854775807",
+                "typed|smallint|32767",
+            ])
+            .chain(["32766|32767"])
+            .collect::<Vec<_>>()
+    );
 }

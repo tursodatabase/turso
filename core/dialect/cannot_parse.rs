@@ -15,7 +15,9 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef};
+use crate::schema::{
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
+};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::vdbe::Register;
@@ -42,6 +44,14 @@ impl Dialect for DialectThatCannotParse {
         None
     }
 
+    fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
+        |_, _| super::ForeignKeyComparison::StoredValues
+    }
+
+    fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
+        super::UnchangedChildKeyCheck::Always
+    }
+
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
         crate::schema::ident::SqliteIdentRules::get()
     }
@@ -59,8 +69,9 @@ impl Dialect for DialectThatCannotParse {
         _scope: &crate::dialect::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
-        Ok(None)
+        _argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
+    ) -> crate::Result<crate::dialect::SqlFunctionLookup> {
+        Ok(crate::dialect::SqlFunctionLookup::None)
     }
 
     fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
@@ -77,6 +88,10 @@ impl Dialect for DialectThatCannotParse {
 
     fn name(&self) -> &'static str {
         "cannot-parse"
+    }
+
+    fn enforces_foreign_keys_by_default(&self) -> bool {
+        false
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -197,6 +212,14 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
+    fn result_column_name_from_subquery(
+        &self,
+        _expr: &ast::Expr,
+        _first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        None
+    }
+
     fn binds_names_at_create(&self) -> bool {
         false
     }
@@ -305,6 +328,10 @@ impl Dialect for DialectThatCannotParse {
 
     fn checks_restrict_before_actions(&self) -> bool {
         false
+    }
+
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        true
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -548,6 +575,7 @@ impl DialectChecks for DialectThatCannotParse {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }
@@ -555,6 +583,16 @@ impl DialectChecks for DialectThatCannotParse {
     fn check_foreign_key_target<'a>(
         &self,
         _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_foreign_key_column_types(
+        &self,
+        _schema: &Schema,
+        _fk: &ForeignKey,
+        _child: &BTreeTable,
+        _parent: &BTreeTable,
     ) -> Result<()> {
         Ok(())
     }
@@ -571,6 +609,37 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_truncate(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+        _dependents: &[Dependent],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _index: &Index,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _column_index: usize,
+    ) -> Result<()> {
         Ok(())
     }
 }

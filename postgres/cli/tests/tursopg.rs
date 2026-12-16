@@ -33,9 +33,9 @@ fn stdout(output: &Output) -> String {
 
 /// The SQL standard `POSITION(needle IN haystack)` is parsed by libpg_query
 /// into a regular function call with operands swapped to `(haystack, needle)`.
-/// tursopg's PG translator rewrites the function name from `position` to
-/// `strpos` (which Turso core already implements as an alias of `instr`) so
-/// the alias does not need to live in core. This test pins the end-to-end
+/// tursopg's PG translator keeps the call of `position`, and the frontend runs
+/// it as `strpos` (which Turso core already implements as an alias of `instr`)
+/// so the alias does not need to live in core. This test pins the end-to-end
 /// behavior: needle found → 1-based index, needle not found → 0, empty
 /// needle → 1 (matches PostgreSQL).
 #[test]

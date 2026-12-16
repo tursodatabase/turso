@@ -1,7 +1,7 @@
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
 use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
-use crate::schema::Table;
+use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
@@ -11,8 +11,8 @@ use crate::translate::expr::{process_returning_clause, BindScope, QueryBindConte
 use crate::translate::fkeys::{emit_fk_restrict_halt, open_read_table};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
-    DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
-    QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
+    DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, NameSource,
+    Operation, Plan, QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
 };
 use crate::translate::planner::parse_where;
 use crate::translate::stmt_journal::table_has_fks;
@@ -21,7 +21,7 @@ use crate::translate::subquery::{
 };
 use crate::translate::{roles, row_security};
 use crate::util::normalize_ident;
-use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
+use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::Insn;
 use crate::Result;
 
@@ -143,6 +143,7 @@ pub fn plan_delete(
         &scope,
         connection,
         namespace,
+        command,
     )?;
 
     // A DELETE with a subquery in WHERE reads its rowids with a SELECT first.
@@ -152,15 +153,32 @@ pub fn plan_delete(
         }
         let reads_target_columns = delete_reads_target_columns(delete_plan_inner)?;
         let target = &delete_plan_inner.table_references.joined_tables()[0];
-        let lowercase_name = target.table.legacy_name();
-        roles::check_write_privileges(
+        let lowercase_name = target.table.legacy_name_ref();
+        roles::require_write_privileges(
             resolver,
-            connection,
             target.namespace,
             &lowercase_name,
             privilege,
             reads_target_columns,
-        )?;
+        );
+
+        if truncate {
+            let dependents = crate::translate::view::dependents_outside_removal(
+                resolver,
+                connection,
+                target.namespace,
+                &lowercase_name,
+            );
+            resolver.with_schema(target.namespace.database_id, |schema| {
+                connection.dialect().checks().check_truncate(
+                    schema,
+                    target.namespace.id,
+                    &lowercase_name,
+                    &dependents,
+                )
+            })?;
+        }
+
         roles::hide_constraint_values_from_role_without_select(
             program,
             resolver,
@@ -181,15 +199,19 @@ pub fn plan_delete(
     let Plan::Delete(ref delete) = delete_plan else {
         panic!("delete_plan is not a DeletePlan");
     };
-    super::stmt_journal::set_delete_stmt_journal_flags(program, delete, resolver, connection)?;
+
+    super::stmt_journal::set_delete_stmt_journal_flags(program, delete, resolver)?;
     let opts = ProgramBuilderOpts::new(1, estimate_num_instructions(delete), 0);
     program.extend(&opts);
     Ok(delete_plan)
 }
 
 /// Emits the DELETE of every row of `table` that DROP TABLE runs when foreign
-/// keys are on, as SQLite's `sqlite3FkDropTable` does. The statement fails if
-/// an immediate violation remains, before DROP TABLE changes the schema.
+/// keys are on, as SQLite's `sqlite3FkDropTable` does. A dialect that runs no
+/// foreign key actions on table removal gets no DELETE
+/// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+/// statement fails if an immediate violation remains, before DROP TABLE
+/// changes the schema.
 ///
 /// The DELETE needs no privilege on the table and no row-level security
 /// policy limits it, because the rows go away with the table.
@@ -201,7 +223,11 @@ pub fn emit_delete_of_dropped_table(
     table: &Arc<Table>,
     namespace: NamespaceRef,
 ) -> Result<()> {
-    if !connection.foreign_keys_enabled() {
+    if !connection.foreign_keys_enabled()
+        || !connection
+            .dialect()
+            .table_removal_runs_foreign_key_actions()
+    {
         return Ok(());
     }
 
@@ -256,7 +282,8 @@ pub fn emit_delete_of_dropped_table(
         });
     }
 
-    program.with_deletes_rows_of_dropped_table(|program| {
+    let indexes = dropped_table_indexes(resolver, namespace, &btree)?;
+    program.with_deletes_rows_of_dropped_table(indexes, |program| {
         let mut plan = prepare_delete_plan(
             program,
             resolver,
@@ -268,6 +295,7 @@ pub fn emit_delete_of_dropped_table(
             &BindScope::default(),
             connection,
             namespace,
+            Command::Delete,
         )?;
         optimize_delete_plan(program, &mut plan, resolver, connection)?;
         emit_program(connection, resolver, program, plan)
@@ -290,6 +318,53 @@ pub fn emit_delete_of_dropped_table(
     // table after this point do not count.
     program.emit_insn(Insn::ResetCount);
     Ok(())
+}
+
+/// Whether a program can read the indexes of `table` while the DELETE that
+/// DROP TABLE runs deletes its rows. Two things can read the indexes:
+///
+/// - A key of the table on itself that the DELETE checks. Its checks read the
+///   table as the parent and as the child.
+/// - An ON DELETE CASCADE, SET NULL or SET DEFAULT action. Its program changes
+///   the child rows. That change can fire triggers and key checks, and these
+///   can read any table.
+///
+/// Nothing else reads them: the DELETE fires no trigger of the table, and the
+/// check of a NO ACTION or RESTRICT key reads only the child table. When
+/// neither case exists, the DELETE need not write the indexes. An index entry
+/// of a deleted row can mislead only a program that reads the index, and DROP
+/// TABLE destroys the index next.
+fn dropped_table_indexes(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &Arc<BTreeTable>,
+) -> Result<DroppedTableIndexes> {
+    resolver.with_schema(namespace.database_id, |s| {
+        let read_as_parent = s
+            .resolved_fks_referencing_dropped_table(namespace.id, table.name.as_str())?
+            .iter()
+            .any(|fk_ref| {
+                fk_ref.is_self_referencing()
+                    || match fk_ref.fk.on_delete {
+                        RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
+                        RefAct::NoAction | RefAct::Restrict => false,
+                    }
+            });
+        let read_as_child = s
+            .resolved_fks_for_dropped_child(namespace.id, table)?
+            .iter()
+            .any(|(_, fk_ref)| {
+                fk_ref
+                    .as_ref()
+                    .is_some_and(ResolvedFkRef::is_self_referencing)
+            });
+
+        Ok(if read_as_parent || read_as_child {
+            DroppedTableIndexes::MayBeRead
+        } else {
+            DroppedTableIndexes::Unread
+        })
+    })
 }
 
 /// Whether WHERE or RETURNING reads the columns of the target table, which
@@ -364,6 +439,7 @@ pub fn prepare_delete_plan(
     scope: &BindScope,
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
+    command: Command,
 ) -> Result<Plan> {
     let btree_table_for_triggers = table.btree();
     let table = if let Some(table) = table.virtual_table() {
@@ -443,7 +519,12 @@ pub fn prepare_delete_plan(
     target.identifier = alias;
     target.has_alias = has_alias;
 
-    let result_columns = process_returning_clause(&mut returning, &mut table_references)?;
+    let result_columns = process_returning_clause(
+        &mut returning,
+        &mut table_references,
+        &non_from_clause_subqueries,
+        resolver,
+    )?;
 
     // Check if there are DELETE triggers. If so, we need to materialize the write set into a RowSet first.
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact
@@ -453,9 +534,18 @@ pub fn prepare_delete_plan(
         .as_ref()
         .is_some_and(|bt| delete_fires_triggers(program, resolver, namespace, bt, connection));
 
-    let checks_fks = btree_table_for_triggers
-        .as_ref()
-        .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
+    // A TRUNCATE of a dialect that runs no foreign key actions on table
+    // removal does no foreign key work for the rows it deletes.
+    let runs_fk_actions = match command {
+        Command::Truncate => connection
+            .dialect()
+            .table_removal_runs_foreign_key_actions(),
+        Command::Select | Command::Insert | Command::Update | Command::Delete => true,
+    };
+    let checks_fks = runs_fk_actions
+        && btree_table_for_triggers
+            .as_ref()
+            .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
     // SQLite erases the whole table with OP_Clear in this case. It does not
     // call sqlite3WhereBegin() then, so it never checks whether it can use
     // the INDEXED BY index.
@@ -657,6 +747,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         }],
         where_clause: std::mem::take(&mut plan.where_clause),
         group_by: None,

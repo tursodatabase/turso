@@ -73,7 +73,7 @@ impl ViewColumnSchema {
         for (view_column, name) in self.columns.iter_mut().zip(names) {
             // as_str: Display would render the quoted form, embedding literal
             // quote characters in the name
-            view_column.column.name = Some(name.col_name.as_str().to_string());
+            view_column.column.name = name.col_name.as_str().to_string();
         }
     }
 }
@@ -274,10 +274,6 @@ fn view_source_namespace(
         .unwrap_or(NamespaceId::ROOT)
 }
 
-fn view_column_name(column: &ViewColumn) -> Option<&str> {
-    column.column.name.as_deref()
-}
-
 fn view_output_column(source: &ViewColumn) -> ViewColumn {
     ViewColumn {
         table_index: source.table_index,
@@ -329,7 +325,7 @@ fn view_sources_from_clause(
                 .columns
                 .iter()
                 .filter(|column| !column.column.hidden())
-                .filter_map(view_column_name)
+                .map(|column| column.column.name.as_str())
             {
                 if has_left_view_using_column(&sources, right_name, true, has_right_or_full_join)? {
                     merged.push(normalize_ident(schema.ident_rules(), right_name));
@@ -341,13 +337,13 @@ fn view_sources_from_clause(
             for name in names {
                 let normalized = normalize_ident(schema.ident_rules(), name.as_str());
                 // SQLite checks the new right source first. This order controls the error text.
-                let in_right = right
-                    .columns
-                    .iter()
-                    .filter_map(view_column_name)
-                    .any(|column| {
-                        crate::schema::ident::same(schema.ident_rules(), column, &normalized)
-                    });
+                let in_right = right.columns.iter().any(|column| {
+                    crate::schema::ident::same(
+                        schema.ident_rules(),
+                        &column.column.name,
+                        &normalized,
+                    )
+                });
                 if !in_right
                     || !has_left_view_using_column(
                         &sources,
@@ -404,8 +400,7 @@ fn has_left_view_using_column(
             // NATURAL ignores hidden columns, but an explicit USING clause can name one.
             source.columns.iter().position(|column| {
                 (!ignore_hidden_columns || !column.column.hidden())
-                    && view_column_name(column)
-                        .is_some_and(|name| same(source.rules, name, column_name))
+                    && same(source.rules, &column.column.name, column_name)
             })
         },
     )?;
@@ -424,11 +419,8 @@ fn expand_view_star(sources: &[ViewSource]) -> Vec<ViewColumn> {
             .iter()
             .filter(|column| !column.column.hidden())
         {
-            let is_right_using_copy = view_column_name(source_column).is_some_and(|name| {
-                source
-                    .join_info
-                    .as_ref()
-                    .is_some_and(|join_info| join_info.merges_column(source.rules, name))
+            let is_right_using_copy = source.join_info.as_ref().is_some_and(|join_info| {
+                join_info.merges_column(source.rules, &source_column.column.name)
             });
             if !is_right_using_copy {
                 columns.push(view_star_column(sources, source_index, source_column));
@@ -447,9 +439,7 @@ fn view_star_column(
     source_index: usize,
     source_column: &ViewColumn,
 ) -> ViewColumn {
-    let Some(column_name) = view_column_name(source_column) else {
-        return view_output_column(source_column);
-    };
+    let column_name = source_column.column.name.as_str();
     if star_column_uses_merged_value(
         sources[source_index].rules,
         sources[source_index + 1..]
@@ -475,10 +465,11 @@ fn resolve_view_column(sources: &[ViewSource], column_name: &str) -> Option<View
         sources,
         column_name,
         |source| source.join_info.as_ref(),
-        |source| match source.columns.iter().position(|column| {
-            view_column_name(column)
-                .is_some_and(|candidate| same(source.rules, candidate, column_name))
-        }) {
+        |source| match source
+            .columns
+            .iter()
+            .position(|column| same(source.rules, &column.column.name, column_name))
+        {
             Some(column_index) => ColumnLookup::Found(column_index),
             None => ColumnLookup::Missing,
         },
@@ -546,20 +537,14 @@ fn extract_view_columns_inner(
                     .map(|alias| alias.name().as_str().to_string())
                     .or_else(|| view_column_reference_name(schema.ident_rules(), expr, &sources))
                     .unwrap_or_else(|| expr.to_string());
-                let mut column = view_result_column(expr, &sources);
-                column.column.name = Some(name);
-                columns.push(column);
+                columns.push(view_result_column(expr, &sources, name));
             }
             ast::ResultColumn::Star => {
                 let mut expanded = expand_view_star(&sources);
                 if expanded.is_empty() {
                     expanded.push(ViewColumn {
                         table_index: usize::MAX,
-                        column: Column::new_default_text(
-                            Some("*".to_string()),
-                            "TEXT".to_string(),
-                            None,
-                        ),
+                        column: Column::new_default_text("*".to_string(), "TEXT".to_string(), None),
                     });
                 }
                 columns.extend(expanded);
@@ -583,13 +568,10 @@ fn extract_view_columns_inner(
         }
     }
 
-    // A column without a name is named ?. The names are made unique as a
-    // FROM subquery makes them unique.
+    // The names are made unique as a FROM subquery makes them unique.
     crate::translate::plan::make_column_names_unique(
         schema.ident_rules(),
-        columns
-            .iter_mut()
-            .map(|column| column.column.name.get_or_insert_with(|| "?".to_string())),
+        columns.iter_mut().map(|column| &mut column.column.name),
     );
 
     Ok(ViewColumnSchema { tables, columns })
@@ -605,7 +587,7 @@ pub(crate) fn extract_cte_columns(
     for cte in with.iter().flat_map(|with| &with.ctes) {
         let mut derived = extract_view_columns_inner(namespace, &cte.select, schema, &ctes)?;
         for (column, explicit_name) in derived.columns.iter_mut().zip(&cte.columns) {
-            column.column.name = Some(explicit_name.col_name.as_str().to_string());
+            column.column.name = explicit_name.col_name.as_str().to_string();
         }
         ctes.insert(
             normalize_ident(schema.ident_rules(), cte.tbl_name.as_str()),
@@ -626,8 +608,7 @@ pub(crate) fn select_table_column_names(
     Ok(source
         .columns
         .iter()
-        .filter_map(view_column_name)
-        .map(|name| normalize_ident(schema.ident_rules(), name))
+        .map(|column| normalize_ident(schema.ident_rules(), &column.column.name))
         .collect())
 }
 
@@ -660,8 +641,10 @@ fn view_column_reference_name(
     extract_column_name_from_expr(rules, expr)
 }
 
-fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
-    if let Some(column) = view_referenced_column(expr, sources) {
+/// The column named `name` that the result column `expr` gives a view.
+fn view_result_column(expr: &ast::Expr, sources: &[ViewSource], name: String) -> ViewColumn {
+    if let Some(mut column) = view_referenced_column(expr, sources) {
+        column.column.name = name;
         return column;
     }
     let ty_str = view_affinity_type_name(view_expression_affinity(expr, sources));
@@ -669,7 +652,7 @@ fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
     ViewColumn {
         table_index: usize::MAX,
         column: Column::new(
-            None,
+            name,
             ty_str.to_string(),
             None,
             None,
@@ -701,11 +684,10 @@ fn view_referenced_column(expr: &ast::Expr, sources: &[ViewSource]) -> Option<Vi
                     .any(|candidate| same(source.rules, candidate, qualifier.as_str()))
             })
             .and_then(|source| {
-                source.columns.iter().find(|column| {
-                    view_column_name(column).is_some_and(|candidate| {
-                        same(source.rules, candidate, column_name.as_str())
-                    })
-                })
+                source
+                    .columns
+                    .iter()
+                    .find(|column| same(source.rules, &column.column.name, column_name.as_str()))
             })
             .map(view_output_column),
         _ => None,

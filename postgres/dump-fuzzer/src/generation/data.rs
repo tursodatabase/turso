@@ -45,8 +45,13 @@ pub(super) fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, 
         if column.is_primary_key() {
             return gs::just(Value::Default).boxed();
         }
-        return gs::optional(gs::integers::<i32>())
-            .map(|n| n.map_or(Value::Default, |n| Value::Integer(i64::from(n))))
+        let explicit = if matches!(column.data_type, DataType::SmallSerial) {
+            gs::integers::<i16>().map(i64::from).boxed()
+        } else {
+            gs::integers::<i32>().map(i64::from).boxed()
+        };
+        return gs::optional(explicit)
+            .map(|n| n.map_or(Value::Default, Value::Integer))
             .boxed();
     }
     if column.is_primary_key() {
@@ -54,7 +59,9 @@ pub(super) fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, 
             DataType::Integer | DataType::BigInt => Value::Integer(row as i64),
             DataType::Text => Value::Text(row.to_string()),
             DataType::Boolean => Value::Boolean(row != 0),
-            DataType::Serial | DataType::BigSerial => unreachable!("serial keys use DEFAULT"),
+            DataType::SmallSerial | DataType::Serial | DataType::BigSerial => {
+                unreachable!("serial keys use DEFAULT")
+            }
         })
         .boxed();
     }
@@ -68,7 +75,9 @@ pub(super) fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, 
             .map(|text| Value::Text(text.replace('\0', "")))
             .boxed(),
         DataType::Boolean => gs::booleans().map(Value::Boolean).boxed(),
-        DataType::Serial | DataType::BigSerial => unreachable!("serial columns return early"),
+        DataType::SmallSerial | DataType::Serial | DataType::BigSerial => {
+            unreachable!("serial columns return early")
+        }
     };
     if column.is_nullable() {
         gs::optional(scalar)

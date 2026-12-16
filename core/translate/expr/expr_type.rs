@@ -1284,10 +1284,63 @@ pub(crate) fn column_modifiers(column: &crate::schema::Column) -> Vec<ast::Expr>
         .collect()
 }
 
+/// The declared type of the table column `column`, with its modifiers, and
+/// the type of its values: the declared type without its domains, also the
+/// domain of the elements of an array. None when the column holds values of
+/// any type, as a column without a declared type does.
+pub fn column_type_refs(
+    column: &crate::schema::Column,
+    is_strict: bool,
+    schema: &Schema,
+) -> Option<(TypeRef, TypeRef)> {
+    let CastSource::Typed(base, _) =
+        dialect_cast_source(column_type(column, is_strict, schema), schema)
+    else {
+        return None;
+    };
+    let declared = type_ref_of_name(
+        &column.ty_str,
+        column.array_dimensions(),
+        column_modifiers(column),
+        schema,
+    );
+    Some((declared, base))
+}
+
+/// The type that a cast to `target` converts a value to: a domain casts as
+/// the type it is based on, as a domain is a value of that type in a cast
+/// source too (see [dialect_cast_source]). The checks of the domain run when
+/// the value takes the domain, after the conversion. A domain over a type
+/// that is not registered casts as that type, by its name.
+pub(in crate::translate) fn cast_target_of(target: TypeRef, schema: &Schema) -> Result<TypeRef> {
+    let TypeIdentity::Registered(type_def) = &target.identity else {
+        return Ok(target);
+    };
+
+    if !type_def.is_domain {
+        return Ok(target);
+    }
+
+    let resolved = schema
+        .resolve_type_unchecked(type_def.stored_name())?
+        .ok_or_else(|| {
+            crate::LimboError::InternalError(format!(
+                "domain {} is not registered",
+                type_def.display_name()
+            ))
+        })?;
+    let identity = match resolved.base_type() {
+        Some(base) => TypeIdentity::Registered(Arc::clone(base)),
+        None => TypeIdentity::Name(resolved.primitive.clone()),
+    };
+
+    Ok(TypeRef { identity, ..target })
+}
+
 /// The type written as `name`, with `array_dimensions` dimensions and the
 /// modifiers `modifiers`: the registered type of that name when the schema has
 /// one.
-pub(crate) fn type_ref_of_name(
+pub(in crate::translate) fn type_ref_of_name(
     name: &str,
     array_dimensions: u32,
     modifiers: Vec<ast::Expr>,
@@ -1297,6 +1350,7 @@ pub(crate) fn type_ref_of_name(
         Some(type_def) => TypeIdentity::Registered(Arc::clone(type_def)),
         None => TypeIdentity::Name(name.to_string()),
     };
+
     TypeRef {
         identity,
         array_dimensions,

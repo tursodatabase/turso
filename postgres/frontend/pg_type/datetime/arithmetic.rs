@@ -170,9 +170,32 @@ pub(crate) fn truncate_timestamp(unit: DatetimeUnit, timestamp: i64) -> Result<O
     if is_infinite_timestamp(timestamp) {
         return Ok((unit != DatetimeUnit::TimeZone).then_some(timestamp));
     }
-    let (mut tm, mut fsec) = fields_of(timestamp)?;
-    match unit {
-        DatetimeUnit::TimeZone => return Ok(None),
+    let (tm, fsec) = fields_of(timestamp)?;
+    truncate_fields(unit, tm, fsec)
+        .map(|truncation| timestamp_of(&truncation.tm, truncation.fsec))
+        .transpose()
+}
+
+/// Whether the offset of a time zone is looked up again for the local time that
+/// a truncation gives.
+#[derive(Clone, Copy)]
+pub(super) enum OffsetAfterTruncation {
+    Keep,
+    LookUp,
+}
+
+/// The fields of a truncated time.
+pub(super) struct Truncation {
+    pub(super) tm: Tm,
+    pub(super) fsec: i32,
+    pub(super) offset: OffsetAfterTruncation,
+}
+
+/// The fields `tm` and `fsec` cut down to `unit`, or `None` for a unit that is
+/// not one of truncation.
+pub(super) fn truncate_fields(unit: DatetimeUnit, mut tm: Tm, mut fsec: i32) -> Option<Truncation> {
+    let offset = match unit {
+        DatetimeUnit::TimeZone => return None,
         DatetimeUnit::Week => {
             let week = iso_week(tm.year, tm.mon, tm.mday);
             if week >= 52 && tm.mon == 1 {
@@ -186,6 +209,7 @@ pub(crate) fn truncate_timestamp(unit: DatetimeUnit, timestamp: i64) -> Result<O
             tm.min = 0;
             tm.sec = 0;
             fsec = 0;
+            OffsetAfterTruncation::LookUp
         }
         DatetimeUnit::Millennium | DatetimeUnit::Century | DatetimeUnit::Decade => {
             tm.year = match unit {
@@ -198,38 +222,51 @@ pub(crate) fn truncate_timestamp(unit: DatetimeUnit, timestamp: i64) -> Result<O
             };
             start_of_year(&mut tm);
             fsec = 0;
+            OffsetAfterTruncation::LookUp
         }
         DatetimeUnit::Year => {
             start_of_year(&mut tm);
             fsec = 0;
+            OffsetAfterTruncation::LookUp
         }
         DatetimeUnit::Quarter => {
             tm.mon = 3 * ((tm.mon - 1) / 3) + 1;
             start_of_month(&mut tm);
             fsec = 0;
+            OffsetAfterTruncation::LookUp
         }
         DatetimeUnit::Month => {
             start_of_month(&mut tm);
             fsec = 0;
+            OffsetAfterTruncation::LookUp
         }
         DatetimeUnit::Day => {
             start_of_day(&mut tm);
             fsec = 0;
+            OffsetAfterTruncation::LookUp
         }
         DatetimeUnit::Hour => {
             tm.min = 0;
             tm.sec = 0;
             fsec = 0;
+            OffsetAfterTruncation::Keep
         }
         DatetimeUnit::Minute => {
             tm.sec = 0;
             fsec = 0;
+            OffsetAfterTruncation::Keep
         }
-        DatetimeUnit::Second => fsec = 0,
-        DatetimeUnit::Millisecond => fsec = fsec / 1000 * 1000,
-        DatetimeUnit::Microsecond => {}
-    }
-    timestamp_of(&tm, fsec).map(Some)
+        DatetimeUnit::Second => {
+            fsec = 0;
+            OffsetAfterTruncation::Keep
+        }
+        DatetimeUnit::Millisecond => {
+            fsec = fsec / 1000 * 1000;
+            OffsetAfterTruncation::Keep
+        }
+        DatetimeUnit::Microsecond => OffsetAfterTruncation::Keep,
+    };
+    Some(Truncation { tm, fsec, offset })
 }
 
 fn start_of_year(tm: &mut Tm) {

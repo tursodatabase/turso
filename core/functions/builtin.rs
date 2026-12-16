@@ -69,7 +69,7 @@ pub(crate) fn resolve_builtin_function_name(
     arg_count: usize,
 ) -> crate::Result<Option<Func>> {
     let normalized_name = crate::util::fold_ascii_case(name);
-    match normalized_name.as_str() {
+    match normalized_name.as_ref() {
         "avg" => {
             if arg_count != 1 {
                 crate::bail_parse_error!("wrong number of arguments to function {}()", name)
@@ -579,7 +579,7 @@ pub fn call_builtin_scalar(
             }
             let (_, seq) = connection.find_sequence(&seq_name)?;
             if value < seq.min_value || value > seq.max_value {
-                return Err(LimboError::ParseError(format!(
+                return Err(LimboError::NumberOutOfRange(format!(
                     "setval: value {} is out of bounds for sequence \"{}\" ({}..{})",
                     value, seq.name, seq.min_value, seq.max_value
                 )));
@@ -770,7 +770,7 @@ pub fn call_builtin_scalar(
 
                 let mut json = json::jsonb::Jsonb::make_empty_array(table.columns().len() * 10)?;
                 for column in table.columns() {
-                    let name = column.name.as_ref().expect("column should have a name");
+                    let name = column.name.as_str();
                     let name_json = json::convert_ref_dbtype_to_jsonb(
                         ValueRef::Text(TextRef::new(name, TextSubtype::Text)),
                         json::Conv::ToString,

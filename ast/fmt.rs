@@ -15,10 +15,9 @@ pub trait ToSqlContext {
         None
     }
 
-    /// Given a table id and a column index, get the column name
-    /// First Option indicates whether the column exists
-    /// Second Option indicates whether the column has a name
-    fn get_column_name(&self, _table_id: TableInternalId, _col_idx: usize) -> Option<Option<&str>> {
+    /// Given a table id and a column index, get the column name.
+    /// None when the column does not exist.
+    fn get_column_name(&self, _table_id: TableInternalId, _col_idx: usize) -> Option<&str> {
         None
     }
 
@@ -35,10 +34,7 @@ pub trait ToSqlContext {
 
         let column_name = self
             .get_column_name(table_id, col_idx)
-            .map(|opt| {
-                opt.map(|s| s.to_owned())
-                    .unwrap_or_else(|| format!("c{col_idx}"))
-            })
+            .map(|s| s.to_owned())
             .unwrap_or_else(|| format!("c{col_idx}"));
 
         (table_name, column_name)
@@ -887,6 +883,7 @@ impl WriteSql for Stmt {
                 min_value,
                 max_value,
                 cycle,
+                data_type,
             } => {
                 s.keyword("CREATE")?;
                 s.text("SEQUENCE")?;
@@ -896,6 +893,10 @@ impl WriteSql for Stmt {
                     s.keyword("EXISTS")?;
                 }
                 seq_name.write_sql(s, context)?;
+                if let Some(data_type) = data_type {
+                    s.keyword("AS")?;
+                    data_type.write_sql(s, context)?;
+                }
                 if let Some(v) = start {
                     s.text("START")?;
                     s.text("WITH")?;
@@ -1253,6 +1254,7 @@ impl WriteSql for Expr {
                 ParameterKind::Named(name) => s.text(name),
                 ParameterKind::Anonymous
                 | ParameterKind::Numbered
+                | ParameterKind::Declared(_)
                 | ParameterKind::CallerColumn { .. } => {
                     let indexed = format!("?{}", parameter.index.get());
                     s.text(indexed.as_str())

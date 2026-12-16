@@ -1,10 +1,11 @@
-//! Bytecode for role statements, and the privilege checks that run when a
-//! statement is prepared.
+//! Bytecode for role statements, and the privilege checks of a statement.
 //!
-//! Privileges are checked when a statement is prepared, against the role that
-//! is current at that time. Changing the role makes prepared statements
-//! prepare again, so a statement always runs with the privileges of the
-//! current role.
+//! A statement that reads or writes rows records the privileges it needs on
+//! each relation when it is prepared, and checks them each time it starts to
+//! run, against the role that is current at that time, as PostgreSQL does.
+//! The other checks run when the statement is prepared. Changing the role
+//! makes prepared statements prepare again, so a statement always runs with
+//! the privileges of the current role.
 //!
 //! A role that is not a superuser reads and writes the tables it owns or was
 //! granted privileges on, which row-level security limits, and switches
@@ -16,8 +17,9 @@ use crate::sync::Arc;
 use crate::Connection;
 
 use crate::schema::type_key::TypeKey;
-use crate::security::permission::{Action, Object, PermissionDenied};
+use crate::security::permission::{Action, Object, PermissionDenied, RelationPermissions};
 use crate::security::roles::RoleId;
+use crate::translate::catalog::CatalogContext;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::plan::{NonFromClauseSubquery, SubqueryState};
@@ -40,7 +42,8 @@ pub fn check_statement_privileges(
 ) -> Result<()> {
     let denial = match stmt {
         // The privileges on the tables a statement reads and writes are
-        // checked when it resolves them, with check_privilege.
+        // recorded when it resolves them, with require_privilege, and
+        // checked when the statement starts to run.
         ast::Stmt::Select(_)
         | ast::Stmt::Insert { .. }
         | ast::Stmt::Update(_)
@@ -287,13 +290,28 @@ fn may_act_as_owner_of_table(
     connection: &Arc<Connection>,
     name: &ast::QualifiedName,
 ) -> bool {
-    let namespace = resolver.find_existing_table(name).ok().flatten();
+    // find_existing_table can give the namespace that the name would be
+    // looked up in even when that namespace has no such relation. An index
+    // is a relation too, so its name does not pass as missing.
+    let namespace = resolver
+        .find_existing_table(name)
+        .ok()
+        .flatten()
+        .filter(|namespace| {
+            resolver.with_schema(namespace.database_id, |schema| {
+                let name = name.name.as_str();
+
+                CatalogContext::namespace_has_table_like_object(schema, namespace.id, name)
+                    || schema.get_index_by_name(namespace.id, name).is_some()
+            })
+        });
+
     may_act_as_owner(resolver, connection, namespace, name.name.as_str())
 }
 
 /// [`may_act_as_owner_of_table`] with the relation already resolved: None
 /// means it does not exist, and translation reports that.
-fn may_act_as_owner(
+pub(super) fn may_act_as_owner(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     namespace: Option<NamespaceRef>,
@@ -409,14 +427,122 @@ pub(crate) fn check_sequence_read(
     )))
 }
 
+/// Records that the statement needs `privilege` on relation `name` of
+/// `namespace`, a table, view, materialized view or sequence, which the
+/// result of `object` names in a denial. The statement checks it each time it
+/// starts to run, with [check_relation_permissions], and not here, as in
+/// PostgreSQL: a statement that has another error reports that error, and a
+/// role without the privilege can prepare the statement. Inside a view, the
+/// view's owner is the reader, as in PostgreSQL, so a view shows its readers
+/// the tables that its owner can read. Relations outside the main database,
+/// temp among them, have no privileges, and everyone uses them.
+pub(crate) fn require_privilege(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    privilege: ast::Privilege,
+    object: impl FnOnce() -> Object,
+) {
+    let is_target = false;
+    require(resolver, namespace, name, privilege, object, is_target);
+}
+
+/// Records the privileges that a write to table `name` of `namespace` needs:
+/// `privilege`, and SELECT too when `reads_columns` says that the statement
+/// reads the table's columns, as in PostgreSQL.
+pub(crate) fn require_write_privileges(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    privilege: ast::Privilege,
+    reads_columns: bool,
+) {
+    require_privilege_on_target(resolver, namespace, name, privilege);
+    if reads_columns {
+        require_privilege_on_target(resolver, namespace, name, ast::Privilege::Select);
+    }
+}
+
+/// Records a privilege that the statement needs on table `name` of
+/// `namespace`, the table that it writes. See [require_privilege]. As in
+/// PostgreSQL, the statement checks this table before the relations that it
+/// reads.
+pub(crate) fn require_privilege_on_target(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    privilege: ast::Privilege,
+) {
+    let is_target = true;
+    let object = || Object::Table(name.to_string());
+    require(resolver, namespace, name, privilege, object, is_target);
+}
+
+/// Records the privilege of [require_privilege] or of
+/// [require_privilege_on_target]. A statement that is compiled for a superuser
+/// needs no privilege, and a relation outside the main database has none.
+fn require(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    privilege: ast::Privilege,
+    object: impl FnOnce() -> Object,
+    is_target: bool,
+) {
+    if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
+        return;
+    }
+    resolver.required_permissions.require(
+        namespace.id,
+        name,
+        object,
+        view_owner(resolver),
+        privilege,
+        is_target,
+    );
+}
+
+/// Fails if the role that runs a statement does not have every privilege
+/// that the statement needs on `relation`. A statement runs this for each of
+/// its relations each time it starts, after its transaction starts, so the
+/// check reads the roles and the privileges that the statement itself sees.
+///
+/// This is `ExecCheckOneRelPerms` of PostgreSQL: the role is the owner of the
+/// view that reads the relation, or else the current role, and it needs all
+/// the privileges.
+pub(crate) fn check_relation_permissions(
+    connection: &Connection,
+    relation: &RelationPermissions,
+) -> Result<()> {
+    let role = relation
+        .check_as_user
+        .unwrap_or_else(|| connection.current_role());
+    let dialect = connection.dialect();
+    let missing = connection.with_schema(MAIN_DB_ID, |schema| {
+        if dialect.role_is_superuser(schema, role) {
+            return None;
+        }
+        relation.required.iter().copied().find(|privilege| {
+            !dialect.role_has_privilege(
+                schema,
+                relation.namespace,
+                &relation.name,
+                role,
+                *privilege,
+            )
+        })
+    });
+    match missing {
+        None => Ok(()),
+        Some(privilege) => Err(privilege_denied(privilege, relation.object.clone())),
+    }
+}
+
 /// Fails if the statement is compiled for a role that does not have
-/// `privilege` on relation `name` of `namespace`, a table, view or
-/// materialized view, which the result of `object` names in the error. The
-/// check calls `object` only when it fails, so that the usual case does not
-/// allocate the name. Inside a view, the view's owner is the reader, as in
-/// PostgreSQL, so a view shows its readers the tables that its owner can read.
-/// Relations outside the main database, temp among them, have no privileges,
-/// and everyone uses them.
+/// `privilege` on relation `name` of `namespace`, which the result of
+/// `object` names in the error. This is for a statement that changes the
+/// schema, which PostgreSQL also checks where it uses the relation. A
+/// statement that reads or writes rows uses [require_privilege].
 pub(crate) fn check_privilege(
     resolver: &Resolver,
     connection: &Arc<Connection>,
@@ -425,53 +551,10 @@ pub(crate) fn check_privilege(
     privilege: ast::Privilege,
     object: impl FnOnce() -> Object,
 ) -> Result<()> {
-    if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
+    if has_privilege(resolver, connection, namespace, name, privilege) {
         return Ok(());
     }
-    let schema = resolver.schema();
-    let role = table_reader(resolver, connection.current_role());
-    if resolver.catalog.dialect.role_is_superuser(schema, role)
-        || resolver
-            .catalog
-            .dialect
-            .role_has_privilege(schema, namespace.id, name, role, privilege)
-    {
-        return Ok(());
-    }
-    let action = match privilege {
-        ast::Privilege::Select => Action::Read,
-        _ => Action::Write,
-    };
-    Err(permission_denied(PermissionDenied::privilege(
-        action,
-        object(),
-    )))
-}
-
-/// Checks the privileges that a write to table `name` of `namespace` needs:
-/// `privilege`, and SELECT too when `reads_columns` says that the statement
-/// reads the table's columns, as in PostgreSQL.
-pub(crate) fn check_write_privileges(
-    resolver: &Resolver,
-    connection: &Arc<Connection>,
-    namespace: NamespaceRef,
-    name: &str,
-    privilege: ast::Privilege,
-    reads_columns: bool,
-) -> Result<()> {
-    let object = || Object::Table(name.to_string());
-    check_privilege(resolver, connection, namespace, name, privilege, object)?;
-    if reads_columns {
-        check_privilege(
-            resolver,
-            connection,
-            namespace,
-            name,
-            ast::Privilege::Select,
-            object,
-        )?;
-    }
-    Ok(())
+    Err(privilege_denied(privilege, object()))
 }
 
 /// Makes the constraint errors of a statement that writes table `name` of
@@ -487,18 +570,44 @@ pub(crate) fn hide_constraint_values_from_role_without_select(
     namespace: NamespaceRef,
     name: &str,
 ) {
-    let may_read = check_privilege(
+    if !has_privilege(
         resolver,
         connection,
         namespace,
         name,
         ast::Privilege::Select,
-        || Object::Table(name.to_string()),
-    )
-    .is_ok();
-    if !may_read {
+    ) {
         program.flags.set_hides_constraint_values(true);
     }
+}
+
+/// Whether the role that the statement is compiled for has `privilege` on
+/// relation `name` of `namespace` now, while the statement is compiled. The
+/// role is the one that [require_privilege] records the privilege for.
+fn has_privilege(
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    namespace: NamespaceRef,
+    name: &str,
+    privilege: ast::Privilege,
+) -> bool {
+    if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
+        return true;
+    }
+    let schema = resolver.schema();
+    let dialect = &resolver.catalog.dialect;
+    let role = table_reader(resolver, connection.current_role());
+    dialect.role_is_superuser(schema, role)
+        || dialect.role_has_privilege(schema, namespace.id, name, role, privilege)
+}
+
+/// The error for a role that lacks `privilege` on `object`.
+fn privilege_denied(privilege: ast::Privilege, object: Object) -> LimboError {
+    let action = match privilege {
+        ast::Privilege::Select => Action::Read,
+        _ => Action::Write,
+    };
+    permission_denied(PermissionDenied::privilege(action, object))
 }
 
 /// Whether any of `exprs` reads a column of table `table`, directly or from
@@ -562,13 +671,18 @@ fn subquery_reads_columns_of(
 /// read, and their rows that row-level security shows its owner. A view
 /// without a known owner is read as `role`.
 pub(crate) fn table_reader(resolver: &Resolver, role: RoleId) -> RoleId {
+    view_owner(resolver).unwrap_or(role)
+}
+
+/// The owner of the view of the main database whose query is being compiled,
+/// when the dialect knows it.
+fn view_owner(resolver: &Resolver) -> Option<RoleId> {
     match resolver.catalog.enclosing_view() {
         Some((view_namespace, view_name)) if view_namespace.database_id == MAIN_DB_ID => resolver
             .catalog
             .dialect
-            .relation_owner(resolver.schema(), view_namespace.id, &view_name)
-            .unwrap_or(role),
-        _ => role,
+            .relation_owner(resolver.schema(), view_namespace.id, &view_name),
+        _ => None,
     }
 }
 

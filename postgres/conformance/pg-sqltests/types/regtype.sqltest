@@ -400,3 +400,21 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+test regtype-refuses-a-modifier-that-the-type-does-not-allow {
+    SELECT 'numeric(1001)'::regtype;
+}
+@sqlstate 22023
+expect error {}
+
+test regtype-refuses-a-length-of-zero {
+    SELECT 'varchar(0)'::regtype;
+}
+@sqlstate 22023
+expect error {}
+
+test regtype-refuses-three-modifiers-for-numeric {
+    SELECT 'numeric(1, 2, 3)'::regtype;
+}
+@sqlstate 22023
+expect error {}

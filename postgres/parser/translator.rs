@@ -24,6 +24,7 @@ use crate::sqlstate::{
     SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WINDOWING_ERROR,
     SQLSTATE_WRONG_OBJECT_TYPE,
 };
+use crate::table_functions::table_function;
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
 use pg_query::{NodeRef, ParseResult};
@@ -86,7 +87,7 @@ type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// Says whether the type with this name takes no modifier: its `typmodin` in
 /// `pg_type` is 0.
-type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
+type TypeModifierCheck = Box<dyn Fn(&str, &[i64]) -> Result<(), ParseError>>;
 type InternalFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// A function that returns what the schema of a table uses a name for. Its
@@ -123,7 +124,7 @@ pub struct PostgreSQLTranslator {
     /// stored in the schema is translated again.
     is_scalar_function: Option<ScalarFunctionCheck>,
     /// None when nothing is known about the types, as in tests.
-    type_takes_no_modifier: Option<TypeTakesNoModifierCheck>,
+    type_modifier_check: Option<TypeModifierCheck>,
     /// None when nothing is known about the functions, as in tests.
     is_internal_function: Option<InternalFunctionCheck>,
     /// Table name in scope while a generation expression is being translated.
@@ -136,11 +137,21 @@ pub struct PostgreSQLTranslator {
     /// Whether the translator refuses a UNIQUE constraint that names a column
     /// twice.
     refuses_repeated_unique_column: bool,
+    /// The declared type of each parameter, by position.
+    parameter_types: Vec<ast::Type>,
 }
 
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A translator that gives the parameter `$n` the declared type
+    /// `types[n - 1]`, when there is one. Each type is named as the type
+    /// registry names it, such as `int4`, not `integer`.
+    pub fn with_parameter_types(mut self, types: Vec<ast::Type>) -> Self {
+        self.parameter_types = types;
+        self
     }
 
     /// A translator that names a serial column's sequence around the
@@ -185,32 +196,19 @@ impl PostgreSQLTranslator {
     /// modifier. For any other type, a modifier is refused as not supported.
     pub fn with_type_modifier_check(
         mut self,
-        takes_no_modifier: impl Fn(&str) -> bool + 'static,
+        check: impl Fn(&str, &[i64]) -> Result<(), ParseError> + 'static,
     ) -> Self {
-        self.type_takes_no_modifier = Some(Box::new(takes_no_modifier));
+        self.type_modifier_check = Some(Box::new(check));
         self
     }
 
-    /// The error for a modifier written after the type `pg_type`, which is
-    /// `otherwise` when the type may take a modifier.
-    fn type_modifier_error(&self, pg_type: &str, otherwise: ParseError) -> ParseError {
-        let takes_none = self
-            .type_takes_no_modifier
-            .as_ref()
-            .is_some_and(|takes_no_modifier| takes_no_modifier(pg_type));
-        if takes_none {
-            let element = pg_type.trim_end_matches("[]");
-            let written = if element.len() == pg_type.len() {
-                element.to_string()
-            } else {
-                format!("{element}[]")
-            };
-            return ParseError::sqlstate(
-                crate::sqlstate::SQLSTATE_SYNTAX_ERROR,
-                format!("type modifier is not allowed for type \"{written}\""),
-            );
+    /// Fails when the type `pg_type` does not allow the modifiers written
+    /// after it.
+    fn check_type_modifiers(&self, pg_type: &str, typmods: &[i64]) -> Result<(), ParseError> {
+        match &self.type_modifier_check {
+            Some(check) if !typmods.is_empty() => check(pg_type, typmods),
+            _ => Ok(()),
         }
-        otherwise
     }
 
     fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
@@ -221,10 +219,9 @@ impl PostgreSQLTranslator {
             )
         })?;
         if !typmods.is_empty() && mapping.type_params.is_empty() {
-            return Err(self.type_modifier_error(
-                pg_type,
-                ParseError::not_supported(format!("a type modifier on {pg_type}")),
-            ));
+            return Err(ParseError::not_supported(format!(
+                "a type modifier on {pg_type}"
+            )));
         }
         check_array_dimensions(mapping.array_dimensions)?;
         Ok(mapping)
@@ -898,6 +895,7 @@ impl PostgreSQLTranslator {
                 min_value: sequence.options.min_value,
                 max_value: sequence.options.max_value,
                 cycle: sequence.options.cycle,
+                data_type: Some(sequence.options.data_type.ast_type()),
             })
             .collect();
         // PostgreSQL links a serial column's sequence to the column once the
@@ -1097,19 +1095,16 @@ impl PostgreSQLTranslator {
                             tbl_name.name.as_str()
                         )));
                     }
-                    if !matches!(
-                        pg_type.as_str(),
-                        "int2" | "int4" | "int8" | "smallint" | "integer" | "int" | "bigint"
-                    ) {
+                    let Some(identity_type) = SequenceDataType::of_name(&pg_type) else {
                         return Err(ParseError::sqlstate(
                             SQLSTATE_INVALID_PARAMETER_VALUE,
                             "identity column type must be smallint, integer, or bigint",
                         ));
-                    }
+                    };
                     has_identity = true;
                     let (sequence_name, option_nodes) =
                         identity_sequence_name(&constraint.options, tbl_name)?;
-                    let options = SequenceOptions::new(&option_nodes, Some(&pg_type))?;
+                    let options = SequenceOptions::new(&option_nodes, Some(identity_type))?;
                     default_expr = Some(self.serial_default(
                         tbl_name,
                         &name,
@@ -1174,13 +1169,21 @@ impl PostgreSQLTranslator {
 
         // For serial columns, add DEFAULT nextval('namespace.tablename_colname_seq')
         if is_serial && default_expr.is_none() {
-            default_expr = Some(self.serial_default(
-                tbl_name,
-                &name,
-                None,
-                SequenceOptions::default(),
-                serial_sequences,
-            ));
+            default_expr = Some(
+                self.serial_default(
+                    tbl_name,
+                    &name,
+                    None,
+                    SequenceOptions::new(
+                        &[],
+                        Some(
+                            SequenceDataType::of_name(&mapping.type_name)
+                                .expect("a serial column has an integer type"),
+                        ),
+                    )?,
+                    serial_sequences,
+                ),
+            );
         }
 
         // PRIMARY KEY (only on column level if there's no table-level PK)
@@ -2277,14 +2280,12 @@ impl PostgreSQLTranslator {
         &self,
         truncate: &pg_query::protobuf::TruncateStmt,
     ) -> Result<ast::Stmt, ParseError> {
+        check_truncate_options(truncate)?;
+        // The frontend runs a TRUNCATE of several tables as one TRUNCATE for
+        // each (try_extract_truncate), but the dialect's parse hook, which
+        // core's prepare calls, translates the statement as written.
         if truncate.relations.len() > 1 {
-            return Err(ParseError::not_supported("TRUNCATE of several tables").with_hint("Run one TRUNCATE per table in one transaction, starting with the tables that reference the others."));
-        }
-        if truncate.restart_seqs {
-            return Err(ParseError::not_supported("TRUNCATE ... RESTART IDENTITY").with_hint("Run TRUNCATE, then run SELECT setval('seq', 1, false) for each sequence the table's columns own (use its start value if that is not 1)."));
-        }
-        if truncate.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32 {
-            return Err(ParseError::not_supported("TRUNCATE ... CASCADE").with_hint("Remove CASCADE, and also TRUNCATE each table that references this table, in one transaction, starting with the referencing tables."));
+            return Err(ParseError::not_supported("TRUNCATE of several tables"));
         }
         let relation = truncate
             .relations
@@ -2826,30 +2827,11 @@ impl PostgreSQLTranslator {
         }
 
         // VALUES clause: standalone VALUES (1,'a'), (2,'b') ...
-        if !select.values_lists.is_empty() && select.target_list.is_empty() {
-            let mut rows = Vec::new();
-            for row_node in &select.values_lists {
-                let Some(pg_query::protobuf::node::Node::List(list)) = &row_node.node else {
-                    return Err(ParseError::internal_error(
-                        "VALUES: expected list node".to_string(),
-                    ));
-                };
-                let mut exprs = Vec::new();
-                for item in &list.items {
-                    exprs.push(Box::new(self.translate_expr(item)?));
-                }
-                rows.push(exprs);
-            }
-
-            let expected_len = rows[0].len();
-            if rows.iter().any(|row| row.len() != expected_len) {
-                return Err(ParseError::syntax_error(
-                    "VALUES lists must all be the same length",
-                ));
-            }
-
+        if is_values(select) {
             let body = ast::SelectBody {
-                select: ast::OneSelect::Values(rows),
+                select: ast::OneSelect::Values(
+                    self.translate_values(&select.values_lists, false)?.0,
+                ),
                 compounds: vec![],
             };
             let order_by = self.translate_select_order_by(&select.sort_clause)?;
@@ -2864,6 +2846,8 @@ impl PostgreSQLTranslator {
         }
 
         // Regular SELECT — translate FROM, columns, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT
+        let with_function_in_from = self.call_set_returning_function_in_from(select)?;
+        let select = with_function_in_from.as_ref().unwrap_or(select);
         let from_clause = if !select.from_clause.is_empty() {
             Some(self.translate_from_items(&select.from_clause)?)
         } else {
@@ -3018,7 +3002,9 @@ impl PostgreSQLTranslator {
             }
             let name = if res_target.name.is_empty() {
                 match derived_column_name(val) {
-                    Some(name) => name,
+                    Some(ColumnName::Known(name)) => name,
+                    // Only the binding of the query knows this name.
+                    Some(ColumnName::OfStarSubquery) => return false,
                     None if matches!(val.node, Some(Node::AConst(_))) => "?column?".to_string(),
                     None => return false,
                 }
@@ -3076,6 +3062,16 @@ impl PostgreSQLTranslator {
             ));
         }
 
+        if is_values(select) {
+            refuse_untyped_values_column(select)?;
+            return Ok(ast::OneSelect::Values(
+                self.translate_values(&select.values_lists, false)?.0,
+            ));
+        }
+
+        let with_function_in_from = self.call_set_returning_function_in_from(select)?;
+        let select = with_function_in_from.as_ref().unwrap_or(select);
+
         let from_clause = if !select.from_clause.is_empty() {
             Some(self.translate_from_items(&select.from_clause)?)
         } else {
@@ -3112,6 +3108,108 @@ impl PostgreSQLTranslator {
             group_by,
             window_clause,
         })
+    }
+
+    /// `select` with the set-returning function of its select list called in
+    /// FROM: `SELECT f(a) FROM t` is `SELECT s.s AS f FROM t, LATERAL f(a) AS
+    /// s(s)`, where `s` is `SELECT_LIST_FUNCTION`. None when the select list
+    /// calls no set-returning function.
+    ///
+    ///
+    /// FIXME(pg-project-set): PostgreSQL computes the rows of a set-returning
+    /// function of a select list in a step of its own (ProjectSet), after
+    /// GROUP BY, the aggregates, the window functions and DISTINCT ON, and
+    /// reads two functions in step. The call in FROM computes the rows before
+    /// all of them, so the statement is moved only when nothing runs between
+    /// WHERE and that step, and is refused otherwise. Such a step in the
+    /// plan of the engine replaces this.
+    fn call_set_returning_function_in_from(
+        &self,
+        select: &pg_query::protobuf::SelectStmt,
+    ) -> Result<Option<pg_query::protobuf::SelectStmt>, ParseError> {
+        use pg_query::protobuf::node::Node;
+        let mut calls = Vec::new();
+        for (position, target) in select.target_list.iter().enumerate() {
+            let Some(Node::ResTarget(target)) = &target.node else {
+                continue;
+            };
+            let Some(Node::FuncCall(call)) = target.val.as_ref().and_then(|val| val.node.as_ref())
+            else {
+                continue;
+            };
+            let name = function_name(&call.funcname)?;
+            if let Some(function) = self.set_returning_function(&name, call.args.len())? {
+                calls.push((position, target, call, function));
+            }
+        }
+        let Some((position, target, call, function)) = calls.pop() else {
+            return Ok(None);
+        };
+        let name = function.proname;
+        let unsupported = |what: &str| {
+            ParseError::not_supported(format!(
+                "the set-returning function {name} in a select list {what}"
+            ))
+            .with_hint("Call the function in FROM.")
+        };
+        if !calls.is_empty() {
+            return Err(unsupported("with another set-returning function"));
+        }
+        if function_column_names(function).len() != 1 {
+            return Err(unsupported("when it returns more than one column"));
+        }
+        let is_distinct_on = select.distinct_clause.iter().any(|key| key.node.is_some());
+        let has_an_earlier_step = !select.group_clause.is_empty()
+            || select.having_clause.is_some()
+            || !select.window_clause.is_empty()
+            || is_distinct_on
+            || has_aggregate_outside_subqueries(&select.target_list)
+            || has_aggregate_outside_subqueries(&select.sort_clause);
+        if has_an_earlier_step {
+            return Err(unsupported(
+                "with GROUP BY, HAVING, DISTINCT ON, an aggregate or a window function",
+            ));
+        }
+        if select.target_list.iter().any(is_bare_star) {
+            return Err(unsupported("with *"));
+        }
+        let string = |value: &str| pg_query::protobuf::Node {
+            node: Some(Node::String(pg_query::protobuf::String {
+                sval: value.to_string(),
+            })),
+        };
+        let mut select = select.clone();
+        select.from_clause.push(pg_query::protobuf::Node {
+            node: Some(Node::RangeFunction(pg_query::protobuf::RangeFunction {
+                lateral: true,
+                functions: vec![pg_query::protobuf::Node {
+                    node: Some(Node::List(pg_query::protobuf::List {
+                        items: vec![pg_query::protobuf::Node {
+                            node: Some(Node::FuncCall(call.clone())),
+                        }],
+                    })),
+                }],
+                alias: Some(pg_query::protobuf::Alias {
+                    aliasname: SELECT_LIST_FUNCTION.to_string(),
+                    colnames: vec![string(SELECT_LIST_FUNCTION)],
+                }),
+                ..Default::default()
+            })),
+        });
+        let mut column = target.as_ref().clone();
+        if column.name.is_empty() {
+            column.name = name.to_string();
+        }
+        column.val = Some(Box::new(pg_query::protobuf::Node {
+            node: Some(Node::ColumnRef(pg_query::protobuf::ColumnRef {
+                fields: vec![string(SELECT_LIST_FUNCTION), string(SELECT_LIST_FUNCTION)],
+                location: -1,
+            })),
+        }));
+        select.target_list[position] = pg_query::protobuf::Node {
+            node: Some(Node::ResTarget(Box::new(column))),
+        };
+        Ok(Some(select))
     }
 
     /// A plain DISTINCT is a list of one empty node; DISTINCT ON is the list of its expressions.
@@ -3394,6 +3492,10 @@ impl PostgreSQLTranslator {
             )));
         }
 
+        if let Some(function) = self.set_returning_function(func_name, func_call.args.len())? {
+            return self.translate_set_returning_function(function, range_func, func_call);
+        }
+
         // Translate arguments
         let args: Vec<Box<ast::Expr>> = func_call
             .args
@@ -3479,7 +3581,6 @@ impl PostgreSQLTranslator {
                 function,
                 range_func,
                 args,
-                alias,
                 CallShape {
                     arg_count: func_call.args.len(),
                     schema_qualified: func_call.funcname.len() > 1,
@@ -3524,6 +3625,120 @@ impl PostgreSQLTranslator {
             args,
             alias,
         ))
+    }
+
+    /// The row of `pg_proc` of the set-returning function `name` that
+    /// tursopg runs and that takes `arg_count` arguments. None when tursopg
+    /// runs no set-returning function of that name and number of arguments:
+    /// a user can define a function with the name and another number.
+    fn set_returning_function(
+        &self,
+        name: &str,
+        arg_count: usize,
+    ) -> Result<Option<&'static turso_pg_catalog::PgProc>, ParseError> {
+        let rows: Vec<_> = set_returning_functions(name)
+            .iter()
+            .filter(|row| table_function(row.prosrc).is_some())
+            .collect();
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        // FIXME(pg-catalog): PostgreSQL chooses the row by the types of the
+        // arguments (func_get_detail), and fills in the default values of
+        // pg_proc.proargdefaults and the VARIADIC array. Only the number of
+        // arguments is known here. Function resolution on an expression
+        // tree that carries PostgreSQL types replaces this.
+        let unsupported = || ParseError::not_supported(format!("this call of {name} in FROM"));
+        if rows
+            .iter()
+            .any(|row| row.pronargdefaults != 0 || row.provariadic != 0)
+        {
+            return Err(unsupported());
+        }
+        let mut with_this_count = rows
+            .iter()
+            .filter(|row| usize::try_from(row.pronargs) == Ok(arg_count));
+        match (with_this_count.next(), with_this_count.next()) {
+            (Some(row), None) => Ok(Some(row)),
+            (Some(_), Some(_)) => Err(unsupported()),
+            (None, _) => Ok(None),
+        }
+    }
+
+    fn translate_set_returning_function(
+        &self,
+        function: &turso_pg_catalog::PgProc,
+        range_func: &pg_query::protobuf::RangeFunction,
+        func_call: &pg_query::protobuf::FuncCall,
+    ) -> Result<ast::SelectTable, ParseError> {
+        let args = func_call
+            .args
+            .iter()
+            .zip(function.proargtypes)
+            .map(|(arg, arg_type)| Ok(Box::new(self.translate_argument(arg, *arg_type)?)))
+            .collect::<Result<Vec<_>, ParseError>>()?;
+        let table = table_function(function.prosrc)
+            .expect("tursopg runs each set-returning function that the translator chooses");
+        let mut names = function_column_names(function);
+        let sources = table
+            .columns
+            .iter()
+            .map(|column| ast::Expr::Id(exact_name(*column)))
+            .collect();
+        let has_named_result = function.proargnames.is_some();
+        if let ([name], Some(table_alias), false) =
+            (names.as_mut_slice(), &range_func.alias, has_named_result)
+        {
+            name.clone_from(&table_alias.aliasname);
+        }
+        lateral_function_call(
+            range_func,
+            function.proname,
+            ast::QualifiedName::fullname(exact_name("main"), exact_name(table.module)),
+            args,
+            sources,
+            names,
+        )
+    }
+
+    /// The argument `arg` of a function, cast to the type `arg_type` that the
+    /// row of `pg_proc` declares for it.
+    fn translate_argument(
+        &self,
+        arg: &pg_query::protobuf::Node,
+        arg_type: turso_pg_catalog::Oid,
+    ) -> Result<ast::Expr, ParseError> {
+        use pg_query::protobuf::node::Node;
+        let declared = turso_pg_catalog::PG_TYPE
+            .iter()
+            .find(|row| row.oid == arg_type)
+            .expect("pg_type has the type of each argument of a function");
+        if declared.typtype == 'p' {
+            return self.translate_expr(arg);
+        }
+        // FIXME(pg-catalog): The cast is an explicit cast, so an argument
+        // whose type has only an explicit cast to the declared type is
+        // accepted. PostgreSQL's can_coerce_type accepts an argument only
+        // when its type is the declared type or has an implicit cast to it
+        // (pg_cast.castcontext 'i'), and fails with 42883 otherwise. An
+        // expression tree that carries PostgreSQL types replaces this.
+        let name = |name: &str| pg_query::protobuf::Node {
+            node: Some(Node::String(pg_query::protobuf::String {
+                sval: name.to_string(),
+            })),
+        };
+        self.translate_expr(&pg_query::protobuf::Node {
+            node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                arg: Some(Box::new(arg.clone())),
+                type_name: Some(pg_query::protobuf::TypeName {
+                    names: vec![name("pg_catalog"), name(declared.typname)],
+                    typemod: -1,
+                    location: -1,
+                    ..Default::default()
+                }),
+                location: -1,
+            }))),
+        })
     }
 
     fn translate_json_to_record(
@@ -3936,10 +4151,16 @@ impl PostgreSQLTranslator {
                         } else {
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                Some(match derived_column_name(val) {
-                                    Some(name) => ast::As::Elided(exact_name(name)),
-                                    None => ast::As::ImplicitColumnName(exact_name("?column?")),
-                                })
+                                match derived_column_name(val) {
+                                    Some(ColumnName::Known(name)) => {
+                                        Some(ast::As::Elided(exact_name(name)))
+                                    }
+                                    // The binding of the query names the column.
+                                    Some(ColumnName::OfStarSubquery) => None,
+                                    None => {
+                                        Some(ast::As::ImplicitColumnName(exact_name("?column?")))
+                                    }
+                                }
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };
@@ -4169,10 +4390,7 @@ impl PostgreSQLTranslator {
                 Some(hint) => error.with_hint(hint),
                 None => error,
             };
-            return Err(match written {
-                Some(name) => self.type_modifier_error(&name, error),
-                None => error,
-            });
+            return Err(error);
         }
         let written = written?;
         if written.sql_name().eq_ignore_ascii_case("int8") {
@@ -4252,7 +4470,11 @@ impl PostgreSQLTranslator {
             )
         })?;
 
-        Ok(ast::Expr::Parameter(ast::Parameter::indexed(index)))
+        let declared = self.parameter_types.get(param_ref.number as usize - 1);
+        Ok(ast::Expr::Parameter(match declared {
+            Some(ty) => ast::Parameter::declared(index, ty.clone()),
+            None => ast::Parameter::indexed(index),
+        }))
     }
 
     /// Translates an IS [NOT] TRUE, FALSE or UNKNOWN test.
@@ -4330,8 +4552,8 @@ impl PostgreSQLTranslator {
     ) -> Result<ast::Expr, ParseError> {
         use pg_query::protobuf::MinMaxOp;
         let func_name = match MinMaxOp::try_from(minmax.op) {
-            Ok(MinMaxOp::IsGreatest) => "MAX",
-            Ok(MinMaxOp::IsLeast) => "MIN",
+            Ok(MinMaxOp::IsGreatest) => crate::functions::GREATEST_FUNCTION,
+            Ok(MinMaxOp::IsLeast) => crate::functions::LEAST_FUNCTION,
             _ => return Err(ParseError::internal_error("MinMaxExpr: unsupported op")),
         };
         let args = minmax
@@ -5135,17 +5357,20 @@ impl PostgreSQLTranslator {
         is_all: bool,
     ) -> Result<ast::Expr, ParseError> {
         let kw = if is_all { "ALL" } else { "ANY" };
-        let op_name = a_expr
-            .name
-            .first()
-            .and_then(|n| match &n.node {
-                Some(pg_query::protobuf::node::Node::String(s)) => Some(s.sval.as_str()),
-                _ => None,
-            })
-            .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing operator name")))?;
+        let names = extract_key_columns(&a_expr.name)?;
+        if names.is_empty() {
+            return Err(ParseError::internal_error(format!(
+                "{kw}: missing operator name"
+            )));
+        }
+        let Some(op_name) = unqualified_name(&names, is_pg_catalog) else {
+            return Err(ParseError::not_supported(
+                "an operator qualified with a schema other than pg_catalog",
+            ));
+        };
 
         // The PG lexer rewrites != to <>.
-        let not = match (op_name, is_all) {
+        let not = match (op_name.as_str(), is_all) {
             ("=", false) => false,
             ("<>", true) => true,
             _ => {
@@ -5421,6 +5646,15 @@ impl PostgreSQLTranslator {
         {
             return Err(star_argument_error(&func_call.funcname));
         }
+        if self
+            .set_returning_function(&func_name, func_call.args.len())?
+            .is_some()
+        {
+            return Err(ParseError::not_supported(format!(
+                "the set-returning function {func_name} in this place"
+            ))
+            .with_hint("Call the function in FROM."));
+        }
         if is_operator_function_of_time(&func_name) {
             return Err(ParseError::not_supported(format!("{func_name}()")));
         }
@@ -5562,21 +5796,6 @@ impl PostgreSQLTranslator {
                 return Ok(description);
             }
         }
-
-        // Rewrite PG-specific function-name spellings to their core-native
-        // equivalents so the core resolver doesn't need to carry aliases
-        // that only matter when a query came through the PG parser. This
-        // keeps core's resolve_function focused on functions Turso itself
-        // implements; PG-name routing lives here in the translator.
-        //
-        // `position(needle IN haystack)` is parsed by libpg_query into a
-        // regular function call with operands already in `(haystack, needle)`
-        // order — the same shape SQLite's `instr` and PostgreSQL's `strpos`
-        // take — so the rewrite is purely a name change.
-        let func_name = match func_name.as_str() {
-            "position" => "strpos".to_string(),
-            _ => func_name,
-        };
 
         // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
         // PG type-cast functions: float8(x) → CAST(x AS REAL), int4(x) → CAST(x AS int4), etc.
@@ -6785,6 +7004,7 @@ impl PostgreSQLTranslator {
             min_value: options.min_value,
             max_value: options.max_value,
             cycle: options.cycle,
+            data_type: Some(options.data_type.ast_type()),
         })
     }
 
@@ -6815,7 +7035,7 @@ impl PostgreSQLTranslator {
             } else {
                 error
             };
-            return Err(self.type_modifier_error(&pg_type, error));
+            return Err(error);
         }
         if !type_name_node.array_bounds.is_empty() {
             return Err(ParseError::not_supported(
@@ -6901,6 +7121,13 @@ impl PostgreSQLTranslator {
         })
     }
 }
+
+/// The name of the table and of the column of the call in FROM that replaces
+/// a set-returning function of a select list. The parser cuts an identifier
+/// of a statement to 63 bytes, so no statement can write this name.
+const SELECT_LIST_FUNCTION: &str =
+    "the set-returning function of the select list, which no statement names";
+const _: () = assert!(SELECT_LIST_FUNCTION.len() > 63);
 
 /// What a call of a function in FROM looks like, before its arguments are translated.
 #[derive(Clone, Copy)]
@@ -7069,7 +7296,6 @@ fn translate_rewritten_function(
     function: &RewrittenFunction,
     range_func: &pg_query::protobuf::RangeFunction,
     args: Vec<Box<ast::Expr>>,
-    alias: Option<ast::As>,
     call: CallShape,
 ) -> Result<ast::SelectTable, ParseError> {
     (function.check_call)(call)?;
@@ -7088,11 +7314,34 @@ fn translate_rewritten_function(
             "a column definition list is only allowed for functions returning \"record\"",
         ));
     }
-    let (mut sources, mut default_names): (Vec<_>, Vec<_>) =
+    let (sources, mut default_names): (Vec<_>, Vec<_>) =
         (function.columns)(args.len()).into_iter().unzip();
     if let ([name], Some(table_alias)) = (default_names.as_mut_slice(), &range_func.alias) {
         name.clone_from(&table_alias.aliasname);
     }
+    lateral_function_call(
+        range_func,
+        function.name,
+        ast::QualifiedName::fullname(exact_name("main"), exact_name(function.engine_name)),
+        args,
+        sources,
+        default_names,
+    )
+}
+
+/// The function `name` in FROM, as a lateral SELECT from the table function
+/// `module`. `sources` are the columns of the table function that hold the
+/// columns of the result, and `default_names` are the names of the result
+/// without a column alias list.
+#[allow(clippy::vec_box)]
+fn lateral_function_call(
+    range_func: &pg_query::protobuf::RangeFunction,
+    name: &str,
+    module: ast::QualifiedName,
+    args: Vec<Box<ast::Expr>>,
+    mut sources: Vec<ast::Expr>,
+    default_names: Vec<String>,
+) -> Result<ast::SelectTable, ParseError> {
     let names = range_function_column_names(range_func, default_names)?;
     if range_func.ordinality {
         sources.push(row_number());
@@ -7104,15 +7353,45 @@ fn translate_rewritten_function(
             ast::ResultColumn::Expr(Box::new(source), Some(ast::As::Elided(exact_name(name))))
         })
         .collect();
+    let alias = range_func
+        .alias
+        .as_ref()
+        .map_or(name, |alias| alias.aliasname.as_str());
     Ok(ast::SelectTable::Select {
-        select: function_select(
-            ast::QualifiedName::fullname(exact_name("main"), exact_name(function.engine_name)),
-            args,
-            columns,
-        ),
-        alias: Some(alias.unwrap_or_else(|| ast::As::Elided(exact_name(function.name)))),
+        select: function_select(module, args, columns),
+        alias: Some(ast::As::Elided(exact_name(alias))),
         lateral: true,
     })
+}
+
+/// The rows of `pg_proc` of the set-returning functions of pg_catalog that
+/// are named `name`.
+fn set_returning_functions(name: &str) -> &'static [&'static turso_pg_catalog::PgProc] {
+    type Rows = std::collections::HashMap<&'static str, Vec<&'static turso_pg_catalog::PgProc>>;
+    static ROWS: std::sync::LazyLock<Rows> = std::sync::LazyLock::new(|| {
+        let mut rows = Rows::new();
+        for row in &turso_pg_catalog::PG_PROC {
+            if row.proretset && row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE {
+                rows.entry(row.proname).or_default().push(row);
+            }
+        }
+        rows
+    });
+    ROWS.get(name).map_or(&[], Vec::as_slice)
+}
+
+/// The names that PostgreSQL gives the columns of the result of `function`:
+/// the names of its OUT parameters, or its own name when it has none.
+fn function_column_names(function: &turso_pg_catalog::PgProc) -> Vec<String> {
+    let (Some(modes), Some(names)) = (function.proargmodes, function.proargnames) else {
+        return vec![function.proname.to_string()];
+    };
+    modes
+        .iter()
+        .zip(names)
+        .filter(|(mode, _)| matches!(mode, 'o' | 'b' | 't'))
+        .map(|(_, name)| name.to_string())
+        .collect()
 }
 
 /// A SELECT of `columns` from a call of the table function `function`.
@@ -7403,8 +7682,58 @@ fn join_keeps_unmatched_right_rows(join: &ast::JoinedSelectTable) -> bool {
     )
 }
 
+/// The integer type of a sequence, which gives the range of its values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SequenceDataType {
+    Smallint,
+    Integer,
+    #[default]
+    Bigint,
+}
+
+impl SequenceDataType {
+    /// The type that the name of an integer type, in the lowercase spelling
+    /// of PostgreSQL, stands for.
+    fn of_name(name: &str) -> Option<Self> {
+        match name {
+            "int2" | "smallint" => Some(Self::Smallint),
+            "int4" | "integer" | "int" => Some(Self::Integer),
+            "int8" | "bigint" => Some(Self::Bigint),
+            _ => None,
+        }
+    }
+
+    /// The name that PostgreSQL gives the type, which is how `AS` writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Smallint => "smallint",
+            Self::Integer => "integer",
+            Self::Bigint => "bigint",
+        }
+    }
+
+    /// The type as the statement that makes the sequence names it.
+    fn ast_type(self) -> ast::Type {
+        ast::Type {
+            name: self.name().to_string(),
+            size: None,
+            array_dimensions: 0,
+        }
+    }
+
+    /// The smallest and the largest value of the type.
+    pub fn range(self) -> (i64, i64) {
+        match self {
+            Self::Smallint => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            Self::Integer => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Self::Bigint => (i64::MIN, i64::MAX),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SequenceOptions {
+    pub data_type: SequenceDataType,
     pub start: Option<i64>,
     pub increment: Option<i64>,
     pub min_value: Option<i64>,
@@ -7417,7 +7746,7 @@ impl SequenceOptions {
     /// option names.
     pub fn new(
         options: &[pg_query::protobuf::Node],
-        data_type: Option<&str>,
+        data_type: Option<SequenceDataType>,
     ) -> Result<Self, ParseError> {
         let mut start = None;
         let mut increment = None;
@@ -7425,7 +7754,6 @@ impl SequenceOptions {
         let mut max_value = None;
         let mut cycle = false;
 
-        let mut as_type = data_type.map(str::to_string);
         let mut seen = std::collections::HashSet::new();
         let mut as_type_name = None;
         let mut cache = None;
@@ -7504,29 +7832,23 @@ impl SequenceOptions {
             }
         }
 
-        // AS smallint/integer narrows the default bound in the sequence's
-        // direction; bigint is the default range.
-        if let Some(type_name) = as_type_name {
-            as_type = Some(sequence_data_type(type_name)?.to_string());
-        }
-        if let Some(as_type) = as_type {
-            let (type_min, type_max, type_name) = match as_type.to_lowercase().as_str() {
-                "int2" | "smallint" => (i16::MIN as i64, i16::MAX as i64, "smallint"),
-                "int4" | "integer" | "int" => (i32::MIN as i64, i32::MAX as i64, "integer"),
-                "int8" | "bigint" => (i64::MIN, i64::MAX, "bigint"),
-                other => {
-                    return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                        format!("CREATE SEQUENCE AS {other} is not supported"),
-                    ))
-                }
-            };
+        // The type of an identity column, or an `AS` type, narrows the default
+        // bound in the sequence's direction, and bounds the values that the
+        // statement gives. Without a type the range is that of bigint.
+        let declared = match (as_type_name, data_type) {
+            (Some(type_name), _) => Some(sequence_data_type(type_name)?),
+            (None, declared) => declared,
+        };
+        let data_type = declared.unwrap_or_default();
+        if declared.is_some() {
+            let (type_min, type_max) = data_type.range();
             for (option, value) in [("MINVALUE", min_value), ("MAXVALUE", max_value)] {
                 if let Some(value) = value.filter(|v| !(type_min..=type_max).contains(v)) {
                     return Err(ParseError::sqlstate(
                         SQLSTATE_INVALID_PARAMETER_VALUE,
                         format!(
-                            "{option} ({value}) is out of range for sequence data type {type_name}"
+                            "{option} ({value}) is out of range for sequence data type {}",
+                            data_type.name()
                         ),
                     ));
                 }
@@ -7559,6 +7881,7 @@ impl SequenceOptions {
         }
 
         Ok(Self {
+            data_type,
             start,
             increment,
             min_value,
@@ -7571,7 +7894,7 @@ impl SequenceOptions {
 /// The integer type that `AS type` of a sequence names.
 fn sequence_data_type(
     type_name: &pg_query::protobuf::TypeName,
-) -> Result<&'static str, ParseError> {
+) -> Result<SequenceDataType, ParseError> {
     let names = extract_key_columns(&type_name.names)?;
     let name = object_name(&type_name.names, is_default_schema, "type")?;
     if names.len() == 2 && !is_pg_catalog(&names[0]) {
@@ -7580,17 +7903,12 @@ fn sequence_data_type(
     if name.chars().any(char::is_uppercase) {
         return Err(type_does_not_exist(&name));
     }
-    let integer_type = match name.as_str() {
-        "int2" | "smallint" => "smallint",
-        "int4" | "integer" | "int" => "integer",
-        "int8" | "bigint" => "bigint",
-        _ => {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
-                "sequence type must be smallint, integer, or bigint".to_string(),
-            ))
-        }
-    };
+    let integer_type = SequenceDataType::of_name(name.as_str()).ok_or_else(|| {
+        ParseError::sqlstate(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            "sequence type must be smallint, integer, or bigint".to_string(),
+        )
+    })?;
     // PostgreSQL refuses a modifier on an integer type as a syntax error.
     // The grammar gives a sequence type no array bounds.
     if !type_name.typmods.is_empty() || !type_name.array_bounds.is_empty() {
@@ -7805,22 +8123,39 @@ pub fn is_catalog_view_name(name: &str) -> bool {
 /// expression they wrap, and a field selection is named after the field. Only
 /// when the wrapped expression has no name is a cast named after its outermost
 /// target type and a CASE `case`, so `1::int::text` is named `text`.
-fn derived_column_name(node: &pg_query::protobuf::Node) -> Option<String> {
-    expression_name(node).or_else(|| cast_or_case_name(node))
+fn derived_column_name(node: &pg_query::protobuf::Node) -> Option<ColumnName> {
+    expression_name(node).or_else(|| cast_or_case_name(node).map(ColumnName::Known))
 }
 
-fn expression_name(node: &pg_query::protobuf::Node) -> Option<String> {
+/// The name that PostgreSQL derives for a result column without an alias.
+enum ColumnName {
+    Known(String),
+    /// The name of the first column of a scalar subquery whose leftmost
+    /// SELECT has a `*` or `t.*` target. PostgreSQL expands the star before
+    /// it names the subquery. The translator does not know the columns of
+    /// the star, so the binding of the query gives the name
+    /// (`Dialect::result_column_name_from_subquery`).
+    OfStarSubquery,
+}
+
+fn expression_name(node: &pg_query::protobuf::Node) -> Option<ColumnName> {
     use pg_query::protobuf::node::Node;
     let name = match &node.node {
-        Some(Node::FuncCall(func_call)) => return last_string(&func_call.funcname),
-        Some(Node::ColumnRef(col_ref)) => return last_string(&col_ref.fields),
+        Some(Node::FuncCall(func_call)) => {
+            return last_string(&func_call.funcname).map(ColumnName::Known)
+        }
+        Some(Node::ColumnRef(col_ref)) => {
+            return last_string(&col_ref.fields).map(ColumnName::Known)
+        }
         Some(Node::TypeCast(type_cast)) => return expression_name(type_cast.arg.as_deref()?),
         Some(Node::CaseExpr(case_expr)) => return expression_name(case_expr.defresult.as_deref()?),
         Some(Node::CollateClause(collate)) => return expression_name(collate.arg.as_deref()?),
         Some(Node::AIndirection(indirection)) => {
             return last_string(&indirection.indirection)
+                .map(ColumnName::Known)
                 .or_else(|| expression_name(indirection.arg.as_deref()?))
         }
+        Some(Node::SubLink(sub_link)) => return sub_link_name(sub_link),
         Some(Node::AArrayExpr(_)) => "array",
         Some(Node::CoalesceExpr(_)) => "coalesce",
         Some(Node::MinMaxExpr(min_max)) => {
@@ -7855,7 +8190,58 @@ fn expression_name(node: &pg_query::protobuf::Node) -> Option<String> {
         }
         _ => return None,
     };
-    Some(name.to_string())
+    Some(ColumnName::Known(name.to_string()))
+}
+
+/// The name of a subquery in an expression, as PostgreSQL's
+/// FigureColnameInternal() gives it: `exists` for EXISTS, `array` for
+/// ARRAY(SELECT ...), and for a scalar subquery the name of the column that
+/// the subquery gives, which is `?column?` when the column has no name. When
+/// a `*` gives the column, only the binding of the query knows its name. A
+/// subquery that compares values, as IN does, has no name.
+fn sub_link_name(sub_link: &pg_query::protobuf::SubLink) -> Option<ColumnName> {
+    use pg_query::protobuf::{node::Node, SubLinkType};
+    match sub_link.sub_link_type() {
+        SubLinkType::ExistsSublink => Some(ColumnName::Known("exists".to_string())),
+        SubLinkType::ArraySublink => Some(ColumnName::Known("array".to_string())),
+        SubLinkType::ExprSublink => {
+            let Some(Node::SelectStmt(select)) = &sub_link.subselect.as_deref()?.node else {
+                return None;
+            };
+            // A set operation names its columns after its leftmost SELECT.
+            let mut leftmost: &pg_query::protobuf::SelectStmt = select;
+            while is_set_operation(leftmost) {
+                leftmost = leftmost.larg.as_deref()?;
+            }
+            // VALUES names its columns column1, column2, and so on.
+            if leftmost.target_list.is_empty() && !leftmost.values_lists.is_empty() {
+                return Some(ColumnName::Known("column1".to_string()));
+            }
+            let Some(Node::ResTarget(target)) = &leftmost.target_list.first()?.node else {
+                return None;
+            };
+            if !target.name.is_empty() {
+                return Some(ColumnName::Known(target.name.clone()));
+            }
+            let value = target.val.as_deref()?;
+            let is_star = match &value.node {
+                Some(Node::AStar(_)) => true,
+                Some(Node::ColumnRef(col_ref)) => col_ref
+                    .fields
+                    .last()
+                    .is_some_and(|f| matches!(f.node, Some(Node::AStar(_)))),
+                _ => false,
+            };
+            if is_star {
+                return Some(ColumnName::OfStarSubquery);
+            }
+            Some(
+                derived_column_name(value)
+                    .unwrap_or_else(|| ColumnName::Known("?column?".to_string())),
+            )
+        }
+        _ => None,
+    }
 }
 
 fn cast_or_case_name(node: &pg_query::protobuf::Node) -> Option<String> {
@@ -10129,10 +10515,11 @@ pub fn unnamed_index_name<E>(
             continue;
         };
         let name = if elem.name.is_empty() {
-            elem.expr
-                .as_deref()
-                .and_then(derived_column_name)
-                .unwrap_or_else(|| "expr".to_string())
+            match elem.expr.as_deref().and_then(derived_column_name) {
+                Some(ColumnName::Known(name)) => name,
+                // PostgreSQL refuses a subquery in an index expression.
+                Some(ColumnName::OfStarSubquery) | None => "expr".to_string(),
+            }
         } else {
             elem.name.clone()
         };
@@ -10420,6 +10807,60 @@ pub fn try_extract_drop_relations(parse_result: &ParseResult) -> Option<PgDropRe
         if_exists: drop.missing_ok,
         cascade,
     })
+}
+
+/// TRUNCATE that names several tables. The frontend runs one TRUNCATE per
+/// table, in the order written.
+#[derive(Debug, Clone)]
+pub struct PgTruncateStmt {
+    /// The parts of each name: the table, or its schema and the table.
+    pub names: Vec<Vec<String>>,
+}
+
+/// Extracts a TRUNCATE of several tables for the frontend to run.
+fn try_extract_truncate(parse_result: &ParseResult) -> Result<Option<PgTruncateStmt>, ParseError> {
+    use pg_query::NodeRef;
+
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::TruncateStmt(truncate), ..)) = nodes.first() else {
+        return Ok(None);
+    };
+    if truncate.relations.len() < 2 {
+        return Ok(None);
+    }
+    check_truncate_options(truncate)?;
+    let mut names = Vec::with_capacity(truncate.relations.len());
+    for node in &truncate.relations {
+        let Some(pg_query::protobuf::node::Node::RangeVar(rv)) = &node.node else {
+            return Err(ParseError::internal_error("TRUNCATE: missing table name"));
+        };
+        if !rv.catalogname.is_empty() {
+            return Err(ParseError::not_supported("a cross-database reference"));
+        }
+        let mut parts = Vec::with_capacity(2);
+        if !rv.schemaname.is_empty() {
+            parts.push(rv.schemaname.clone());
+        }
+        parts.push(rv.relname.clone());
+        names.push(parts);
+    }
+    Ok(Some(PgTruncateStmt { names }))
+}
+
+fn check_truncate_options(truncate: &pg_query::protobuf::TruncateStmt) -> Result<(), ParseError> {
+    if truncate.restart_seqs {
+        return Err(
+            ParseError::not_supported("TRUNCATE ... RESTART IDENTITY").with_hint(
+                "Run TRUNCATE, then run SELECT setval('seq', 1, false) for each sequence the table's columns own (use its start value if that is not 1).",
+            ),
+        );
+    }
+    if truncate.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32 {
+        return Err(ParseError::not_supported("TRUNCATE ... CASCADE").with_hint(
+            "Remove CASCADE, and list the referencing tables in the same TRUNCATE statement.",
+        ));
+    }
+    Ok(())
 }
 
 /// A REFRESH MATERIALIZED VIEW statement. Turso materialized views are live
@@ -11204,6 +11645,7 @@ pub enum FrontendStmt {
     DropRelations(PgDropRelationsStmt),
     CreateFunction(Box<PgCreateFunctionStmt>),
     DropFunction(PgDropFunctionStmt),
+    Truncate(PgTruncateStmt),
     RefreshMatview(PgRefreshMatviewStmt),
     CommentOn(PgCommentOnStmt),
     Grant(PgGrantStmt),
@@ -11255,6 +11697,9 @@ pub fn frontend_stmt(
     if let Some(stmt) = try_extract_drop_relations(parse_result) {
         return Ok(Some(FrontendStmt::DropRelations(stmt)));
     }
+    if let Some(stmt) = try_extract_truncate(parse_result)? {
+        return Ok(Some(FrontendStmt::Truncate(stmt)));
+    }
     if let Some(stmt) = try_extract_refresh_matview(parse_result)? {
         return Ok(Some(FrontendStmt::RefreshMatview(stmt)));
     }
@@ -11292,6 +11737,8 @@ pub struct SqlFunctionDefinition {
     pub parameters: Vec<SqlFunctionParameter>,
     /// The return type as PostgreSQL names it, such as `uuid` or `int4`.
     pub return_type: String,
+    /// The modifiers written after the return type.
+    pub return_type_modifiers: Vec<i64>,
     pub volatility: FunctionVolatility,
     /// The body as written, PostgreSQL's `pg_proc.prosrc`.
     pub source: String,
@@ -11336,6 +11783,9 @@ pub struct SqlFunctionParameter {
     pub name: Option<String>,
     /// The type as PostgreSQL names it, such as `text` or `int4`.
     pub type_name: String,
+    /// The modifiers written after the type. PostgreSQL checks them and then
+    /// ignores them.
+    pub type_modifiers: Vec<i64>,
     /// What the body reads for the parameter: the argument, which is the
     /// variable with the parameter's number in this expression, cast to the
     /// parameter's type.
@@ -11458,6 +11908,7 @@ fn sql_function_definition(
     // PostgreSQL ignores a type modifier of the return type, as it does for
     // a parameter: a function that returns varchar(2) can return a longer
     // text, and one that returns numeric(5,1) does not round its result.
+    let return_type_modifiers = type_name_integer_typmods(return_type)?;
     let return_type = &pg_query::protobuf::TypeName {
         typmods: Vec::new(),
         ..return_type.clone()
@@ -11509,6 +11960,7 @@ fn sql_function_definition(
     Ok(SqlFunctionDefinition {
         parameters,
         return_type: return_type_name,
+        return_type_modifiers,
         volatility,
         source,
         body,
@@ -11528,7 +11980,11 @@ fn sql_function_parameter(
         .arg_type
         .as_ref()
         .ok_or_else(|| ParseError::internal_error("function parameter has no type"))?;
-    let type_name_text = written_type_name(type_name)?;
+    let type_modifiers = type_name_integer_typmods(type_name)?;
+    let type_name_text = written_type_name(&pg_query::protobuf::TypeName {
+        typmods: Vec::new(),
+        ..type_name.clone()
+    })?;
     let argument = pg_query::protobuf::Node {
         node: Some(Node::ParamRef(pg_query::protobuf::ParamRef {
             number,
@@ -11551,6 +12007,7 @@ fn sql_function_parameter(
     Ok(SqlFunctionParameter {
         name: (!parameter.name.is_empty()).then(|| parameter.name.clone()),
         type_name: type_name_text,
+        type_modifiers,
         value,
     })
 }
@@ -12216,6 +12673,48 @@ fn is_set_operation(stmt: &pg_query::protobuf::SelectStmt) -> bool {
     !matches!(stmt.op(), SetOperation::SetopNone | SetOperation::Undefined)
 }
 
+/// Whether `stmt` is a VALUES list and not a SELECT.
+fn is_values(stmt: &pg_query::protobuf::SelectStmt) -> bool {
+    !stmt.values_lists.is_empty() && stmt.target_list.is_empty()
+}
+
+/// Refuses a VALUES list that is an input of a set operation when a column of
+/// it has only string literals, NULLs and parameters.
+// FIXME(pg-catalog): PostgreSQL gives such a column the type text before the
+// set operation reads it (select_common_type). The engine reads the values
+// as untyped inputs of the set operation. An expression tree that carries
+// PostgreSQL types replaces this refusal.
+fn refuse_untyped_values_column(stmt: &pg_query::protobuf::SelectStmt) -> Result<(), ParseError> {
+    use pg_query::protobuf::node::Node;
+    let rows: Vec<&[pg_query::protobuf::Node]> = stmt
+        .values_lists
+        .iter()
+        .filter_map(|row| match &row.node {
+            Some(Node::List(list)) => Some(list.items.as_slice()),
+            _ => None,
+        })
+        .collect();
+    fn is_untyped(value: &pg_query::protobuf::Node) -> bool {
+        match &value.node {
+            Some(Node::ParamRef(_)) => true,
+            Some(Node::CollateClause(collate)) => collate.arg.as_deref().is_some_and(is_untyped),
+            _ => is_untyped_literal(value),
+        }
+    }
+    let columns = rows.first().map_or(0, |row| row.len());
+    let has_untyped_column = (0..columns).any(|column| {
+        rows.iter()
+            .all(|row| row.get(column).is_some_and(is_untyped))
+    });
+    if has_untyped_column {
+        return Err(ParseError::not_supported(
+            "a VALUES list in a set operation with a column of only string literals, NULLs or parameters",
+        )
+        .with_hint("Cast a value of the column to its type, such as 'a'::text."));
+    }
+    Ok(())
+}
+
 fn has_own_select_clauses(stmt: &pg_query::protobuf::SelectStmt) -> bool {
     !stmt.sort_clause.is_empty()
         || stmt.limit_count.is_some()
@@ -12603,6 +13102,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_parameter_has_the_type_that_is_declared_for_it() {
+        let int4 = ast::Type {
+            name: "int4".to_string(),
+            size: None,
+            array_dimensions: 0,
+        };
+        let parsed = crate::parse("SELECT $1, $2, $3").unwrap();
+        let translated = PostgreSQLTranslator::new()
+            .with_parameter_types(vec![int4.clone()])
+            .translate(&parsed)
+            .unwrap();
+        let ast::Stmt::Select(select) = translated else {
+            panic!("a SELECT translates to a SELECT");
+        };
+        let ast::OneSelect::Select { columns, .. } = select.body.select else {
+            panic!("a plain SELECT");
+        };
+        let kinds = columns
+            .iter()
+            .map(|column| match column {
+                ast::ResultColumn::Expr(expr, _) => match expr.as_ref() {
+                    ast::Expr::Parameter(parameter) => parameter.custom_type().cloned(),
+                    other => panic!("not a parameter: {other:?}"),
+                },
+                other => panic!("not an expression: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, vec![Some(int4), None, None]);
+    }
+
+    #[test]
     fn frontend_stmt_names_each_kind_the_frontend_runs() {
         let kind = |sql: &str| {
             let parsed = crate::parse(sql).unwrap();
@@ -12617,6 +13147,7 @@ mod tests {
                 FrontendStmt::DropRelations(_) => "drop relations",
                 FrontendStmt::CreateFunction(_) => "create function",
                 FrontendStmt::DropFunction(_) => "drop function",
+                FrontendStmt::Truncate(_) => "truncate",
                 FrontendStmt::RefreshMatview(_) => "refresh matview",
                 FrontendStmt::CommentOn(_) => "comment on",
                 FrontendStmt::Grant(_) => "grant",
@@ -12643,6 +13174,7 @@ mod tests {
                 "create function",
             ),
             ("DROP FUNCTION IF EXISTS app.f(int)", "drop function"),
+            ("TRUNCATE a, b", "truncate"),
             ("REFRESH MATERIALIZED VIEW mv", "refresh matview"),
             ("COMMENT ON TABLE t IS 'x'", "comment on"),
             ("GRANT SELECT ON t TO alice", "grant"),
@@ -14425,18 +14957,18 @@ mod tests {
                 assert_eq!(columns.len(), 2);
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "MAX");
+                        assert_eq!(name.as_str(), crate::functions::GREATEST_FUNCTION);
                         assert_eq!(args.len(), 3);
                     } else {
-                        panic!("Expected MAX function call");
+                        panic!("Expected the call of GREATEST");
                     }
                 }
                 if let ast::ResultColumn::Expr(expr, _) = &columns[1] {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "MIN");
+                        assert_eq!(name.as_str(), crate::functions::LEAST_FUNCTION);
                         assert_eq!(args.len(), 2);
                     } else {
-                        panic!("Expected MIN function call");
+                        panic!("Expected the call of LEAST");
                     }
                 }
             }

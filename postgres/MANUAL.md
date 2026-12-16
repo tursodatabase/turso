@@ -132,7 +132,8 @@ role may not read.
   columns of the table, written alone, with the table's name, or with the
   schema and table names, role keywords such as `current_user`, and scalar
   functions.
-  It can also use a subquery without `FROM`, such as `(SELECT auth.uid())`.
+  It can also use a subquery without `FROM`, such as
+  `(SELECT current_setting('app.user_id'))`.
 - `check_expression`: Which new rows the policy lets a role write. It can use
   what `using_expression` can.
 
@@ -162,10 +163,11 @@ the table keeps its policies, and dropping the table drops them.
 A policy whose expression is nested too deeply, such as a hundred conditions
 joined with `OR`, is rejected; write it with `IN` instead.
 
-As in PostgreSQL, a function that a policy calls, such as `auth.uid()`,
-runs for each row that the policy checks, and a subquery such as
-`(SELECT auth.uid())` that reads no column of the row runs once per query,
-so writing the call as a subquery is cheaper on large tables.
+As in PostgreSQL, a function that a policy calls, such as
+`current_setting('app.user_id')`, runs for each row that the policy checks,
+and a subquery such as `(SELECT current_setting('app.user_id'))` that reads
+no column of the row runs once per query, so writing the call as a subquery
+is cheaper on large tables.
 
 `pg_policy` lists the policies, with oids that stay the same for as long as
 the policy exists. Its `polqual` and `polwithcheck` columns hold the
@@ -311,11 +313,6 @@ SQLSTATE `0A000`:
   tursopg or PostgreSQL has built in, such as `hex(x)`, `abs(a, b)` or
   `left(a, b)`, in any schema. PostgreSQL creates the function, and a call
   chooses between the two functions by the types of the arguments.
-- A function with the name of a function that tursopg has built in for a
-  schema, and another return type than the built-in one. The built-in
-  `auth.uid()` returns `uuid`, `auth.email()` returns `text` and
-  `auth.jwt()` returns `jsonb`. A function of yours with one of these names
-  and the same return type takes the place of the built-in one.
 - A call of a function in an index expression, in the `WHERE` clause of a
   partial index, in a generated column, or in the `CHECK` or `DEFAULT` of a
   domain.
@@ -352,7 +349,9 @@ SQLSTATE `42809`, as in PostgreSQL, because the function is not an
 aggregate or window function.
 
 The body is checked when the function is created: a function, table or
-column that it names has to exist. The value that the body selects is cast
+column that it names has to exist. This is also so when
+`check_function_bodies` is off, where PostgreSQL does not check the body.
+The value that the body selects is cast
 to the return type, also where PostgreSQL would report that the types do
 not match. A length or scale in the return type or in the type of a
 parameter, as in `varchar(2)` or `numeric(5,1)`, has no effect, as in
@@ -657,6 +656,20 @@ believes it changed what a role may do when it did not. `REVOKE` takes
 privileges away again. A role also has the privileges of the roles it
 inherits from (see `GRANT` of roles), and a role with the owner's privileges
 grants as the owner.
+
+As in PostgreSQL, a statement checks the privileges on the tables it reads
+and writes each time it starts to run, not when it is prepared. So a
+statement that also has another error, such as a column that does not exist,
+reports that error and not the missing privilege, and a role without the
+privileges can `PREPARE` the statement, and `EXECUTE` fails. When a role lacks
+privileges on several tables, the error names the table that the statement
+writes first, then the tables of a query before the tables of the queries
+inside it. PostgreSQL orders the tables of subqueries in `WHERE` and in the
+select list by rules of its planner, so for those the error can name another
+of the tables. An error that PostgreSQL finds before it runs the statement
+and tursopg finds only while it runs it, such as a text value that is not a
+number or a division of constants by zero, comes after the missing privilege
+and not before it.
 
 `GRANT ... ON SCHEMA` gives roles privileges on schemas. The privileges are
 stored in the schema's access control list, which `pg_namespace.nspacl`
