@@ -1799,6 +1799,9 @@ mod tests {
     fn test_zeroize_bytes_overwrites_buffer() {
         let mut buf = [0xABu8; 32];
         zeroize_bytes(&mut buf);
-        assert!(buf.iter().all(|&b| b == 0), "expected buffer to be zeroized");
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "expected buffer to be zeroized"
+        );
     }
 }
