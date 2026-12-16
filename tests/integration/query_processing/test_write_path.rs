@@ -1112,6 +1112,9 @@ fn delete_parent_seeks_child_index_that_starts_with_child_key_columns(limbo: Tem
         .unwrap();
     conn.execute("CREATE INDEX ci ON c(b, c, x)").unwrap();
     assert_that!(limbo_exec_rows(&conn, "EXPLAIN DELETE FROM p")).has_comment_containing("=ci,");
+    conn.execute("DROP INDEX ci").unwrap();
+    conn.execute("CREATE INDEX ci ON c(c, b)").unwrap();
+    assert_that!(limbo_exec_rows(&conn, "EXPLAIN DELETE FROM p")).has_comment_containing("=ci,");
 }
 
 #[turso_macros::test]

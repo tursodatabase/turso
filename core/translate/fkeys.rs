@@ -213,20 +213,21 @@ pub fn open_read_table(program: &mut ProgramBuilder, tbl: &Arc<BTreeTable>, db: 
     tcur
 }
 
-/// Copy `len` registers starting at `src_start` to a fresh block and apply index affinities.
+/// Copy the registers at `src_start` + `key_positions` to a fresh block and apply index affinities.
 /// A key column compared with BLOB affinity gets none, as in SQLite.
 /// Returns the destination start register.
 #[inline]
 fn copy_with_affinity(
     program: &mut ProgramBuilder,
     src_start: usize,
-    len: usize,
+    key_positions: &[usize],
     fk_ref: &ResolvedFkRef,
 ) -> usize {
+    let len = key_positions.len();
     let dst = program.alloc_registers(len);
-    for i in 0..len {
+    for (i, pos) in key_positions.iter().enumerate() {
         program.emit_insn(Insn::Copy {
-            src_reg: src_start + i,
+            src_reg: src_start + pos,
             dst_reg: dst + i,
             extra_amount: 0,
         });
@@ -235,10 +236,10 @@ fn copy_with_affinity(
         program.emit_insn(Insn::Affinity {
             start_reg: dst,
             count,
-            affinities: fk_ref
-                .columns
+            affinities: key_positions
                 .iter()
-                .map(|column| {
+                .map(|&pos| {
+                    let column = &fk_ref.columns[pos];
                     match column.comparison_affinity {
                         Affinity::Blob => Affinity::Blob,
                         _ => fk_ref.child_table.columns()[column.child_pos].affinity(),
@@ -1115,7 +1116,7 @@ fn emit_fk_parent_key_probe(
     Ok(())
 }
 
-/// An index starting with the child key columns that can find the child rows of
+/// An index starting with the child key columns, in any order, that can find the child rows of
 /// a parent key: its key columns must compare as a search of child rows
 /// compares them with a parent key (see
 /// [ForeignKeyColumn::child_search_collation]), otherwise a seek would miss or
@@ -1125,11 +1126,12 @@ fn emit_fk_parent_key_probe(
 /// clause. An index method, such as an FTS index, has no B-tree to seek.
 /// The affinities of its key columns must suit the comparison affinities,
 /// otherwise a seek would miss child rows.
-pub(super) fn child_index_for_fk(
+/// Also returns, for each of these index columns, the position of its column in the child key.
+fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
     fk_ref: &ResolvedFkRef,
-) -> Option<Arc<Index>> {
+) -> Option<(Arc<Index>, Vec<usize>)> {
     let casts_child_values = fk_ref
         .columns
         .iter()
@@ -1142,27 +1144,35 @@ pub(super) fn child_index_for_fk(
     let child_cols = &fk_ref.fk.child_columns;
     resolver.with_schema(database_id, |s| {
         s.get_indices(fk_ref.child_namespace, fk_ref.child_table.name.as_str())
-            .find(|ix| {
+            .filter(|ix| {
                 ix.where_clause.is_none()
                     && ix.index_method.is_none()
                     && ix.columns.len() >= child_cols.len()
-                    && ix
-                        .columns
-                        .iter()
-                        .zip(child_cols.iter())
-                        .zip(fk_ref.columns.iter())
-                        .all(|((ic, cc), column)| {
-                            crate::schema::ident::same(
-                                resolver.schema().ident_rules(),
-                                &ic.name,
-                                cc,
-                            ) && ic.collation == *column.child_search_collation()
-                                && fk_ref.child_table.columns()[column.child_pos]
-                                    .affinity()
-                                    .index_affinity_ok(column.comparison_affinity)
-                        })
             })
-            .cloned()
+            .find_map(|ix| {
+                let key_positions = ix.columns[..child_cols.len()]
+                    .iter()
+                    .map(|ic| {
+                        child_cols
+                            .iter()
+                            .zip(fk_ref.columns.iter())
+                            .position(|(cc, column)| {
+                                crate::schema::ident::same(
+                                    resolver.schema().ident_rules(),
+                                    &ic.name,
+                                    cc,
+                                ) && ic.collation == *column.child_search_collation()
+                                    && fk_ref.child_table.columns()[column.child_pos]
+                                        .affinity()
+                                        .index_affinity_ok(column.comparison_affinity)
+                            })
+                    })
+                    .collect::<Option<Vec<usize>>>()?;
+                // An index such as (b, b) matches b twice and never compares c.
+                (0..child_cols.len())
+                    .all(|pos| key_positions.contains(&pos))
+                    .then(|| (ix.clone(), key_positions))
+            })
     })
 }
 
@@ -2544,9 +2554,9 @@ where
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
     let parent_key_start = parent_key_in_child_form(program, fk_ref, parent_key_start, skip_check);
 
-    if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
+    if let Some((idx, key_positions)) = child_index_for_fk(resolver, database_id, fk_ref) {
         let icur = open_read_index(program, &idx, database_id);
-        let probe = copy_with_affinity(program, parent_key_start, ncols, fk_ref);
+        let probe = copy_with_affinity(program, parent_key_start, &key_positions, fk_ref);
         index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
     } else {
         table_scan_match_any(
