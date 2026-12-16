@@ -1961,7 +1961,13 @@ impl SnapshotRows for PgClassTable {
     const ESTIMATED_COST: f64 = 1000.0;
     const ESTIMATED_ROWS: u32 = 100;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
+        Ok(Self::rows(conn))
+    }
+}
+
+impl PgClassTable {
+    fn rows(conn: &Connection) -> Vec<Vec<Value>> {
         let schema = conn.current_schema();
         crate::classes::class_catalog(&schema)
             .map_or_else(Vec::new, |catalog| catalog.rows(&schema))
@@ -2042,9 +2048,9 @@ impl SnapshotRows for SchemataTable {
     const ESTIMATED_COST: f64 = 10.0;
     const ESTIMATED_ROWS: u32 = 5;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let db_name = db_name_from_path(conn.db_file_path());
-        schema_names(conn)
+        Ok(schema_names(conn)
             .map(|(_, name)| {
                 vec![
                     Value::build_text(db_name.clone()),
@@ -2056,7 +2062,7 @@ impl SnapshotRows for SchemataTable {
                     Value::Null,
                 ]
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -2117,7 +2123,7 @@ fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelat
     let name = column_index::<PgClassTable>("relname");
     let namespace = column_index::<PgClassTable>("relnamespace");
     let kind = column_index::<PgClassTable>("relkind");
-    let mut relations: Vec<_> = PgClassTable::load_rows(conn)
+    let mut relations: Vec<_> = PgClassTable::rows(conn)
         .into_iter()
         .filter_map(|row| {
             let is_view = match row[kind].to_text()? {
@@ -2181,9 +2187,9 @@ impl SnapshotRows for InformationSchemaTablesTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 100;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let catalog = db_name_from_path(conn.db_file_path());
-        information_schema_relations(conn)
+        Ok(information_schema_relations(conn)
             .into_iter()
             .map(|relation| {
                 vec![
@@ -2205,7 +2211,7 @@ impl SnapshotRows for InformationSchemaTablesTable {
                     Value::Null,
                 ]
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -2233,7 +2239,7 @@ impl SnapshotRows for InformationSchemaColumnPrivilegesTable {
     const ESTIMATED_COST: f64 = 1000.0;
     const ESTIMATED_ROWS: u32 = 1000;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         use crate::acl::{Acl, Privileges, PUBLIC_OID};
         /// The privileges that a column can have, with the names the view gives them.
         const COLUMN_PRIVILEGES: [(Privileges, &str); 4] = [
@@ -2298,7 +2304,8 @@ impl SnapshotRows for InformationSchemaColumnPrivilegesTable {
                 }
             }
         }
-        rows.into_iter()
+        Ok(rows
+            .into_iter()
             .map(
                 |(
                     table_schema,
@@ -2325,7 +2332,7 @@ impl SnapshotRows for InformationSchemaColumnPrivilegesTable {
                     ]
                 },
             )
-            .collect()
+            .collect())
     }
 }
 
@@ -2574,7 +2581,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
     const ESTIMATED_COST: f64 = 1000.0;
     const ESTIMATED_ROWS: u32 = 1000;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let attrelid = column_index::<PgAttributeTable>("attrelid");
         let attname = column_index::<PgAttributeTable>("attname");
         let atttypid = column_index::<PgAttributeTable>("atttypid");
@@ -2590,7 +2597,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
 
         let catalog = db_name_from_path(conn.db_file_path());
         let namespaces = namespace_names(conn);
-        let types: HashMap<i64, Vec<Value>> = PgTypeTable::load_rows(conn)
+        let types: HashMap<i64, Vec<Value>> = PgTypeTable::rows(conn)
             .into_iter()
             .map(|row| (integer(&row[type_columns.oid]), row))
             .collect();
@@ -2599,7 +2606,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
             .map(|entry| ((entry.table_oid, entry.column_number), entry.text(conn)))
             .collect();
         let mut attributes: HashMap<i64, Vec<Vec<Value>>> = HashMap::default();
-        for row in PgAttributeTable::load_rows(conn) {
+        for row in PgAttributeTable::load_rows(conn)? {
             if integer(&row[attnum]) > 0 {
                 attributes
                     .entry(integer(&row[attrelid]))
@@ -2698,7 +2705,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
                 ]);
             }
         }
-        rows
+        Ok(rows)
     }
 }
 
@@ -2741,7 +2748,7 @@ impl SnapshotRows for PgAttributeTable {
     const ESTIMATED_COST: f64 = 1000.0;
     const ESTIMATED_ROWS: u32 = 1000;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let schema = conn.current_schema();
         let mut rows = Vec::new();
 
@@ -2873,7 +2880,7 @@ impl SnapshotRows for PgAttributeTable {
                 rows.push(simple_attribute_row(&schema, oid, position, column));
             }
         }
-        rows
+        Ok(rows)
     }
 }
 
@@ -3119,7 +3126,7 @@ impl SnapshotRows for PgRolesTable {
     const ESTIMATED_COST: f64 = 10.0;
     const ESTIMATED_ROWS: u32 = 2;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let mut rows: Vec<_> = postgres_roles(&connection_roles(conn))
             .map(|role| role_row(&role))
             .collect();
@@ -3138,7 +3145,7 @@ impl SnapshotRows for PgRolesTable {
             Value::from_i64(0),
             Value::Null,
         ]);
-        rows
+        Ok(rows)
     }
 }
 
@@ -3183,8 +3190,8 @@ impl SnapshotRows for PgAuthMembersTable {
     const ESTIMATED_COST: f64 = 10.0;
     const ESTIMATED_ROWS: u32 = 2;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        connection_roles(conn)
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
+        Ok(connection_roles(conn)
             .memberships()
             .iter()
             .map(|membership| {
@@ -3200,7 +3207,7 @@ impl SnapshotRows for PgAuthMembersTable {
                     Value::from_i64(membership.set_option as i64),
                 ]
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -3245,7 +3252,7 @@ impl SnapshotRows for PgProcTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 100;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         const INTERNAL_LANGUAGE: i64 = 12;
         let mut rows: Vec<Vec<Value>> = crate::procs::PROCS
             .iter()
@@ -3284,7 +3291,7 @@ impl SnapshotRows for PgProcTable {
             })
             .collect();
         rows.extend(sql_function_rows(conn));
-        rows
+        Ok(rows)
     }
 }
 
@@ -3388,9 +3395,9 @@ impl SnapshotRows for PgDatabaseTable {
     const ESTIMATED_COST: f64 = 10.0;
     const ESTIMATED_ROWS: u32 = 1;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let db_name = db_name_from_path(conn.db_file_path());
-        vec![vec![
+        Ok(vec![vec![
             Value::from_i64(16384),           // oid
             Value::build_text(db_name),       // datname
             Value::from_i64(10),              // datdba (bootstrap superuser OID)
@@ -3407,7 +3414,7 @@ impl SnapshotRows for PgDatabaseTable {
             Value::Null,                      // daticulocale
             Value::Null,                      // daticurules
             Value::Null,                      // datacl
-        ]]
+        ]])
     }
 }
 
@@ -3440,8 +3447,8 @@ impl SnapshotRows for PgAmTable {
     const ESTIMATED_COST: f64 = 10.0;
     const ESTIMATED_ROWS: u32 = 2;
 
-    fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
-        vec![
+    fn load_rows(_conn: &Connection) -> Result<Vec<Vec<Value>>> {
+        Ok(vec![
             vec![
                 Value::from_i64(2),                        // oid
                 Value::build_text("heap"),                 // amname
@@ -3454,7 +3461,7 @@ impl SnapshotRows for PgAmTable {
                 Value::build_text("bthandler"), // amhandler
                 Value::build_text("i"),         // amtype (index)
             ],
-        ]
+        ])
     }
 }
 
@@ -3553,7 +3560,7 @@ impl SnapshotRows for PgTablesTable {
     const ESTIMATED_COST: f64 = 1000.0;
     const ESTIMATED_ROWS: u32 = 100;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let schema = conn.current_schema();
         let mut rows = Vec::new();
         let tables = user_tables_sorted(&schema);
@@ -3572,7 +3579,7 @@ impl SnapshotRows for PgTablesTable {
             ]);
         }
 
-        rows
+        Ok(rows)
     }
 }
 
@@ -3596,10 +3603,10 @@ impl SnapshotRows for PgPoliciesTable {
 
     /// As PostgreSQL's view: `roles` is `{public}` for PUBLIC and the role
     /// names in order otherwise.
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let schema = conn.current_schema();
         let role_catalog = schema_roles(&schema);
-        catalog_policies(conn, &schema)
+        Ok(catalog_policies(conn, &schema)
             .into_iter()
             .map(|policy| {
                 let mut roles: Vec<String> = if policy.policy.roles == [RoleId::PUBLIC] {
@@ -3636,7 +3643,7 @@ impl SnapshotRows for PgPoliciesTable {
                     policy.with_check.map_or(Value::Null, Value::build_text),
                 ]
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -3698,7 +3705,7 @@ impl SnapshotRows for PgIndexesTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 50;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let schema = conn.current_schema();
         let mut rows = Vec::new();
 
@@ -3716,7 +3723,7 @@ impl SnapshotRows for PgIndexesTable {
             ]);
         }
 
-        rows
+        Ok(rows)
     }
 }
 
@@ -3868,7 +3875,13 @@ impl SnapshotRows for PgTypeTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 50;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
+        Ok(Self::rows(conn))
+    }
+}
+
+impl PgTypeTable {
+    fn rows(conn: &Connection) -> Vec<Vec<Value>> {
         let mut rows = Vec::new();
 
         for ty in &BUILT_IN_TYPES {
@@ -4116,7 +4129,13 @@ impl SnapshotRows for PgConstraintTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 50;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
+        Ok(Self::rows(conn))
+    }
+}
+
+impl PgConstraintTable {
+    fn rows(conn: &Connection) -> Vec<Vec<Value>> {
         let schema = conn.current_schema();
         let tbl_oid_map = table_oid_map(&schema);
         let indexes = catalog_indexes(&schema);
@@ -4455,7 +4474,7 @@ impl SnapshotRows for PgSequencesTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 10;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
         let schema = conn.current_schema();
         let namespaces = namespaces_sorted(&schema);
@@ -4477,7 +4496,7 @@ impl SnapshotRows for PgSequencesTable {
                 rows.push(row);
             }
         }
-        rows
+        Ok(rows)
     }
 
     /// The parameters of a sequence come from its row of `pg_sequence`, and its
@@ -4889,10 +4908,10 @@ impl SnapshotRows for PgLanguageTable {
     const ESTIMATED_COST: f64 = 1.0;
     const ESTIMATED_ROWS: u32 = 3;
 
-    fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(_conn: &Connection) -> Result<Vec<Vec<Value>>> {
         // The languages and whether each is trusted, as in pg_language.dat.
         // CREATE FUNCTION makes functions in `sql`.
-        [
+        Ok([
             (12, "internal", false),
             (13, "c", false),
             (SQL_LANGUAGE_OID, "sql", true),
@@ -4911,7 +4930,7 @@ impl SnapshotRows for PgLanguageTable {
                 Value::Null,
             ]
         })
-        .collect()
+        .collect())
     }
 }
 
@@ -4929,11 +4948,11 @@ impl SnapshotRows for PgOperatorTable {
     const ESTIMATED_COST: f64 = 10.0;
     const ESTIMATED_ROWS: u32 = 200;
 
-    fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(_conn: &Connection) -> Result<Vec<Vec<Value>>> {
         // FIXME(pg-catalog): pg_operator has 216 of PostgreSQL 18's 799 rows. The rest need types the frontend does not have yet (interval, time, bytea, json, jsonb, inet, arrays) and operators it does not parse (`^`, `@`, `~~`, `#`).
         // FIXME(pg-catalog): oprcode, oprrest and oprjoin are 0, because pg_proc does not list PostgreSQL's functions under PostgreSQL's oids. The oids of the pg_proc rows replace this.
         const NO_FUNCTION: i64 = 0;
-        crate::operators::OPERATORS
+        Ok(crate::operators::OPERATORS
             .iter()
             .map(|operator| {
                 let kind = if operator.left == 0 { "l" } else { "b" };
@@ -4955,7 +4974,7 @@ impl SnapshotRows for PgOperatorTable {
                     Value::from_i64(NO_FUNCTION),
                 ]
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -4971,8 +4990,8 @@ impl SnapshotRows for PgCastTable {
     const ESTIMATED_COST: f64 = 1.0;
     const ESTIMATED_ROWS: u32 = 50;
 
-    fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
-        crate::casts::cast_rows()
+    fn load_rows(_conn: &Connection) -> Result<Vec<Vec<Value>>> {
+        Ok(crate::casts::cast_rows()
             .enumerate()
             .map(|(index, row)| {
                 vec![
@@ -4984,7 +5003,7 @@ impl SnapshotRows for PgCastTable {
                     Value::build_text(row.method),
                 ]
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -5015,7 +5034,7 @@ impl SnapshotRows for PgSettingsTable {
     const ESTIMATED_COST: f64 = 1.0;
     const ESTIMATED_ROWS: u32 = 1;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         use crate::session::{search_path_setting, DEFAULT_SEARCH_PATH};
 
         let setting = search_path_setting(conn);
@@ -5024,7 +5043,7 @@ impl SnapshotRows for PgSettingsTable {
         } else {
             "default"
         };
-        vec![vec![
+        Ok(vec![vec![
             Value::build_text("search_path"),
             Value::build_text(setting.unwrap_or_else(|| DEFAULT_SEARCH_PATH.to_owned())),
             Value::Null,
@@ -5044,7 +5063,7 @@ impl SnapshotRows for PgSettingsTable {
             Value::Null,
             Value::Null,
             Value::from_i64(0),
-        ]]
+        ]])
     }
 }
 
@@ -5104,16 +5123,16 @@ impl SnapshotRows for PgDependTable {
     const ESTIMATED_COST: f64 = 1000.0;
     const ESTIMATED_ROWS: u32 = 100;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
-        let constraint_rows = PgConstraintTable::load_rows(conn);
+        let constraint_rows = PgConstraintTable::rows(conn);
         let constraints = constraint_rows
             .iter()
             .map(Vec::as_slice)
             .map(ConstraintRow::from_row);
         let index_rows = catalog_indexes(&conn.current_schema());
         let indexes = index_rows.iter().map(IndexRow::of);
-        let relation_rows = PgClassTable::load_rows(conn);
+        let relation_rows = PgClassTable::rows(conn);
         let relations = relation_rows
             .iter()
             .map(Vec::as_slice)
@@ -5251,7 +5270,7 @@ impl SnapshotRows for PgDependTable {
                 }
             }
         }
-        rows
+        Ok(rows)
     }
 }
 
@@ -5464,11 +5483,11 @@ impl SnapshotRows for PgRewriteTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 10;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>> {
         // FIXME(pg-rewrite): PostgreSQL's _RETURN is an enabled INSTEAD
         // SELECT rule with no qualification (<>). The action is SQL here;
         // a PostgreSQL query-tree representation would replace it.
-        view_rules(&conn.current_schema())
+        Ok(view_rules(&conn.current_schema())
             .into_iter()
             .map(|rule| {
                 vec![
@@ -5482,7 +5501,7 @@ impl SnapshotRows for PgRewriteTable {
                     Value::build_text(rule.view.select_stmt.to_string()),
                 ]
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -5680,7 +5699,7 @@ trait SnapshotRows: Debug + Send + Sync + 'static {
     const ESTIMATED_COST: f64;
     const ESTIMATED_ROWS: u32;
 
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>>;
+    fn load_rows(conn: &Connection) -> Result<Vec<Vec<Value>>>;
 
     /// The statements that give values which `rows` cannot hold. The cursor
     /// runs them without blocking, so that a statement may wait for I/O.
@@ -5793,7 +5812,7 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
 
 struct SnapshotCursor {
     conn: Arc<Connection>,
-    load_rows: fn(&Connection) -> Vec<Vec<Value>>,
+    load_rows: fn(&Connection) -> Result<Vec<Vec<Value>>>,
     row_queries: RowQueries,
     table_oid: Option<i64>,
     char_columns: Vec<usize>,
@@ -5854,7 +5873,7 @@ impl VirtualTableCursor for SnapshotCursor {
         }
         if self.next_query == 0 && self.statement.is_none() {
             self.current_row = 0;
-            self.rows = (self.load_rows)(&self.conn);
+            self.rows = (self.load_rows)(&self.conn)?;
             self.queries = (self.row_queries)(&self.conn, &self.rows);
             for row in &mut self.rows {
                 for &column in &self.char_columns {
