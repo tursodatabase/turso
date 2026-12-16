@@ -885,12 +885,12 @@ fn translate_cast_expr(
     let ast::Expr::Cast { expr, type_name } = expr else {
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
+    let env = TypeEnv::new(referenced_tables, resolver);
     let applied = apply_dialect_cast(
-        referenced_tables,
         expr,
         type_name.as_ref(),
         crate::dialect::CastContext::Explicit,
-        resolver,
+        &env,
     )?;
     let operand = match &applied {
         CastDecision::Applied(operand) => operand,
@@ -910,7 +910,7 @@ fn translate_cast_expr(
     )?;
 
     if let (CastDecision::EngineRules, Some(tn)) = (&applied, type_name) {
-        let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
+        let source = type_of(expr, &env);
         let target = custom_type_cast_chain(tn, resolver.schema())?;
         check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
         emit_output_before_cast(program, &source, tn, target_register, resolver)?;
@@ -1115,27 +1115,56 @@ fn subscript_of_type(
     }
 }
 
+/// Whether the CAST of `operand` to `type_name` can fail for some value of
+/// `operand`. It follows the steps of [translate_cast_expr]: only SQLite's
+/// CAST, which applies an affinity, never fails. A cast that the dialect
+/// decides, the OUTPUT of a custom type before the cast, the ENCODE of a
+/// custom type and the check of array elements can each reject a value.
+pub(super) fn cast_can_fail(
+    operand: &ast::Expr,
+    type_name: Option<&ast::Type>,
+    env: &TypeEnv,
+) -> bool {
+    let Some(type_name) = type_name else {
+        return false;
+    };
+    // A cast that the dialect refuses fails the statement, so the answer
+    // cannot change a result. "Can fail" keeps the caller's plan unchanged.
+    let Ok(CastDecision::EngineRules) = apply_dialect_cast(
+        operand,
+        Some(type_name),
+        crate::dialect::CastContext::Explicit,
+        env,
+    ) else {
+        return true;
+    };
+    if type_name.array_dimensions > 0 {
+        return true;
+    }
+    let source_element = match type_of(operand, env) {
+        super::expr_type::ExprType::Array { element, .. } => *element,
+        source => source,
+    };
+    if matches!(source_element, super::expr_type::ExprType::Custom { .. }) {
+        return true;
+    }
+    !matches!(custom_type_cast_chain(type_name, env.schema()), Ok(None))
+}
+
 /// What the dialect decides about the CAST of `operand`. A CAST without a
 /// type name is SQLite's, and goes by the rules of the engine.
-pub(crate) fn apply_dialect_cast(
-    referenced_tables: Option<&TableReferences>,
+fn apply_dialect_cast(
     operand: &ast::Expr,
     type_name: Option<&ast::Type>,
     context: crate::dialect::CastContext,
-    resolver: &Resolver,
+    env: &TypeEnv,
 ) -> Result<CastDecision> {
     let Some(type_name) = type_name else {
         return Ok(CastDecision::EngineRules);
     };
 
     use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
-    let source = || {
-        cast_source_of(
-            operand,
-            &TypeEnv::new(referenced_tables, resolver),
-            resolver.schema(),
-        )
-    };
+    let source = || cast_source_of(operand, env, env.schema());
     let target = cast_target_of(
         type_ref_of_name(
             &crate::util::dequote(&type_name.name),
@@ -1144,15 +1173,12 @@ pub(crate) fn apply_dialect_cast(
                 .into_iter()
                 .map(|param| *param)
                 .collect(),
-            resolver.schema(),
+            env.schema(),
         ),
-        resolver.schema(),
+        env.schema(),
     )?;
 
-    resolver
-        .catalog
-        .dialect
-        .apply_cast(operand, &source, &target, context)
+    env.dialect().apply_cast(operand, &source, &target, context)
 }
 
 /// Emits a CAST of the value in `reg` to the custom type `type_name`, whose

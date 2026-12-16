@@ -454,9 +454,11 @@ pub fn expr_references_outer_query(expr: &ast::Expr, table_references: &TableRef
 /// Return whether evaluating an expression may fail for a particular input.
 ///
 /// This is deliberately conservative. Extension functions can fail, `LIKE`
-/// can call a user-defined function, and JSON or array operators can reject
-/// their input. Callers use this when an optimization would evaluate an
-/// expression for more rows than the original plan.
+/// can call a user-defined function, JSON or array operators can reject
+/// their input, and a CAST can reject its operand, such as `'abc'::int` in
+/// PostgreSQL. Callers use this when an optimization would evaluate an
+/// expression for other rows than the original plan: more rows, or fewer
+/// rows when it stops at the first match.
 ///
 /// An operator can fail when a custom type's function runs it: `date + 1`
 /// rejects text that is not a date. `env` gives the operands' types.
@@ -466,6 +468,9 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
         can_fail |= runs_custom_type_function(expr, env);
         if let ast::Expr::TypedCall { function, .. } = expr {
             can_fail |= !env.dialect().typing().function(*function).leakproof;
+        }
+        if let ast::Expr::Cast { expr, type_name } = expr {
+            can_fail |= super::translator::cast_can_fail(expr, type_name.as_ref(), env);
         }
         if matches!(
             expr,
