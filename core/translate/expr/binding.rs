@@ -379,6 +379,12 @@ pub(super) fn resolve_qualified_on_ref(
         .iter()
         .position(|c| crate::schema::ident::same(table.ident_rules(), &c.name, normalized_id))
     {
+        if table.columns()[col_idx + 1..]
+            .iter()
+            .any(|c| crate::schema::ident::same(table.ident_rules(), &c.name, normalized_id))
+        {
+            crate::bail_parse_error!("ambiguous column name: {}", normalized_id);
+        }
         let col = table.columns().get(col_idx).unwrap();
         return Ok(Some(QualifiedMatch::Column {
             col_idx,
@@ -629,12 +635,23 @@ fn bind_names(
     if let Some(typing) = resolver.statement.filter(|_| {
         binding.planning.is_some() && scope.self_reference.is_none() && !scope.table_argument
     }) {
-        typing.expression(
-            top_level_expr,
-            scope.clause,
-            scope.insert_value,
-            &mut |node| bind_operand(&mut binding, node, scope, resolver, typing),
-        )?;
+        // GROUP BY can copy a whole target. In that case the target
+        // already has a type and is the group key.
+        if matches!(scope.clause, SubqueryOrigin::SelectGroupBy)
+            && matches!(top_level_expr, Expr::Id(_))
+        {
+            bind_node(&mut binding, top_level_expr, scope, resolver)?;
+        }
+        if let Some(index) = binding.group_target {
+            typing.group_target(index)?;
+        } else {
+            typing.expression(
+                top_level_expr,
+                scope.clause,
+                scope.insert_value,
+                &mut |node| bind_operand(&mut binding, node, scope, resolver, typing),
+            )?;
+        }
     }
     if resolver.statement.is_some() && scope.query.is_some_and(|q| q.defer_implementation) {
         return Ok(());
@@ -935,6 +952,8 @@ pub(crate) fn column_dialect_type(
 struct NameBinding<'t, 'p, 'c> {
     tables: Option<&'t mut TableReferences>,
     planning: Option<(&'p mut ProgramBuilder, &'c Arc<crate::Connection>)>,
+    /// The target copied when GROUP BY names a result alias.
+    group_target: Option<usize>,
     /// The last error, as SQLite's pParse->zErrMsg: each sqlite3ErrorMsg
     /// replaces the message before it.
     error: Option<LimboError>,
@@ -967,6 +986,33 @@ fn bind_operand(
 ) -> Result<()> {
     if matches!(node, Expr::FunctionCall { .. }) {
         bind_row_arguments(node, binding.tables.as_deref_mut(), scope, resolver)?;
+    }
+    if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
+        node
+    {
+        if let (Some(ast::Over::Name(name)), Some(query)) =
+            (filter_over.over_clause.as_deref(), scope.query)
+        {
+            let windows = query.windows.borrow();
+            let def = windows.1.iter().rfind(|def| def.name == name.as_str());
+            if let Some((def, bound)) = def.and_then(|d| d.bound.as_ref().map(|b| (d, b))) {
+                filter_over.over_clause = Some(Box::new(ast::Over::Window(ast::Window {
+                    base: None,
+                    partition_by: bound.partition_by.iter().cloned().map(Box::new).collect(),
+                    order_by: bound
+                        .order_by
+                        .iter()
+                        .map(|(e, order, nulls)| ast::SortedColumn {
+                            expr: Box::new(e.clone()),
+                            order: Some(*order),
+                            nulls: *nulls,
+                        })
+                        .collect(),
+                    frame_clause: def.user_frame_clause.clone(),
+                })));
+            }
+        }
+        return Ok(());
     }
     if matches!(
         node,
@@ -1626,7 +1672,7 @@ fn bind_node(
             )?;
         }
         Expr::Id(_) => {
-            return bind_id(expr, referenced_tables, planning, excluded, scope, resolver);
+            return bind_id(expr, binding, scope, resolver);
         }
         Expr::Qualified(..) => {
             return bind_qualified(expr, referenced_tables, excluded, scope, resolver);
@@ -1668,12 +1714,16 @@ fn check_declared_parameter_type(
 #[inline(never)]
 fn bind_id(
     expr: &mut Expr,
-    referenced_tables: &mut Option<&mut TableReferences>,
-    planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
-    excluded: &[TableInternalId],
+    binding: &mut NameBinding<'_, '_, '_>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
 ) -> Result<WalkControl> {
+    let excluded = scope.hidden_tables;
+    let NameBinding {
+        tables: referenced_tables,
+        planning,
+        ..
+    } = binding;
     let Expr::Id(id) = expr else {
         unreachable!("bind_node calls bind_id for this kind of expression");
     };
@@ -1734,7 +1784,7 @@ fn bind_id(
 
     // Like SQLite, this query's own aliases come after its columns, unless
     // the clause names aliases first, and before the enclosing queries.
-    if let Some(result_column) = alias {
+    if let Some((index, result_column)) = alias {
         if matches!(scope.clause, SubqueryOrigin::SelectGroupBy)
             && resolver
                 .catalog
@@ -1748,7 +1798,9 @@ fn bind_id(
                 "GROUP BY",
                 scope.aliases,
                 referenced_tables,
+                resolver,
             )?;
+            binding.group_target = Some(index);
         }
         // Like SQLite's lookupName. It reports both errors,
         // and the last one wins.
@@ -3283,7 +3335,7 @@ fn resolve_unqualified_outer_name<'s>(
             return Ok(Some((column, None)));
         }
         if let Some(clause) = enclosing_clause {
-            if let Some(result_column) = find_result_column_by_alias(
+            if let Some((_, result_column)) = find_result_column_by_alias(
                 table_references.ident_rules(),
                 clause.aliases,
                 column_name,
@@ -3362,13 +3414,16 @@ fn find_result_column_by_alias<'a>(
     rules: &dyn crate::schema::ident::IdentRules,
     result_columns: &'a [ResultSetColumn],
     name: &str,
-) -> Option<&'a ResultSetColumn> {
-    result_columns.iter().find(|result_column| {
-        result_column
-            .alias
-            .as_ref()
-            .is_some_and(|alias| crate::schema::ident::same(rules, alias, name))
-    })
+) -> Option<(usize, &'a ResultSetColumn)> {
+    result_columns
+        .iter()
+        .enumerate()
+        .find(|(_, result_column)| {
+            result_column
+                .alias
+                .as_ref()
+                .is_some_and(|alias| crate::schema::ident::same(rules, alias, name))
+        })
 }
 
 /// Find one column by its unqualified name.

@@ -1028,14 +1028,39 @@ fn bind_clauses_and_plan(
         {
             crate::bail_parse_error!("HAVING clause on a non-aggregate query");
         }
+        if resolver.statement.is_some() {
+            for term in &order_by {
+                if let ast::Expr::Literal(ast::Literal::Numeric(n)) = term.expr.as_ref() {
+                    if n.parse::<usize>()
+                        .is_ok_and(|n| n == 0 || n > plan.result_columns.len())
+                    {
+                        crate::bail_parse_error!(
+                            "1st ORDER BY term out of range - should be between 1 and {}",
+                            plan.result_columns.len()
+                        );
+                    }
+                }
+            }
+        }
         if let Some(group_by) = &mut group_by {
             for expr in group_by.exprs.iter_mut() {
+                if let Some(typing) = resolver.statement {
+                    typing.check_order(expr)?;
+                }
+                let position = if let ast::Expr::Literal(ast::Literal::Numeric(n)) = expr.as_ref() {
+                    n.parse::<usize>().ok()
+                } else {
+                    None
+                };
                 let is_copy = replace_column_number_with_copy_of_column_expr(
                     expr,
                     &plan.result_columns,
                     "GROUP BY",
                 )?;
                 if is_copy {
+                    if let (Some(typing), Some(n)) = (resolver.statement, position) {
+                        typing.group_target(n - 1)?;
+                    }
                     // The copy of a column is bound, so the binder does not
                     // see a subquery in it that reads an aggregate of this query.
                     let mut reads_aggregate = false;
@@ -2251,10 +2276,31 @@ fn bind_sort_term(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    if replace_column_number_with_copy_of_column_expr(expr, &plan.result_columns, clause)? {
+    if let Some(typing) = resolver.statement {
+        let operand: &ast::Expr = expr;
+        typing.check_order(operand)?;
+        let target = if let Some(name) = bare_name(operand) {
+            check_sort_name_is_one_output_column(operand, clause, plan, resolver)?;
+            plan.result_columns
+                .iter()
+                .position(|c| c.alias.as_deref() == Some(name.as_str()))
+        } else if let ast::Expr::Literal(ast::Literal::Numeric(n)) = operand {
+            Some(result_column_index(
+                n.parse().unwrap(),
+                plan.result_columns.len(),
+                clause,
+            )?)
+        } else {
+            None
+        };
+        if let Some(index) = target {
+            typing.order_target(index)?;
+            *expr = plan.result_columns[index].expr.clone();
+            return Ok(());
+        }
+    } else if replace_column_number_with_copy_of_column_expr(expr, &plan.result_columns, clause)? {
         return Ok(());
     }
-    check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
     let is_name = sort_term_is_name(expr, resolver);
     let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &plan.result_columns);
     let scope = BindScope {
@@ -2525,7 +2571,13 @@ fn check_sort_name_is_one_output_column(
         return Ok(());
     };
     let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
-    check_output_column(&name, clause, &plan.result_columns, &plan.table_references)
+    check_output_column(
+        &name,
+        clause,
+        &plan.result_columns,
+        &plan.table_references,
+        resolver,
+    )
 }
 
 pub(super) fn check_output_column(
@@ -2533,12 +2585,17 @@ pub(super) fn check_output_column(
     clause: &str,
     columns: &[ResultSetColumn],
     tables: &TableReferences,
+    resolver: &Resolver,
 ) -> Result<()> {
     let mut columns_with_name = columns
         .iter()
-        .filter(|column| column.name(tables) == Some(name));
-    if let Some(first) = columns_with_name.next() {
-        if columns_with_name.any(|other| !exprs_are_equivalent(&first.expr, &other.expr)) {
+        .enumerate()
+        .filter(|(_, column)| column.name(tables) == Some(name));
+    if let Some((i, first)) = columns_with_name.next() {
+        if columns_with_name.any(|(j, other)| match resolver.statement {
+            Some(typing) => !typing.same_target(i, j),
+            None => !exprs_are_equivalent(&first.expr, &other.expr),
+        }) {
             crate::bail_parse_error!("{clause} \"{name}\" is ambiguous");
         }
     }
@@ -2673,7 +2730,12 @@ fn resolve_compound_order_by_expr(
         _ => {}
     }
 
-    for plan in all_plans {
+    let plans = if resolver.statement.is_some() {
+        &all_plans[..1]
+    } else {
+        all_plans
+    };
+    for plan in plans {
         if let ast::Expr::Id(name) = expr {
             let rules = resolver.schema().ident_rules();
             for (index, result_column) in plan.result_columns.iter().enumerate() {
@@ -2692,6 +2754,9 @@ fn resolve_compound_order_by_expr(
             }
         }
 
+        if let Some(typing) = resolver.statement {
+            typing.invalid_compound_order(expr)?;
+        }
         // A result column holds a planned subquery, which a new copy of the
         // subquery never equals.
         if expr_contains_subquery(expr) {
@@ -2736,8 +2801,15 @@ fn resolve_compound_order_by(
         .iter()
         .enumerate()
         .map(|(index, term)| {
+            let operand = term.expr.as_ref();
+            if let Some(typing) = resolver.statement {
+                typing.check_order(operand)?;
+            }
             let (column, collation) =
-                resolve_compound_order_by_expr(&term.expr, plans, root, resolver, index + 1)?;
+                resolve_compound_order_by_expr(operand, plans, root, resolver, index + 1)?;
+            if let Some(typing) = resolver.statement {
+                typing.order_target(column)?;
+            }
             Ok((
                 column,
                 term.order.unwrap_or(ast::SortOrder::Asc),
