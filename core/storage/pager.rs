@@ -19,9 +19,7 @@ use crate::storage::{
     },
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
-use crate::sync::atomic::{
-    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
-};
+use crate::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
 use crate::types::IOResultOr;
@@ -1482,16 +1480,6 @@ pub enum AutoVacuumMode {
     Incremental,
 }
 
-impl From<AutoVacuumMode> for u8 {
-    fn from(mode: AutoVacuumMode) -> u8 {
-        match mode {
-            AutoVacuumMode::None => 0,
-            AutoVacuumMode::Full => 1,
-            AutoVacuumMode::Incremental => 2,
-        }
-    }
-}
-
 impl From<u8> for AutoVacuumMode {
     fn from(value: u8) -> AutoVacuumMode {
         match value {
@@ -1499,6 +1487,19 @@ impl From<u8> for AutoVacuumMode {
             1 => AutoVacuumMode::Full,
             2 => AutoVacuumMode::Incremental,
             _ => unreachable!("Invalid AutoVacuumMode value: {}", value),
+        }
+    }
+}
+
+impl AutoVacuumMode {
+    /// The mode that page 1 records, read the same way as SQLite's `lockBtree`.
+    pub(crate) fn from_header(header: &DatabaseHeader) -> Self {
+        if header.vacuum_mode_largest_root_page.get() == 0 {
+            AutoVacuumMode::None
+        } else if header.incremental_vacuum_enabled.get() == 0 {
+            AutoVacuumMode::Full
+        } else {
+            AutoVacuumMode::Incremental
         }
     }
 }
@@ -1823,7 +1824,6 @@ pub struct Pager {
     commit_info: RwLock<CommitInfo>,
     checkpoint_state: RwLock<CheckpointState>,
     syncing: Arc<AtomicBool>,
-    auto_vacuum_mode: AtomicU8,
     /// The state of the current allocate page operation.
     allocate_page_state: RwLock<AllocatePageState>,
     /// The state of the current allocate page1 operation.
@@ -2088,7 +2088,6 @@ impl Pager {
             syncing: Arc::new(AtomicBool::new(false)),
             checkpoint_state: RwLock::new(CheckpointState::default()),
             buffer_pool,
-            auto_vacuum_mode: AtomicU8::new(AutoVacuumMode::None.into()),
             allocate_page1_state,
             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
@@ -2762,15 +2761,7 @@ impl Pager {
         self.wal = Some(wal);
     }
 
-    pub(crate) fn get_auto_vacuum_mode(&self) -> AutoVacuumMode {
-        self.auto_vacuum_mode.load(Ordering::SeqCst).into()
-    }
-
-    pub(crate) fn set_auto_vacuum_mode(&self, mode: AutoVacuumMode) {
-        self.auto_vacuum_mode.store(mode.into(), Ordering::SeqCst);
-    }
-
-    /// Persist the auto-vacuum mode to page 1 and keep the pager cache in sync.
+    /// Persist the auto-vacuum mode to page 1.
     pub(crate) fn persist_auto_vacuum_mode(&self, mode: AutoVacuumMode) -> Result<()> {
         let (largest_root_page, incremental_vacuum_enabled) = auto_vacuum_header_fields(mode);
 
@@ -2793,8 +2784,6 @@ impl Pager {
             // with_header_mut marks page 1 dirty as a side effect, but no transaction is active.
             self.dirty_pages.write().clear();
         }
-
-        self.set_auto_vacuum_mode(mode);
         Ok(())
     }
 
@@ -3006,8 +2995,9 @@ impl Pager {
         //  If autovacuum is enabled, we need to allocate a new page number that is greater than the largest root page number
         #[cfg(feature = "autovacuum")]
         {
-            let auto_vacuum_mode =
-                AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst));
+            // Another connection can set the mode of an empty database after
+            // this one opened it, so read it from page 1, not from a copy.
+            let auto_vacuum_mode = return_if_io!(self.with_header(AutoVacuumMode::from_header));
             match auto_vacuum_mode {
                 AutoVacuumMode::None => {
                     let page =
@@ -6223,10 +6213,8 @@ impl Pager {
                     #[cfg(feature = "autovacuum")]
                     let mut ptrmap_page_id = None;
                     #[cfg(feature = "autovacuum")]
-                    if matches!(
-                        AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst)),
-                        AutoVacuumMode::Full
-                    ) && is_ptrmap_page(new_db_size, header.page_size.get() as usize)
+                    if AutoVacuumMode::from_header(header) == AutoVacuumMode::Full
+                        && is_ptrmap_page(new_db_size, header.page_size.get() as usize)
                     {
                         ptrmap_page_id = Some(new_db_size);
                         new_db_size += 1;
@@ -7201,11 +7189,12 @@ mod ptrmap_tests {
             .persist_auto_vacuum_mode(AutoVacuumMode::Incremental)
             .unwrap();
 
-        let IOResult::Done((largest_root_page, incremental_vacuum_enabled)) = pager
+        let IOResult::Done((largest_root_page, incremental_vacuum_enabled, mode)) = pager
             .with_header(|header| {
                 (
                     header.vacuum_mode_largest_root_page.get(),
                     header.incremental_vacuum_enabled.get(),
+                    AutoVacuumMode::from_header(header),
                 )
             })
             .unwrap()
@@ -7215,7 +7204,7 @@ mod ptrmap_tests {
 
         assert_eq!(largest_root_page, 1);
         assert_eq!(incremental_vacuum_enabled, 1);
-        assert_eq!(pager.get_auto_vacuum_mode(), AutoVacuumMode::Incremental);
+        assert_eq!(mode, AutoVacuumMode::Incremental);
         assert!(
             pager.dirty_pages.read().is_empty(),
             "fresh-db auto-vacuum setup must not leave dirty pages behind"
