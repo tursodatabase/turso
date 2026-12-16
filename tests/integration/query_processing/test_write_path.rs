@@ -2498,20 +2498,18 @@ fn delete_without_where_clears_table_and_index_btrees() {
     let clears = instructions
         .iter()
         .filter_map(|instruction| match instruction {
-            Insn::ClearBtree { count, .. } => Some(count),
+            Insn::ClearBtree { count, .. } => Some(*count),
             _ => None,
         })
         .collect::<Vec<_>>();
 
-    assert!(
-        matches!(
-            clears.as_slice(),
-            [
-                ClearBtreeCount::RowsWritten,
-                ClearBtreeCount::RowsWritten,
-                ClearBtreeCount::ChangesAndRowsWritten { table },
-            ] if table.name.as_str().eq_ignore_ascii_case("items")
-        ),
+    assert_eq!(
+        clears,
+        vec![
+            ClearBtreeCount::RowsWritten,
+            ClearBtreeCount::RowsWritten,
+            ClearBtreeCount::ChangesAndRowsWritten,
+        ],
         "both indexes and then the table must be cleared, and only the table counts changes"
     );
     assert!(
