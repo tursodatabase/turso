@@ -3,7 +3,7 @@
 Enable the experimental `live-queries` Cargo feature on `turso_core`. Call
 `watch()` on a prepared SELECT after binding its parameters. A watch takes
 ownership of the statement. It uses the existing incremental view compiler
-and keeps any group state in a private in-memory database.
+and keeps group and join state in a private in-memory database.
 
 ```rust
 // reader and writer are idle connections to the same Database in WAL mode.
@@ -40,27 +40,50 @@ work limit. `recv_timeout(duration)` can block the caller while waiting for a
 change. Both run the incremental program on the calling thread. Drop the handle
 to release the registration, its queue and the private database.
 
+## Watch an inner join
+
+```rust
+let mut tasks = reader.prepare(
+    "SELECT t.id, p.name FROM tasks t JOIN projects p ON p.id = t.project_id"
+)?.watch()?;
+let initial = tasks.take_initial().unwrap();
+```
+
+If a task has no matching project, inserting the project adds the task to
+the result. A transaction that creates both rows adds the match once. An
+update to a project can change many result rows in a single patch.
+
+The watch registers both inputs under one writer reservation and reads them
+from the same snapshot. It maintains a private table of rows for each side of
+the join. For every queued commit the reader updates both sides together,
+then uses DBSP to compute the patch. This keeps later commits out of the
+result even when the reader is behind. A self-join subscribes to the source
+once and feeds its changes to both sides.
+
 ## Scope and cost
 
 - Use an idle, full-access SQLite connection. All writers must share one
   `Database` in single-process WAL mode. Each watch has its own state.
-- Start with an unordered SELECT from one ordinary rowid table in `main`.
-  The incremental compiler supports filters, projections, DISTINCT and
-  grouped aggregates. Joins, scalar aggregates, ORDER BY and LIMIT are
-  outside this first version.
+- Use an unordered SELECT from an ordinary rowid table in `main`, optionally
+  with one inner join to another such table or to itself. Filters, projections,
+  DISTINCT and grouped aggregates are supported. Outer joins, more than two
+  inputs, scalar aggregates, ORDER BY and LIMIT are outside this version.
 - The watch compiles the query and builds private state before it reserves
   the WAL writer. It then pins the snapshot, checks that the schema still
   matches, registers and releases the writer before scanning. If another
   writer holds the reservation, startup can return `LimboError::Busy`.
-- A filter or projection runs the original SELECT for its snapshot. Grouped
-  queries scan the source in batches of 1,024 rows to seed the accumulators.
-  The initial result and group state can grow with the data.
+- A single-table filter or projection runs the original SELECT for its snapshot.
+  Grouped queries and joins scan each source in batches of 1,024 rows.
+  Join state can grow with both inputs even if the result is small. A change
+  to one side can scan the opposite side. Measure startup, memory and the
+  cost of updates to frequently matched rows for your workload.
 - Writers capture input rows for watched tables. The reader evaluates filters,
   so even rows outside the result can use queue space. Each transaction can
   stage up to 128 input batches and 4 MiB of serialized rows per watched table.
   Each reader can queue up to 32 commits and 4 MiB of input. These limits
   exclude allocation overhead. A batch shared by several tables counts
-  against each table's budget.
+  against each table's budget. A commit touching both sides of a join uses
+  one queue slot. The byte limit counts the inputs for both sides.
 
 ## Recover from a gap
 
@@ -88,4 +111,6 @@ cargo bench -p turso_benches --features live-queries --bench live_queries
 The benchmark uses an in-memory WAL database with four groups. Each timed
 update changes one row. It measures startup separately and compares the cost
 of a write alone, a write followed by a fresh SELECT and a write followed by
-consuming the next patch.
+consuming the next patch. The join cases group the same data by name using a
+four-row lookup table. The rename case updates a lookup row that matches
+one quarter of the source rows.

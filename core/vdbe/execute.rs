@@ -1406,7 +1406,7 @@ pub fn op_open_read(
                 .get(view_name)
                 .map(|tx| tx.table_delta(table));
             #[cfg(feature = "live-queries")]
-            let delta = delta.or_else(|| connection.live.input.lock().take());
+            let delta = delta.or_else(|| connection.live.delta(table.root_page));
             let delta_cursor = match delta {
                 Some(input) => crate::incremental::vdbe_maintenance::DeltaCursor::new(
                     input,

@@ -341,7 +341,7 @@ impl MaintenanceCompiler<'_> {
                 materialize_node_output(program, view_name, upstream_id, upstream, input)
             };
             let output = match &dag.nodes[node_id] {
-                dag::OpNode::Scan { .. } => scan_node_output(dag, node_id, node.output(), schema)?,
+                dag::OpNode::Scan { .. } => scan_node_output(dag, node, schema)?,
                 dag::OpNode::Filter {
                     input: upstream,
                     predicate,
@@ -515,13 +515,20 @@ fn operator_table_and_index(
 }
 
 #[cfg(feature = "live-queries")]
+pub(crate) struct LivePlan {
+    pub(crate) tables: Vec<Arc<BTreeTable>>,
+    pub(crate) code: Program,
+    pub(crate) stateful: bool,
+}
+
+#[cfg(feature = "live-queries")]
 /// Bind source columns against main. Compile the resulting DAG against the
 /// private operator store. Only delta cursors may read from a source.
 pub(crate) fn compile_live(
     source: &Arc<Connection>,
     worker: &Arc<Connection>,
     select: &ast::Select,
-) -> Result<(Arc<BTreeTable>, Program, bool)> {
+) -> Result<LivePlan> {
     let view_name = "live";
     let plan = {
         let schema = source.schema.read().clone();
@@ -535,23 +542,35 @@ pub(crate) fn compile_live(
         let resolver = compiler.resolver(&qualifiers, &syms);
         // Avoid reserved names. The schema loader associates those tables and
         // their primary key indexes with a persistent view.
-        plan::plan_bound_view(view_name, select, &resolver, source, "private")?
+        plan::plan_bound_view(
+            view_name,
+            select,
+            &resolver,
+            source,
+            plan::ViewStorage::Live,
+        )?
     };
-    let mut base = None;
+    let mut tables = Vec::new();
+    let mut joined = false;
     for node in &plan.dag().nodes {
         match node {
-            dag::OpNode::Scan { table, .. } if base.is_none() => base = Some(table.clone()),
+            dag::OpNode::Scan { table, .. } if tables.len() < 2 => tables.push(table.clone()),
+            dag::OpNode::Join { kind: dag::JoinKind::Inner, .. } if !joined => joined = true,
             dag::OpNode::Filter { .. }
             | dag::OpNode::Project { .. }
             | dag::OpNode::Aggregate { scalar: false, .. } => (),
             _ => {
                 return Err(LimboError::NotSupported(
-                    "live: only one base table, filters, projections and grouped aggregates".into(),
+                    "live: expected at most one inner join, filters, projections and grouped aggregates".into(),
                 ))
             }
         }
     }
-    let base = base.ok_or_else(|| LimboError::NotSupported("live: missing source".into()))?;
+    if tables.len() != 1 + usize::from(joined) {
+        return Err(LimboError::NotSupported(
+            "live: unexpected source count".into(),
+        ));
+    }
     // Skip the storage-version marker. This store lives exactly as long as the watch.
     let mut stateful = false;
     for def in plan.operator_states().hidden_tables() {
@@ -566,5 +585,9 @@ pub(crate) fn compile_live(
     };
     let program =
         compiler.compile_plan(&plan, MaintenanceInput::TransactionDelta, Destination::Live)?;
-    Ok((base, program, stateful))
+    Ok(LivePlan {
+        tables,
+        code: program,
+        stateful,
+    })
 }

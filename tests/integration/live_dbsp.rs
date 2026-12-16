@@ -114,6 +114,8 @@ fn apply(bag: &mut Bag, patch: Vec<LiveRow>) {
 fn differential() -> Result<()> {
     let (w, r) = fixture()?;
     w.execute("INSERT INTO t VALUES(1,7,0,2,'a'),(2,7,1,3,'b'),(3,7,0,2,'a'),(4,8,0,NULL,'a')")?;
+    w.execute("CREATE TABLE projects(id INTEGER PRIMARY KEY, label TEXT)")?;
+    w.execute("INSERT INTO projects VALUES(7,'red'), (8,'blue')")?;
     let schema = "SELECT type,name,rootpage,sql FROM sqlite_schema ORDER BY name";
     let original = r.prepare(schema)?.run_collect_rows()?;
     let mut qs = Vec::new();
@@ -136,6 +138,9 @@ fn differential() -> Result<()> {
             7,
         ),
         ("SELECT DISTINCT title FROM t WHERE project=?1", 7),
+        ("SELECT t.title,p.label FROM t JOIN projects p ON t.project=p.id WHERE t.points>?1", 2),
+        ("SELECT p.label,count(*),sum(t.points) FROM projects p JOIN t ON p.id=t.project WHERE t.done=?1 GROUP BY p.label", 0),
+        ("SELECT DISTINCT t.title FROM t JOIN projects p ON p.id=t.project WHERE p.id>=?1", 7),
     ];
     for (sql, b) in queries {
         let bind = || -> Result<_> {
@@ -179,6 +184,13 @@ fn differential() -> Result<()> {
                     ),
                 };
                 w.execute(sql)?;
+            }
+            match tick % 7 {
+                0 => w.execute("DELETE FROM projects WHERE id=8")?,
+                1 => w.execute("UPDATE projects SET label='red' WHERE id=8")?,
+                2 => w.execute("INSERT OR REPLACE INTO projects VALUES(8,'blue')")?,
+                3 => w.execute("DELETE FROM projects WHERE id=8")?,
+                _ => (),
             }
             for (_, live, _, _) in &mut qs {
                 assert!(live.try_next()?.is_none());
@@ -260,7 +272,8 @@ fn invalidation_and_unsupported_queries() -> Result<()> {
     for sql in [
         "SELECT * FROM t ORDER BY points LIMIT 5",
         "SELECT random() FROM t",
-        "SELECT t.id FROM t JOIN t x ON t.id=x.id",
+        "SELECT t.id FROM t JOIN t x ON t.id=x.id JOIN t y ON y.id=x.id",
+        "SELECT t.id FROM t LEFT JOIN t x ON t.id=x.id",
         "DELETE FROM t",
     ] {
         assert!(r.prepare(sql)?.watch().is_err(), "{sql}");
@@ -804,5 +817,225 @@ fn deferred_constraint_keeps_failed_commit_private() -> Result<()> {
     assert_eq!(patch.len(), 1);
     assert_eq!(patch[0].values[0].as_int(), Some(8));
     assert!(live.try_next()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn join_keeps_each_commits_snapshot_when_the_reader_lags() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT)")?;
+    w.execute("INSERT INTO t(id,project) VALUES(1,7)")?;
+    let mut live = r
+        .prepare("SELECT t.id,p.name FROM t JOIN projects AS p ON p.id=t.project")?
+        .watch()?;
+    assert!(live.take_initial().unwrap().is_empty());
+    assert_eq!(r.db.live_query_count(), 1);
+
+    // All the writes finish before the reader polls. Looking at the current
+    // source btrees would miss both the original match and the rename.
+    w.execute("INSERT INTO projects VALUES(7,'old')")?;
+    w.execute("BEGIN")?;
+    w.execute("UPDATE t SET project=8")?;
+    w.execute("UPDATE projects SET id=8,name='new'")?;
+    assert!(!w.get_auto_commit());
+    w.execute("COMMIT")?;
+    w.execute("DELETE FROM t")?;
+    let first = live.try_next()?.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].weight, 1);
+    assert_eq!(first[0].values[1], Value::from_text("old"));
+    let rename = live.try_next()?.unwrap();
+    assert_eq!(rename.len(), 2);
+    assert!(rename
+        .iter()
+        .any(|x| x.values == first[0].values && x.weight == -1));
+    let added = rename.iter().find(|x| x.weight == 1).unwrap();
+    assert_eq!(added.values[1], Value::from_text("new"));
+    let last = live.try_next()?.unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].weight, -1);
+    assert_eq!(last[0].values, added.values);
+    assert!(live.try_next()?.is_none());
+    drop(live);
+    assert_eq!(r.db.live_query_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn join_both_tables_in_one_commit() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE projects(id INTEGER PRIMARY KEY, name TEXT)")?;
+    w.execute("INSERT INTO projects VALUES(7,'red'),(8,'blue')")?;
+    w.execute("INSERT INTO t(id,project,points) VALUES(1,7,2),(2,7,4)")?;
+    let mut stmt = r.prepare("SELECT p.name, count(*), sum(t.points) FROM projects p INNER JOIN t ON p.id=t.project WHERE t.points>?1 GROUP BY p.name")?;
+    stmt.bind_at(NonZeroUsize::MIN, Value::from_i64(1))?;
+    let mut live = stmt.watch()?;
+    let first = live.take_initial().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].values[2].as_int(), Some(6));
+    w.execute("BEGIN")?;
+    w.execute("UPDATE projects SET name='green' WHERE id=8")?;
+    w.execute("SAVEPOINT s")?;
+    w.execute("DELETE FROM t")?;
+    w.execute("DELETE FROM projects")?;
+    w.execute("ROLLBACK TO s")?;
+    w.execute("UPDATE t SET project=8,points=points-1")?;
+    assert!(live.try_next()?.is_none());
+    w.execute("COMMIT")?;
+    let patch = live.try_next()?.unwrap();
+    assert_eq!(patch.len(), 2);
+    assert!(patch
+        .iter()
+        .any(|x| x.values == first[0].values && x.weight == -1));
+    let new = patch.iter().find(|x| x.weight == 1).unwrap();
+    assert_eq!(new.values[0], Value::from_text("green"));
+    assert_eq!(new.values[1].as_int(), Some(1));
+    assert_eq!(new.values[2].as_int(), Some(3));
+    assert!(live.try_next()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn join_trigger_changes_both_inputs_and_preserves_duplicates() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE tags(project INTEGER, tag TEXT)")?;
+    w.execute("CREATE TRIGGER add_tag AFTER INSERT ON t BEGIN INSERT INTO tags VALUES(new.project,'x'); END")?;
+    let mut live = r
+        .prepare("SELECT tag FROM t JOIN tags USING(project)")?
+        .watch()?;
+    assert!(live.take_initial().unwrap().is_empty());
+    w.execute("INSERT INTO t(project) VALUES(1),(1),(NULL)")?;
+    let patch = live.try_next()?.unwrap();
+    assert_eq!(patch.len(), 1);
+    assert_eq!(patch[0].weight, 4);
+    assert!(live.try_next()?.is_none());
+    w.execute("DELETE FROM tags WHERE project=1")?;
+    let patch = live.try_next()?.unwrap();
+    assert_eq!(patch.len(), 1);
+    assert_eq!(patch[0].weight, -4);
+    Ok(())
+}
+
+#[test]
+fn join_queue_counts_commits_and_unregisters_both_tables() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")?;
+    let sql = "SELECT t.id FROM t JOIN p ON t.project=p.id";
+    let mut slow = r.prepare(sql)?.watch()?;
+    let mut fast = r.prepare(sql)?.watch()?;
+    for id in 1..=32 {
+        w.execute("BEGIN")?;
+        w.execute(format!("INSERT INTO p VALUES({id})"))?;
+        w.execute(format!("INSERT INTO t(id,project) VALUES({id},{id})"))?;
+        w.execute("COMMIT")?;
+        assert_eq!(fast.try_next()?.unwrap().len(), 1);
+    }
+    assert_eq!(r.db.live_query_count(), 2);
+    w.execute("DELETE FROM p WHERE id=8")?;
+    assert_eq!(r.db.live_query_count(), 1);
+    assert!(matches!(
+        slow.try_next(),
+        Err(turso_core::LimboError::LiveQueryInvalidated(_))
+    ));
+    assert_eq!(fast.try_next()?.unwrap()[0].weight, -1);
+    drop(fast);
+    assert_eq!(r.db.live_query_count(), 0);
+    let mut fresh = r.prepare(sql)?.watch()?;
+    w.execute("DELETE FROM t WHERE id=9")?;
+    assert_eq!(fresh.try_next()?.unwrap()[0].weight, -1);
+    Ok(())
+}
+
+#[test]
+fn join_self_uses_one_input_for_both_scans() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("INSERT INTO t(id,project) VALUES(1,NULL),(2,1)")?;
+    let mut live = r
+        .prepare(
+            "SELECT child.id,parent.id FROM t AS child JOIN t AS parent ON child.project=parent.id",
+        )?
+        .watch()?;
+    assert_eq!(r.db.live_query_count(), 1);
+    let init = live.take_initial().unwrap();
+    assert_eq!(init.len(), 1);
+    assert_eq!(init[0].values, [Value::from_i64(2), Value::from_i64(1)]);
+    w.execute("UPDATE t SET project=2 WHERE id=1")?;
+    let patch = live.try_next()?.unwrap();
+    assert_eq!(patch.len(), 1);
+    assert_eq!(patch[0].weight, 1);
+    assert_eq!(patch[0].values, [Value::from_i64(1), Value::from_i64(2)]);
+    w.execute("DELETE FROM t WHERE id=2")?;
+    let patch = live.try_next()?.unwrap();
+    assert_eq!(patch.len(), 2);
+    assert!(patch.iter().all(|row| row.weight == -1));
+    assert!(live.try_next()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn join_pins_both_inputs_before_the_first_scan() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE projects(id INTEGER PRIMARY KEY, label TEXT)")?;
+    w.execute("INSERT INTO projects VALUES(7,'red')")?;
+    w.execute(
+        "WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<1030)
+               INSERT INTO t(id,project) SELECT i,7 FROM ids",
+    )?;
+    let once = Arc::new(AtomicBool::new(false));
+    let flag = once.clone();
+    r.set_progress_handler(
+        500,
+        Some(Box::new(move || {
+            if w.db.live_query_count() == 1 && !flag.swap(true, Ordering::SeqCst) {
+                w.execute("BEGIN").unwrap();
+                w.execute("UPDATE projects SET label='blue'").unwrap();
+                w.execute("INSERT INTO t(project) VALUES(7)").unwrap();
+                w.execute("COMMIT").unwrap();
+            }
+            false
+        })),
+    );
+    let mut live = r
+        .prepare("SELECT p.label FROM t JOIN projects p ON t.project=p.id")?
+        .watch()?;
+    r.set_progress_handler(0, None);
+    assert!(once.load(Ordering::SeqCst));
+    let initial = live.take_initial().unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].values[0], Value::from_text("red"));
+    assert_eq!(initial[0].weight, 1030);
+    let patch = live.try_next()?.unwrap();
+    assert_eq!(patch.len(), 2);
+    assert!(patch
+        .iter()
+        .any(|x| x.values == initial[0].values && x.weight == -1030));
+    assert!(patch
+        .iter()
+        .any(|x| x.values[0] == Value::from_text("blue") && x.weight == 1031));
+    assert!(live.try_next()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn join_gap_on_one_input_expires_only_dependent_watches() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE projects(id INTEGER PRIMARY KEY, data BLOB)")?;
+    let mut live = r
+        .prepare("SELECT t.id FROM t JOIN projects p ON t.project=p.id")?
+        .watch()?;
+    let mut single = r.prepare("SELECT id FROM t")?.watch()?;
+    w.execute("BEGIN")?;
+    w.execute("INSERT INTO t(id,project) VALUES(1,7)")?;
+    w.execute("INSERT INTO projects VALUES(7,zeroblob(300000))")?;
+    w.execute("COMMIT")?;
+    assert!(matches!(
+        live.try_next(),
+        Err(turso_core::LimboError::LiveQueryInvalidated(_))
+    ));
+    assert_eq!(r.db.live_query_count(), 1);
+    assert_eq!(single.try_next()?.unwrap()[0].values[0].as_int(), Some(1));
+    drop(single);
+    assert_eq!(r.db.live_query_count(), 0);
     Ok(())
 }

@@ -997,7 +997,13 @@ pub(crate) fn plan_view(
         }
         Ok(WalkControl::Continue)
     })?;
-    plan_bound_view(view_name, select, resolver, connection, "")
+    plan_bound_view(view_name, select, resolver, connection, ViewStorage::Stored)
+}
+
+pub(super) enum ViewStorage {
+    Stored,
+    #[cfg(feature = "live-queries")]
+    Live,
 }
 
 pub(super) fn plan_bound_view(
@@ -1005,7 +1011,7 @@ pub(super) fn plan_bound_view(
     select: &ast::Select,
     resolver: &Resolver,
     connection: &Arc<Connection>,
-    state_prefix: &str,
+    storage: ViewStorage,
 ) -> Result<MaintenancePlan> {
     let mut planner_program =
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
@@ -1037,7 +1043,7 @@ pub(super) fn plan_bound_view(
         connection,
     )?;
     let dag = build_dag_from_plan(&relational_plan, resolver)?;
-    let operator_states = plan_operator_states(view_name, state_prefix, &dag, resolver)?;
+    let operator_states = plan_operator_states(view_name, storage, &dag, resolver)?;
     let output_arity = dag.root_schema().len();
     let version_marker = version_marker_table(view_name);
     Ok(MaintenancePlan {
@@ -1578,6 +1584,7 @@ fn node_requires_output_arrangement(
     dag: &dag::MaintenanceDag,
     node_id: dag::NodeId,
     emitted_identity: DeltaIdentity,
+    live: bool,
 ) -> bool {
     if matches!(dag.nodes[node_id], dag::OpNode::SetOp { prefix_len: 0, .. }) {
         return true;
@@ -1585,7 +1592,9 @@ fn node_requires_output_arrangement(
     // Preserve binding rowids through consumers that may reference them.
     // Composite identities are normalized only when they reach a terminal
     // sink or must back a downstream join arrangement.
-    if node_id == dag.root
+    // Only the stored sink needs a single rowid for a composite result.
+    if !live
+        && node_id == dag.root
         && !matches!(
             emitted_identity,
             DeltaIdentity::BindingRowids(1) | DeltaIdentity::OperatorRowid
@@ -1593,10 +1602,12 @@ fn node_requires_output_arrangement(
     {
         return true;
     }
-    if !node_is_join_input(dag, node_id) || node_has_native_arrangement(&dag.nodes[node_id]) {
-        return false;
-    }
-    true
+    // A live program can run several commits behind the writer. Its join
+    // must probe its own post-commit rows, never the current source btree.
+    let node = &dag.nodes[node_id];
+    node_is_join_input(dag, node_id)
+        && (!node_has_native_arrangement(node)
+            || (live && matches!(node, dag::OpNode::Scan { .. })))
 }
 
 /// Build the persistent-state inventory in DAG order.
@@ -1606,12 +1617,17 @@ fn node_requires_output_arrangement(
 /// storage selection depends only on node and edge contracts.
 fn plan_operator_states(
     view_name: &str,
-    state_prefix: &str,
+    storage: ViewStorage,
     dag: &dag::MaintenanceDag,
     resolver: &Resolver,
 ) -> Result<OperatorStateCatalog> {
     use crate::incremental::view::DBSP_CIRCUIT_VERSION;
 
+    let (state_prefix, live) = match storage {
+        ViewStorage::Stored => ("", false),
+        #[cfg(feature = "live-queries")]
+        ViewStorage::Live => ("private", true),
+    };
     let mut catalog = OperatorStateCatalog {
         nodes: Vec::with_capacity(dag.nodes.len()),
     };
@@ -1642,7 +1658,7 @@ fn plan_operator_states(
             &output.binding_rowids,
         );
         let arrangement_table =
-            if node_requires_output_arrangement(dag, node_id, output.emitted_identity) {
+            if node_requires_output_arrangement(dag, node_id, output.emitted_identity, live) {
                 let identity_width = output.emitted_identity.width();
                 let table_name = format!(
                     "{state_prefix}{}{DBSP_CIRCUIT_VERSION}_{view_name}__n{node_id}",
@@ -1687,7 +1703,9 @@ fn plan_operator_states(
         catalog.nodes.push(state);
         validate_planned_node(dag, node_id, &catalog, resolver)?;
     }
-    validate_terminal_delta_identity(&catalog, dag.root)?;
+    if !live {
+        validate_terminal_delta_identity(&catalog, dag.root)?;
+    }
     Ok(catalog)
 }
 

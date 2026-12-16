@@ -5,6 +5,7 @@
 //! aggregate maintenance runs under the writer's lock for a live reader.
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{Cmd, OneSelect, SelectTable, Stmt};
+use crate::incremental::vdbe_maintenance::{compile_live, LivePlan};
 use crate::incremental::view::{CapturedDelta, ChangeEvent, TableChangeId, TransactionChanges};
 use crate::namespace::NamespaceId;
 use crate::statement::StatementOrigin;
@@ -15,7 +16,8 @@ use crate::{
     ConnectOpts, Database, LimboError, MemoryIO, OpenOptions, QueryMode, Result, SessionRole,
     Statement, StepResult, TransactionState, Value,
 };
-use std::collections::{BTreeMap, VecDeque};
+use smallvec::{smallvec, SmallVec};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::time::{Duration, Instant};
@@ -28,6 +30,9 @@ const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
 const SEED_ROWS: usize = 1024;
 
 type Batch = Arc<Vec<ChangeEvent>>;
+type Inputs = SmallVec<[(i64, Batch); 2]>;
+type Commit = SmallVec<[(i64, Arc<TableChanges>); 2]>;
+type Readers = BTreeMap<i64, Vec<Arc<Reader>>>;
 type Changes = BTreeMap<ValueBlob, LiveRow>;
 
 /// One change in the result multiset. A negative weight retracts copies.
@@ -43,8 +48,7 @@ pub struct LiveRow {
 /// sequence. After an error, drop this handle and start a new watch.
 pub struct LiveQuery {
     db: Arc<Database>,
-    root: i64,
-    inbox: Reader,
+    reader: Arc<Reader>,
     wake: Receiver<()>,
     program: Statement,
     transaction: Option<Box<WorkerTransaction>>,
@@ -59,7 +63,7 @@ struct WorkerTransaction {
 }
 
 impl Statement {
-    /// Subscribe to a single-table SELECT with its current bindings.
+    /// Subscribe to a SELECT over one table or a two-table inner join.
     /// The connection must be idle and use single-process WAL.
     pub fn watch(mut self) -> Result<LiveQuery> {
         let source = self.get_connection().clone();
@@ -86,20 +90,29 @@ impl Statement {
         else {
             return Err(unsupported("missing FROM"));
         };
-        let SelectTable::Table(name, _, _) = from.select.as_ref() else {
-            return Err(unsupported("expected an ordinary table"));
-        };
-        if !from.joins.is_empty()
+        if from.joins.len() > 1
             || select.with.is_some()
             || !select.body.compounds.is_empty()
             || !select.order_by.is_empty()
             || select.limit.is_some()
-            || name
+        {
+            return Err(unsupported(
+                "expected an unordered SELECT with at most one join",
+            ));
+        }
+        let mut names = SmallVec::<[&str; 2]>::new();
+        for item in std::iter::once(&*from.select).chain(from.joins.iter().map(|j| &*j.table)) {
+            let SelectTable::Table(name, _, _) = item else {
+                return Err(unsupported("expected an ordinary table"));
+            };
+            if name
                 .namespace
                 .as_ref()
                 .is_some_and(|db| !db.as_str().eq_ignore_ascii_case("main"))
-        {
-            return Err(unsupported("expected an unordered single-table SELECT"));
+            {
+                return Err(unsupported("expected a main table"));
+            }
+            names.push(name.name.as_str());
         }
 
         let connect = || ConnectOpts::new(SessionRole::Superuser);
@@ -114,20 +127,34 @@ impl Statement {
         source.maybe_update_schema();
         let schema = source.current_schema();
         let generation = source.prepare_context_generation();
-        let (table, code, stateful) =
-            crate::incremental::vdbe_maintenance::compile_live(&source, &worker, &select)?;
-        if !table.name.as_str().eq_ignore_ascii_case(name.name.as_str())
-            || schema.is_materialized_view(NamespaceId::ROOT, table.name.as_str())
-            || !schema
-                .get_btree_table(NamespaceId::ROOT, table.name.as_str())
-                .is_some_and(|t| Arc::ptr_eq(&t, &table))
-            || table.get_column("_rowid_").is_some()
-            || table.columns().iter().any(|c| c.hidden())
-        {
-            return Err(unsupported(
-                "expected an ordinary main table with an accessible rowid",
-            ));
+        let LivePlan {
+            mut tables,
+            code,
+            stateful,
+        } = compile_live(&source, &worker, &select)?;
+        for table in &tables {
+            let name = table.name.as_str();
+            let Some(index) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) else {
+                return Err(unsupported("expected a direct table reference"));
+            };
+            names.swap_remove(index);
+            if schema.is_materialized_view(NamespaceId::ROOT, name)
+                || !schema
+                    .get_btree_table(NamespaceId::ROOT, name)
+                    .is_some_and(|t| Arc::ptr_eq(&t, table))
+                || table.get_column("_rowid_").is_some()
+                || table.columns().iter().any(|c| c.hidden())
+            {
+                return Err(unsupported(
+                    "expected an ordinary main table with an accessible rowid",
+                ));
+            }
         }
+        if !names.is_empty() {
+            return Err(unsupported("missing table input"));
+        }
+        // A self-join has two scans, but only one feed and one source snapshot.
+        tables.dedup_by_key(|table| table.root_page);
         let mut program = Statement::new_with_origin(
             code,
             worker.clone(),
@@ -167,18 +194,19 @@ impl Statement {
                 return Err(LimboError::SchemaUpdated);
             }
             let (notify, wake) = sync_channel(1);
-            let inbox = Arc::new(Mutex::new(Inbox {
-                notify,
-                transactions: VecDeque::new(),
-                bytes: 0,
-                invalid: None,
-            }));
-            let root = table.root_page;
-            source.db.live.register(root, inbox.clone());
+            let reader = Arc::new(Reader {
+                roots: tables.iter().map(|table| table.root_page).collect(),
+                inbox: Mutex::new(Inbox {
+                    notify,
+                    transactions: VecDeque::new(),
+                    bytes: 0,
+                    invalid: None,
+                }),
+            });
+            source.db.live.register(&reader);
             let mut live = LiveQuery {
                 db: source.db.clone(),
-                root,
-                inbox,
+                reader,
                 wake,
                 program,
                 transaction,
@@ -186,11 +214,15 @@ impl Statement {
             };
             barrier.execute("COMMIT")?;
             live.initial = Some(if stateful {
-                let seed = source.prepare(format!(
-                    "SELECT _rowid_, * FROM main.{}",
-                    crate::util::quote_identifier(table.name.as_str())
-                ))?;
-                live.seed_groups(seed)?
+                let mut changes = Changes::new();
+                for table in &tables {
+                    let seed = source.prepare(format!(
+                        "SELECT _rowid_, * FROM main.{}",
+                        crate::util::quote_identifier(table.name.as_str())
+                    ))?;
+                    live.seed(table.root_page, seed, &mut changes)?;
+                }
+                changes.into_values().collect()
             } else {
                 // Stateless plans can use the original SELECT's indexes at startup.
                 self.reset()?;
@@ -221,7 +253,7 @@ impl Statement {
 
 impl Drop for LiveQuery {
     fn drop(&mut self) {
-        self.db.live.remove(self.root, &self.inbox);
+        self.db.live.remove(&self.reader);
     }
 }
 
@@ -252,32 +284,24 @@ impl LiveQuery {
     pub fn try_next(&mut self) -> Result<Option<Vec<LiveRow>>> {
         for _ in 0..MAX_COMMITS {
             let tx = {
-                let mut q = self.inbox.lock();
+                let mut q = self.reader.inbox.lock();
                 if let Some(reason) = q.invalid {
                     return Err(LimboError::LiveQueryInvalidated(reason));
                 }
                 let Some(tx) = q.transactions.pop_front() else {
                     return Ok(None);
                 };
-                q.bytes -= tx.bytes;
+                q.bytes -= tx.iter().map(|(_, changes)| changes.bytes).sum::<usize>();
                 tx
             };
-            let input = if tx.batches.len() == 1 {
-                tx.batches[0].rows.clone()
-            } else {
-                Arc::new(
-                    tx.batches
-                        .iter()
-                        .flat_map(|b| b.rows.iter())
-                        .filter(|event| event.table_id == TableChangeId::RootPage(self.root))
-                        .cloned()
-                        .collect(),
-                )
-            };
+            let input = tx
+                .into_iter()
+                .map(|(root, changes)| (root, changes.rows(root)))
+                .collect();
             let mut changes = Changes::new();
             if let Err(e) = self.evaluate(input, &mut changes) {
-                self.db.live.remove(self.root, &self.inbox);
-                self.inbox.lock().invalidate("evaluation failed");
+                self.db.live.remove(&self.reader);
+                self.reader.inbox.lock().invalidate("evaluation failed");
                 return Err(e);
             }
             if !changes.is_empty() {
@@ -287,10 +311,8 @@ impl LiveQuery {
         Ok(None)
     }
 
-    // A grouped result needs its accumulator state. Process the pinned
-    // snapshot in chunks so the worker never holds a full source copy.
-    fn seed_groups(&mut self, mut seed: Statement) -> Result<Vec<LiveRow>> {
-        let mut changes = Changes::new();
+    // Seed the private state in chunks from the same pinned snapshot.
+    fn seed(&mut self, root: i64, mut seed: Statement, changes: &mut Changes) -> Result<()> {
         let mut rows = Vec::new();
         seed.run_with_row_callback(|row| {
             let mut values = row.get_values();
@@ -299,36 +321,35 @@ impl LiveQuery {
                 .and_then(Value::as_int)
                 .ok_or_else(|| unsupported("expected rowid"))?;
             rows.push(ChangeEvent {
-                table_id: TableChangeId::RootPage(self.root),
+                table_id: TableChangeId::RootPage(root),
                 rowid,
                 values: values.cloned().try_collect()?,
                 weight: 1,
             });
             if rows.len() == SEED_ROWS {
-                self.evaluate(Arc::new(std::mem::take(&mut rows)), &mut changes)?;
+                self.evaluate(
+                    smallvec![(root, Arc::new(std::mem::take(&mut rows)))],
+                    changes,
+                )?;
             }
             Ok(())
         })?;
         if !rows.is_empty() {
-            self.evaluate(Arc::new(rows), &mut changes)?;
+            self.evaluate(smallvec![(root, Arc::new(rows))], changes)?;
         }
-        Ok(changes.into_values().collect())
+        Ok(())
     }
 
-    fn evaluate(&mut self, input: Batch, changes: &mut Changes) -> Result<()> {
+    fn evaluate(&mut self, input: Inputs, changes: &mut Changes) -> Result<()> {
         let worker = self.program.get_connection().clone();
         if let Some(tx) = &mut self.transaction {
             tx.begin.reset()?;
             tx.begin.run_ignore_rows()?;
         }
-        *worker.live.input.lock() = Some(CapturedDelta {
-            tail: input,
-            table_id: Some(TableChangeId::RootPage(self.root)),
-            ..CapturedDelta::empty()
-        });
+        *worker.live.input.lock() = input;
         let result = self.run_delta(changes);
         self.program.reset_for_subprogram_reuse();
-        worker.live.input.lock().take();
+        worker.live.input.lock().clear();
         if let Some(tx) = &mut self.transaction {
             if result.is_ok() {
                 tx.commit.reset()?;
@@ -388,7 +409,7 @@ fn unsupported(reason: &str) -> LimboError {
 
 struct Inbox {
     notify: SyncSender<()>,
-    transactions: VecDeque<Arc<TableChanges>>,
+    transactions: VecDeque<Commit>,
     bytes: usize,
     invalid: Option<&'static str>,
 }
@@ -402,12 +423,37 @@ impl Inbox {
     }
 }
 
-type Reader = Arc<Mutex<Inbox>>;
+struct Reader {
+    roots: SmallVec<[i64; 2]>,
+    inbox: Mutex<Inbox>,
+}
+
+impl Reader {
+    fn enqueue(&self, tx: Commit) -> bool {
+        let mut q = self.inbox.lock();
+        let mut bytes = 0;
+        for (_, changes) in &tx {
+            if let Some((_, reason)) = changes.gap {
+                q.invalidate(reason);
+                return false;
+            }
+            bytes += changes.bytes;
+        }
+        if q.transactions.len() == MAX_COMMITS || q.bytes + bytes > MAX_INPUT_BYTES {
+            q.invalidate("reader queue overflow");
+            return false;
+        }
+        q.bytes += bytes;
+        q.transactions.push_back(tx);
+        let _ = q.notify.try_send(());
+        true
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Registry {
     active: AtomicBool,
-    readers: Mutex<BTreeMap<i64, Vec<Reader>>>,
+    readers: Mutex<Readers>,
 }
 
 impl Registry {
@@ -419,58 +465,76 @@ impl Registry {
         self.active() && self.readers.lock().contains_key(&root)
     }
 
-    fn register(&self, root: i64, inbox: Reader) {
+    fn register(&self, reader: &Arc<Reader>) {
         let mut readers = self.readers.lock();
-        readers.entry(root).or_default().push(inbox);
+        for &root in &reader.roots {
+            readers.entry(root).or_default().push(reader.clone());
+        }
         self.active.store(true, Ordering::Release);
     }
 
-    fn remove(&self, root: i64, inbox: &Reader) {
+    fn remove(&self, reader: &Arc<Reader>) {
         let mut readers = self.readers.lock();
-        if let Some(group) = readers.get_mut(&root) {
-            group.retain(|item| !Arc::ptr_eq(item, inbox));
-            if group.is_empty() {
-                readers.remove(&root);
-                self.active.store(!readers.is_empty(), Ordering::Release);
+
+        for root in &reader.roots {
+            if let Some(group) = readers.get_mut(root) {
+                group.retain(|item| !Arc::ptr_eq(item, reader));
+                if group.is_empty() {
+                    readers.remove(root);
+                }
             }
         }
+        self.active.store(!readers.is_empty(), Ordering::Release);
     }
 
     pub(crate) fn invalidate_all(&self, reason: &'static str) {
         let mut readers = self.readers.lock();
-        for inbox in readers.values().flatten() {
-            inbox.lock().invalidate(reason);
+        for (&root, group) in readers.iter() {
+            for reader in group {
+                if reader.roots[0] == root {
+                    reader.inbox.lock().invalidate(reason);
+                }
+            }
         }
         readers.clear();
         self.active.store(false, Ordering::Release);
     }
 
-    // Only lock queues for tables present in this commit. Remove failed
-    // subscriptions immediately, even when their owners never poll again.
-    fn publish(&self, tables: BTreeMap<i64, TableChanges>) {
+    fn publish(&self, tables: BTreeMap<i64, Arc<TableChanges>>) {
         let mut readers = self.readers.lock();
-        for (root, changes) in tables {
-            let Some(group) = readers.get_mut(&root) else {
+        let mut expired_roots = BTreeSet::new();
+        for (&root, changes) in &tables {
+            let Some(group) = readers.get(&root) else {
                 continue;
             };
-            let tx = Arc::new(changes);
-            group.retain(|reader| {
-                let mut q = reader.lock();
-                if let Some((_, reason)) = tx.gap {
-                    q.invalidate(reason);
-                    return false;
+            for reader in group {
+                // The first changed input delivers the entire commit. A join
+                // must see both deltas in one evaluation, even for triggers.
+                let mut commit = Commit::new();
+                if let [left, right] = &reader.roots[..] {
+                    if root == *right && tables.contains_key(left) {
+                        continue;
+                    }
+                    if root == *left {
+                        if let Some(other) = tables.get(right) {
+                            commit.push((*right, other.clone()));
+                        }
+                    }
                 }
-                if q.transactions.len() == MAX_COMMITS || q.bytes + tx.bytes > MAX_INPUT_BYTES {
-                    q.invalidate("reader queue overflow");
-                    return false;
+                commit.push((root, changes.clone()));
+                if !reader.enqueue(commit) {
+                    expired_roots.extend(reader.roots.iter().copied());
                 }
-                q.bytes += tx.bytes;
-                q.transactions.push_back(tx.clone());
-                let _ = q.notify.try_send(());
-                true
-            });
-            if group.is_empty() {
-                readers.remove(&root);
+            }
+        }
+        // A large transaction can expire every reader at once. Sweep each
+        // affected list once, including the unchanged side of a join.
+        for root in expired_roots {
+            if let Some(group) = readers.get_mut(&root) {
+                group.retain(|reader| reader.inbox.lock().invalid.is_none());
+                if group.is_empty() {
+                    readers.remove(&root);
+                }
             }
         }
         self.active.store(!readers.is_empty(), Ordering::Release);
@@ -485,22 +549,39 @@ struct InputBatch {
 
 #[derive(Default)]
 struct TableChanges {
-    batches: smallvec::SmallVec<[InputBatch; 1]>,
+    batches: SmallVec<[InputBatch; 1]>,
     bytes: usize,
     // Preserve earlier batches until commit because ROLLBACK TO can undo a gap.
     gap: Option<(usize, &'static str)>,
 }
 
+impl TableChanges {
+    fn rows(&self, root: i64) -> Batch {
+        if self.batches.len() == 1 {
+            return self.batches[0].rows.clone();
+        }
+        Arc::new(
+            self.batches
+                .iter()
+                .flat_map(|b| b.rows.iter())
+                .filter(|event| event.table_id == TableChangeId::RootPage(root))
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
 #[derive(Default)]
 struct Staging {
-    tables: BTreeMap<i64, TableChanges>,
+    tables: BTreeMap<i64, Arc<TableChanges>>,
     position: usize,
     statement: usize,
 }
 
 impl Staging {
     fn push(&mut self, root: i64, batch: std::result::Result<(&Batch, usize), &'static str>) {
-        let changes = self.tables.entry(root).or_default();
+        let changes = Arc::get_mut(self.tables.entry(root).or_default())
+            .expect("unpublished changes are private");
         if changes.gap.is_some() {
             return;
         }
@@ -525,6 +606,7 @@ impl Staging {
 
     fn rewind(&mut self, position: usize) {
         self.tables.retain(|_, changes| {
+            let changes = Arc::get_mut(changes).expect("unpublished changes are private");
             if changes.gap.is_some_and(|(at, _)| at >= position) {
                 changes.gap = None;
             }
@@ -544,10 +626,23 @@ impl Staging {
 #[derive(Default)]
 pub(crate) struct Pending {
     staging: Mutex<Staging>,
-    pub(crate) input: Mutex<Option<CapturedDelta>>,
+    input: Mutex<Inputs>,
 }
 
 impl Pending {
+    pub(crate) fn delta(&self, root: i64) -> Option<CapturedDelta> {
+        self.input
+            .lock()
+            .iter()
+            .find(|(r, _)| *r == root)
+            .map(|(_, rows)| CapturedDelta {
+                tail: rows.clone(),
+                table_id: Some(TableChangeId::RootPage(root)),
+                file: None,
+                spilled: Vec::new(),
+            })
+    }
+
     pub(crate) fn stage(&self, registry: &Registry, changes: &TransactionChanges) {
         let mut staging = self.staging.lock();
         changes.visit_live_inputs(|root, batch| {
@@ -600,6 +695,11 @@ impl Pending {
 #[cfg(feature = "test_helper")]
 impl Database {
     pub fn live_query_count(&self) -> usize {
-        self.live.readers.lock().values().map(Vec::len).sum()
+        self.live
+            .readers
+            .lock()
+            .iter()
+            .map(|(root, group)| group.iter().filter(|r| r.roots[0] == *root).count())
+            .sum()
     }
 }
