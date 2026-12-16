@@ -389,21 +389,17 @@ fn prepare_update_plan(
     // Reject fairly specific cases like UPDATE t SET x=5 FROM t. Only
     // UPDATE ... FROM has FROM tables, so the names are made only for it.
     let illegal_target_reference = !from_tables.joined_tables().is_empty() && {
-        let target_identifier = body.tbl_name.alias.as_ref().map_or_else(
-            || normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str()),
-            |alias| normalize_ident(resolver.schema().ident_rules(), alias.as_str()),
-        );
-        let target_table_name =
-            normalize_ident(resolver.schema().ident_rules(), body.tbl_name.name.as_str());
+        let rules = resolver.schema().ident_rules();
+        let target_table_name = body.tbl_name.name.as_str();
+        let target_identifier = body
+            .tbl_name
+            .alias
+            .as_ref()
+            .map_or(target_table_name, |alias| alias.as_str());
         from_tables.joined_tables().iter().any(|joined| {
             joined.namespace == namespace
-                && normalize_ident(resolver.schema().ident_rules(), joined.identifier.as_str())
-                    == target_identifier
-                && crate::schema::ident::same(
-                    resolver.schema().ident_rules(),
-                    joined.table.name(),
-                    &target_table_name,
-                )
+                && crate::schema::ident::same(rules, joined.identifier.as_str(), target_identifier)
+                && crate::schema::ident::same(rules, joined.table.name(), target_table_name)
         })
     };
     if illegal_target_reference {
@@ -1084,8 +1080,6 @@ fn check_update_from_column_ambiguity(
             _ => continue,
         };
         for using_col in using {
-            let col_name = normalize_ident(connection.ident_rules(), using_col.as_str());
-
             // Count how many *other* tables expose this column without it
             // being covered by their own USING clause.
             let mut found_count = 0usize;
@@ -1094,7 +1088,11 @@ fn check_update_from_column_ambiguity(
                     continue;
                 }
                 let has_col = other.columns().iter().any(|c| {
-                    crate::schema::ident::same(connection.ident_rules(), &c.name, &col_name)
+                    crate::schema::ident::same(
+                        connection.ident_rules(),
+                        &c.name,
+                        using_col.as_str(),
+                    )
                 });
                 if !has_col {
                     continue;
@@ -1103,7 +1101,11 @@ fn check_update_from_column_ambiguity(
                 // it was deduplicated by its own NATURAL/USING JOIN — skip.
                 let already_deduped = other.join_info.as_ref().is_some_and(|info| {
                     info.using.iter().any(|u| {
-                        crate::schema::ident::same(connection.ident_rules(), u.as_str(), &col_name)
+                        crate::schema::ident::same(
+                            connection.ident_rules(),
+                            u.as_str(),
+                            using_col.as_str(),
+                        )
                     })
                 });
                 if !already_deduped {

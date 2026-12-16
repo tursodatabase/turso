@@ -2432,8 +2432,6 @@ fn plan_join_constraint(
             ast::JoinConstraint::Using(distinct_names) => {
                 // USING join is replaced with a list of equality predicates
                 for distinct_name in distinct_names.iter() {
-                    let name_normalized =
-                        normalize_ident(resolver.schema().ident_rules(), distinct_name.as_str());
                     let cur_table_idx = table_references.joined_tables().len() - 1;
                     let left_tables =
                         &table_references.joined_tables()[first_visible_table..cur_table_idx];
@@ -2446,7 +2444,7 @@ fn plan_join_constraint(
                             crate::schema::ident::same(
                                 resolver.schema().ident_rules(),
                                 &col.name,
-                                &name_normalized,
+                                distinct_name.as_str(),
                             )
                         })
                     else {

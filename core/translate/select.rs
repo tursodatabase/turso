@@ -2425,19 +2425,17 @@ fn resolve_compound_order_by_expr(
 
     for plan in all_plans {
         if let ast::Expr::Id(name) = expr {
-            let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
+            let rules = resolver.schema().ident_rules();
             for (index, result_column) in plan.result_columns.iter().enumerate() {
                 if let Some(alias) = &result_column.alias {
-                    if normalize_ident(resolver.schema().ident_rules(), alias) == normalized_name {
+                    if crate::schema::ident::same(rules, alias, name.as_str()) {
                         return Ok((index, None));
                     }
                 }
             }
             for (index, result_column) in plan.result_columns.iter().enumerate() {
                 if let Some(column_name) = result_column.name(&plan.table_references) {
-                    if normalize_ident(resolver.schema().ident_rules(), column_name)
-                        == normalized_name
-                    {
+                    if crate::schema::ident::same(rules, column_name, name.as_str()) {
                         return Ok((index, None));
                     }
                 }

@@ -1462,7 +1462,7 @@ fn any_trigger_inserts_into(
             .flat_map(|trigger| trigger.commands.iter())
             .any(|command| {
                 matches!(command, ast::TriggerCmd::Insert { tbl_name, .. }
-                    if crate::schema::ident::same(resolver.schema().ident_rules(), normalize_ident(resolver.schema().ident_rules(), tbl_name.as_str()), table_name))
+                    if crate::schema::ident::same(resolver.schema().ident_rules(), tbl_name.as_str(), table_name))
             })
     };
     resolver.with_schema(namespace.database_id, |schema| {
@@ -2177,11 +2177,10 @@ fn require_upsert_privileges(
 /// that the table does not have. The statement fails for it when it is
 /// bound.
 fn written_column(table: &Table, name: &ast::Name) -> Option<usize> {
-    let name = table.ident_rules().key(name.as_str());
     table
-        .get_column_by_name(&name)
+        .get_column_by_name(name.as_str())
         .map(|(index, _)| index)
-        .or_else(|| crate::translate::update::rowid_name_column_index(table, &name))
+        .or_else(|| crate::translate::update::rowid_name_column_index(table, name.as_str()))
 }
 
 /// The columns of `target`, the table of an INSERT, that the conflict target
@@ -2427,10 +2426,9 @@ fn insert_target_column<'a>(
             .filter(|c| !c.hidden() && !c.is_generated())
             .nth(position);
     }
-    columns.get(position).and_then(|name| {
-        let name = table.ident_rules().key(name.as_str());
-        table.get_column_by_name(&name).map(|(_, col)| col)
-    })
+    columns
+        .get(position)
+        .and_then(|name| table.get_column_by_name(name.as_str()).map(|(_, col)| col))
 }
 
 /// The value a column takes when a statement writes DEFAULT to it, for a
@@ -3068,18 +3066,14 @@ fn rowid_value_index(table: &Table, columns: &[ast::Name]) -> Option<usize> {
             .filter(|c| !c.hidden() && !c.is_generated())
             .position(|c| c.is_rowid_alias())
     } else {
-        columns.iter().rposition(|name| {
-            // The key borrows the name when the name is already a key, which
-            // is the usual case. INSERT translation calls this function more
-            // than once for each named column.
-            let name = table.ident_rules().key(name.as_str());
-            match table.get_column_by_name(&name) {
+        columns
+            .iter()
+            .rposition(|name| match table.get_column_by_name(name.as_str()) {
                 Some((_, column)) => column.is_rowid_alias(),
                 None => ROWID_STRS
                     .iter()
-                    .any(|s| crate::schema::ident::same(table.ident_rules(), s, &name)),
-            }
-        })
+                    .any(|s| crate::schema::ident::same(table.ident_rules(), s, name.as_str())),
+            })
     }
 }
 

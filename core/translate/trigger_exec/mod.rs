@@ -310,15 +310,13 @@ impl TriggerSubprogramContext<'_> {
     /// OLD. The walk over the statement visits the expressions in `e`.
     fn rewrite_row_reference(&self, e: &mut ast::Expr) -> Result<()> {
         if let Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) = e {
-            let ns = normalize_ident(self.table.name.rules(), ns.as_str());
-            let col = normalize_ident(self.table.name.rules(), col.as_str());
-
-            if let Some(row) = TriggerRow::from_qualifier(&ns) {
+            let rules = self.table.name.rules();
+            if let Some(row) = TriggerRow::from_qualifier(ns.as_str()) {
                 let mut param_alloc = self.param_alloc.borrow_mut();
                 if !param_alloc.has_row(row) {
                     return Err(row.not_available_error());
                 }
-                if let Some((idx, col_def)) = self.table.get_column(&col) {
+                if let Some((idx, col_def)) = self.table.get_column(col.as_str()) {
                     // A rowid alias column reads the rowid parameter.
                     let column = (!col_def.is_rowid_alias()).then_some(idx);
                     *e = parameter_from_index(
@@ -329,12 +327,16 @@ impl TriggerSubprogramContext<'_> {
                 }
                 if ROWID_STRS
                     .iter()
-                    .any(|s| crate::schema::ident::same(self.table.name.rules(), s, &col))
+                    .any(|s| crate::schema::ident::same(rules, s, col.as_str()))
                 {
                     *e = parameter_from_index(param_alloc.param(row, None), None);
                     return Ok(());
                 }
-                bail_parse_error!("no such column: {}.{}", ns, col);
+                bail_parse_error!(
+                    "no such column: {}.{}",
+                    normalize_ident(rules, ns.as_str()),
+                    normalize_ident(rules, col.as_str())
+                );
             }
             // If the namespace is neither NEW nor OLD, this can be a regular
             // table-qualified reference inside the SELECT statement of the
@@ -643,8 +645,7 @@ pub(crate) fn assigned_column<'a>(
     table: &'a BTreeTable,
     column: &ast::Name,
 ) -> Result<(usize, &'a Column)> {
-    let Some(found) = table.get_column(&normalize_ident(table.name.rules(), column.as_str()))
-    else {
+    let Some(found) = table.get_column(column.as_str()) else {
         bail_parse_error!("no such column: NEW.{}", column.as_str());
     };
     Ok(found)
@@ -1143,13 +1144,15 @@ fn rewrite_trigger_expr_single_for_when_clause(
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
         Expr::Id(name) if !allow_non_trigger_qualified => {
-            let ident = normalize_ident(ctx.table.name.rules(), name.as_str());
-            if table.get_column(&ident).is_some()
+            if table.get_column(name.as_str()).is_some()
                 || ROWID_STRS
                     .iter()
-                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &ident))
+                    .any(|s| crate::schema::ident::same(table.name.rules(), s, name.as_str()))
             {
-                crate::bail_parse_error!("no such column: {}", ident);
+                crate::bail_parse_error!(
+                    "no such column: {}",
+                    normalize_ident(table.name.rules(), name.as_str())
+                );
             }
             return Ok(());
         }
@@ -1166,17 +1169,15 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let ns = normalize_ident(ctx.table.name.rules(), ns.as_str());
-            let col = normalize_ident(ctx.table.name.rules(), col.as_str());
-
-            if let Some(row) = TriggerRow::from_qualifier(&ns) {
+            let rules = table.name.rules();
+            if let Some(row) = TriggerRow::from_qualifier(ns.as_str()) {
                 let Some(registers) = ctx.row_registers(row) else {
                     return Err(row.not_available_error());
                 };
                 let rowid_register = *registers
                     .last()
                     .expect("a trigger row has a rowid register");
-                if let Some((idx, col_def)) = table.get_column(&col) {
+                if let Some((idx, col_def)) = table.get_column(col.as_str()) {
                     // NEW of a rowid alias column reads the rowid register.
                     *expr = if row == TriggerRow::New && col_def.is_rowid_alias() {
                         Expr::register(rowid_register)
@@ -1187,16 +1188,24 @@ fn rewrite_trigger_expr_single_for_when_clause(
                 }
                 if ROWID_STRS
                     .iter()
-                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &col))
+                    .any(|s| crate::schema::ident::same(rules, s, col.as_str()))
                 {
                     *expr = Expr::register(rowid_register);
                     return Ok(());
                 }
-                bail_parse_error!("no such column in {}: {}", row.name(), col);
+                bail_parse_error!(
+                    "no such column in {}: {}",
+                    row.name(),
+                    normalize_ident(rules, col.as_str())
+                );
             }
 
             if !allow_non_trigger_qualified {
-                bail_parse_error!("no such column: {ns}.{col}");
+                bail_parse_error!(
+                    "no such column: {}.{}",
+                    normalize_ident(rules, ns.as_str()),
+                    normalize_ident(rules, col.as_str())
+                );
             }
         }
         _ => {}

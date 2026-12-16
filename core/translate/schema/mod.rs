@@ -2480,10 +2480,8 @@ pub fn translate_drop_table(
         );
     };
     let database_id = namespace.database_id;
-    let mangled_name = resolver.mangle_name(
-        namespace,
-        &normalize_ident(resolver.schema().ident_rules(), name),
-    );
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), name);
+    let mangled_name = resolver.mangle_name(namespace, &normalized_name);
 
     program.begin_write_on_database(database_id, resolver)?;
 
@@ -2501,13 +2499,13 @@ pub fn translate_drop_table(
         resolver,
         connection,
         namespace,
-        &normalize_ident(resolver.schema().ident_rules(), name),
+        &normalized_name,
     );
     let owned_sequences = if table.btree().is_some() && namespace.database_id == MAIN_DB_ID {
         resolver.catalog.dialect.owned_sequences(
             resolver.schema(),
             namespace.id,
-            &normalize_ident(resolver.schema().ident_rules(), name),
+            &normalized_name,
             None,
         )
     } else {
@@ -2518,7 +2516,7 @@ pub fn translate_drop_table(
         connection,
         namespace,
         &owned_sequences,
-        DroppedWithSequences::Table(&normalize_ident(resolver.schema().ident_rules(), name)),
+        DroppedWithSequences::Table(&normalized_name),
     )? {
         dependents.push(usage);
     }
@@ -2531,7 +2529,7 @@ pub fn translate_drop_table(
                         connection,
                         schema,
                         namespace.id,
-                        &normalize_ident(resolver.schema().ident_rules(), name),
+                        &normalized_name,
                     )
                 })
             ),
@@ -2544,7 +2542,6 @@ pub fn translate_drop_table(
     // bytecode.
     let scratch_reg = program.alloc_register();
     let table_name_and_root_page_register = program.alloc_register();
-    let normalized_name = normalize_ident(resolver.schema().ident_rules(), name);
     let indices: Vec<_> = resolver.with_schema(database_id, |s| {
         s.get_indices(namespace.id, tbl_name.name.as_str())
             .chain(s.get_unowned_backing_btrees(namespace.id, tbl_name.name.as_str()))
@@ -3064,10 +3061,7 @@ pub(crate) fn find_object_using_sequence(
                 is_dropped_table(owner_namespace, &table.legacy_name())
                     || constraint.column.as_deref().is_some_and(|column| {
                         is_dropped_column(owner_namespace, &table.legacy_name(), column)
-                            && check_expr_references_column(
-                                &constraint.expr,
-                                &normalize_ident(resolver.schema().ident_rules(), column),
-                            )
+                            && check_expr_references_column(&constraint.expr, column)
                     })
             }
             SchemaExprOwner::GeneratedColumn { table, .. }

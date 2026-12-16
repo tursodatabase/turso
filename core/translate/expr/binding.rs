@@ -1748,7 +1748,6 @@ fn bind_qualified(
         // We do NOT reject ambiguous schemas at CREATE TABLE time because
         // the combinatorial explosion (CREATE TYPE, CREATE TABLE, ALTER TABLE)
         // makes that impractical. Deterministic precedence is sufficient.
-        let field_name = normalize_ident(resolver.schema().ident_rules(), id.as_str());
         if let Some(m) = find_custom_type_column(
             referenced_tables,
             &normalized_table_name,
@@ -1759,7 +1758,7 @@ fn bind_qualified(
                 m.table_id,
                 m.col_idx,
                 m.is_rowid_alias,
-                &field_name,
+                &normalized_id,
                 m.type_def,
             )?;
             referenced_tables.mark_column_used(m.table_id, m.col_idx);
