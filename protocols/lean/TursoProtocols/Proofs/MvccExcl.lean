@@ -16,20 +16,20 @@ theorem step_inv {s s' : Sys} (h : Inv s) (hs : Step s s') :
     · cases hv
   | casFail x next _ _ _ hn => exact inv_casFail h hn
   | scan x y next b r hpc hny hskip hb hr =>
-    rw [release_ok, if_pos (h.holderScan x next hpc)] at hr
+    rw [release_ok, ite_eq_left (h.holderScan x next hpc)] at hr
     subst hr
     split
     · exact inv_drop h (Or.inl ⟨next, hpc⟩)
     · exact inv_scanKeep h hpc hny hskip hb ‹_›
   | check x next b r hpc hall hb hr =>
     rw [committed_since_begin_ok] at hb
-    rw [release_ok, if_pos (h.holderScan x next hpc)] at hr
+    rw [release_ok, ite_eq_left (h.holderScan x next hpc)] at hr
     subst hb hr
     split
     · exact inv_drop h (Or.inl ⟨next, hpc⟩)
     · exact inv_checkHold h hpc hall (fun hlt => by simp_all)
   | giveUp x r hpc hr =>
-    rw [release_ok, if_pos (h.holderHold x hpc)] at hr
+    rw [release_ok, ite_eq_left (h.holderHold x hpc)] at hr
     subst hr
     exact inv_drop h (Or.inr hpc)
   | prepCheck x next c ro hpc hl hn hc =>
@@ -38,9 +38,9 @@ theorem step_inv {s s' : Sys} (h : Inv s) (hs : Step s s') :
     rw [prepare_state_ok] at hr
     subst hr
     by_cases hc : ((!(c || sc)) || !(s.tx x).ws) = true
-    · rw [if_pos hc]
+    · rw [ite_eq_left hc]
       exact inv_prepStore h hpc (by cases c <;> cases sc <;> cases hw : (s.tx x).ws <;> simp_all)
-    · rw [if_neg hc]
+    · rw [ite_eq_right hc]
       exact inv_prepAbort h hpc
   | commit x ts p hpc hp => exact inv_commit h hpc hp
   | abortPrepared x ts hpc => exact inv_abortPrepared h hpc

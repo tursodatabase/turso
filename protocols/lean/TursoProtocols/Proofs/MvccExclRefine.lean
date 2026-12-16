@@ -77,7 +77,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
     | BeginTx =>
       cases hp : (s.tx x).phase <;> simp [mvcc.step, hp] at h
       cases hl : s.shared.clock_lock <;> simp [hl] at h
-      split_ifs at h with h1 <;> try (simp at h; done)
+      split_ifs at h with h1 <;> try simp at h
       obtain ⟨i, hi, h⟩ := add_one_bind h
       simp at h
       obtain ⟨rfl, rfl, rfl⟩ := h
@@ -110,7 +110,7 @@ theorem step_refines {s s' : Sys} {x : U64} {ev : mvcc.Event}
       by_cases hlt : y.val < next.val
       · simp [hlt] at h
       have hny : next.val ≤ y.val := by omega
-      rw [if_neg hlt] at h
+      rw [ite_eq_right hlt] at h
       obtain ⟨b, hb⟩ : ∃ b, mvcc.blocks_acquire x (some (s.tx x).begin_ts) y
           (s.tx y).state = ok b := by
         unfold mvcc.blocks_acquire
@@ -292,6 +292,7 @@ theorem bind_eq_ok' {α β : Type} {m : Result α} {f : α → Result β} {b : �
     (do let a ← m; f a) = ok b ↔ ∃ a, m = ok a ∧ f a = ok b := by
   cases m <;> simp
 
+set_option linter.unusedTactic false in
 /-- When `acquire_exclusive_tx` returns `Ok` at a step, the transaction is in
 `Holding` after the step. -/
 theorem reply_ok {sh sh' : mvcc.Shared} {x : U64} {t t' : mvcc.Tx} {ev : mvcc.Event}
@@ -300,8 +301,9 @@ theorem reply_ok {sh sh' : mvcc.Shared} {x : U64} {t t' : mvcc.Tx} {ev : mvcc.Ev
   all_goals try (cases hl : sh.clock_lock <;> simp [hl] at h)
   all_goals
     repeat' (first | (split at h) | (rw [bind_eq_ok'] at h; obtain ⟨_, _, h⟩ := h))
-  all_goals ((try simp at h); try (obtain ⟨-, rfl⟩ := h; rfl))
+  all_goals (simp at h; try (obtain ⟨-, rfl⟩ := h; rfl))
 
+set_option linter.unusedTactic false in
 /-- A step from `Holding` to `Active` is `GiveUpExclusiveTx`. -/
 theorem holding_active {sh sh' : mvcc.Shared} {x : U64} {t t' : mvcc.Tx} {ev : mvcc.Event}
     {r : Option mvcc.AcquireResult}
@@ -396,9 +398,8 @@ theorem exclusive_alone_holds : MvccExclProps.exclusive_alone := by
             rw [hz] at hs'
             refine hgap j (by omega) hjk ⟨hz, ?_⟩
             cases hp : ((run.state j).tx x).phase <;> simp [abs, absTx, absPc, hp] at h1
-            all_goals
-              cases hp' : ((run.state (j + 1)).tx x).phase <;>
-                simp [abs, absTx, absPc, hp'] at h2
+            cases hp' : ((run.state (j + 1)).tx x).phase <;>
+              simp [abs, absTx, absPc, hp'] at h2
             first
               | exact Or.inl (holding_active hs' hp hp')
               | exact Or.inr (releasing_finished hs' hp)

@@ -110,7 +110,7 @@ theorem begin_clock {sh sh' : mvcc.Shared} {x : U64} {t t' : mvcc.Tx}
     t'.begin_ts = sh.clock ∧ sh.clock.val + 1 = sh'.clock.val := by
   cases hp : t.phase <;> simp [mvcc.step, hp] at h
   cases hl : sh.clock_lock <;> simp [hl] at h
-  split_ifs at h <;> try (simp at h; done)
+  split_ifs at h <;> try simp at h
   obtain ⟨i, hi, h⟩ := add_one_bind h
   simp at h
   obtain ⟨rfl, rfl, rfl⟩ := h
