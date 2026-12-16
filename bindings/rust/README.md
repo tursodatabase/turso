@@ -216,6 +216,8 @@ next fetch, call `rows.pause_timeout_between_rows()?` before the first
 `rows.next().await?`. Each fetch uses the time left on the same statement
 deadline. Database I/O still counts. You can interrupt a paused query
 with `Connection::interrupt`. Resetting the statement restores the default.
+Call it before execution starts: after the first step or after the
+statement is used for another execution it returns `Error::Misuse`.
 
 Set a separate idle timeout for the client. The serverless Rust driver
 buffers results before returning them, so this option has no effect there.

@@ -3,17 +3,24 @@ use crate::{
 };
 use std::fmt::Debug;
 use std::future::Future;
+use std::sync::atomic::Ordering;
 
 /// Results of a prepared statement query.
 pub struct Rows {
     inner: Statement,
+    generation: u64,
     _operation_guard: Option<ConnectionOperationGuard>,
 }
 
 impl Rows {
-    pub(crate) fn new(inner: Statement, operation_guard: Option<ConnectionOperationGuard>) -> Self {
+    pub(crate) fn new(
+        inner: Statement,
+        generation: u64,
+        operation_guard: Option<ConnectionOperationGuard>,
+    ) -> Self {
         Self {
             inner,
+            generation,
             _operation_guard: operation_guard,
         }
     }
@@ -47,12 +54,16 @@ impl Rows {
     ///
     /// Call this before the first `next()`. Each fetch uses the time left
     /// from the same statement timeout. A wait for database I/O still counts.
+    /// Calling it after execution started, or on result rows from an earlier
+    /// execution of the statement, returns [`Error::Misuse`].
     pub fn pause_timeout_between_rows(&mut self) -> Result<()> {
-        self.inner
-            .inner
-            .lock()
-            .unwrap()
-            .pause_timeout_between_rows()?;
+        let mut stmt = self.inner.inner.lock().unwrap();
+        if self.generation != self.inner.execution_generation.load(Ordering::SeqCst) {
+            return Err(Error::Misuse(
+                "rows belong to an earlier execution of the statement".to_string(),
+            ));
+        }
+        stmt.pause_timeout_between_rows()?;
         Ok(())
     }
 
@@ -60,6 +71,7 @@ impl Rows {
     pub async fn next(&mut self) -> Result<Option<Row>> {
         struct Next {
             columns: usize,
+            generation: u64,
             stmt: Statement,
         }
 
@@ -70,7 +82,7 @@ impl Rows {
                 self: std::pin::Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
             ) -> std::task::Poll<Self::Output> {
-                self.stmt.step(self.columns, cx)
+                self.stmt.step_rows(self.columns, self.generation, cx)
             }
         }
 
@@ -78,6 +90,7 @@ impl Rows {
 
         let next = Next {
             columns: self.inner.inner.lock().unwrap().column_count(),
+            generation: self.generation,
             stmt: self.inner.clone(),
         };
 

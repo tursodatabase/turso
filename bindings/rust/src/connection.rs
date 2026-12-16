@@ -8,6 +8,7 @@ use crate::Row;
 use crate::Rows;
 use crate::Statement;
 use std::fmt::Debug;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -359,6 +360,7 @@ impl Connection {
         let statement = Statement {
             conn: self.clone(),
             inner: Arc::new(Mutex::new(stmt)),
+            execution_generation: Arc::new(AtomicU64::new(0)),
         };
         Ok(statement)
     }
@@ -372,6 +374,7 @@ impl Connection {
         let statement = Statement {
             conn: self.clone(),
             inner: Arc::new(Mutex::new(stmt)),
+            execution_generation: Arc::new(AtomicU64::new(0)),
         };
         Ok(statement)
     }
@@ -383,6 +386,7 @@ impl Connection {
             let mut stmt = Statement {
                 conn: self.clone(),
                 inner: Arc::new(Mutex::new(stmt)),
+                execution_generation: Arc::new(AtomicU64::new(0)),
             };
             let _ = stmt.execute_without_operation_guard(()).await?;
             sql = &sql[offset..];

@@ -17,7 +17,13 @@ impl MonotonicInstant {
     }
 
     pub fn duration_since(&self, earlier: MonotonicInstant) -> Duration {
-        Duration::from_nanos(self.0.saturating_sub(earlier.0) as u64)
+        let nanos = self.0.saturating_sub(earlier.0);
+        if nanos > Duration::MAX.as_nanos() {
+            return Duration::MAX;
+        }
+        let secs = (nanos / 1_000_000_000) as u64;
+        let subsec_nanos = (nanos % 1_000_000_000) as u32;
+        Duration::new(secs, subsec_nanos)
     }
 
     pub fn checked_add(&self, duration: Duration) -> Option<MonotonicInstant> {
@@ -154,5 +160,33 @@ impl Clock for DefaultClock {
 
     fn current_time_wall_clock(&self) -> WallClockInstant {
         WallClockInstant::now()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_since_keeps_durations_beyond_u64_nanoseconds() {
+        let earlier = MonotonicInstant::from_nanos(0);
+        let nanos = (1u128 << 64) + 7_000_000_123;
+        let later = MonotonicInstant::from_nanos(nanos);
+        let expected = Duration::new(
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        );
+        assert_eq!(later.duration_since(earlier), expected);
+        assert_eq!(later.duration_since(later), Duration::ZERO);
+    }
+
+    #[test]
+    fn duration_since_saturates_at_duration_max() {
+        let earlier = MonotonicInstant::from_nanos(0);
+        let max_nanos = Duration::MAX.as_nanos();
+        let at_max = MonotonicInstant::from_nanos(max_nanos);
+        let past_max = MonotonicInstant::from_nanos(max_nanos + 1);
+        assert_eq!(at_max.duration_since(earlier), Duration::MAX);
+        assert_eq!(past_max.duration_since(earlier), Duration::MAX);
     }
 }
