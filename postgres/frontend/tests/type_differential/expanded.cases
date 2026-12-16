@@ -4,6 +4,17 @@ SELECT make_date(day => 1, year => 2020, month => 1)
 SELECT make_date(bad => 1, year => 2020, month => 1)
 SELECT concat(VARIADIC ARRAY[1,2])
 SELECT jsonb_build_object(VARIADIC 1)
+SELECT GREATEST(ROW(1,2), 'x')
+SELECT 'x'::record
+SELECT NULL::record
+SELECT 'x' = (SELECT ROW(1, $2::int))
+SELECT 'x' NOT BETWEEN 'a' AND (SELECT ROW(1, $2::int))
+SELECT 'x'::record, $2::int
+SELECT row_to_json('(1,2)')
+SELECT row_to_json(NULL)
+SELECT NULL::record, $2::int
+SELECT NULL = (SELECT ROW(1, $2::int))
+SELECT 'x' = (SELECT ROW(1, 2))
 SELECT i AS z, x AS z FROM ty GROUP BY z
 SELECT i AS z, i+1 AS z FROM ty GROUP BY z
 SELECT i AS z, i AS z FROM ty GROUP BY z
