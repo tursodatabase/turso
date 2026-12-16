@@ -63,3 +63,22 @@ pub struct CastRow {
     /// runs on assignment, `e` for one that runs only when written.
     pub context: char,
 }
+
+/// A relation visible to the statement. Columns are in attribute order.
+#[derive(Clone, Debug, Default)]
+pub struct Relation {
+    pub name: String,
+    pub row_type: u32,
+    /// Column indexes of a non-deferrable primary key. Empty for other relations.
+    pub primary_key: Vec<usize>,
+    /// Field descriptors of anonymous record columns, by column index.
+    pub record_fields: std::collections::BTreeMap<usize, Vec<Column>>,
+    pub columns: Vec<Column>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub name: String,
+    pub ty: ast::DialectType,
+    pub collation: u32,
+}

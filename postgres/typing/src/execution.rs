@@ -7,6 +7,7 @@ use crate::resolve::{self, ArgType, Resolution, ResolveError};
 /// never means PostgreSQL rejects the expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
+    Resolution(resolve::Reason),
     /// A node kind the typer has no rule for: the name of the kind of
     /// expression, operator or constant.
     Node(&'static str),

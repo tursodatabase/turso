@@ -3,6 +3,10 @@
 /// The error PostgreSQL raises when it cannot choose a function or an operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
+    Analysis {
+        code: &'static str,
+        step: String,
+    },
     NoMatch {
         message: String,
         hint: Option<&'static str>,
@@ -16,6 +20,7 @@ pub enum ResolveError {
 impl ResolveError {
     pub fn sqlstate(&self) -> &'static str {
         match self {
+            Self::Analysis { code, .. } => code,
             ResolveError::NoMatch { .. } => "42883",
             ResolveError::Ambiguous { .. } => "42725",
         }
@@ -23,6 +28,7 @@ impl ResolveError {
 
     pub fn message(&self) -> &str {
         match self {
+            Self::Analysis { step, .. } => step,
             ResolveError::NoMatch { message, .. } | ResolveError::Ambiguous { message, .. } => {
                 message
             }
@@ -31,6 +37,7 @@ impl ResolveError {
 
     pub fn hint(&self) -> Option<&'static str> {
         match self {
+            Self::Analysis { .. } => None,
             ResolveError::NoMatch { hint, .. } => *hint,
             ResolveError::Ambiguous { hint, .. } => Some(hint),
         }

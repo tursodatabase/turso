@@ -4,7 +4,7 @@
 pub(crate) mod candidates;
 pub mod catalog;
 mod coerce;
-mod error;
+pub(crate) mod error;
 pub(crate) mod function;
 pub(crate) mod generic;
 
