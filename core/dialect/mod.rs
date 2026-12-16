@@ -1251,8 +1251,9 @@ impl TypeRef {
 #[derive(Debug, Clone)]
 pub enum CastDecision {
     /// The dialect decided the cast. The engine casts this operand, which
-    /// may be the operand of the cast wrapped in a conversion, to the target
-    /// and checks nothing else.
+    /// may be the operand of the cast wrapped in a conversion, to the target.
+    /// The engine makes no check of the source type, but a target of a
+    /// custom type still runs its ENCODE.
     Applied(ast::Expr),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,

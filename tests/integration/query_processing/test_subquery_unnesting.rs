@@ -261,6 +261,7 @@ fn indexed_correlated_exists_uses_a_semi_join() -> anyhow::Result<()> {
 
 /// A comparison of `count(*)` with 0 or 1 that only asks whether a row
 /// matches becomes a semi-join or an anti-join that keeps the index search.
+/// A SQLite CAST in the inner WHERE cannot fail, so it keeps the rewrite.
 #[test]
 fn count_comparison_uses_a_semi_or_anti_join() -> anyhow::Result<()> {
     let database =
@@ -270,12 +271,15 @@ fn count_comparison_uses_a_semi_or_anti_join() -> anyhow::Result<()> {
     connection.execute("CREATE INDEX inner_rows_outer_id ON inner_rows(outer_id)")?;
 
     let count = "(SELECT count(*) FROM inner_rows i WHERE i.outer_id = o.id)";
+    let count_with_cast = "(SELECT count(*) FROM inner_rows i
+                            WHERE i.outer_id = o.id AND CAST(i.value AS INTEGER) > 2)";
     for test in [
         format!("{count} > 0"),
         format!("1 <= {count}"),
         format!("0 < {count}"),
         format!("{count} = 0"),
         format!("{count} <= 0"),
+        format!("{count_with_cast} > 0"),
     ] {
         let query = format!("SELECT id FROM outer_rows o WHERE id % 100 = 0 AND {test}");
         assert_that!(explain(&connection, &query))

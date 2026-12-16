@@ -885,6 +885,8 @@ fn translate_cast_expr(
     let ast::Expr::Cast { expr, type_name } = expr else {
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
+    // A new step that can fail must also make `cast_can_fail` answer "can
+    // fail", or a plan that stops at the first matching row hides its error.
     let env = TypeEnv::new(referenced_tables, resolver);
     let applied = apply_dialect_cast(
         expr,
@@ -1116,39 +1118,43 @@ fn subscript_of_type(
 }
 
 /// Whether the CAST of `operand` to `type_name` can fail for some value of
-/// `operand`. It follows the steps of [translate_cast_expr]: only SQLite's
-/// CAST, which applies an affinity, never fails. A cast that the dialect
-/// decides, the OUTPUT of a custom type before the cast, the ENCODE of a
-/// custom type and the check of array elements can each reject a value.
-pub(super) fn cast_can_fail(
-    operand: &ast::Expr,
-    type_name: Option<&ast::Type>,
-    env: &TypeEnv,
-) -> bool {
-    let Some(type_name) = type_name else {
-        return false;
+/// `operand`. Only the engine's affinity cast, with no custom type at either
+/// end, never fails. Each other step of [translate_cast_expr] can reject a
+/// value, so this answers "can fail" for all of them, also where a step
+/// happens to accept every value.
+pub(super) fn cast_can_fail(operand: &ast::Expr, type_name: &ast::Type, env: &TypeEnv) -> bool {
+    // Every check before the last returns "can fail", so the order does not
+    // change the answer. The cheap checks come first: the dialect's decision
+    // can copy the operand.
+    if type_name.array_dimensions > 0 {
+        return true;
+    }
+    // An error here also fails the translation of the CAST, so the answer
+    // only picks a plan; "can fail" keeps the plan the query had.
+    if !matches!(custom_type_cast_chain(type_name, env.schema()), Ok(None)) {
+        return true;
+    }
+    let source = type_of(operand, env);
+    let source_element = match &source {
+        ExprType::Array { element, .. } => &**element,
+        source => source,
     };
-    // A cast that the dialect refuses fails the statement, so the answer
-    // cannot change a result. "Can fail" keeps the caller's plan unchanged.
-    let Ok(CastDecision::EngineRules) = apply_dialect_cast(
+    if matches!(source_element, ExprType::Custom { .. }) {
+        return true;
+    }
+    match apply_dialect_cast(
         operand,
         Some(type_name),
         crate::dialect::CastContext::Explicit,
         env,
-    ) else {
-        return true;
-    };
-    if type_name.array_dimensions > 0 {
-        return true;
+    ) {
+        Ok(CastDecision::EngineRules) => false,
+        // The dialect's conversion can reject a value, such as `'abc'::int`
+        // in PostgreSQL.
+        Ok(CastDecision::Applied(_)) => true,
+        // The translation of the CAST raises the same error.
+        Err(_) => true,
     }
-    let source_element = match type_of(operand, env) {
-        super::expr_type::ExprType::Array { element, .. } => *element,
-        source => source,
-    };
-    if matches!(source_element, super::expr_type::ExprType::Custom { .. }) {
-        return true;
-    }
-    !matches!(custom_type_cast_chain(type_name, env.schema()), Ok(None))
 }
 
 /// What the dialect decides about the CAST of `operand`. A CAST without a

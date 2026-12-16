@@ -469,8 +469,14 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
         if let ast::Expr::TypedCall { function, .. } = expr {
             can_fail |= !env.dialect().typing().function(*function).leakproof;
         }
-        if let ast::Expr::Cast { expr, type_name } = expr {
-            can_fail |= super::translator::cast_can_fail(expr, type_name.as_ref(), env);
+        // A CAST without a type name is SQLite's cast to NUMERIC, which
+        // cannot fail.
+        if let ast::Expr::Cast {
+            expr: operand,
+            type_name: Some(type_name),
+        } = expr
+        {
+            can_fail |= super::translator::cast_can_fail(operand, type_name, env);
         }
         if matches!(
             expr,
