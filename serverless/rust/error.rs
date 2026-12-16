@@ -49,6 +49,9 @@ pub enum Error {
     /// example a non-integer value written to an INTEGER PRIMARY KEY column.
     #[error("{0}")]
     Mismatch(String),
+    /// The driver cannot perform this operation.
+    #[error("{0}")]
+    Unsupported(String),
     /// The HTTP request itself failed: connection failure, timeout, or a
     /// non-200 response from the server (section 9.3).
     #[error("{0}")]

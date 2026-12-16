@@ -37,23 +37,32 @@ database file.
 
 ## Size limits
 
-The embedded Rust driver lets you set three byte limits on a connection.
-For example, `conn.set_sql_limits(1024, 2048, 8192)?` limits each TEXT or
-BLOB to 1024 bytes, each result row to 2048 bytes, and the packed records
-for one `RETURNING` clause to 8192 bytes. For the row limit, numbers count
-as eight bytes and NULL counts as one byte. The driver returns
-`Error::TooBig` when a limit is exceeded.
+The embedded Rust driver lets you set three byte limits on a connection
+with `turso::SqlLimits`.
+Each field is an `Option<usize>`, and `None` restores the engine default.
+For example, this limits each TEXT or BLOB to 1024 bytes, each result row to
+2048 bytes, and the packed records for one `RETURNING` clause to 8192 bytes:
 
-Use `usize::MAX` to restore a default. The engine still limits generated
-blobs to 1,000,000,000 bytes. These limits do not bound the memory used
-by sorts or the total size of a streamed query.
+```rust
+conn.set_sql_limits(turso::SqlLimits {
+    max_value_bytes: Some(1024),
+    max_row_bytes: Some(2048),
+    max_returning_bytes: Some(8192),
+})?;
+```
 
-Turso stores TEXT as UTF-8. When a BLOB contains invalid UTF-8, a cast
-to TEXT replaces each invalid sequence with U+FFFD. For example, 40
-bytes of `0xFF` become 40 characters that take 120 bytes. A configured
-value limit of 100 bytes rejects this cast. Without a configured value
-limit, the cast keeps its previous behavior even if the resulting TEXT
-exceeds 1,000,000,000 bytes. SQLite keeps the original bytes instead.
+For the row limit, numbers count as eight bytes and NULL counts as one
+byte. The driver returns `Error::TooBig` when a limit is exceeded. The
+engine always limits a TEXT or BLOB to 1,000,000,000 bytes, and a larger
+`max_value_bytes` does not raise that ceiling. These limits do not bound the
+memory used by sorts or the total size of a streamed query.
+
+Turso stores TEXT as UTF-8. When a BLOB contains invalid UTF-8, a cast to
+TEXT replaces each invalid sequence with U+FFFD. For example, 40 bytes of
+`0xFF` become 40 characters that take 120 bytes. The value limit applies to
+the converted text, so a limit of 119 bytes rejects this cast and a limit
+of 120 bytes accepts it. The operation checks the converted size before it
+allocates. SQLite keeps the original bytes instead.
 
 ## Type Affinity
 

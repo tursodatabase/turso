@@ -1231,8 +1231,12 @@ impl TursoConnection {
     pub fn set_query_timeout(&self, duration: Duration) {
         self.connection.set_query_timeout(duration);
     }
-    pub fn set_sql_limits(&self, value: usize, row: usize, returning: usize) {
-        self.connection.set_sql_limits(value, row, returning);
+    pub fn set_sql_limits(&self, limits: turso_core::SqlLimits) {
+        self.connection.set_sql_limits(limits);
+    }
+
+    pub fn get_sql_limits(&self) -> turso_core::SqlLimits {
+        self.connection.get_sql_limits()
     }
 
     /// Get the current per-statement query timeout (`Duration::ZERO` when disabled).
