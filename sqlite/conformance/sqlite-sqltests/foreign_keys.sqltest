@@ -7797,3 +7797,19 @@ test fk-delete-parent-with-text-child-in-index-on-key {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+# x has no type, so the text '1' in ci does not equal the parent key 1.
+@cross-check-integrity
+test fk-delete-untyped-parent-with-text-in-index-on-key {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(x PRIMARY KEY);
+    CREATE TABLE c(b TEXT REFERENCES p(x));
+    CREATE INDEX ci ON c(b);
+    INSERT INTO p VALUES (1), ('1');
+    INSERT INTO c VALUES ('1');
+    DELETE FROM p WHERE x = 1;
+    SELECT x FROM p;
+}
+expect {
+    1
+}

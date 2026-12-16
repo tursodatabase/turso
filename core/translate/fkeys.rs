@@ -26,6 +26,7 @@ use crate::{
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
+        affinity::Affinity,
         builder::{CursorType, QueryMode},
         insn::{CmpInsFlags, ConstraintInfo, FkCount, Insn, Subprogram},
         BranchOffset, PreparedProgram,
@@ -213,14 +214,14 @@ pub fn open_read_table(program: &mut ProgramBuilder, tbl: &Arc<BTreeTable>, db: 
 }
 
 /// Copy `len` registers starting at `src_start` to a fresh block and apply index affinities.
+/// A key column compared with BLOB affinity gets none, as in SQLite.
 /// Returns the destination start register.
 #[inline]
 fn copy_with_affinity(
     program: &mut ProgramBuilder,
     src_start: usize,
     len: usize,
-    idx: &Index,
-    aff_from_tbl: &BTreeTable,
+    fk_ref: &ResolvedFkRef,
 ) -> usize {
     let dst = program.alloc_registers(len);
     for i in 0..len {
@@ -234,7 +235,17 @@ fn copy_with_affinity(
         program.emit_insn(Insn::Affinity {
             start_reg: dst,
             count,
-            affinities: build_index_affinity_string(idx, aff_from_tbl),
+            affinities: fk_ref
+                .columns
+                .iter()
+                .map(|column| {
+                    match column.comparison_affinity {
+                        Affinity::Blob => Affinity::Blob,
+                        _ => fk_ref.child_table.columns()[column.child_pos].affinity(),
+                    }
+                    .aff_mask()
+                })
+                .collect(),
         });
     }
     dst
@@ -2535,7 +2546,7 @@ where
 
     if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
         let icur = open_read_index(program, &idx, database_id);
-        let probe = copy_with_affinity(program, parent_key_start, ncols, &idx, &fk_ref.child_table);
+        let probe = copy_with_affinity(program, parent_key_start, ncols, fk_ref);
         index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
     } else {
         table_scan_match_any(
