@@ -1741,9 +1741,12 @@ fn bind_id(
     if alias.is_none() || !scope.aliases_before_columns {
         let joined_tables = referenced_tables.joined_tables();
         // First check joined tables
-        if let Some(resolved_column) =
-            resolve_unqualified_column_except(joined_tables, id.as_str(), excluded)?
-        {
+        if let Some(resolved_column) = resolve_unqualified_column_except(
+            joined_tables,
+            id.as_str(),
+            excluded,
+            resolver.statement.is_some(),
+        )? {
             *expr = resolved_column.expr;
             // FULL JOIN can make the merged value read several table columns.
             for (table_id, column_index) in resolved_column.source_columns {
@@ -2750,6 +2753,9 @@ fn bind_subquery(
         connection,
         crate::translate::select::SelectSource::Query,
     )?;
+    if let Some(typing) = resolver.statement {
+        typing.subquery(subquery_id, is_exists);
+    }
     let column_count = plan.select_result_columns().len();
     let query_type = if is_exists {
         SubqueryType::Exists { result_reg: 0 }
@@ -2866,6 +2872,9 @@ fn copy_subqueries_of_alias_value(
         if let Some(types) = resolver.in_subquery_column_types.get(*subquery_id) {
             let types = types.to_vec();
             resolver.in_subquery_column_types.insert(copy_id, types);
+        }
+        if let Some(typing) = resolver.statement {
+            typing.copy_subquery(*subquery_id, copy_id);
         }
         copy.internal_id = copy_id;
         copy.same_query = None;
@@ -3022,8 +3031,13 @@ fn record_of_named_row(
     let identifier = normalize_ident(tables.ident_rules(), identifier.as_str());
     let excluded = scope.hidden_tables;
     if !is_star
-        && (resolve_unqualified_column_except(tables.joined_tables(), &identifier, excluded)?
-            .is_some()
+        && (resolve_unqualified_column_except(
+            tables.joined_tables(),
+            &identifier,
+            excluded,
+            false,
+        )?
+        .is_some()
             || resolve_unqualified_outer_name(tables, scope, &identifier)?.is_some())
     {
         return Ok(None);
@@ -3317,6 +3331,7 @@ fn resolve_unqualified_outer_name<'s>(
             table_references.ident_rules(),
             &tables,
             column_name,
+            false,
             |outer_ref| outer_ref.join_info.as_ref(),
             |outer_ref| {
                 lookup_unqualified_column(&outer_ref.table, column_name, !has_declared_column)

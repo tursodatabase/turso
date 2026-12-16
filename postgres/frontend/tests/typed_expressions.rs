@@ -381,6 +381,19 @@ fn prepare_rejects_unsupported_syntax() {
 }
 
 #[test]
+fn using_star_has_one_column_order_for_types_and_values() {
+    let conn = connect();
+    let mut stmt = conn
+        .prepare("SELECT * FROM (VALUES ('abc'::text,7)) l(a,k) JOIN (VALUES (7)) r(k) USING(k)")
+        .unwrap();
+    let row = stmt.run_collect_rows().unwrap().remove(0);
+    assert_eq!(row[0].as_int(), Some(7));
+    assert_eq!(row[1].to_text(), Some("abc"));
+    let mut stmt = conn.prepare("SELECT x+1 FROM (SELECT * FROM (VALUES (99,7)) l(a,k) JOIN (VALUES (7)) r(k) USING(k)) j(x,y)").unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap()[0][0].as_int(), Some(8));
+}
+
+#[test]
 fn group_by_checks_an_alias_only_when_no_input_column_matches() {
     let conn = connect();
     conn.execute("CREATE TABLE grouping(i integer)").unwrap();

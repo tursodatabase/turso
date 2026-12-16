@@ -228,6 +228,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn merged_columns_first(&self) -> bool {
+        false
+    }
+
     fn unknown_qualifier_is_missing_table(&self) -> bool {
         false
     }

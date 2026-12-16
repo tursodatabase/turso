@@ -464,6 +464,7 @@ fn resolve_view_column(sources: &[ViewSource], column_name: &str) -> Option<View
         rules_of_sources(sources),
         sources,
         column_name,
+        false,
         |source| source.join_info.as_ref(),
         |source| match source
             .columns

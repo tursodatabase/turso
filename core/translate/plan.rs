@@ -1711,7 +1711,7 @@ pub fn resolve_unqualified_column(
     tables: &[JoinedTable],
     column_name: &str,
 ) -> Result<Option<ResolvedColumn>> {
-    resolve_unqualified_column_except(tables, column_name, &[])
+    resolve_unqualified_column_except(tables, column_name, &[], false)
 }
 
 /// Like [resolve_unqualified_column], but the tables in `excluded` have no columns.
@@ -1719,6 +1719,7 @@ pub fn resolve_unqualified_column_except(
     tables: &[JoinedTable],
     column_name: &str,
     excluded: &[TableInternalId],
+    merge_types: bool,
 ) -> Result<Option<ResolvedColumn>> {
     let lookup = |table: &JoinedTable, include_rowid_names: bool| {
         if excluded.contains(&table.internal_id) {
@@ -1739,6 +1740,7 @@ pub fn resolve_unqualified_column_except(
         rules_of_tables(tables),
         tables,
         column_name,
+        merge_types,
         |table| table.join_info.as_ref(),
         |table| lookup(table, !has_declared_column),
     );
@@ -1797,6 +1799,7 @@ pub fn unqualified_column_sources<'a, S>(
     rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
     column_name: &str,
+    merge_types: bool,
     join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
     lookup: impl Fn(&'a S) -> ColumnLookup,
 ) -> UnqualifiedColumnSources {
@@ -1807,7 +1810,10 @@ pub fn unqualified_column_sources<'a, S>(
         let using_join_type = join_info(source)
             .filter(|join_info| join_info.merges_column(rules, column_name))
             .map(|join_info| join_info.join_type);
-        if already_found && matches!(using_join_type, Some(JoinType::Inner | JoinType::LeftOuter)) {
+        if !merge_types
+            && already_found
+            && matches!(using_join_type, Some(JoinType::Inner | JoinType::LeftOuter))
+        {
             continue;
         }
         let column_index = match lookup(source) {
@@ -1827,6 +1833,7 @@ pub fn unqualified_column_sources<'a, S>(
         match using_join_type {
             // A repeated name is valid only when this source merged it with USING.
             None => ambiguous = true,
+            Some(_) if merge_types => found.push((source_index, column_index)),
             Some(JoinType::RightOuter) => {
                 found.clear();
                 ambiguous = false;

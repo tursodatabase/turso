@@ -557,6 +557,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn merged_columns_first(&self) -> bool {
+        true
+    }
+
     fn unknown_qualifier_is_missing_table(&self) -> bool {
         true
     }

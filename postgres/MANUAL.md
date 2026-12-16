@@ -1097,3 +1097,8 @@ The PostgreSQL frontend reports SQLSTATE `0A000` for XML types,
 expressions and built-in functions. For example, both
 `SELECT XMLPARSE(DOCUMENT '<x/>')` and `SELECT '<'::xml` fail with
 this error.
+
+### `SELECT` with `USING`
+
+`SELECT *` lists the columns of a `USING` join first, in the order
+that they appear in `USING`.

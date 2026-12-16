@@ -439,6 +439,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// comma: the condition only sees `b` and `c`.
     fn join_condition_reads_only_tables_since_comma(&self) -> bool;
 
+    /// Whether star expansion puts the merged columns first in USING order.
+    fn merged_columns_first(&self) -> bool;
+
     /// Whether a qualified name such as `x.y`, where no table in scope is
     /// named `x`, is reported as a missing table instead of a missing column.
     ///

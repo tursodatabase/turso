@@ -688,7 +688,7 @@ fn cte_table_from_plan(
 
     match cte_query_plan {
         Plan::Select(_) | Plan::CompoundSelect { .. } | Plan::RecursiveCte(_) => {
-            Ok(Box::new(JoinedTable::new_subquery_from_plan(
+            let table = JoinedTable::new_subquery_from_plan(
                 cte_definition.name.clone(),
                 cte_query_plan,
                 None,
@@ -698,7 +698,11 @@ fn cte_table_from_plan(
                 Some(cte_definition.cte_id),
                 cte_definition.materialize_hint,
                 resolver,
-            )?))
+            )?;
+            if let Some(typing) = resolver.statement {
+                typing.record_source(table.internal_id, &table.table, false)?;
+            }
+            Ok(Box::new(table))
         }
         Plan::Delete(_) | Plan::Update(_) => {
             crate::bail_parse_error!("DELETE/UPDATE queries are not supported in CTEs")
@@ -780,10 +784,14 @@ fn prepare_recursive_cte_plan(
     );
     cte_definition.recursive_input.replace(None);
 
+    let recursive_query = recursive_query?;
+    if let Some(typing) = resolver.statement {
+        typing.recursive(input_table_id, recursive_compound_operator)?;
+    }
     finish_recursive_cte_plan(
         cte_definition,
         initial_query,
-        recursive_query?,
+        recursive_query,
         input_table_id,
         recursive_compound_operator,
         body_scope,
@@ -907,6 +915,9 @@ fn set_recursive_input_table(
         resolver,
     )?;
     let input_table_id = input_table.internal_id;
+    if let Some(typing) = resolver.statement {
+        typing.record_source(input_table_id, &input_table.table, true)?;
+    }
     cte_definition
         .recursive_input
         .replace(Some((input_table.table, input_table_id)));
@@ -1303,6 +1314,9 @@ fn add_subquery_table(
         false, // No materialize hint for inline subqueries
         resolver,
     )?;
+    if let Some(typing) = resolver.statement {
+        typing.record_source(joined_table.internal_id, &joined_table.table, false)?;
+    }
     joined_table.has_alias = maybe_alias.is_some();
     table_references.add_joined_table(joined_table);
     Ok(())
@@ -1496,7 +1510,7 @@ fn parenthesized_join_output_columns(
             Table::Virtual(_) => true,
             Table::FromClauseSubquery(_) | Table::RecursiveCteInput(_) => false,
         };
-        if !has_rowid {
+        if !has_rowid || resolver.statement.is_some() {
             continue;
         }
         // SQLite uses the first rowid alias that is not a declared column.
@@ -1628,10 +1642,21 @@ fn parse_table(
         schema.get_table(namespace.id, table_name.as_str())
     });
     if let Some(table) = table {
+        let definition = resolver.statement.and_then(|_| {
+            resolver.with_schema(database_id, |schema| {
+                schema
+                    .get_materialized_view(namespace.id, table_name.as_str())
+                    .map(|v| v.lock().select_stmt.clone())
+            })
+        });
+        let id = program.table_reference_counter.next();
+        if let Some(definition) = definition {
+            bind_materialized_view(definition, id, &table, resolver, program, connection)?;
+        }
         return add_schema_table(
             table_references,
             resolver,
-            program,
+            id,
             vtab_predicates,
             &table,
             namespace,
@@ -1672,6 +1697,7 @@ fn parse_table(
             normalized_qualified_name,
             table_name,
             maybe_alias,
+            connection,
         );
     }
 
@@ -1918,7 +1944,7 @@ fn add_recursive_input_table(
 fn add_schema_table(
     table_references: &mut TableReferences,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    internal_id: TableInternalId,
     vtab_predicates: &mut Vec<Expr>,
     table: &Table,
     namespace: NamespaceRef,
@@ -1930,7 +1956,6 @@ fn add_schema_table(
 ) -> Result<()> {
     let alias =
         maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
-    let internal_id = program.table_reference_counter.next();
     let mut permissions = None;
     let tbl_ref = if let Table::Virtual(tbl) = table {
         if let VirtualTableType::Pragma(pragma) = &tbl.vtab_type {
@@ -2147,6 +2172,7 @@ fn add_materialized_view_table(
     normalized_qualified_name: String,
     table_name: &ast::Name,
     maybe_alias: Option<&As>,
+    connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let database_id = namespace.database_id;
     // Every materialized view carries an explicit storage-version marker,
@@ -2186,6 +2212,7 @@ fn add_materialized_view_table(
     // This is a materialized view with storage - treat it as a regular BTree table
     // Create a BTreeTable from the view's metadata
     let columns = view_guard.column_schema.flat_columns()?;
+    let definition = resolver.statement.map(|_| view_guard.select_stmt.clone());
     let btree_table = Arc::new(crate::schema::BTreeTable::new(
         resolver.schema().ident_rules(),
         root_page,
@@ -2199,6 +2226,18 @@ fn add_materialized_view_table(
         None,
     ));
     drop(view_guard);
+    let table = Table::BTree(btree_table);
+    let internal_id = program.table_reference_counter.next();
+    if let Some(definition) = definition {
+        bind_materialized_view(
+            definition,
+            internal_id,
+            &table,
+            resolver,
+            program,
+            connection,
+        )?;
+    }
 
     let alias =
         maybe_alias.map(|a| normalize_ident(resolver.schema().ident_rules(), a.name().as_str()));
@@ -2209,10 +2248,10 @@ fn add_materialized_view_table(
             index: None,
         }),
         unmatched_right_rows_plan: None,
-        table: Table::BTree(btree_table),
+        table,
         has_alias: alias.is_some(),
         identifier: alias.unwrap_or(normalized_qualified_name),
-        internal_id: program.table_reference_counter.next(),
+        internal_id,
         join_info: None,
         col_used_mask: ColumnUsedMask::default(),
         column_use_counts: Vec::new(),
@@ -2224,6 +2263,28 @@ fn add_materialized_view_table(
         permissions,
     });
     Ok(())
+}
+
+/// A materialized view reads stored rows. Its defining query supplies the
+/// result types to the statement that reads them.
+fn bind_materialized_view(
+    definition: Select,
+    id: TableInternalId,
+    table: &Table,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    bind_select_plan(
+        definition,
+        resolver,
+        program,
+        &[],
+        &BindScope::default(),
+        QueryDestination::Unset,
+        connection,
+    )?;
+    resolver.statement.unwrap().record_source(id, table, false)
 }
 
 /// Returns the error for a name in a FROM clause that refers to no CTE, table,
@@ -2475,9 +2536,6 @@ fn plan_join_constraint(
                         is_rowid_alias: right_col.is_rowid_alias(),
                     };
 
-                    // USING makes one merged column whose type PostgreSQL derives
-                    // from both sides, so the pair must pass the result check even
-                    // where a comparison of it is allowed.
                     check_comparable_results(
                         [&left_column.expr, &right_column_expr].into_iter(),
                         &ExprContext::new(Some(&*table_references), resolver),
@@ -2641,7 +2699,31 @@ pub(super) fn expand_star(
     // Most tables have few columns, so the reads of 8 columns are inline.
     let mut used_columns: SmallVec<[(TableInternalId, usize); 8]> =
         SmallVec::with_capacity(column_count);
+    let mut starts = Vec::new();
+    let merged_first = resolver.catalog.dialect.merged_columns_first();
     for (table_index, table) in tables.iter().enumerate() {
+        if merged_first {
+            starts.push(out_columns.len());
+            if let Some(join) = table
+                .join_info
+                .as_ref()
+                .filter(|join| !join.using.is_empty())
+            {
+                // A comma starts a new FROM item. Each successive JOIN puts
+                // its merged columns ahead of the rest of that item only.
+                let origin =
+                    WhereTermOrigin::Join(JoinOrigin::new(table.internal_id, join.is_outer()));
+                let first = starts[table_references.tables_hidden_from_term(origin).len()];
+                let rules = resolver.schema().ident_rules();
+                for (i, name) in join.using.iter().enumerate() {
+                    let rest = &mut out_columns[first + i..];
+                    let pos = rest.iter().position(|col| matches!(col,
+                        ResultColumn::Expr(_, Some(alias)) if crate::schema::ident::same(rules, alias.name().as_str(), name.as_str())
+                    )).ok_or_else(|| crate::LimboError::ParseError(format!("missing USING column: {}", name.as_str())))?;
+                    rest[..=pos].rotate_right(1);
+                }
+            }
+        }
         // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
         // and should not contribute columns to SELECT *.
         if table
@@ -2728,8 +2810,13 @@ pub(super) fn expand_star(
                     column_name
                 );
             }
-            let resolved_column =
-                resolve_star_column(tables, table_index, column_index, column_name)?;
+            let resolved_column = resolve_star_column(
+                tables,
+                table_index,
+                column_index,
+                column_name,
+                resolver.statement.is_some(),
+            )?;
             used_columns.extend(resolved_column.source_columns);
             out_columns.push(star_result_column(
                 table,
@@ -2844,7 +2931,7 @@ pub(crate) fn append_table_star(
             column_index = rebind_parenthesized_star_column(table, column_name)?;
         }
         let mut resolved_column =
-            resolve_star_column(tables, table_index, column_index, column_name)?;
+            resolve_star_column(tables, table_index, column_index, column_name, false)?;
         if let Some((direct_index, _)) = first_direct_match {
             if let StarSourceMatch::Merged { first_table_index } =
                 parenthesized_star_source_match(tables, direct_index, column_name)
@@ -2933,10 +3020,21 @@ fn resolve_star_column(
     table_index: usize,
     column_index: usize,
     column_name: &str,
+    merge_types: bool,
 ) -> Result<ResolvedColumn> {
     let later_joins = tables[table_index + 1..]
         .iter()
         .filter_map(|table| table.join_info.as_ref());
+    if merge_types
+        && later_joins
+            .clone()
+            .any(|join| join.merges_column(tables[table_index].table.ident_rules(), column_name))
+    {
+        return Ok(
+            super::plan::resolve_unqualified_column_except(tables, column_name, &[], true)?
+                .expect("a star column exists"),
+        );
+    }
     if star_column_uses_merged_value(
         tables[table_index].table.ident_rules(),
         later_joins,

@@ -78,6 +78,8 @@ SELECT sum(i) OVER w FROM ty WINDOW w AS (ORDER BY i)
 SELECT row_number() OVER (ORDER BY i ROWS i PRECEDING) FROM ty
 SELECT i::int FROM ty GROUP BY 1
 SELECT 1 AS x UNION SELECT 2 ORDER BY x
+SELECT t.i FROM ty, LATERAL (SELECT ty.i) t
+SELECT t.i FROM ty, (SELECT ty.i) t
 SELECT generate_series FROM generate_series(1,4)
 SELECT * FROM generate_series(1,2) g
 SELECT * FROM unnest(ARRAY[1,2]) AS x
@@ -110,7 +112,9 @@ SELECT (SELECT 1 FROM ty WHERE false), EXISTS(SELECT 1 FROM ty WHERE true)
 SELECT (CASE WHEN 1 THEN 2 END)
 SELECT (ARRAY['1','2']::int[])[2:3]
 SELECT 1 + ANY(array[1,2])
+SELECT a, d FROM ty NATURAL JOIN ty AS y
 SELECT CASE WHEN false THEN row_number() OVER () ELSE 0 END
+SELECT pg_temp.ty.i FROM pg_temp.ty
 SELECT i FROM ty WHERE row_number() OVER ()=1
 SELECT i FROM ty GROUP BY sum(i)
 SELECT 1 FROM ty LIMIT sum(i)
@@ -238,6 +242,10 @@ SELECT i FROM ty UNION SELECT i FROM ty ORDER BY i
 SELECT int4(DISTINCT '1')
 SELECT int4('1' ORDER BY 1)
 SELECT i FROM ty GROUP BY nosuch ORDER BY 99
+SELECT l.i FROM ty l JOIN ty r USING (i) GROUP BY i
+SELECT r.i FROM ty l JOIN ty r USING (i) GROUP BY i
+SELECT r.i FROM ty l RIGHT JOIN ty r USING (i) GROUP BY i
+SELECT l.i FROM ty l FULL JOIN ty r USING (i) GROUP BY i
 SELECT (1,2) < ((SELECT nosuch(1)),1,2)
 SELECT 'x' || ANY ((SELECT ARRAY[nosuch(1)])::text[])
 SELECT (SELECT ROW(nosuch(1), nope.i))
@@ -756,6 +764,7 @@ SELECT (SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8)) FROM (
 SELECT (SELECT percentile_cont(stddev(x)) WITHIN GROUP (ORDER BY interval '1 hour')) FROM ty
 SELECT (SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8)) FROM ty
 SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8) FROM ty
+SELECT k FROM (SELECT '{}'::jsonb AS k) l JOIN (SELECT ''::bytea AS k) r USING(k)
 SELECT json_object(ARRAY['x','y'])
 SELECT jsonb_object(NULL::text[])
 SELECT jsonb_object(ARRAY['x'],ARRAY['y'])
