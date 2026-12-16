@@ -5037,66 +5037,47 @@ impl PostgreSQLTranslator {
 
     fn translate_binary_expr(
         &self,
-        a_expr: &pg_query::protobuf::AExpr,
+        expr: &pg_query::protobuf::AExpr,
     ) -> Result<ast::Expr, ParseError> {
-        let names = extract_key_columns(&a_expr.name)?;
+        let names = extract_key_columns(&expr.name)?;
         if names.is_empty() {
             return Err(ParseError::internal_error(
                 "Missing operator name".to_string(),
             ));
         }
         let op_name = match unqualified_name(&names, is_pg_catalog) {
-            Some(name) => name.clone(),
+            Some(name) => name.as_str(),
             None => {
                 return Err(ParseError::not_supported(
                     "an operator qualified with a schema other than pg_catalog",
                 ))
             }
         };
-        let op_name = op_name.as_str();
-
-        // Handle unary operators (no left expression)
-        if a_expr.lexpr.is_none() {
-            let rhs = a_expr
-                .rexpr
-                .as_ref()
-                .ok_or_else(|| ParseError::internal_error("Missing right expression"))?;
-            let operand = self.translate_operand(rhs)?;
-            return match op_name {
-                "+" => Ok(ast::Expr::Unary(
-                    ast::UnaryOperator::Positive,
-                    Box::new(operand),
-                )),
-                "-" => Ok(ast::Expr::Unary(
-                    ast::UnaryOperator::Negative,
-                    Box::new(operand),
-                )),
-                "~" => Ok(ast::Expr::Unary(
-                    ast::UnaryOperator::BitwiseNot,
-                    Box::new(operand),
-                )),
-                _ => Err(ParseError::sqlstate(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    format!("Unsupported unary operator: {op_name}"),
-                )),
+        let right = expr
+            .rexpr
+            .as_deref()
+            .ok_or_else(|| ParseError::internal_error("Missing right expression"))?;
+        let Some(left) = expr.lexpr.as_deref() else {
+            let op = match op_name {
+                "+" => ast::UnaryOperator::Positive,
+                "-" => ast::UnaryOperator::Negative,
+                "~" => ast::UnaryOperator::BitwiseNot,
+                _ => {
+                    return Err(ParseError::sqlstate(
+                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        format!("Unsupported unary operator: {op_name}"),
+                    ))
+                }
             };
-        }
-
-        // Translate left and right expressions
-        let left = Box::new(self.translate_operand(a_expr.lexpr.as_ref().unwrap())?);
-
-        let right = if let Some(rexpr) = &a_expr.rexpr {
-            Box::new(self.translate_operand(rexpr)?)
-        } else {
-            return Err(ParseError::internal_error(
-                "Missing right expression".to_string(),
+            return Ok(ast::Expr::Unary(
+                op,
+                Box::new(self.translate_operand(right)?),
             ));
         };
-
+        let left = Box::new(self.translate_operand(left)?);
+        let right = Box::new(self.translate_operand(right)?);
         match op_name {
             "~*" | "!~*" => {
-                // Adding the case flag here would let text concatenation
-                // convert a non-text pattern before operator resolution.
                 return Ok(operator_call(op_name, op_name, vec![*left, *right]));
             }
             "~" | "!~" => {
@@ -5400,6 +5381,19 @@ impl PostgreSQLTranslator {
         a_expr: &pg_query::protobuf::AExpr,
         not: bool,
     ) -> Result<ast::Expr, ParseError> {
+        let [lhs, start, end] = self.between_operands(a_expr)?;
+        Ok(ast::Expr::Between {
+            lhs: Box::new(lhs),
+            not,
+            start: Box::new(start),
+            end: Box::new(end),
+        })
+    }
+
+    fn between_operands(
+        &self,
+        a_expr: &pg_query::protobuf::AExpr,
+    ) -> Result<[ast::Expr; 3], ParseError> {
         // BETWEEN: lexpr is the test expression, rexpr is a List of [low, high]
         let lhs = a_expr
             .lexpr
@@ -5427,12 +5421,7 @@ impl PostgreSQLTranslator {
         let start = self.translate_operand(&items[0])?;
         let end = self.translate_operand(&items[1])?;
 
-        Ok(ast::Expr::Between {
-            lhs: Box::new(lhs),
-            not,
-            start: Box::new(start),
-            end: Box::new(end),
-        })
+        Ok([lhs, start, end])
     }
 
     /// The expression that a call of a function with the body `source`
