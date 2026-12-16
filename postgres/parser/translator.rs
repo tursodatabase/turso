@@ -3889,9 +3889,23 @@ impl PostgreSQLTranslator {
                 "cannot call populate_composite on a scalar".into(),
             ),
         };
+        let arg = ast::Expr::Cast {
+            binding: None,
+            expr: arg.clone(),
+            type_name: Some(ast::Type {
+                name: if func_name.starts_with("jsonb_") {
+                    "jsonb"
+                } else {
+                    "json"
+                }
+                .into(),
+                size: None,
+                array_dimensions: 0,
+            }),
+        };
         let checked_arg = json_type_or_raise(
-            json_type(vec![arg.clone()]),
-            (**arg).clone(),
+            json_type(vec![Box::new(arg.clone())]),
+            arg,
             arg_type,
             &other_type_errors,
             &scalar_error,
@@ -3960,7 +3974,8 @@ impl PostgreSQLTranslator {
                 // the same name, the last one counts, as in PostgreSQL. A JSON
                 // path of SQLite finds the first one. SQLite's operators then
                 // read the value of the field for the cast to the column type.
-                let field = Box::new(function_call(
+                let field = Box::new(operator_call(
+                    "->",
                     "jsonb_field",
                     vec![
                         source.clone(),
@@ -3992,7 +4007,15 @@ impl PostgreSQLTranslator {
                     ast::Expr::Case {
                         base: Some(Box::new(json_type(vec![field.clone()]))),
                         when_then_pairs,
-                        else_expr: Some(Box::new(extract(ast::Operator::ArrowRight))),
+                        else_expr: Some(Box::new(ast::Expr::Cast {
+                            binding: None,
+                            expr: Box::new(extract(ast::Operator::ArrowRight)),
+                            type_name: Some(ast::Type {
+                                name: "text".into(),
+                                size: None,
+                                array_dimensions: 0,
+                            }),
+                        })),
                     }
                 } else {
                     // The column type reads the field from its text, as in
@@ -5317,15 +5340,6 @@ impl PostgreSQLTranslator {
                     format!("a generated column does not support the {op_name} operator"),
                 ));
             }
-            // FIXME(pg-catalog): This hand-codes the right operand type of the pg_operator entry `jsonb ? text` with a cast, so that a parameter that the server binds as a number, such as 1, is read as text, as PostgreSQL reads a parameter of type unknown for a text operand. A lookup in pg_operator by the types of the operands, in an expression tree that carries PostgreSQL types, replaces this.
-            // The functions of ?|, ?&, #> and #>> read their text array
-            // operand themselves. A cast to a text array would also accept an
-            // array of numbers, which PostgreSQL rejects.
-            let key = if op_name == "?" {
-                text_cast(*right)
-            } else {
-                *right
-            };
             // FIXME(pg-catalog): PostgreSQL refuses a string literal or NULL without a type as the left operand of `->` and `#>` with 42725, because json and jsonb both have the operator. tursopg reads it as json, so that the result has a type and a comparison of the result is checked. Operator resolution in pg_operator replaces this.
             let document = match *left {
                 literal @ ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
@@ -5343,7 +5357,7 @@ impl PostgreSQLTranslator {
                 }
                 left => left,
             };
-            return Ok(function_call(func_name, vec![document, key]));
+            return Ok(operator_call(op_name, func_name, vec![document, *right]));
         }
 
         // Map PostgreSQL operators to Turso operators
@@ -5550,18 +5564,7 @@ impl PostgreSQLTranslator {
         not: bool,
     ) -> Result<ast::Expr, ParseError> {
         let array = self.translate_expr(rhs_node)?;
-        let call = ast::Expr::FunctionCall {
-            name: exact_name("array_contains"),
-            distinctness: None,
-            args: vec![Box::new(array), Box::new(lhs)],
-            order_by: vec![],
-            within_group: vec![],
-            filter_over: ast::FunctionTail {
-                filter_clause: None,
-                over_clause: None,
-            },
-            schema_expr: Default::default(),
-        };
+        let call = operator_call("=", "array_contains", vec![array, lhs]);
         Ok(if not {
             ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
         } else {
@@ -5620,12 +5623,12 @@ impl PostgreSQLTranslator {
             ));
         }
         if ignore_case {
-            let call = function_call("~~*", vec![lhs, rhs]);
-            return Ok(if not {
-                ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call))
-            } else {
-                call
-            });
+            // Stored expressions do not go through statement lowering.
+            if not && (self.translating_index.get() || self.translating_table_definition.get()) {
+                let call = operator_call("~~*", "~~*", vec![lhs, rhs]);
+                return Ok(ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(call)));
+            }
+            return Ok(operator_call(op_name, "~~*", vec![lhs, rhs]));
         }
         Ok(ast::Expr::Like {
             lhs: Box::new(lhs),
@@ -5835,12 +5838,16 @@ impl PostgreSQLTranslator {
             over_clause,
         };
 
+        let schema_expr = ast::CallBinding {
+            catalog_qualified: matches!(extract_key_columns(&func_call.funcname)?.as_slice(), [schema, _] if is_pg_catalog(schema)),
+            ..Default::default()
+        };
         // COUNT(*) and similar aggregate star calls
         if func_call.agg_star {
             return Ok(ast::Expr::FunctionCallStar {
                 name: exact_name(func_name),
                 filter_over,
-                schema_expr: Default::default(),
+                schema_expr,
             });
         }
 
@@ -6010,7 +6017,7 @@ impl PostgreSQLTranslator {
             order_by,
             within_group,
             filter_over,
-            schema_expr: Default::default(),
+            schema_expr,
         })
     }
 
@@ -9242,7 +9249,15 @@ fn json_type(args: Vec<Box<ast::Expr>>) -> ast::Expr {
             filter_clause: None,
             over_clause: None,
         },
-        schema_expr: Default::default(),
+        // This is an engine call inside the record projection. It
+        // reports a text label and has no entry in pg_proc.
+        schema_expr: ast::CallBinding {
+            result: Some(ast::DialectType {
+                id: ast::TypeId(25),
+                modifier: ast::TypeMod::NONE,
+            }),
+            ..Default::default()
+        },
     }
 }
 
@@ -9297,7 +9312,16 @@ fn json_type_or_raise(
 fn int8_cast_operand(arg: &pg_query::protobuf::Node, operand: ast::Expr) -> ast::Expr {
     match numeric_literal_text(arg) {
         Some(literal) if numeric_literal_exceeds_int8(literal) => {
-            function_call("int8_out_of_range", vec![])
+            // The error is raised only if execution reaches this operand.
+            let mut call = function_call("int8_out_of_range", vec![]);
+            let ast::Expr::FunctionCall { schema_expr, .. } = &mut call else {
+                unreachable!()
+            };
+            schema_expr.result = Some(ast::DialectType {
+                id: ast::TypeId(20),
+                modifier: ast::TypeMod::NONE,
+            });
+            call
         }
         Some(literal) if numeric_literal_rounds_to_int8_max(literal) => {
             ast::Expr::Literal(ast::Literal::Numeric(i64::MAX.to_string()))
@@ -12389,6 +12413,15 @@ fn deparse_default_expr(node: &pg_query::protobuf::Node) -> Option<String> {
     }
 }
 
+fn operator_call(op: &str, name: &str, args: Vec<ast::Expr>) -> ast::Expr {
+    let mut expr = function_call(name, args);
+    let ast::Expr::FunctionCall { schema_expr, .. } = &mut expr else {
+        unreachable!()
+    };
+    schema_expr.operator = Some(op.into());
+    expr
+}
+
 fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     ast::Expr::FunctionCall {
         name: exact_name(name),
@@ -12401,19 +12434,6 @@ fn function_call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
             over_clause: None,
         },
         schema_expr: Default::default(),
-    }
-}
-
-/// `CAST(expr AS TEXT)`.
-fn text_cast(expr: ast::Expr) -> ast::Expr {
-    ast::Expr::Cast {
-        binding: None,
-        expr: Box::new(expr),
-        type_name: Some(ast::Type {
-            name: "TEXT".to_string(),
-            size: None,
-            array_dimensions: 0,
-        }),
     }
 }
 

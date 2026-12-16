@@ -769,6 +769,21 @@ SELECT DISTINCT (SELECT i FROM ty) ORDER BY (SELECT i FROM ty)
 SELECT DISTINCT (SELECT 1 FROM ty) ORDER BY (SELECT 1)
 SELECT (SELECT i FROM ty AS q) AS z, (SELECT i FROM ty AS q) AS z ORDER BY z
 SELECT (SELECT t.i FROM ty t,ty u) AS z, (SELECT u.i FROM ty t,ty u) AS z ORDER BY z
+SELECT 'a' NOT ILIKE string_to_table('a,b',',')
+SELECT 'a' NOT LIKE string_to_table('a,b',',')
+SELECT 'a' ILIKE string_to_table('a,b',',')
+SELECT NOT ('a' ILIKE string_to_table('a,b',','))
+SELECT DISTINCT 'x' NOT ILIKE 'y' ORDER BY NOT ('x' ILIKE 'y')
+SELECT DISTINCT 'x' NOT LIKE 'y' ORDER BY NOT ('x' LIKE 'y')
+SELECT DISTINCT 'x' NOT ILIKE 'y' ORDER BY 'x' !~~* 'y'
+SELECT DISTINCT 'x' NOT LIKE 'y' ORDER BY 'x' !~~ 'y'
+SELECT 'x' NOT ILIKE 'y' AS z, NOT ('x' ILIKE 'y') AS z ORDER BY z
+SELECT 'x' NOT LIKE 'y' AS z, NOT ('x' LIKE 'y') AS z ORDER BY z
+SELECT 'x' NOT ILIKE 'y' AS z, 'x' !~~* 'y' AS z ORDER BY z
+SELECT 'x' NOT LIKE 'y' AS z, 'x' !~~ 'y' AS z ORDER BY z
+SELECT 'x' ILIKE 4
+SELECT 'x' NOT ILIKE 4
+SELECT 'x' NOT ILIKE 'x'
 SELECT min(1) OVER () IN (SELECT 1)
 SELECT (1, min(1) OVER ()) IN (SELECT 1, 1)
 SELECT (1, min(1) OVER ()) = (SELECT 1, 1)

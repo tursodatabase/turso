@@ -390,17 +390,11 @@ expect @tursopg {
     t
 }
 
-# tursopg casts the right operand of ? to text. Thus a number works there,
-# where PostgreSQL has ? only for text.
-@compat-gap "operator:jsonb ? int4"
 test jsonb-has-integer-key {
     SELECT '{"1":0}'::jsonb ? 1;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 # PostgreSQL has #> and #>> for json and for jsonb, so it cannot choose one
 # for two string literals. tursopg reads the left one as JSON.
