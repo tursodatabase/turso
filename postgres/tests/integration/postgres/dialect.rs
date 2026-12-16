@@ -4687,7 +4687,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
             ),
             (
                 "__turso_ns16384_t4".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t4 (x int REFERENCES __turso_ns16384_t1 (x), y int REFERENCES __turso_ns2200_t2 (x))".to_string()
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t4 (x int CONSTRAINT t4_x_fkey REFERENCES __turso_ns16384_t1 (x), y int CONSTRAINT t4_y_fkey REFERENCES __turso_ns2200_t2 (x))".to_string()
             ),
             (
                 "__turso_ns2200_t2".to_string(),

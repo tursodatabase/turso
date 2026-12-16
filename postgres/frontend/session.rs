@@ -674,9 +674,24 @@ fn translate_statement<'a>(
     let conn_for_functions = Arc::clone(&pg_conn.conn);
     let conn_for_types = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
-    // The translator can ask about several constraint names. pg_constraint does
-    // not change during the translation, so the session reads it only once.
-    let constraint_rows = std::cell::OnceCell::new();
+    // CREATE TABLE and ALTER TABLE ADD CONSTRAINT choose or check constraint
+    // names in the schema of their table. A new table is in the schema that
+    // the statement creates it in. The statement fails later for a table that
+    // does not exist.
+    let constraint_namespace = created_table(&pg_conn.conn, &parse_result)
+        .map(|(namespace, _)| namespace)
+        .or_else(|| {
+            let (schema, table) = turso_pg_parser::alter_table_add_table(&parse_result)?;
+            table_namespace(&pg_conn.conn, schema.as_deref(), &table)
+        });
+    // pg_constraint lists the constraints of the main database only.
+    let constraint_names = constraint_namespace
+        .as_ref()
+        .filter(|namespace| namespace.database_id() == turso_core::MAIN_DB_ID)
+        .map(|namespace| {
+            catalog::constraint_names(&pg_conn.conn.current_schema(), namespace.target.id)
+        })
+        .unwrap_or_default();
     let translator = PostgreSQLTranslator::new()
         .with_source_text(&sql)
         .with_type_resolver(move |schema, name, resolution| {
@@ -689,8 +704,18 @@ fn translate_statement<'a>(
         .with_type_modifier_check(crate::pg_type::check_written_modifiers)
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
-        .with_constraint_name_check(move |schema, table, name| {
-            constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
+        .with_constraint_name_check(move |_, table, name| {
+            constraint_namespace
+                .as_ref()
+                .map_or_else(NameUse::default, |namespace| {
+                    constraint_name_use(
+                        &conn_for_constraints,
+                        namespace,
+                        &constraint_names,
+                        table,
+                        name,
+                    )
+                })
         })
         .with_repeated_unique_column_check();
     let translated = translator
@@ -700,23 +725,11 @@ fn translate_statement<'a>(
         &pg_conn.conn,
         &translated.catalog_qualified_calls,
     )?;
-    let type_splices = translator.type_name_splices();
-    let sql = splice_type_keys(sql, &type_splices)?;
-    let sql = match &translated.chosen_constraint_name {
-        Some((location, name)) => {
-            // Both offsets are in the text before the type keys go in. ALTER
-            // TABLE has one subcommand, so each type name is in the added
-            // constraint, after its offset, and the keys did not move it.
-            turso_core::turso_assert!(
-                type_splices.iter().all(|(splice, _)| splice > location),
-                "the type names of ADD CONSTRAINT come after the constraint"
-            );
-            Cow::Owned(turso_pg_parser::name_added_constraint(
-                &sql, *location, name,
-            ))
-        }
-        None => sql,
-    };
+    let sql = splice_names(
+        sql,
+        &translator.type_name_splices(),
+        &translated.chosen_constraint_names,
+    )?;
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;
@@ -2155,39 +2168,27 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
         })
 }
 
-/// What the schema of table `table` uses `name` for: the name of a relation, of
-/// a constraint, or of a constraint of `table` itself. PostgreSQL refuses a
-/// constraint name that ALTER TABLE ADD CONSTRAINT gives if the name is already
-/// in use. If the statement gives no name, PostgreSQL chooses a free name.
-/// `constraint_rows` keeps the rows of pg_constraint after the first read.
+/// What `namespace`, the schema of table `table`, uses `name` for: the name of
+/// a relation, of a constraint, or of a constraint of `table` itself.
+/// `constraint_names` has the names of the constraints of the schema.
+/// PostgreSQL refuses a constraint name that ALTER TABLE ADD CONSTRAINT gives
+/// if the name is already in use. If a statement gives no name, PostgreSQL
+/// chooses a free name.
 fn constraint_name_use(
     conn: &Arc<Connection>,
-    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
-    schema: Option<&str>,
+    namespace: &Qualifier,
+    constraint_names: &catalog::ConstraintNames,
     table: &str,
     name: &str,
 ) -> NameUse {
-    // The statement fails later for a table that does not exist.
-    let Some(namespace) = table_namespace(conn, schema, table) else {
-        return NameUse::default();
-    };
-    let relation = class_name_is_taken(conn, &namespace, name);
-    // pg_constraint lists the constraints of the main database only.
-    let (constraint, constraint_of_table) = if namespace.database_id() == turso_core::MAIN_DB_ID {
-        crate::catalog::pg_constraint_name_use(
-            conn,
-            constraint_rows,
-            namespace.target.id,
-            table,
-            name,
-        )
-    } else {
-        (false, false)
-    };
+    let tables = constraint_names.get(name);
+    let table_oid =
+        catalog::stored_relation_oid(&conn.current_schema(), namespace.target.id, table);
     NameUse {
-        relation,
-        constraint,
-        constraint_of_table,
+        relation: class_name_is_taken(conn, namespace, name),
+        constraint: tables.is_some(),
+        constraint_of_table: tables
+            .is_some_and(|tables| table_oid.is_some_and(|oid| tables.contains(&oid))),
     }
 }
 
@@ -2233,14 +2234,35 @@ fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
     }
 }
 
-/// `sql` with the key of each resolved type written in place of its name.
-fn splice_type_keys<'a>(sql: Cow<'a, str>, splices: &[(usize, String)]) -> Result<Cow<'a, str>> {
-    if splices.is_empty() {
+/// `sql` with each type name of `type_keys` replaced by its key, and with
+/// `CONSTRAINT name` before each constraint of `constraint_names`. All the
+/// byte offsets are in `sql` as it is now, so the changes go in from the last
+/// offset to the first.
+fn splice_names<'a>(
+    sql: Cow<'a, str>,
+    type_keys: &[(usize, String)],
+    constraint_names: &[(usize, String)],
+) -> Result<Cow<'a, str>> {
+    if type_keys.is_empty() && constraint_names.is_empty() {
         return Ok(sql);
     }
+    let mut splices: Vec<(usize, &str, bool)> = type_keys
+        .iter()
+        .map(|(location, key)| (*location, key.as_str(), true))
+        .chain(
+            constraint_names
+                .iter()
+                .map(|(location, name)| (*location, name.as_str(), false)),
+        )
+        .collect();
+    splices.sort_by_key(|(location, ..)| std::cmp::Reverse(*location));
     let mut sql = sql.into_owned();
-    for (location, key) in splices {
-        sql = turso_pg_parser::name_at(&sql, *location, key).map_err(sql_parse_error)?;
+    for (location, name, is_type_key) in splices {
+        sql = if is_type_key {
+            turso_pg_parser::name_at(&sql, location, name).map_err(sql_parse_error)?
+        } else {
+            turso_pg_parser::name_added_constraint(&sql, location, name)
+        };
     }
     Ok(Cow::Owned(sql))
 }

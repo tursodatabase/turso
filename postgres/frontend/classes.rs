@@ -1348,13 +1348,11 @@ fn refuse_constraint_name_of_table(
     if ctx.database_id != MAIN_DB_ID {
         return Ok(());
     }
-    let (_, of_table) = crate::catalog::pg_constraint_name_use(
-        ctx.connection,
-        &std::cell::OnceCell::new(),
-        namespace,
-        table.name.as_str(),
-        name,
-    );
+    let schema = ctx.connection.current_schema();
+    let table_oid = crate::catalog::stored_relation_oid(&schema, namespace, table.name.as_str());
+    let of_table = crate::catalog::constraint_names(&schema, namespace)
+        .get(name)
+        .is_some_and(|tables| table_oid.is_some_and(|oid| tables.contains(&oid)));
     if of_table {
         return Err(sqlstate_error(
             SQLSTATE_DUPLICATE_OBJECT,
@@ -1509,12 +1507,19 @@ fn emit_new_table_rows(
     crate::attrdefs::emit_new_table_defaults(program, rows.ctx, table_oid_reg, btree)?;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
+    // pg_constraint lists the constraints of the main database only.
+    let constraint_names = if rows.ctx.database_id == MAIN_DB_ID {
+        crate::catalog::constraint_names(&rows.connection.current_schema(), table.namespace)
+    } else {
+        crate::catalog::ConstraintNames::default()
+    };
     let mut new_index = |program: &mut ProgramBuilder,
                          key: ConstraintKey<'_>,
                          engine_name: Option<&str>,
                          index: NewIndex|
      -> turso_core::Result<()> {
-        let name = constraint_index_name(rows.schema, table, key, &chosen_names)?;
+        let name =
+            constraint_index_name(rows.schema, &constraint_names, table, key, &chosen_names)?;
         chosen_names.push(name.clone());
         rows.new_relation(
             program,
@@ -1651,9 +1656,12 @@ enum ConstraintKey<'a> {
 /// The name PostgreSQL gives the index of a constraint: the constraint's
 /// name when the statement wrote one, otherwise `<table>_pkey` or
 /// `<table>_<columns>_key`, followed by the first number that makes it
-/// unused in the namespace.
+/// unused in the namespace. As PostgreSQL's ChooseRelationName does for a
+/// constraint, the number also makes the name differ from the constraints of
+/// the namespace, which `constraint_names` has.
 fn constraint_index_name(
     schema: &Schema,
+    constraint_names: &crate::catalog::ConstraintNames,
     table: &CreateTable<'_>,
     key: ConstraintKey<'_>,
     chosen_names: &[String],
@@ -1689,19 +1697,45 @@ fn constraint_index_name(
             || class_catalog(schema)
                 .is_some_and(|catalog| catalog.name_is_taken(table.namespace, name))
     };
-    if let Some(name) = written {
-        if is_taken(&name) {
+    // PostgreSQL adds the CHECK constraints of a new table first, then the
+    // keys, then the foreign keys. So a default key name avoids the name of a
+    // CHECK constraint of the statement. A key name that the statement wrote
+    // fails on such a CHECK name, and a foreign key fails on the name of a key.
+    let is_check = |name: &str| {
+        let checks = &table.table.check_constraints;
+        checks
+            .iter()
+            .any(|check| check.name.as_deref() == Some(name))
+    };
+    let is_foreign_key = |name: &str| {
+        let foreign_keys = &table.table.foreign_keys;
+        foreign_keys
+            .iter()
+            .any(|key| key.constraint_name.as_deref() == Some(name))
+    };
+    let name = match written {
+        Some(name) if is_taken(&name) => {
             return Err(sqlstate_error(
                 SQLSTATE_DUPLICATE_TABLE,
                 format!("relation \"{name}\" already exists"),
                 None,
             ));
         }
-        return Ok(name);
+        Some(name) => name,
+        None => available_object_name(table_name, columns.as_deref(), label, |name| {
+            Ok::<_, LimboError>(
+                is_taken(name) || constraint_names.contains_key(name) || is_check(name),
+            )
+        })?,
+    };
+    if is_check(&name) || is_foreign_key(&name) {
+        return Err(sqlstate_error(
+            SQLSTATE_DUPLICATE_OBJECT,
+            format!("constraint \"{name}\" for relation \"{table_name}\" already exists"),
+            None,
+        ));
     }
-    available_object_name(table_name, columns.as_deref(), label, |name| {
-        Ok(is_taken(name))
-    })
+    Ok(name)
 }
 
 /// Writes the new `indkey` of each index of the table that loses a column.

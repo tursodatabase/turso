@@ -50,12 +50,15 @@ pub struct TranslateResult {
     pub postreqs: Vec<ast::Stmt>,
     /// The sequences of the serial columns of a CREATE TABLE statement.
     pub serial_sequences: Vec<SerialSequence>,
-    /// The name that the translation chose for a constraint that ALTER TABLE
-    /// ADD CONSTRAINT adds without a name. The `usize` is the byte offset in
-    /// the statement text where the constraint starts. The connection can
-    /// prepare a statement again from its text, and a new translation can
-    /// choose another name. So the text must name the constraint.
-    pub chosen_constraint_name: Option<(usize, String)>,
+    /// The names that the translation chose for the constraints that CREATE
+    /// TABLE or ALTER TABLE ADD CONSTRAINT adds without a name, in the order
+    /// of the text. Each `usize` is the byte offset in the statement text
+    /// where the constraint starts. A name depends on the other constraints
+    /// of the schema, and the schema can change before the text is
+    /// translated again: when the connection prepares the statement again,
+    /// or when the schema loads the stored text of the table. So the text
+    /// must name the constraints.
+    pub chosen_constraint_names: Vec<(usize, String)>,
     /// The name and number of arguments of each call that the statement
     /// writes with the schema pg_catalog. The translation drops that
     /// schema, so a frontend that knows functions of other schemas checks
@@ -95,9 +98,10 @@ type InternalFunctionCheck = Box<dyn Fn(&str) -> bool>;
 /// the table, and the name to check.
 type ConstraintNameCheck = Box<dyn Fn(Option<&str>, &str, &str) -> NameUse>;
 
-/// What the schema of a table already uses a name for. ALTER TABLE ADD
-/// CONSTRAINT uses this to choose the name of a new constraint, or to refuse
-/// the name that the statement gives.
+/// What the schema of a table already uses a name for. CREATE TABLE and ALTER
+/// TABLE ADD CONSTRAINT use this to choose the name of a new constraint. ALTER
+/// TABLE ADD CONSTRAINT also uses it to refuse the name that the statement
+/// gives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NameUse {
     /// A table, index, view or sequence of the schema has the name.
@@ -114,8 +118,8 @@ pub struct PostgreSQLTranslator {
     translating_index: std::cell::Cell<bool>,
     /// Set while a CREATE TABLE or ALTER TABLE statement is being translated.
     translating_table_definition: std::cell::Cell<bool>,
-    /// `TranslateResult::chosen_constraint_name` of the translation.
-    chosen_constraint_name: std::cell::RefCell<Option<(usize, String)>>,
+    /// `TranslateResult::chosen_constraint_names` of the translation.
+    chosen_constraint_names: std::cell::RefCell<Vec<(usize, String)>>,
     /// `TranslateResult::catalog_qualified_calls` of the translation.
     catalog_qualified_calls: std::cell::RefCell<Vec<(String, usize)>>,
     /// None when nothing is known about the schema, as in tests.
@@ -376,7 +380,7 @@ impl PostgreSQLTranslator {
             cmd,
             postreqs: vec![],
             serial_sequences: vec![],
-            chosen_constraint_name: self.chosen_constraint_name.take(),
+            chosen_constraint_names: self.chosen_constraint_names.take(),
             catalog_qualified_calls: self.catalog_qualified_calls.take(),
         })
     }
@@ -700,8 +704,6 @@ impl PostgreSQLTranslator {
         // Collect implicit sequence names for serial columns
         let mut serial_sequences: Vec<SerialSequence> = Vec::new();
 
-        // Extract table name for serial sequence naming
-        let tbl_name_str = tbl_name.name.as_str().to_string();
         let mut check_names = std::collections::HashSet::new();
         for elt in &create.table_elts {
             match &elt.node {
@@ -753,6 +755,7 @@ impl PostgreSQLTranslator {
                     let (col, foreign_key) = self.translate_create_table_column(
                         col_def,
                         has_table_pk,
+                        relation,
                         &tbl_name,
                         &mut serial_sequences,
                         &mut check_names,
@@ -763,9 +766,8 @@ impl PostgreSQLTranslator {
                     // the text. Turso, as SQLite, puts the keys of REFERENCES
                     // clauses before the FOREIGN KEY table constraints. As a
                     // table constraint, the key keeps its place in the text.
-                    if let Some(mut fk) = foreign_key {
+                    if let Some(fk) = foreign_key {
                         let columns = std::slice::from_ref(&col_def.colname);
-                        name_foreign_key(&mut fk, &tbl_name_str, columns, &mut check_names);
                         table_constraints.push(self.pg_fk_to_table_constraint(&fk, columns));
                     }
                 }
@@ -810,18 +812,26 @@ impl PostgreSQLTranslator {
                         ConstrType::ConstrForeign => {
                             let mut fk = extract_foreign_key(constraint)?;
                             let columns = extract_key_columns(&constraint.fk_attrs)?;
-                            name_foreign_key(&mut fk, &tbl_name_str, &columns, &mut check_names);
+                            fk.name = Some(self.new_table_constraint_name(
+                                relation,
+                                constraint,
+                                Some(columns.join("_")),
+                                "fkey",
+                                &mut check_names,
+                            ));
                             table_constraints.push(self.pg_fk_to_table_constraint(&fk, &columns));
                         }
                         ConstrType::ConstrCheck => {
                             if let Some(ref raw_expr) = constraint.raw_expr {
                                 let expr = self.translate_expr(raw_expr)?;
                                 table_constraints.push(ast::NamedTableConstraint {
-                                    name: Some(pg_check_constraint_name(
-                                        &tbl_name_str,
+                                    name: Some(exact_name(self.new_table_constraint_name(
+                                        relation,
                                         constraint,
+                                        check_constraint_column(constraint),
+                                        "check",
                                         &mut check_names,
-                                    )),
+                                    ))),
                                     constraint: ast::TableConstraint::Check {
                                         expr: Box::new(expr),
                                         source: None,
@@ -916,7 +926,7 @@ impl PostgreSQLTranslator {
             cmd: ast::Cmd::Stmt(stmt),
             postreqs,
             serial_sequences,
-            chosen_constraint_name: None,
+            chosen_constraint_names: self.chosen_constraint_names.take(),
             catalog_qualified_calls: self.catalog_qualified_calls.take(),
         })
     }
@@ -994,6 +1004,7 @@ impl PostgreSQLTranslator {
         &self,
         col_def: &pg_query::protobuf::ColumnDef,
         has_table_pk: bool,
+        relation: &pg_query::protobuf::RangeVar,
         tbl_name: &ast::QualifiedName,
         serial_sequences: &mut Vec<SerialSequence>,
         check_names: &mut std::collections::HashSet<String>,
@@ -1058,11 +1069,13 @@ impl PostgreSQLTranslator {
                 ConstrType::ConstrCheck => {
                     if let Some(ref raw_expr) = constraint.raw_expr {
                         check_constraints.push(ast::NamedColumnConstraint {
-                            name: Some(pg_check_constraint_name(
-                                tbl_name.name.as_str(),
+                            name: Some(exact_name(self.new_table_constraint_name(
+                                relation,
                                 constraint,
+                                check_constraint_column(constraint),
+                                "check",
                                 check_names,
-                            )),
+                            ))),
                             constraint: ast::ColumnConstraint::Check {
                                 expr: Box::new(self.translate_expr(raw_expr)?),
                                 source: None,
@@ -1076,7 +1089,15 @@ impl PostgreSQLTranslator {
                             "multiple REFERENCES on one column",
                         ).with_hint("Declare each foreign key as a separate table constraint: FOREIGN KEY (col) REFERENCES table."));
                     }
-                    foreign_key = Some(extract_foreign_key(constraint)?);
+                    let mut fk = extract_foreign_key(constraint)?;
+                    fk.name = Some(self.new_table_constraint_name(
+                        relation,
+                        constraint,
+                        Some(name.clone()),
+                        "fkey",
+                        check_names,
+                    ));
+                    foreign_key = Some(fk);
                 }
                 ConstrType::ConstrGenerated => {
                     stored_generated_constraint =
@@ -1786,13 +1807,41 @@ impl PostgreSQLTranslator {
             reject_foreign_key_actions_on_generated_column(constraint)?;
         }
         if constraint.conname.is_empty() {
-            *self.chosen_constraint_name.borrow_mut() =
-                Some((constraint.location as usize, name.clone()));
+            self.chosen_constraint_names
+                .borrow_mut()
+                .push((constraint.location as usize, name.clone()));
         }
         Ok(ast::NamedTableConstraint {
             name: Some(exact_name(name)),
             constraint: table_constraint,
         })
+    }
+
+    /// The name of the FOREIGN KEY or CHECK constraint `constraint` of the new
+    /// table `relation`. If the statement gives a name, this is that name. If
+    /// not, this is PostgreSQL's `<table>_<columns>_<label>`, with the first
+    /// number that makes the name differ from `used_names`, the names of the
+    /// other constraints of the statement, and from the names of the
+    /// constraints of the schema. PostgreSQL's ChooseConstraintName looks in
+    /// pg_constraint only, so the name can be the name of a relation.
+    fn new_table_constraint_name(
+        &self,
+        relation: &pg_query::protobuf::RangeVar,
+        constraint: &pg_query::protobuf::Constraint,
+        columns: Option<String>,
+        label: &str,
+        used_names: &mut std::collections::HashSet<String>,
+    ) -> String {
+        if !constraint.conname.is_empty() {
+            return constraint.conname.clone();
+        }
+        let name = self.default_constraint_name(relation, columns.as_deref(), label, |name, _| {
+            !used_names.insert(name.to_string())
+        });
+        self.chosen_constraint_names
+            .borrow_mut()
+            .push((constraint.location as usize, name.clone()));
+        name
     }
 
     /// The engine's UNIQUE table constraint on `columns`. With
@@ -1838,34 +1887,58 @@ impl PostgreSQLTranslator {
     ) -> Result<String, ParseError> {
         use pg_query::protobuf::ConstrType;
 
-        let schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
-        let table = bare_table_name(&relation.relname);
-        let name_use = |name: &str| {
-            self.constraint_name_use
-                .as_ref()
-                .map_or_else(NameUse::default, |name_use| {
-                    name_use(schema, &relation.relname, name)
-                })
-        };
         if constraint.conname.is_empty() {
             let is_index = contype == ConstrType::ConstrUnique;
-            return available_object_name(table, columns, label, |name| {
-                let name_use = name_use(name);
-                Ok(name_use.constraint || (is_index && name_use.relation))
-            });
+            return Ok(
+                self.default_constraint_name(relation, columns, label, |_, name_use| {
+                    is_index && name_use.relation
+                }),
+            );
         }
         let name = &constraint.conname;
         // PostgreSQL checks the name of a foreign key before its parent table.
         // It checks the name of a UNIQUE or CHECK constraint after the columns
         // and the expression. So for these constraints, the PostgreSQL catalog
         // checks the name when the engine adds the constraint.
-        if contype == ConstrType::ConstrForeign && name_use(name).constraint_of_table {
+        if contype == ConstrType::ConstrForeign && self.name_use(relation, name).constraint_of_table
+        {
+            let table = bare_table_name(&relation.relname);
             return Err(ParseError::sqlstate(
                 SQLSTATE_DUPLICATE_OBJECT,
                 format!("constraint \"{name}\" for relation \"{table}\" already exists"),
             ));
         }
         Ok(name.clone())
+    }
+
+    /// PostgreSQL's default name `<table>_<columns>_<label>` of a constraint
+    /// of the table `relation`, with the first number for which no constraint
+    /// of the schema has the name and `is_taken` returns false. `is_taken`
+    /// gets each name with what the schema uses the name for.
+    fn default_constraint_name(
+        &self,
+        relation: &pg_query::protobuf::RangeVar,
+        columns: Option<&str>,
+        label: &str,
+        mut is_taken: impl FnMut(&str, NameUse) -> bool,
+    ) -> String {
+        let table = bare_table_name(&relation.relname);
+        available_object_name(table, columns, label, |name| {
+            let name_use = self.name_use(relation, name);
+            Ok::<_, std::convert::Infallible>(name_use.constraint || is_taken(name, name_use))
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// What the schema of the table `relation` uses `name` for. Nothing when
+    /// the translator knows nothing about the schema.
+    fn name_use(&self, relation: &pg_query::protobuf::RangeVar, name: &str) -> NameUse {
+        let schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
+        self.constraint_name_use
+            .as_ref()
+            .map_or_else(NameUse::default, |name_use| {
+                name_use(schema, &relation.relname, name)
+            })
     }
 
     /// Translates the `OWNER TO` subcommand of `ALTER TABLE`, `ALTER VIEW`,
@@ -7630,51 +7703,6 @@ fn result_column_names(select: &ast::Select) -> Option<Vec<Option<String>>> {
             })
             .collect(),
     }
-}
-
-fn pg_check_constraint_name(
-    table_name: &str,
-    constraint: &pg_query::protobuf::Constraint,
-    used_names: &mut std::collections::HashSet<String>,
-) -> ast::Name {
-    if !constraint.conname.is_empty() {
-        return exact_name(constraint.conname.clone());
-    }
-    let table_name = bare_table_name(table_name);
-    let base = match check_constraint_column(constraint) {
-        Some(column) => format!("{table_name}_{column}_check"),
-        None => format!("{table_name}_check"),
-    };
-    let mut name = base.clone();
-    let mut suffix = 1;
-    while !used_names.insert(name.clone()) {
-        name = format!("{base}{suffix}");
-        suffix += 1;
-    }
-    exact_name(name)
-}
-
-/// Gives the foreign key `fk` on `columns` of a new table the name that
-/// PostgreSQL chooses for a foreign key without a name:
-/// `<table>_<columns>_fkey`, with the first number that makes the name
-/// differ from `used_names`, the names of the other constraints of the
-/// table. A foreign key with a name keeps it.
-fn name_foreign_key(
-    fk: &mut PgForeignKey,
-    table_name: &str,
-    columns: &[String],
-    used_names: &mut std::collections::HashSet<String>,
-) {
-    if fk.name.is_some() {
-        return;
-    }
-    let name = available_object_name(
-        bare_table_name(table_name),
-        Some(&columns.join("_")),
-        "fkey",
-        |name| Ok::<_, std::convert::Infallible>(!used_names.insert(name.to_string())),
-    );
-    fk.name = Some(name.unwrap_or_else(|never| match never {}));
 }
 
 /// The column that the expression of the CHECK constraint `constraint` names,
@@ -16748,6 +16776,39 @@ mod tests {
         assert_eq!(
             name_of_added_constraint("ALTER TABLE t ADD CONSTRAINT x CHECK (a > 0)", same_table),
             Ok("x".to_owned())
+        );
+    }
+
+    #[test]
+    fn create_table_reports_the_names_that_it_chooses() {
+        let sql = "CREATE TABLE s.t (a int REFERENCES p CHECK (a > 0), \
+                   CONSTRAINT t_a_fkey1 FOREIGN KEY (a) REFERENCES p, CHECK (a < 9))";
+        let parsed = crate::parse(sql).unwrap();
+        // A constraint of the schema has the name t_a_fkey, and a constraint
+        // of the statement has the name t_a_fkey1.
+        let translated = PostgreSQLTranslator::new()
+            .with_constraint_name_check(|schema, table, name| {
+                assert_eq!((schema, table), (Some("s"), "t"));
+                NameUse {
+                    relation: name == "t_a_check",
+                    constraint: name == "t_a_fkey",
+                    constraint_of_table: false,
+                }
+            })
+            .translate_with_prereqs(&parsed)
+            .unwrap();
+        let chosen: Vec<(&str, &str)> = translated
+            .chosen_constraint_names
+            .iter()
+            .map(|(location, name)| (&sql[*location..*location + 5], name.as_str()))
+            .collect();
+        assert_eq!(
+            chosen,
+            [
+                ("REFER", "t_a_fkey2"),
+                ("CHECK", "t_a_check"),
+                ("CHECK", "t_a_check1")
+            ]
         );
     }
 
