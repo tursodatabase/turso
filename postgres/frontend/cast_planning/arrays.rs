@@ -2,9 +2,9 @@
 
 use super::{
     cannot_cast, cast_rule, check_enum_cast, coerce_to_modifier, conversion_call_by_name,
-    default_type_mismatch, modifier_typmod, needs_conversion, type_in_message, CastRule, NamePlace,
+    default_type_mismatch, modifier_typmod, needs_conversion, type_in_message, CastRule,
 };
-use crate::casts::{convert, resolve, CastType, Resolution};
+use crate::casts::{convert, resolve, CastType};
 use crate::error::not_supported;
 use crate::pg_type::type_input;
 use std::sync::Arc;
@@ -14,47 +14,31 @@ use turso_core::{read_text_array_of_texts, ArrayValue, Connection, LimboError, R
 use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
 
 /// The decision about a cast with an array on either side, or None when the
-/// cast has none or the engine decides it.
+/// cast has none or the registered I/O functions suffice.
 pub(super) fn plan(
     operand: &ast::Expr,
-    source: &dyn Fn() -> CastSource,
+    source: &CastSource,
     target: &TypeRef,
     context: CastContext,
 ) -> Result<Option<CastDecision>> {
     if context == CastContext::Implicit {
         return Ok(None);
     }
-    let source = match source() {
-        CastSource::Typed(mut source, _) => {
-            let unknown_element = source.array_dimensions > 0
-                && matches!(&source.identity, TypeIdentity::Name(name) if name == "ANY");
-            if unknown_element
-                && !is_array_constructor(operand)
-                && target.array_dimensions == 0
-                && context == CastContext::Explicit
-            {
-                return Err(not_supported(
-                    "a cast of an array whose element type is not known".to_string(),
-                ));
-            }
-            if unknown_element {
-                source.identity = TypeIdentity::Name("TEXT".to_string());
-            }
-            source
-        }
+    let (source, analyzed) = match source {
+        CastSource::Typed(source, ty) => (source, ty.is_some()),
         CastSource::Untyped if target.array_dimensions > 0 && context == CastContext::Explicit => {
             return reads_text_as_array(operand, target, context);
         }
         _ => return Ok(None),
     };
-    if is_vector(&source) {
+    if is_vector(source) {
         return Ok(None);
     }
     match (source.array_dimensions > 0, target.array_dimensions > 0) {
         (false, false) => Ok(None),
-        (true, false) => from_array(operand, &source, target, context),
-        (false, true) => to_array(operand, &source, target, context),
-        (true, true) => between_arrays(operand, &source, target, context),
+        (true, false) => from_array(operand, source, target, context),
+        (false, true) => to_array(operand, source, target, context),
+        (true, true) => between_arrays(operand, source, target, context, analyzed),
     }
 }
 
@@ -71,7 +55,7 @@ pub(super) fn check_default(
     let unused_operand = ast::Expr::Literal(ast::Literal::Null);
     let planned = plan(
         &unused_operand,
-        &|| CastSource::Typed(default_type.clone(), None),
+        &CastSource::Typed(default_type.clone(), None),
         column_type,
         CastContext::Assignment,
     );
@@ -99,7 +83,7 @@ fn from_array(
             "a cast of an ARRAY constructor to a vector".to_string(),
         ));
     }
-    match cast_rule(target, target_place(context))? {
+    match cast_rule(target)? {
         CastRule::Table(string) if string.is_string() => {
             let call = conversion_call_by_name(operand, &output_array_name(source), string.name());
             Ok(Some(CastDecision::Applied(coerce_to_modifier(
@@ -117,7 +101,7 @@ fn to_array(
     context: CastContext,
 ) -> Result<Option<CastDecision>> {
     let reads_text = matches!(
-        cast_rule(source, NamePlace::Value)?,
+        cast_rule(source)?,
         CastRule::Table(string) if string.is_string()
     );
     if !reads_text || context != CastContext::Explicit {
@@ -134,7 +118,7 @@ fn reads_text_as_array(
     context: CastContext,
 ) -> Result<Option<CastDecision>> {
     let target_element = element_of(target, true);
-    let CastRule::Table(element) = cast_rule(&target_element, NamePlace::Column)? else {
+    let CastRule::Table(element) = cast_rule(&target_element)? else {
         return Ok(None);
     };
     let name = array_name_of(element, target.array_dimensions);
@@ -153,30 +137,28 @@ fn between_arrays(
     source: &TypeRef,
     target: &TypeRef,
     context: CastContext,
+    analyzed: bool,
 ) -> Result<Option<CastDecision>> {
     let source_element = element_of(source, false);
     let target_element = element_of(target, true);
-    let enum_cast = check_enum_cast(
-        &|| CastSource::Typed(source_element.clone(), None),
-        &target_element,
-        context,
-    );
-    if enum_cast.is_err() {
-        return Err(no_cast(source, target, context));
+    if !analyzed {
+        check_enum_cast(&source_element, &target_element, context)
+            .map_err(|_| no_cast(source, target, context))?;
     }
     if source_element.enum_type().is_some() || target_element.enum_type().is_some() {
         return Ok(None);
     }
-    let (CastRule::Table(source_type), CastRule::Table(target_type)) = (
-        cast_rule(&source_element, NamePlace::Value)?,
-        cast_rule(&target_element, NamePlace::Column)?,
-    ) else {
+    let (CastRule::Table(source_type), CastRule::Table(target_type)) =
+        (cast_rule(&source_element)?, cast_rule(&target_element)?)
+    else {
         return Ok(None);
     };
-    let resolution =
+    if analyzed {
+        crate::casts::require_conversion(source_type, target_type)?;
+    } else {
         resolve(source_type, target_type, context).map_err(|_| no_cast(source, target, context))?;
-    let converts =
-        matches!(resolution, Resolution::Convert) && needs_conversion(source_type, target_type);
+    }
+    let converts = needs_conversion(source_type, target_type);
     let typmod = modifier_typmod(target_type, &target_element)?.map(|(_, typmod)| typmod);
     if !converts && typmod.is_none() {
         return Ok(None);
@@ -214,7 +196,7 @@ fn element_call(
 fn is_vector(ty: &TypeRef) -> bool {
     ty.array_dimensions == 0
         && matches!(
-            cast_rule(ty, NamePlace::Value),
+            cast_rule(ty),
             Ok(CastRule::Table(CastType::Int2Vector | CastType::OidVector))
         )
 }
@@ -224,13 +206,6 @@ fn is_array_constructor(expr: &ast::Expr) -> bool {
         ast::Expr::Parenthesized(inner) if inner.len() == 1 => is_array_constructor(&inner[0]),
         ast::Expr::FunctionCall { name, .. } => name.as_str().eq_ignore_ascii_case("array"),
         _ => false,
-    }
-}
-
-fn target_place(context: CastContext) -> NamePlace {
-    match context {
-        CastContext::Assignment => NamePlace::Column,
-        _ => NamePlace::CastTarget,
     }
 }
 
@@ -265,7 +240,7 @@ fn is_domain(ty: &TypeRef) -> bool {
 /// The name of `array` that its output function is looked up by: a type of
 /// `CASTS` has one name, whatever the engine calls it.
 fn output_array_name(array: &TypeRef) -> String {
-    match cast_rule(&element_of(array, false), NamePlace::Value) {
+    match cast_rule(&element_of(array, false)) {
         Ok(CastRule::Table(element)) => array_name_of(element, array.array_dimensions),
         _ => format!("{}{}", array.name(), brackets(array.array_dimensions)),
     }

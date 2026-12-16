@@ -238,14 +238,6 @@ pub trait Type: Debug + Send + Sync {
         RangeOffsets::None
     }
 
-    /// FIXME(pg-catalog): This hand-codes the pg_cast entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric. A lookup in a pg_cast table replaces this.
-    /// Whether values of the type may be cast to number and boolean types, as
-    /// PostgreSQL casts jsonb to the integer types, real, double precision,
-    /// numeric and boolean.
-    fn casts_to_numbers_and_booleans(&self) -> bool {
-        false
-    }
-
     /// Whether a column or a CAST may name the type without its parameters,
     /// as PostgreSQL's `numeric`, which then has no limits. When it may not,
     /// the bare name is SQLite's own type, as in `CAST(x AS NUMERIC)`.

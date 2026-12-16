@@ -890,7 +890,9 @@ fn translate_cast_expr(
     resolver: &Resolver,
 ) -> Result<usize> {
     let ast::Expr::Cast {
-        expr, type_name, ..
+        expr,
+        type_name,
+        binding,
     } = expr
     else {
         unreachable!("translate_cast_expr expects Expr::Cast");
@@ -899,12 +901,12 @@ fn translate_cast_expr(
         referenced_tables,
         expr,
         type_name.as_ref(),
-        crate::dialect::CastContext::Explicit,
+        *binding,
         resolver,
     )?;
     let operand = match &applied {
         CastDecision::Applied(operand) => operand,
-        CastDecision::EngineRules => &**expr,
+        CastDecision::RegisteredInput(_) | CastDecision::EngineRules => &**expr,
     };
     let type_name = type_name.as_ref();
     // A CAST to a custom type gives the value a column of the type reads, after
@@ -919,11 +921,29 @@ fn translate_cast_expr(
         resolver,
     )?;
 
-    if let (CastDecision::EngineRules, Some(tn)) = (&applied, type_name) {
-        let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
-        let target = custom_type_cast_chain(tn, resolver.schema())?;
-        check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
-        emit_output_before_cast(program, &source, tn, target_register, resolver)?;
+    if let Some(tn) = type_name {
+        let source = match &applied {
+            CastDecision::Applied(_) | CastDecision::RegisteredInput(None) => None,
+            CastDecision::RegisteredInput(Some(def)) => Some(Arc::clone(def)),
+            CastDecision::EngineRules => {
+                assert!(binding.is_none(), "a bound cast has a conversion");
+                let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
+                match source {
+                    ExprType::Custom { type_def, .. } if tn.array_dimensions == 0 => Some(type_def),
+                    ExprType::Array {
+                        element,
+                        dimensions,
+                    } if dimensions == tn.array_dimensions => match *element {
+                        ExprType::Custom { type_def, .. } => Some(type_def),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+        };
+        if let Some(source) = source {
+            emit_output_before_cast(program, &source, tn, target_register, resolver)?;
+        }
     }
 
     let cast_type_name = type_name.as_ref().map(|tn| crate::util::dequote(&tn.name));
@@ -1002,26 +1022,13 @@ fn translate_cast_expr(
 /// `emit_output_for_other_type`).
 fn emit_output_before_cast(
     program: &mut ProgramBuilder,
-    source: &ExprType,
+    type_def: &crate::schema::TypeDef,
     type_name: &ast::Type,
     reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let (element, dimensions) = match source {
-        ExprType::Array {
-            element,
-            dimensions,
-        } => (&**element, *dimensions),
-        element => (element, 0),
-    };
-    let ExprType::Custom { type_def, .. } = element else {
-        return Ok(());
-    };
-    if dimensions != type_name.array_dimensions {
-        return Ok(());
-    }
     let target = crate::util::dequote(&type_name.name);
-    if dimensions == 0 {
+    if type_name.array_dimensions == 0 {
         return emit_output_for_other_type(program, type_def, &target, reg, resolver);
     }
     emit_array_leaf_loop(program, reg, ArrayInput::Blob, |program, leaf_reg| {
@@ -1131,7 +1138,7 @@ pub(crate) fn apply_dialect_cast(
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
     type_name: Option<&ast::Type>,
-    context: crate::dialect::CastContext,
+    binding: Option<ast::CastBinding>,
     resolver: &Resolver,
 ) -> Result<CastDecision> {
     let Some(type_name) = type_name else {
@@ -1140,6 +1147,13 @@ pub(crate) fn apply_dialect_cast(
 
     use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
     let source = || {
+        if let Some(binding) = binding {
+            return resolver
+                .catalog
+                .dialect
+                .typing()
+                .cast_source(binding.source, resolver.schema());
+        }
         cast_source_of(
             operand,
             &TypeEnv::new(referenced_tables, resolver),
@@ -1159,10 +1173,12 @@ pub(crate) fn apply_dialect_cast(
         resolver.schema(),
     )?;
 
-    resolver
-        .catalog
-        .dialect
-        .apply_cast(operand, &source, &target, context)
+    resolver.catalog.dialect.apply_cast(
+        operand,
+        &source,
+        &target,
+        crate::dialect::CastContext::Explicit,
+    )
 }
 
 /// Emits a CAST of the value in `reg` to the custom type `type_name`, whose

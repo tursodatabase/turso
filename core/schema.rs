@@ -464,14 +464,6 @@ pub struct TypeDef {
     /// Whether the type is a pseudo-type (see `Type::is_pseudo`), which no
     /// column has.
     pub is_pseudo: bool,
-    /// FIXME(pg-catalog): This field hand-codes that pg_cast has entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric, and none from the other types that read text. A lookup in a pg_cast table replaces this.
-    /// Whether values of the type may be cast to number and boolean types, as
-    /// PostgreSQL casts jsonb to the integer types, real, double precision,
-    /// numeric and boolean. A CAST
-    /// from a type that reads text is refused otherwise (see
-    /// `Schema::refuses_non_text_input`). False for a domain, user type and
-    /// STRUCT or UNION; a domain takes the answer of the types under it.
-    pub casts_to_numbers_and_booleans: bool,
     /// OUTPUT of the type (see `Type::output`). None for a domain, a user
     /// type and a STRUCT or UNION.
     pub output: Option<crate::types::TextOutput>,
@@ -801,7 +793,6 @@ impl TypeDef {
                     order: crate::types::Order::Unordered,
                     is_type_of_conditions: false,
                     is_pseudo: false,
-                    casts_to_numbers_and_booleans: false,
                     output: None,
                     subscript: None,
                     params_optional: false,
@@ -845,7 +836,6 @@ impl TypeDef {
                     order: crate::types::Order::Unordered,
                     is_type_of_conditions: false,
                     is_pseudo: false,
-                    casts_to_numbers_and_booleans: false,
                     output: None,
                     subscript: None,
                     params_optional: false,
@@ -883,7 +873,6 @@ impl TypeDef {
             order: ty.order(),
             is_type_of_conditions: ty.is_type_of_conditions(),
             is_pseudo: ty.is_pseudo(),
-            casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
             subscript: ty.subscript(),
             params_optional: ty.params_optional(),
@@ -928,7 +917,6 @@ impl TypeDef {
             order: crate::types::Order::Stored,
             is_type_of_conditions: false,
             is_pseudo: false,
-            casts_to_numbers_and_booleans: false,
             output: None,
             subscript: None,
             params_optional: false,
@@ -2453,41 +2441,6 @@ impl Schema {
     /// can't be declared with, such as `(value float)`.
     pub fn plain_input_type(&self, resolved: &ResolvedType) -> Result<StrictType> {
         self.plain_value_type(&resolved.leaf().name, resolved.input_type())
-    }
-
-    /// FIXME(pg-catalog): This proxies a missing pg_cast entry by checking for an ENCODE and a text input. A lookup in a pg_cast table replaces this.
-    /// Whether `resolved` is a type that reads text and has an ENCODE, such as
-    /// date or json, in a dialect that refuses a CAST from such a type to a
-    /// type that does not read text (see
-    /// `Dialect::text_input_types_refuse_other_kinds`). A number stored into
-    /// or cast to such a type is not refused; it is read as its text. The
-    /// check looks at what the type declares, not at its name.
-    pub fn refuses_non_text_input(
-        &self,
-        resolved: &ResolvedType,
-        dialect: &dyn crate::dialect::Dialect,
-    ) -> Result<bool> {
-        if !dialect.text_input_types_refuse_other_kinds() {
-            return Ok(false);
-        }
-        let has_encode = resolved
-            .chain
-            .iter()
-            .any(|type_def| type_def.encode().is_some());
-        Ok(has_encode
-            && matches!(
-                self.plain_input_type(resolved)?,
-                StrictType::Stores(crate::types::StorageClass::Text)
-            ))
-    }
-
-    /// Whether a CAST from `resolved` to a number or boolean type is allowed
-    /// although the type reads text (see `TypeDef::casts_to_numbers_and_booleans`).
-    pub fn casts_to_numbers_and_booleans(&self, resolved: &ResolvedType) -> bool {
-        resolved
-            .chain
-            .iter()
-            .any(|type_def| type_def.casts_to_numbers_and_booleans)
     }
 
     /// The plain SQL type that `value_type`, the value type of type

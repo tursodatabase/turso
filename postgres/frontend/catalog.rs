@@ -933,10 +933,6 @@ impl Dialect for PostgresDialect {
         true
     }
 
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        true
-    }
-
     fn json_contains_function(&self) -> Option<&'static str> {
         Some("jsonb_contains")
     }

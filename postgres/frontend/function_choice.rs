@@ -966,7 +966,7 @@ fn network_function_choice(name: &str, args: &[OperandType]) -> Result<FunctionC
                     matches!(arg, OperandType::StringLiteral(_) | OperandType::Untyped).then(|| {
                         type_named(match ty {
                             NetworkArg::Inet | NetworkArg::Cidr => "inet",
-                            NetworkArg::Integer => "integer",
+                            NetworkArg::Integer => "int4",
                         })
                     })
                 })

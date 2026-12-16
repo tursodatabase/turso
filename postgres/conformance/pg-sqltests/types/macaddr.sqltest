@@ -313,9 +313,9 @@ test cast-macaddr-to-macaddr8 {
 expect {
     08:00:2b:ff:fe:01:02:03
 }
-@sqlstate 42846
+@sqlstate 0A000
 expect @tursopg error {
-    cannot cast type macaddr to macaddr8
+    not supported
 }
 
 @compat-gap "cast:macaddr8 -> macaddr"
@@ -325,9 +325,9 @@ test cast-macaddr8-to-macaddr {
 expect {
     08:00:2b:01:02:03
 }
-@sqlstate 42846
+@sqlstate 0A000
 expect @tursopg error {
-    cannot cast type macaddr8 to macaddr
+    not supported
 }
 
 @compat-gap "operator:~ macaddr"

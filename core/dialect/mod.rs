@@ -897,20 +897,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL accepts them. SQLite raises an error.
     fn allows_qualified_columns_in_index_terms(&self) -> bool;
 
-    /// FIXME(pg-catalog): This hand-codes the absence of pg_cast entries from date and json to numbers, booleans and bytea. It decides a CAST only when `apply_cast` gives `CastDecision::EngineRules`, which the PostgreSQL frontend gives for the types of its `ENGINE_RULE_TYPES`. It also decides what such a column stores, which no cast table covers. Rows for these types in the frontend's cast table replace the CAST half.
-    /// Whether a CAST from a custom type that reads text and has an ENCODE
-    /// (such as date, timestamp or json) is refused when its target does
-    /// not read text.
-    ///
-    /// PostgreSQL has no cast from these types to numbers, booleans or bytea:
-    /// `date '2020-01-01'::int` fails. SQLite reads the text as a number, so
-    /// it gives 2020, which is a wrong answer. A number stored into or cast
-    /// to one of these types is read as its text, so `20200101::date` gives
-    /// 2020-01-01 where PostgreSQL refuses it: tursopg binds a parameter sent
-    /// without a type as a number when its text is one, and refusing numbers
-    /// would refuse such parameters too.
-    fn text_input_types_refuse_other_kinds(&self) -> bool;
-
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array
@@ -1306,6 +1292,9 @@ pub enum CastDecision {
     /// may be the operand of the cast wrapped in a conversion, to the target
     /// and checks nothing else.
     Applied(ast::Expr),
+    /// Run the declared input function. The source, if present, supplies
+    /// its output function. The engine need not type the operand again.
+    RegisteredInput(Option<Arc<TypeDef>>),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,
 }

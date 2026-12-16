@@ -783,6 +783,45 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_input_never_uses_a_storage_type_as_its_target() {
+        use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
+        let target = connect()
+            .inner()
+            .with_schema(turso_core::MAIN_DB_ID, |schema| TypeRef {
+                identity: TypeIdentity::Registered(
+                    schema.get_type_def_unchecked("int4").unwrap().clone(),
+                ),
+                modifiers: vec![],
+                array_dimensions: 0,
+            });
+        for context in [CastContext::Explicit, CastContext::Assignment] {
+            let apply = |target: &TypeRef| {
+                crate::cast_planning::apply_cast(
+                    &ast::Expr::register(1),
+                    &|| CastSource::Unnamed,
+                    target,
+                    context,
+                )
+            };
+            assert!(matches!(
+                apply(&target),
+                Ok(CastDecision::RegisteredInput(None))
+            ));
+            for array_dimensions in [0, 1] {
+                let storage = TypeRef {
+                    identity: TypeIdentity::Name("INTEGER".into()),
+                    modifiers: vec![],
+                    array_dimensions,
+                };
+                let Err(error) = apply(&storage) else {
+                    panic!("accepted a storage type as a PostgreSQL cast target")
+                };
+                assert_eq!(crate::error::sqlstate(&error), "0A000");
+            }
+        }
+    }
+
+    #[test]
     fn declared_array_parameters_keep_their_dimensions() {
         let ty = ast::Type {
             name: "int4".into(),

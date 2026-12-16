@@ -385,7 +385,7 @@ fn cast_on_assignment(
             .apply_cast(value, source, &target, CastContext::Assignment)?;
     Ok(match applied {
         CastDecision::Applied(converted) => Some(converted),
-        CastDecision::EngineRules => None,
+        CastDecision::RegisteredInput(_) | CastDecision::EngineRules => None,
     })
 }
 

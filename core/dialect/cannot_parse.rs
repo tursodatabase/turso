@@ -455,10 +455,6 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
