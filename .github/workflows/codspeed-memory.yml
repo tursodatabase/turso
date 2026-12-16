@@ -129,6 +129,8 @@ jobs:
             filter: "::w[^:/]*/update-churn/"
           - name: update-churn (other modes)
             filter: "::([^w:/][^:/]*)?/update-churn/"
+          - name: indexed-insert
+            filter: indexed-insert
           - name: fts-queries
           - name: footprint
     steps:
