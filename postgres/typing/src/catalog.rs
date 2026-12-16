@@ -27,17 +27,6 @@ pub trait Catalog: resolve::Catalog {
     /// The oid of the type that the written type name `name` stands for.
     fn type_oid(&self, name: &str) -> Option<u32>;
 
-    /// The pg_operator row of operator `name` with these operand types. `left`
-    /// is None for a prefix operator.
-    fn operator(&self, name: &str, left: Option<u32>, right: u32) -> Option<OperatorRow>;
-
-    /// The pg_cast row from `source` to `target`.
-    fn cast(&self, source: u32, target: u32) -> Option<CastRow>;
-
-    /// The category of pg_type row `oid` (typcategory), and whether it is the
-    /// preferred type of its category (typispreferred).
-    fn type_category(&self, oid: u32) -> Option<(char, bool)>;
-
     /// The pg_proc row `oid`.
     fn function(&self, oid: u32) -> Option<FunctionRow>;
 
@@ -68,19 +57,6 @@ pub struct OperatorRow {
     pub function: u32,
     /// `oprresult`: the result type.
     pub result: u32,
-}
-
-/// The pg_cast columns the typer reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CastRow {
-    /// `castfunc`: the conversion function, or 0.
-    pub function: u32,
-    /// `castmethod`: `f` for a function, `b` for binary-compatible types, `i`
-    /// for the types' input and output functions.
-    pub method: char,
-    /// `castcontext`: `i` for a cast that runs implicitly, `a` for one that
-    /// runs on assignment, `e` for one that runs only when written.
-    pub context: char,
 }
 
 #[derive(Debug, Clone, Copy)]

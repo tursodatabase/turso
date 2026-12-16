@@ -1,7 +1,8 @@
 use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
 
 use crate::catalog::Catalog;
-use crate::resolve::{self, ArgType, Resolution, ResolveError};
+use crate::resolve::{self, ResolveError};
+use crate::{analyze_expr, Inputs, Kind, TypedExpr};
 
 /// Why the typer didn't type an expression: it lacks a PostgreSQL rule. It
 /// never means PostgreSQL rejects the expression.
@@ -15,14 +16,6 @@ pub enum Unsupported {
     ColumnType,
     /// A type name with no pg_type row, or with a modifier or array dimensions.
     TypeName,
-    /// No operator `name` matches the operand types `left` and `right` (pg_type
-    /// oids) exactly. PostgreSQL then picks among candidates
-    /// (oper_select_candidate); the typer doesn't yet.
-    NoExactOperator {
-        name: &'static str,
-        left: Option<u32>,
-        right: u32,
-    },
     /// A cast pg_cast doesn't list, or whose function takes more than one
     /// argument.
     Cast,
@@ -48,18 +41,38 @@ impl From<Unsupported> for Error {
     }
 }
 
-/// Types the bound expression `expr` by the PostgreSQL 18 rules (transformExpr
-/// in parse_expr.c). Returns the typed expression and its type. Constants
-/// become TypedConst; operators and casts become TypedCall of the function
-/// PostgreSQL runs. If any node is unsupported, so is the whole expression.
-/// An expression that PostgreSQL rejects gives [Error::Rejected].
+/// Compatibility entry point for the execution frontend. Analysis alone
+/// uses [analyze_expr] or [crate::Typer]. Only rewrite nodes the existing
+/// engine can run with the selected PostgreSQL types.
 pub fn type_expr(
     expr: &ast::Expr,
     catalog: &dyn Catalog,
     context: &dyn TypingContext,
 ) -> Result<(ast::Expr, DialectType), Error> {
-    let typer = Typer { catalog, context };
-    typer.typed(expr)
+    // Execution translation can already have lowered a resolved function.
+    // Its inputs can contain engine names that have no pg_proc entry.
+    if let ast::Expr::TypedCall { result, .. } = expr {
+        return Ok((expr.clone(), type_of_oid(result.0)));
+    }
+    let engine = Lowering { catalog, context };
+    engine.check_shape(expr, false)?;
+    let typed = analyze_expr(
+        expr,
+        catalog,
+        Inputs {
+            bound: Some(context),
+            ..Default::default()
+        },
+    );
+    match typed {
+        Ok(tree) => Ok((engine.lower(expr, &tree)?, tree.ty)),
+        Err(Error::Rejected(
+            e @ (ResolveError::NoMatch { .. } | ResolveError::Ambiguous { .. }),
+        )) => Err(Error::Rejected(e)),
+        // Leave the legacy diagnostics for non-executable operators and casts.
+        Err(Error::Rejected(_)) => Err(Unsupported::Cast.into()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The contexts in which PostgreSQL converts a value to another type
@@ -91,193 +104,139 @@ pub fn common_type(inputs: &[DialectType], catalog: &dyn Catalog) -> Option<Dial
     }
 }
 
-struct Typer<'a> {
+struct Lowering<'a> {
     catalog: &'a dyn Catalog,
     context: &'a dyn TypingContext,
 }
-
-impl Typer<'_> {
-    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Error> {
+impl Lowering<'_> {
+    /// Keep the frontend's old rewrite boundary. In particular, user SQL
+    /// functions are inlined after binding and their rows are absent from
+    /// the catalog supplied by the execution hook.
+    fn check_shape(&self, expr: &ast::Expr, argument: bool) -> Result<(), Unsupported> {
+        use ast::Expr;
         match expr {
-            // A node that the typer wrote keeps its type.
-            ast::Expr::TypedConst { ty, .. } => Ok((expr.clone(), *ty)),
-            ast::Expr::TypedCall { result, .. } => Ok((expr.clone(), type_of_oid(result.0))),
-            ast::Expr::Literal(ast::Literal::Numeric(text)) => {
-                let ty = self.builtin(integer_constant_type(text)?)?;
-                let value = ast::Literal::Numeric(text.clone());
-                Ok((ast::Expr::TypedConst { value, ty }, ty))
+            Expr::TypedConst { .. } | Expr::TypedCall { .. } | Expr::Column { .. } => Ok(()),
+            Expr::Literal(ast::Literal::Numeric(n)) if n.parse::<i64>().is_ok() => Ok(()),
+            Expr::Literal(
+                ast::Literal::String(_)
+                | ast::Literal::Null
+                | ast::Literal::True
+                | ast::Literal::False,
+            ) if argument => Ok(()),
+            Expr::Literal(l) => Err(Unsupported::Node(l.into())),
+            Expr::Parenthesized(items) if items.len() == 1 => self.check_shape(&items[0], argument),
+            Expr::Unary(op, e) if prefix_operator_name(op).is_some() => self.check_shape(e, false),
+            Expr::Binary(l, op, r) if binary_operator_name(op).is_some() => {
+                self.check_shape(l, false)?;
+                self.check_shape(r, false)
             }
-            ast::Expr::Column { table, column, .. } => {
-                let ty = self
-                    .context
-                    .column_type(*table, *column)
-                    .ok_or(Unsupported::ColumnType)?;
-                Ok((expr.clone(), ty))
-            }
-            // PostgreSQL has no node for parentheses.
-            ast::Expr::Parenthesized(items) if items.len() == 1 => self.typed(&items[0]),
-            ast::Expr::Binary(left, op, right) => {
-                let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
-                let left = self.typed(left)?;
-                let right = self.typed(right)?;
-                self.operator(name, Some(left), right)
-            }
-            ast::Expr::Unary(op, operand) => {
-                let name = prefix_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
-                let operand = self.typed(operand)?;
-                self.operator(name, None, operand)
-            }
-            ast::Expr::Cast {
+            Expr::Unary(op, _) => Err(Unsupported::Node(op.into())),
+            Expr::Binary(_, op, _) => Err(Unsupported::Node(op.into())),
+            Expr::Cast {
                 binding: _,
-                expr: operand,
-                type_name: Some(type_name),
+                expr,
+                type_name: Some(t),
             } => {
-                let target = self.named_type(type_name)?;
-                let operand = self.typed(operand)?;
-                self.cast(operand, target)
+                if t.size.is_some() || t.is_array() || self.catalog.type_oid(&t.name).is_none() {
+                    return Err(Unsupported::TypeName);
+                }
+                self.check_shape(expr, argument)
             }
-            // An aggregate or a window call has its own rules: the engine runs it.
-            ast::Expr::FunctionCall {
+            Expr::FunctionCall {
                 name,
-                distinctness: None,
                 args,
+                distinctness: None,
                 order_by,
                 within_group,
                 filter_over,
                 ..
-            } if order_by.is_empty()
+            } if !argument
+                && order_by.is_empty()
                 && within_group.is_empty()
                 && filter_over.filter_clause.is_none()
                 && filter_over.over_clause.is_none() =>
             {
-                self.function_call(name.as_str(), args)?;
-                Err(Unsupported::Call.into())
+                if self.catalog.pg_proc(name.as_str()).is_empty()
+                    || self.context.is_sql_function_call(name.as_str(), args.len())
+                {
+                    return Err(Unsupported::Call);
+                }
+                for e in args {
+                    self.check_shape(e, true)?
+                }
+                Ok(())
             }
-            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
-            _ => Err(Unsupported::Node(expr.into()).into()),
+            _ => Err(Unsupported::Node(expr.into())),
         }
     }
 
-    /// The operator `name` whose operand types match exactly (binary_oper_exact
-    /// and left_oper in parse_oper.c), as a call of its function (make_op).
-    fn operator(
-        &self,
-        name: &'static str,
-        left: Option<(ast::Expr, DialectType)>,
-        right: (ast::Expr, DialectType),
-    ) -> Result<(ast::Expr, DialectType), Error> {
-        let left_type = left.as_ref().map(|(_, ty)| ty.id.0);
-        let row = self.catalog.operator(name, left_type, right.1.id.0).ok_or(
-            Unsupported::NoExactOperator {
-                name,
-                left: left_type,
-                right: right.1.id.0,
-            },
-        )?;
-        let args = left.into_iter().chain([right]).map(|(expr, _)| expr);
-        let call = call(
-            row.function,
-            args.collect(),
-            row.result,
-            self.catalog.comparison(row.oid),
-            self.context,
-        )?;
-        Ok((call, type_of_oid(row.result)))
-    }
-
-    /// A CAST of `operand` to `target`.
-    fn cast(
-        &self,
-        operand: (ast::Expr, DialectType),
-        target: DialectType,
-    ) -> Result<(ast::Expr, DialectType), Error> {
-        let expr = coerce(
-            operand.0,
-            operand.1,
-            target,
-            Coercion::Explicit,
-            self.catalog,
-            self.context,
-        )?;
-        Ok((expr, target))
-    }
-
-    /// Fails with the error of PostgreSQL when pg_proc has a function `name` and
-    /// no row of it takes `args` (ParseFuncOrColumn).
-    fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Result<(), Error> {
-        let resolver: &dyn resolve::Catalog = self.catalog;
-        // FIXME(pg-proc-only): The engine runs functions that pg_proc does not
-        // have, so a call of an unknown name is not refused. PostgreSQL refuses
-        // it with 42883. A row of pg_proc for every function replaces this.
-        if resolver.pg_proc(name).is_empty() {
-            return Ok(());
-        }
-        // FIXME(pg-catalog): pg_proc has no row here for a function that a
-        // user defined, and the engine chooses the function of such a call.
-        // A row of pg_proc for each such function replaces this.
-        if self.context.is_sql_function_call(name, args.len()) {
-            return Ok(());
-        }
-        let mut types = Vec::with_capacity(args.len());
-        for arg in args {
-            types.push(self.argument_type(arg)?);
-        }
-        match resolve::resolve_function(resolver, resolve::FunctionName::built_in(name), &types) {
-            Resolution::Error(error) => Err(Error::Rejected(error)),
-            Resolution::Resolved(_) | Resolution::Unsupported(_) => Ok(()),
-        }
-    }
-
-    /// The type of an argument as parse analysis gives it, without a rewrite of
-    /// the argument. A string literal has no type yet.
-    fn argument_type(&self, arg: &ast::Expr) -> Result<ArgType, Error> {
-        match arg {
-            ast::Expr::Parenthesized(items) if items.len() == 1 => self.argument_type(&items[0]),
-            ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null) => {
-                Ok(ArgType::Unknown)
+    fn lower(&self, expr: &ast::Expr, node: &TypedExpr) -> Result<ast::Expr, Unsupported> {
+        use ast::Expr;
+        match expr {
+            Expr::Column { .. } | Expr::TypedConst { .. } | Expr::TypedCall { .. } => {
+                Ok(expr.clone())
             }
-            ast::Expr::Literal(ast::Literal::True | ast::Literal::False) => {
-                Ok(ArgType::Known(i64::from(self.builtin("bool")?.id.0)))
-            }
-            ast::Expr::Cast {
+            Expr::Parenthesized(items) => self.lower(&items[0], node),
+            Expr::Literal(value) => Ok(Expr::TypedConst {
+                value: value.clone(),
+                ty: node.ty,
+            }),
+            Expr::Cast {
                 binding: _,
-                expr: operand,
-                type_name: Some(type_name),
+                expr,
+                type_name: Some(name),
             } => {
-                let target = self.named_type(type_name)?;
-                match self.argument_type(operand)? {
-                    ArgType::Unknown => Ok(ArgType::Known(i64::from(target.id.0))),
-                    ArgType::Known(source)
-                        if source == i64::from(target.id.0)
-                            || u32::try_from(source).is_ok_and(|source| {
-                                self.catalog.cast(source, target.id.0).is_some()
-                            }) =>
-                    {
-                        Ok(ArgType::Known(i64::from(target.id.0)))
-                    }
-                    ArgType::Known(_) => Err(Unsupported::Cast.into()),
+                if self.catalog.type_oid(&name.name) != Some(node.ty.id.0) {
+                    return Err(Unsupported::Cast);
+                }
+                if matches!(node.kind, Kind::Coerce(_)) {
+                    let input = &node.children[0];
+                    let operand = self.lower(expr, input)?;
+                    coerce(
+                        operand,
+                        input.ty,
+                        node.ty,
+                        Coercion::Explicit,
+                        self.catalog,
+                        self.context,
+                    )
+                } else {
+                    self.lower(expr, node)
                 }
             }
-            arg => Ok(ArgType::Known(i64::from(self.typed(arg)?.1.id.0))),
+            Expr::Unary(..) | Expr::Binary(..) => {
+                let Kind::Operator { oid, function, .. } = node.kind else {
+                    return Err(Unsupported::Node("operator"));
+                };
+                let inputs = match expr {
+                    Expr::Binary(l, _, r) => vec![l, r],
+                    Expr::Unary(_, e) => vec![e],
+                    _ => unreachable!(),
+                };
+                let mut args = vec![];
+                for (e, child) in inputs.into_iter().zip(&node.children) {
+                    let mut operand = e.as_ref();
+                    while let Expr::Parenthesized(items) = operand {
+                        operand = &items[0];
+                    }
+                    if matches!(child.kind, Kind::Coerce(_))
+                        && !matches!(operand, Expr::Cast { .. })
+                    {
+                        return Err(Unsupported::Cast);
+                    }
+                    args.push(self.lower(e, child)?);
+                }
+                call(
+                    function,
+                    args,
+                    node.ty.id.0,
+                    self.catalog.comparison(oid),
+                    self.context,
+                )
+            }
+            _ => Err(Unsupported::Call),
         }
     }
-
-    /// The type that a written type name stands for, as the catalog finds it.
-    fn named_type(&self, type_name: &ast::Type) -> Result<DialectType, Error> {
-        if type_name.size.is_some() || type_name.array_dimensions > 0 {
-            return Err(Unsupported::TypeName.into());
-        }
-        self.builtin(&type_name.name)
-    }
-
-    fn builtin(&self, name: &str) -> Result<DialectType, Error> {
-        Ok(type_named(name, self.catalog).ok_or(Unsupported::TypeName)?)
-    }
-}
-
-/// The type named `name` (without a modifier), as `catalog` finds it.
-fn type_named(name: &str, catalog: &dyn Catalog) -> Option<DialectType> {
-    catalog.type_oid(name).map(type_of_oid)
 }
 
 /// `expr`, of type `from`, converted to `to` as PostgreSQL does in `context`
@@ -306,22 +265,21 @@ pub fn coerce(
     if from.id == to.id {
         return Ok(expr);
     }
-    let allowed: &[char] = match context {
-        Coercion::Implicit => &['i'],
-        Coercion::Assignment => &['i', 'a'],
-        Coercion::Explicit => &['i', 'a', 'e'],
-    };
     let row = catalog
-        .cast(from.id.0, to.id.0)
-        .filter(|row| allowed.contains(&row.context))
-        .filter(|row| row.method == 'f')
-        .filter(|row| {
-            catalog
-                .function(row.function)
-                .is_some_and(|f| f.arg_count == 1 && f.result == to.id.0)
-        })
+        .pg_cast(i64::from(from.id.0), i64::from(to.id.0))
+        .filter(|row| context >= row.context)
         .ok_or(Unsupported::Cast)?;
-    call(row.function, vec![expr], to.id.0, None, engine)
+    let resolve::CastMethod::Function(oid) = row.method else {
+        return Err(Unsupported::Cast);
+    };
+    let oid = oid as u32;
+    if !catalog
+        .function(oid)
+        .is_some_and(|f| f.arg_count == 1 && f.result == to.id.0)
+    {
+        return Err(Unsupported::Cast);
+    }
+    call(oid, vec![expr], to.id.0, None, engine)
 }
 
 /// A call of pg_proc row `function`, when the engine runs it. `comparison`
@@ -371,17 +329,6 @@ fn call(
         TypeId(result),
         comparison,
     ))
-}
-
-/// The type of an integer constant (make_const in parse_node.c): int4 if it
-/// fits in 32 bits, else int8. Larger numbers are numeric, which the typer
-/// doesn't support yet.
-fn integer_constant_type(text: &str) -> Result<&'static str, Unsupported> {
-    match text.parse::<i64>() {
-        Ok(value) if i32::try_from(value).is_ok() => Ok("int4"),
-        Ok(_) => Ok("int8"),
-        Err(_) => Err(Unsupported::Node("Numeric")),
-    }
 }
 
 /// The PostgreSQL name of a Turso AST operator.

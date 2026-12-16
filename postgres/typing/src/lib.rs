@@ -9,7 +9,7 @@ pub mod resolve;
 mod typer;
 
 pub use builtins::Builtins;
-pub use catalog::{CastRow, Catalog, FunctionRow, OperatorCandidate, OperatorRow};
+pub use catalog::{Catalog, FunctionRow, OperatorCandidate, OperatorRow};
 pub use execution::{coerce, common_type, type_expr, Coercion, Error, Unsupported};
 pub use typer::{
     analyze_expr, AggregateSortKey, Analysis, Arm, BoundStatement, Inputs, Kind, LiteralReader,

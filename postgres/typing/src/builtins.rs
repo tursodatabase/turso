@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use turso_ast as ast;
 use turso_pg_catalog::{
-    PgCast, PgOperator, PgProc, PgType, PG_AMOP, PG_CAST, PG_NAMESPACE, PG_OPERATOR, PG_OPFAMILY,
-    PG_PROC, PG_TYPE,
+    PgOperator, PgProc, PgType, PG_AMOP, PG_CAST, PG_NAMESPACE, PG_OPERATOR, PG_OPFAMILY, PG_PROC,
+    PG_TYPE,
 };
 
-use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
+use crate::catalog::{Catalog, FunctionRow, OperatorRow};
 use crate::resolve::catalog::Subscript;
 use crate::resolve::{
     CastMethod, CastRow as ResolverCastRow, Catalog as ResolverCatalog, ProcRow, TypeKind, TypeRow,
@@ -125,34 +125,6 @@ impl Catalog for Builtins {
             // FIXME(pg-search-path): search the schemas of search_path.
             .find(|row| row.typname == name && row.typnamespace == pg_catalog())
             .map(|row| row.oid)
-    }
-
-    fn operator(&self, name: &str, left: Option<u32>, right: u32) -> Option<OperatorRow> {
-        PG_OPERATOR
-            .iter()
-            .find(|row| {
-                row.oprname == name && row.oprleft == left.unwrap_or(0) && row.oprright == right
-            })
-            .map(|row| OperatorRow {
-                oid: row.oid,
-                function: row.oprcode,
-                result: row.oprresult,
-            })
-    }
-
-    fn cast(&self, source: u32, target: u32) -> Option<CastRow> {
-        PG_CAST
-            .iter()
-            .find(|row: &&PgCast| row.castsource == source && row.casttarget == target)
-            .map(|row| CastRow {
-                function: row.castfunc,
-                method: row.castmethod,
-                context: row.castcontext,
-            })
-    }
-
-    fn type_category(&self, oid: u32) -> Option<(char, bool)> {
-        PgType::by_oid(oid).map(|row| (row.typcategory, row.typispreferred))
     }
 
     fn function(&self, oid: u32) -> Option<FunctionRow> {
