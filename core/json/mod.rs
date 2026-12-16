@@ -111,7 +111,7 @@ pub(crate) fn raw_jsonb_element_len(data: &[u8], cursor: usize) -> crate::Result
 pub fn json_from_raw_bytes_agg(data: &[u8], raw: bool) -> crate::Result<Value> {
     let mut json = Jsonb::from_raw_data(data)?;
     let el_type = json.element_type()?;
-    json.finalize_unsafe(el_type)?;
+    json.finalize_unsafe(el_type, raw)?;
     if raw {
         json_string_to_db_type(json, el_type, OutputVariant::Binary)
     } else {
@@ -393,7 +393,7 @@ where
         ensure_blob_arg_is_jsonb(value)?;
         json.append_sql_value(value, Conv::NotStrict)?;
     }
-    json.finalize_unsafe(ElementType::ARRAY)?;
+    json.finalize_unsafe(ElementType::ARRAY, matches!(output, OutputVariant::Binary))?;
 
     json_string_to_db_type(json, ElementType::ARRAY, output)
 }
@@ -659,7 +659,10 @@ where
             None => result.append_to_array_unsafe(JsonbHeader::make_null().into_bytes().as_bytes()),
         }
     }
-    result.finalize_unsafe(ElementType::ARRAY)?;
+    result.finalize_unsafe(
+        ElementType::ARRAY,
+        matches!(container_output, OutputVariant::Binary),
+    )?;
     // The array has the capacity of the document, so a BLOB result gets a
     // copy of it, as json_ref_to_db_type makes.
     json_ref_to_db_type(&result, ElementType::ARRAY, container_output).map(Some)
@@ -1114,7 +1117,7 @@ where
         json.append_sql_value(second.as_value_ref(), Conv::NotStrict)?;
     }
 
-    json.finalize_unsafe(ElementType::OBJECT)?;
+    json.finalize_unsafe(ElementType::OBJECT, matches!(output, OutputVariant::Binary))?;
 
     json_string_to_db_type(json, ElementType::OBJECT, output)
 }

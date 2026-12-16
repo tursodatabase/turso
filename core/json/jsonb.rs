@@ -1165,17 +1165,20 @@ impl Jsonb {
         self.data.append(&mut data);
     }
 
-    pub fn finalize_unsafe(&mut self, element_type: ElementType) -> Result<()> {
-        let payload_size = self.len() - 1;
-        let header = JsonbHeader::new(element_type, payload_size).into_bytes();
-        let header_len = header.as_bytes().len();
-        let total = self
+    pub fn finalize_unsafe(&mut self, element_type: ElementType, binary: bool) -> Result<()> {
+        let payload_size = self
             .len()
             .checked_sub(1)
-            .and_then(|len| len.checked_add(header_len))
-            .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+            .filter(|&size| size <= u32::MAX as usize)
             .ok_or(LimboError::TooBig)?;
-        let _ = total;
+        let header = JsonbHeader::new(element_type, payload_size).into_bytes();
+        let header_len = header.as_bytes().len();
+        if binary {
+            payload_size
+                .checked_add(header_len)
+                .filter(|&size| size <= crate::Value::MAX_BLOB_LENGTH as usize)
+                .ok_or(LimboError::TooBig)?;
+        }
         self.write_element_header(0, element_type, payload_size, false)?;
         Ok(())
     }
@@ -1314,7 +1317,8 @@ impl Jsonb {
                 } else {
                     scratch.clear();
                     let payload = &self.data[cursor..end];
-                    let hex = payload.len() > 2
+                    let hex = matches!(element_type, ElementType::INT5)
+                        && payload.len() > 2
                         && (payload[..2].eq_ignore_ascii_case(b"0x")
                             || ((payload[0] == b'+' || payload[0] == b'-')
                                 && payload.len() > 3
@@ -4152,7 +4156,7 @@ fn append_string_raw(data: &mut ValueBlob, text: &str) -> std::result::Result<()
 /// Appends to `data` the JSONB INT element for `int`, as [Jsonb::from_i64]
 /// makes it.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
-pub(crate) fn append_i64(data: &mut ValueBlob, int: i64) -> PResult<()> {
+pub(super) fn append_i64(data: &mut ValueBlob, int: i64) -> PResult<()> {
     let mut digits = [0u8; 20];
     let digits = crate::numeric::write_decimal_digits(&mut digits, int.unsigned_abs());
     let payload_size = digits.len() + usize::from(int < 0);
