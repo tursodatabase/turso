@@ -1202,6 +1202,191 @@ fn test_should_gc_threshold_and_reset() {
     );
 }
 
+/// A `SELECT` continues to read after the `COMMIT` or `ROLLBACK` of its own connection, so
+/// GC keeps the versions that it sees.
+#[test]
+fn test_gc_keeps_rows_of_select_open_across_end_of_transaction() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let writer = db.connect();
+        writer.execute("PRAGMA mvcc_gc_threshold = 1").unwrap();
+        writer
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+            .unwrap();
+        writer
+            .execute("INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)")
+            .unwrap();
+
+        let reader = db.connect();
+        reader.execute("BEGIN CONCURRENT").unwrap();
+        let mut select = reader.prepare("SELECT id, v FROM t").unwrap();
+        let mut rows = Vec::new();
+        select
+            .run_with_row_callback(|row| {
+                rows.push((row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()));
+                if rows.len() == 1 {
+                    reader.execute(end).unwrap();
+                    writer.execute("UPDATE t SET v = 1 WHERE id = 2").unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rows, [(1, 0), (2, 0), (3, 0)], "{end}");
+        assert_eq!(db.get_mvcc_store().compute_lwm(), u64::MAX, "{end}");
+    }
+}
+
+/// A `SELECT` that reads after the `COMMIT` or `ROLLBACK` of its own connection checks a
+/// checkpointed table row or index key against the versions that GC keeps for it, without
+/// its transaction.
+#[test]
+fn test_select_open_across_end_of_transaction_reads_rows_that_a_checkpoint_wrote() {
+    let table_scan = "SELECT id, v FROM t";
+    let index_scan = "SELECT id, v FROM t WHERE v >= 0 ORDER BY v, id";
+    for (select, end) in [
+        (table_scan, "COMMIT"),
+        (table_scan, "ROLLBACK"),
+        (index_scan, "COMMIT"),
+        (index_scan, "ROLLBACK"),
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let writer = db.connect();
+        writer
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+            .unwrap();
+        writer.execute("CREATE INDEX tv ON t(v)").unwrap();
+        writer
+            .execute("INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)")
+            .unwrap();
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+        let reader = db.connect();
+        reader.execute("BEGIN CONCURRENT").unwrap();
+        let mut statement = reader.prepare(select).unwrap();
+        let mut rows = Vec::new();
+        statement
+            .run_with_row_callback(|row| {
+                rows.push((row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()));
+                if rows.len() == 1 {
+                    reader.execute(end).unwrap();
+                    writer.execute("UPDATE t SET v = 1 WHERE id = 2").unwrap();
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rows, [(1, 0), (2, 0), (3, 0)], "{select} {end}");
+    }
+}
+
+/// VACUUM removes every version, so it waits for a `SELECT` that reads after its
+/// transaction ended.
+#[test]
+fn test_vacuum_is_busy_while_select_reads_after_end_of_transaction() {
+    let db = MvccTestDbNoConn::new_with_random_db_with_opts(
+        turso_core::DatabaseOpts::new().with_vacuum(true),
+    );
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 0), (2, 0)").unwrap();
+    let reader = db.connect();
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    let mut select = reader.prepare("SELECT v FROM t").unwrap();
+    loop {
+        match select.step().unwrap() {
+            turso_core::StepResult::Row => break,
+            turso_core::StepResult::IO => db.get_db().io.step().unwrap(),
+            result => panic!("{result:?}"),
+        }
+    }
+    reader.execute("ROLLBACK").unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    assert!(matches!(conn.execute("VACUUM"), Err(LimboError::Busy)));
+    drop(select);
+    conn.execute("VACUUM").unwrap();
+    assert_eq!(
+        get_rows(&conn, "SELECT count(*) FROM t"),
+        vec![vec![Value::from_i64(2)]]
+    );
+}
+
+/// A failed statement that is not reset does not keep row versions after its transaction
+/// ended.
+/// An interrupted `SELECT` continues its scan when it is stepped again, also after the
+/// `COMMIT` of its own connection, so GC keeps the versions that it sees.
+#[test]
+fn test_gc_keeps_rows_of_interrupted_select_stepped_again_after_commit() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let writer = db.connect();
+    writer
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    writer
+        .execute("INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)")
+        .unwrap();
+    let reader = db.connect();
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    let mut select = reader.prepare("SELECT id, v FROM t").unwrap();
+    let mut rows = Vec::new();
+    let mut interrupted = false;
+    loop {
+        match select.step().unwrap() {
+            turso_core::StepResult::Row => {
+                let row = select.row().unwrap();
+                rows.push((row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()));
+                if !interrupted {
+                    select.interrupt();
+                }
+            }
+            turso_core::StepResult::Interrupt => {
+                interrupted = true;
+                reader.execute("COMMIT").unwrap();
+                for v in 1..=10 {
+                    writer
+                        .execute(format!("UPDATE t SET v = {v} WHERE id = 2"))
+                        .unwrap();
+                }
+            }
+            turso_core::StepResult::IO => db.get_db().io.step().unwrap(),
+            turso_core::StepResult::Done => break,
+            result => panic!("{result:?}"),
+        }
+    }
+    assert!(interrupted);
+    assert_eq!(rows, [(1, 0), (2, 0), (3, 0)]);
+}
+
+#[test]
+fn test_failed_select_does_not_stop_gc_or_vacuum() {
+    let db = MvccTestDbNoConn::new_with_random_db_with_opts(
+        turso_core::DatabaseOpts::new().with_vacuum(true),
+    );
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 1), (2, -9223372036854775808), (3, 3)")
+        .unwrap();
+    let reader = db.connect();
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    let mut select = reader.prepare("SELECT id, abs(v) FROM t").unwrap();
+    let error = loop {
+        match select.step() {
+            Ok(turso_core::StepResult::Row) => {}
+            Ok(turso_core::StepResult::IO) => db.get_db().io.step().unwrap(),
+            Ok(result) => panic!("{result:?}"),
+            Err(error) => break error,
+        }
+    };
+    assert!(error.to_string().contains("integer overflow"), "{error}");
+    reader.execute("ROLLBACK").unwrap();
+
+    assert_eq!(db.get_mvcc_store().compute_lwm(), u64::MAX);
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    conn.execute("VACUUM").unwrap();
+}
+
 /// Incremental GC must reclaim exactly what the full sweep would, just spread
 /// across resumable bounded passes whose cursor wraps at the end.
 #[test]

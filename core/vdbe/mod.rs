@@ -1552,6 +1552,29 @@ impl ProgramState {
             )
     }
 
+    /// Closes the cursors that read through MVCC, after the last read of the statement. The
+    /// statement itself can stay open for a long time before it is reset.
+    fn close_dyn_cursors(&mut self) {
+        for slot in &mut self.cursors {
+            if matches!(slot, Some(Cursor::Dyn(..))) {
+                if let Some(Cursor::Dyn(cursor, ..)) = slot.take() {
+                    cursor.recycle();
+                }
+            }
+        }
+    }
+
+    /// Lets GC remove the row versions that the cursors of a failed statement see. A step
+    /// after the error runs the failed instruction again, so a statement that fails again
+    /// reads no more rows. The cursors stay open, because a step with a closed cursor panics.
+    fn stop_counting_dyn_cursors(&mut self) {
+        for cursor in self.cursors.iter_mut().flatten() {
+            if let Cursor::Dyn(cursor, ..) = cursor {
+                cursor.stop_counting_as_open();
+            }
+        }
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -2982,6 +3005,7 @@ impl Program {
         match &result {
             ProgramStep::Row => {}
             ProgramStep::Done => {
+                state.close_dyn_cursors();
                 crate::native_ext::close_cursors(&mut state.cursors);
                 state.execution_state = ProgramExecutionState::Done;
                 // The metrics of a statement are read when it is done (see
@@ -2990,9 +3014,12 @@ impl Program {
                 state.sync_step_counts();
             }
             ProgramStep::Interrupt => {
+                // A step after the interrupt continues the scan, so the cursors keep the
+                // row versions that they see.
                 state.execution_state = ProgramExecutionState::Interrupted;
             }
             ProgramStep::Error(_) => {
+                state.stop_counting_dyn_cursors();
                 state.execution_state = ProgramExecutionState::Failed;
             }
             _ => {}
@@ -3333,6 +3360,7 @@ impl Program {
         execute::vtab_commit_all(connection)?;
         return_if_io!(execute::index_method_stage_statement_all(state));
         state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
+        state.close_dyn_cursors();
         // Sequence backing-table compaction and sqlite_sequence sync are
         // emitted as straight-line bytecode inside the nextval / advance_past
         // / setval translators (`core/translate/sequence.rs`,

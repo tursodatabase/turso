@@ -478,11 +478,11 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
     /// Whether the B-tree row `key` is visible (not shadowed by an MVCC version),
     /// served from this co-positioned scan. Forward equivalent of
     /// [`MvStore::query_btree_version_is_valid`] for index keys.
-    pub(crate) fn btree_row_is_valid<Clock: LogicalClock>(
+    pub(super) fn btree_row_is_valid<Clock: LogicalClock>(
         &mut self,
         db: &MvStore<Clock, A>,
         table_id: MVTableId,
-        tx_id: u64,
+        snapshot: MvccReadSnapshot,
         key: &Arc<SortableIndexKey>,
         work: CursorWorkRef<'_>,
     ) -> Result<bool> {
@@ -534,7 +534,7 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
                     // Version present at this key -> resolve the shadow bit now,
                     // on the one key that actually matches a B-tree row.
                     std::cmp::Ordering::Equal => {
-                        return Ok(!db.index_chain_invalidates_btree(versions, table_id, tx_id)?);
+                        return Ok(!db.index_chain_invalidates_btree(versions, table_id, snapshot)?);
                     }
                     // Scan is behind the B-tree (a version-only key). Catch up below.
                     std::cmp::Ordering::Less => {}
@@ -605,6 +605,9 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// The write counter and the abort flag of the cursor's transaction. See
     /// [`Self::mvcc_head_is_stale`] and [`Self::tx_should_abort`].
     tx_shared: Arc<TxSharedState>,
+    /// Whether the cursor counts in the open cursors of its transaction, which keep the row
+    /// versions of its snapshot. See [`CursorTrait::stop_counting_as_open`].
+    counted_as_open: bool,
     /// The value of the write counter before the MVCC peek was taken.
     mvcc_peek_tx_writes: u64,
     /// The work counters of the statement that opened the cursor.
@@ -655,6 +658,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } else {
             db.get_table_id_from_root_page_at(root_page_or_table_id, snapshot.begin_ts)
         };
+        // After the last `?`, because only a cursor that exists runs `Drop`, which counts it
+        // out again.
+        tx_shared.open_cursors.fetch_add(1, AtomicOrdering::AcqRel);
         Ok(Self {
             db,
             #[cfg(any(test, injected_yields))]
@@ -683,6 +689,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             index_shadow_scan: IndexShadowScan::default(),
             mvcc_peek_epoch: 0,
             tx_shared,
+            counted_as_open: true,
             mvcc_peek_tx_writes: 0,
             work: new_cursor_work_handle(),
         })
@@ -704,7 +711,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         let valid = self.index_shadow_scan.btree_row_is_valid(
             &self.db,
             self.table_id,
-            self.tx_id,
+            self.snapshot,
             rec,
             cursor_work(&self.work),
         )?;
@@ -716,7 +723,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             self.db.query_btree_version_is_valid(
                 self.table_id,
                 &RowKey::Record(rec.clone()),
-                self.tx_id
+                self.snapshot
             )?,
             "index shadow scan diverged from query_btree_version_is_valid"
         );
@@ -944,7 +951,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         cursor_work(&self.work).visibility_check();
         cursor_work(&self.work).mvcc_point_lookup();
         self.db
-            .query_btree_version_is_valid(self.table_id, key, self.tx_id)
+            .query_btree_version_is_valid(self.table_id, key, self.snapshot)
     }
 
     fn mvcc_rows_epoch(&self) -> u64 {
@@ -1500,7 +1507,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         };
         cursor_work(&self.work).visibility_check();
         self.db
-            .chain_leaves_btree_row_valid(self.tx_id, self.table_id, &versions.read())
+            .chain_leaves_btree_row_valid(self.snapshot, self.table_id, &versions.read())
     }
 
     /// Whether the B-tree row `key` is visible: no MvStore version hides it.
@@ -1938,6 +1945,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> Drop for MvccLazyCur
         // while paused at an op_new_rowid IO yield. end_new_rowid is a no-op
         // when creating_new_rowid is false, so this is safe in every case.
         self.end_new_rowid();
+        self.stop_counting_as_open();
     }
 }
 
@@ -2568,6 +2576,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 
     fn get_pager(&self) -> Arc<Pager> {
         self.btree_cursor().get_pager()
+    }
+
+    fn stop_counting_as_open(&mut self) {
+        if std::mem::take(&mut self.counted_as_open) {
+            self.tx_shared
+                .open_cursors
+                .fetch_sub(1, AtomicOrdering::AcqRel);
+        }
     }
 
     /// Gives the allocation of the B-tree cursor to the pool of its pager, as a plain B-tree
