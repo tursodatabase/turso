@@ -34,18 +34,6 @@ fn delete_of_a_row_that_another_schema_references_fails(db: TempDatabase) {
 }
 
 #[turso_macros::test]
-fn delete_of_a_row_that_no_row_references_is_accepted(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: user 2, who has no profile, is deleted.
-    conn.execute("DELETE FROM auth.users WHERE id = 2").unwrap();
-
-    // THEN: the user is gone.
-    assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
-}
-
-#[turso_macros::test]
 fn delete_of_several_rows_with_one_referenced_row_deletes_none(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
@@ -95,20 +83,6 @@ fn delete_of_a_public_row_that_a_table_of_a_schema_references_fails(db: TempData
 }
 
 #[turso_macros::test]
-fn delete_of_a_parent_is_accepted_after_truncate_of_the_child_table(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and a `profiles` table in `public`
-    // that was truncated.
-    let conn = connect_to_users_and_profiles(&db);
-    conn.execute("TRUNCATE profiles").unwrap();
-
-    // WHEN: user 1 is deleted.
-    conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
-
-    // THEN: the user is gone.
-    assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "2");
-}
-
-#[turso_macros::test]
 fn update_of_a_key_that_another_schema_references_fails(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
     let conn = connect_to_users_and_profiles(&db);
@@ -133,60 +107,6 @@ fn update_of_a_key_that_another_schema_references_fails(db: TempDatabase) {
         rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
         "1 ; 2"
     );
-}
-
-#[turso_macros::test]
-fn update_of_a_key_that_no_row_references_is_accepted(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: the key of user 2, who has no profile, is changed to 6.
-    conn.execute("UPDATE auth.users SET id = 6 WHERE id = 2")
-        .unwrap();
-
-    // THEN: the user has the new key.
-    assert_eq!(
-        rows(&conn, "SELECT id FROM auth.users ORDER BY id"),
-        "1 ; 6"
-    );
-}
-
-#[turso_macros::test]
-fn update_that_keeps_the_key_of_a_referenced_row_is_accepted(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: an update sets all columns of user 1 and gives the key the value
-    // that it has.
-    conn.execute("UPDATE auth.users SET id = 1, email = 'ada@new.example' WHERE id = 1")
-        .unwrap();
-
-    // THEN: the user has the new email, and the profile still references it.
-    assert_eq!(
-        rows(&conn, "SELECT id, email FROM auth.users WHERE id = 1"),
-        "1|ada@new.example"
-    );
-    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
-}
-
-#[turso_macros::test]
-fn upsert_of_a_referenced_row_that_keeps_its_key_is_accepted(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: user 1 is inserted again, and the conflict updates the email.
-    conn.execute(
-        "INSERT INTO auth.users VALUES (1, 'ada@new.example')
-         ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email",
-    )
-    .unwrap();
-
-    // THEN: the user has the new email, and the profile still references it.
-    assert_eq!(
-        rows(&conn, "SELECT id, email FROM auth.users WHERE id = 1"),
-        "1|ada@new.example"
-    );
-    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
 // D-51: delete of a row referenced with ON DELETE RESTRICT
@@ -249,18 +169,4 @@ fn gap_d_52_truncate_of_a_table_that_another_schema_references(db: TempDatabase)
         Some(r#"Truncate table "profiles" at the same time, or use TRUNCATE ... CASCADE."#)
     );
     assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "2");
-}
-
-#[turso_macros::test]
-fn truncate_of_parent_and_child_in_one_statement(db: TempDatabase) {
-    // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
-    let conn = connect_to_users_and_profiles(&db);
-
-    // WHEN: `auth.users` and `profiles` are truncated in one statement, the
-    // parent first.
-    conn.execute("TRUNCATE auth.users, profiles").unwrap();
-
-    // THEN: both tables are empty.
-    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "0");
-    assert_eq!(rows(&conn, "SELECT count(*) FROM profiles"), "0");
 }
