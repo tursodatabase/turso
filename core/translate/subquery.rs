@@ -878,11 +878,21 @@ pub fn plan_subqueries_from_returning(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
-    returning: &mut [ast::ResultColumn],
+    returning: &mut Vec<ast::ResultColumn>,
     scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
+    if resolver.statement.is_some() {
+        // Bind all targets in output order so a star in the middle of the
+        // list occupies the same slots in the signature and the result.
+        *returning = super::expand::expand_result_columns(
+            std::mem::take(returning),
+            table_references,
+            resolver,
+            connection,
+        )?;
+    }
     // SQLite resolves the names of the list first, then expands it
     // (trigger.c, sqlite3ExpandReturning). The expansion refuses TABLE.*,
     // and its message replaces the message of a name error, as each

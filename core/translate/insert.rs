@@ -31,11 +31,11 @@ use crate::{
         },
         expand::CteScope,
         expr::{
-            bind_and_rewrite_expr, emit_constraint_values_output, emit_returning_results,
-            emit_returning_scan_back, process_returning_clause,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, BindScope,
-            NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            emit_constraint_values_output, emit_returning_results, emit_returning_scan_back,
+            process_returning_clause, restore_returning_row_image_in_cache,
+            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
+            walk_expr, walk_expr_mut, BindScope, NoConstantOptReason, ReturningBufferCtx,
+            WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -295,13 +295,21 @@ pub fn translate_insert(
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
     let lowercase_name = table.legacy_name_ref();
+    let mut inserted = inserted_columns(&table, &columns, &body);
+    // Named defaults need INSERT permission but supply no value to type.
+    let value_count = inserted.len();
+    inserted.extend(
+        default_columns
+            .iter()
+            .filter_map(|name| written_column(&table, name)),
+    );
     roles::require_write_privileges(
         resolver,
         namespace,
         &lowercase_name,
         table.columns(),
         ast::Privilege::Insert,
-        &inserted_columns(&table, &columns, &default_columns, &body),
+        &inserted,
         &roles::ColumnsRead::default(),
     );
     roles::hide_constraint_values_from_role_without_select(
@@ -340,6 +348,16 @@ pub fn translate_insert(
 
     if !overriding_system_value && !connection.writes_stored_values() {
         ensure_no_always_identity_values(&table, &columns, &body)?;
+    }
+    if let Some(typing) = resolver.statement {
+        if !columns.is_empty() && value_count != columns.len() {
+            let missing = columns
+                .iter()
+                .find(|name| written_column(&table, name).is_none())
+                .unwrap();
+            crate::bail_parse_error!("no such column: {}", missing.as_str());
+        }
+        typing.insert_columns(&table, &inserted[..value_count])?;
     }
     let BoundInsertResult {
         mut values,
@@ -394,6 +412,9 @@ pub fn translate_insert(
         result_columns.iter().map(|column| &column.expr),
         &returning_subqueries,
     )?;
+    if let Some(typing) = resolver.statement {
+        program.statement_types = typing.finish()?;
+    }
     let reads_columns = updates_on_conflict
         || upsert_actions
             .iter()
@@ -2091,24 +2112,11 @@ fn emit_notnulls(
     Ok(())
 }
 
-/// The columns of `table` that an INSERT gives a value to, as PostgreSQL
-/// counts them for the INSERT privilege (`insertedCols`): the columns of the
-/// column list, or else every column that takes a value, in the order of the
-/// table. The column list is `columns` and `default_columns`, the columns
-/// that the statement named with the value DEFAULT. `INSERT ... DEFAULT
-/// VALUES` gives no column a value.
-///
-/// See [written_column] for a name of the column list.
-fn inserted_columns(
-    table: &Table,
-    columns: &[ast::Name],
-    default_columns: &[ast::Name],
-    body: &InsertBody,
-) -> Vec<usize> {
-    if !columns.is_empty() || !default_columns.is_empty() {
+/// Columns that receive values, in the order of the INSERT input.
+fn inserted_columns(table: &Table, columns: &[ast::Name], body: &InsertBody) -> Vec<usize> {
+    if !columns.is_empty() {
         return columns
             .iter()
-            .chain(default_columns)
             .filter_map(|column| written_column(table, column))
             .collect();
     }
@@ -2537,7 +2545,20 @@ fn bind_insert(
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
                             for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                bind_and_rewrite_expr(expr, Some(&mut no_tables), scope, resolver)?;
+                                crate::translate::expr::bind_names_and_subqueries(
+                                    expr,
+                                    Some(&mut no_tables),
+                                    &BindScope {
+                                        insert_value: true,
+                                        ..scope.in_clause(super::plan::SubqueryOrigin::DmlSet)
+                                    },
+                                    resolver,
+                                    program,
+                                    connection,
+                                )?;
+                            }
+                            if let Some(typing) = resolver.statement {
+                                typing.values_row()?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -4060,7 +4081,7 @@ fn plan_insert_returning(
     table: &Table,
     table_name: &str,
     namespace: NamespaceRef,
-    returning: &mut [ResultColumn],
+    returning: &mut Vec<ResultColumn>,
     scope: &BindScope,
     connection: &Arc<Connection>,
 ) -> Result<(
@@ -4107,7 +4128,7 @@ pub(crate) fn plan_returning(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
-    returning: &mut [ResultColumn],
+    returning: &mut Vec<ResultColumn>,
     scope: &BindScope,
 ) -> Result<(Vec<ResultSetColumn>, Vec<NonFromClauseSubquery>)> {
     // Plan subqueries in RETURNING expressions before processing

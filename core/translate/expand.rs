@@ -2656,7 +2656,7 @@ fn left_table_read_by_rightmost_table(table_references: &TableReferences) -> Res
 /// that its values are not in the frame of [expand_select] while the FROM
 /// clause is planned.
 #[inline(never)]
-fn expand_result_columns(
+pub(super) fn expand_result_columns(
     columns: Vec<ResultColumn>,
     table_references: &mut TableReferences,
     resolver: &Resolver,
