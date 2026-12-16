@@ -171,6 +171,21 @@ def keepsExclusive (run : Run) (tx : U64) (fromStep toStep : Nat) : Prop :=
   ∀ step, fromStep < step → step < toStep →
     ¬run.does step tx .GiveUpExclusiveTx ∧ ¬run.does step tx .ReleaseExclusiveTx
 
+/-- At step `step`, `tx` releases or gives up `exclusive_tx`. -/
+def releasesExclusive (run : Run) (tx : U64) (step : Nat) : Prop :=
+  run.does step tx .ReleaseExclusiveTx ∨ run.does step tx .GiveUpExclusiveTx
+
+/-- `laterStep` is the next step of `tx` after `step`: `tx` does no step between
+them. -/
+def nextStepOf (run : Run) (tx : U64) (step laterStep : Nat) : Prop :=
+  step < laterStep ∧
+    ∀ between, step < between → between < laterStep → run.txId between ≠ tx
+
+/-- No transaction calls `acquire_exclusive_tx` between the steps `fromStep` and
+`toStep`. -/
+def noAcquireCallBetween (run : Run) (fromStep toStep : Nat) : Prop :=
+  ∀ step, fromStep < step → step < toStep → run.event step ≠ .CallAcquireExclusiveTx
+
 end Run
 
 end TursoProtocols.MvccExcl

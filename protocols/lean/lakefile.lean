@@ -11,4 +11,5 @@ package turso_protocols
     `TursoProtocols.Trusted.MvccModel, `TursoProtocols.Trusted.MvccExclModel, `TursoProtocols.Trusted.MvccExclProps,
     `TursoProtocols.Proofs.MvccExclSpec, `TursoProtocols.Proofs.MvccExclBase,
     `TursoProtocols.Proofs.MvccExclSteps, `TursoProtocols.Proofs.MvccExcl, `TursoProtocols.Proofs.MvccExclRefine,
+    `TursoProtocols.Proofs.MvccExclLock,
     `TursoProtocols.MvccExclCheck]
