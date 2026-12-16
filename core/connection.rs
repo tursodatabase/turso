@@ -1004,7 +1004,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             return Ok(TempDatabase {
                 db,
@@ -1035,7 +1035,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             Ok(TempDatabase {
                 db,
@@ -1055,7 +1055,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             Ok(TempDatabase { db, pager })
         }
@@ -1072,7 +1072,7 @@ impl Connection {
             None,
             self.db.dialect(),
         )?;
-        let pager = Arc::new(db._init(None, None)?);
+        let pager = db._init(None, None)?;
         pager.set_initial_page_size(self.get_page_size())?;
         Ok(TempDatabase {
             db,

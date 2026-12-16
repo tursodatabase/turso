@@ -3338,7 +3338,7 @@ impl<'a> Parser<'a> {
                     if text.is_empty() {
                         None
                     } else {
-                        Some(As::ImplicitColumnName(Name::exact(text.to_string())))
+                        Some(As::ImplicitColumnName(Name::exact_str(text)))
                     }
                 });
                 Ok(ResultColumn::Expr(expr, alias))

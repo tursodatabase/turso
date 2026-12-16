@@ -470,7 +470,9 @@ pub(crate) enum InitState {
     /// Verifies credentials and reads page 1 on cold opens to authenticate its layout.
     AuthenticateHeader(HeaderAuthenticationState),
     /// Pager built and read-tx open; reading page 1 for the autovacuum mode.
-    ReadPage1 { pager: Box<Pager> },
+    /// The pager is in the `Arc` that the callers keep, so that it is not
+    /// moved to a new allocation when the initialization ends.
+    ReadPage1 { pager: Arc<Pager> },
 }
 
 impl Default for InitState {
@@ -532,20 +534,20 @@ enum HeaderValidationState {
     Start {
         init: InitState,
     },
-    /// Pager created; (re-entrant) header reads + validation. Holds the owned
-    /// `Pager` because `set_wal` needs `&mut Pager`; it is `Arc`-wrapped only
-    /// once validation completes. `is_readonly`/`log_exists` are captured in
-    /// `Start` (before the autovacuum check may force ReadOnly) so re-entry
-    /// observes the original values.
+    /// Pager created; (re-entrant) header reads + validation. The open holds
+    /// the only reference to the pager until validation completes, so
+    /// `set_wal` gets `&mut Pager` with `Arc::get_mut`. `is_readonly`/`log_exists`
+    /// are captured in `Start` (before the autovacuum check may force ReadOnly)
+    /// so re-entry observes the original values.
     Validate {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         is_readonly: bool,
         log_exists: bool,
     },
     /// A modified header (e.g. Legacy→WAL conversion) must be written to disk
     /// before the WAL is attached. `completion` is the in-flight write.
     WriteHeader {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         page: PageRef,
         open_mv_store: bool,
         completion: Option<Completion>,
@@ -554,7 +556,7 @@ enum HeaderValidationState {
     /// `OpenSharedWal` recovery scan; on host builds the WAL is produced
     /// synchronously (native, where `io.step` pumps).
     OpenWal {
-        pager: Box<Pager>,
+        pager: Arc<Pager>,
         open_mv_store: bool,
         driver: Option<storage::wal::OpenSharedWal>,
         /// Set once the WAL of an empty database file has been thrown away
@@ -1982,7 +1984,7 @@ impl Database {
         &self,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<Arc<dyn PageCodec>>,
-    ) -> Result<Pager> {
+    ) -> Result<Arc<Pager>> {
         let mut st = InitState::default();
         let result = self
             .io
@@ -2002,7 +2004,7 @@ impl Database {
         st: &mut InitState,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<&Arc<dyn PageCodec>>,
-    ) -> IOResultOr<Pager> {
+    ) -> IOResultOr<Arc<Pager>> {
         loop {
             match st {
                 InitState::AuthenticateHeader(header_st) => {
@@ -2035,7 +2037,7 @@ impl Database {
                     }
 
                     *st = InitState::ReadPage1 {
-                        pager: Box::new(pager),
+                        pager: Arc::new(pager),
                     };
                 }
                 InitState::ReadPage1 { pager } => {
@@ -2111,7 +2113,7 @@ impl Database {
                     let InitState::ReadPage1 { pager, .. } = std::mem::take(st) else {
                         unreachable!("state is ReadPage1");
                     };
-                    return Ok(IOResult::Done(*pager));
+                    return Ok(IOResult::Done(pager));
                 }
             }
         }
@@ -2145,7 +2147,7 @@ impl Database {
                     let is_readonly = self.open_flags.contains(OpenFlags::ReadOnly);
                     turso_assert!(pager.wal.is_none(), "Pager should have no WAL yet");
                     *st = HeaderValidationState::Validate {
-                        pager: Box::new(pager),
+                        pager,
                         is_readonly,
                         log_exists,
                     };
@@ -2486,7 +2488,9 @@ impl Database {
                         self.shared_wal.read().last_checksum_and_max_frame();
                     let wal =
                         self.build_wal(last_checksum_and_max_frame, pager.buffer_pool.clone())?;
-                    pager.set_wal(wal);
+                    Arc::get_mut(&mut pager)
+                        .expect("the open holds the only reference to its pager")
+                        .set_wal(wal);
 
                     // Clear page cache after attaching WAL since pages may have been cached
                     // from disk reads before WAL was attached. The WAL may contain newer
@@ -2509,7 +2513,7 @@ impl Database {
                         self.mv_store.store(Some(mv_store));
                     }
 
-                    return Ok(IOResult::Done(Arc::new(*pager)));
+                    return Ok(IOResult::Done(pager));
                 }
             }
         }
@@ -2830,7 +2834,7 @@ impl Database {
                         opts,
                         ConnectionContext::default(),
                         false,
-                        Some(Arc::new(pager)),
+                        Some(pager),
                         StatsRefresh::Deferred,
                     )?;
                     state.conn = Some(conn.clone());
@@ -2885,7 +2889,7 @@ impl Database {
         } else {
             // Pass encryption key to _init so it can set up encryption context
             // before reading page 1. This is required for reopening encrypted databases.
-            Arc::new(self._init(encryption_key.as_ref(), page_codec.clone())?)
+            self._init(encryption_key.as_ref(), page_codec.clone())?
         };
         turso_assert!(
             pager.is_authenticated(),
@@ -4231,7 +4235,7 @@ mod database_tests {
                     .new_connection(
                         crate::security::roles::RoleId::SUPERUSER,
                         false,
-                        Arc::new(pager),
+                        pager,
                         key,
                         0,
                         super::ConnectionContext::default()

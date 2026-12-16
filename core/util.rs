@@ -226,7 +226,7 @@ pub fn table_name_for_error(name: &crate::ast::QualifiedName) -> String {
 /// Quote a SQL identifier with double quotes when necessary.
 /// Always safe to call — returns the bare name when no quoting is needed.
 pub fn quote_identifier(name: &str) -> String {
-    ast::Name::exact(name.to_string()).as_ident()
+    ast::Name::exact_str(name).as_ident()
 }
 
 pub const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";

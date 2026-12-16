@@ -53,6 +53,7 @@ use crate::{
     vtab::VirtualTableType,
     Result,
 };
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 
 /// Expands one SELECT core. The tables of `from` go to `table_references`,
@@ -1741,7 +1742,7 @@ fn parse_sequence_table(
                     array_dimensions: 0,
                 }),
             }),
-            Some(ast::As::As(ast::Name::exact(alias.to_string()))),
+            Some(ast::As::As(ast::Name::exact_str(alias))),
         )
     };
     let register = |register| ast::Expr::Register {
@@ -2398,7 +2399,7 @@ fn plan_join_constraint(
                         &right_col.name,
                     ) {
                         // SQLite keeps the right column's spelling in the generated USING list.
-                        distinct_names.push(ast::Name::exact(right_col.name.clone()));
+                        distinct_names.push(ast::Name::exact_str(&right_col.name));
                         found_match = true;
                         break;
                     }
@@ -2637,7 +2638,9 @@ pub(super) fn expand_star(
     // always one read. Reserve the space once, not once per doubling.
     let column_count = tables.iter().map(|table| table.columns().len()).sum();
     out_columns.reserve(column_count);
-    let mut used_columns = Vec::with_capacity(column_count);
+    // Most tables have few columns, so the reads of 8 columns are inline.
+    let mut used_columns: SmallVec<[(TableInternalId, usize); 8]> =
+        SmallVec::with_capacity(column_count);
     for (table_index, table) in tables.iter().enumerate() {
         // Semi/anti-join tables are internal (from EXISTS/NOT EXISTS unnesting)
         // and should not contribute columns to SELECT *.
@@ -2829,7 +2832,9 @@ pub(crate) fn append_table_star(
     }
 
     out_columns.reserve(matching_columns.len());
-    let mut used_columns = Vec::with_capacity(matching_columns.len());
+    // Most tables have few columns, so the reads of 8 columns are inline.
+    let mut used_columns: SmallVec<[(TableInternalId, usize); 8]> =
+        SmallVec::with_capacity(matching_columns.len());
     for (table_index, mut column_index) in matching_columns {
         let table = &tables[table_index];
         let column_name = table.columns()[column_index].name.as_str();
@@ -2975,11 +2980,12 @@ fn star_result_column(
 ) -> ResultColumn {
     let column = &table.columns()[column_index];
     // SQLite gives star outputs explicit names. This bypasses the normal
-    // short-name and full-name rules for expression results.
+    // short-name and full-name rules for expression results. A short name
+    // is copied into the Name, without a String for it.
     let alias = if long_names {
-        format!("{}.{}", table.identifier, column.name)
+        ast::Name::exact(format!("{}.{}", table.identifier, column.name))
     } else {
-        column.name.clone()
+        ast::Name::exact_str(&column.name)
     };
-    ResultColumn::Expr(Box::new(expr), Some(ast::As::As(ast::Name::exact(alias))))
+    ResultColumn::Expr(Box::new(expr), Some(ast::As::As(alias)))
 }
