@@ -413,3 +413,19 @@ func TestColumnMetadata(t *testing.T) {
 	assert.Equal(t, "alice", turso_statement_row_value_text(stmt, 1))
 	require.False(t, stepRow(t, stmt))
 }
+
+func TestStatementStatus(t *testing.T) {
+	db, cleanup := openInMemory(t)
+	defer cleanup()
+	prepExec(t, db.conn, "CREATE TABLE t(x)")
+
+	stmt, err := turso_connection_prepare_single(db.conn, "INSERT INTO t VALUES (1), (2), (3)")
+	require.NoError(t, err)
+	defer turso_statement_deinit(stmt)
+	_, _, err = turso_statement_execute(stmt)
+	require.NoError(t, err)
+
+	require.Equal(t, int64(3), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, false))
+	require.Equal(t, int64(3), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, true))
+	require.Equal(t, int64(0), turso_statement_status(stmt, TURSO_STATEMENT_STATUS_ROWS_WRITTEN, false))
+}
