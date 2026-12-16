@@ -2027,7 +2027,7 @@ impl Schema {
 
     /// The B-tree table whose root page is `root_page`, in whichever namespace
     /// it is.
-    pub fn btree_table_by_root_page(&self, root_page: i64) -> Option<Arc<BTreeTable>> {
+    pub(crate) fn btree_table_by_root_page(&self, root_page: i64) -> Option<Arc<BTreeTable>> {
         self.namespaces.values().find_map(|objects| {
             objects
                 .tables

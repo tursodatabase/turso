@@ -3755,7 +3755,7 @@ pub fn op_blob_len(
 
 /// Write a blob's bytes into a column's value at an offset, in place — the VDBE
 /// backing for sqlite3_blob_write.
-pub fn op_blob_write(
+pub(super) fn op_blob_write(
     program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
@@ -12062,7 +12062,7 @@ pub struct OpInsertState {
     pub(crate) route: Option<ChangeLogRoute>,
     pub old_record: Option<(i64, crate::alloc::Vec<Value>)>,
     // An overwrite with an unknown old key invalidates the whole table.
-    pub(crate) old_subscription_key: Option<Option<std::vec::Vec<Value>>>,
+    pub(super) old_subscription_key: Option<Option<std::vec::Vec<Value>>>,
     /// Set by the NoopCheck sub-state to indicate the row already has the exact
     /// same payload, so the physical write can be skipped.
     pub is_noop_update: bool,
@@ -12827,7 +12827,7 @@ pub struct OpDeleteState {
     /// list on every sub-state transition.
     pub(crate) route: Option<ChangeLogRoute>,
     pub deleted_record: Option<(i64, crate::alloc::Vec<Value>)>,
-    pub(crate) subscription_key: Option<std::vec::Vec<Value>>,
+    pub(super) subscription_key: Option<std::vec::Vec<Value>>,
 }
 
 #[derive(Clone, Copy)]

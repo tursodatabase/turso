@@ -45,7 +45,7 @@ impl TableId {
     }
 
     /// The stored namespace name, or `None` for the root namespace.
-    pub fn namespace(&self) -> Option<&str> {
+    fn namespace(&self) -> Option<&str> {
         self.namespace.as_deref()
     }
 
@@ -405,20 +405,17 @@ impl ChangeRegistry {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_registration_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
+    fn set_registration_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.registration_hook.lock() = Some(Box::new(hook));
     }
 
     #[cfg(test)]
-    pub(crate) fn set_registration_inserted_hook_for_test(
-        &self,
-        hook: impl Fn() + Send + Sync + 'static,
-    ) {
+    fn set_registration_inserted_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.registration_inserted_hook.lock() = Some(Box::new(hook));
     }
 
     #[cfg(test)]
-    pub(crate) fn set_schema_changed_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
+    fn set_schema_changed_hook_for_test(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.schema_changed_hook.lock() = Some(Box::new(hook));
     }
 
@@ -738,7 +735,7 @@ impl Database {
 }
 
 impl ChangeRegistry {
-    pub(crate) fn route(&self, table: impl FnOnce() -> TableId) -> Capture {
+    fn route(&self, table: impl FnOnce() -> TableId) -> Capture {
         if !self.active() {
             return Capture::Unwatched(0);
         }
@@ -1211,7 +1208,7 @@ impl PendingChanges {
     ///   `None`.
     /// - Storage writes that no capture path saw produce `Refresh`.
     /// - A transaction with no writes produces `None`.
-    pub(crate) fn take_for_commit(
+    fn take_for_commit(
         &self,
         transaction: TransactionId,
         wrote: bool,
