@@ -4928,19 +4928,7 @@ impl PostgreSQLTranslator {
                     }
                 }
                 Some(pg_query::protobuf::node::Node::String(s)) => {
-                    // Field access: expr.field — treat as qualified name
-                    expr = ast::Expr::Qualified(
-                        match expr {
-                            ast::Expr::Id(name) => name,
-                            _ => {
-                                return Err(ParseError::sqlstate(
-                                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                                    "Field access on non-identifier expression",
-                                ))
-                            }
-                        },
-                        exact_name(s.sval.clone()),
-                    );
+                    expr = field_access(&s.sval, expr);
                 }
                 other => {
                     return Err(ParseError::sqlstate(
@@ -5333,24 +5321,7 @@ impl PostgreSQLTranslator {
                     format!("a generated column does not support the {op_name} operator"),
                 ));
             }
-            // FIXME(pg-catalog): PostgreSQL refuses a string literal or NULL without a type as the left operand of `->` and `#>` with 42725, because json and jsonb both have the operator. tursopg reads it as json, so that the result has a type and a comparison of the result is checked. Operator resolution in pg_operator replaces this.
-            let document = match *left {
-                literal @ ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
-                    if matches!(op_name, "->" | "#>") =>
-                {
-                    ast::Expr::Cast {
-                        binding: None,
-                        expr: Box::new(literal),
-                        type_name: Some(ast::Type {
-                            name: "json".to_string(),
-                            size: None,
-                            array_dimensions: 0,
-                        }),
-                    }
-                }
-                left => left,
-            };
-            return Ok(operator_call(op_name, func_name, vec![document, *right]));
+            return Ok(operator_call(op_name, func_name, vec![*left, *right]));
         }
 
         // Map PostgreSQL operators to Turso operators
@@ -5384,12 +5355,14 @@ impl PostgreSQLTranslator {
                 if self.generation_expression_table.borrow().is_none()
                     && !self.translating_index.get() =>
             {
-                let (lhs, rhs) = if op_name == "@>" {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                return Ok(ast::Expr::Binary(lhs, ast::Operator::ArrayContains, rhs));
+                if op_name == "<@" {
+                    return Ok(operator_call(
+                        op_name,
+                        "array_contains_all",
+                        vec![*left, *right],
+                    ));
+                }
+                return Ok(ast::Expr::Binary(left, ast::Operator::ArrayContains, right));
             }
             "&&" if self.generation_expression_table.borrow().is_none()
                 && !self.translating_index.get() =>
@@ -5976,31 +5949,6 @@ impl PostgreSQLTranslator {
             (vec![], within_group)
         } else {
             (translated_order, vec![])
-        };
-
-        let args = if func_call.agg_within_group
-            && ["percentile_cont", "percentile_disc"]
-                .iter()
-                .any(|name| func_name.eq_ignore_ascii_case(name))
-        {
-            args.into_iter()
-                .map(|fraction| {
-                    if matches!(*fraction, ast::Expr::Array { .. }) {
-                        return fraction;
-                    }
-                    Box::new(ast::Expr::Cast {
-                        binding: None,
-                        expr: fraction,
-                        type_name: Some(ast::Type {
-                            name: "float8".to_string(),
-                            size: None,
-                            array_dimensions: 0,
-                        }),
-                    })
-                })
-                .collect()
-        } else {
-            args
         };
 
         Ok(ast::Expr::FunctionCall {
@@ -12406,6 +12354,15 @@ fn deparse_default_expr(node: &pg_query::protobuf::Node) -> Option<String> {
     }
 }
 
+fn field_access(name: &str, base: ast::Expr) -> ast::Expr {
+    let mut expr = function_call(name, vec![base]);
+    let ast::Expr::FunctionCall { schema_expr, .. } = &mut expr else {
+        unreachable!()
+    };
+    schema_expr.field_notation = true;
+    expr
+}
+
 fn operator_call(op: &str, name: &str, args: Vec<ast::Expr>) -> ast::Expr {
     let mut expr = function_call(name, args);
     let ast::Expr::FunctionCall { schema_expr, .. } = &mut expr else {
@@ -15452,18 +15409,18 @@ mod tests {
         assert!(matches!(&*rhs, ast::Expr::Literal(_)), "{rhs:?}");
     }
 
-    /// `a <@ b` is `b @> a`.
     #[test]
     fn test_array_contained_operator() {
         let wc = where_clause_of("SELECT id FROM posts WHERE tags <@ '{\"ORM\"}'");
-        let ast::Expr::Binary(lhs, ast::Operator::ArrayContains, rhs) = wc else {
-            panic!("Expected ArrayContains for <@, got: {wc:?}");
+        let ast::Expr::FunctionCall {
+            args, schema_expr, ..
+        } = wc
+        else {
+            panic!("expected an operator call for <@, got: {wc:?}");
         };
-        assert!(matches!(&*lhs, ast::Expr::Literal(_)), "{lhs:?}");
-        assert!(
-            matches!(&*rhs, ast::Expr::Id(name) if name.as_str() == "tags"),
-            "{rhs:?}"
-        );
+        assert_eq!(schema_expr.operator.as_deref(), Some("<@"));
+        assert!(matches!(&*args[0], ast::Expr::Id(name) if name.as_str() == "tags"));
+        assert!(matches!(&*args[1], ast::Expr::Literal(_)));
     }
 
     /// Extract the WHERE clause of a translated single SELECT.

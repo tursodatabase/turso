@@ -855,29 +855,17 @@ expect error {
     operator does not exist: jsonb = integer
 }
 
-# tursopg reads a string literal on the left of `->` and `#>` as json.
-# PostgreSQL cannot choose between json and jsonb and fails with 42725.
-@compat-gap "operator:unknown -> unknown"
 test arrow-of-a-string-literal-equals-integer-errors {
     SELECT '{"n":1}' -> 'n' = 1;
 }
 @sqlstate 42725
 expect error {}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: json = integer
-}
 
-@compat-gap "operator:unknown #> unknown"
 test path-arrow-of-a-string-literal-equals-integer-errors {
     SELECT '{"n":{"m":1}}' #> '{n,m}' = 1;
 }
 @sqlstate 42725
 expect error {}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: json = integer
-}
 
 test json-contains {
     SELECT '{"a":1}'::json @> '{"a":1}';

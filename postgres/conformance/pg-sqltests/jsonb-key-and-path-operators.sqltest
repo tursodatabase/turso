@@ -386,17 +386,11 @@ test jsonb-has-integer-key {
 @sqlstate 42883
 expect error {}
 
-# PostgreSQL has #> and #>> for json and for jsonb, so it cannot choose one
-# for two string literals. tursopg reads the left one as JSON.
-@compat-gap "operator:unknown #> unknown"
 test path-of-two-string-literals {
     SELECT '{"a":{"b":1}}' #> '{a,b}';
 }
 @sqlstate 42725
 expect error {}
-expect @tursopg {
-    1
-}
 
 test text-path-of-two-string-literals {
     SELECT '{"a":{"b":1}}' #>> '{a,b}';

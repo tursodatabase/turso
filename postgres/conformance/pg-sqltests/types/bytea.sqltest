@@ -275,10 +275,6 @@ test bytea-has-no-contained-by-operator {
 expect error {
     operator does not exist: bytea <@ bytea
 }
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: bytea @> bytea
-}
 
 test bytea-has-no-overlap-operator {
     SELECT '\x01'::bytea && '\x01'::bytea;

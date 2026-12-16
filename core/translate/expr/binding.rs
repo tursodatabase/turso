@@ -8,7 +8,6 @@ use crate::schema::{
 };
 use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
-use crate::translate::expr::custom_type_operators::argument_types;
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
     alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
@@ -809,7 +808,7 @@ fn choose_sql_functions(
         order_by,
         within_group,
         filter_over,
-        schema_expr: _,
+        schema_expr,
     } = &*expr
     else {
         return Ok(added);
@@ -824,12 +823,11 @@ fn choose_sql_functions(
         return Ok(added);
     }
     let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-    let types = argument_types(args, binding.tables.as_deref(), resolver);
     let body = resolver.catalog.choose_sql_function(
         name.as_str(),
         args,
         clauses,
-        &|| types.clone(),
+        schema_expr.function,
         &mut added,
         &mut |body| {
             let was_in_body = std::mem::replace(&mut binding.binds_sql_function_body, true);

@@ -744,6 +744,20 @@ fn the_parent_expression_sees_a_record_subquery() {
 }
 
 #[test]
+fn a_field_reference_binds_the_value_first() {
+    let conn = connect();
+    let sql = "SELECT (n).lower FROM t";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42809");
+    conn.execute("INSERT INTO t VALUES (-7)").unwrap();
+    let mut stmt = conn.prepare("SELECT (t).n, (n).abs FROM t").unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows[0][0].as_int(), Some(-7));
+    assert_eq!(rows[0][1].as_int(), Some(7));
+    let sql = "SELECT (t).n FROM (SELECT 1 AS t, 2 AS n) t";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42809");
+}
+
+#[test]
 fn a_row_comparison_checks_a_subquery_before_the_left_row() {
     let conn = connect();
     for sql in [
@@ -752,6 +766,13 @@ fn a_row_comparison_checks_a_subquery_before_the_left_row() {
     ] {
         assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42P01");
     }
+}
+
+#[test]
+fn ordered_fraction_uses_the_selected_aggregate_signature() {
+    let conn = connect();
+    let sql = "SELECT percentile_cont(ARRAY[0.5::float8]) WITHIN GROUP (ORDER BY n), n FROM t";
+    assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42803");
 }
 
 #[test]
@@ -1012,6 +1033,12 @@ fn a_missing_input_function_does_not_hide_a_type_error() {
     ] {
         assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
     }
+}
+
+#[test]
+fn a_refused_call_cannot_hide_a_window_error() {
+    let sql = "SELECT f2(ROW(1,sum(1) OVER (ORDER BY 1+true)))";
+    assert_eq!(connect().prepare(sql).err().expect(sql).sqlstate, "42883");
 }
 
 #[test]

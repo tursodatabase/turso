@@ -80,7 +80,7 @@ impl Dialect for SqliteDialect {
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+        _selected: Option<ast::FunctionId>,
     ) -> turso_core::Result<turso_core::SqlFunctionLookup> {
         // SQLite has no functions that users define in SQL.
         Ok(turso_core::SqlFunctionLookup::None)

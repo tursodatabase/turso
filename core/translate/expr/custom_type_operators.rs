@@ -370,33 +370,6 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
     }
 }
 
-/// The types of the bound arguments `args` of a function call, as the dialect
-/// sees them.
-pub(crate) fn argument_types(
-    args: &[Box<ast::Expr>],
-    tables: Option<&TableReferences>,
-    resolver: &Resolver<'_>,
-) -> Vec<OperandType> {
-    let context = ExprContext::new(tables, resolver);
-    let env = context.type_env();
-    args.iter()
-        .map(|arg| match operand_type(arg, &env, OperandType::Null) {
-            // Only a parameter takes its type from where it is used. Another
-            // value with the engine's type ANY, such as a column of a table
-            // function, has a type that nothing declares.
-            OperandType::Untyped
-                if !matches!(
-                    super::expr_type::without_wrappers(arg),
-                    ast::Expr::Parameter(_)
-                ) =>
-            {
-                OperandType::Unnamed
-            }
-            ty => ty,
-        })
-        .collect()
-}
-
 /// The type of `expr` as the dialect sees an input of a construct that gives
 /// one value from several: a NULL has no type.
 pub(crate) fn common_type_input(expr: &ast::Expr, env: &TypeEnv) -> OperandType {

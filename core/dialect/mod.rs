@@ -386,14 +386,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// arguments calls. A dialect uses it for functions that users define
     /// with an SQL expression. Consulted for a name that
     /// [`Dialect::resolve_function`] does not resolve, before extension
-    /// functions. `argument_types` gives the types of the arguments once
-    /// they are bound, and is None before that.
+    /// functions. When analysis selected a function, use its identifier
+    /// to find the definition in the visible schemas.
     fn resolve_sql_function(
         &self,
         scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-        argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
+        selected: Option<ast::FunctionId>,
     ) -> Result<SqlFunctionLookup>;
 
     /// Whether this dialect needs the custom-type machinery (ENCODE,

@@ -2258,6 +2258,17 @@ expect {
     public.f 1
 }
 
+test analysis-chooses-the-function-before-nullif-is-lowered {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = public, s;
+    SELECT f(NULLIF('x', 'a')), f(NULLIF(2, 1));
+}
+expect {
+    s.f x|public.f 2
+}
+
 test the-types-of-the-arguments-choose-the-function-in-either-order-of-the-search-path {
     CREATE SCHEMA s;
     CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
@@ -2320,8 +2331,7 @@ expect {
 }
 
 # PostgreSQL gives CURRENT_USER the type name, and calls the function that
-# takes a name. tursopg gives it a type of the engine.
-@compat-gap "syntax:create-function"
+# takes a name.
 test a-role-keyword-for-a-name-that-two-schemas-define-for-name-and-text {
     CREATE SCHEMA s;
     CREATE FUNCTION public.f(x name) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f(name)' || substr(x::text, 1, 0) $$;
@@ -2332,8 +2342,6 @@ test a-role-keyword-for-a-name-that-two-schemas-define-for-name-and-text {
 expect {
     public.f(name)
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test the-types-choose-the-function-inside-an-aggregate-and-a-window-call {
     CREATE SCHEMA s;
@@ -2414,8 +2422,7 @@ expect {
 }
 
 # The column of unnest has the type of the elements of the array in
-# PostgreSQL. It has no type in tursopg.
-@compat-gap "syntax:create-function"
+# PostgreSQL.
 test a-column-of-unnest-for-a-name-that-two-schemas-define-with-other-types {
     CREATE SCHEMA s;
     CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
@@ -2427,8 +2434,6 @@ expect {
     public.f 1
     public.f 2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test a-column-of-unnest-of-another-type-than-the-parameter {
     CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
@@ -2439,9 +2444,6 @@ expect error {
     function add_one\(boolean\) does not exist
 }
 
-# PostgreSQL chooses the function for the column of a table function too. Such
-# a column has no type in tursopg.
-@compat-gap "syntax:create-function"
 test a-column-of-a-table-function-for-a-name-that-two-schemas-define-with-other-types {
     CREATE SCHEMA s;
     CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
@@ -2453,8 +2455,6 @@ expect {
     public.f 1
     public.f 2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # The body of a function is read before its arguments have types.
 @compat-gap "syntax:create-function"

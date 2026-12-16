@@ -226,7 +226,7 @@ impl Dialect for TestDialect {
         _scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+        _selected: Option<turso_core::ast::FunctionId>,
     ) -> Result<SqlFunctionLookup> {
         use turso_core::ast::{Literal, Name, Operator, Parameter};
 

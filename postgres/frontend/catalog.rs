@@ -450,9 +450,9 @@ impl Dialect for PostgresDialect {
         scope: &turso_core::FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-        argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+        selected: Option<ast::FunctionId>,
     ) -> Result<turso_core::SqlFunctionLookup> {
-        crate::sql_functions::resolve_sql_function(scope, name, argument_count, argument_types)
+        crate::sql_functions::resolve_sql_function(scope, name, argument_count, selected)
     }
 
     fn call_scalar(
