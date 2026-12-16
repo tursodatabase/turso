@@ -133,4 +133,57 @@ property nonvacuous_lock_and_commit
         run.noAcquireCallBetween 13 15 ∧ run.does 15 3#u64 .CallAcquireExclusiveTx ∧
       run.does 0 1#u64 .BeginTx ∧ run.does 1 2#u64 .BeginTx
 
+/-- `acquire_exclusive_tx` returns `Busy` only for a reason. The call of `tx`
+returns `Busy` at step `busyStep`. Then, in the state before `busyStep`, one of
+these is true:
+- another transaction `holder` holds `exclusive_tx`;
+- another transaction `other` in the map prepares to commit, or committed after
+  the begin of `tx`. The commit of `other` can be read-only;
+- a transaction `writer` committed with writes at an earlier step, after the
+  begin of `tx`. -/
+property busy_has_reason (run : Run) (tx : U64) (callStep busyStep : Nat)
+  requires
+    run.acquireReturns tx callStep busyStep .Busy
+  ensures
+    (∃ holder, holder ≠ tx ∧ holder ≠ mvcc.NO_EXCLUSIVE_TX ∧
+        (run.state busyStep).shared.exclusive_tx = holder) ∨
+      (∃ other, other ≠ tx ∧ (run.state busyStep).inMap other ∧
+        ((∃ commitTs, ((run.state busyStep).tx other).state = .Preparing commitTs) ∨
+          (∃ commitTs, ((run.state busyStep).tx other).state = .Committed commitTs ∧
+            ((run.state busyStep).tx tx).begin_ts < commitTs))) ∨
+      (∃ writer commitStep commitTs, commitStep < busyStep ∧
+        run.writeCommit writer commitStep commitTs ∧
+        ((run.state busyStep).tx tx).begin_ts < commitTs)
+
+/-- While a transaction holds `exclusive_tx`, the commit with writes of another
+transaction fails. The transaction `holder` gets `Ok` from
+`acquire_exclusive_tx` at step `okStep`, and keeps `exclusive_tx` until the
+transaction `writer` takes its commit timestamp for a commit with writes at step
+`takeStep`. The next step `storeStep` of `writer` stores the result of the commit
+prepare. Then the state of `writer` after `storeStep` is `Active`: the commit
+fails. -/
+property writer_commit_fails_while_held (run : Run) (holder writer : U64)
+    (callStep okStep takeStep storeStep : Nat) (schemaConflict : Bool)
+  requires
+    run.acquireReturns holder callStep okStep .Ok
+    holder ≠ writer
+    okStep < takeStep
+    run.keepsExclusive holder okStep takeStep
+    run.does takeStep writer (.CommitTakeTimestamp false)
+    run.nextStepOf writer takeStep storeStep
+    run.does storeStep writer (.CommitStoreState schemaConflict)
+  ensures
+    ((run.state (storeStep + 1)).tx writer).state = .Active
+
+/-- The assumptions of `writer_commit_fails_while_held` are not always false. 1
+and 2 begin. 1 gets `exclusive_tx` at step 5. 2 takes its commit timestamp for a
+commit with writes at step 6, and stores the result at step 7. The assumption of
+`busy_has_reason` is in `nonvacuous_lock_and_commit` (step 6). -/
+property nonvacuous_writer_fails
+  ensures
+    ∃ run : Run,
+      run.acquireReturns 1#u64 2 5 .Ok ∧ run.keepsExclusive 1#u64 5 6 ∧
+      run.does 6 2#u64 (.CommitTakeTimestamp false) ∧ run.nextStepOf 2#u64 6 7 ∧
+      run.does 7 2#u64 (.CommitStoreState false)
+
 end TursoProtocols.MvccExclProps
