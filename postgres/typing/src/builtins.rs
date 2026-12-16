@@ -65,6 +65,22 @@ impl Catalog for Builtins {
             .map(|o| i64::from(o.opcintype))
             .collect()
     }
+    fn range_offsets(&self, input: i64) -> Vec<i64> {
+        let Some(class) = turso_pg_catalog::PG_OPCLASS.iter().find(|o| {
+            o.opcdefault && o.opcmethod == access_method("btree") && i64::from(o.opcintype) == input
+        }) else {
+            return vec![];
+        };
+        turso_pg_catalog::PG_AMPROC
+            .iter()
+            .filter(|p| {
+                p.amprocfamily == class.opcfamily
+                    && p.amproclefttype == class.opcintype
+                    && p.amprocnum == 3
+            })
+            .map(|p| i64::from(p.amprocrighttype))
+            .collect()
+    }
     fn negator(&self, operator: u32) -> u32 {
         PgOperator::by_oid(operator).map_or(0, |o| o.oprnegate)
     }

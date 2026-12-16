@@ -6,6 +6,7 @@ SELECT min() WITHIN GROUP (ORDER BY d USING ~<~) FROM ty
 SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x USING ~<~) OVER () FROM ty
 SELECT min(i ORDER BY i USING ~<~) FROM ty
 SELECT sum(i ORDER BY i USING =) FROM ty
+SELECT first_value(i) OVER (GROUPS '1 day' PRECEDING) FROM ty
 SELECT int4($1)
 SELECT ($1).int4
 SELECT pg_temp.varchar('a')
@@ -18,11 +19,22 @@ SELECT 1::missingtype + missing FROM ty
 SELECT (generate_series(1,2), 1) IS DISTINCT FROM (1, 1)
 SELECT min(i ORDER BY 'a'::"char" USING ~<~) FROM ty
 SELECT min(DISTINCT i ORDER BY j::json) FROM ty
+SELECT row_number() OVER (PARTITION BY j::json) FROM ty
 SELECT ('1 day'::interval - '12:30:00+02')
 SELECT 'a'::text ORDER BY 'a'::json
 SELECT (NULL::point IS NULL)
 SELECT min(i ORDER BY NULL::int2vector) FROM ty
+SELECT first_value(1) OVER (RANGE 1 PRECEDING)
+SELECT 'a'::name - rank() OVER (GROUPS 1 PRECEDING)
+SELECT min(row_number() OVER (ORDER BY NULL::point))
+SELECT var_pop(i) OVER (ORDER BY a RANGE 1 PRECEDING) FROM ty
+SELECT sum(i) OVER (ORDER BY d RANGE '1 day' PRECEDING) FROM ty
+SELECT sum(i) OVER (ORDER BY i RANGE '2' PRECEDING) FROM ty
 SELECT CASE generate_series(1,2) WHEN 1 THEN true END
+SELECT lead(count(*),i) OVER (GROUPS CURRENT ROW) FROM ty
+SELECT row_number() OVER wrong
+SELECT sum(i) OVER w FROM ty WINDOW w AS (ORDER BY i)
+SELECT row_number() OVER (ORDER BY i ROWS i PRECEDING) FROM ty
 SELECT i(ty), (ty).i FROM ty
 SELECT t.abs FROM (SELECT abs(-1)) AS t
 SELECT t.coalesce FROM (SELECT coalesce(NULL,1)) t
@@ -35,6 +47,14 @@ SELECT (CASE WHEN 1 THEN 2 END)
 SELECT (ARRAY['1','2']::int[])[2:3]
 SELECT 1 + ANY(array[1,2])
 SELECT CASE WHEN false THEN row_number() OVER () ELSE 0 END
+SELECT i FROM ty WHERE row_number() OVER ()=1
+SELECT i FROM ty GROUP BY sum(i)
+SELECT 1 FROM ty LIMIT sum(i)
+SELECT row_number() OVER() FROM ty GROUP BY row_number() OVER()
+SELECT i FROM ty HAVING row_number() OVER ()=1
+SELECT sum(i) FILTER (WHERE sum(i)>1) FROM ty
+SELECT generate_series(1,2) FROM ty WHERE generate_series(1,2)=1
+SELECT count(DISTINCT i) OVER() FROM ty
 SELECT unnest(ARRAY['a','b'])::text
 SELECT 1::int4 = ANY('{}'::integer[])
 SELECT 1::int4 = ANY(NULL)
@@ -42,6 +62,9 @@ SELECT NULL = ANY(NULL)
 SELECT (NULL::integer) IS DISTINCT FROM 'nan'
 SELECT (NULL::int) IS NOT DISTINCT FROM 'x'
 SELECT COUNT(*) FILTER (WHERE true) FROM ty
+SELECT rank() OVER (PARTITION BY rank() OVER () ROWS 'bad' PRECEDING)
+SELECT rank() OVER (ORDER BY max(rank() OVER ()))
+SELECT rank() OVER (ORDER BY (SELECT rank() OVER ()))
 SELECT GREATEST(ROW(1,2), 'x')
 SELECT 'x'::record
 SELECT NULL::record
@@ -99,6 +122,80 @@ SELECT count(DISTINCT 'a' ORDER BY 'a','a')
 SELECT string_agg(a COLLATE "C", ',' ORDER BY a COLLATE "POSIX") FROM ty
 SELECT count(i ORDER BY a COLLATE "C", a COLLATE "POSIX") FROM ty
 SELECT string_agg(a COLLATE "C", ',' COLLATE "POSIX" ORDER BY i) FROM ty
+SELECT count(*) FILTER (WHERE generate_series(1,2) > 0)
+SELECT count(*) FILTER (WHERE generate_series(1,2))
+SELECT sum(i) FILTER (WHERE generate_series(1,2) > 0) OVER () FROM ty
+SELECT count(*) FILTER (WHERE unnest(ARRAY[true,false]))
+SELECT count(*) FILTER (WHERE (SELECT generate_series(1,2))=1)
+SELECT count(*) FILTER (WHERE sum(i)>1) FROM ty
+SELECT sum(i) FILTER (WHERE sum(i)>1) OVER () FROM ty
+SELECT count(*) FILTER (WHERE row_number() OVER ()>1) FROM ty
+SELECT count(*) FILTER (WHERE generate_series(1,2)+true)
+SELECT count(*) FILTER (WHERE no_such_fn(generate_series(1,2)))
+SELECT count(*) FILTER (WHERE no_such_fn(unnest(ARRAY[true])))
+SELECT count(*) FILTER (WHERE 123)
+SELECT count(*) FILTER (WHERE 1 = ANY(ARRAY(SELECT generate_series(1,2))))
+SELECT count(generate_series(1,2))
+SELECT count(*) FILTER (WHERE 1 = 2) FROM ty
+SELECT count(*) FILTER (WHERE sum(i) OVER()>0) FROM ty
+SELECT count(*) FILTER (WHERE (SELECT sum(i)>1)) FROM ty
+SELECT count(*) FILTER (WHERE (SELECT sum(ty.i)>1 FROM ty t)) FROM ty
+SELECT count(*) FILTER (WHERE row_number() OVER () + true) FROM ty
+SELECT count(*) FILTER (WHERE sum(i) + true) FROM ty
+SELECT sum(i) FILTER (WHERE sum(i)+true) OVER() FROM ty
+SELECT count(*) FILTER (WHERE sum(i)>1) OVER () FROM ty
+SELECT count(*) FILTER (WHERE row_number() OVER ()=1) OVER () FROM ty
+SELECT count(*) FILTER (WHERE (SELECT count(*) FROM ty)>0)
+SELECT count(*) FILTER (WHERE (SELECT row_number() OVER ())=1)
+SELECT 1 WHERE no_such_fn(generate_series(1,2))
+SELECT 1 WHERE row_number() OVER () + true
+SELECT 1 WHERE generate_series(1,2) + true
+SELECT 1 FROM ty WHERE sum(i) + true
+SELECT 1 FROM ty WHERE (SELECT row_number() OVER ())=1
+SELECT 1 FROM ty WHERE EXISTS (SELECT sum(ty.i))
+SELECT 1 FROM ty WHERE sum(i) OVER ()=1
+SELECT 1 FROM ty WHERE row_number() OVER()=1
+SELECT 1 FROM ty WHERE generate_series(1,2)=1
+SELECT 1 HAVING no_such_fn(generate_series(1,2))
+SELECT 1 LIMIT no_such_fn(generate_series(1,2))
+SELECT 1 OFFSET no_such_fn(generate_series(1,2))
+SELECT 1 HAVING row_number() OVER () + true
+SELECT 1 LIMIT row_number() OVER () + true
+SELECT 1 FROM ty HAVING sum(i) FILTER (WHERE generate_series(1,2) > 0) + true
+SELECT 1 FROM ty LIMIT sum(i) + true
+SELECT 1 FROM ty OFFSET sum(i) + true
+SELECT 1 FROM ty GROUP BY sum(i) + true
+SELECT 1 FROM ty LIMIT (SELECT sum(i) FROM ty)
+SELECT 1 WHERE coalesce(generate_series(1,2),1)=1
+UPDATE ty SET i=generate_series(1,2)+true
+UPDATE ty SET i=sum(i)+true
+UPDATE ty SET i=row_number() OVER()+true
+UPDATE ty SET i=1 RETURNING generate_series(1,2)+true
+DELETE FROM ty RETURNING row_number() OVER()+true
+INSERT INTO ty(i) VALUES (1) RETURNING sum(i)+true
+SELECT * FROM generate_series(1, sum(1)+true)
+SELECT * FROM ty TABLESAMPLE SYSTEM(sum(1)+true)
+SELECT * FROM ty TABLESAMPLE SYSTEM(generate_series(1,2)+true)
+SELECT * FROM ty TABLESAMPLE SYSTEM(row_number() OVER () + true)
+SELECT 1 FROM ty LIMIT (SELECT generate_series(1,2))
+SELECT 1 FROM ty HAVING row_number() OVER()=1
+SELECT 1 FROM ty GROUP BY generate_series(1,2)
+SELECT sum(i) OVER (ORDER BY generate_series(1,2)) FROM ty
+SELECT sum(i)+1 FROM ty GROUP BY generate_series(1,2)
+SELECT 1 FROM ty GROUP BY row_number() OVER() + true
+SELECT * FROM generate_series(1,row_number() OVER()+true)
+SELECT * FROM generate_series(1, (SELECT sum(i) FROM ty)::int)
+SELECT sum(i) OVER(ORDER BY i ROWS sum(i) PRECEDING) FROM ty
+SELECT sum(i) OVER(ORDER BY i ROWS row_number() OVER() PRECEDING) FROM ty
+SELECT sum(i) OVER(ORDER BY i ROWS generate_series(1,2) PRECEDING) FROM ty
+SELECT sum(i) OVER(ORDER BY i ROWS (sum(i)+true) PRECEDING) FROM ty
+SELECT sum(i) OVER(ORDER BY i ROWS (SELECT sum(i) FROM ty) PRECEDING) FROM ty
+SELECT sum(i) OVER(ORDER BY i ROWS i PRECEDING) FROM ty
+SELECT sum(i) OVER(ORDER BY i RANGE i PRECEDING) FROM ty
+SELECT sum(i) OVER(ORDER BY i GROUPS generate_series(1,2) PRECEDING) FROM ty
+SELECT sum(i) OVER(ORDER BY i RANGE sum(i) PRECEDING) FROM ty
+SELECT sum(i) OVER (ORDER BY row_number() OVER()) FROM ty
+SELECT sum(i) OVER (PARTITION BY generate_series(1,2)) FROM ty
 WITH RECURSIVE r(k) AS (SELECT 'a'::varchar(5) UNION ALL SELECT k::varchar FROM r) SELECT k FROM r
 WITH RECURSIVE r(k) AS (SELECT 1::numeric(9,2) UNION ALL SELECT k::numeric FROM r) SELECT k FROM r
 WITH RECURSIVE r(k) AS (SELECT 'a'::varchar(5)::varchar UNION ALL SELECT k::varchar FROM r) SELECT k FROM r
@@ -110,6 +207,56 @@ WITH RECURSIVE r(k) AS (SELECT timestamp(2) '2000-01-01' UNION ALL SELECT k::tim
 WITH RECURSIVE r(k) AS (SELECT ARRAY['a'::varchar(5)] UNION ALL SELECT k::varchar[] FROM r) SELECT k FROM r
 WITH RECURSIVE r(k) AS (SELECT 1::numeric(9,2) UNION ALL SELECT greatest(k,k) FROM r) SELECT k FROM r
 WITH RECURSIVE r(k) AS (SELECT 1::numeric(9,2) UNION ALL SELECT NULLIF(k,k) FROM r) SELECT k FROM r
+SELECT sum(i) OVER (ORDER BY i USING ~<~) FROM ty GROUP BY 1
+SELECT sum(i) OVER (ORDER BY i USING ~<~) FROM ty GROUP BY i
+SELECT sum(i) OVER (ORDER BY i USING ~<~), 1+true FROM ty
+SELECT sum(i) OVER (ORDER BY i USING ~<~) FROM ty WHERE 1
+SELECT sum(i) OVER (ORDER BY i USING ~<~) FROM ty LIMIT true
+SELECT sum(i) OVER (ORDER BY i USING ~<~) FROM ty GROUP BY row_number() OVER ()
+SELECT sum(i) OVER (ORDER BY i USING ~<~) FROM ty GROUP BY sum(i)
+SELECT row_number() OVER unknown FROM ty GROUP BY 1
+SELECT row_number() OVER unknown FROM ty WHERE 1
+SELECT row_number() OVER unknown, 1+true FROM ty
+SELECT row_number() OVER (ROWS $1 PRECEDING), $1::boolean FROM ty
+SELECT row_number() OVER (ROWS $1 PRECEDING), $1::int FROM ty
+SELECT row_number() OVER (ORDER BY $1), $1::int FROM ty
+SELECT row_number() OVER (ORDER BY $1), $1 + 1 FROM ty
+SELECT row_number() OVER (ORDER BY $1) FROM ty WHERE $1
+SELECT row_number() OVER (ORDER BY $1) FROM ty LIMIT $1
+SELECT row_number() OVER (ORDER BY $1) FROM ty ORDER BY $1::integer
+SELECT row_number() OVER (ORDER BY $1), $1 FROM ty
+SELECT row_number() OVER (ORDER BY $1), row_number() OVER (ROWS $1 PRECEDING) FROM ty
+SELECT row_number() OVER (PARTITION BY $1),$1::int FROM ty
+SELECT row_number() OVER (ORDER BY i) FROM ty GROUP BY 1
+SELECT row_number() OVER (ORDER BY i + $1) FROM ty WHERE $1
+SELECT row_number() OVER (ORDER BY $1+i) AS w, $1::int FROM ty ORDER BY w
+SELECT row_number() OVER w, $1::int FROM ty WINDOW w AS (ORDER BY $1)
+SELECT row_number() OVER (ORDER BY $1), 1+true FROM ty WHERE $1
+SELECT row_number() OVER (ORDER BY missing) FROM ty GROUP BY 1
+SELECT row_number() OVER (ORDER BY missing) FROM ty
+SELECT row_number() OVER (ORDER BY $1) + row_number() OVER (PARTITION BY $1), $1::int FROM ty
+SELECT row_number() OVER (ORDER BY i) FROM ty GROUP BY a
+SELECT row_number() OVER (ORDER BY $1), (SELECT $1::int) FROM ty
+SELECT i FROM ty ORDER BY row_number() OVER (ORDER BY $1) LIMIT $1
+SELECT i FROM ty ORDER BY row_number() OVER (ORDER BY $1), $1::integer
+SELECT sum(i) OVER (ORDER BY $1) FROM ty GROUP BY i HAVING $1
+SELECT sum(i) OVER (ORDER BY $1) FROM ty GROUP BY $1::int, i
+SELECT count(*) OVER (ORDER BY $1), $1::bigint FROM ty
+SELECT row_number() OVER (ORDER BY $1), $1::int FROM ty ORDER BY 1
+SELECT row_number() OVER (ORDER BY $1) FROM ty ORDER BY 1, $1::int
+SELECT mode() WITHIN GROUP (ORDER BY nope.i) FILTER (WHERE 1) FROM ty
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY missing) FILTER (WHERE 1) FROM ty
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY 1+true) FILTER (WHERE 1) FROM ty
+SELECT mode() WITHIN GROUP (ORDER BY $1::int) FILTER (WHERE $1) FROM ty
+SELECT mode() WITHIN GROUP (ORDER BY $1 + 1) FILTER (WHERE $1 = 2::bigint) FROM ty
+SELECT mode() WITHIN GROUP (ORDER BY $1::int) FILTER (WHERE $1 = 2::bigint) FROM ty
+SELECT mode() WITHIN GROUP (ORDER BY $1) FILTER (WHERE $1::boolean) FROM ty
+SELECT mode() WITHIN GROUP (ORDER BY i) FILTER (WHERE 1) FROM ty
+SELECT min(i ORDER BY nope.i) FILTER (WHERE 1) FROM ty
+SELECT min(nope.i ORDER BY i) FILTER (WHERE 1) FROM ty
+SELECT percentile_disc(nope.i) WITHIN GROUP (ORDER BY 1+true) FILTER (WHERE 1) FROM ty
+SELECT mode() WITHIN GROUP (ORDER BY i USING ~<~) FILTER (WHERE 1) FROM ty
+SELECT min() WITHIN GROUP (ORDER BY f1(ROW(nope.i,i))) FILTER (WHERE (i,i) <= ANY(SELECT 0)) FROM ty
 SELECT 'x' = (SELECT ROW(1, $2::int))
 SELECT 'x' NOT BETWEEN 'a' AND (SELECT ROW(1, $2::int))
 SELECT 'x'::record, $2::int
@@ -118,6 +265,25 @@ SELECT row_to_json(NULL)
 SELECT NULL::record, $2::int
 SELECT NULL = (SELECT ROW(1, $2::int))
 SELECT 'x' = (SELECT ROW(1, 2))
+SELECT $1 IN (1::bigint, i, 2::bigint) FROM ty
+SELECT $1 NOT IN (i, 1::bigint, 2::bigint) FROM ty
+SELECT $1 IN (1::smallint, i::bigint, $1::int) FROM ty
+SELECT $1 IN (NULL, $1, i) FROM ty
+SELECT $1 IN (1::bigint, $1::int, i) FROM ty
+SELECT $1 IN (NULL, NULL, i) FROM ty
+SELECT 42 IN (1, 2, i) FROM ty
+SELECT $1 IN ('a','b',i::text) FROM ty
+SELECT $1 IN (1::int,2::smallint,i::bigint) FROM ty
+SELECT $1 IN (1::bigint, i) FROM ty
+SELECT $1 IN (1::bigint, 2::bigint, (SELECT i)) FROM ty
+SELECT $1 IN (1::bigint, (SELECT i)) FROM ty
+SELECT $1 IN (1::bigint, (SELECT i FROM ty))
+SELECT $1 IN (1::bigint, (SELECT (SELECT i))) FROM ty
+SELECT 1 IN ('x', i::text) FROM ty
+SELECT 1 IN (i::text, 'x') FROM ty
+SELECT 1 NOT IN ('x', i::text) FROM ty
+SELECT 1 IN ('x', i::text, false) FROM ty
+SELECT 1 IN (false, i::text, 'x') FROM ty
 SELECT i AS z, x AS z FROM ty GROUP BY z
 SELECT i AS z, i+1 AS z FROM ty GROUP BY z
 SELECT i AS z, i AS z FROM ty GROUP BY z
@@ -165,6 +331,19 @@ SELECT DISTINCT sum(i ORDER BY i USING < NULLS FIRST) FROM ty ORDER BY sum(i ORD
 SELECT DISTINCT sum(i ORDER BY i USING < NULLS LAST) FROM ty ORDER BY sum(i ORDER BY i ASC)
 SELECT DISTINCT string_agg(a,a ORDER BY a USING ~<~) FROM ty ORDER BY string_agg(a,a ORDER BY a)
 SELECT DISTINCT sum(i ORDER BY i ASC,i DESC) FROM ty ORDER BY sum(i ORDER BY i ASC)
+SELECT DISTINCT row_number() OVER (ORDER BY i) FROM ty ORDER BY row_number() OVER (ORDER BY x)
+SELECT DISTINCT row_number() OVER (ORDER BY i) FROM ty ORDER BY row_number() OVER (ORDER BY i)
+SELECT DISTINCT row_number() OVER (ORDER BY i+1) FROM ty ORDER BY row_number() OVER (ORDER BY i+1)
+SELECT DISTINCT row_number() OVER (ORDER BY i+1) FROM ty ORDER BY row_number() OVER (ORDER BY i-1)
+SELECT DISTINCT row_number() OVER (ORDER BY i) FROM ty ORDER BY row_number() OVER (ORDER BY i DESC)
+SELECT DISTINCT row_number() OVER (ORDER BY i) FROM ty ORDER BY row_number() OVER (ORDER BY i ASC)
+SELECT DISTINCT row_number() OVER (ORDER BY i) FROM ty ORDER BY row_number() OVER (PARTITION BY i)
+SELECT DISTINCT sum(i) OVER (ORDER BY abs(i)) FROM ty ORDER BY sum(i) OVER (ORDER BY abs(i))
+SELECT DISTINCT max(i) OVER () FROM ty ORDER BY max(i) OVER (ORDER BY 1)
+SELECT DISTINCT row_number() OVER (ORDER BY i) FROM ty ORDER BY row_number() OVER (ORDER BY i NULLS LAST)
+SELECT DISTINCT min(i) OVER (ORDER BY (i::int)+1) FROM ty ORDER BY min(i) OVER (ORDER BY (i::int)+1)
+SELECT DISTINCT min(i) OVER (ORDER BY i) FROM ty ORDER BY min(i) OVER (ORDER BY i::int)
+SELECT DISTINCT sum(i) OVER (ORDER BY i ROWS 2 PRECEDING) FROM ty ORDER BY sum(i) OVER (ORDER BY i ROWS 1 PRECEDING)
 SELECT DISTINCT i IS NULL FROM ty ORDER BY i IS NOT NULL
 SELECT DISTINCT (i=1) IS TRUE FROM ty ORDER BY (i=1) IS FALSE
 SELECT DISTINCT (i=1) IS NOT TRUE FROM ty ORDER BY (i=1) IS TRUE
@@ -179,6 +358,9 @@ SELECT DISTINCT (i=1) IS UNKNOWN FROM ty ORDER BY (i=1) IS NULL
 SELECT DISTINCT (i=1) IS NOT FALSE FROM ty ORDER BY (i=1) IS NOT FALSE
 SELECT DISTINCT i IS NULL FROM ty ORDER BY i IS NULL
 SELECT DISTINCT i IS NOT NULL FROM ty ORDER BY i IS NOT NULL
+SELECT DISTINCT i IN (1,2) FROM ty ORDER BY i = ANY(ARRAY[1,2])
+SELECT DISTINCT i NOT IN (1,2) FROM ty ORDER BY i <> ALL(ARRAY[1,2])
+SELECT DISTINCT i IN (1) FROM ty ORDER BY i = 1
 SELECT DISTINCT greatest(i,2) FROM ty ORDER BY least(i,2)
 SELECT DISTINCT least(i,2) FROM ty ORDER BY least(i,2)
 SELECT greatest(i,2) AS z, least(i,2) AS z FROM ty ORDER BY z
@@ -191,6 +373,11 @@ SELECT DISTINCT current_user ORDER BY USER
 SELECT DISTINCT current_catalog ORDER BY current_schema
 SELECT DISTINCT current_timestamp(2) ORDER BY current_timestamp(1)
 SELECT DISTINCT current_timestamp ORDER BY current_timestamp
+SELECT min(1) OVER () IN (SELECT 1)
+SELECT (1, min(1) OVER ()) IN (SELECT 1, 1)
+SELECT (1, min(1) OVER ()) = (SELECT 1, 1)
+SELECT (min(i) OVER (), 1) IN (SELECT 1, min(i) OVER ()) FROM ty
+SELECT min(i) OVER () IN (1, 2) FROM ty
 SELECT json_object(ARRAY['x','y'])
 SELECT jsonb_object(NULL::text[])
 SELECT jsonb_object(ARRAY['x'],ARRAY['y'])

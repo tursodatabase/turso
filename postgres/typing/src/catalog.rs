@@ -15,6 +15,8 @@ pub trait Catalog: resolve::Catalog {
     /// Bit n is set for each btree strategy n of the operator.
     fn strategies(&self, operator: u32) -> u8;
     fn default_opclass_types(&self, method: &str) -> Vec<i64>;
+    /// Offset types of the in_range support functions for the default btree family.
+    fn range_offsets(&self, input: i64) -> Vec<i64>;
     fn negator(&self, operator: u32) -> u32;
     fn returns_set(&self, function: u32) -> bool;
     /// Aggregate kind and number of direct arguments.

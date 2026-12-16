@@ -315,6 +315,7 @@ impl Typer<'_> {
             Expr::Subscript { base, index } => {
                 self.subscript(self.typed(base)?, std::iter::once(index.as_mut()), false, 1)
             }
+            Expr::InList { lhs, not, rhs } => self.in_list(self.typed(lhs)?, self.list(rhs)?, *not),
             Expr::Like {
                 lhs,
                 rhs,
@@ -822,6 +823,67 @@ impl Typer<'_> {
             .node(Kind::Subscript, result, children)?
             .with_modifier(modifier.0))
     }
+    fn in_list(
+        &self,
+        mut left: TypedExpr,
+        mut right: Vec<TypedExpr>,
+        not: bool,
+    ) -> Result<TypedExpr> {
+        let op = if not { "<>" } else { "=" };
+        let ids = std::iter::once(left.oid())
+            .chain(
+                right
+                    .iter()
+                    .filter(|e| !e.references_level(0))
+                    .map(TypedExpr::oid),
+            )
+            .collect::<Vec<_>>();
+        let mut children = vec![];
+        if ids.len() > 2 {
+            if let Some(common) = resolve::generic::common_oid(self.catalog, &ids)? {
+                let array = self.type_row(common)?.array_type;
+                if array != 0
+                    && common != RECORDOID
+                    && resolve::can_coerce_type(
+                        self.catalog,
+                        &ids,
+                        &vec![common; ids.len()],
+                        Coercion::Implicit,
+                    )?
+                {
+                    // Only an array comparison changes the order of the list.
+                    let (vars, others) = right.into_iter().partition(|e| e.references_level(0));
+                    right = vars;
+                    let items = self.convert_list(others, ty(common), Coercion::Implicit)?;
+                    let comparison = self.operator(
+                        &[op.into()],
+                        vec![left.clone(), self.node(Kind::Array, array, items)?],
+                        Some(if not {
+                            Quantifier::All
+                        } else {
+                            Quantifier::Any
+                        }),
+                    )?;
+                    // transformAExprIn copies the left operand after make_scalar_array_op
+                    // has assigned the type of an unknown parameter in place.
+                    if left.oid() == UNKNOWNOID && matches!(left.kind, Kind::Parameter(_)) {
+                        left = comparison.children[0].clone();
+                    }
+                    children.push(comparison);
+                }
+            }
+        }
+        for r in right {
+            children.push(self.boolean(self.op(op, left.clone(), r)?)?)
+        }
+        // transformAExprIn returns a single comparison directly. It builds
+        // a boolean expression only when more comparisons remain.
+        if children.len() == 1 {
+            return Ok(children.pop().unwrap());
+        }
+        self.construct(if not { "and" } else { "or" }, 16, children)
+    }
+
     pub(super) fn convert_list(
         &self,
         items: Vec<TypedExpr>,

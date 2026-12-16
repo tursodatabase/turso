@@ -28,17 +28,20 @@ impl Typer<'_> {
             Some(t) => (t.over_clause.as_deref_mut(), t.filter_clause.as_deref_mut()),
             None => (None, None),
         };
-        let filter = filter.map(|f| self.boolean(self.typed(f)?)).transpose()?;
         let mut args = args;
         let direct = args.len();
         // transformFuncCall analyzes WITHIN GROUP in ORDER BY context.
         // Placement checks for the outer call follow overload resolution.
         if !mods.within.is_empty() {
-            let order = self.clone();
+            let mut order = self.clone();
+            order.expr_context = ExprContext::Ordinary;
             for item in mods.within.iter_mut() {
                 args.push(order.typed(&mut item.expr)?)
             }
         }
+        // ParseFuncOrColumn sees the filter after the ordered arguments.
+        // An ordinary aggregate's ORDER BY is not an argument.
+        let filter = filter.map(|f| self.predicate(f)).transpose()?;
         if args.len() > 100 {
             return Err(reject("54023", "argument count"));
         }
@@ -82,9 +85,6 @@ impl Typer<'_> {
         )?;
         let aggregate = detail.code == FuncDetailCode::Aggregate;
         let window = over.is_some();
-        if window {
-            return Err(Unsupported::Call.into());
-        }
         let oid = detail.funcid as u32;
         match detail.code {
             FuncDetailCode::NotFound => {
@@ -211,13 +211,66 @@ impl Typer<'_> {
             0
         };
         let set = self.catalog.returns_set(oid);
+        // Check placement at the call. An enclosing operator can fail
+        // resolution and hide the error that PostgreSQL reports first.
+        if window && self.expr_context != ExprContext::Ordinary {
+            return Err(reject(
+                "42P20",
+                "window function is not allowed in this clause",
+            ));
+        }
+        if aggregate
+            && !window
+            && aggregate_level == 0
+            && !matches!(
+                self.expr_context,
+                ExprContext::Ordinary | ExprContext::WindowDefinition | ExprContext::Having
+            )
+        {
+            return Err(reject(
+                "42803",
+                format!("misuse of aggregate function {name}()"),
+            ));
+        }
+        if set && matches!(self.expr_context, ExprContext::Scalar | ExprContext::Having) {
+            return Err(reject(
+                "0A000",
+                "set-returning function is not allowed in this clause",
+            ));
+        }
+        let window = if let Some(spec) = over {
+            let ast::Over::Window(w) = spec else {
+                return Err(reject("42704", "window lookup"));
+            };
+            if w.base.is_some() {
+                return Err(reject("42704", "window lookup"));
+            }
+            if !self.defer_windows {
+                children.extend(self.window(w)?);
+            }
+            // transformWindowFuncCall compares the definitions as written.
+            // ORDER BY can refer to this target before we type the keys.
+            let bound = self.bound.borrow();
+            let mut windows = bound.windows.borrow_mut();
+            Some(
+                windows
+                    .iter()
+                    .position(|seen| seen == w)
+                    .unwrap_or_else(|| {
+                        windows.push(w.clone());
+                        windows.len() - 1
+                    }),
+            )
+        } else {
+            None
+        };
         let kind = Kind::Function {
             oid,
             aggregate,
             distinct: mods.distinct,
             order: order.into_boxed_slice(),
             aggregate_level,
-            window: None,
+            window,
             set,
             variadic: detail.nvargs,
             direct,
@@ -227,8 +280,7 @@ impl Typer<'_> {
             .iter()
             .map(|c| c.ty.id.0)
             .collect();
-        let call = self.node_with_signature(kind, result, children, argument_types)?;
-        Ok(call)
+        self.node_with_signature(kind, result, children, argument_types)
     }
 
     fn aggregate_order(
