@@ -612,6 +612,23 @@ fn limit_can_reference_an_outer_column() {
 }
 
 #[test]
+fn is_unknown_requires_a_boolean_before_lowering() {
+    let conn = connect();
+    for test in ["IS UNKNOWN", "IS NOT UNKNOWN", "IS TRUE", "IS FALSE"] {
+        let sql = format!("SELECT LOCALTIMESTAMP {test}");
+        let result = conn.prepare(&sql).map(|_| ()).map_err(|e| e.sqlstate);
+        assert_eq!(result, Err("42804"), "{sql}");
+    }
+    for sql in [
+        "SELECT LOCALTIMESTAMP IS NULL",
+        "SELECT TRUE IS UNKNOWN",
+        "SELECT FALSE IS NOT UNKNOWN",
+    ] {
+        assert_eq!(conn.prepare(sql).unwrap().result_type(0).unwrap().id.0, 16);
+    }
+}
+
+#[test]
 fn rowid_has_the_same_type_in_a_target_and_an_assignment() {
     let conn = connect();
     for sql in [
@@ -1001,6 +1018,32 @@ fn in_list_without_an_array_compares_items_in_order() {
 }
 
 #[test]
+fn case_insensitive_regex_checks_the_pattern_before_adding_the_flag() {
+    let conn = connect();
+    for sql in [
+        "SELECT 'x'::name OPERATOR(pg_catalog.!~*) 1",
+        "SELECT 'x'::name ~* 1::bigint",
+        "SELECT 'x'::text ~* 1",
+        "SELECT 'x' !~* n FROM t",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "42883",
+            "{sql}"
+        );
+    }
+    for (op, answer) in [("~*", 1), ("!~*", 0)] {
+        let sql = format!("SELECT 'x'::name {op} $1");
+        let mut stmt = conn.prepare(&sql).unwrap();
+        assert_eq!(stmt.parameter_types(), [25]);
+        stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_text("X"))
+            .unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows[0][0].as_int(), Some(answer), "{sql}");
+    }
+}
+
+#[test]
 fn exists_still_needs_the_input_function_of_a_literal() {
     let conn = connect();
     for sql in [
@@ -1173,6 +1216,37 @@ fn matching_scalar_subqueries_can_share_an_alias() {
         .unwrap();
     let sql = "SELECT (SELECT 1) AS z, (SELECT 2) AS z ORDER BY z";
     assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, "42702");
+}
+
+#[test]
+fn row_null_tests_are_typed_before_expansion() {
+    let conn = connect();
+    for (call, predicate) in [
+        ("pg_tablespace_databases(2200::oid)", "IS NOT NULL"),
+        ("json_array_elements('[]'::json)", "IS NULL"),
+    ] {
+        let direct = format!("SELECT {call}");
+        let sql = format!("SELECT ROW({call},1) {predicate}");
+        // Missing execution support must give the same error as the call
+        // itself. A synthetic AND used to report a boolean type error.
+        assert_eq!(
+            conn.prepare(&sql).err().expect(&sql).sqlstate,
+            conn.prepare(&direct).err().expect(&direct).sqlstate,
+            "{sql}"
+        );
+    }
+    for (sql, code) in [
+        (
+            "SELECT DISTINCT ROW(1,2) IS NULL ORDER BY (1 IS NULL AND 2 IS NULL)",
+            "42P10",
+        ),
+        (
+            "SELECT ROW(1,2) IS NOT NULL AS z, (1 IS NOT NULL AND 2 IS NOT NULL) AS z ORDER BY z",
+            "42702",
+        ),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, code, "{sql}");
+    }
 }
 
 #[test]

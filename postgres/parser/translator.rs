@@ -4556,25 +4556,16 @@ impl PostgreSQLTranslator {
             .arg
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("NullTest missing arg".to_string()))?;
-        let null_test_of = |expr: ast::Expr| match null_test.nulltesttype() {
-            NullTestType::IsNotNull => ast::Expr::NotNull(Box::new(expr)),
-            _ => ast::Expr::IsNull(Box::new(expr)),
+        let arg = Box::new(self.translate_operand(arg)?);
+        let mut test = match null_test.nulltesttype() {
+            NullTestType::IsNotNull => ast::Expr::NotNull(arg),
+            _ => ast::Expr::IsNull(arg),
         };
-        if !matches!(arg.node, Some(pg_query::protobuf::node::Node::RowExpr(_))) {
-            return Ok(null_test_of(self.translate_operand(arg)?));
+        // Stored expressions do not go through statement lowering.
+        if self.translating_table_definition.get() || self.translating_index.get() {
+            lower_row_null_test(&mut test);
         }
-        // A row IS NULL when every value in it is null, and IS NOT NULL
-        // when every value in it is not null.
-        let ast::Expr::Parenthesized(values) = self.translate_expr(arg)? else {
-            unreachable!("a ROW constructor translates to a row value");
-        };
-        Ok(values
-            .into_iter()
-            .map(|value| null_test_of(ast::Expr::Parenthesized(vec![value])))
-            .reduce(|result, test| {
-                ast::Expr::Binary(Box::new(result), ast::Operator::And, Box::new(test))
-            })
-            .expect("a ROW constructor has at least two values"))
+        Ok(test)
     }
 
     /// Translates a parameter reference such as $1.
@@ -4613,34 +4604,19 @@ impl PostgreSQLTranslator {
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("BooleanTest missing arg"))?;
         let expr = self.translate_operand(arg)?;
-        // Map IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE / IS UNKNOWN / IS NOT UNKNOWN
-        match BoolTestType::try_from(bt.booltesttype) {
-            Ok(BoolTestType::IsTrue) => Ok(ast::Expr::Binary(
-                Box::new(expr),
-                ast::Operator::Is,
-                Box::new(ast::Expr::Literal(ast::Literal::True)),
-            )),
-            Ok(BoolTestType::IsNotTrue) => Ok(ast::Expr::Binary(
-                Box::new(expr),
-                ast::Operator::IsNot,
-                Box::new(ast::Expr::Literal(ast::Literal::True)),
-            )),
-            Ok(BoolTestType::IsFalse) => Ok(ast::Expr::Binary(
-                Box::new(expr),
-                ast::Operator::Is,
-                Box::new(ast::Expr::Literal(ast::Literal::False)),
-            )),
-            Ok(BoolTestType::IsNotFalse) => Ok(ast::Expr::Binary(
-                Box::new(expr),
-                ast::Operator::IsNot,
-                Box::new(ast::Expr::Literal(ast::Literal::False)),
-            )),
-            Ok(BoolTestType::IsUnknown) => Ok(ast::Expr::IsNull(Box::new(expr))),
-            Ok(BoolTestType::IsNotUnknown) => Ok(ast::Expr::NotNull(Box::new(expr))),
-            _ => Err(ParseError::internal_error(
-                "BooleanTest: unsupported test type",
-            )),
-        }
+        let (value, negated) = match bt.booltesttype() {
+            BoolTestType::IsTrue => (Some(true), false),
+            BoolTestType::IsNotTrue => (Some(true), true),
+            BoolTestType::IsFalse => (Some(false), false),
+            BoolTestType::IsNotFalse => (Some(false), true),
+            BoolTestType::IsUnknown => (None, false),
+            BoolTestType::IsNotUnknown => (None, true),
+            _ => return Err(ParseError::internal_error("invalid truth test")),
+        };
+        Ok(ast::Expr::Unary(
+            ast::UnaryOperator::TruthTest { value, negated },
+            Box::new(expr),
+        ))
     }
 
     /// Translates a COALESCE expression.
@@ -5238,51 +5214,16 @@ impl PostgreSQLTranslator {
             ));
         };
 
-        let right = if matches!(op_name, "~*" | "!~*") {
-            Box::new(ast::Expr::Binary(
-                Box::new(ast::Expr::Literal(ast::Literal::String(
-                    "'(?i)'".to_string(),
-                ))),
-                ast::Operator::Concat,
-                right,
-            ))
-        } else {
-            right
-        };
-
-        // Handle regex operators (~, !~) which map to REGEXP expressions
         match op_name {
-            "~" => {
-                return Ok(ast::Expr::Like {
-                    lhs: left,
-                    not: false,
-                    op: ast::LikeOperator::Regexp,
-                    rhs: right,
-                    escape: None,
-                });
+            "~*" | "!~*" => {
+                // Adding the case flag here would let text concatenation
+                // convert a non-text pattern before operator resolution.
+                return Ok(operator_call(op_name, op_name, vec![*left, *right]));
             }
-            "!~" => {
+            "~" | "!~" => {
                 return Ok(ast::Expr::Like {
                     lhs: left,
-                    not: true,
-                    op: ast::LikeOperator::Regexp,
-                    rhs: right,
-                    escape: None,
-                });
-            }
-            "~*" => {
-                return Ok(ast::Expr::Like {
-                    lhs: left,
-                    not: false,
-                    op: ast::LikeOperator::Regexp,
-                    rhs: right,
-                    escape: None,
-                });
-            }
-            "!~*" => {
-                return Ok(ast::Expr::Like {
-                    lhs: left,
-                    not: true,
+                    not: op_name == "!~",
                     op: ast::LikeOperator::Regexp,
                     rhs: right,
                     escape: None,
@@ -11308,6 +11249,27 @@ fn is_aggregate_call(call: &pg_query::protobuf::FuncCall) -> bool {
         || pg_func(&name).is_some_and(|f| f.aggregate)
 }
 
+/// Expand a row null test for execution. During analysis it is one
+/// predicate. An AND would require every argument to be scalar.
+pub fn lower_row_null_test(expr: &mut ast::Expr) {
+    use ast::Expr;
+    let negated = matches!(expr, Expr::NotNull(_));
+    let (Expr::IsNull(arg) | Expr::NotNull(arg)) = expr else {
+        return;
+    };
+    let Expr::Parenthesized(values) = arg.as_mut() else {
+        return;
+    };
+    if values.len() > 1 {
+        let test = if negated { Expr::NotNull } else { Expr::IsNull };
+        *expr = std::mem::take(values)
+            .into_iter()
+            .map(|value| test(Box::new(Expr::Parenthesized(vec![value]))))
+            .reduce(|l, r| Expr::Binary(Box::new(l), ast::Operator::And, Box::new(r)))
+            .unwrap();
+    }
+}
+
 /// The subquery that reads the comment for a call of `obj_description` or
 /// `col_description`. None for another function or number of arguments.
 fn description_lookup(func_name: &str, args: &[Box<ast::Expr>]) -> Option<ast::Expr> {
@@ -14967,7 +14929,16 @@ mod tests {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
                 assert!(
-                    matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)),
+                    matches!(
+                        &**w,
+                        ast::Expr::Unary(
+                            ast::UnaryOperator::TruthTest {
+                                value: Some(true),
+                                negated: false
+                            },
+                            _
+                        )
+                    ),
                     "IS TRUE should map to IS TRUE, got: {w:?}"
                 );
             }
@@ -14984,7 +14955,16 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
-                assert!(matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)));
+                assert!(matches!(
+                    &**w,
+                    ast::Expr::Unary(
+                        ast::UnaryOperator::TruthTest {
+                            value: Some(false),
+                            negated: false
+                        },
+                        _
+                    )
+                ));
             }
         }
     }
@@ -15000,8 +14980,17 @@ mod tests {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
                 assert!(
-                    matches!(&**w, ast::Expr::IsNull(_)),
-                    "IS UNKNOWN should map to IS NULL"
+                    matches!(
+                        &**w,
+                        ast::Expr::Unary(
+                            ast::UnaryOperator::TruthTest {
+                                value: None,
+                                negated: false
+                            },
+                            _
+                        )
+                    ),
+                    "IS UNKNOWN needs a boolean operand"
                 );
             }
         }

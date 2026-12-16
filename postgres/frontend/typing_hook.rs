@@ -968,6 +968,7 @@ fn lower_expression(
         Expr::Resolved { expr: child, ty } => {
             let mut inner = std::mem::take(child);
             lower(&mut inner, *ty).map_err(crate::error::sql_parse_error)?;
+            turso_pg_parser::translator::lower_row_null_test(&mut inner);
             *expr = *inner;
         }
         Expr::Cast {

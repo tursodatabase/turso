@@ -479,6 +479,12 @@ SELECT 1 IN (i::text, 'x') FROM ty
 SELECT 1 NOT IN ('x', i::text) FROM ty
 SELECT 1 IN ('x', i::text, false) FROM ty
 SELECT 1 IN (false, i::text, 'x') FROM ty
+SELECT 'x'::name OPERATOR(pg_catalog.!~*) 1
+SELECT 'x'::name ~* 1::bigint
+SELECT 'x'::text ~* 1
+SELECT 'x' !~* i FROM ty
+SELECT 'x'::name ~* $1
+SELECT 'x' !~* $1
 SELECT EXISTS (SELECT 'a' * '(1,2)'::point)
 SELECT EXISTS (SELECT 'bad'::point)
 SELECT EXISTS (SELECT 'bad'::point[])
@@ -769,6 +775,12 @@ SELECT DISTINCT (SELECT i FROM ty) ORDER BY (SELECT i FROM ty)
 SELECT DISTINCT (SELECT 1 FROM ty) ORDER BY (SELECT 1)
 SELECT (SELECT i FROM ty AS q) AS z, (SELECT i FROM ty AS q) AS z ORDER BY z
 SELECT (SELECT t.i FROM ty t,ty u) AS z, (SELECT u.i FROM ty t,ty u) AS z ORDER BY z
+SELECT ROW(pg_tablespace_databases(2200::oid),1) IS NOT NULL
+SELECT ROW(json_array_elements('[]'::json),2) IS NULL
+SELECT DISTINCT ROW(1,2) IS NULL ORDER BY (1 IS NULL AND 2 IS NULL)
+SELECT ROW(1,2) IS NOT NULL AS z, (1 IS NOT NULL AND 2 IS NOT NULL) AS z ORDER BY z
+SELECT ROW(generate_series(1,2),2) IS NOT NULL
+SELECT ROW(1,2) IS NULL AS z, (1,2) IS NULL AS z ORDER BY z
 SELECT j || j FROM ty
 SELECT coalesce(j, j || j) FROM ty
 SELECT least(j, j || j), greatest(j, j || j) FROM ty
