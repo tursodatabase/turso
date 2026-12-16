@@ -677,24 +677,17 @@ fn translate_leaf_condition_expr(
                 });
             }
         }
-        ast::Expr::Binary(e1, op, e2) => {
-            if let Some(result_reg) =
-                emit_custom_type_operator(program, Some(referenced_tables), expr, resolver)?
-            {
-                emit_cond_jump(program, condition_metadata, result_reg);
-            } else {
-                let result_reg = program.alloc_register();
-                binary_expr_shared(
-                    program,
-                    Some(referenced_tables),
-                    e1,
-                    e2,
-                    op,
-                    result_reg,
-                    resolver,
-                    BinaryEmitMode::Condition(condition_metadata),
-                )?;
-            }
+        ast::Expr::Binary(..) => {
+            let result_reg = program.alloc_register();
+            binary_expr_shared(
+                program,
+                Some(referenced_tables),
+                expr,
+                result_reg,
+                resolver,
+                resolver,
+                BinaryEmitMode::Condition(condition_metadata),
+            )?;
         }
         ast::Expr::Literal(_)
         | ast::Expr::TypedConst { .. }

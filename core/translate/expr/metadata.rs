@@ -30,12 +30,11 @@ pub(super) fn translate_between_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let mut between_expr = between_expr.clone();
     let ast::Expr::Between {
-        ref mut lhs,
+        lhs,
         not,
-        ref mut start,
-        ref mut end,
+        start,
+        end,
     } = between_expr
     else {
         unreachable!("translate_between_expr expects Expr::Between");
@@ -56,7 +55,7 @@ pub(super) fn translate_between_expr(
         between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
     }
 
-    let (lower_op, upper_op, combine_op) = if not {
+    let (lower_op, upper_op, combine_op) = if *not {
         (
             ast::Operator::Less,
             ast::Operator::Greater,
@@ -69,25 +68,43 @@ pub(super) fn translate_between_expr(
             ast::Operator::And,
         )
     };
-    let lower_reg = emit_between_comparison(
+    // The dialect can cast the left side differently for each comparison.
+    // Build each comparison with that cast; the left side still comes from
+    // the registers above through `between_resolver`.
+    let (lower_lhs, upper_lhs) = if resolver.schema().type_registry().is_empty() {
+        (lhs.as_ref().clone(), lhs.as_ref().clone())
+    } else {
+        let context = ExprContext::new(referenced_tables, resolver);
+        let env = context.type_env();
+        let dialect = resolver.catalog.dialect.as_ref();
+        let [lower_types, upper_types] =
+            between_comparison_casts(lhs, start, end, *not, &env, dialect)?;
+        (
+            cast_expression(lhs.as_ref().clone(), lower_types[0].clone()),
+            cast_expression(lhs.as_ref().clone(), upper_types[0].clone()),
+        )
+    };
+    let lower = ast::Expr::Binary(Box::new(lower_lhs), lower_op, start.clone());
+    let lower_reg = program.alloc_register();
+    binary_expr_shared(
         program,
         referenced_tables,
-        lhs,
-        start,
-        &lower_op,
-        lhs_len,
-        &between_resolver,
+        &lower,
+        lower_reg,
         resolver,
+        &between_resolver,
+        BinaryEmitMode::Value,
     )?;
-    let upper_reg = emit_between_comparison(
+    let upper = ast::Expr::Binary(Box::new(upper_lhs), upper_op, end.clone());
+    let upper_reg = program.alloc_register();
+    binary_expr_shared(
         program,
         referenced_tables,
-        lhs,
-        end,
-        &upper_op,
-        lhs_len,
-        &between_resolver,
+        &upper,
+        upper_reg,
         resolver,
+        &between_resolver,
+        BinaryEmitMode::Value,
     )?;
 
     program.emit_insn(match combine_op {
@@ -104,108 +121,6 @@ pub(super) fn translate_between_expr(
         _ => unreachable!("BETWEEN combine operator must be AND/OR"),
     });
 
-    Ok(target_register)
-}
-
-/// Emits one side of a BETWEEN comparison (`lhs >= bound` or `lhs <= bound`,
-/// flipped for NOT BETWEEN) into a fresh register. The left side is resolved
-/// through `lhs_resolver`, whose cache holds the registers that
-/// `translate_between_expr` filled with the left side's values; the bound is
-/// resolved through `resolver`, so a bound equal to the left side is
-/// evaluated again instead of reusing the cached register.
-#[expect(clippy::too_many_arguments)]
-#[inline(never)]
-fn emit_between_comparison(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    lhs: &ast::Expr,
-    bound: &ast::Expr,
-    op: &ast::Operator,
-    lhs_len: usize,
-    lhs_resolver: &Resolver,
-    resolver: &Resolver,
-) -> Result<usize> {
-    // A custom type's operator (PostgreSQL types such as date and timestamp)
-    // runs the whole comparison as a function call, as it does for a Binary
-    // expression. Try it first, with the plain resolver, before decomposing.
-    let comparison = ast::Expr::Binary(Box::new(lhs.clone()), *op, Box::new(bound.clone()));
-    if let Some(result_reg) =
-        emit_custom_type_operator(program, referenced_tables, &comparison, resolver)?
-    {
-        let target_register = program.alloc_register();
-        if result_reg != target_register {
-            program.emit_insn(Insn::Copy {
-                src_reg: result_reg,
-                dst_reg: target_register,
-                extra_amount: 0,
-            });
-        }
-        return Ok(target_register);
-    }
-
-    let target_register = program.alloc_register();
-    let lhs_regs = program.alloc_registers(lhs_len);
-    let bound_regs = program.alloc_registers(lhs_len);
-    for idx in 0..lhs_len {
-        let lhs_component = row_value_component_expr(lhs, idx)?;
-        let bound_component = row_value_component_expr(bound, idx)?;
-        let lhs_reg = resolve_compared_value(
-            program,
-            referenced_tables,
-            &lhs_component,
-            &bound_component,
-            lhs_resolver,
-        )?;
-        if lhs_reg != lhs_regs + idx {
-            program.emit_insn(Insn::Copy {
-                src_reg: lhs_reg,
-                dst_reg: lhs_regs + idx,
-                extra_amount: 0,
-            });
-        }
-        let bound_reg = resolve_compared_value(
-            program,
-            referenced_tables,
-            &bound_component,
-            &lhs_component,
-            resolver,
-        )?;
-        if bound_reg != bound_regs + idx {
-            program.emit_insn(Insn::Copy {
-                src_reg: bound_reg,
-                dst_reg: bound_regs + idx,
-                extra_amount: 0,
-            });
-        }
-    }
-    if lhs_len == 1 {
-        let lhs_component = row_value_component_expr(lhs, 0)?;
-        let bound_component = row_value_component_expr(bound, 0)?;
-        emit_binary_insn(
-            program,
-            op,
-            lhs_regs,
-            bound_regs,
-            target_register,
-            &lhs_component,
-            &bound_component,
-            referenced_tables,
-            resolver,
-        )?;
-    } else {
-        emit_binary_expr_row_valued(
-            program,
-            op,
-            lhs_regs,
-            bound_regs,
-            lhs_len,
-            target_register,
-            lhs,
-            bound,
-            referenced_tables,
-            resolver,
-        )?;
-    }
     Ok(target_register)
 }
 

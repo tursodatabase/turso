@@ -895,3 +895,36 @@ expect unordered {
     0044-03-15 BC|2024-01-05 10:00:00.5|2024-01-05 08:00:00+00
     \N|infinity|-infinity
 }
+
+# Each comparison of a BETWEEN casts the left side by its own operator, so a
+# date left side can be compared with a date lower bound and a timestamp upper
+# bound in one BETWEEN.
+
+setup mixed-bounds {
+    CREATE TABLE m (id int, d date, ends timestamp);
+    INSERT INTO m VALUES (1, '2000-01-01', '2099-01-01');
+}
+
+@setup mixed-bounds
+test date-between-date-and-timestamp-bounds {
+    SELECT id FROM m WHERE current_date BETWEEN d AND ends;
+}
+expect {
+    1
+}
+
+@setup mixed-bounds
+test date-not-between-timestamp-and-date-bounds {
+    SELECT id FROM m WHERE current_date NOT BETWEEN ends AND d;
+}
+expect {
+    1
+}
+
+@setup mixed-bounds
+test date-between-date-and-timestamp-bounds-in-select-list {
+    SELECT current_date BETWEEN d AND ends FROM m;
+}
+expect {
+    t
+}

@@ -14,27 +14,23 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode        p1  p2  p3  p4          p5  comment
-   0  Init           0  22   0               0  Start at 22
+   0  Init           0  18   0               0  Start at 18
    1  OpenRead       0   2   0  k(3,B,B,B)   0  table=t, root=2, iDb=0
-   2  Rewind         0  21   0               0  Rewind table t
+   2  Rewind         0  17   0               0  Rewind table t
    3    Function     0   4   3  random       0  r[3]=func()
-   4    Copy         3   6   0               0  r[6]=r[3]
-   5    Column       0   1   8               0  r[8]=t.lo
-   6    Copy         8   7   0               0  r[7]=r[8]
-   7    Integer      1   5   0               0  r[5]=1
-   8    Ge           6   7  10  Binary       0  if r[6]>=r[7] goto 10
-   9    ZeroOrNull   6   5   7               0  ((r[6]=NULL)|(r[7]=NULL)) ? r[5]=NULL : r[5]=0
-  10    Copy         3  10   0               0  r[10]=r[3]
-  11    Function     0  13  12  random       0  r[12]=func()
-  12    Copy        12  11   0               0  r[11]=r[12]
-  13    Integer      1   9   0               0  r[9]=1
-  14    Le          10  11  16  Binary       0  if r[10]<=r[11] goto 16
-  15    ZeroOrNull  10   9  11               0  ((r[10]=NULL)|(r[11]=NULL)) ? r[9]=NULL : r[9]=0
-  16    And          9   5   2               0  r[2]=(r[5] && r[9])
-  17    IfNot        2  20   1               0  if !r[2] goto 20
-  18    RowId        0   1   0               0  r[1]=t.rowid
-  19    ResultRow    1   1   0               0  output=r[1]
-  20  Next           0   3   0               1
-  21  Halt           0   0   0               0
-  22  Transaction    0   1   1               0  iDb=0 tx_mode=Read
-  23  Goto           0   1   0               0
+   4    Column       0   1   6               0  r[6]=t.lo
+   5    Integer      1   5   0               0  r[5]=1
+   6    Ge           3   6   8  Binary       0  if r[3]>=r[6] goto 8
+   7    ZeroOrNull   3   5   6               0  ((r[3]=NULL)|(r[6]=NULL)) ? r[5]=NULL : r[5]=0
+   8    Function     0   9   8  random       0  r[8]=func()
+   9    Integer      1   7   0               0  r[7]=1
+  10    Le           3   8  12  Binary       0  if r[3]<=r[8] goto 12
+  11    ZeroOrNull   3   7   8               0  ((r[3]=NULL)|(r[8]=NULL)) ? r[7]=NULL : r[7]=0
+  12    And          7   5   2               0  r[2]=(r[5] && r[7])
+  13    IfNot        2  16   1               0  if !r[2] goto 16
+  14    RowId        0   1   0               0  r[1]=t.rowid
+  15    ResultRow    1   1   0               0  output=r[1]
+  16  Next           0   3   0               1
+  17  Halt           0   0   0               0
+  18  Transaction    0   1   1               0  iDb=0 tx_mode=Read
+  19  Goto           0   1   0               0

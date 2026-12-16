@@ -680,25 +680,12 @@ fn translate_binary_expr(
         }
     }
 
-    if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
-    {
-        if result_reg != target_register {
-            program.emit_insn(Insn::Copy {
-                src_reg: result_reg,
-                dst_reg: target_register,
-                extra_amount: 0,
-            });
-        }
-        return Ok(target_register);
-    }
-
     binary_expr_shared(
         program,
         referenced_tables,
-        e1,
-        e2,
-        op,
+        expr,
         target_register,
+        resolver,
         resolver,
         BinaryEmitMode::Value,
     )?;
@@ -1860,6 +1847,7 @@ fn translate_function_call_expr(
                             &args[1],
                             first_reg,
                             second_reg,
+                            resolver,
                             resolver,
                         )?;
                     } else {
@@ -3185,7 +3173,8 @@ fn translate_unary_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
+    if let Some(result_reg) =
+        emit_custom_type_operator(program, referenced_tables, expr, resolver, resolver)?
     {
         if result_reg != target_register {
             program.emit_insn(Insn::Copy {

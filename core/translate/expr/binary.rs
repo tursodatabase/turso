@@ -1,17 +1,43 @@
 use super::*;
 use std::borrow::Cow;
 
-#[expect(clippy::too_many_arguments)]
+/// Emits the binary expression `expr` into `target_register`. `resolver`
+/// translates the right operand and supplies the expression metadata.
+/// `lhs_resolver` translates the left operand; it is `resolver` except for a
+/// BETWEEN comparison, whose left side is already in registers that the
+/// resolver's cache holds.
 pub(super) fn binary_expr_shared(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
-    e1: &ast::Expr,
-    e2: &ast::Expr,
-    op: &ast::Operator,
+    expr: &ast::Expr,
     target_register: usize,
     resolver: &Resolver,
+    lhs_resolver: &Resolver,
     emit_mode: BinaryEmitMode,
 ) -> Result<usize> {
+    let ast::Expr::Binary(e1, op, e2) = expr else {
+        unreachable!("binary_expr_shared expects Expr::Binary");
+    };
+    // A custom type's operator (PostgreSQL types such as date and timestamp)
+    // runs the whole comparison as a function call.
+    if let Some(result_reg) =
+        emit_custom_type_operator(program, referenced_tables, expr, resolver, lhs_resolver)?
+    {
+        match emit_mode {
+            BinaryEmitMode::Value => {
+                if result_reg != target_register {
+                    program.emit_insn(Insn::Copy {
+                        src_reg: result_reg,
+                        dst_reg: target_register,
+                        extra_amount: 0,
+                    });
+                }
+            }
+            BinaryEmitMode::Condition(metadata) => emit_cond_jump(program, metadata, result_reg),
+        }
+        return Ok(target_register);
+    }
+
     let lhs_arity = expr_vector_size(e1)?;
     let rhs_arity = expr_vector_size(e2)?;
     if lhs_arity != rhs_arity {
@@ -27,6 +53,7 @@ pub(super) fn binary_expr_shared(
             op,
             target_register,
             resolver,
+            lhs_resolver,
             emit_mode,
         )?;
         return Ok(target_register);
@@ -41,6 +68,7 @@ pub(super) fn binary_expr_shared(
         lhs_arity,
         target_register,
         resolver,
+        lhs_resolver,
         emit_mode,
     )
 }
@@ -60,6 +88,7 @@ fn emit_row_valued_binary_expr(
     lhs_arity: usize,
     target_register: usize,
     resolver: &Resolver,
+    lhs_resolver: &Resolver,
     emit_mode: BinaryEmitMode,
 ) -> Result<usize> {
     if !supports_row_value_binary_comparison(op) {
@@ -76,6 +105,7 @@ fn emit_row_valued_binary_expr(
         lhs_reg,
         rhs_reg,
         resolver,
+        lhs_resolver,
     )?;
 
     emit_binary_expr_row_valued(
@@ -120,7 +150,7 @@ fn contiguous_operands(program: &mut ProgramBuilder, lhs: usize, rhs: usize) -> 
 }
 
 #[expect(clippy::too_many_arguments)]
-pub(super) fn emit_binary_expr_scalar(
+fn emit_binary_expr_scalar(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     e1: &ast::Expr,
@@ -128,11 +158,12 @@ pub(super) fn emit_binary_expr_scalar(
     op: &ast::Operator,
     target_register: usize,
     resolver: &Resolver,
+    lhs_resolver: &Resolver,
     emit_mode: BinaryEmitMode,
 ) -> Result<usize> {
     // Equivalent expressions are reusable only when each occurrence is deterministic.
     if exprs_are_equivalent(e1, e2) && !expr_is_nondeterministic(e1, resolver)? {
-        let shared_reg = resolve_expr(program, referenced_tables, e1, resolver)?;
+        let shared_reg = resolve_expr(program, referenced_tables, e1, lhs_resolver)?;
 
         match emit_mode {
             BinaryEmitMode::Value => emit_binary_insn(
@@ -163,12 +194,12 @@ pub(super) fn emit_binary_expr_scalar(
     } else {
         let (e1_reg, e2_reg) = if op.is_comparison() {
             (
-                resolve_compared_value(program, referenced_tables, e1, e2, resolver)?,
+                resolve_compared_value(program, referenced_tables, e1, e2, lhs_resolver)?,
                 resolve_compared_value(program, referenced_tables, e2, e1, resolver)?,
             )
         } else {
             (
-                resolve_expr(program, referenced_tables, e1, resolver)?,
+                resolve_expr(program, referenced_tables, e1, lhs_resolver)?,
                 resolve_expr(program, referenced_tables, e2, resolver)?,
             )
         };
