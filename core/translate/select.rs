@@ -1550,6 +1550,9 @@ fn bind_result_columns(
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
                         (Some(name.into_string()), None, None)
                     }
+                    Some(ast::As::TableColumns { .. }) => {
+                        unreachable!("table alias on a result column")
+                    }
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.into_string()), written_name)
                     }

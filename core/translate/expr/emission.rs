@@ -156,6 +156,9 @@ pub fn process_returning_clause(
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
                         (Some(name.as_str().to_string()), None)
                     }
+                    Some(ast::As::TableColumns { .. }) => {
+                        unreachable!("table alias on a result column")
+                    }
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }

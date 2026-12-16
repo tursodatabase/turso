@@ -1457,6 +1457,8 @@ pub enum As {
     As(Name),
     /// no `AS`
     Elided(Name), // FIXME Ids
+    /// A FROM alias with an explicit column list.
+    TableColumns { name: Box<Name>, columns: Vec<Name> },
     /// Implicit column name from original SQL text (not serialized to SQL).
     /// Used to preserve the original expression text as the column name
     /// for unaliased expressions, matching SQLite behavior.
@@ -1477,6 +1479,7 @@ impl As {
             | As::Elided(name)
             | As::ImplicitColumnName(name)
             | As::ReplacedColumnName(name) => name,
+            As::TableColumns { name, .. } => name,
         }
     }
 

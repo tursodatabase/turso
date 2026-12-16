@@ -1545,6 +1545,13 @@ impl WriteSql for As {
                 name.write_sql(s, context)
             }
             Self::Elided(ref name) => name.write_sql(s, context),
+            Self::TableColumns { name, columns } => {
+                s.keyword("AS")?;
+                name.write_sql(s, context)?;
+                s.punct("(")?;
+                comma(columns, s, context)?;
+                s.punct(")")
+            }
             Self::ImplicitColumnName(_) | Self::ReplacedColumnName(_) => Ok(()),
         }
     }
