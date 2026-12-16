@@ -508,13 +508,17 @@ pub(crate) fn procs_with_source(source: &str) -> &'static [&'static Proc] {
 /// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
 /// any row of `pg_proc`, so that PostgreSQL has no function of that name.
 pub(crate) fn is_internal_name(name: &str) -> bool {
+    !procs_with_source(name).is_empty() && !has_pg_proc_name(name)
+}
+
+pub(crate) fn has_pg_proc_name(name: &str) -> bool {
     static NAMES: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| {
         turso_pg_catalog::PG_PROC
             .iter()
             .map(|row| row.proname)
             .collect()
     });
-    !procs_with_source(name).is_empty() && !NAMES.contains(name)
+    NAMES.contains(name)
 }
 
 /// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.

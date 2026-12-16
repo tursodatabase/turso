@@ -963,8 +963,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-# jsonb_insert() of tursopg is the function of SQLite, which takes a JSON
-# path.
 @compat-gap "function:jsonb_insert"
 test jsonb-insert {
     SELECT jsonb_insert('{"a":[1]}', '{a,0}', '0');
@@ -972,5 +970,5 @@ test jsonb-insert {
 expect {
     {"a": [0, 1]}
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}

@@ -397,3 +397,19 @@ fn postgres_parser_diagnostics_keep_their_sqlstate() {
         assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
     }
 }
+
+#[test]
+fn a_postgres_json_call_cannot_use_a_sqlite_function_of_the_same_name() {
+    let conn = connect();
+    for sql in [
+        "SELECT json_object(ARRAY['x','y'])",
+        "SELECT jsonb_object(NULL::text[])",
+        "SELECT jsonb_object(ARRAY['x'], ARRAY['y'])",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "0A000",
+            "{sql}"
+        );
+    }
+}

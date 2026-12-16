@@ -420,7 +420,14 @@ impl Dialect for PostgresDialect {
         if crate::pg_type::numeric_function_takes(&name.to_ascii_lowercase(), arg_count) {
             return turso_core::Func::resolve_function(name, arg_count);
         }
-        turso_core::dialect::resolve_builtin_function(name, arg_count)
+        // The translator uses internal JSON helpers such as json_type.
+        // A same-named PostgreSQL function, however, has its own signature
+        // and cannot be dispatched to SQLite's JSON implementation.
+        let function = turso_core::dialect::resolve_builtin_function(name, arg_count)?;
+        if matches!(function, Some(Func::Json(_))) && crate::procs::has_pg_proc_name(name) {
+            return Ok(None);
+        }
+        Ok(function)
     }
 
     fn resolve_sql_function(
