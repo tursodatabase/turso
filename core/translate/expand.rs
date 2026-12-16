@@ -1742,7 +1742,7 @@ fn parse_sequence_table(
                     array_dimensions: 0,
                 }),
             }),
-            Some(ast::As::As(ast::Name::exact(alias.to_string()))),
+            Some(ast::As::As(ast::Name::exact_str(alias))),
         )
     };
     let register = |register| ast::Expr::Register {
@@ -2395,7 +2395,7 @@ fn plan_join_constraint(
                         &right_col.name,
                     ) {
                         // SQLite keeps the right column's spelling in the generated USING list.
-                        distinct_names.push(ast::Name::exact(right_col.name.clone()));
+                        distinct_names.push(ast::Name::exact_str(&right_col.name));
                         found_match = true;
                         break;
                     }
