@@ -197,6 +197,9 @@ pub enum LimboError {
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]
     NotSupported(String),
+    #[cfg(feature = "live-queries")]
+    #[error("live query invalidated ({0}), start a new watch")]
+    LiveQueryInvalidated(&'static str),
     /// A call gives function `name` a clause that a function of its type
     /// does not take, such as ORDER BY to a function that is not an
     /// aggregate. The message is the one that SQLite gives.

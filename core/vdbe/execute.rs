@@ -3793,6 +3793,18 @@ pub fn op_blob_write(
         }
         Err(err) => return Err(err),
     }
+    #[cfg(feature = "live-queries")]
+    // Incremental blob I/O changes bytes in place, bypassing the row log.
+    // Defer invalidation so a rollback keeps the stream intact.
+    if !data.is_empty() && _connection.db.live.active() {
+        if let Some((_, CursorType::BTreeTable(table))) = _program.cursor_ref.get(*cursor) {
+            if _connection.db.live.watched(table.root_page) {
+                _connection
+                    .live
+                    .invalidate(table.root_page, "incremental blob write");
+            }
+        }
+    }
     state
         .registers
         .set_value(*dest, Value::Numeric(Numeric::Integer(1)));
@@ -14192,7 +14204,9 @@ fn op_clear_btree_inner(
     #[cfg(feature = "live-queries")]
     // A DELETE prepared before registration can still use the truncate optimization.
     if *db == MAIN_DB_ID && connection.db.live.watched(*root) {
-        connection.live.invalidate();
+        connection
+            .live
+            .invalidate(*root, "table cleared without row images");
     }
 
     let mv_store = connection.mv_store_for_db(*db);
@@ -19897,6 +19911,8 @@ fn op_journal_mode_inner(
                     guard.complete();
                 }
 
+                #[cfg(feature = "live-queries")]
+                connection.db.live.invalidate_all("journal mode changed");
                 let ret: &'static str = journal_mode::JournalMode::Mvcc.into();
                 state.registers.set_text(*dest, Text::new(ret))?;
                 state.pc += 1;

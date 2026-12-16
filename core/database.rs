@@ -2614,6 +2614,8 @@ impl Database {
             &mut *new_shared_wal.write(),
             WalFileShared::new_noop_state(),
         );
+        #[cfg(feature = "live-queries")]
+        self.live.invalidate_all("database restored");
         self.shared_wal
             .write()
             .replace_after_external_restore(restored);

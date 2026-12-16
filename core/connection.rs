@@ -2295,7 +2295,13 @@ impl Connection {
     /// If attempt to write frame at the position `frame_no` will create gap in the WAL - method will return error
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
-        self.pager.load().wal_insert_frame(frame_no, frame)
+        let info = self.pager.load().wal_insert_frame(frame_no, frame)?;
+        #[cfg(feature = "live-queries")]
+        // A commit frame can publish page changes with no SQL row images.
+        if info.db_size != 0 {
+            self.db.live.invalidate_all("imported WAL commit");
+        }
+        Ok(info)
     }
 
     /// Start WAL session by initiating read+write transaction for this connection
@@ -2367,6 +2373,12 @@ impl Connection {
                 None
             };
 
+            #[cfg(feature = "live-queries")]
+            if force_commit {
+                // A forced commit can include both SQL and raw frames.
+                self.live.discard();
+                self.db.live.invalidate_all("forced WAL commit");
+            }
             self.auto_commit.store(true, Ordering::SeqCst);
             self.set_tx_state(TransactionState::None);
 

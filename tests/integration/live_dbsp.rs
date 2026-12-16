@@ -559,3 +559,175 @@ fn failed_snapshot_releases_reader_and_registration() -> Result<()> {
     assert_eq!(live.take_initial().unwrap()[0].values[1].as_int(), Some(1));
     Ok(())
 }
+
+#[test]
+fn incremental_blob_writes_cannot_leave_a_silent_gap() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE files(id INTEGER PRIMARY KEY, data BLOB)")?;
+    w.execute("INSERT INTO files VALUES(1,zeroblob(4))")?;
+    let mut files = r.prepare("SELECT data FROM files")?.watch()?;
+    let mut tasks = r.prepare("SELECT id FROM t")?.watch()?;
+    w.execute("BEGIN")?;
+    let mut blob = w.blob_open("files", "data", 1, true)?;
+    blob.write(0, b"abcd")?;
+    blob.close()?;
+    assert!(files.try_next()?.is_none());
+    w.execute("ROLLBACK")?;
+    assert!(files.try_next()?.is_none());
+
+    let mut blob = w.blob_open("files", "data", 1, true)?;
+    blob.write(0, b"abcd")?;
+    blob.close()?;
+    assert_eq!(
+        r.prepare("SELECT hex(data) FROM files")?
+            .run_collect_rows()?[0][0]
+            .to_text(),
+        Some("61626364")
+    );
+    assert!(files.try_next().is_err());
+    w.execute("INSERT INTO t(id) VALUES(1)")?;
+    assert_eq!(tasks.try_next()?.unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn spilled_changes_only_invalidate_affected_tables() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE other(id INTEGER PRIMARY KEY, data BLOB)")?;
+    let mut other = r.prepare("SELECT id FROM other")?.watch()?;
+    let mut tasks = r.prepare("SELECT id FROM t")?.watch()?;
+    w.execute("BEGIN")?;
+    w.execute("INSERT INTO other VALUES(1,zeroblob(300000))")?;
+    w.execute("INSERT INTO t(id) VALUES(42)")?;
+    w.execute("COMMIT")?;
+    assert!(other.try_next().is_err());
+    assert_eq!(tasks.try_next()?.unwrap()[0].values[0].as_int(), Some(42));
+    assert_eq!(r.db.live_query_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn overflow_releases_capture_even_if_reader_is_idle() -> Result<()> {
+    let (w, r) = fixture()?;
+    let mut slow = r.prepare("SELECT id FROM t")?.watch()?;
+    for id in 1..=33 {
+        w.execute(format!("INSERT INTO t(id) VALUES({id})"))?;
+    }
+    assert_eq!(r.db.live_query_count(), 0);
+    assert!(slow.try_next().is_err());
+    let mut replacement = r.prepare("SELECT id FROM t")?.watch()?;
+    drop(slow);
+    assert_eq!(r.db.live_query_count(), 1);
+    w.execute("INSERT INTO t(id) VALUES(34)")?;
+    assert_eq!(
+        replacement.try_next()?.unwrap()[0].values[0].as_int(),
+        Some(34)
+    );
+    Ok(())
+}
+
+#[test]
+fn fail_conflict_keeps_only_rows_written_before_failure() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("INSERT INTO t(id) VALUES(2)")?;
+    let mut live = r.prepare("SELECT id FROM t")?.watch()?;
+    w.execute("BEGIN")?;
+    assert!(w
+        .execute("INSERT OR FAIL INTO t(id) VALUES(1),(2),(3)")
+        .is_err());
+    assert!(live.try_next()?.is_none());
+    w.execute("COMMIT")?;
+    let patch = live.try_next()?.unwrap();
+    assert_eq!(patch.len(), 1);
+    assert_eq!(patch[0].values[0].as_int(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn live_query_ends_if_database_switches_to_mvcc() -> Result<()> {
+    let (w, r) = fixture()?;
+    let mut live = r.prepare("SELECT id FROM t")?.watch()?;
+    drop(r);
+    w.execute("PRAGMA journal_mode=mvcc")?;
+    assert!(w.mvcc_enabled());
+    assert!(live.try_next().is_err());
+    assert!(w.prepare("SELECT id FROM t")?.watch().is_err());
+    Ok(())
+}
+
+#[cfg(feature = "fs")]
+#[test]
+fn vacuum_replaces_watched_root_pages() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vacuum.db");
+    let db = Database::open(
+        Arc::new(turso_core::PlatformIO::new()?),
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_vacuum(true)),
+    )?;
+    let w = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    w.execute("PRAGMA journal_mode=wal")?;
+    w.execute("CREATE TABLE discard(id INTEGER PRIMARY KEY)")?;
+    w.execute("CREATE TABLE keep(id INTEGER PRIMARY KEY)")?;
+    w.execute("DROP TABLE discard")?;
+    let mut live = w.prepare("SELECT id FROM keep")?.watch()?;
+    w.execute("VACUUM")?;
+    assert!(live.try_next().is_err());
+    Ok(())
+}
+
+#[test]
+fn same_name_temp_table_does_not_watch_main() -> Result<()> {
+    let (_w, r) = fixture()?;
+    r.execute("CREATE TEMP TABLE t(id INTEGER PRIMARY KEY)")?;
+    assert!(r.prepare("SELECT id FROM t")?.watch().is_err());
+    Ok(())
+}
+
+#[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+#[test]
+fn imported_wal_frames_require_a_fresh_snapshot() -> Result<()> {
+    let (source, _) = fixture()?;
+    let (target, r) = fixture()?;
+    let mut live = r.prepare("SELECT id FROM t")?.watch()?;
+    source.execute("INSERT INTO t(id) VALUES(7)")?;
+    let mut frame = [0u8; 24 + 4096];
+    target.wal_insert_begin()?;
+    for id in target.wal_state()?.max_frame + 1..=source.wal_state()?.max_frame {
+        source.wal_get_frame(id, &mut frame)?;
+        target.wal_insert_frame(id, &frame)?;
+    }
+    target.wal_insert_end(false)?;
+    assert_eq!(
+        r.prepare("SELECT id FROM t")?.run_collect_rows()?[0][0].as_int(),
+        Some(7)
+    );
+    assert!(matches!(
+        live.try_next(),
+        Err(turso_core::LimboError::LiveQueryInvalidated(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn rollback_to_savepoint_restores_all_table_queues() -> Result<()> {
+    let (w, r) = fixture()?;
+    w.execute("CREATE TABLE other(id INTEGER PRIMARY KEY, data BLOB)")?;
+    let mut a = r.prepare("SELECT id FROM t")?.watch()?;
+    let mut b = r.prepare("SELECT id FROM other")?.watch()?;
+    w.execute("BEGIN")?;
+    w.execute("INSERT INTO t(id) VALUES (1)")?;
+    w.execute("SAVEPOINT p")?;
+    w.execute("INSERT INTO other VALUES(2, zeroblob(300000))")?;
+    w.execute("INSERT INTO t(id) VALUES (3)")?;
+    w.execute("ROLLBACK TO p")?;
+    w.execute("INSERT INTO other(id) VALUES (4)")?;
+    w.execute("COMMIT")?;
+    for (watch, id) in [(&mut a, 1), (&mut b, 4)] {
+        let patch = watch.try_next()?.unwrap();
+        assert_eq!(patch.len(), 1);
+        assert_eq!(patch[0].values[0].as_int(), Some(id));
+        assert!(watch.try_next()?.is_none());
+    }
+    Ok(())
+}

@@ -175,7 +175,9 @@ pub(crate) fn step_view_delta_batch(
                 let schema = connection.schema.read();
                 #[cfg(feature = "live-queries")]
                 if connection.db.live.active() {
-                    connection.live.stage(&connection.transaction_changes);
+                    connection
+                        .live
+                        .stage(&connection.db.live, &connection.transaction_changes);
                 }
                 let views = schema.materialized_view_maintenance_order(
                     connection.transaction_changes.get_view_names()?,

@@ -44,7 +44,7 @@ pub struct LiveRow {
 pub struct LiveQuery {
     db: Arc<Database>,
     root: i64,
-    inbox: Arc<Mutex<Inbox>>,
+    inbox: Reader,
     wake: Receiver<()>,
     program: Statement,
     stateful: bool,
@@ -141,7 +141,7 @@ impl Statement {
                 notify,
                 transactions: VecDeque::new(),
                 bytes: 0,
-                stale: false,
+                invalid: None,
             }));
             let root = table.root_page;
             source.db.live.register(root, inbox.clone());
@@ -191,7 +191,7 @@ impl Statement {
 
 impl Drop for LiveQuery {
     fn drop(&mut self) {
-        self.db.live.remove(&self.inbox);
+        self.db.live.remove(self.root, &self.inbox);
     }
 }
 
@@ -223,8 +223,8 @@ impl LiveQuery {
         for _ in 0..MAX_COMMITS {
             let tx = {
                 let mut q = self.inbox.lock();
-                if q.stale {
-                    return Err(unsupported("delta gap or schema change, resubscribe"));
+                if let Some(reason) = q.invalid {
+                    return Err(LimboError::LiveQueryInvalidated(reason));
                 }
                 let Some(tx) = q.transactions.pop_front() else {
                     return Ok(None);
@@ -233,12 +233,12 @@ impl LiveQuery {
                 tx
             };
             let input = if tx.batches.len() == 1 {
-                tx.batches[0].clone()
+                tx.batches[0].rows.clone()
             } else {
                 Arc::new(
                     tx.batches
                         .iter()
-                        .flat_map(|b| b.iter())
+                        .flat_map(|b| b.rows.iter())
                         .filter(|event| event.table_id == TableChangeId::RootPage(self.root))
                         .cloned()
                         .collect(),
@@ -246,7 +246,8 @@ impl LiveQuery {
             };
             let mut changes = Changes::new();
             if let Err(e) = self.evaluate(input, &mut changes) {
-                self.inbox.lock().invalidate();
+                self.db.live.remove(self.root, &self.inbox);
+                self.inbox.lock().invalidate("evaluation failed");
                 return Err(e);
             }
             if !changes.is_empty() {
@@ -351,24 +352,26 @@ fn unsupported(reason: &str) -> LimboError {
 
 struct Inbox {
     notify: SyncSender<()>,
-    transactions: VecDeque<Arc<Committed>>,
+    transactions: VecDeque<Arc<TableChanges>>,
     bytes: usize,
-    stale: bool,
+    invalid: Option<&'static str>,
 }
 
 impl Inbox {
-    fn invalidate(&mut self) {
+    fn invalidate(&mut self, reason: &'static str) {
         self.transactions.clear();
         self.bytes = 0;
-        self.stale = true;
+        self.invalid = Some(reason);
         let _ = self.notify.try_send(());
     }
 }
 
+type Reader = Arc<Mutex<Inbox>>;
+
 #[derive(Default)]
 pub(crate) struct Registry {
     active: AtomicBool,
-    readers: Mutex<Vec<(i64, Arc<Mutex<Inbox>>)>>,
+    readers: Mutex<BTreeMap<i64, Vec<Reader>>>,
 }
 
 impl Registry {
@@ -377,33 +380,129 @@ impl Registry {
     }
 
     pub(crate) fn watched(&self, root: i64) -> bool {
-        self.active() && self.readers.lock().iter().any(|(page, _)| *page == root)
+        self.active() && self.readers.lock().contains_key(&root)
     }
 
-    fn register(&self, root: i64, inbox: Arc<Mutex<Inbox>>) {
+    fn register(&self, root: i64, inbox: Reader) {
         let mut readers = self.readers.lock();
-        readers.push((root, inbox));
+        readers.entry(root).or_default().push(inbox);
         self.active.store(true, Ordering::Release);
     }
 
-    fn remove(&self, inbox: &Arc<Mutex<Inbox>>) {
+    fn remove(&self, root: i64, inbox: &Reader) {
         let mut readers = self.readers.lock();
-        readers.retain(|(_, item)| !Arc::ptr_eq(item, inbox));
+        if let Some(group) = readers.get_mut(&root) {
+            group.retain(|item| !Arc::ptr_eq(item, inbox));
+            if group.is_empty() {
+                readers.remove(&root);
+                self.active.store(!readers.is_empty(), Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_all(&self, reason: &'static str) {
+        let mut readers = self.readers.lock();
+        for inbox in readers.values().flatten() {
+            inbox.lock().invalidate(reason);
+        }
+        readers.clear();
+        self.active.store(false, Ordering::Release);
+    }
+
+    // Only lock queues for tables present in this commit. Remove failed
+    // subscriptions immediately, even when their owners never poll again.
+    fn publish(&self, tables: BTreeMap<i64, TableChanges>) {
+        let mut readers = self.readers.lock();
+        for (root, changes) in tables {
+            let Some(group) = readers.get_mut(&root) else {
+                continue;
+            };
+            let tx = Arc::new(changes);
+            group.retain(|reader| {
+                let mut q = reader.lock();
+                if let Some((_, reason)) = tx.gap {
+                    q.invalidate(reason);
+                    return false;
+                }
+                if q.transactions.len() == MAX_COMMITS || q.bytes + tx.bytes > MAX_INPUT_BYTES {
+                    q.invalidate("reader queue overflow");
+                    return false;
+                }
+                q.bytes += tx.bytes;
+                q.transactions.push_back(tx.clone());
+                let _ = q.notify.try_send(());
+                true
+            });
+            if group.is_empty() {
+                readers.remove(&root);
+            }
+        }
         self.active.store(!readers.is_empty(), Ordering::Release);
     }
 }
 
-struct Committed {
-    batches: Vec<Batch>,
+struct InputBatch {
+    position: usize,
     bytes: usize,
+    rows: Batch,
+}
+
+#[derive(Default)]
+struct TableChanges {
+    batches: smallvec::SmallVec<[InputBatch; 1]>,
+    bytes: usize,
+    // Preserve earlier batches until commit because ROLLBACK TO can undo a gap.
+    gap: Option<(usize, &'static str)>,
 }
 
 #[derive(Default)]
 struct Staging {
-    // A missing batch is a gap. Keep the prefix because ROLLBACK TO may
-    // still undo the statement that caused it.
-    batches: Vec<Option<(Batch, usize)>>,
+    tables: BTreeMap<i64, TableChanges>,
+    position: usize,
     statement: usize,
+}
+
+impl Staging {
+    fn push(&mut self, root: i64, batch: std::result::Result<(&Batch, usize), &'static str>) {
+        let changes = self.tables.entry(root).or_default();
+        if changes.gap.is_some() {
+            return;
+        }
+        let position = self.position;
+        self.position += 1;
+        match batch {
+            Ok((rows, bytes))
+                if changes.batches.len() < MAX_BATCHES
+                    && changes.bytes + bytes <= MAX_INPUT_BYTES =>
+            {
+                changes.bytes += bytes;
+                changes.batches.push(InputBatch {
+                    position,
+                    bytes,
+                    rows: rows.clone(),
+                });
+            }
+            Ok(_) => changes.gap = Some((position, "transaction exceeds input limit")),
+            Err(reason) => changes.gap = Some((position, reason)),
+        }
+    }
+
+    fn rewind(&mut self, position: usize) {
+        self.tables.retain(|_, changes| {
+            if changes.gap.is_some_and(|(at, _)| at >= position) {
+                changes.gap = None;
+            }
+            while changes
+                .batches
+                .last()
+                .is_some_and(|batch| batch.position >= position)
+            {
+                changes.bytes -= changes.batches.pop().expect("checked last batch").bytes;
+            }
+            changes.gap.is_some() || !changes.batches.is_empty()
+        });
+        self.position = position;
+    }
 }
 
 #[derive(Default)]
@@ -413,47 +512,36 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    pub(crate) fn stage(&self, changes: &TransactionChanges) {
+    pub(crate) fn stage(&self, registry: &Registry, changes: &TransactionChanges) {
         let mut staging = self.staging.lock();
-        if staging.batches.last().is_some_and(Option::is_none) {
-            return;
-        }
-        let bytes: usize = staging
-            .batches
-            .iter()
-            .flatten()
-            .map(|(_, bytes)| bytes)
-            .sum();
-        let batch = changes.live_batch().filter(|(_, size)| {
-            staging.batches.len() < MAX_BATCHES && bytes + size <= MAX_INPUT_BYTES
+        changes.visit_live_inputs(|root, batch| {
+            if registry.watched(root) {
+                staging.push(root, batch);
+            }
         });
-        staging.batches.push(batch);
     }
 
-    pub(crate) fn invalidate(&self) {
-        let mut staging = self.staging.lock();
-        if !staging.batches.last().is_some_and(Option::is_none) {
-            staging.batches.push(None);
-        }
+    pub(crate) fn invalidate(&self, root: i64, reason: &'static str) {
+        self.staging.lock().push(root, Err(reason));
     }
 
     pub(crate) fn begin_write(&self) {
         let mut s = self.staging.lock();
-        s.statement = s.batches.len();
+        s.statement = s.position;
     }
 
     pub(crate) fn abort_write(&self) {
         let mut s = self.staging.lock();
         let pos = s.statement;
-        s.batches.truncate(pos);
+        s.rewind(pos);
     }
 
     pub(crate) fn position(&self) -> usize {
-        self.staging.lock().batches.len()
+        self.staging.lock().position
     }
 
     pub(crate) fn rewind(&self, pos: usize) {
-        self.staging.lock().batches.truncate(pos);
+        self.staging.lock().rewind(pos);
     }
 
     pub(crate) fn discard(&self) {
@@ -461,43 +549,14 @@ impl Pending {
     }
 
     pub(crate) fn publish(&self, registry: &Registry, ddl: bool) {
-        let pending = std::mem::take(&mut self.staging.lock().batches);
-        if !registry.active() || (pending.is_empty() && !ddl) {
+        let pending = std::mem::take(&mut *self.staging.lock());
+        if !registry.active() {
             return;
         }
-        let tx = if ddl || pending.iter().any(Option::is_none) {
-            None
-        } else {
-            let bytes = pending.iter().flatten().map(|(_, bytes)| bytes).sum();
-            let batches = pending
-                .into_iter()
-                .flatten()
-                .map(|(rows, _)| rows)
-                .collect();
-            Some(Arc::new(Committed { batches, bytes }))
-        };
-        for (root, inbox) in registry.readers.lock().iter() {
-            let mut q = inbox.lock();
-            let Some(tx) = &tx else {
-                q.invalidate();
-                continue;
-            };
-            if q.stale
-                || !tx.batches.iter().any(|batch| {
-                    batch
-                        .iter()
-                        .any(|e| e.table_id == TableChangeId::RootPage(*root))
-                })
-            {
-                continue;
-            }
-            if q.transactions.len() == MAX_COMMITS || q.bytes + tx.bytes > MAX_INPUT_BYTES {
-                q.invalidate();
-            } else {
-                q.bytes += tx.bytes;
-                q.transactions.push_back(tx.clone());
-                let _ = q.notify.try_send(());
-            }
+        if ddl {
+            registry.invalidate_all("schema changed");
+        } else if !pending.tables.is_empty() {
+            registry.publish(pending.tables);
         }
     }
 }
@@ -505,6 +564,6 @@ impl Pending {
 #[cfg(feature = "test_helper")]
 impl Database {
     pub fn live_query_count(&self) -> usize {
-        self.live.readers.lock().len()
+        self.live.readers.lock().values().map(Vec::len).sum()
     }
 }
