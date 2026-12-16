@@ -1001,20 +1001,6 @@ pub(crate) fn type_from_name(type_name: &str) -> (Type, bool) {
     (Type::Numeric, false)
 }
 
-/// Older Turso versions kept the quotes of `"INTEGER"`, `'INTEGER'` and
-/// `` `INTEGER` `` when deciding whether an INTEGER PRIMARY KEY column is a
-/// rowid alias, and only removed the brackets of `[INTEGER]`. Existing
-/// databases depend on that, because a column that is not a rowid alias is
-/// stored in the record and has an automatic index.
-///
-/// An array type such as `INTEGER[]` is never a rowid alias, even though its
-/// element type name is `INTEGER`.
-pub(crate) fn is_rowid_alias_type(written_type: &ast::Type) -> bool {
-    !written_type.is_array()
-        && (written_type.name.eq_ignore_ascii_case("INTEGER")
-            || written_type.name.eq_ignore_ascii_case("[INTEGER]"))
-}
-
 #[derive(Debug, Default, PartialEq)]
 pub struct OpenOptions<'a> {
     /// The authority component of the URI. may be 'localhost' or empty

@@ -3483,3 +3483,36 @@ expect {
     2|2|2
     3|3|3
 }
+
+test unique-on-the-primary-key-column-has-no-second-index {
+    CREATE TABLE w (id int PRIMARY KEY UNIQUE);
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w' ORDER BY 1;
+}
+expect {
+    w_pkey
+}
+
+test unique-table-constraint-on-the-primary-key-has-no-second-index {
+    CREATE TABLE w2 (id int, PRIMARY KEY (id), UNIQUE (id));
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w2' ORDER BY 1;
+}
+expect {
+    w2_pkey
+}
+
+test unique-on-another-column-keeps-its-index {
+    CREATE TABLE w3 (id int, name text, PRIMARY KEY (id), UNIQUE (name));
+    SELECT indexname FROM pg_indexes WHERE tablename = 'w3' ORDER BY 1;
+}
+expect {
+    w3_name_key
+    w3_pkey
+}
+
+test unique-name-passes-to-the-primary-key {
+    CREATE TABLE w (a int8 PRIMARY KEY CONSTRAINT uq UNIQUE);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'w'::regclass AND contype = 'p';
+}
+expect {
+    uq
+}

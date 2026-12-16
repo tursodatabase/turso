@@ -146,9 +146,7 @@ use crate::translate::expr::expr_type::{
     column_type, primitive_value_type, stored_value_type, BuiltinType, ExprType,
 };
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
-use crate::util::{
-    column_declared_type, is_rowid_alias_type, type_from_name, UnparsedFromSqlIndex,
-};
+use crate::util::{column_declared_type, type_from_name, UnparsedFromSqlIndex};
 use crate::Result;
 use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
 use bitflags::bitflags;
@@ -481,11 +479,7 @@ pub struct TypeDef {
     /// Whether the type may be named without its parameters (see
     /// `Type::params_optional`). False for a domain, a user type and a STRUCT
     /// or UNION.
-    pub params_optional: bool,
-    /// Whether a PRIMARY KEY of one column of the type is the rowid of its
-    /// table (see `Type::can_be_rowid_alias`). False for a domain, a user
-    /// type and a STRUCT or UNION.
-    pub can_be_rowid_alias: bool,
+    pub(crate) params_optional: bool,
     /// The type of the elements when values of the type are arrays.
     pub array_element: Option<String>,
     /// Original SQL for round-trip persistence. Stored verbatim from creation.
@@ -749,12 +743,6 @@ impl TypeDef {
                 ty.base()
             )));
         };
-        if ty.can_be_rowid_alias() && !(stored == BuiltinType::Integer && ty.encode().is_none()) {
-            return Err(crate::LimboError::InternalError(format!(
-                "built-in type {} can be a rowid alias, so it must have BASE integer and no ENCODE",
-                ty.name()
-            )));
-        }
         Ok(Self::from_type(ty, true, Some(stored), String::new()))
     }
 
@@ -805,7 +793,6 @@ impl TypeDef {
                     output: None,
                     subscript: None,
                     params_optional: false,
-                    can_be_rowid_alias: false,
                     array_element: None,
                     sql,
                     domain_checks: std::vec::Vec::new(),
@@ -849,7 +836,6 @@ impl TypeDef {
                     output: None,
                     subscript: None,
                     params_optional: false,
-                    can_be_rowid_alias: false,
                     array_element: None,
                     sql,
                     domain_checks: std::vec::Vec::new(),
@@ -887,7 +873,6 @@ impl TypeDef {
             output: ty.output(),
             subscript: ty.subscript(),
             params_optional: ty.params_optional(),
-            can_be_rowid_alias: ty.can_be_rowid_alias(),
             array_element: ty.array_element().map(str::to_string),
             sql,
             domain_checks: std::vec::Vec::new(),
@@ -932,7 +917,6 @@ impl TypeDef {
             output: None,
             subscript: None,
             params_optional: false,
-            can_be_rowid_alias: false,
             array_element: None,
             sql,
             domain_checks: constraints.to_vec(),
@@ -3900,12 +3884,11 @@ impl Schema {
 
             // In MVCC mode during recovery, not all automatic index schema rows might be visible yet
             // during incremental schema reparsing, so we may have extra entries
-            if !mvcc_enabled {
-                assert!(
-                    automatic_indexes.is_empty(),
-                    "all automatic indexes parsed from sqlite_schema should have been consumed, but {} remain",
+            if !mvcc_enabled && !automatic_indexes.is_empty() {
+                return Err(LimboError::Corrupt(format!(
+                    "{} automatic index(es) of sqlite_schema have no PRIMARY KEY or UNIQUE constraint to belong to",
                     automatic_indexes.len()
-                );
+                )));
             }
         }
 
@@ -6775,49 +6758,6 @@ impl BTreeTable {
         for col in &mut self.columns {
             col.resolve_custom_type(schema)?;
         }
-        self.make_primary_key_the_rowid_alias_if_its_type_allows(schema)
-    }
-
-    fn make_primary_key_the_rowid_alias_if_its_type_allows(
-        &mut self,
-        schema: &Schema,
-    ) -> Result<()> {
-        let [(key_name, key_order)] = self.primary_key_columns.as_slice() else {
-            return Ok(());
-        };
-        if !self.has_rowid
-            || (self.primary_key_placement == Some(ConstraintPlacement::Column)
-                && *key_order == SortOrder::Desc)
-        {
-            return Ok(());
-        }
-        let key_name = key_name.clone();
-        let Some(column) = self
-            .columns
-            .iter_mut()
-            .find(|col| crate::schema::ident::same(self.name.rules(), &col.name, &key_name))
-        else {
-            return Ok(());
-        };
-        if column.is_rowid_alias() || column.is_array() {
-            return Ok(());
-        }
-        let can_be_rowid_alias = schema
-            .get_type_def_unchecked(&column.ty_str)
-            .is_some_and(|type_def| type_def.can_be_rowid_alias);
-        if !can_be_rowid_alias {
-            return Ok(());
-        }
-        column.set_rowid_alias(true);
-        let key_set = self.unique_sets.iter().position(|set| {
-            set.is_primary_key
-                && set.columns.len() == 1
-                && crate::schema::ident::same(self.name.rules(), &set.columns[0].name, &key_name)
-        });
-        if let Some(key_set) = key_set {
-            self.rowid_alias_conflict_clause = self.unique_sets[key_set].conflict_clause;
-            self.unique_sets.remove(key_set);
-        }
         Ok(())
     }
 
@@ -6843,15 +6783,21 @@ impl BTreeTable {
     /// Builds the column that `ALTER COLUMN` puts at `column_index`. A table-level
     /// PRIMARY KEY stays in the stored CREATE TABLE, so a column it names stays part of
     /// the key, and the new type decides whether the column is a rowid alias.
-    pub fn column_for_alter(
+    pub(crate) fn column_for_alter(
         &self,
         column_index: usize,
         definition: &ColumnDefinition,
         schema: &Schema,
+        dialect: &(impl crate::dialect::Dialect + ?Sized),
     ) -> Result<Column> {
+        let can_be_rowid_alias = definition
+            .col_type
+            .as_ref()
+            .is_some_and(|ty| dialect.typing().can_be_rowid_alias(ty));
         let mut column = Column::from_definition(
             definition,
             FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, self.is_strict),
+            can_be_rowid_alias,
         )?;
         if self.is_strict {
             column.resolve_custom_type(schema)?;
@@ -6867,12 +6813,7 @@ impl BTreeTable {
             }
             column.set_primary_key(true);
             column.set_rowid_alias(
-                self.has_rowid
-                    && self.primary_key_columns.len() == 1
-                    && definition
-                        .col_type
-                        .as_ref()
-                        .is_some_and(is_rowid_alias_type),
+                self.has_rowid && self.primary_key_columns.len() == 1 && can_be_rowid_alias,
             );
         }
         Ok(column)
@@ -6944,6 +6885,7 @@ impl BTreeTable {
                     root_page,
                     supports_namespaces,
                     dialect.ident_rules(),
+                    dialect,
                 )
             }
             Some(Cmd::Stmt(Stmt::CreateVirtualTable(vtab))) => Err(LimboError::Corrupt(format!(
@@ -6965,6 +6907,7 @@ impl BTreeTable {
         root_page: i64,
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
+        dialect: &(impl crate::dialect::Dialect + ?Sized),
     ) -> Result<BTreeTable> {
         // CREATE TABLE refused a stored table whose foreign key columns do
         // not match, so checking them when parsed finds nothing new.
@@ -6975,6 +6918,7 @@ impl BTreeTable {
             supports_namespaces,
             rules,
             ForeignKeyColumnCountCheck::WhenParsed,
+            dialect,
         )
     }
 
@@ -8018,6 +7962,7 @@ pub fn create_table(
     supports_namespaces: bool,
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
+    dialect: &(impl crate::dialect::Dialect + ?Sized),
 ) -> Result<BTreeTable> {
     trace!("Creating table {}", tbl_name);
     let has_rowid;
@@ -8159,7 +8104,8 @@ pub fn create_table(
                 let mut typename_exactly_integer = false;
                 let ty = match col_type {
                     Some(written_type) => {
-                        typename_exactly_integer = is_rowid_alias_type(written_type);
+                        typename_exactly_integer =
+                            dialect.typing().can_be_rowid_alias(written_type);
                         type_from_name(&ty_str).0
                     }
                     None => Type::Null,
@@ -9144,7 +9090,11 @@ impl Column {
         }
     }
 
-    pub fn from_definition(value: &ColumnDefinition, flags: FromDefinitionFlags) -> Result<Self> {
+    pub fn from_definition(
+        value: &ColumnDefinition,
+        flags: FromDefinitionFlags,
+        can_be_rowid_alias: bool,
+    ) -> Result<Self> {
         let name = value.col_name.as_str();
 
         let mut default = None;
@@ -9205,11 +9155,9 @@ impl Column {
             .map(|t| column_declared_type(&t.name))
             .unwrap_or_default();
 
-        let (ty, typename_exactly_integer) = match value.col_type {
-            Some(ref written_type) => {
-                (type_from_name(&ty_str).0, is_rowid_alias_type(written_type))
-            }
-            None => (Type::Null, false),
+        let ty = match value.col_type {
+            Some(_) => type_from_name(&ty_str).0,
+            None => Type::Null,
         };
 
         let ty_params: std::vec::Vec<Box<crate::ast::Expr>> = match &value.col_type {
@@ -9230,7 +9178,7 @@ impl Column {
         coldef.flags.set(
             ColDefFlags::RowIdAlias,
             coldef.flags.contains(ColDefFlags::PrimaryKey)
-                && typename_exactly_integer
+                && can_be_rowid_alias
                 && primary_key_order != SortOrder::Desc,
         );
 

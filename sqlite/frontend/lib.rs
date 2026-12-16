@@ -556,6 +556,13 @@ impl DialectTyping for SqliteDialect {
         None
     }
 
+    /// Only the exact name INTEGER: existing databases depend on it.
+    fn can_be_rowid_alias(&self, ty: &ast::Type) -> bool {
+        !ty.is_array()
+            && (ty.name.eq_ignore_ascii_case("INTEGER")
+                || ty.name.eq_ignore_ascii_case("[INTEGER]"))
+    }
+
     fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
         unreachable!("SqliteDialect assigns no dialect types")
     }

@@ -544,6 +544,10 @@ impl DialectTyping for DialectThatCannotParse {
         None
     }
 
+    fn can_be_rowid_alias(&self, _ty: &crate::ast::Type) -> bool {
+        false
+    }
+
     fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
         unreachable!("DialectThatCannotParse assigns no dialect types")
     }

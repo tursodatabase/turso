@@ -58,6 +58,8 @@ use turso_pg_parser::translator::{PG_CLASS_OID, PG_NAMESPACE_OID};
 
 /// PostgreSQL uses OID zero when no object is referenced.
 const PG_INVALID_OID: i64 = 0;
+/// The PostgreSQL integer types that a rowid alias takes.
+const EXACT_INTEGER_TYPES: [u32; 3] = [20, 21, 23];
 pub(crate) const PG_DATABASE_OWNER_OID: i64 = 6171;
 /// The owner of the public schema, which PostgreSQL makes for every database.
 /// It is listed in pg_roles but is not a role of the engine.
@@ -199,6 +201,7 @@ impl Dialect for PostgresDialect {
                 root_page,
                 true,
                 self.ident_rules(),
+                self,
             )?;
             if !table.has_rowid {
                 return Err(sqlstate_error(
@@ -227,6 +230,7 @@ impl Dialect for PostgresDialect {
                     root_page,
                     true,
                     self.ident_rules(),
+                    self,
                 )?;
                 Ok(table)
             }
@@ -944,6 +948,13 @@ impl DialectTyping for PostgresDialect {
     // atttypmod). Columns that store them replace this.
     fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
         crate::typing_hook::declared_type(name)
+    }
+
+    fn can_be_rowid_alias(&self, ty: &turso_core::ast::Type) -> bool {
+        !ty.is_array()
+            && pg_type_oid(&ty.name)
+                .and_then(|oid| u32::try_from(oid).ok())
+                .is_some_and(|oid| EXACT_INTEGER_TYPES.contains(&oid))
     }
 
     fn common_type(
