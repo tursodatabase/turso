@@ -1002,6 +1002,59 @@ fn bind_operand(
     resolver: &Resolver<'_>,
     typing: &dyn crate::dialect::StatementTyping,
 ) -> Result<()> {
+    // A dialect can put bound arguments in a subquery when it lowers
+    // a call. Record their outer reads without resolving names again.
+    match node {
+        Expr::Column {
+            database: _database,
+            table,
+            column,
+            is_rowid_alias: _is_rowid_alias,
+        } if *column != usize::MAX => {
+            if let Some(outer) = binding
+                .tables
+                .as_deref_mut()
+                .and_then(|tables| tables.find_outer_query_ref_by_internal_id_mut(*table))
+            {
+                outer.mark_column_used(*column)?;
+            }
+        }
+        Expr::RowId {
+            database: _database,
+            table,
+        } => {
+            if let Some(tables) = binding.tables.as_deref_mut() {
+                tables.mark_rowid_referenced(*table);
+            }
+        }
+        Expr::SubqueryResult {
+            subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
+            query_type: _query_type,
+        } => {
+            if let Some(parent) = scope.parent.filter(|p| {
+                p.query.is_some_and(|q| {
+                    q.subqueries
+                        .borrow()
+                        .iter()
+                        .any(|s| s.internal_id == *subquery_id)
+                })
+            }) {
+                copy_subqueries_of_alias_value(
+                    node,
+                    parent,
+                    scope,
+                    1,
+                    binding.tables.as_deref_mut(),
+                    resolver,
+                    &mut binding.planning,
+                )?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     if let Expr::FunctionCall {
         name,
         args,

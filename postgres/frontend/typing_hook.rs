@@ -1163,6 +1163,10 @@ fn lower_function(expr: &mut ast::Expr, oid: u32) -> std::result::Result<(), Par
     else {
         unreachable!()
     };
+    if let Some(lookup) = turso_pg_parser::translator::description_lookup(oid, args) {
+        *expr = lookup;
+        return Ok(());
+    }
     let implementation = crate::procs::proc_with_oid(i64::from(oid))
         .filter(|r| r.name == name.as_str())
         .filter(|row| crate::procs::is_resolved(row.name));

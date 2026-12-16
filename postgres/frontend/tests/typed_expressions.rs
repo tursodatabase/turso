@@ -809,6 +809,49 @@ fn parameter_gaps_precede_storage_type_checks() {
 }
 
 #[test]
+fn a_type_name_in_call_syntax_requires_function_resolution() {
+    let conn = connect();
+    for (sql, state) in [
+        ("SELECT int4($1)", "42725"),
+        ("SELECT pg_catalog.int4($1)", "42725"),
+        ("SELECT int4(DISTINCT n) FROM t", "42809"),
+        ("SELECT text(n) OVER () FROM t", "42809"),
+        ("SELECT float8(n ORDER BY n) FROM t", "42809"),
+        ("SELECT float4(ARRAY[1::smallint])", "42883"),
+    ] {
+        assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, state, "{sql}");
+    }
+    let stmt = conn.prepare("SELECT $1::int4").unwrap();
+    assert_eq!(stmt.parameter_types(), &[23]);
+    let mut stmt = conn
+        .prepare("SELECT int4(abs(-1)), text(lower('A')) = 'a'")
+        .unwrap();
+    let row = stmt.run_collect_rows().unwrap().pop().unwrap();
+    assert_eq!(row[0].as_int(), Some(1));
+    assert_eq!(row[1].as_int(), Some(1));
+}
+
+#[test]
+fn resolve_description_arguments_before_reading_the_catalog() {
+    let conn = connect();
+    for sql in [
+        "SELECT col_description(pg_tablespace_databases(1), 1::float8)",
+        "SELECT col_description(1::oid, 1::float8)",
+    ] {
+        assert_eq!(
+            conn.prepare(sql).err().expect(sql).sqlstate,
+            "42883",
+            "{sql}"
+        );
+    }
+    let mut stmt = conn.prepare("SELECT obj_description(oid, 'pg_namespace') IS NOT NULL FROM pg_namespace WHERE nspname = 'public'").unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap()[0][0].as_int(), Some(1));
+    let sql = "SELECT obj_description((SELECT 2200::oid), 'pg_namespace') IS NOT NULL";
+    let mut stmt = conn.prepare(sql).unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap()[0][0].as_int(), Some(1));
+}
+
+#[test]
 fn a_compound_query_checks_parameters_in_its_limit() {
     let sql = "SELECT 1 UNION ALL SELECT 2 LIMIT CASE WHEN $1 IS NULL THEN 1 ELSE $1::int END";
     assert_eq!(connect().prepare(sql).err().expect(sql).sqlstate, "42P08");
@@ -1145,6 +1188,18 @@ fn a_refused_call_keeps_its_subqueries_for_analysis() {
     ] {
         assert_eq!(conn.prepare(sql).err().expect(sql).sqlstate, code, "{sql}");
     }
+}
+
+#[test]
+fn a_catalog_rewrite_keeps_the_planned_scalar_subquery() {
+    let conn = connect();
+    let sql =
+        "SELECT $1::int = 2200 AND obj_description((SELECT $1::oid), 'pg_namespace') IS NOT NULL";
+    let mut stmt = conn.prepare(sql).unwrap();
+    assert_eq!(stmt.parameter_types(), [23]);
+    stmt.bind_at(1.try_into().unwrap(), turso_core::Value::from_i64(2200))
+        .unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap()[0][0].as_int(), Some(1));
 }
 
 #[test]

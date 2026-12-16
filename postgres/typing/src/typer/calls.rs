@@ -138,7 +138,21 @@ impl Typer<'_> {
                     ));
                 }
                 if detail.code == FuncDetailCode::Coercion {
-                    return self.convert(args.remove(0), ty(detail.rettype), Coercion::Explicit);
+                    let input = args.remove(0);
+                    // The outer call has no function of its own. Preserve
+                    // the coercion even when convert would return the inner
+                    // call with its pg_proc OID unchanged.
+                    if input.oid() == detail.rettype {
+                        let modifier = input.ty.modifier.0;
+                        return Ok(self
+                            .node(
+                                Kind::Coerce(resolve::ArgCoercion::Relabel),
+                                detail.rettype,
+                                vec![input],
+                            )?
+                            .with_modifier(modifier));
+                    }
+                    return self.convert(input, ty(detail.rettype), Coercion::Explicit);
                 }
             }
             FuncDetailCode::WindowFunc => {

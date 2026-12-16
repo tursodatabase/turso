@@ -5782,66 +5782,52 @@ impl PostgreSQLTranslator {
             None
         };
 
-        if func_call.agg_filter.is_none() && func_call.over.is_none() {
-            if let Some(description) = description_lookup(&func_name, &args) {
-                let unsupported_use = if self.translating_index.get() {
-                    Some("in an index")
-                } else if self.translating_table_definition.get() {
-                    Some("in a table definition")
-                } else if has_aggregate_outside_subqueries(&func_call.args) {
-                    Some("of an aggregate or window function")
-                } else {
-                    None
-                };
-                if let Some(unsupported_use) = unsupported_use {
-                    return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                        format!("{func_name} {unsupported_use} is not supported"),
-                    ));
-                }
-                return Ok(description);
+        if matches!(func_name.as_str(), "obj_description" | "col_description") {
+            let unsupported_use = if self.translating_index.get() {
+                Some("in an index")
+            } else if self.translating_table_definition.get() {
+                Some("in a table definition")
+            } else if has_aggregate_outside_subqueries(&func_call.args) {
+                Some("of an aggregate or window function")
+            } else {
+                None
+            };
+            if let Some(unsupported_use) = unsupported_use {
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("{func_name} {unsupported_use} is not supported"),
+                ));
             }
         }
 
-        // FIXME(pg-catalog): This hand-codes the pg_proc functions named after a type (float8, float4, int4, int2, int8, bool, text) as casts. Function resolution in pg_proc, which finds the cast functions of pg_cast, replaces this.
-        // PG type-cast functions: float8(x) → CAST(x AS REAL), int4(x) → CAST(x AS int4), etc.
-        let cast_type = match func_name.to_uppercase().as_str() {
-            "FLOAT8" => Some("float8"),
-            "FLOAT4" => Some("float4"),
-            "INT2" => Some("smallint"),
-            "INT4" => Some("int4"),
-            "INT8" => Some("bigint"),
-            "BOOL" => Some("BOOLEAN"),
-            "TEXT" => Some("TEXT"),
-            _ => None,
-        };
-        if let Some(type_name) = cast_type {
-            if args.len() == 1 {
-                if distinctness.is_some()
-                    || filter_over.filter_clause.is_some()
-                    || filter_over.over_clause.is_some()
-                    || !func_call.agg_order.is_empty()
-                {
-                    // PostgreSQL refuses these clauses on a function that is
-                    // not an aggregate or window function.
-                    return Err(ParseError::sqlstate(
-                        SQLSTATE_WRONG_OBJECT_TYPE,
-                        format!(
-                            "DISTINCT, ORDER BY, FILTER or OVER on {func_name}() is not supported"
-                        ),
-                    ));
-                }
-                let mut operand = args.into_iter().next().unwrap();
-                if func_name.eq_ignore_ascii_case("int8") {
+        // Stored expressions have no statement typing pass.
+        if (self.translating_table_definition.get() || self.translating_index.get())
+            && args.len() == 1
+            && turso_pg_catalog::PG_TYPE
+                .iter()
+                .any(|ty| ty.typname == func_name)
+        {
+            if distinctness.is_some()
+                || filter_over.filter_clause.is_some()
+                || filter_over.over_clause.is_some()
+                || !func_call.agg_order.is_empty()
+            {
+                return Err(ParseError::not_supported(format!(
+                    "aggregate clauses on {func_name}()"
+                )));
+            }
+            if let Some(mapped) = map_pg_type(&func_name, &[]) {
+                let mut operand = args.pop().unwrap();
+                if func_name == "int8" {
                     operand = Box::new(int8_cast_operand(&func_call.args[0], *operand));
                 }
                 return Ok(ast::Expr::Cast {
                     binding: None,
                     expr: operand,
                     type_name: Some(ast::Type {
-                        name: type_name.to_string(),
+                        name: mapped.type_name,
                         size: None,
-                        array_dimensions: 0,
+                        array_dimensions: mapped.array_dimensions,
                     }),
                 });
             }
@@ -11256,18 +11242,18 @@ pub fn lower_row_null_test(expr: &mut ast::Expr) {
 
 /// The subquery that reads the comment for a call of `obj_description` or
 /// `col_description`. None for another function or number of arguments.
-fn description_lookup(func_name: &str, args: &[Box<ast::Expr>]) -> Option<ast::Expr> {
-    let conditions = match (func_name, args) {
-        ("obj_description", [object]) => vec![
+pub fn description_lookup(oid: u32, args: &[Box<ast::Expr>]) -> Option<ast::Expr> {
+    let conditions = match (oid, args) {
+        (1348, [object]) => vec![
             ("objoid", (**object).clone()),
             ("objsubid", integer_literal(0)),
         ],
-        ("obj_description", [object, catalog]) => vec![
+        (1215, [object, catalog]) => vec![
             ("objoid", (**object).clone()),
             ("classoid", catalog_oid(catalog)),
             ("objsubid", integer_literal(0)),
         ],
-        ("col_description", [table, column_number]) => vec![
+        (1216, [table, column_number]) => vec![
             ("objoid", (**table).clone()),
             ("classoid", integer_literal(PG_CLASS_OID)),
             ("objsubid", (**column_number).clone()),
@@ -17552,10 +17538,10 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_cast_function_clauses() {
-        assert_not_supported("SELECT int4(DISTINCT a) FROM t", "int4()");
-        assert_not_supported("SELECT text(a) OVER () FROM t", "text()");
-        assert_not_supported("SELECT float8(a ORDER BY b) FROM t", "float8()");
+    fn preserve_clauses_for_function_resolution() {
+        assert_translates("SELECT int4(DISTINCT a) FROM t");
+        assert_translates("SELECT text(a) OVER () FROM t");
+        assert_translates("SELECT float8(a ORDER BY b) FROM t");
         assert_translates("SELECT int4(a) FROM t");
     }
 
