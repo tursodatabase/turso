@@ -2297,11 +2297,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         tx.value().state.store(TransactionState::Committed(end_ts));
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
-        if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
+        let notification = if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
             mvcc_store.unlock_commit_lock_if_held(tx.value());
             mvcc_store.publish_committed_tx(tx.value(), end_ts);
-        }
+            tx.value().subscription_notification.lock().take()
+        } else {
+            None
+        };
         crate::without_allocation_faults!(mvcc_store.remove_tx(owner_tx));
+        if let Some(notification) = notification {
+            notification.publish();
+        }
         Ok(())
     }
 
@@ -3092,6 +3098,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let log_record = log_record
             .take()
             .expect("MarkDirtyKeys owns the log record until it hands it on");
+        if self.db_id == crate::MAIN_DB_ID {
+            let wrote = !log_record.is_empty()
+                || !tx.value().write_set.lock().is_empty()
+                || tx.value().header_dirty.load(Ordering::Acquire);
+            let notice = self.connection.pending_changes.take_for_mvcc_commit(
+                self.tx_id,
+                wrote,
+                &self.connection.db.subscriptions,
+            );
+            *tx.value().subscription_notification.lock() = notice;
+        }
         if log_record.is_empty() {
             // Nothing to log. We still need to release the commit lock here
             // if this is an exclusive tx, mirroring the pre-chunk path
@@ -3101,13 +3118,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             }
             self.state = CommitState::CommitEnd { end_ts };
         } else {
-            if self.db_id == crate::MAIN_DB_ID {
-                let notice = self
-                    .connection
-                    .pending_changes
-                    .for_mvcc_commit(self.tx_id, &self.connection.db.subscriptions);
-                *tx.value().subscription_notification.lock() = Some(notice);
-            }
             self.state = CommitState::BeginCommitLogicalLog { end_ts, log_record };
         }
         Ok(TransitionResult::Continue)
@@ -7062,11 +7072,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "committed writer must be visible in finalized_tx_states before leaving txs",
                 { "tx_id": tx_id }
             );
-            let notification = if matches!(tx.state.load(), TransactionState::Committed(_)) {
-                tx.subscription_notification.lock().take()
-            } else {
-                None
-            };
             self.txs.remove(&tx_id);
             // The epoch collector of `txs` frees the removed transaction later,
             // often many transactions later. The write set holds a reference to
@@ -7076,9 +7081,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             drop(tx.write_set.lock().take());
             if held_checkpoint_read {
                 self.blocking_checkpoint_lock.unlock();
-            }
-            if let Some(notification) = notification {
-                notification.publish();
             }
             return;
         }
@@ -7200,10 +7202,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// `remove_tx` directly. Other call sites that don't have a connection
     /// context (e.g. tests poking internal state) keep using `remove_tx`.
     pub fn finish_committed_tx(&self, tx_id: TxID, conn: &Connection, db_id: usize) {
+        let mut notification = if db_id == crate::MAIN_DB_ID {
+            self.txs
+                .get(&tx_id)
+                .and_then(|tx| tx.value().subscription_notification.lock().take())
+        } else {
+            None
+        };
+        if notification.is_none() && db_id == crate::MAIN_DB_ID {
+            notification =
+                conn.pending_changes
+                    .take_for_mvcc_commit(tx_id, false, &conn.db.subscriptions);
+        }
         conn.set_mv_tx_for_db(db_id, None);
         self.remove_tx(tx_id);
-        if db_id == crate::MAIN_DB_ID {
-            conn.pending_changes.finish(Some(tx_id), None);
+        if let Some(notification) = notification {
+            notification.publish();
         }
     }
 
@@ -7392,7 +7406,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let tx = tx_unlocked.value();
         if let Some(connection) = connection {
             if db == crate::MAIN_DB_ID {
-                connection.pending_changes.finish(Some(tx_id), None);
+                connection
+                    .pending_changes
+                    .discard(crate::subscription::TransactionId::Mvcc(tx_id));
             }
             connection.set_mv_tx_for_db(db, None);
         }
@@ -7560,7 +7576,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             Some(TransactionState::Active | TransactionState::Preparing(_)) => {
                 if self.commit_coordinator.abandon_if_issued(tx_id) {
                     if db_id == crate::MAIN_DB_ID {
-                        connection.pending_changes.finish(Some(tx_id), None);
+                        connection
+                            .pending_changes
+                            .discard(crate::subscription::TransactionId::Mvcc(tx_id));
                     }
                     if connection.get_mv_tx_id_for_db(db_id) == Some(tx_id) {
                         connection.set_mv_tx_for_db(db_id, None);

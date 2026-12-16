@@ -1891,8 +1891,9 @@ impl Statement {
                 previous == 1,
                 "resetting a writer with {previous} active writer(s)"
             );
-            // Storage rollback already discarded any changes it reverted.
-            self.connection.pending_changes.end_statement(false);
+            // Reset aborts an unfinished statement. Storage rolled back or never
+            // kept its changes, so discard its capture instead of merging it.
+            self.connection.pending_changes.end_statement(true);
             self.state.is_active_write = false;
         }
         if self.counted_as_active_root && !preserve_active_root_count {

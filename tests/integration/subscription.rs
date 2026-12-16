@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::TempDatabase;
-use turso_core::{ChangeBatch, ChangeFilter, ChangedKeys, Value};
+use turso_core::{ChangeBatch, ChangeFilter, ChangedKeys, TableId, Value};
 
 fn batch(table: &str, keys: impl IntoIterator<Item = Vec<Value>>) -> ChangeBatch {
     ChangeBatch::Tables(BTreeMap::from([(
-        table.into(),
+        TableId::from(table),
         ChangedKeys::Keys(keys.into_iter().collect()),
     )]))
 }
@@ -24,14 +24,19 @@ fn composite_key_changes(db: TempDatabase) {
         .prepare("INSERT INTO members VALUES ('sam','reader',7)")
         .unwrap();
     let reader = db.connect_limbo();
-    let sub = reader.db.subscribe_changes(ChangeFilter::Table {
-        table: "MEMBERS".into(),
-    });
-    let watch = |name| {
-        db.db.subscribe_changes(ChangeFilter::Row {
-            table: "members".into(),
-            primary_key: membership(name),
+    let sub = reader
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: "MEMBERS".into(),
         })
+        .unwrap();
+    let watch = |name| {
+        db.db
+            .subscribe_changes(ChangeFilter::Row {
+                table: "members".into(),
+                primary_key: membership(name),
+            })
+            .unwrap()
     };
     let old = watch("sam");
     let new = watch("lee");
@@ -68,7 +73,8 @@ fn untracked_main_write_refreshes_only_after_commit(db: TempDatabase) {
         .unwrap();
     let sub = reader
         .db
-        .subscribe_changes(ChangeFilter::Table { table: "t".into() });
+        .subscribe_changes(ChangeFilter::Table { table: "t".into() })
+        .unwrap();
 
     writer.execute("BEGIN IMMEDIATE; COMMIT").unwrap();
     writer
@@ -103,7 +109,7 @@ fn untracked_main_write_in_wal_session(db: TempDatabase) {
     writer
         .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
         .unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     for force_commit in [false, true] {
         writer.wal_insert_begin().unwrap();
         writer.execute("PRAGMA user_version = 1").unwrap();
@@ -119,7 +125,7 @@ fn publish_only_kept_rows(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
         .unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute("BEGIN").unwrap();
     conn.execute("INSERT INTO t VALUES(1)").unwrap();
     conn.execute("SAVEPOINT s").unwrap();
@@ -157,18 +163,19 @@ fn mid_transaction_registration_and_trigger(db: TempDatabase) {
     .unwrap();
     conn.execute("BEGIN").unwrap();
     conn.execute("INSERT INTO t VALUES('first')").unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute("COMMIT").unwrap();
     assert_eq!(sub.try_recv(), Some(ChangeBatch::Refresh));
     conn.execute("INSERT INTO t VALUES('second')").unwrap();
     let Some(ChangeBatch::Tables(tables)) = sub.try_recv() else {
         panic!("missed trigger")
     };
+    let audit = &tables[&TableId::from("audit")];
     assert_eq!(
-        tables["audit"],
+        *audit,
         ChangedKeys::Keys(BTreeSet::from([vec![Value::from_i64(2)]]))
     );
-    assert_eq!(tables["t"], tables["audit"]);
+    assert_eq!(&tables[&TableId::from("t")], audit);
 }
 
 #[turso_macros::test]
@@ -176,7 +183,7 @@ fn conservative_invalidations(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(a,b,PRIMARY KEY(a,b))")
         .unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute("INSERT INTO t VALUES (NULL,1)").unwrap();
     let all = || {
         Some(ChangeBatch::Tables(BTreeMap::from([(
@@ -196,7 +203,7 @@ fn bounded_changes_and_slow_receiver(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
         .unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute("BEGIN").unwrap();
     for id in 1..=256 {
         conn.execute(format!("INSERT INTO t VALUES({id})")).unwrap();
@@ -219,11 +226,14 @@ fn bounded_changes_and_slow_receiver(db: TempDatabase) {
 fn without_rowid_composite(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE m(user BLOB NOT NULL, role BLOB, org BLOB NOT NULL, PRIMARY KEY(org,user)) WITHOUT ROWID").unwrap();
-    let all = db.db.subscribe_changes(ChangeFilter::All);
-    let sub = db.db.subscribe_changes(ChangeFilter::Row {
-        table: "m".into(),
-        primary_key: membership("sam"),
-    });
+    let all = db.db.subscribe_changes(ChangeFilter::All).unwrap();
+    let sub = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "m".into(),
+            primary_key: membership("sam"),
+        })
+        .unwrap();
     conn.execute("INSERT INTO m VALUES('sam','reader',7)")
         .unwrap();
     assert_eq!(all.try_recv(), Some(batch("m", [membership("sam")])));
@@ -243,21 +253,21 @@ fn replace_and_cascade(db: TempDatabase) {
     conn.execute("INSERT INTO parent VALUES (1,'label')")
         .unwrap();
     conn.execute("INSERT INTO child VALUES (9,1)").unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute("INSERT OR REPLACE INTO parent VALUES(2,'label')")
         .unwrap();
     let Some(ChangeBatch::Tables(tables)) = sub.try_recv() else {
         panic!("missing replace")
     };
     assert_eq!(
-        tables["parent"],
+        tables[&TableId::from("parent")],
         ChangedKeys::Keys(BTreeSet::from([
             vec![Value::from_i64(1)],
             vec![Value::from_i64(2)]
         ]))
     );
     assert_eq!(
-        tables["child"],
+        tables[&TableId::from("child")],
         ChangedKeys::Keys(BTreeSet::from([vec![Value::from_i64(9)]]))
     );
     assert_eq!(sub.try_recv(), None);
@@ -269,7 +279,7 @@ fn upsert_changes_key(db: TempDatabase) {
     conn.execute("CREATE TABLE m(user TEXT, org INT, handle INT UNIQUE, PRIMARY KEY(org,user))")
         .unwrap();
     conn.execute("INSERT INTO m VALUES ('sam',7,99)").unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute(
         "INSERT INTO m VALUES('lee',7,99) ON CONFLICT(handle) DO UPDATE SET user=excluded.user",
     )
@@ -287,7 +297,8 @@ fn blob_and_temp_tables(db: TempDatabase) {
     conn.execute("INSERT INTO t VALUES(zeroblob(8))").unwrap();
     let sub = db
         .db
-        .subscribe_changes(ChangeFilter::Table { table: "t".into() });
+        .subscribe_changes(ChangeFilter::Table { table: "t".into() })
+        .unwrap();
     let mut blob = conn.blob_open("t", "data", 1, true).unwrap();
     blob.write(0, &[1, 2]).unwrap();
     assert_eq!(sub.try_recv(), None);
@@ -309,30 +320,54 @@ fn blob_and_temp_tables(db: TempDatabase) {
 fn uncertain_key_wakes_row_watcher(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE m(user TEXT NOT NULL, role TEXT, org INT NOT NULL, PRIMARY KEY(org,user)) WITHOUT ROWID").unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::Row {
-        table: "m".into(),
-        primary_key: membership("sam"),
-    });
+    let sub = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "m".into(),
+            primary_key: membership("sam"),
+        })
+        .unwrap();
     conn.execute("INSERT INTO m VALUES('sam','reader',7)")
         .unwrap();
-    // Depending on the storage affinity, the engine may need a table-wide
-    // refresh. Either representation must wake the subscriber for (7, "sam").
-    let notification = sub.try_recv();
-    assert!(
-        notification == Some(batch("m", [membership("sam")]))
-            || notification
-                == Some(ChangeBatch::Tables(BTreeMap::from([(
-                    "m".into(),
-                    ChangedKeys::All
-                )])))
+    // The stored record cannot prove the key exactly, so the table-wide
+    // invalidation is deterministic and wakes the row filter.
+    assert_eq!(
+        sub.try_recv(),
+        Some(ChangeBatch::Tables(BTreeMap::from([(
+            "m".into(),
+            ChangedKeys::All
+        )])))
     );
+    assert_eq!(sub.try_recv(), None);
+}
+
+#[test]
+fn mvcc_concurrent_writers_publish_their_own_keys() {
+    let db = TempDatabase::builder().with_mvcc(true).build();
+    let conn_a = db.connect_limbo();
+    let conn_b = db.connect_limbo();
+    conn_a
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
+    conn_a.execute("BEGIN CONCURRENT").unwrap();
+    conn_b.execute("BEGIN CONCURRENT").unwrap();
+    conn_a.execute("INSERT INTO t VALUES(1)").unwrap();
+    conn_b.execute("INSERT INTO t VALUES(2)").unwrap();
+    assert_eq!(sub.try_recv(), None);
+    conn_a.execute("COMMIT").unwrap();
+    assert_eq!(sub.try_recv(), Some(batch("t", [vec![Value::from_i64(1)]])));
+    assert_eq!(sub.try_recv(), None);
+    conn_b.execute("COMMIT").unwrap();
+    assert_eq!(sub.try_recv(), Some(batch("t", [vec![Value::from_i64(2)]])));
+    assert_eq!(sub.try_recv(), None);
 }
 
 #[turso_macros::test(mvcc)]
 fn returning_waits_for_commit(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(x)").unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     let mut stmt = conn
         .prepare("INSERT INTO t VALUES (1) RETURNING rowid")
         .unwrap();
@@ -350,7 +385,7 @@ fn strict_update_keeps_changes_before_error(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(x INTEGER) STRICT").unwrap();
     conn.execute("INSERT INTO t VALUES(1),(2)").unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute("BEGIN").unwrap();
     conn.execute("UPDATE t SET x=CASE x WHEN 1 THEN 3 ELSE 'invalid' END")
         .unwrap_err();
@@ -374,7 +409,7 @@ fn wal_session_sql_changes(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
         .unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.wal_insert_begin().unwrap();
     conn.execute("INSERT INTO t VALUES(1)").unwrap();
     conn.wal_insert_end(true).unwrap();
@@ -402,9 +437,9 @@ fn bulk_delete_of_internal_table_is_silent(db: TempDatabase) {
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT)")
         .unwrap();
     conn.execute("INSERT INTO t DEFAULT VALUES").unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute("BEGIN; DELETE FROM sqlite_sequence").unwrap();
-    let late = db.db.subscribe_changes(ChangeFilter::All);
+    let late = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     conn.execute("COMMIT").unwrap();
     assert_eq!(sub.try_recv(), None);
     assert_eq!(late.try_recv(), None);
@@ -419,10 +454,13 @@ fn in_place_vacuum_invalidates_hidden_rowids(db: TempDatabase) {
         .unwrap();
     conn.execute("DELETE FROM t WHERE payload=1").unwrap();
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::Row {
-        table: "t".into(),
-        primary_key: vec![Value::from_i64(2)],
-    });
+    let sub = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(2)],
+        })
+        .unwrap();
     conn.execute("BEGIN").unwrap();
     conn.execute("VACUUM").unwrap_err();
     conn.execute("ROLLBACK").unwrap();
@@ -441,16 +479,20 @@ fn unrelated_tables_do_not_overflow_a_filter(db: TempDatabase) {
         conn.execute(format!("CREATE TABLE t{i}(id INTEGER PRIMARY KEY)"))
             .unwrap();
     }
-    let existing = db.db.subscribe_changes(ChangeFilter::Table {
-        table: "watched".into(),
-    });
+    let existing = db
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: "watched".into(),
+        })
+        .unwrap();
     conn.execute("BEGIN").unwrap();
     for i in 0..40 {
         conn.execute(format!("INSERT INTO t{i} VALUES(1)")).unwrap();
     }
     let late = db
         .db
-        .subscribe_changes(ChangeFilter::Table { table: "t0".into() });
+        .subscribe_changes(ChangeFilter::Table { table: "t0".into() })
+        .unwrap();
     conn.execute("COMMIT").unwrap();
     assert_eq!(existing.try_recv(), None);
     assert_eq!(late.try_recv(), Some(ChangeBatch::Refresh));
@@ -475,7 +517,7 @@ fn async_receive_wakes_on_commit_and_close() {
     writer
         .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
         .unwrap();
-    let mut sub = db.db.subscribe_changes(ChangeFilter::All);
+    let mut sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     let flag = Arc::new(Flag::default());
     let waker = Waker::from(flag.clone());
     let mut cx = Context::from_waker(&waker);
@@ -529,7 +571,8 @@ fn mixed_wal_commit_refreshes_the_imported_table() {
 
     let sub = reader
         .db
-        .subscribe_changes(ChangeFilter::Table { table: "a".into() });
+        .subscribe_changes(ChangeFilter::Table { table: "a".into() })
+        .unwrap();
     writer.wal_insert_begin().unwrap();
     let next_frame = writer.wal_state().unwrap().max_frame + 1;
     writer.wal_insert_frame(next_frame, &frame).unwrap();
@@ -556,9 +599,7 @@ fn local_wal_import_refreshes_at_each_new_commit_frame() {
     src.execute("INSERT INTO imported VALUES(1)").unwrap();
     let target = TempDatabase::new_empty();
     let dst = target.connect_limbo();
-    let sub = target.db.subscribe_changes(ChangeFilter::Table {
-        table: "imported".into(),
-    });
+    let sub = target.db.subscribe_changes(ChangeFilter::All).unwrap();
     let mut frame = [0; 24 + 4096];
     dst.wal_insert_begin().unwrap();
     for n in 1..=src.wal_state().unwrap().max_frame {
@@ -601,7 +642,7 @@ fn mvcc_busy_schema_writer_can_retry_with_a_subscription() {
     holder
         .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
         .unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     holder.execute("BEGIN CONCURRENT").unwrap();
     holder
         .execute("ALTER TABLE t ADD COLUMN held INTEGER")
@@ -621,12 +662,196 @@ fn mvcc_busy_schema_writer_can_retry_with_a_subscription() {
     assert_eq!(sub.try_recv(), Some(batch("t", [vec![Value::from_i64(7)]])));
 }
 
+#[test]
+fn sequence_inner_tx_does_not_leak_rolled_back_statement_changes() {
+    let db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    conn.execute("CREATE SEQUENCE s").unwrap();
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("INSERT INTO t(id, v) SELECT nextval('s'), column1 FROM (VALUES(1),(NULL))")
+        .unwrap_err();
+    assert_eq!(sub.try_recv(), None, "statement rollback must not publish");
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        None,
+        "the outer commit must not publish the rolled-back row"
+    );
+    let rows = conn
+        .prepare("SELECT id FROM t")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert!(rows.is_empty());
+}
+
+#[test]
+fn nextval_statement_waits_for_the_outer_commit() {
+    let db = TempDatabase::builder().with_mvcc(true).build();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE SEQUENCE s").unwrap();
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES(nextval('s')) RETURNING id")
+        .unwrap();
+    assert!(insert
+        .run_one_step_blocking(|| Ok(()), || Ok(()))
+        .unwrap()
+        .is_some());
+    assert_eq!(sub.try_recv(), None, "the inner tx must stay silent");
+    insert.run_ignore_rows().unwrap();
+    assert_eq!(sub.try_recv(), None, "the statement must not publish");
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(sub.try_recv(), Some(batch("t", [vec![Value::from_i64(1)]])));
+}
+
+#[turso_macros::test(mvcc)]
+fn empty_log_commit_publishes_recorded_keys(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES(1)").unwrap();
+    conn.execute("DELETE FROM t WHERE id=1").unwrap();
+    assert_eq!(sub.try_recv(), None);
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(sub.try_recv(), Some(batch("t", [vec![Value::from_i64(1)]])));
+    assert_eq!(sub.try_recv(), None);
+}
+
+#[turso_macros::test]
+fn subscription_filters_validate_tables_and_keys(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE texts(k TEXT PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn.execute("CREATE TABLE ci(k TEXT PRIMARY KEY COLLATE NOCASE, v INTEGER)")
+        .unwrap();
+    conn.execute("CREATE TABLE nopk(v INTEGER)").unwrap();
+    conn.execute("CREATE TABLE pair(a INTEGER, b INTEGER, PRIMARY KEY(a,b))")
+        .unwrap();
+
+    assert!(db
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: "missing".into()
+        })
+        .is_err());
+    assert!(db
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: TableId::new(Some("missing"), "texts")
+        })
+        .is_err());
+    assert!(db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "texts".into(),
+            primary_key: vec![Value::from_i64(1), Value::from_i64(2)],
+        })
+        .is_err());
+    assert!(db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "pair".into(),
+            primary_key: vec![Value::from_i64(1)],
+        })
+        .is_err());
+    assert!(db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "ci".into(),
+            primary_key: vec![Value::build_text("x")],
+        })
+        .is_err());
+    assert!(db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "nopk".into(),
+            primary_key: vec![Value::build_text("x")],
+        })
+        .is_err());
+
+    let main = db
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: "main.texts".into(),
+        })
+        .unwrap();
+    let text_row = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "texts".into(),
+            primary_key: vec![Value::from_i64(5)],
+        })
+        .unwrap();
+    let rowid = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "nopk".into(),
+            primary_key: vec![Value::from_i64(1)],
+        })
+        .unwrap();
+    conn.execute("INSERT INTO texts VALUES(5, 0)").unwrap();
+    assert_eq!(
+        main.try_recv(),
+        Some(batch("texts", [vec![Value::build_text("5")]]))
+    );
+    assert_eq!(
+        text_row.try_recv(),
+        Some(batch("texts", [vec![Value::build_text("5")]]))
+    );
+    conn.execute("INSERT INTO nopk VALUES(9)").unwrap();
+    assert_eq!(
+        rowid.try_recv(),
+        Some(batch("nopk", [vec![Value::from_i64(1)]]))
+    );
+}
+
+#[turso_macros::test]
+fn text_affinity_row_filter_matches_numeric_lookup(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(k TEXT PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES(5, 0)").unwrap();
+    let sub = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::from_i64(5)],
+        })
+        .unwrap();
+    conn.execute("UPDATE t SET v=1 WHERE k='5'").unwrap();
+    assert_eq!(
+        sub.try_recv(),
+        Some(batch("t", [vec![Value::build_text("5")]]))
+    );
+    let nc = db
+        .db
+        .subscribe_changes(ChangeFilter::Row {
+            table: "t".into(),
+            primary_key: vec![Value::build_text("5")],
+        })
+        .unwrap();
+    conn.execute("UPDATE t SET v=2 WHERE k='5'").unwrap();
+    assert_eq!(
+        nc.try_recv(),
+        Some(batch("t", [vec![Value::build_text("5")]]))
+    );
+}
+
 #[turso_macros::test(mvcc)]
 fn nested_named_savepoints_bound_the_commit_batch(db: TempDatabase) {
     let conn = db.connect_limbo();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
         .unwrap();
-    let sub = db.db.subscribe_changes(ChangeFilter::All);
+    let sub = db.db.subscribe_changes(ChangeFilter::All).unwrap();
     for end in ["COMMIT", "RELEASE outermost"] {
         for sql in [
             "SAVEPOINT outermost",

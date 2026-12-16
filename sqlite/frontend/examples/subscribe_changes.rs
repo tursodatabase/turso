@@ -1,7 +1,9 @@
 //! Run with `cargo run -p turso_sqlite --example subscribe_changes`.
 
 use std::sync::Arc;
-use turso_core::{ChangeFilter, ConnectOpts, Database, MemoryIO, Result, SessionRole, Value};
+use turso_core::{
+    ChangeFilter, ConnectOpts, Database, MemoryIO, Result, SessionRole, TableId, Value,
+};
 use turso_sqlite::SqliteDialect;
 
 fn main() -> Result<()> {
@@ -18,9 +20,9 @@ fn main() -> Result<()> {
     writer.execute("INSERT INTO members VALUES (7, 'sam', 'reader'), (8, 'sam', 'reader')")?;
 
     let member = db.subscribe_changes(ChangeFilter::Row {
-        table: "members".into(),
+        table: TableId::new(None, "members"),
         primary_key: vec![Value::from_i64(7), Value::build_text("sam")],
-    });
+    })?;
     let show_role = || {
         reader
             .prepare("SELECT role FROM members WHERE org = 7 AND name = 'sam'")?

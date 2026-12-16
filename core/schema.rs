@@ -1992,6 +1992,18 @@ impl Schema {
         found
     }
 
+    /// The B-tree table whose root page is `root_page`, in whichever namespace
+    /// it is.
+    pub fn btree_table_by_root_page(&self, root_page: i64) -> Option<Arc<BTreeTable>> {
+        self.namespaces.values().find_map(|objects| {
+            objects
+                .tables
+                .values()
+                .filter_map(|table| table.btree())
+                .find(|table| table.root_page == root_page)
+        })
+    }
+
     /// Every index of the namespace, backing B-tree indexes included.
     pub fn indexes(&self, namespace: NamespaceId) -> impl Iterator<Item = &Arc<Index>> {
         self.namespace(namespace)
@@ -7127,10 +7139,9 @@ impl BTreeTable {
             .iter()
             .find(|unique_set| unique_set.is_primary_key)
             .and_then(|unique_set| {
-                unique_set
-                    .columns
-                    .iter()
-                    .find(|column| column.name == column_name)
+                unique_set.columns.iter().find(|column| {
+                    crate::schema::ident::same(self.name.rules(), &column.name, column_name)
+                })
             })
             .and_then(|column| column.collation)
     }

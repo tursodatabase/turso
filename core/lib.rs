@@ -66,7 +66,7 @@ pub mod function;
 mod functions;
 mod incremental;
 mod subscription;
-pub use subscription::{ChangeBatch, ChangeFilter, ChangeSubscription, ChangedKeys};
+pub use subscription::{ChangeBatch, ChangeFilter, ChangeSubscription, ChangedKeys, TableId};
 
 mod incremental_blob;
 pub use incremental_blob::Blob;

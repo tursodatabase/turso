@@ -724,6 +724,8 @@ impl Drop for Connection {
                     if mv_store.is_tx_rollbackable(tx_id) {
                         mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
                     } else {
+                        self.pending_changes
+                            .discard(crate::subscription::TransactionId::Mvcc(tx_id));
                         self.set_mv_tx(None);
                     }
                     pager.end_read_tx();
@@ -1604,9 +1606,13 @@ impl Connection {
             if mv_store.is_tx_rollbackable(tx_id) {
                 mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
             } else {
+                self.pending_changes
+                    .discard(crate::subscription::TransactionId::Mvcc(tx_id));
                 self.set_mv_tx(None);
             }
         } else {
+            self.pending_changes
+                .discard(crate::subscription::TransactionId::Mvcc(tx_id));
             self.set_mv_tx(None);
         }
         pager.cleanup_read_tx();
@@ -2260,8 +2266,7 @@ impl Connection {
             .wal_insert_frame_with_hook(frame_no, frame, |info| {
                 // Imported pages can replace dirty SQL pages without describing their row keys.
                 if info.is_commit_frame() {
-                    self.pending_changes.finish(None, None);
-                    self.db.subscriptions.refresh();
+                    self.publish_wal_import_commit();
                 } else {
                     self.pending_changes.record_refresh(self);
                 }
@@ -2352,8 +2357,12 @@ impl Connection {
             }
             wal.end_write_tx();
             wal.end_read_tx();
-            self.pending_changes
-                .finish(None, committed.then_some(&self.db.subscriptions));
+            if force_commit && committed {
+                self.publish_wal_commit(true);
+            } else {
+                self.pending_changes
+                    .discard(crate::subscription::TransactionId::Wal);
+            }
             if let Some(err) = commit_err {
                 return Err(err);
             }
@@ -5066,8 +5075,9 @@ impl Connection {
     }
 
     pub(crate) fn push_named_savepoint(&self, frame: NamedSavepointFrame) {
+        let transaction = crate::subscription::TransactionId::of(self);
         let mut frames = self.named_savepoints.write();
-        self.pending_changes.open_savepoint();
+        self.pending_changes.open_savepoint(transaction);
         frames.push(frame);
     }
 
@@ -5096,6 +5106,7 @@ impl Connection {
     }
 
     pub(crate) fn release_named_savepoint_frame(&self, name: &str) -> SavepointResult {
+        let transaction = crate::subscription::TransactionId::of(self);
         let mut savepoints = self.named_savepoints.write();
         let Some(target_idx) = savepoints
             .iter()
@@ -5106,18 +5117,21 @@ impl Connection {
         if savepoints[target_idx].starts_transaction && target_idx == 0 {
             return SavepointResult::Commit;
         }
-        self.pending_changes.release_savepoints(target_idx);
+        self.pending_changes
+            .release_savepoints(transaction, target_idx);
         savepoints.truncate(target_idx);
         SavepointResult::Release
     }
 
     pub(crate) fn rollback_named_savepoint_frame(&self, name: &str) -> Option<RollbackFrameInfo> {
+        let transaction = crate::subscription::TransactionId::of(self);
         let mut savepoints = self.named_savepoints.write();
         let target_idx = savepoints
             .iter()
             .rposition(|savepoint| savepoint.name == name)?;
         let frame = &savepoints[target_idx];
-        self.pending_changes.rollback_to_savepoint(target_idx);
+        self.pending_changes
+            .rollback_to_savepoint(transaction, target_idx);
         let info = RollbackFrameInfo {
             main_schema_snapshot: frame.main_schema_snapshot.clone(),
             temp_schema_snapshot: frame.temp_schema_snapshot.clone(),
@@ -5131,9 +5145,10 @@ impl Connection {
     }
 
     fn clear_named_savepoints(&self) {
+        let transaction = crate::subscription::TransactionId::of(self);
         let mut frames = self.named_savepoints.write();
         if !frames.is_empty() {
-            self.pending_changes.release_savepoints(0);
+            self.pending_changes.release_savepoints(transaction, 0);
             frames.clear();
         }
     }
@@ -5274,6 +5289,8 @@ impl Connection {
                 if mv_store.is_tx_rollbackable(tx_id) {
                     mv_store.rollback_tx(tx_id, pager.clone(), self, crate::MAIN_DB_ID);
                 } else {
+                    self.pending_changes
+                        .discard(crate::subscription::TransactionId::Mvcc(tx_id));
                     self.set_mv_tx(None);
                 }
             }

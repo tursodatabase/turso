@@ -754,17 +754,20 @@ fn pg_namespace_stores_the_schemas_and_their_oids(db: TempDatabase) {
 
 #[turso_macros::test]
 fn subscription_separates_namespaces(db: TempDatabase) {
-    use turso_core::{ChangeBatch, ChangeFilter, ChangedKeys};
+    use turso_core::{ChangeBatch, ChangeFilter, ChangedKeys, TableId};
     let conn = db.connect_limbo();
     conn.create_namespace("app").unwrap();
     conn.execute("CREATE TABLE public.t(id INTEGER PRIMARY KEY)")
         .unwrap();
     conn.execute("CREATE TABLE app.t(id INTEGER PRIMARY KEY)")
         .unwrap();
-    let all = conn.db.subscribe_changes(ChangeFilter::All);
-    let app = conn.db.subscribe_changes(ChangeFilter::Table {
-        table: "app.t".into(),
-    });
+    let all = conn.db.subscribe_changes(ChangeFilter::All).unwrap();
+    let app = conn
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: "app.t".into(),
+        })
+        .unwrap();
     conn.execute("BEGIN").unwrap();
     conn.execute("INSERT INTO public.t VALUES(1)").unwrap();
     conn.execute("INSERT INTO app.t VALUES(2)").unwrap();
@@ -785,4 +788,40 @@ fn subscription_separates_namespaces(db: TempDatabase) {
     let deleted = ChangeBatch::Tables([("app.t".into(), keys(2))].into());
     assert_eq!(all.try_recv(), Some(deleted.clone()));
     assert_eq!(app.try_recv(), Some(deleted));
+
+    conn.execute("CREATE TABLE public.\"Docs\"(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE public.\"docs\"(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let upper = conn
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: TableId::new(Some("public"), "Docs"),
+        })
+        .unwrap();
+    let lower = conn
+        .db
+        .subscribe_changes(ChangeFilter::Table {
+            table: TableId::new(Some("public"), "docs"),
+        })
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO public.\"Docs\" VALUES(1)")
+        .unwrap();
+    conn.execute("INSERT INTO public.\"docs\" VALUES(2)")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        upper.try_recv(),
+        Some(ChangeBatch::Tables(
+            [(TableId::new(Some("public"), "Docs"), keys(1))].into()
+        ))
+    );
+    assert_eq!(
+        lower.try_recv(),
+        Some(ChangeBatch::Tables(
+            [(TableId::new(Some("public"), "docs"), keys(2))].into()
+        ))
+    );
+    assert!(all.try_recv().is_some());
 }

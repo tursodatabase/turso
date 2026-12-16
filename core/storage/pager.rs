@@ -3494,7 +3494,12 @@ impl Pager {
         }
         let Some(wal) = self.wal.as_ref() else {
             // TODO: Unsure what the semantics of "end_tx" is for in-memory databases, ephemeral tables and ephemeral indexes.
-            self.clear_savepoints()?;
+            let clear_result = self.clear_savepoints();
+            if update_transaction_state {
+                let wrote = matches!(connection.get_tx_state(), TransactionState::Write { .. });
+                connection.publish_wal_commit(wrote);
+            }
+            clear_result?;
             return Ok(IOResult::Done(()));
         };
 
@@ -3505,6 +3510,7 @@ impl Pager {
             self.commit_wal_end();
         };
 
+        let mut notification = None;
         loop {
             let commit_state = self.commit_info.read().state;
             tracing::debug!("commit_state: {:?}", commit_state);
@@ -3555,13 +3561,15 @@ impl Pager {
                     }
 
                     if update_transaction_state {
-                        connection
-                            .pending_changes
-                            .finish(None, wrote_pages.then_some(&connection.db.subscriptions));
+                        notification = connection.take_wal_commit(wrote_pages);
                     }
                     if self.commit_info.read().state != CommitState::AutoCheckpoint {
                         complete_commit();
-                        self.clear_savepoints()?;
+                        let clear_result = self.clear_savepoints();
+                        if let Some(notification) = notification.take() {
+                            notification.publish();
+                        }
+                        clear_result?;
                         return Ok(IOResult::Done(()));
                     }
 
@@ -3574,6 +3582,9 @@ impl Pager {
                     if update_transaction_state {
                         connection.set_tx_state(TransactionState::None);
                     }
+                    if let Some(notification) = notification.take() {
+                        notification.publish();
+                    }
                 }
             }
         }
@@ -3585,11 +3596,13 @@ impl Pager {
             // Parent statement will handle the transaction rollback.
             return;
         }
+        connection
+            .pending_changes
+            .discard(crate::subscription::TransactionId::Wal);
         let Some(wal) = self.wal.as_ref() else {
             // TODO: Unsure what the semantics of "end_tx" is for in-memory databases, ephemeral tables and ephemeral indexes.
             return;
         };
-        connection.pending_changes.finish(None, None);
         let (is_write, schema_did_change) = match connection.get_tx_state() {
             TransactionState::Write { schema_did_change } => (true, schema_did_change),
             _ => (false, false),

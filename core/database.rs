@@ -858,7 +858,7 @@ pub struct Database<
     /// address, this can never repeat within a process, so detach/reattach
     /// and close/reopen produce distinguishable values.
     pub(crate) incarnation: u64,
-    pub(crate) subscriptions: std::sync::Arc<crate::subscription::ChangeRegistry>,
+    pub(crate) subscriptions: Arc<crate::subscription::ChangeRegistry>,
 
     pager_state: Arc<SharedPagerState>,
     /// Key of this database's entry in `DATABASE_MANAGER`, set once the

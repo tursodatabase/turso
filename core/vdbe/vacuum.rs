@@ -1745,8 +1745,6 @@ fn install_committed_vacuum_image(
     } else {
         replace_shared_schema_after_vacuum(source_db.as_ref(), schema);
     }
-    // The rebuilt image can assign new hidden rowids when SQL cannot name the old ones.
-    source_db.subscriptions.refresh();
 }
 
 fn reload_physical_schema_for_mvcc_vacuum(
@@ -2329,6 +2327,14 @@ fn vacuum_in_place_step(
                 // checkpoint or schema reload below fails.
                 connection.auto_commit.store(true, Ordering::SeqCst);
                 connection.set_tx_state(crate::connection::TransactionState::None);
+
+                // VACUUM rewrites every page and can assign new hidden rowids
+                // when SQL cannot name the old ones. Publish one full refresh
+                // after the durable commit and connection cleanup.
+                connection
+                    .pending_changes
+                    .discard(crate::subscription::TransactionId::Wal);
+                connection.publish_wal_commit(true);
 
                 // Invalidate page cache and schema cookie so fresh reads see
                 // the newly committed WAL frames.
