@@ -2415,17 +2415,36 @@ impl Schema {
     /// Resolve a custom type fully without a strictness check.
     /// Returns `Ok(None)` if the type is not in the registry.
     pub fn resolve_type_unchecked(&self, type_name: &str) -> crate::Result<Option<ResolvedType>> {
-        // As in `get_type_def_unchecked`: an empty registry has no type for
-        // any key, and the key allocates two times.
-        if self.type_registry.is_empty() {
-            return Ok(None);
-        }
-        let key = type_registry_key(type_name);
-        if !self.type_registry.contains_key(&key) {
-            return Ok(None);
-        }
-        let (primitive, chain) = self.resolve_base_type_chain(type_name)?;
-        Ok(Some(ResolvedType { primitive, chain }))
+        self.get_type_def_unchecked(type_name)
+            .map(|def| self.resolve_registered_type(Arc::clone(def)))
+            .transpose()
+    }
+
+    /// Follow a type already selected by the dialect. Only its base types
+    /// still need a name lookup.
+    pub fn resolve_registered_type(&self, def: Arc<TypeDef>) -> crate::Result<ResolvedType> {
+        let mut chain = vec![];
+        let mut visited = std::collections::HashSet::new();
+        let mut current = def;
+        let primitive = loop {
+            let key = type_registry_key(current.stored_name());
+            if !visited.insert(key.clone()) {
+                return Err(crate::LimboError::ParseError(format!(
+                    "circular type dependency detected: {key}"
+                )));
+            }
+            let base = type_registry_key(current.base());
+            let storage = current.is_storage_class_type();
+            chain.try_push(current)?;
+            if storage {
+                break key;
+            }
+            let Some(next) = self.type_registry.get(&base) else {
+                break base;
+            };
+            current = Arc::clone(next);
+        };
+        Ok(ResolvedType { primitive, chain })
     }
 
     /// The plain SQL type the type takes as input: its input type, followed
@@ -2632,31 +2651,10 @@ impl Schema {
         &self,
         type_name: &str,
     ) -> crate::Result<(String, Vec<Arc<TypeDef>>)> {
-        let mut chain = vec![];
-        let mut visited = std::collections::HashSet::new();
-        let mut current = type_registry_key(type_name);
-
-        loop {
-            if !visited.insert(current.clone()) {
-                return Err(crate::LimboError::ParseError(format!(
-                    "circular type dependency detected: {current}"
-                )));
-            }
-            match self.type_registry.get(&current) {
-                Some(td) => {
-                    chain.try_push(Arc::clone(td))?;
-                    let base = type_registry_key(td.base());
-                    if td.is_storage_class_type() {
-                        return Ok((current, chain));
-                    }
-                    current = base;
-                }
-                None => {
-                    // current is not in the registry — it's a primitive
-                    return Ok((current, chain));
-                }
-            }
-        }
+        Ok(match self.resolve_type_unchecked(type_name)? {
+            Some(resolved) => (resolved.primitive, resolved.chain),
+            None => (type_registry_key(type_name), Vec::new()),
+        })
     }
 
     /// Parse a CREATE TYPE SQL string and add the type to the in-memory
