@@ -626,13 +626,22 @@ impl Statement {
     ///
     /// - Returns `QueryReturnedNoRows` if no rows were returned.
     pub async fn query_row(&mut self, params: impl IntoParams) -> Result<Row> {
-        let mut rows = self.query(params).await?;
-
-        let first_row = rows.next().await?.ok_or(Error::QueryReturnedNoRows)?;
-        // Discard remaining rows so that the statement is executed to completion
-        // Otherwise Drop of the statement will cause transaction rollback
-        while rows.next().await?.is_some() {}
-        Ok(first_row)
+        // Keep the reservation until the statement finishes. A caller can
+        // retry a busy error, but INSERT RETURNING has already written by
+        // the time it produces the first row.
+        let _operation = self.conn.start_statement().await?;
+        let generation = self.bind(params)?;
+        let mut execution = Execute {
+            stmt: self,
+            needs_reset: true,
+        };
+        let Some(first) = self.next_row(generation).await? else {
+            execution.needs_reset = false;
+            return Err(Error::QueryReturnedNoRows);
+        };
+        // Let the SDK drain any remaining rows without copying them.
+        execution.await?;
+        Ok(first)
     }
 }
 

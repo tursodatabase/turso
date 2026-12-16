@@ -97,9 +97,25 @@ impl Rows {
                 }
             }
         }
-        let result = std::future::poll_fn(|cx| {
-            let mut state = self.inner.state().lock().unwrap();
-            if state.generation != self.generation {
+        let result = self.inner.next_row(self.generation).await;
+        if !matches!(result, Ok(Some(_))) && self.cursor != Cursor::Batch {
+            self.cursor = Cursor::Done;
+            self.inner.conn.close_cursor(
+                result
+                    .is_err()
+                    .then(|| (self.inner.state().clone(), self.generation)),
+            );
+        }
+        self.operation = None;
+        result
+    }
+}
+
+impl Statement {
+    pub(super) async fn next_row(&self, generation: u64) -> Result<Option<Row>> {
+        std::future::poll_fn(|cx| {
+            let mut state = self.state().lock().unwrap();
+            if state.generation != generation {
                 return Poll::Ready(Err(Error::Misuse("statement was reset".into())));
             }
             let stmt = &mut state.inner;
@@ -113,20 +129,10 @@ impl Rows {
                     Poll::Ready(Ok(Some(Row { values })))
                 }
                 TursoStatusCode::Done => Poll::Ready(Ok(None)),
-                TursoStatusCode::Io => self.inner.conn.poll_statement_io(stmt, cx),
+                TursoStatusCode::Io => self.conn.poll_statement_io(stmt, cx),
             }
         })
-        .await;
-        if !matches!(result, Ok(Some(_))) && self.cursor != Cursor::Batch {
-            self.cursor = Cursor::Done;
-            self.inner.conn.close_cursor(
-                result
-                    .is_err()
-                    .then(|| (self.inner.state().clone(), self.generation)),
-            );
-        }
-        self.operation = None;
-        result
+        .await
     }
 }
 

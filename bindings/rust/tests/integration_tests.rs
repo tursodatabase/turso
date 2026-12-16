@@ -513,6 +513,71 @@ async fn test_query_row_returns_first_row() {
     assert_eq!(id, 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_query_row_busy_never_inserts_a_row() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES (?) RETURNING id")
+        .await?;
+    let mut read = conn.clone().prepare("SELECT 1").await?;
+    let start = Arc::new(Barrier::new(2));
+    let ready = start.clone();
+    let reader = tokio::spawn(async move {
+        ready.wait().await;
+        for _ in 0..10000 {
+            if let Err(error) = read.execute(()).await {
+                assert_connection_busy(error);
+            }
+        }
+    });
+    start.wait().await;
+    for id in 1..=256 {
+        // A refusal must be safe to retry. If it came after the first
+        // RETURNING row, the retry would violate the primary key.
+        loop {
+            match insert.query_row([id]).await {
+                Ok(row) => {
+                    assert_eq!(row.get::<i64>(0)?, id);
+                    break;
+                }
+                Err(error) => {
+                    assert_connection_busy(error);
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+    reader.await.unwrap();
+    assert_eq!(
+        query_i64(&db.connect()?, "SELECT count(*) FROM t").await,
+        256
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_query_row_finishes_after_the_first_row() -> turso::Result<()> {
+    let db = Builder::new_local(":memory:").build().await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", ())
+        .await?;
+    let mut insert = conn
+        .prepare("INSERT INTO t VALUES (1), (2) RETURNING id")
+        .await?;
+    assert_eq!(insert.query_row(()).await?.get::<i64>(0)?, 1);
+    assert_eq!(query_i64(&db.connect()?, "SELECT count(*) FROM t").await, 2);
+
+    // An error in a later row must still reach the caller.
+    let mut query = conn.prepare("SELECT 1 UNION ALL SELECT abs(?1)").await?;
+    let error = query.query_row([i64::MIN]).await.unwrap_err();
+    assert!(error.to_string().contains("integer overflow"), "{error}");
+    assert_eq!(query.query_row([2]).await?.get::<i64>(0)?, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_query_row_returns_no_rows_error() {
     let db = Builder::new_local(":memory:").build().await.unwrap();
@@ -1470,7 +1535,6 @@ async fn test_clone_retries_while_dropped_commit_waits_for_io() -> turso::Result
     Ok(())
 }
 
-#[cfg(feature = "io_memory_yield")]
 fn assert_connection_busy(error: Error) {
     assert!(
         matches!(&error, Error::Misuse(msg) if msg == "connection is busy with another operation"),
