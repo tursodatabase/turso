@@ -4,7 +4,9 @@
 //! writes the table definition and queries. REPLAY_CASES reads the same file
 //! with either catalog. Only the fixture DDL and catalog probes run.
 
+mod cases;
 mod coverage;
+pub(super) mod expressions;
 pub(super) mod generator;
 mod guided;
 pub(super) mod live_pg;
