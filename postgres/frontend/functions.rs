@@ -64,6 +64,16 @@ macro_rules! scalar_functions {
 
 pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = register_scalar_functions(options);
+    let options = options.extension_function_by_id(
+        turso_core::ast::FunctionId(turso_pg_parser::translator::PG_TYPEOF_OID),
+        native_scalar_function(
+            "pg_typeof",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| Ok(args[1].get_value().clone()),
+            false,
+        ),
+    );
     let options = options.extension_function(resolved_function(
         "has_schema_privilege",
         FunctionArity::OneOf(&[2, 3]),

@@ -99,8 +99,8 @@ expect {
 }
 
 test separators-in-a-bigint-preserve-integer-division {
-    SELECT 10_000_000_000 / 3, 10_000_000_000 / 3 = 3333333333;
+    SELECT pg_typeof(10_000_000_000), 10_000_000_000 / 3, 10_000_000_000 / 3 = 3333333333;
 }
 expect {
-    3333333333|t
+    bigint|3333333333|t
 }

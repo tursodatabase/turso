@@ -1125,3 +1125,17 @@ An unqualified column name can refer to an outer query. For example,
 `SELECT (SELECT x FROM (SELECT 1 AS y) AS x) FROM (SELECT 2 AS x) AS t`
 returns the integer `2`. The outer column takes precedence over the inner
 table alias.
+
+### `pg_typeof(expression)`
+
+`pg_typeof` returns the type of its argument as a `regtype`, even when
+the value is NULL. A string literal or NULL without a type has type
+`unknown` here. In a SELECT result column the frontend converts such
+a literal to `text`.
+
+```sql
+SELECT pg_typeof(NULL);                -- unknown
+SELECT pg_typeof(NULL::integer);       -- integer
+SELECT pg_typeof(ARRAY[1, 2]);         -- integer[]
+SELECT pg_typeof((SELECT 'example'));  -- text
+```

@@ -158,6 +158,9 @@ pub struct PostgreSQLTranslator {
     parameter_types: Vec<Option<ast::Type>>,
 }
 
+/// pg_proc.oid of pg_catalog.pg_typeof(any).
+pub const PG_TYPEOF_OID: u32 = 1619;
+
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()

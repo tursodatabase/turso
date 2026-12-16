@@ -88,6 +88,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (930, "network_supeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_supeq"),
     (1026, "timezone", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1184], 1114, "timestamptz_izone"),
     (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25, "format_type"),
+    (1619, "pg_typeof", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[2276], 2206, "pg_typeof"),
     (1158, "to_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 1184, "float8_timestamptz"),
     (1159, "timezone", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1184], 1114, "timestamptz_zone"),
     (1168, "interval_um", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 1186, "interval_um"),
@@ -276,6 +277,7 @@ const NATIVE_SOURCES: &[&str] = &[
 const RESOLVED_SOURCES: &[&str] = &[
     "jsonb_extract_path",
     "jsonb_extract_path_text",
+    "pg_typeof",
     "timestamp_trunc",
     "timestamptz_trunc",
     "timestamptz_trunc_zone",

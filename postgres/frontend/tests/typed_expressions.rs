@@ -279,6 +279,7 @@ fn strict_typing_requires_native_execution() {
         ("SELECT n || 'a' FROM t", "Concat"),
         ("SELECT length(n || 'a') FROM t", "Concat"),
         ("SELECT COALESCE(n || 'a', '') FROM t", "Concat"),
+        ("SELECT pg_typeof(n || 'a') FROM t", "Concat"),
         ("SELECT n::text FROM t", "cast"),
         ("SELECT 'abc' LIKE 'a%'", "pattern"),
         // The assignment uses the column modifier at execution.
@@ -446,6 +447,21 @@ fn prepared_expression_types() {
 }
 
 #[test]
+fn create_table_as_preserves_analyzed_types_for_the_next_statement() {
+    let conn = connect();
+    conn.execute("CREATE TABLE projection AS SELECT 1 AS i, ARRAY[1,2] AS a, 'x' AS t")
+        .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT pg_typeof(i), pg_typeof(a), pg_typeof(t), a[2] FROM projection")
+        .unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(
+        rows[0].iter().map(|v| v.as_int()).collect::<Vec<_>>(),
+        [Some(23), Some(1007), Some(25), Some(2)]
+    );
+}
+
+#[test]
 fn create_table_as_stores_the_declaration_of_the_statement_dialect() {
     let conn = connect();
     conn.execute("CREATE TABLE pg_copy AS SELECT 1::smallint AS s, 1 AS i, 1::bigint AS b")
@@ -466,6 +482,68 @@ fn create_table_as_stores_the_declaration_of_the_statement_dialect() {
     let pg = rows[1][0].to_text().unwrap();
     assert!(engine.ends_with("(i)"), "{engine}");
     assert!(pg.ends_with("(s smallint,i int4,b bigint) STRICT"), "{pg}");
+}
+
+#[test]
+fn pg_typeof_reads_the_argument_type() {
+    let conn = connect();
+    conn.execute("INSERT INTO t VALUES (NULL)").unwrap();
+    for (sql, oid) in [
+        ("SELECT pg_typeof(NULL)", 705),
+        ("SELECT pg_typeof('abc')", 705),
+        ("SELECT pg_typeof(n) FROM t", 23),
+        ("SELECT pg_typeof(NULL + 1)", 23),
+        ("SELECT pg_typeof(1.25)", 1700),
+        ("SELECT pg_catalog.pg_typeof(ARRAY[1,2])", 1007),
+        ("SELECT pg_typeof(pg_typeof(true))", 2206),
+        ("SELECT pg_typeof(count(*)) FROM t", 20),
+        ("SELECT pg_typeof((SELECT 'a'))", 25),
+    ] {
+        let mut stmt = conn
+            .prepare(sql)
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(
+            stmt.run_collect_rows().unwrap()[0][0].as_int(),
+            Some(oid),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn pg_typeof_checks_and_evaluates_its_argument() {
+    let conn = connect();
+    for (sql, state) in [
+        ("SELECT pg_typeof()", "42883"),
+        ("SELECT pg_typeof(1, 2)", "42883"),
+        ("SELECT pg_typeof($1)", "42P18"),
+        ("SELECT pg_typeof(1 / 0)", "22012"),
+    ] {
+        assert_eq!(conn.execute(sql).expect_err(sql).sqlstate, state, "{sql}");
+    }
+}
+
+#[test]
+fn session_types_use_the_local_catalog() {
+    let conn = connect();
+    conn.execute("CREATE DOMAIN posint AS int").unwrap();
+    conn.execute("CREATE TYPE mood AS ENUM ('happy')").unwrap();
+    conn.execute("CREATE TABLE local_types(x posint, y mood, z mood[])")
+        .unwrap();
+    conn.execute("INSERT INTO local_types VALUES (NULL, NULL, '{happy}')")
+        .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT x, y, z, pg_typeof(x), pg_typeof(y), pg_typeof(z) FROM local_types")
+        .unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    for (index, name) in ["posint", "mood", "_mood"].iter().enumerate() {
+        let mut lookup = conn
+            .prepare(format!("SELECT oid FROM pg_type WHERE typname = '{name}'"))
+            .unwrap();
+        let oid = lookup.run_collect_rows().unwrap()[0][0].as_int().unwrap();
+        assert_eq!(i64::from(stmt.result_type(index).unwrap().id.0), oid);
+        assert_eq!(rows[0][index + 3].as_int(), Some(oid));
+    }
 }
 
 #[test]
@@ -522,7 +600,7 @@ fn a_numeric_operator_cannot_use_a_uuid_operand() {
 fn string_constants_use_the_target_input_during_prepare() {
     let conn = connect();
     let mut failures = Vec::new();
-    for (expr, want) in [
+    for (literal, expected) in [
         ("'0x1p2'::float8", Ok(701)),
         ("'0x1p0'::float4", Ok(700)),
         ("'0x0a'::cidr", Ok(650)),
@@ -556,13 +634,18 @@ fn string_constants_use_the_target_input_during_prepare() {
         ("NULL::uuid", Ok(2950)),
         ("$1::uuid", Ok(2950)),
     ] {
-        let sql = format!("SELECT {expr}");
-        let got = conn
-            .prepare(&sql)
-            .map(|s| s.result_type(0).unwrap().id.0)
-            .map_err(|e| e.sqlstate);
-        if got != want {
-            failures.push(format!("{sql} expected {want:?}, got {got:?}"));
+        for (expr, want) in [
+            (literal.to_owned(), expected),
+            (format!("pg_typeof({literal})"), expected.map(|_| 2206)),
+        ] {
+            let sql = format!("SELECT {expr}");
+            let got = conn
+                .prepare(&sql)
+                .map(|s| s.result_type(0).unwrap().id.0)
+                .map_err(|e| e.sqlstate);
+            if got != want {
+                failures.push(format!("{sql} expected {want:?}, got {got:?}"));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -720,6 +803,25 @@ fn table_functions_publish_the_selected_columns() {
             assert_eq!(stmt.result_type(i).unwrap().id.0, oid, "{sql}");
         }
         stmt.run_collect_rows().unwrap();
+    }
+}
+
+#[test]
+fn written_array_casts_preserve_the_element_type() {
+    let conn = connect();
+    for (target, oid) in [("oid", 1028), ("regclass", 2210), ("regtype", 2211)] {
+        for value in ["'{1}'".to_owned(), format!("ARRAY[1::{target}]")] {
+            let sql = format!("SELECT {value}::{target}[], pg_typeof({value}::{target}[])");
+            let mut stmt = conn.prepare(&sql).unwrap();
+            assert_eq!(stmt.result_type(0).unwrap().id.0, oid, "{sql}");
+            let info = stmt.get_column_type_info(0).unwrap().unwrap();
+            assert_eq!(info.dialect_type, stmt.result_type(0), "{sql}");
+            assert_eq!(
+                stmt.run_collect_rows().unwrap()[0][1].as_int(),
+                Some(i64::from(oid)),
+                "{sql}"
+            );
+        }
     }
 }
 

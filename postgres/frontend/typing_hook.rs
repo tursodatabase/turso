@@ -924,6 +924,8 @@ fn lower_expression(
     params: &BTreeMap<u32, u32>,
 ) -> Result<()> {
     use ast::Expr;
+    use turso_pg_parser::translator::PostgreSQLTranslator;
+    let mut input = None;
     if let Expr::FunctionCall {
         name,
         args,
@@ -933,6 +935,10 @@ fn lower_expression(
         ..
     } = expr
     {
+        if schema_expr.function == Some(ast::FunctionId(turso_pg_parser::translator::PG_TYPEOF_OID))
+        {
+            input = args[0].dialect_type();
+        }
         if let Some(id) = schema_expr.function {
             // Core handles input conversion for its built-in functions and
             // for parameters substituted into the body of an SQL function.
@@ -964,6 +970,22 @@ fn lower_expression(
     ast::for_each_child_mut(expr, &mut |child| {
         lower_expression(schema, syms, child, params)
     })?;
+    // Matching an ORDER BY key depends on whether NULLS LAST was
+    // explicit. Apply the default only after the typer records the key.
+    if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
+        expr
+    {
+        if let Some(ast::Over::Window(window)) = filter_over.over_clause.as_deref_mut() {
+            for term in &mut window.order_by {
+                term.nulls.get_or_insert_with(|| {
+                    PostgreSQLTranslator::postgres_default_nulls_order(
+                        term.order.unwrap_or(ast::SortOrder::Asc),
+                    )
+                });
+            }
+        }
+    }
+
     match expr {
         Expr::Resolved { expr: child, ty } => {
             let mut inner = std::mem::take(child);
@@ -1003,7 +1025,7 @@ fn lower_expression(
             within_group,
             ..
         } if !schema_expr.lowered => {
-            if let (Some(id), Some(_)) = (schema_expr.function, schema_expr.result) {
+            if let (Some(id), Some(result)) = (schema_expr.function, schema_expr.result) {
                 if schema_expr.operator_id.is_some() {
                     lower_operator(expr);
                 } else {
@@ -1013,7 +1035,8 @@ fn lower_expression(
                         return Err(crate::error::not_supported("hypothetical-set aggregate"));
                     }
                     schema_expr.syntax = None;
-                    lower_function(expr, id.0).map_err(crate::error::sql_parse_error)?;
+                    lower_function(expr, id.0, input, result)
+                        .map_err(crate::error::sql_parse_error)?;
                 }
             } else if schema_expr.field_notation {
                 return Err(crate::error::not_supported("composite field selection"));
@@ -1184,8 +1207,14 @@ fn lower(expr: &mut ast::Expr, ty: ast::DialectType) -> std::result::Result<(), 
     Ok(())
 }
 
-fn lower_function(expr: &mut ast::Expr, oid: u32) -> std::result::Result<(), ParseError> {
+fn lower_function(
+    expr: &mut ast::Expr,
+    oid: u32,
+    input: Option<ast::DialectType>,
+    result: ast::DialectType,
+) -> std::result::Result<(), ParseError> {
     use ast::Expr;
+    use turso_pg_parser::translator::PG_TYPEOF_OID;
     let Expr::FunctionCall {
         name,
         args,
@@ -1195,6 +1224,24 @@ fn lower_function(expr: &mut ast::Expr, oid: u32) -> std::result::Result<(), Par
     else {
         unreachable!()
     };
+    if oid == PG_TYPEOF_OID {
+        // Evaluate the operand even when it is NULL. A value alone does not identify its type.
+        let ty = input.expect("pg_typeof argument");
+        args.push(Box::new(Expr::TypedConst {
+            value: ast::Literal::Numeric(ty.id.0.to_string()),
+            ty: ast::DialectType {
+                id: ast::TypeId(26),
+                modifier: ast::TypeMod::NONE,
+            },
+        }));
+        *expr = Expr::typed_call(
+            ast::FunctionId(PG_TYPEOF_OID),
+            std::mem::take(args),
+            result.id,
+            None,
+        );
+        return Ok(());
+    }
     if let Some(lookup) = turso_pg_parser::translator::description_lookup(oid, args) {
         *expr = lookup;
         return Ok(());

@@ -3355,6 +3355,13 @@ expect {
     1.5
 }
 
+test analysis-prefers-outer-column-to-inner-whole-row {
+    SELECT pg_typeof((SELECT x FROM (SELECT 1 AS y) AS x)) FROM (SELECT 2 AS x) AS t;
+}
+expect {
+    integer
+}
+
 test analysis-distinct-orders-an-unknown-output {
     SELECT DISTINCT 'a' AS x ORDER BY x;
     SELECT DISTINCT 'b' AS x ORDER BY 1;
