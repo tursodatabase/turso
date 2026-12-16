@@ -678,10 +678,8 @@ fn exprs_match(
         ) => {
             binding1 == binding2
                 && exprs_match(expr1, expr2, operands_can_swap, self_table)
-                && match (type1, type2) {
-                    (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
-                    _ => false,
-                }
+                && (binding1.is_some()
+                    || matches!((type1, type2), (Some(t1), Some(t2)) if t1.name.eq_ignore_ascii_case(&t2.name)))
         }
         (Expr::Collate(expr1, collation1), Expr::Collate(expr2, collation2)) => {
             // TODO: check correctness of comparing colation as strings

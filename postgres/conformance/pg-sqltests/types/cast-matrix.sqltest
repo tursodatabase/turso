@@ -1227,11 +1227,16 @@ expect {
     1
 }
 
+@compat-gap "type:regproc"
 test cast-text-literal-to-regproc {
     SELECT '5'::regproc;
 }
 expect {
     5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type regproc are not supported
 }
 
 # A type keeps its identity on the way to a cast, whatever name it is written

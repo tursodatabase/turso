@@ -70,6 +70,13 @@ pub trait DialectTyping {
     // Remove it when columns do too.
     fn declared_type(&self, name: &str) -> Option<ast::DialectType>;
 
+    /// Resolve a bound target to its storage implementation and parameters.
+    fn cast_target(
+        &self,
+        ty: crate::ast::DialectType,
+        schema: &crate::schema::Schema,
+    ) -> Result<(crate::schema::ResolvedType, crate::ast::Type)>;
+
     /// The declaration for a type chosen by analysis. An expression can
     /// have a dialect type even when the engine has no type for its value.
     fn cast_source(

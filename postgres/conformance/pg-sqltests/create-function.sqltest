@@ -4179,8 +4179,9 @@ test regproc-of-a-sql-function {
 expect {
     label
 }
-expect @tursopg {
-    16384
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type regproc are not supported
 }
 
 @compat-gap "type:regproc"
@@ -4191,8 +4192,9 @@ test name-of-a-sql-function-as-regproc {
 expect {
     label
 }
-expect @tursopg {
-    0
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type regproc are not supported
 }
 
 @compat-gap "type:regprocedure"
@@ -4203,8 +4205,9 @@ test regprocedure-of-a-sql-function {
 expect {
     label(integer,text)
 }
-expect @tursopg {
-    16384
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type regprocedure are not supported
 }
 
 @compat-gap "type:regprocedure"
@@ -4215,8 +4218,9 @@ test signature-of-a-sql-function-as-regprocedure {
 expect {
     label(integer,text)
 }
-expect @tursopg {
-    0
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type regprocedure are not supported
 }
 
 @compat-gap "function:to_regproc"

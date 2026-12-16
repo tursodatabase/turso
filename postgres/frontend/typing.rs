@@ -42,6 +42,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
                     .unwrap_or(ExprType::NotKnownYet),
             }
         }
+        ast::Expr::Cast { binding: Some(binding), .. } => registered_type_of(binding.result.id, typer),
         ast::Expr::Cast {
             type_name: Some(type_name),
             ..
@@ -202,6 +203,27 @@ fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
         },
         dimensions,
     )
+}
+
+pub(crate) fn storage_declaration(
+    ty: ast::DialectType,
+    schema: &Schema,
+) -> turso_core::Result<(Arc<TypeDef>, ast::Type)> {
+    let (def, array_dimensions) = registered_type(ty.id, schema).ok_or_else(|| {
+        let name = turso_pg_catalog::PgType::by_oid(ty.id.0)
+            .map_or_else(|| ty.id.0.to_string(), |row| row.typname.to_owned());
+        crate::error::sqlstate_error(
+            "0A000",
+            format!("casts of type {name} are not supported"),
+            None,
+        )
+    })?;
+    let declaration = ast::Type {
+        name: def.stored_name().to_owned(),
+        size: crate::pg_type::column_size(ty)?,
+        array_dimensions,
+    };
+    Ok((def, declaration))
 }
 
 pub(crate) fn registered_type(ty: ast::TypeId, schema: &Schema) -> Option<(Arc<TypeDef>, u32)> {
@@ -735,6 +757,41 @@ mod tests {
                 assert_eq!(crate::error::sqlstate(&error), "0A000");
             }
         }
+    }
+
+    #[test]
+    fn the_binding_decides_the_cast_target() {
+        let source = ast::DialectType {
+            id: ast::TypeId(23),
+            modifier: ast::TypeMod::NONE,
+        };
+        let result = ast::DialectType {
+            id: ast::TypeId(25),
+            modifier: ast::TypeMod::NONE,
+        };
+        // Simulate a rewrite which replaced only the spelling of a type.
+        let cast = ast::Expr::Cast {
+            expr: Box::new(constant(ast::Literal::Numeric("42".into()), 23)),
+            type_name: Some(ast::Type {
+                name: "int4".into(),
+                array_dimensions: 0,
+                size: None,
+            }),
+            binding: Some(ast::CastBinding {
+                function: None,
+                source,
+                result,
+            }),
+        };
+        let mut stmt = connect()
+            .inner()
+            .prepare_generated_cmd(
+                ast::Cmd::Stmt(ast::Stmt::Select(select(cast))),
+                "SELECT 42::text",
+            )
+            .unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows[0][0].to_text(), Some("42"));
     }
 
     #[test]

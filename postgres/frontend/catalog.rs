@@ -1033,6 +1033,15 @@ impl DialectTyping for PostgresDialect {
         crate::typing_hook::declared_type(name)
     }
 
+    fn cast_target(
+        &self,
+        ty: turso_core::ast::DialectType,
+        schema: &turso_core::schema::Schema,
+    ) -> Result<(turso_core::schema::ResolvedType, turso_core::ast::Type)> {
+        let (def, declaration) = crate::typing::storage_declaration(ty, schema)?;
+        Ok((schema.resolve_registered_type(def)?, declaration))
+    }
+
     fn cast_source(
         &self,
         ty: turso_core::ast::DialectType,

@@ -384,7 +384,7 @@ pub(crate) fn column_size(ty: ast::DialectType) -> Result<Option<ast::TypeSize>>
             &numeric::numeric_modifiers(modifier),
         )),
         _ => Err(crate::error::not_supported(format!(
-            "CREATE TABLE AS with type {oid} and modifier {}",
+            "type {oid} with modifier {}",
             ty.modifier.0
         ))),
     }

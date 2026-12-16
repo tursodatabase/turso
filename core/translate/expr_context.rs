@@ -34,6 +34,7 @@ pub(crate) trait ExprProperties<
     /// The comparison affinity of a CAST to `ty` when `ty` is a registered
     /// type, which is that of a column of the type. None when `ty` is not
     /// registered, or when the context has no schema to look it up in.
+    fn bound_cast_affinity(&self, ty: crate::ast::DialectType) -> Option<Affinity>;
     fn cast_affinity(&self, ty: &crate::ast::Type) -> Option<Affinity>;
 }
 
@@ -192,6 +193,17 @@ impl ExprProperties for ExprContext<'_, '_> {
         Some(subquery.column(column)?.affinity)
     }
 
+    fn bound_cast_affinity(&self, ty: crate::ast::DialectType) -> Option<Affinity> {
+        let (chain, decl) = self
+            .resolver
+            .catalog
+            .dialect
+            .typing()
+            .cast_target(ty, self.resolver.schema())
+            .ok()?;
+        (!decl.is_array()).then(|| chain.comparison_affinity())
+    }
+
     fn cast_affinity(&self, ty: &crate::ast::Type) -> Option<Affinity> {
         if ty.array_dimensions > 0 {
             return None;
@@ -289,6 +301,10 @@ impl ExprProperties for TableMetadata<'_> {
 
     fn subquery_affinity(&self, query: TableInternalId, _column: usize) -> Option<Affinity> {
         self.tables?.scalar_subquery_affinity(query)
+    }
+
+    fn bound_cast_affinity(&self, _ty: crate::ast::DialectType) -> Option<Affinity> {
+        None
     }
 
     fn cast_affinity(&self, _ty: &crate::ast::Type) -> Option<Affinity> {

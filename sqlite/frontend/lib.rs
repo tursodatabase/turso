@@ -614,6 +614,14 @@ impl DialectTyping for SqliteDialect {
         None
     }
 
+    fn cast_target(
+        &self,
+        _ty: turso_core::ast::DialectType,
+        _schema: &turso_core::schema::Schema,
+    ) -> Result<(turso_core::schema::ResolvedType, turso_core::ast::Type)> {
+        unreachable!("this dialect never binds a cast target")
+    }
+
     fn cast_source(
         &self,
         _ty: turso_core::ast::DialectType,

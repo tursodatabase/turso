@@ -602,6 +602,14 @@ impl DialectTyping for DialectThatCannotParse {
         None
     }
 
+    fn cast_target(
+        &self,
+        _ty: crate::ast::DialectType,
+        _schema: &crate::schema::Schema,
+    ) -> Result<(crate::schema::ResolvedType, crate::ast::Type)> {
+        unreachable!("this dialect never binds a cast target")
+    }
+
     fn cast_source(
         &self,
         _ty: crate::ast::DialectType,

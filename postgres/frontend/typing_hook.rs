@@ -83,7 +83,7 @@ pub(crate) fn bind_index_expression(
         typer.typed(expr)
     }
     .map_err(analysis_error)?;
-    lower_expression(schema, syms, expr, &params.into_inner())
+    lower_expression(syms, expr, &params.into_inner())
 }
 
 fn bound_table(
@@ -135,7 +135,7 @@ pub(crate) fn bind_column_default(
     typer
         .assigned(expr, &target, true)
         .map_err(analysis_error)?;
-    lower_expression(schema, syms, expr, &params.into_inner())
+    lower_expression(syms, expr, &params.into_inner())
 }
 
 /// The type that a column declared as `name` has: the built-in type that
@@ -702,12 +702,7 @@ impl StatementTyping for Statement {
     }
 
     fn lower_expression(&self, expr: &mut ast::Expr) -> Result<()> {
-        lower_expression(
-            &self.connection.current_schema(),
-            &self.connection.syms.read(),
-            expr,
-            &self.params.borrow(),
-        )
+        lower_expression(&self.connection.syms.read(), expr, &self.params.borrow())
     }
 
     fn window_definitions(&self, expr: &mut ast::Expr, bind: &mut BindOperand<'_>) -> Result<()> {
@@ -950,15 +945,7 @@ impl StatementTyping for Statement {
         let schema = self.connection.current_schema();
         types
             .iter()
-            .map(|&ty| {
-                let (registered, array_dimensions) = crate::typing::registered_type(ty.id, &schema)
-                    .ok_or_else(|| crate::error::not_supported(format!("type {}", ty.id.0)))?;
-                Ok(ast::Type {
-                    name: registered.stored_name().to_owned(),
-                    size: crate::pg_type::column_size(ty)?,
-                    array_dimensions,
-                })
-            })
+            .map(|&ty| crate::typing::storage_declaration(ty, &schema).map(|(_, decl)| decl))
             .collect()
     }
     fn finish(&self) -> Result<StatementTypes> {
@@ -982,7 +969,6 @@ fn assign_insert_row(typer: &Typer<'_>, row: &mut [TypedExpr], columns: &[Column
 /// Read argument types before replacing columns and subqueries with
 /// their execution forms. An engine argument has no source binding.
 fn lower_expression(
-    _schema: &Schema,
     syms: &SymbolTable,
     expr: &mut ast::Expr,
     params: &BTreeMap<u32, u32>,
@@ -1031,9 +1017,7 @@ fn lower_expression(
             schema_expr.lowered = true;
         }
     }
-    ast::for_each_child_mut(expr, &mut |child| {
-        lower_expression(_schema, syms, child, params)
-    })?;
+    ast::for_each_child_mut(expr, &mut |child| lower_expression(syms, child, params))?;
     // Matching an ORDER BY key depends on whether NULLS LAST was
     // explicit. Apply the default only after the typer records the key.
     if let Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. } =
@@ -1407,23 +1391,6 @@ fn scalar_array_list(args: &mut [Box<ast::Expr>], not: bool) -> Option<ast::Expr
         lhs: std::mem::take(value),
         not,
         rhs: std::mem::take(elements),
-    })
-}
-
-fn schema_type_name(schema: &Schema, oid: u32) -> Result<ast::Type> {
-    let oid = i64::from(oid);
-    let element = crate::pg_type::built_in_array_element(oid);
-    let (name, array) = if let Some(ty) = element.or_else(|| crate::pg_type::built_in_type(oid)) {
-        (ty.name.to_owned(), element.is_some())
-    } else {
-        let ty = crate::catalog::custom_type(schema, oid)
-            .ok_or_else(|| crate::error::not_supported(format!("type {oid}")))?;
-        (ty.def.stored_name().to_owned(), ty.array_oid == oid)
-    };
-    Ok(ast::Type {
-        name,
-        size: None,
-        array_dimensions: u32::from(array),
     })
 }
 
