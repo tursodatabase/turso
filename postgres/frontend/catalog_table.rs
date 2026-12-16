@@ -611,8 +611,16 @@ impl VirtualTable for CatalogVTab {
             active: None,
             filter: Filter::Idle,
             current: Current::Done,
+            filtered: false,
+            builtin_rows: Vec::new(),
             row: Vec::new(),
         })
+    }
+
+    /// A filter reads the tombstones and the stored rows again. A cursor
+    /// keeps only built-in rows, which do not change.
+    fn vopen_keeps_cursor(&self) -> bool {
+        true
     }
 
     /// Uses equalities on the first columns of the key to read only the
@@ -741,13 +749,28 @@ pub(crate) struct CatalogCursor {
     /// it returned IO.
     filter: Filter,
     current: Current,
-    /// The values of the current row, without `tableoid`.
+    /// Whether a filter ran on the cursor.
+    filtered: bool,
+    /// At the index of a built-in row, its values as the types of the
+    /// columns store them, once the cursor read the row. A conversion
+    /// parses text, and the cursor of the inner side of a join or of a
+    /// correlated subquery reads the same built-in rows for each outer row.
+    /// Empty until the cursor is filtered a second time, so that a cursor
+    /// that is filtered once keeps no rows.
+    builtin_rows: Vec<Option<Vec<Value>>>,
+    /// The values of the current row, without `tableoid`, when the row is
+    /// not in `builtin_rows`.
     row: Vec<Value>,
 }
 
 impl VirtualTableCursor for CatalogCursor {
     fn filter(&mut self, args: &[Value], _idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool> {
         if self.filter == Filter::Idle {
+            if self.filtered && self.builtin_rows.is_empty() {
+                self.builtin_rows
+                    .resize_with(self.catalog.rows.len(), || None);
+            }
+            self.filtered = true;
             let key_len = self.catalog.key().len();
             let prefix_len = usize::try_from(idx_num).unwrap_or(usize::MAX);
             if prefix_len > key_len || args.len() != prefix_len {
@@ -800,7 +823,7 @@ impl VirtualTableCursor for CatalogCursor {
     fn rowid(&self) -> i64 {
         match self.current {
             Current::Builtin(_) | Current::Stored(_) if self.catalog.key_is_rowid() => {
-                match &self.row[0] {
+                match &self.values()[0] {
                     Value::Numeric(Numeric::Integer(oid)) => *oid,
                     other => {
                         unreachable!("the oid of a row of {} is {other:?}", self.catalog.name())
@@ -818,13 +841,24 @@ impl VirtualTableCursor for CatalogCursor {
             Current::Done => Value::Null,
             // `tableoid` is the column after the columns of the catalog.
             _ if column == self.catalog.column_count() => Value::from_i64(self.catalog.table_oid),
-            _ => self.row[column].clone(),
+            _ => self.values()[column].clone(),
         };
         Ok(IOResult::Done(value))
     }
 }
 
 impl CatalogCursor {
+    /// The values of the current row, without `tableoid`.
+    fn values(&self) -> &[Value] {
+        match self.current {
+            Current::Builtin(index) if !self.builtin_rows.is_empty() => self.builtin_rows[index]
+                .as_deref()
+                .expect("advance converts a built-in row before it makes the row current"),
+            Current::Builtin(_) | Current::Stored(_) => &self.row,
+            Current::Done => unreachable!("{} has no current row", self.catalog.name()),
+        }
+    }
+
     /// Starts a filter that reads the rows whose key starts with `prefix`.
     /// Returns the first step of the filter.
     fn start(&mut self, prefix: &[i64]) -> Result<Filter> {
@@ -916,9 +950,16 @@ impl CatalogCursor {
     fn advance(&mut self) -> IOResultOr<bool> {
         let deleted = &self.deleted;
         if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
-            self.row.clear();
-            self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
-            self.catalog.convert_row(&self.conn, &mut self.row)?;
+            if self.builtin_rows.is_empty() {
+                self.row.clear();
+                self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
+                self.catalog.convert_row(&self.conn, &mut self.row)?;
+            } else if self.builtin_rows[index].is_none() {
+                let mut row = Vec::with_capacity(self.catalog.column_count());
+                self.catalog.rows.row(index, &mut ValueRow(&mut row));
+                self.catalog.convert_row(&self.conn, &mut row)?;
+                self.builtin_rows[index] = Some(row);
+            }
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }

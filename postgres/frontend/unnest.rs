@@ -44,6 +44,11 @@ impl VirtualTable for Unnest {
         })
     }
 
+    /// A filter reads its arrays from its arguments.
+    fn vopen_keeps_cursor(&self) -> bool {
+        true
+    }
+
     fn best_index(
         &self,
         constraints: &[ConstraintInfo],

@@ -48,6 +48,11 @@ impl VirtualTable for SetReturningFunction {
         })
     }
 
+    /// A filter makes its rows from its arguments.
+    fn vopen_keeps_cursor(&self) -> bool {
+        true
+    }
+
     fn best_index(
         &self,
         constraints: &[ConstraintInfo],
