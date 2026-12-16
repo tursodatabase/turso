@@ -37,7 +37,7 @@ rustc-hash = "2.0"
 [features]
 default = ["fts"]
 live-queries = ["turso_core/live-queries"]
-bench = ["turso_core/bench"]
+bench = ["turso_core/bench", "live-queries"]
 nanosecond-bench = ["bench", "turso_core/nanosecond-bench"]
 codspeed = ["bench", "turso_core/codspeed"]
 fts = ["turso_core/fts"]
