@@ -1108,8 +1108,8 @@ pub(crate) struct CallerRegisters {
 
 impl CallerRegisters {
     /// The value of parameter `index` of the subprogram.
-    fn parameter(&self, index: NonZero<usize>) -> Value {
-        self.registers[self.register(index)].get_value().clone()
+    fn parameter_ref(&self, index: NonZero<usize>) -> &Value {
+        self.registers[self.register(index)].get_value()
     }
 
     /// Sets parameter `index` of the subprogram to `value`.
@@ -2637,6 +2637,32 @@ impl PreparedProgram {
     }
 }
 
+/// Validate the value limits and the row limit of a result row before it is
+/// exposed. Every result path, including EXPLAIN and EXPLAIN QUERY PLAN,
+/// calls this helper.
+fn check_result_row(state: &ProgramState, start_reg: usize, count: usize) -> Result<()> {
+    let limits = state.sql_limits;
+    let row_limit = limits.row_bytes();
+    let mut bytes = 0u64;
+    for index in start_reg..start_reg + count {
+        let value = state.registers[index].get_value();
+        value.check_value_limit(&limits)?;
+        if row_limit.is_some() {
+            bytes = bytes.saturating_add(match value {
+                Value::Numeric(_) => 8,
+                Value::Null => 1,
+                _ => u64::try_from(value.payload_bytes()).unwrap_or(u64::MAX),
+            });
+        }
+    }
+    if let Some(limit) = row_limit {
+        if bytes > limit as u64 {
+            return Err(LimboError::TooBig);
+        }
+    }
+    Ok(())
+}
+
 impl Program {
     #[inline]
     pub fn prepared(&self) -> &Arc<PreparedProgram> {
@@ -2830,6 +2856,7 @@ impl Program {
         state.registers.set_value(5, p4);
         state.registers.set_int(6, p5);
         state.registers.set_value(7, Value::from_text(comment));
+        check_result_row(state, 0, EXPLAIN_COLUMNS.len())?;
         state.result_row = Some(Row {
             values: &state.registers[0] as *const Register,
             count: EXPLAIN_COLUMNS.len(),
@@ -2883,6 +2910,7 @@ impl Program {
             state
                 .registers
                 .set_value(3, Value::from_text(detail.to_string()));
+            check_result_row(state, 0, EXPLAIN_QUERY_PLAN_COLUMNS.len())?;
             state.result_row = Some(Row {
                 values: &state.registers[0] as *const Register,
                 count: EXPLAIN_QUERY_PLAN_COLUMNS.len(),
@@ -2925,6 +2953,7 @@ impl Program {
             0,
             Value::from_text(crate::translate::eqp::program_plan_json(self)),
         );
+        check_result_row(state, 0, EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len())?;
         state.result_row = Some(Row {
             values: &state.registers[0] as *const Register,
             count: EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(),

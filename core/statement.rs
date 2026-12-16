@@ -780,6 +780,7 @@ impl Statement {
     ) -> Result<StepResult> {
         const MAX_SCHEMA_RETRY: usize = 50;
         let mut reprepares = 0;
+        let execution_limits = self.state.sql_limits;
         for attempt in 0..MAX_SCHEMA_RETRY {
             // Only reprepare if we still need to update schema
             if !matches!(&res, Err(err) if matches!(**err, LimboError::SchemaUpdated)) {
@@ -806,6 +807,9 @@ impl Statement {
                 self.release_active_root_if_counted(true);
                 return Err(err);
             }
+            // reprepare resets ProgramState; keep the snapshot of this
+            // statement execution for the retry.
+            self.state.snapshot_sql_limits(execution_limits);
             res = self.program.step(
                 &mut self.state,
                 &self.connection,
@@ -938,6 +942,8 @@ impl Statement {
                 }
                 self.state.stop_counting_as_reader(&self.connection);
                 self.state.reset(None, None);
+                // The Busy retry is still the same statement execution.
+                self.state.snapshot_sql_limits(execution_limits);
             }
         }
 

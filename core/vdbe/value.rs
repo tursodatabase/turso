@@ -2051,13 +2051,22 @@ impl Value {
             return Ok(Value::Null);
         }
 
-        let Some(separator) = registers
+        let separator_value = registers
             .next()
-            .expect("registers should have at least one element after length check")
-            .try_text_ref(limit)?
-        else {
+            .expect("registers should have at least one element after length check");
+        if matches!(separator_value, Value::Null) {
             return Ok(Value::Null);
+        }
+        let value_len = |value: &Value| -> usize {
+            match value {
+                Value::Null => 0,
+                Value::Text(text) => text.as_str().len(),
+                Value::Blob(blob) => lossy_utf8_len(blob),
+                Value::Numeric(Numeric::Integer(i)) => IntegerText::new(*i).as_str().len(),
+                Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)).len(),
+            }
         };
+        let separator_len = value_len(separator_value);
 
         // SQLite inserts the separator only after at least one byte of an
         // earlier argument, so an empty leading argument does not start the
@@ -2069,13 +2078,7 @@ impl Value {
             if matches!(value, Value::Null) {
                 continue;
             }
-            let len = match value {
-                Value::Null => unreachable!("NULL parts are skipped"),
-                Value::Text(text) => text.as_str().len(),
-                Value::Blob(blob) => lossy_utf8_len(blob),
-                Value::Numeric(Numeric::Integer(i)) => IntegerText::new(*i).as_str().len(),
-                Value::Numeric(Numeric::Float(f)) => format_float(f64::from(*f)).len(),
-            };
+            let len = value_len(value);
             parts.push((value, len));
         }
         // Everything before the first non-empty argument joins to an empty
@@ -2086,21 +2089,35 @@ impl Value {
             .position(|(_, len)| *len > 0)
             .unwrap_or(parts.len());
         let parts = &parts[first_non_empty..];
-        let separators = separator
-            .len()
+        let separators = separator_len
             .checked_mul(parts.len().saturating_sub(1))
             .ok_or(LimboError::TooBig)?;
         let result_len = parts.iter().try_fold(separators, |n, (_, len)| {
             n.checked_add(*len).ok_or(LimboError::TooBig)
         })?;
         check_length(result_len, limit)?;
+        // Convert the separator only when it is actually emitted and its
+        // lossy conversion fits the limit.
+        let separator = if parts.len() > 1 {
+            Some(
+                separator_value
+                    .try_text_ref(limit)?
+                    .expect("non-NULL concat_ws separator converts to text"),
+            )
+        } else {
+            None
+        };
         let mut result = String::new();
         result
             .try_reserve_exact(result_len)
             .map_err(|_| LimboError::OutOfMemory)?;
         for (index, (value, _)) in parts.iter().enumerate() {
             if index > 0 {
-                result.push_str(&separator);
+                result.push_str(
+                    separator
+                        .as_deref()
+                        .expect("a separator exists when parts are joined"),
+                );
             }
             let part = value
                 .try_text_ref(limit)?

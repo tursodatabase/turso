@@ -480,6 +480,8 @@ static CHARACTER_TYPE_OK: [u8; 256] = make_character_type_ok_table();
 #[derive(Debug, Clone, PartialEq)]
 pub struct Jsonb {
     data: ValueBlob,
+    /// Maximum size while parsing with a caller's byte budget.
+    parse_limit: usize,
 }
 
 impl TryClone for Jsonb {
@@ -1060,6 +1062,7 @@ impl Jsonb {
     pub fn empty() -> Self {
         Self {
             data: <ValueBlob as TursoAllocExt>::new(),
+            parse_limit: usize::MAX,
         }
     }
 
@@ -1067,7 +1070,54 @@ impl Jsonb {
     pub fn new(capacity: usize) -> std::result::Result<Self, TryReserveError> {
         Ok(Self {
             data: <ValueBlob as TursoTryWithCapacityExt>::try_with_capacity_ext(capacity)?,
+            parse_limit: usize::MAX,
         })
+    }
+
+    #[inline]
+    fn check_parse_budget(&self, extra: usize) -> PResult<()> {
+        let Some(new_len) = self.data.len().checked_add(extra) else {
+            return Err(PError::TooBig);
+        };
+        if new_len > self.parse_limit {
+            return Err(PError::TooBig);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn reserve_parsed(&mut self, extra: usize) -> PResult<()> {
+        let extra = if self.parse_limit == usize::MAX {
+            extra
+        } else {
+            extra
+                .min(self.parse_limit.saturating_sub(self.data.len()))
+                .min(4096)
+        };
+        self.data
+            .try_reserve(extra)
+            .map_err(TryReserveError::from)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_parsed(&mut self, byte: u8) -> PResult<()> {
+        self.check_parse_budget(1)?;
+        if self.parse_limit != usize::MAX {
+            self.data.try_reserve(1).map_err(TryReserveError::from)?;
+        }
+        self.data.push(byte);
+        Ok(())
+    }
+
+    #[inline]
+    fn extend_parsed(&mut self, bytes: &[u8]) -> PResult<()> {
+        self.check_parse_budget(bytes.len())?;
+        self.data
+            .try_reserve(bytes.len())
+            .map_err(TryReserveError::from)?;
+        self.data.extend_from_slice(bytes);
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -1945,9 +1995,9 @@ impl Jsonb {
     #[inline(always)]
     fn start_container(&mut self, element_type: ElementType, remaining: usize) -> Result<usize> {
         let header_pos = self.len();
-        self.data.try_reserve(remaining + 3)?;
-        self.data.push(element_type as u8 | (SIZE_MARKER_8BIT << 4));
-        self.data.push(0);
+        self.reserve_parsed(remaining + 3)?;
+        self.push_parsed(element_type as u8 | (SIZE_MARKER_8BIT << 4))?;
+        self.push_parsed(0)?;
         Ok(header_pos)
     }
 
@@ -1990,7 +2040,8 @@ impl Jsonb {
             2 => {}
             header_len => {
                 let extra = header_len - 2;
-                self.data.try_reserve(extra)?;
+                self.check_parse_budget(extra)?;
+                self.reserve_parsed(extra)?;
                 self.data.resize(payload_end + extra, 0);
                 self.data
                     .copy_within(payload_start..payload_end, payload_start + extra);
@@ -2037,7 +2088,7 @@ impl Jsonb {
 
             // Write header and content
             if let Some(&header) = TEXT_HEADERS.get(len) {
-                self.data.push(header);
+                self.push_parsed(header)?;
             } else {
                 self.write_element_header(header_pos, ElementType::TEXT, len, false)
                     .map_err(|_| PError::Message {
@@ -2046,7 +2097,7 @@ impl Jsonb {
                     })?;
             }
 
-            self.data.extend_from_slice(&rest[..len]);
+            self.extend_parsed(&rest[..len])?;
             return Ok(end_pos + 1); // Skip past closing quote
         }
 
@@ -2069,15 +2120,15 @@ impl Jsonb {
             let len = plain_part_len(rest, b'"');
             if rest.get(len) == Some(&b'"') {
                 if let Some(&header) = TEXT_HEADERS.get(len) {
-                    self.data.push(header);
+                    self.push_parsed(header)?;
                 } else if len <= 0xFF {
                     self.data
                         .push(ElementType::TEXT as u8 | (SIZE_MARKER_8BIT << 4));
-                    self.data.push(len as u8);
+                    self.push_parsed(len as u8)?;
                 } else {
                     return self.deserialize_string(input, pos, info);
                 }
-                self.data.extend_from_slice(&rest[..len]);
+                self.extend_parsed(&rest[..len])?;
                 return Ok(pos + len + 2);
             }
         }
@@ -2187,7 +2238,7 @@ impl Jsonb {
         }
         self.write_element_header(string_start, element_type, pos - start, false)
             .map_err(|_| parse_error("Failed to write header", pos))?;
-        self.data.extend_from_slice(&input[start..pos]);
+        self.extend_parsed(&input[start..pos])?;
         Ok(pos + 1) // Skip past closing quote
     }
 
@@ -2221,7 +2272,7 @@ impl Jsonb {
                 pos - 1,
             ));
         } else {
-            self.data.push(first);
+            self.push_parsed(first)?;
             len += 1;
         }
 
@@ -2239,12 +2290,12 @@ impl Jsonb {
             if input[pos] == b'\\' {
                 // is_unquoted_key_char accepts a backslash only before u and
                 // four hex digits.
-                self.data.extend_from_slice(&input[pos..pos + 6]);
+                self.extend_parsed(&input[pos..pos + 6])?;
                 len += 6;
                 pos += 6;
                 element_type = ElementType::TEXTJ;
             } else {
-                self.data.push(input[pos]);
+                self.push_parsed(input[pos])?;
                 len += 1;
                 pos += 1;
             }
@@ -2285,7 +2336,7 @@ impl Jsonb {
                 is_json5 = true;
                 pos += 1;
             } else {
-                self.data.push(input[pos]);
+                self.push_parsed(input[pos])?;
                 pos += 1;
                 len += 1;
             }
@@ -2308,7 +2359,7 @@ impl Jsonb {
 
         // Check for hex (JSON5)
         if pos < input.len() && input[pos] == b'0' && pos + 1 < input.len() {
-            self.data.push(input[pos]);
+            self.push_parsed(input[pos])?;
             pos += 1;
             len += 1;
             has_digit = true;
@@ -2318,12 +2369,12 @@ impl Jsonb {
                 && is_hex_digit(input[pos + 1])
             {
                 // Hexadecimal number
-                self.data.push(input[pos]);
+                self.push_parsed(input[pos])?;
                 pos += 1;
                 len += 1;
 
                 while pos < input.len() && is_hex_digit(input[pos]) {
-                    self.data.push(input[pos]);
+                    self.push_parsed(input[pos])?;
                     pos += 1;
                     len += 1;
                 }
@@ -2375,7 +2426,7 @@ impl Jsonb {
             // leading-plus number such as +9e999 stores the same
             // payload; both meanings render as 9e999 and extract as an
             // infinite REAL, so they never need to be told apart.
-            self.data.extend_from_slice(b"9e999");
+            self.extend_parsed(b"9e999")?;
             self.write_element_header(
                 num_start,
                 ElementType::FLOAT5,
@@ -2394,7 +2445,7 @@ impl Jsonb {
         while pos < input.len() {
             match input[pos] {
                 b'0'..=b'9' => {
-                    self.data.push(input[pos]);
+                    self.push_parsed(input[pos])?;
                     pos += 1;
                     len += 1;
                     // Exponent digits do not count as mantissa digits:
@@ -2414,7 +2465,7 @@ impl Jsonb {
                     }
                     seen_dot = true;
                     is_float = true;
-                    self.data.push(input[pos]);
+                    self.push_parsed(input[pos])?;
                     pos += 1;
                     len += 1;
 
@@ -2435,13 +2486,13 @@ impl Jsonb {
                     }
                     is_float = true;
                     in_exponent = true;
-                    self.data.push(input[pos]);
+                    self.push_parsed(input[pos])?;
                     pos += 1;
                     len += 1;
 
                     // Optional sign after exponent
                     if pos < input.len() && (input[pos] == b'+' || input[pos] == b'-') {
-                        self.data.push(input[pos]);
+                        self.push_parsed(input[pos])?;
                         pos += 1;
                         len += 1;
                     }
@@ -2512,7 +2563,7 @@ impl Jsonb {
         }
 
         pos += true_lit.len();
-        self.data.push(ElementType::TRUE as u8);
+        self.push_parsed(ElementType::TRUE as u8)?;
 
         Ok(pos)
     }
@@ -2529,7 +2580,7 @@ impl Jsonb {
         }
 
         pos += false_lit.len();
-        self.data.push(ElementType::FALSE as u8);
+        self.push_parsed(ElementType::FALSE as u8)?;
 
         Ok(pos)
     }
@@ -2556,7 +2607,7 @@ impl Jsonb {
             && input[pos + 3] == b'l'
         {
             pos += 4;
-            self.data.push(ElementType::NULL as u8);
+            self.push_parsed(ElementType::NULL as u8)?;
             return Ok(pos);
         }
 
@@ -2568,7 +2619,7 @@ impl Jsonb {
         {
             pos += 3;
             info.has_json5 = true;
-            self.data.push(ElementType::NULL as u8);
+            self.push_parsed(ElementType::NULL as u8)?;
             return Ok(pos);
         }
 
@@ -2588,6 +2639,7 @@ impl Jsonb {
         if payload_size <= 11 && !size_might_change {
             let header_byte = (element_type as u8) | ((payload_size as u8) << 4);
             if cursor == self.len() {
+                self.check_parse_budget(1)?;
                 self.data.try_push(header_byte)?;
             } else {
                 self.data[cursor] = header_byte;
@@ -2600,6 +2652,7 @@ impl Jsonb {
         let header_len = header_bytes.len();
 
         if cursor == self.len() {
+            self.check_parse_budget(header_len)?;
             self.data.try_extend(header_bytes.iter().copied())?;
             return Ok(header_len);
         }
@@ -2615,6 +2668,7 @@ impl Jsonb {
 
         match new_len.cmp(&old_len) {
             std::cmp::Ordering::Greater => {
+                self.check_parse_budget(new_len - old_len)?;
                 self.data.try_reserve(new_len - old_len)?;
                 self.data.splice(
                     cursor + old_len..cursor + old_len,
@@ -2642,6 +2696,20 @@ impl Jsonb {
         let mut result = Self::new(input.len() + PARSE_CAPACITY_SLACK)?;
         let info = result.parse_reserved(input.as_bytes())?;
         Ok((result, info))
+    }
+
+    /// Parses JSON text and stops with [PError::TooBig] when the JSONB output
+    /// would exceed `max_bytes`, without allocating for the whole output.
+    fn from_str_bounded(input: &str, max_bytes: usize) -> PResult<Self> {
+        let capacity = input
+            .len()
+            .saturating_add(PARSE_CAPACITY_SLACK)
+            .min(max_bytes.saturating_add(PARSE_CAPACITY_SLACK));
+        let mut result = Self::new(capacity)?;
+        result.parse_limit = max_bytes;
+        result.parse_reserved(input.as_bytes())?;
+        result.parse_limit = usize::MAX;
+        Ok(result)
     }
 
     /// Replaces the document with the JSONB of the JSON text `input`, in the
@@ -2690,6 +2758,22 @@ impl Jsonb {
         }
     }
 
+    /// Like [Self::from_str_with_mode], with a maximum encoded JSONB size.
+    pub(super) fn from_str_with_mode_bounded(
+        input: &str,
+        mode: Conv,
+        max_bytes: usize,
+    ) -> PResult<Self> {
+        if matches!(mode, Conv::ToString) {
+            if string_literal_element_len(input) > max_bytes {
+                return Err(PError::TooBig);
+            }
+            Jsonb::from_string_literal(input)
+        } else {
+            Jsonb::from_str_bounded(input, max_bytes)
+        }
+    }
+
     /// Makes the JSONB string element for `text` used as a JSON string.
     ///
     /// The result is the element that the parser makes for `text` with each
@@ -2730,6 +2814,7 @@ impl Jsonb {
     pub fn from_raw_data(data: &[u8]) -> std::result::Result<Self, TryReserveError> {
         Ok(Self {
             data: value_blob_from_slice(data)?,
+            parse_limit: usize::MAX,
         })
     }
 
@@ -3703,6 +3788,37 @@ pub(crate) fn string_literal_element_len(text: &str) -> usize {
         }
     }
     let payload_size = bytes.len() + escapes;
+    JsonbHeader::new(element_type, payload_size)
+        .into_bytes()
+        .as_bytes()
+        .len()
+        + payload_size
+}
+
+/// The number of bytes of the JSONB string element for the lossy UTF-8
+/// conversion of `bytes`, without allocating the converted string.
+pub(crate) fn lossy_string_literal_element_len(bytes: &[u8]) -> usize {
+    let mut element_type = ElementType::TEXT;
+    let mut escapes = 0usize;
+    let mut payload_size = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        for &byte in chunk.valid().as_bytes() {
+            payload_size += 1;
+            if byte == b'\\' || byte == b'"' {
+                escapes += 1;
+                if element_type == ElementType::TEXT {
+                    element_type = ElementType::TEXTJ;
+                }
+            } else if byte <= 0x1F {
+                element_type = ElementType::TEXT5;
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            // Each invalid sequence becomes one U+FFFD.
+            payload_size += 3;
+        }
+    }
+    let payload_size = payload_size + escapes;
     JsonbHeader::new(element_type, payload_size)
         .into_bytes()
         .as_bytes()
@@ -5028,6 +5144,17 @@ mod tests {
     fn parse_has_json5(input: &str) -> bool {
         let (_, info) = Jsonb::from_str_tracking(input).unwrap();
         info.has_json5
+    }
+
+    #[test]
+    fn bounded_parsing_stops_at_the_budget() {
+        let input = format!("\"{}\"", "a".repeat(100));
+        assert!(matches!(
+            Jsonb::from_str_with_mode_bounded(&input, Conv::NotStrict, 8),
+            Err(PError::TooBig)
+        ));
+        let parsed = Jsonb::from_str_with_mode_bounded("\"a\"", Conv::NotStrict, 8).unwrap();
+        assert_eq!(parsed.len(), 2);
     }
 
     /// The inline path for double-quoted strings writes the same bytes as
@@ -6722,7 +6849,10 @@ mod path_operations_tests {
             0xFB, // ARRAY type (11) with 8-byte payload size marker (15 << 4)
             0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, // huge payload size
         ];
-        let jsonb = Jsonb { data: malformed };
+        let jsonb = Jsonb {
+            data: malformed,
+            parse_limit: usize::MAX,
+        };
 
         // Should return an error instead of panicking with overflow
         let result = jsonb.array_len();
@@ -6833,6 +6963,7 @@ mod path_operations_tests {
 
         let mut jsonb = Jsonb {
             data: crate::alloc::vec![0x8B, 0xC7, 0xC8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            parse_limit: usize::MAX,
         };
         let mut delete = DeleteOperation;
         assert!(
@@ -6845,6 +6976,7 @@ mod path_operations_tests {
     fn element_end_rejects_overflow_and_out_of_range() {
         let jsonb = Jsonb {
             data: crate::alloc::vec![0x0C, 0x00],
+            parse_limit: usize::MAX,
         };
 
         // Sum overflows usize (the 8-byte size marker can declare this).

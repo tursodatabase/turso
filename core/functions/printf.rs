@@ -559,30 +559,45 @@ impl FormatSpec {
         // In SQLite SQL context, %c takes the first character of the string representation
         let c = match value {
             Value::Text(t) => t.value.chars().next().unwrap_or('\0'),
-            Value::Blob(b) => {
-                let bytes = sqlite_bytes_prefix(b);
-                if let Some(chunk) = bytes.utf8_chunks().next() {
-                    if !chunk.valid().is_empty() {
-                        chunk.valid().chars().next().unwrap_or('\0')
-                    } else if !chunk.invalid().is_empty() {
-                        '\u{FFFD}'
-                    } else {
-                        '\0'
-                    }
-                } else {
-                    '\0'
-                }
-            }
+            Value::Blob(b) => first_lossy_char(sqlite_bytes_prefix(b)),
             _ => {
                 let s = coerce_to_string(value);
                 s.chars().next().unwrap_or('\0')
             }
         };
 
-        // Precision on %c repeats the character that many times (default 1)
+        // Precision on %c repeats the character that many times (default 1).
+        // Width for %c counts characters, not UTF-8 bytes.
         let repeat = self.precision.unwrap_or(1).max(1);
-        let s: String = std::iter::repeat_n(c, repeat).collect();
-        self.write_text(output, &s);
+        let width = self.width.unwrap_or(0);
+        let pad_len = width.saturating_sub(repeat);
+        let Some(content_bytes) = c.len_utf8().checked_mul(repeat) else {
+            output.fail_too_big();
+            return;
+        };
+        let Some(total_bytes) = content_bytes.checked_add(pad_len) else {
+            output.fail_too_big();
+            return;
+        };
+        if total_bytes > output.remaining() {
+            output.fail_too_big();
+            return;
+        }
+        if self.flags.left_justify {
+            for _ in 0..repeat {
+                output.push(c);
+            }
+            for _ in 0..pad_len {
+                output.push(' ');
+            }
+        } else {
+            for _ in 0..pad_len {
+                output.push(' ');
+            }
+            for _ in 0..repeat {
+                output.push(c);
+            }
+        }
     }
 
     fn format_sql_quote(&self, output: &mut TextBuilder, value: &Value) -> crate::Result<()> {
@@ -900,6 +915,28 @@ impl FormatSpec {
     }
 }
 
+/// The first character of the lossy UTF-8 conversion of `bytes`, inspecting
+/// at most one UTF-8 sequence.
+fn first_lossy_char(bytes: &[u8]) -> char {
+    let Some(&first) = bytes.first() else {
+        return '\0';
+    };
+    if first < 0x80 {
+        return first as char;
+    }
+    let width = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 1,
+    };
+    let end = bytes.len().min(width);
+    std::str::from_utf8(&bytes[..end])
+        .ok()
+        .and_then(|text| text.chars().next())
+        .unwrap_or('\u{FFFD}')
+}
+
 /// The text prefix that printf reads for a value, truncated to `precision`
 /// bytes or characters before it is materialized. A BLOB is converted chunk
 /// by chunk, so a precision-limited result never converts the whole value and
@@ -925,6 +962,12 @@ fn text_prefix_for_printf<'a>(
             };
             let mut out = String::new();
             if char_precision {
+                // Each output character consumes at most 4 input bytes. Stop
+                // after enough characters to reach precision or prove that
+                // the output bytes exceed the limit.
+                let chars_to_inspect = precision.min(max_bytes.saturating_add(1));
+                let byte_bound = chars_to_inspect.saturating_mul(4).saturating_add(4);
+                let bytes = &bytes[..bytes.len().min(byte_bound)];
                 let mut chars = 0usize;
                 'chars: for chunk in bytes.utf8_chunks() {
                     for ch in chunk.valid().chars() {
@@ -938,6 +981,9 @@ fn text_prefix_for_printf<'a>(
                         if out.len() > max_bytes {
                             return Err(crate::LimboError::TooBig);
                         }
+                        if chars >= precision {
+                            break 'chars;
+                        }
                     }
                     if !chunk.invalid().is_empty() && chars < precision {
                         out.try_reserve(3)
@@ -947,9 +993,18 @@ fn text_prefix_for_printf<'a>(
                         if out.len() > max_bytes {
                             return Err(crate::LimboError::TooBig);
                         }
+                        if chars >= precision {
+                            break 'chars;
+                        }
                     }
                 }
             } else {
+                let byte_bound = if precision > max_bytes.saturating_add(3) {
+                    max_bytes.saturating_add(4)
+                } else {
+                    precision.saturating_add(4)
+                };
+                let bytes = &bytes[..bytes.len().min(byte_bound)];
                 'bytes: for chunk in bytes.utf8_chunks() {
                     for ch in chunk.valid().chars() {
                         if out.len().saturating_add(ch.len_utf8()) > precision {
@@ -964,7 +1019,7 @@ fn text_prefix_for_printf<'a>(
                     }
                     if !chunk.invalid().is_empty() {
                         if out.len().saturating_add(3) > precision {
-                            break;
+                            break 'bytes;
                         }
                         out.try_reserve(3)
                             .map_err(|_| crate::LimboError::OutOfMemory)?;
@@ -1980,6 +2035,18 @@ mod tests {
         let format = Value::build_text("%c");
         let result = exec_printf_values_with_limit(&format, &[&invalid], 4).unwrap();
         assert_eq!(result, Value::build_text("\u{FFFD}"));
+
+        let format = Value::build_text("%!.2s");
+        let result = exec_printf_values_with_limit(&format, &[&invalid], 20).unwrap();
+        assert_eq!(result, Value::build_text("\u{FFFD}\u{FFFD}"));
+    }
+
+    #[test]
+    fn test_printf_character_width_counts_characters() {
+        assert_eq!(
+            exec_printf(&[text("%4c"), text("é")]).unwrap(),
+            *text("   é").get_value()
+        );
     }
 
     #[test]

@@ -171,13 +171,31 @@ use crate::vdbe::vacuum::{
 
 #[cfg(feature = "json")]
 use crate::{
-    function::JsonFunc, json, json::append_dbtype_as_jsonb_bounded, json::ensure_blob_arg_is_jsonb,
-    json::get_json, json::is_json_valid, json::json_array, json::json_array_length,
-    json::json_arrow_extract, json::json_arrow_shift_extract, json::json_edit,
-    json::json_error_position, json::json_extract, json::json_from_raw_bytes_agg,
-    json::json_object, json::json_patch, json::json_quote, json::json_remove, json::json_type,
-    json::jsonb, json::raw_jsonb_element_len, json::Conv, json::OutputVariant,
-    json::PathOperationMode, vdbe::value::sqlite_text_prefix,
+    function::JsonFunc,
+    json,
+    json::append_dbtype_as_jsonb_bounded,
+    json::ensure_blob_arg_is_jsonb,
+    json::get_json,
+    json::is_json_valid,
+    json::json_array,
+    json::json_array_length,
+    json::json_arrow_extract,
+    json::json_arrow_shift_extract,
+    json::json_edit,
+    json::json_error_position,
+    json::json_extract,
+    json::json_from_raw_bytes_agg,
+    json::json_object,
+    json::json_patch,
+    json::json_quote,
+    json::json_remove,
+    json::json_type,
+    json::jsonb,
+    json::raw_jsonb_element_len,
+    json::Conv,
+    json::OutputVariant,
+    json::PathOperationMode,
+    vdbe::value::{sqlite_bytes_prefix, sqlite_text_prefix},
 };
 
 use super::{Program, ProgramState, Register};
@@ -3598,6 +3616,13 @@ pub fn op_make_record<C, P>(
         }
     }
 
+    // Affinity conversion can turn a number into text that is longer than
+    // max_value_bytes. Validate every field before packing the record; the
+    // opaque record itself is bounded only by the record ceiling.
+    for register in &state.registers[start_reg..start_reg + count] {
+        state.sql_limits.check_value(register.get_value())?;
+    }
+
     if dest_reg.wrapping_sub(start_reg) < count {
         return Err(LimboError::InternalError(format!(
             "MakeRecord: destination register {dest_reg} overlaps its source range {start_reg}..{}",
@@ -3721,8 +3746,9 @@ pub fn op_blob_read(
     );
     let off = blob_reg_usize(state, *offset, "BlobRead", "offset")?;
     let amt = blob_reg_usize(state, *amount, "BlobRead", "amount")?;
-    // The callee validates (off, amt) against the value's length before sizing `out`,
-    // so a hostile amount register cannot force an allocation here.
+    // Reject a requested read larger than the limit before the callee sizes
+    // `out`; the callee still validates (off, amt) against the value length.
+    state.sql_limits.check_value_bytes(amt)?;
     let mut out: crate::ValueBlob = TursoAllocExt::new();
     match blob_btree_cursor(state, *cursor, "BlobRead")?
         .blob_read_column(*column, off, amt, &mut out)
@@ -3832,31 +3858,7 @@ pub fn op_result_row(
             decode_array_register(state, *start_reg + column, element_output, connection)?;
         }
     }
-    let limits = state.sql_limits;
-    let row_limit = limits.row_bytes();
-    if row_limit.is_some() {
-        let mut bytes = 0u64;
-        for index in *start_reg..*start_reg + *count {
-            let value = state.registers[index].get_value();
-            value.check_value_limit(&limits)?;
-            bytes = bytes.saturating_add(match value {
-                Value::Numeric(_) => 8,
-                Value::Null => 1,
-                _ => u64::try_from(value.payload_bytes()).unwrap_or(u64::MAX),
-            });
-        }
-        if let Some(limit) = row_limit {
-            if bytes > limit as u64 {
-                return Err(LimboError::TooBig.into());
-            }
-        }
-    } else {
-        for index in *start_reg..*start_reg + *count {
-            state.registers[index]
-                .get_value()
-                .check_value_limit(&limits)?;
-        }
-    }
+    super::check_result_row(state, *start_reg, *count).map_err(Box::new)?;
     let row = Row {
         values: &state.registers[*start_reg] as *const Register,
         count: *count,
@@ -8096,8 +8098,22 @@ fn update_agg_payload_with_limit(
             };
             // SQLite skips rows whose object label is SQL NULL. A NULL value is
             // still encoded as JSON null, so only the key is filtered here.
-            let Some(label) = arg.cast_text_ref() else {
+            if matches!(arg, Value::Null) {
                 return Ok(());
+            }
+            let label_len = match arg {
+                Value::Text(text) => {
+                    jsonb::string_literal_element_len(sqlite_text_prefix(text.as_str()))
+                }
+                Value::Blob(blob) => {
+                    jsonb::lossy_string_literal_element_len(sqlite_bytes_prefix(blob))
+                }
+                other => {
+                    let Some(label) = other.cast_text_ref() else {
+                        return Ok(());
+                    };
+                    jsonb::string_literal_element_len(sqlite_text_prefix(&label))
+                }
             };
             ensure_blob_arg_is_jsonb(value.as_value_ref())?;
             let Value::Blob(vec) = &mut payload[0] else {
@@ -8110,8 +8126,6 @@ fn update_agg_payload_with_limit(
             // fails, the payload goes back to its length before the row.
             let len = vec.len();
             let appended = (|| {
-                let label = sqlite_text_prefix(&label);
-                let label_len = jsonb::string_literal_element_len(label);
                 let header_len = usize::from(vec.is_empty());
                 let total = vec
                     .len()
@@ -8126,7 +8140,19 @@ fn update_agg_payload_with_limit(
                 }
                 // Like jsonObjectStep in SQLite, the label is the text of the
                 // value up to its first NUL, while json_object() keeps the NUL.
-                jsonb::append_string_literal(vec, label)?;
+                match arg {
+                    Value::Text(text) => {
+                        jsonb::append_string_literal(vec, sqlite_text_prefix(text.as_str()))?;
+                    }
+                    Value::Blob(blob) => {
+                        let label = String::from_utf8_lossy(sqlite_bytes_prefix(blob));
+                        jsonb::append_string_literal(vec, &label)?;
+                    }
+                    other => {
+                        let label = other.cast_text_ref().expect("non-NULL label");
+                        jsonb::append_string_literal(vec, sqlite_text_prefix(&label))?;
+                    }
+                }
                 append_dbtype_as_jsonb_bounded(vec, value.as_value_ref(), Conv::NotStrict, limit)
             })();
             if appended.is_err() {
@@ -16213,8 +16239,13 @@ pub fn op_variable(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Variable { index, dest }, insn);
-    let value = state.get_parameter(*index);
-    state.sql_limits.check_value(&value)?;
+    let limits = state.sql_limits;
+    let value = state
+        .parameters
+        .get(index.get().saturating_sub(1))
+        .unwrap_or(&Value::Null);
+    limits.check_value(value)?;
+    let value = value.try_clone()?;
     state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -16228,12 +16259,16 @@ pub fn op_param(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Param { index, dest }, insn);
-    let value = state
-        .caller
-        .as_ref()
-        .expect("only a subprogram has a Param opcode, and its caller lends its registers")
-        .parameter(*index);
-    state.sql_limits.check_value(&value)?;
+    let limits = state.sql_limits;
+    let value = {
+        let caller = state
+            .caller
+            .as_ref()
+            .expect("only a subprogram has a Param opcode, and its caller lends its registers");
+        let value = caller.parameter_ref(*index);
+        limits.check_value(value)?;
+        value.try_clone()?
+    };
     state.registers.set_value(*dest, value);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -16875,9 +16910,13 @@ pub fn op_affinity(
         .into());
     }
 
+    let limits = state.sql_limits;
     let registers = &mut *state.registers.write(*start_reg..*start_reg + count.get());
     for (register, &affinity_code) in registers.iter_mut().zip(affinities.as_bytes()) {
         apply_affinity_char(register, Affinity::from_char_code(affinity_code));
+    }
+    for register in registers.iter() {
+        limits.check_value(register.get_value())?;
     }
 
     state.pc += 1;
