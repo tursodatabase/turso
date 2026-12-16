@@ -19,6 +19,7 @@ mod calls;
 mod convert;
 mod expressions;
 mod query;
+pub use query::{Arm, Place};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -333,6 +334,7 @@ enum ExprContext {
     Group,
     WindowDefinition,
     Values,
+    SingleRowInsert,
 }
 
 /// Metadata for table and subquery ids assigned by the core binder.
@@ -345,7 +347,7 @@ pub struct BoundStatement {
 }
 
 #[derive(Clone)]
-struct Typer<'a> {
+pub struct Typer<'a> {
     catalog: &'a dyn Catalog,
     read_literal: Option<&'a dyn LiteralReader>,
     context: Option<&'a dyn TypingContext>,
@@ -359,7 +361,7 @@ struct Typer<'a> {
     expr_context: ExprContext,
 }
 impl<'a> Typer<'a> {
-    fn new(
+    pub fn new(
         catalog: &'a dyn Catalog,
         inputs: Inputs<'a>,
         params: &'a RefCell<BTreeMap<u32, u32>>,

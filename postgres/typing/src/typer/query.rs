@@ -669,6 +669,7 @@ impl Typer<'_> {
                 q.clauses.push(e);
             }
             Place::Insert => {
+                self.expr_context = ExprContext::SingleRowInsert;
                 q.clauses.push(self.typed(expr)?);
             }
             Place::Assignment => {
@@ -742,9 +743,40 @@ impl Typer<'_> {
         Ok(())
     }
 
+    pub fn assigned(&self, e: &mut Expr, col: &Column, default: bool) -> Result<TypedExpr> {
+        if matches!(e, Expr::Default) {
+            return Ok(self
+                .construct("default", i64::from(col.ty.id.0), vec![])?
+                .with_modifier(col.ty.modifier.0));
+        }
+        let input = self.typed(e)?;
+        input.check_scalar("assignment")?;
+        if default && input.contains(|k| matches!(k, Kind::Column { .. })) {
+            return Err(reject("0A000", "default column reference"));
+        }
+        self.assign(input, col)
+    }
+
     pub fn order_target(&self, value: TypedExpr) -> Result<()> {
         self.require_comparison(&self.output(value)?, true)?;
         self.check_sort_collations()
+    }
+
+    pub fn assign(&self, input: TypedExpr, column: &Column) -> Result<TypedExpr> {
+        let source = input.oid();
+        self.convert(input, column.ty, Coercion::Assignment)
+            .map_err(|e| match e {
+                Error::Rejected(ref reason) if reason.sqlstate() == "42804" => reject(
+                    "42804",
+                    format!(
+                        "column \"{}\" is of type {} but expression is of type {}",
+                        column.name,
+                        self.catalog.format_type_name(i64::from(column.ty.id.0)),
+                        self.catalog.format_type_name(source)
+                    ),
+                ),
+                _ => e,
+            })
     }
 
     pub fn group_target(&self, arm: &mut Arm, index: usize) -> Result<()> {

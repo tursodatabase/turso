@@ -1,7 +1,6 @@
-//! Types Turso AST expressions by the PostgreSQL 18 rules: the type of each
-//! node, and the function each operator and cast runs. Reads the catalog
-//! through [Catalog] and the engine through [turso_ast::TypingContext]. Keeps
-//! no state.
+//! PostgreSQL 18 analysis of the translated Turso AST. [Typer] and
+//! [analyze_expr] resolve types and calls from the supplied catalog.
+//! [type_expr] also lowers the subset the execution frontend can run.
 
 mod builtins;
 pub mod catalog;
@@ -12,4 +11,7 @@ mod typer;
 pub use builtins::Builtins;
 pub use catalog::{CastRow, Catalog, FunctionRow, OperatorCandidate, OperatorRow};
 pub use execution::{coerce, common_type, type_expr, Coercion, Error, Unsupported};
-pub use typer::{analyze_expr, Analysis, Inputs, Kind, Node, TypedExpr, TypedQuery};
+pub use typer::{
+    analyze_expr, AggregateSortKey, Analysis, Arm, BoundStatement, Inputs, Kind, LiteralReader,
+    Node, Place, TypedExpr, TypedQuery, Typer,
+};
