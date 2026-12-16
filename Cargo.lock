@@ -7234,6 +7234,7 @@ dependencies = [
  "bitflags 2.13.2",
  "miette",
  "serde",
+ "smallvec",
  "strum",
  "strum_macros",
  "thiserror 2.0.16",

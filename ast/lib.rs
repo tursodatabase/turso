@@ -1545,14 +1545,31 @@ pub struct GroupBy {
     pub having: Option<Box<Expr>>, // HAVING clause on a non-aggregate query
 }
 
+/// The UTF-8 text of a [Name]. Most names are short, thus the text of a name
+/// of up to 16 bytes stays inline, and the parse of the name makes no
+/// allocation. With the `union` feature of smallvec, the list takes 24 bytes,
+/// as a `String` does.
+type NameText = smallvec::SmallVec<[u8; 16]>;
+
 /// identifier or string or `CROSS` or `FULL` or `INNER` or `LEFT` or `NATURAL` or `OUTER` or `RIGHT`.
 ///
 /// Two Names are equal if they refer to the same identifier, regardless of
 /// quoting style (e.g. `ABORT` and `"ABORT"` are the same identifier).
-#[derive(Clone, Debug, Eq)]
+#[derive(Clone, Eq)]
 pub struct Name {
     quote: Option<char>,
-    value: String,
+    /// Each constructor stores the bytes of a `str`, thus the bytes are UTF-8.
+    value: NameText,
+}
+
+impl std::fmt::Debug for Name {
+    /// The output of a derived `Debug` with a `String` value.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Name")
+            .field("quote", &self.quote)
+            .field("value", &self.as_str())
+            .finish()
+    }
 }
 
 impl PartialEq for Name {
@@ -1563,7 +1580,7 @@ impl PartialEq for Name {
 
 impl std::hash::Hash for Name {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.value.hash(state);
+        self.as_str().hash(state);
     }
 }
 
@@ -1573,7 +1590,7 @@ impl serde::Serialize for Name {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(&self.value)
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -1607,7 +1624,7 @@ impl Name {
     /// (e.g. if s = "\"str\"" - the name value will contain quotes and translation to SQL will give us """str""")
     pub fn exact(s: String) -> Self {
         Self {
-            value: s,
+            value: NameText::from_vec(s.into_bytes()),
             quote: None,
         }
     }
@@ -1617,15 +1634,15 @@ impl Name {
     }
     pub const fn empty() -> Self {
         Self {
-            value: String::new(),
+            value: NameText::new_const(),
             quote: None,
         }
     }
     /// Create a name parsed from a bracket-quoted identifier (`[name]`),
     /// remembering the bracket quoting so the name renders back as written.
-    pub const fn bracketed(s: String) -> Self {
+    pub fn bracketed(s: String) -> Self {
         Self {
-            value: s,
+            value: NameText::from_vec(s.into_bytes()),
             quote: Some('['),
         }
     }
@@ -1635,66 +1652,87 @@ impl Name {
         let bytes = s.as_bytes();
 
         if s.is_empty() {
-            return Name::exact(s.to_string());
+            return Name::empty();
         }
 
         if matches!(bytes[0], b'"' | b'\'' | b'`') {
             assert!(s.len() >= 2);
             assert!(bytes[bytes.len() - 1] == bytes[0]);
-            let s = match bytes[0] {
-                b'"' => s[1..s.len() - 1].replace("\"\"", "\""),
-                b'\'' => s[1..s.len() - 1].replace("''", "'"),
-                b'`' => s[1..s.len() - 1].replace("``", "`"),
-                _ => unreachable!(),
+            let quote = bytes[0] as char;
+            let inner = &s[1..s.len() - 1];
+            // A doubled quote stands for one quote. A name without one is
+            // copied as it is, without a String for the replace.
+            let doubled = [bytes[0]; 2];
+            let doubled = std::str::from_utf8(&doubled).expect("a quote is ASCII");
+            let value = if inner.contains(doubled) {
+                NameText::from_vec(inner.replace(doubled, &doubled[..1]).into_bytes())
+            } else {
+                NameText::from_slice(inner.as_bytes())
             };
             Name {
-                value: s,
-                quote: Some(bytes[0] as char),
+                value,
+                quote: Some(quote),
             }
         } else if bytes[0] == b'[' {
             assert!(s.len() >= 2);
             assert!(bytes[bytes.len() - 1] == b']');
-            Name::bracketed(s[1..s.len() - 1].to_string())
+            Name {
+                value: NameText::from_slice(&bytes[1..bytes.len() - 1]),
+                quote: Some('['),
+            }
         } else {
-            Name::exact(s.to_string())
+            Name {
+                value: NameText::from_slice(bytes),
+                quote: None,
+            }
         }
     }
 
     /// Return string value of the name
     pub fn as_str(&self) -> &str {
-        &self.value
+        // SAFETY: each constructor stores the bytes of a `str`, and no method
+        // changes them.
+        unsafe { std::str::from_utf8_unchecked(&self.value) }
     }
 
-    /// Return the string value of the name, without a copy.
+    /// Return the string value of the name. A name of more than 16 bytes
+    /// gives its buffer without a copy.
     pub fn into_string(self) -> String {
-        self.value
+        if !self.value.spilled() {
+            // A copy of the str has the exact size. `into_vec` collects an
+            // inline list into a Vec with room for 8 bytes or more.
+            return self.as_str().to_owned();
+        }
+        // SAFETY: as in `as_str`, the bytes are UTF-8.
+        unsafe { String::from_utf8_unchecked(self.value.into_vec()) }
     }
 
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)
     pub fn as_literal(&self) -> String {
-        format!("'{}'", self.value.replace("'", "''"))
+        format!("'{}'", self.as_str().replace("'", "''"))
     }
 
     /// Convert value to the name string (e.g. double-quoted string with escaped double quotes)
     pub fn as_ident(&self) -> String {
         // let's keep original quotes if they were set
         // (parser.rs tests validates that behaviour)
+        let text = self.as_str();
         if self.quote == Some('[') {
             // A `]` cannot be escaped inside a bracket-quoted identifier, so
             // fall back to double quotes when the name contains one.
-            if !self.value.contains(']') {
-                return format!("[{}]", self.value);
+            if !text.contains(']') {
+                return format!("[{text}]");
             }
-            return format!("\"{}\"", self.value.replace('"', "\"\""));
+            return format!("\"{}\"", text.replace('"', "\"\""));
         }
         if let Some(quote) = self.quote {
             let single = quote.to_string();
             let double = single.clone() + &single;
             return quote.to_string()
-                + self.value.replace(&single, &double).as_str()
+                + text.replace(&single, &double).as_str()
                 + quote.to_string().as_str();
         }
-        let value = self.value.as_bytes();
+        let value = text.as_bytes();
         let safe_char = |&c: &u8| c.is_ascii_alphanumeric() || c == b'_';
         let starts_with_digit = value.first().is_some_and(|c| c.is_ascii_digit());
         if !value.is_empty()
@@ -1702,9 +1740,9 @@ impl Name {
             && value.iter().all(safe_char)
             && !is_quotable_keyword(value)
         {
-            self.value.clone()
+            text.to_string()
         } else {
-            format!("\"{}\"", self.value.replace("\"", "\"\""))
+            format!("\"{}\"", text.replace("\"", "\"\""))
         }
     }
 
