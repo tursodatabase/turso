@@ -2480,7 +2480,7 @@ impl PostgreSQLTranslator {
         let tbl_name = self.qualified_name_from_range_var(relation)?;
 
         // Extract column names (empty means "all columns" in positional INSERT)
-        let columns: Vec<ast::Name> = insert
+        let mut columns: Vec<ast::Name> = insert
             .cols
             .iter()
             .map(|col_node| match &col_node.node {
@@ -2511,7 +2511,6 @@ impl PostgreSQLTranslator {
             Ok(pg_query::protobuf::OverridingKind::OverridingSystemValue) => true,
             _ => false,
         };
-        let has_explicit_columns = !columns.is_empty();
 
         // Translate ON CONFLICT clause (upsert)
         let upsert = self.translate_on_conflict(&insert.on_conflict_clause)?;
@@ -2547,8 +2546,7 @@ impl PostgreSQLTranslator {
             }
         };
 
-        let mut default_columns = Vec::new();
-        let (body, columns) = if !select_stmt.values_lists.is_empty() {
+        let mut body = if !select_stmt.values_lists.is_empty() {
             if !select_stmt.sort_clause.is_empty()
                 || select_stmt.limit_count.is_some()
                 || select_stmt.limit_offset.is_some()
@@ -2561,57 +2559,30 @@ impl PostgreSQLTranslator {
                     "Write INSERT ... SELECT * FROM (VALUES ...) AS v ORDER BY ... LIMIT n.",
                 ));
             }
-            // VALUES clause — compute which columns are DEFAULT in ALL rows.
-            let (rows, default_mask) =
-                self.translate_values(&select_stmt.values_lists, has_explicit_columns)?;
-            // Strip columns that use DEFAULT in every row. The INSERT still
-            // needs the INSERT privilege on them, as in PostgreSQL.
-            let mut filtered_columns: Vec<ast::Name> = Vec::new();
-            for (i, column) in columns.into_iter().enumerate() {
-                if default_mask.get(i).copied().unwrap_or(false) {
-                    default_columns.push(column);
-                } else {
-                    filtered_columns.push(column);
-                }
-            }
-            // If ALL named columns are DEFAULT, use DEFAULT VALUES.
-            // But only when the INSERT had explicit column names — an empty
-            // column list means "all columns" (positional VALUES), not defaults.
-            if filtered_columns.is_empty() && has_explicit_columns {
-                if select_stmt.values_lists.len() > 1 {
-                    return Err(ParseError::not_supported(
-                        "INSERT of several rows whose values are all DEFAULT",
-                    )
-                    .with_hint("Run one INSERT ... DEFAULT VALUES per row."));
-                }
-                if upsert.is_some() {
-                    return Err(ParseError::not_supported(
-                        "ON CONFLICT on an INSERT whose values are all DEFAULT",
-                    ));
-                }
-                (ast::InsertBody::DefaultValues, filtered_columns)
-            } else {
-                let select = ast::Select {
+            ast::InsertBody::Select(
+                ast::Select {
                     with: self.translate_with_clause(&select_stmt.with_clause)?,
                     body: ast::SelectBody {
-                        select: ast::OneSelect::Values(rows),
+                        select: ast::OneSelect::Values(
+                            self.translate_values(&select_stmt.values_lists)?,
+                        ),
                         compounds: vec![],
                     },
                     order_by: vec![],
                     limit: None,
-                };
-                (ast::InsertBody::Select(select, upsert), filtered_columns)
-            }
+                },
+                upsert,
+            )
         } else {
-            // INSERT ... SELECT
-            let select = self.translate_select(select_stmt)?;
-            (ast::InsertBody::Select(select, upsert), columns)
+            ast::InsertBody::Select(self.translate_select(select_stmt)?, upsert)
         };
 
         let returning =
             self.translate_returning(insert.returning_clause.as_ref(), relation, true)?;
         let with = self.translate_with_clause(&insert.with_clause)?;
 
+        let mut default_columns = Vec::new();
+        omit_default_columns(&mut columns, &mut default_columns, &mut body)?;
         Ok(ast::Stmt::Insert {
             overriding_system_value,
             default_columns,
@@ -2624,79 +2595,31 @@ impl PostgreSQLTranslator {
         })
     }
 
-    /// Translate VALUES lists, returning both the translated rows and a bitmask of
-    /// which column positions contain DEFAULT in every row. When `strip_defaults` is set
-    /// these positions are left out of the rows, and should be stripped from the INSERT
-    /// column list too — omitting the column achieves the same effect.
-    // The Box<Expr> is required by ast::OneSelect::Values(Vec<Vec<Box<Expr>>>)
-    #[allow(clippy::vec_box, clippy::type_complexity)]
+    #[allow(clippy::vec_box)]
     fn translate_values(
         &self,
         values_lists: &[pg_query::protobuf::Node],
-        strip_defaults: bool,
-    ) -> Result<(Vec<Vec<Box<ast::Expr>>>, Vec<bool>), ParseError> {
-        use pg_query::protobuf::node::Node;
-
-        let mut expected_len: Option<usize> = None;
-        // First pass: compute the default mask across ALL rows.
-        // A column is "all defaults" only if every row has DEFAULT for that position.
-        let mut default_mask: Vec<bool> = Vec::new();
-        for (row_idx, row_node) in values_lists.iter().enumerate() {
-            if let Some(Node::List(list)) = &row_node.node {
-                if let Some(expected_len) = expected_len {
-                    if list.items.len() != expected_len {
-                        return Err(ParseError::syntax_error(
-                            "VALUES lists must all be the same length",
-                        ));
-                    }
-                } else {
-                    expected_len = Some(list.items.len());
-                }
-
-                if row_idx == 0 {
-                    default_mask = list
-                        .items
-                        .iter()
-                        .map(|item| matches!(&item.node, Some(Node::SetToDefault(_))))
-                        .collect();
-                } else {
-                    for (i, item) in list.items.iter().enumerate() {
-                        if let Some(mask) = default_mask.get_mut(i) {
-                            if !matches!(&item.node, Some(Node::SetToDefault(_))) {
-                                *mask = false;
-                            }
-                        }
-                    }
-                }
+    ) -> Result<Vec<Vec<Box<ast::Expr>>>, ParseError> {
+        let mut rows = Vec::with_capacity(values_lists.len());
+        let mut width = None;
+        for row in values_lists {
+            let Some(pg_query::NodeEnum::List(list)) = &row.node else {
+                return Err(ParseError::internal_error("Expected list in VALUES clause"));
+            };
+            // PostgreSQL checks the width after expanding row stars.
+            if *width.get_or_insert(list.items.len()) != list.items.len() {
+                return Err(ParseError::syntax_error(
+                    "VALUES lists must all be the same length",
+                ));
             }
+            rows.push(
+                list.items
+                    .iter()
+                    .map(|value| self.translate_expr(value).map(Box::new))
+                    .collect::<Result<_, _>>()?,
+            );
         }
-
-        if !strip_defaults {
-            default_mask.clear();
-        }
-
-        // Second pass: translate values, filtering out all-default columns.
-        // Columns with DEFAULT in only some rows emit NULL (via translate_expr).
-        let mut rows = Vec::new();
-        for row_node in values_lists.iter() {
-            match &row_node.node {
-                Some(Node::List(list)) => {
-                    let row: Vec<Box<ast::Expr>> = list
-                        .items
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| !default_mask.get(*i).copied().unwrap_or(false))
-                        .map(|(_, item)| Ok(Box::new(self.translate_expr(item)?)))
-                        .collect::<Result<Vec<_>, ParseError>>()?;
-                    rows.push(row);
-                }
-                _ => {
-                    return Err(ParseError::internal_error("Expected list in VALUES clause"));
-                }
-            }
-        }
-
-        Ok((rows, default_mask))
+        Ok(rows)
     }
 
     fn translate_update(
@@ -2843,9 +2766,7 @@ impl PostgreSQLTranslator {
         // VALUES clause: standalone VALUES (1,'a'), (2,'b') ...
         if is_values(select) {
             let body = ast::SelectBody {
-                select: ast::OneSelect::Values(
-                    self.translate_values(&select.values_lists, false)?.0,
-                ),
+                select: ast::OneSelect::Values(self.translate_values(&select.values_lists)?),
                 compounds: vec![],
             };
             let order_by = self.translate_select_order_by(&select.sort_clause)?;
@@ -3079,7 +3000,7 @@ impl PostgreSQLTranslator {
         if is_values(select) {
             refuse_untyped_values_column(select)?;
             return Ok(ast::OneSelect::Values(
-                self.translate_values(&select.values_lists, false)?.0,
+                self.translate_values(&select.values_lists)?,
             ));
         }
 
@@ -12254,6 +12175,58 @@ fn field_access(name: &str, base: ast::Expr) -> ast::Expr {
     };
     schema_expr.field_notation = true;
     expr
+}
+
+// A positional VALUES row needs all its entries for column binding. With
+// an explicit column list the engine uses the schema default for omissions.
+fn omit_default_columns(
+    columns: &mut Vec<ast::Name>,
+    default_columns: &mut Vec<ast::Name>,
+    body: &mut ast::InsertBody,
+) -> Result<(), ParseError> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let ast::InsertBody::Select(select, upsert) = body else {
+        return Ok(());
+    };
+    let ast::OneSelect::Values(rows) = &mut select.body.select else {
+        return Ok(());
+    };
+    if !select.body.compounds.is_empty() {
+        return Ok(());
+    }
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    let omit: Vec<bool> = (0..first.len())
+        .map(|i| {
+            rows.iter()
+                .all(|row| matches!(row.get(i).map(Box::as_ref), Some(ast::Expr::Default)))
+        })
+        .collect();
+    let mut mask = omit.iter();
+    // INSERT privileges also apply to named columns set to DEFAULT.
+    default_columns.extend(columns.extract_if(.., |_| mask.next() == Some(&true)));
+    for row in &mut *rows {
+        let mut mask = omit.iter();
+        row.retain(|_| mask.next() != Some(&true));
+    }
+    if columns.is_empty() {
+        if rows.len() > 1 {
+            return Err(ParseError::not_supported(
+                "INSERT of several rows whose values are all DEFAULT",
+            )
+            .with_hint("Run one INSERT ... DEFAULT VALUES per row."));
+        }
+        if upsert.is_some() {
+            return Err(ParseError::not_supported(
+                "ON CONFLICT on an INSERT whose values are all DEFAULT",
+            ));
+        }
+        *body = ast::InsertBody::DefaultValues;
+    }
+    Ok(())
 }
 
 fn operator_call(op: &str, name: &str, args: Vec<ast::Expr>) -> ast::Expr {
