@@ -227,6 +227,8 @@ impl Statement {
             parameters: result.parameters.clone(),
             results: result.query.targets.iter().map(|e| e.ty).collect(),
         };
+        #[cfg(test)]
+        crate::type_differential::observe(&self.connection, result);
         signature
     }
 

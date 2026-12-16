@@ -66,6 +66,10 @@ pub use turso_core::{
     types, Database, DatabaseOpts, Func, LimboError, Numeric, OpenFlags, PlatformIO, StepResult,
 };
 
+#[cfg(test)]
+#[path = "tests/type_differential/mod.rs"]
+mod type_differential;
+
 pub mod vtab {
     pub use turso_core::VirtualTable;
 }
