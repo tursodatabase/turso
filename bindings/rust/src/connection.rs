@@ -231,7 +231,8 @@ impl Connection {
     /// Execute SQL statement on the database.
     pub async fn execute(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<u64> {
         let _operation = self.start_statement().await?;
-        self.execute_without_operation_guard(sql, params).await
+        let mut stmt = self.prepare_inner(sql)?;
+        stmt.execute_without_operation_guard(params).await
     }
 
     /// Execute a batch of SQL statements on the database.
@@ -373,8 +374,7 @@ impl Connection {
             }
         }
         if let Some(behavior) = wrap {
-            self.execute_without_operation_guard(behavior.begin_sql(), ())
-                .await?;
+            self.step_transaction_control(behavior.begin_sql()).await?;
         }
         let statement_count = stmts.len();
         let mut results = Vec::with_capacity(statement_count);
@@ -401,7 +401,7 @@ impl Connection {
             }
         }
         if wrap.is_some() {
-            if let Err(error) = self.execute_without_operation_guard("COMMIT", ()).await {
+            if let Err(error) = self.step_transaction_control("COMMIT").await {
                 return self.rollback_batch(error).await;
             }
         }
@@ -468,7 +468,7 @@ impl Connection {
     }
 
     async fn rollback_batch<T>(&self, error: Error) -> Result<T> {
-        match self.execute_without_operation_guard("ROLLBACK", ()).await {
+        match self.step_transaction_control("ROLLBACK").await {
             Ok(_) => Err(error),
             Err(rollback_error) => Err(Error::BatchRollbackFailed {
                 error: Box::new(error),
@@ -538,15 +538,6 @@ impl Connection {
             current.pending = None;
         }
         commit_error.map_or(Ok(()), Err)
-    }
-
-    async fn execute_without_operation_guard(
-        &self,
-        sql: impl AsRef<str>,
-        params: impl IntoParams,
-    ) -> Result<u64> {
-        let mut stmt = self.prepare_inner(sql)?;
-        stmt.execute_without_operation_guard(params).await
     }
 
     /// Query a pragma.
