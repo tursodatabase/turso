@@ -116,6 +116,27 @@ impl std::fmt::Write for TextBuilder {
     }
 }
 
+/// Materializes the lossy UTF-8 text of `bytes` into a buffer reserved for
+/// its measured length. An allocation failure returns `OutOfMemory`.
+pub(crate) fn lossy_utf8_string(bytes: &[u8]) -> Result<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(lossy_utf8_len(bytes))
+        .map_err(|_| LimboError::OutOfMemory)?;
+    push_lossy_utf8(&mut out, bytes);
+    Ok(out)
+}
+
+/// Appends the lossy UTF-8 text of `bytes` to a buffer that already has room
+/// for `lossy_utf8_len(bytes)` more bytes.
+fn push_lossy_utf8(out: &mut String, bytes: &[u8]) {
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            out.push('\u{FFFD}');
+        }
+    }
+}
+
 impl Value {
     pub(crate) fn payload_bytes(&self) -> usize {
         match self {
@@ -138,7 +159,7 @@ impl Value {
             Self::Blob(blob) => {
                 let len = lossy_utf8_len(blob);
                 check_length(len, limit)?;
-                Ok(Some(Cow::Owned(String::from_utf8_lossy(blob).into_owned())))
+                Ok(Some(Cow::Owned(lossy_utf8_string(blob)?)))
             }
             value => Ok(value.cast_text_ref()),
         }
@@ -151,11 +172,10 @@ impl Value {
             Self::Null => Ok(None),
             Self::Text(text) => Ok(Some(Cow::Borrowed(sqlite_text_prefix(text.as_str())))),
             Self::Blob(blob) => {
-                let bytes = sqlite_bytes_prefix(blob);
+                let raw = &blob[..blob.len().min(limit.saturating_add(1))];
+                let bytes = sqlite_bytes_prefix(raw);
                 check_length(lossy_utf8_len(bytes), limit)?;
-                Ok(Some(Cow::Owned(
-                    String::from_utf8_lossy(bytes).into_owned(),
-                )))
+                Ok(Some(Cow::Owned(lossy_utf8_string(bytes)?)))
             }
             value => Ok(value.cast_text_ref()),
         }
@@ -2024,7 +2044,7 @@ impl Value {
                 Value::Null => continue,
                 Value::Text(text) => result.push_str(text.as_str()),
                 Value::Blob(blob) => {
-                    result.push_str(&String::from_utf8_lossy(blob));
+                    push_lossy_utf8(&mut result, blob);
                 }
                 Value::Numeric(Numeric::Integer(i)) => {
                     result.push_str(IntegerText::new(*i).as_str());

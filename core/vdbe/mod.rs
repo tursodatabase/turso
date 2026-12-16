@@ -2771,6 +2771,7 @@ impl Program {
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_COLUMNS.len());
+        state.result_row = None;
         if connection.is_closed() {
             let tx_state = connection.get_tx_state();
             if let TransactionState::Write { .. } = tx_state {
@@ -2872,6 +2873,7 @@ impl Program {
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_QUERY_PLAN_COLUMNS.len());
+        state.result_row = None;
         loop {
             if connection.is_closed() {
                 // Connection is closed for whatever reason, rollback the transaction.
@@ -2929,6 +2931,7 @@ impl Program {
         pager: &Arc<Pager>,
     ) -> Result<StepResult, Box<LimboError>> {
         turso_debug_assert!(state.column_count() == EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len());
+        state.result_row = None;
         if connection.is_closed() {
             // Connection is closed for whatever reason, rollback the transaction.
             let tx_state = connection.get_tx_state();

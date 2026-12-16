@@ -195,7 +195,7 @@ use crate::{
     json::Conv,
     json::OutputVariant,
     json::PathOperationMode,
-    vdbe::value::{sqlite_bytes_prefix, sqlite_text_prefix},
+    vdbe::value::{lossy_utf8_string, sqlite_bytes_prefix, sqlite_text_prefix},
 };
 
 use super::{Program, ProgramState, Register};
@@ -2740,6 +2740,7 @@ pub fn op_type_check(
         insn
     );
     assert!(table_reference.is_strict);
+    let limits = state.sql_limits;
     table_reference.columns().iter().enumerate().try_for_each(
         |(column_idx, col)| -> Result<(), LimboError> {
             if col.is_generated() && !check_generated {
@@ -2766,6 +2767,9 @@ pub fn op_type_check(
                             table_reference.name.as_str(),
                             col.name.as_deref().unwrap_or("")
                         )));
+                    }
+                    if let Register::Value(value) = reg {
+                        limits.check_value(value)?;
                     }
                 }
                 StrictType::Any => {}
@@ -3617,10 +3621,12 @@ pub fn op_make_record<C, P>(
     }
 
     // Affinity conversion can turn a number into text that is longer than
-    // max_value_bytes. Validate every field before packing the record; the
-    // opaque record itself is bounded only by the record ceiling.
+    // max_value_bytes. Validate each value before packing the record; an
+    // opaque packed record is bounded only by the record ceiling.
     for register in &state.registers[start_reg..start_reg + count] {
-        state.sql_limits.check_value(register.get_value())?;
+        if let Register::Value(value) = register {
+            state.sql_limits.check_value(value)?;
+        }
     }
 
     if dest_reg.wrapping_sub(start_reg) < count {
@@ -8145,7 +8151,7 @@ fn update_agg_payload_with_limit(
                         jsonb::append_string_literal(vec, sqlite_text_prefix(text.as_str()))?;
                     }
                     Value::Blob(blob) => {
-                        let label = String::from_utf8_lossy(sqlite_bytes_prefix(blob));
+                        let label = lossy_utf8_string(sqlite_bytes_prefix(blob))?;
                         jsonb::append_string_literal(vec, &label)?;
                     }
                     other => {
@@ -16916,7 +16922,9 @@ pub fn op_affinity(
         apply_affinity_char(register, Affinity::from_char_code(affinity_code));
     }
     for register in registers.iter() {
-        limits.check_value(register.get_value())?;
+        if let Register::Value(value) = register {
+            limits.check_value(value)?;
+        }
     }
 
     state.pc += 1;
