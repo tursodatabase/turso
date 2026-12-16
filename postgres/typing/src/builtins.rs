@@ -175,17 +175,10 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
     }
 });
 
-/// Whether the subscript function of the type is `array_subscript_handler`,
-/// which makes the type a true array (`IsTrueArrayType`).
-fn is_true_array(ty: &PgType) -> bool {
-    PgProc::by_oid(ty.typsubscript)
-        .is_some_and(|handler| handler.proname == "array_subscript_handler")
-}
-
-impl ResolverCatalog for Builtins {
-    fn pg_type(&self, oid: i64) -> Option<TypeRow> {
-        let ty = PgType::by_oid(u32::try_from(oid).ok()?)?;
-        Some(TypeRow {
+impl TypeRow {
+    /// Read the same columns for a built-in row and a stored row.
+    fn from_pg_type(ty: &PgType<&str>) -> Option<Self> {
+        Some(Self {
             base: i64::from(ty.typbasetype),
             category: ty.typcategory,
             is_preferred: ty.typispreferred,
@@ -205,6 +198,20 @@ impl ResolverCatalog for Builtins {
             },
             array_type: i64::from(ty.typarray),
         })
+    }
+}
+
+/// Whether the subscript function of the type is `array_subscript_handler`,
+/// which makes the type a true array (`IsTrueArrayType`).
+fn is_true_array(ty: &PgType<&str>) -> bool {
+    PgProc::by_oid(ty.typsubscript)
+        .is_some_and(|handler| handler.proname == "array_subscript_handler")
+}
+
+impl ResolverCatalog for Builtins {
+    fn pg_type(&self, oid: i64) -> Option<TypeRow> {
+        let ty = PgType::by_oid(u32::try_from(oid).ok()?)?;
+        TypeRow::from_pg_type(ty)
     }
 
     fn pg_type_oid(&self, name: &str) -> Option<i64> {
