@@ -61,6 +61,7 @@ pub use integer::IntegerType;
 pub(crate) use integer_casts::register_integer_cast_functions;
 pub(crate) use integer_comparisons::register_integer_comparison_functions;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
+pub(crate) use json::json_array_length;
 pub(crate) use length::{
     bpchar_length_coercion, length_coercion_function, varchar_length_coercion,
 };
