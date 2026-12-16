@@ -1628,6 +1628,15 @@ impl Name {
             quote: None,
         }
     }
+    /// As [Name::exact], from a copy of `s`. The copy of a name of up to 16
+    /// bytes stays inline, thus it makes no allocation. [Name::exact] takes
+    /// the buffer of a long String, and copies a short one and frees it.
+    pub fn exact_str(s: &str) -> Self {
+        Self {
+            value: NameText::from_slice(s.as_bytes()),
+            quote: None,
+        }
+    }
     /// Parse name from the bytes (e.g. handle quoting and handle escaped quotes)
     pub fn from_bytes(s: &[u8]) -> Self {
         Self::from_string(unsafe { std::str::from_utf8_unchecked(s) })

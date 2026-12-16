@@ -2978,11 +2978,12 @@ fn star_result_column(
 ) -> ResultColumn {
     let column = &table.columns()[column_index];
     // SQLite gives star outputs explicit names. This bypasses the normal
-    // short-name and full-name rules for expression results.
+    // short-name and full-name rules for expression results. A short name
+    // is copied into the Name, without a String for it.
     let alias = if long_names {
-        format!("{}.{}", table.identifier, column.name)
+        ast::Name::exact(format!("{}.{}", table.identifier, column.name))
     } else {
-        column.name.clone()
+        ast::Name::exact_str(&column.name)
     };
-    ResultColumn::Expr(Box::new(expr), Some(ast::As::As(ast::Name::exact(alias))))
+    ResultColumn::Expr(Box::new(expr), Some(ast::As::As(alias)))
 }
