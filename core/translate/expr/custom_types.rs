@@ -727,10 +727,7 @@ pub(super) fn emit_domain_cast_constraints(
 
     for td in &resolved.chain {
         for (i, dc) in td.domain_checks.iter().enumerate() {
-            let constraint_name = dc
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}_{}", td.display_name(), i));
+            let constraint_name = td.domain_check_name(i);
 
             // `value` reads the CAST's result with the CAST's type, as a
             // column of the domain does, so `value < 100` on a domain over

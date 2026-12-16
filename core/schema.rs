@@ -513,6 +513,15 @@ impl TypeDef {
         self.key.name()
     }
 
+    /// The name of the CHECK constraint at `index` of `domain_checks`: the
+    /// name that CREATE DOMAIN gave it, or `<domain>_<index>`.
+    pub fn domain_check_name(&self, index: usize) -> String {
+        self.domain_checks[index]
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{}_{index}", self.display_name()))
+    }
+
     /// Returns true if this is a STRUCT type.
     pub fn is_struct(&self) -> bool {
         matches!(self.kind, TypeDefKind::Struct(_))
@@ -2532,12 +2541,8 @@ impl Schema {
         for td in &resolved.chain {
             for (i, dc) in td.domain_checks.iter().enumerate() {
                 let rewritten = rewrite_value_to_column(&dc.check, &col_name);
-                let name = dc
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("{}_{}", td.display_name(), i));
                 checks.try_push(CheckConstraint {
-                    name: Some(name),
+                    name: Some(td.domain_check_name(i)),
                     expr: *rewritten,
                     source: None,
                     column: Some(col_name.clone()),
