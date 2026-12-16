@@ -875,15 +875,22 @@ where role_specification can be:
 - Being a member of the `postgres` role gives its privileges, but does not
   make a role a superuser.
 
+A member of `pg_read_all_data` has `SELECT` on every relation and `USAGE`
+on every schema. A member of `pg_write_all_data` has `INSERT`, `UPDATE` and
+`DELETE` on every relation and `USAGE` on every schema. Row-level security
+still applies to them.
+
 `pg_auth_members` shows the memberships, with `postgres` as the grantor.
 Memberships are stored in the database file and survive reopening it.
 
 **Parameters:**
 
 - `role_name`: An existing role. `pg_database_owner` cannot have members
-  (SQLSTATE 0A000). A grant of another predefined role of PostgreSQL, such
-  as `pg_monitor`, fails with SQLSTATE 0A000, because Turso cannot give a
-  member what the role gives in PostgreSQL. A `REVOKE` of it is accepted.
+  (SQLSTATE 0A000). Of PostgreSQL's other predefined roles, only
+  `pg_read_all_data` and `pg_write_all_data` can be granted. A grant of
+  another one, such as `pg_monitor`, fails with SQLSTATE 0A000, because
+  Turso cannot give a member what the role gives in PostgreSQL. A `REVOKE`
+  of it is accepted.
 - `role_specification`: An existing role, or `CURRENT_ROLE`/`CURRENT_USER`
   for the role the session runs as now, or `SESSION_USER` for the role the
   session logged in as. `pg_database_owner` cannot be a member of a role

@@ -33,7 +33,7 @@ use crate::catalog::{pg_role_by_name, PgRole, PG_DATABASE_OWNER_NAME};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::functions::role_name_in;
-use crate::roles::predefined::predefined_role_oid;
+use crate::roles::predefined::{gives_privileges, predefined_role_oid};
 use crate::roles::{schema_roles, stored_role_id, RoleCatalog};
 use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
@@ -228,8 +228,9 @@ struct NamedRole {
 /// exist, be one that can have members, and the current role must be a
 /// superuser. Granting a role that the grantee already has, or revoking one
 /// it does not have, does nothing. A grant that would make a role a member
-/// of itself, directly or through other roles, fails. A predefined role
-/// cannot be granted, see [`crate::roles::predefined`].
+/// of itself, directly or through other roles, fails. Of the predefined
+/// roles, only those whose privileges tursopg gives can be granted, see
+/// [`crate::roles::predefined`].
 pub(crate) fn translate_grant_role(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -273,7 +274,7 @@ pub(crate) fn translate_grant_role(
         let Some(role_id) = role.id else {
             continue;
         };
-        if !revoke && predefined_role_oid(role_id).is_some() {
+        if !revoke && predefined_role_oid(role_id).is_some() && !gives_privileges(role_id) {
             return Err(sqlstate_error(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 format!(

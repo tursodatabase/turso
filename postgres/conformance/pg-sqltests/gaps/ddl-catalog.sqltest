@@ -1116,14 +1116,11 @@ expect {
 expect @tursopg error {}
 
 # E-94: GRANT role membership
-@compat-gap "syntax:grant"
 test grant-role-membership {
     GRANT pg_read_all_data TO CURRENT_USER;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-95: REVOKE
 @setup t_id_s_with_rows

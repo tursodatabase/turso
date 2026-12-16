@@ -135,6 +135,31 @@ fn objects_of_a_predefined_role_are_kept_after_reopening() {
     assert_eq!(names(&db.connect_postgres()), expected);
 }
 
+/// A predefined role is not stored, so the row of a membership in it names
+/// a role that the role table does not have.
+#[test]
+fn membership_in_a_predefined_role_is_kept_after_reopening() {
+    let can_read = |conn: &PgConnection| {
+        conn.execute("SET ROLE alice").unwrap();
+        let result = conn.execute("SELECT id FROM t");
+        conn.execute("RESET ROLE").unwrap();
+        result.is_ok()
+    };
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int)").unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    assert!(!can_read(&conn));
+    conn.execute("GRANT pg_read_all_data TO alice").unwrap();
+    assert!(can_read(&conn));
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+
+    assert!(can_read(&db.connect_postgres()));
+}
+
 /// The in-memory catalog rejects a name it knows, but only the stored table
 /// can keep a role name unique against every writer of the file.
 #[test]

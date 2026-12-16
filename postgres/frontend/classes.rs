@@ -55,6 +55,7 @@ use crate::indexes::{NewIndex, NewIndexColumn};
 use crate::namespace::acl::emit_grant_schemas;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, PolicyDetails, TablePolicies};
+use crate::roles::predefined::privileges_on_all_relations;
 use crate::roles::{schema_roles, stored_role_id};
 use crate::schema_init::{is_stored_catalog_table, TableInit};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
@@ -872,7 +873,9 @@ pub(crate) fn owned_sequences(
 /// privileges the role inherits. A relation without a list has the default
 /// one, which gives the owner every privilege and no one else any. As in
 /// PostgreSQL, an owner that revoked a privilege from itself no longer has
-/// it. A table without a class row is one of the engine's own, such as
+/// it, and the predefined roles `pg_read_all_data` and `pg_write_all_data`
+/// give their privileges on every relation, whatever its list says. A table
+/// without a class row is one of the engine's own, such as
 /// `__turso_internal_authid`, and only a superuser uses it, because nothing
 /// says who else may.
 pub(crate) fn role_has_relation_privilege(
@@ -891,10 +894,13 @@ pub(crate) fn role_has_relation_privilege(
         return false;
     };
     let roles = schema_roles(schema);
+    let wanted = Privileges::named_on(class.relkind, &[privilege]);
+    if !wanted.is_empty() && privileges_on_all_relations(roles, role).contains(wanted) {
+        return true;
+    }
     let Some(acl) = &class.relacl else {
         return roles.has_privileges_of(role, class.relowner);
     };
-    let wanted = Privileges::named_on(class.relkind, &[privilege]);
     !wanted.is_empty() && acl.grants(&roles.oids_of_roles_used_by(role), wanted)
 }
 
@@ -2263,7 +2269,11 @@ pub(crate) fn translate_access_statement(
                 let is_owner = roles.has_privileges_of(current, class.relowner);
                 let current_oids = roles.oids_of_roles_used_by(current);
                 let relation_acl = class.relacl.clone().unwrap_or_else(default_acl);
-                let has_something_on_relation = relation_acl.gives_anything_to(&current_oids);
+                // The privileges that a predefined role gives on every
+                // relation count, as in PostgreSQL's `pg_class_aclmask`.
+                let on_all_relations = privileges_on_all_relations(roles, current);
+                let has_something_on_relation =
+                    relation_acl.gives_anything_to(&current_oids) || !on_all_relations.is_empty();
                 if !relation_privileges.is_empty() && !is_owner && !has_something_on_relation {
                     return Err(LimboError::PermissionDenied(Box::new(
                         PermissionDenied::privilege(Action::Read, relation_object(class)),
@@ -2278,9 +2288,13 @@ pub(crate) fn translate_access_statement(
                 // without a list gets the owner's default one first, so a
                 // REVOKE that takes nothing away still stores it.
                 let named = Privileges::named_on(class.relkind, &relation_privileges);
-                if is_owner && !named.is_empty() {
+                if !named.is_empty() {
                     let acl = acl.get_or_insert_with(default_acl);
-                    for grantee in &grantees {
+                    // A role without the privileges of the owner changes
+                    // nothing, but the default list is stored, as in
+                    // PostgreSQL.
+                    let grantees: &[i64] = if is_owner { &grantees } else { &[] };
+                    for grantee in grantees {
                         if *revoke {
                             acl.revoke(*grantee, named, owner);
                             // As in PostgreSQL, a REVOKE on the relation
@@ -2305,6 +2319,7 @@ pub(crate) fn translate_access_statement(
                             // a column can have it too.
                             let has_something = relation_acl
                                 .gives_any_of(&current_oids, Privileges::COLUMN)
+                                || on_all_relations.intersects(Privileges::COLUMN)
                                 || class
                                     .attacls
                                     .get(column)
