@@ -24,6 +24,7 @@ tls-aws-lc = ["reqwest/rustls-no-provider", "rustls/aws_lc_rs", "rustls/prefer-p
 tls-ring = ["reqwest/rustls-no-provider", "rustls/ring"]
 
 [dependencies]
+turso_macros = { workspace = true }
 base64 = "0.22"
 bytes = "1"
 futures = { workspace = true }

@@ -7653,6 +7653,7 @@ dependencies = [
  "thiserror 2.0.16",
  "tokio",
  "tokio-rustls",
+ "turso_macros",
 ]
 
 [[package]]
