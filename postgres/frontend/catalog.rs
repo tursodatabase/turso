@@ -5,6 +5,7 @@ use crate::pg_type::{
     built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
     InformationSchemaFacts, BUILT_IN_TYPES,
 };
+use crate::roles::predefined::{predefined_role_by_oid, predefined_role_oid, predefined_roles};
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::BTreeSet;
@@ -2866,13 +2867,20 @@ pub(crate) const SUPERUSER_OID: i64 = 10;
 const USER_ROLE_OID_START: i64 = 16384;
 
 /// Returns the PostgreSQL OID of a role. The built-in superuser has the OID
-/// of the PostgreSQL bootstrap superuser, and `public` has OID 0, as in
-/// PostgreSQL's access control lists.
+/// of the PostgreSQL bootstrap superuser, a predefined role has its own
+/// oid, and `public` has OID 0, as in PostgreSQL's access control lists.
 pub(crate) fn role_oid(id: RoleId) -> i64 {
     match id {
         RoleId::SUPERUSER => SUPERUSER_OID,
         RoleId::PUBLIC => 0,
-        _ => USER_ROLE_OID_START + id.get(),
+        _ => predefined_role_oid(id).unwrap_or_else(|| {
+            assert!(
+                id.get() > 0,
+                "a role with a negative id must be a predefined role, got {}",
+                id.get()
+            );
+            USER_ROLE_OID_START + id.get()
+        }),
     }
 }
 
@@ -2882,7 +2890,7 @@ pub(crate) fn role_id_from_oid(oid: i64) -> Option<RoleId> {
         SUPERUSER_OID => Some(RoleId::SUPERUSER),
         0 => Some(RoleId::PUBLIC),
         oid if oid > USER_ROLE_OID_START => Some(RoleId::from_stored(oid - USER_ROLE_OID_START)),
-        _ => None,
+        oid => predefined_role_by_oid(oid),
     }
 }
 
@@ -2935,9 +2943,9 @@ pub(crate) fn pg_role_by_name(roles: &RoleCatalog, name: &str) -> Option<PgRole>
 }
 
 /// The roles that PostgreSQL has: its bootstrap superuser, which is the
-/// built-in [RoleId::SUPERUSER], and the roles in the core role catalog.
-/// `public` is not a role in PostgreSQL, only a name for [RoleId::PUBLIC] in
-/// access control lists.
+/// built-in [RoleId::SUPERUSER], its predefined roles, and the roles in the
+/// core role catalog. `public` is not a role in PostgreSQL, only a name for
+/// [RoleId::PUBLIC] in access control lists.
 pub(crate) fn postgres_roles(roles: &RoleCatalog) -> impl Iterator<Item = Role> + '_ {
     let superuser = Role {
         id: RoleId::SUPERUSER,
@@ -2946,7 +2954,9 @@ pub(crate) fn postgres_roles(roles: &RoleCatalog) -> impl Iterator<Item = Role> 
         inherit: true,
         bypassrls: true,
     };
-    std::iter::once(superuser).chain(roles.iter().cloned())
+    std::iter::once(superuser)
+        .chain(predefined_roles())
+        .chain(roles.iter().cloned())
 }
 
 /// Virtual table implementation for pg_catalog.pg_roles.
