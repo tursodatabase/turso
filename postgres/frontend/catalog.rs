@@ -94,6 +94,33 @@ impl PostgresDialect {
     pub fn with_typing(typing: TypingMode) -> Self {
         PostgresDialect { typing }
     }
+
+    fn parse_statement(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
+        // Engine-generated helper statements and pragmas are canonical SQLite
+        // text that pg_query rejects, so anything the PostgreSQL parser cannot
+        // handle falls back to SQLite parsing.
+        let Ok(parse_result) = turso_pg_parser::parse(sql) else {
+            return self.parse_internal(sql);
+        };
+        let stmts = &parse_result.protobuf.stmts;
+        if stmts.is_empty() {
+            return Ok((None, sql.len()));
+        }
+        // The translator consumes the first statement only; report how many
+        // input bytes it covers so multi-statement iteration can resume after
+        // it. pg_query records where the next statement starts, which also
+        // accounts for the semicolon and any trailing whitespace in between.
+        let consumed = match stmts.get(1) {
+            Some(next) => next.stmt_location as usize,
+            None => sql.len(),
+        };
+        let translator =
+            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
+        match translator.translate_with_prereqs(&parse_result) {
+            Ok(translated) => Ok((Some(translated.cmd), consumed)),
+            Err(_) => self.parse_internal(sql),
+        }
+    }
 }
 
 impl Dialect for PostgresDialect {
@@ -122,30 +149,7 @@ impl Dialect for PostgresDialect {
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
-        // Engine-generated helper statements and pragmas are canonical SQLite
-        // text that pg_query rejects, so anything the PostgreSQL parser cannot
-        // handle falls back to SQLite parsing.
-        let Ok(parse_result) = turso_pg_parser::parse(sql) else {
-            return self.parse_internal(sql);
-        };
-        let stmts = &parse_result.protobuf.stmts;
-        if stmts.is_empty() {
-            return Ok((None, sql.len()));
-        }
-        // The translator consumes the first statement only; report how many
-        // input bytes it covers so multi-statement iteration can resume after
-        // it. pg_query records where the next statement starts, which also
-        // accounts for the semicolon and any trailing whitespace in between.
-        let consumed = match stmts.get(1) {
-            Some(next) => next.stmt_location as usize,
-            None => sql.len(),
-        };
-        let translator =
-            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(sql);
-        match translator.translate_with_prereqs(&parse_result) {
-            Ok(translated) => Ok((Some(translated.cmd), consumed)),
-            Err(_) => self.parse_internal(sql),
-        }
+        self.parse_statement(sql)
     }
 
     fn parse_internal(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
