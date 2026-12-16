@@ -532,6 +532,14 @@ impl Dialect for DialectThatCannotParse {
 
 /// This dialect parses no statement, so it types no expression.
 impl DialectTyping for DialectThatCannotParse {
+    fn begin_statement(
+        &self,
+        _connection: &std::sync::Arc<crate::Connection>,
+        _statement: &crate::ast::Stmt,
+    ) -> crate::Result<Option<Box<dyn crate::dialect::StatementTyping>>> {
+        Ok(None)
+    }
+
     fn type_expr(
         &self,
         _expr: &mut crate::ast::Expr,

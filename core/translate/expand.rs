@@ -1569,6 +1569,7 @@ fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetC
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
+        dialect_type: None,
         values_type: None,
         name_source: NameSource::Expression,
     }

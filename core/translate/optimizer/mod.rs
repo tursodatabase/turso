@@ -438,6 +438,7 @@ fn try_match_index_method_pattern(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
+                    dialect_type: None,
                     values_type: None,
                     name_source: NameSource::Expression,
                 });
@@ -1998,6 +1999,7 @@ pub(crate) fn write_set_plan(
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
+        dialect_type: None,
         values_type: None,
         name_source: NameSource::Expression,
     });

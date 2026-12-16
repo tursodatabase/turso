@@ -547,6 +547,14 @@ impl Dialect for SqliteDialect {
 }
 /// SQLite types expressions during code generation, with no dialect types.
 impl DialectTyping for SqliteDialect {
+    fn begin_statement(
+        &self,
+        _connection: &std::sync::Arc<turso_core::Connection>,
+        _statement: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<Option<Box<dyn turso_core::dialect::StatementTyping>>> {
+        Ok(None)
+    }
+
     fn type_expr(&self, _expr: &mut ast::Expr, _context: &dyn ast::TypingContext) -> Result<()> {
         Ok(())
     }

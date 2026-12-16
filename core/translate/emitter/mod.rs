@@ -141,6 +141,7 @@ impl From<bool> for DoubleQuotedDml {
 }
 
 pub struct Resolver<'a> {
+    pub(crate) statement: Option<&'a dyn crate::dialect::StatementTyping>,
     pub(crate) catalog: CatalogContext<'a>,
     pub expr_to_reg_cache_enabled: bool,
     /// Cache entries for previously translated expressions.
@@ -435,6 +436,7 @@ impl<'a> Resolver<'a> {
             ),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            statement: None,
             query_level: 0,
             register_columns: HashMap::default(),
             row_value_subqueries: Rc::default(),
@@ -489,6 +491,7 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            statement: self.statement,
             query_level: self.query_level,
             register_columns: HashMap::default(),
             row_value_subqueries: self.row_value_subqueries.fork(),
@@ -513,6 +516,7 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: self.expr_to_reg_cache_enabled,
             expr_to_reg_cache: self.expr_to_reg_cache.clone(),
+            statement: self.statement,
             query_level: self.query_level,
             register_columns: self.register_columns.clone(),
             row_value_subqueries: self.row_value_subqueries.fork(),
@@ -536,6 +540,7 @@ impl<'a> Resolver<'a> {
     /// deeper.
     pub(crate) fn fork_for_subquery(&self) -> Resolver<'a> {
         Resolver {
+            statement: self.statement,
             query_level: self.query_level + 1,
             ..self.fork_with_expr_cache()
         }
@@ -657,7 +662,12 @@ impl<'a> Resolver<'a> {
         trigger_name: String,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.with_database_scope_mut(namespace, "trigger", trigger_name, f)
+        // NEW and OLD refer to the caller's registers. They are not
+        // parameters of the SQL statement that fired the trigger.
+        let statement = self.statement.take();
+        let result = self.with_database_scope_mut(namespace, "trigger", trigger_name, f);
+        self.statement = statement;
+        result
     }
 
     /// Restrict table resolution to the view's own database while `f` runs,

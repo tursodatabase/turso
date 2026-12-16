@@ -1581,6 +1581,7 @@ fn bind_result_columns(
                     name_source: NameSource::of(&expr, Some(&plan.table_references)),
                     expr: *expr,
                     contains_aggregates,
+                    dialect_type: None,
                     values_type: None,
                 });
             }
@@ -1818,6 +1819,7 @@ fn prepare_values_plan(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         });

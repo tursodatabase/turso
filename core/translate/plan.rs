@@ -127,6 +127,8 @@ pub(super) fn compound_column_affinity(
 
 #[derive(Debug, Clone)]
 pub struct ResultSetColumn {
+    /// The result of analysis before the planner rewrites the expression.
+    pub(crate) dialect_type: Option<ast::DialectType>,
     /// `a + 1` in `SELECT a + 1 FROM t`
     pub expr: ast::Expr,
     /// `col` in `SELECT a AS col FROM t`

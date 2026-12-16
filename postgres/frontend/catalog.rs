@@ -932,6 +932,14 @@ impl Dialect for PostgresDialect {
 }
 
 impl DialectTyping for PostgresDialect {
+    fn begin_statement(
+        &self,
+        _connection: &std::sync::Arc<turso_core::Connection>,
+        _statement: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<Option<Box<dyn turso_core::dialect::StatementTyping>>> {
+        Ok(None)
+    }
+
     fn type_expr(
         &self,
         expr: &mut turso_core::ast::Expr,

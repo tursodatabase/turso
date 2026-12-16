@@ -217,6 +217,9 @@ fn prepare_and_optimize_update_plan(
         is_internal_schema_change,
     )?;
 
+    if let Some(typing) = resolver.statement {
+        program.statement_types = typing.finish()?;
+    }
     if let Some(ddl_query_for_cdc_update) = ddl_query_for_cdc_update {
         if program.capture_data_changes_info().has_updates() {
             update_plan.cdc_update_alter_statement = Some(ddl_query_for_cdc_update.to_string());
@@ -782,6 +785,7 @@ fn build_update_from_select(
             alias: Some(format!("__update_from_{idx}")),
             implicit_column_name: None,
             written_name: None,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         });

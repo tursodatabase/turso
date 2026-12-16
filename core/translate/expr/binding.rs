@@ -743,9 +743,37 @@ fn choose_sql_functions(
 
 /// What the dialect reads from the engine when it types an expression that
 /// [bind_names] bound.
-struct BoundNames<'a, 'r> {
+pub(crate) struct BoundNames<'a, 'r> {
     tables: Option<&'a TableReferences>,
     resolver: &'a Resolver<'r>,
+}
+
+impl crate::dialect::BoundColumns for BoundNames<'_, '_> {
+    fn join_type(&self, id: ast::TableInternalId) -> Option<ast::JoinType> {
+        use crate::translate::plan::JoinType;
+        let join = self
+            .tables?
+            .find_joined_table_by_internal_id(id)?
+            .join_info
+            .as_ref()?;
+        Some(match join.join_type {
+            JoinType::Inner => ast::JoinType::INNER,
+            JoinType::LeftOuter => ast::JoinType::LEFT,
+            JoinType::RightOuter => ast::JoinType::RIGHT,
+            JoinType::FullOuter => ast::JoinType::LEFT | ast::JoinType::RIGHT,
+            _ => return None,
+        })
+    }
+    fn source(&self, id: ast::TableInternalId) -> Option<(&Table, usize)> {
+        let tables = self.tables?;
+        let (outer, table) = tables.find_table_by_internal_id(id)?;
+        let depth = if outer {
+            tables.find_outer_query_ref_by_internal_id(id)?.scope_depth + 1
+        } else {
+            0
+        };
+        Some((table, depth))
+    }
 }
 
 impl ast::TypingContext for BoundNames<'_, '_> {
@@ -1481,6 +1509,7 @@ fn bind_node(
             let Some((program, connection)) = planning.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");
             };
+            let id = program.table_reference_counter.next();
             bind_subquery(
                 expr,
                 referenced_tables.as_deref_mut(),
@@ -1488,6 +1517,7 @@ fn bind_node(
                 resolver,
                 program,
                 connection,
+                id,
             )?;
         }
         Expr::Id(_) => {
@@ -2456,11 +2486,11 @@ fn bind_subquery(
     resolver: &Resolver<'_>,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    subquery_id: ast::TableInternalId,
 ) -> Result<()> {
     let query = scope
         .query
         .expect("a clause that binds subqueries belongs to a query");
-    let subquery_id = program.table_reference_counter.next();
     // Like SQLite, a subquery in LIMIT or OFFSET cannot name the tables of the
     // queries around it.
     let outer_query_refs = match referenced_tables.as_deref() {

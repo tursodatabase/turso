@@ -334,6 +334,7 @@ pub struct ProgramBuilder {
     pub result_columns: Vec<ResultSetColumn>,
     /// What `Statement::get_column_type_info` reports for each result column. Only
     /// filled in when custom types are enabled.
+    pub statement_types: crate::dialect::StatementTypes,
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
     /// The result columns of each SELECT of a compound query, which give the type of each column
     /// together. Empty for a query that is not compound.
@@ -993,6 +994,7 @@ impl ProgramBuilder {
             explain: ExplainInfo::default(),
             parameters: Parameters::new(),
             result_columns: Vec::new(),
+            statement_types: Default::default(),
             result_column_types: Vec::new(),
             result_array_decode: Vec::new(),
             result_column_branches: Vec::new(),
@@ -1660,6 +1662,7 @@ impl ProgramBuilder {
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         });
@@ -3014,6 +3017,7 @@ impl ProgramBuilder {
             readonly: self.flags.readonly(),
             reads_database_file: self.flags.reads_database_file(),
             result_columns: self.result_columns,
+            statement_types: self.statement_types,
             result_column_types: self.result_column_types,
             result_array_decode: self.result_array_decode,
             table_references: self.table_references,

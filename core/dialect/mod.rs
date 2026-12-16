@@ -40,7 +40,10 @@ pub use catalog::{
 pub use checks::DialectChecks;
 #[doc(hidden)]
 pub use typing::__delegate_DialectTyping;
-pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
+pub use typing::{
+    BindOperand, BoundColumns, DialectTyping, FunctionInfo, StatementTypes, StatementTyping,
+    SubqueryOrigin, Untyped, Volatility,
+};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{

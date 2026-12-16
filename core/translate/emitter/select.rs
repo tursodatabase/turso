@@ -1128,6 +1128,7 @@ fn build_materialized_build_input_plan(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         }],
@@ -1144,6 +1145,7 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
+                    dialect_type: None,
                     values_type: None,
                     name_source: NameSource::Expression,
                 });
@@ -1171,6 +1173,7 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
+                    dialect_type: None,
                     values_type: None,
                     name_source: NameSource::Expression,
                 });

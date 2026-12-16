@@ -601,6 +601,7 @@ fn try_rewrite_single_value_aggregate(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         });
