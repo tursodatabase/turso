@@ -3545,6 +3545,7 @@ impl PostgreSQLTranslator {
         let func_name = function_name(&func_call.funcname)?;
         self.note_catalog_qualified_call(func_call);
         let func_name = func_name.as_str();
+        check_xml_builtin(func_name)?;
         if func_call.func_variadic
             || func_call.agg_star
             || func_call.agg_distinct
@@ -4260,7 +4261,9 @@ impl PostgreSQLTranslator {
     }
 
     fn translate_expr(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
+        use pg_query::protobuf::node::Node;
         match &node.node {
+            Some(Node::XmlExpr(_) | Node::XmlSerialize(_)) => Err(ParseError::not_supported("XML")),
             Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) => {
                 self.translate_column_ref(col_ref)
             }
@@ -4270,6 +4273,7 @@ impl PostgreSQLTranslator {
                 self.translate_bool_expr(bool_expr)
             }
             Some(pg_query::protobuf::node::Node::FuncCall(func_call)) => {
+                check_xml_function(&func_call.funcname)?;
                 self.translate_func_call(func_call)
             }
             Some(pg_query::protobuf::node::Node::CaseExpr(case_expr)) => {
@@ -13091,6 +13095,75 @@ fn no_such_function(name: &str) -> ParseError {
 /// The name of a function call, in the FROM clause or in an expression. A
 /// function of a schema other than the catalog is one that a user defined,
 /// and is named `schema.function`, which is how the frontend looks it up.
+// SQL/XML predicates can return boolean without an XML operand. Reject them
+// along with built-ins whose signatures require XML.
+fn check_xml_function(names: &[pg_query::protobuf::Node]) -> Result<(), ParseError> {
+    use pg_query::protobuf::node::Node;
+    let name = match names {
+        [name] => name,
+        [schema, name] if matches!(&schema.node, Some(Node::String(s)) if s.sval == "pg_catalog") => {
+            name
+        }
+        _ => return Ok(()),
+    };
+    if let Some(Node::String(s)) = &name.node {
+        check_xml_builtin(&s.sval)?;
+    }
+    Ok(())
+}
+
+fn check_xml_builtin(name: &str) -> Result<(), ParseError> {
+    if matches!(
+        name,
+        "xml"
+            | "xml_in"
+            | "xml_out"
+            | "xml_recv"
+            | "xml_send"
+            | "xml_is_well_formed"
+            | "xml_is_well_formed_content"
+            | "xml_is_well_formed_document"
+            | "xmlagg"
+            | "xmlcomment"
+            | "xmlconcat2"
+            | "xmlexists"
+            | "xmltext"
+            | "xmlvalidate"
+            | "xpath"
+            | "xpath_exists"
+            | "cursor_to_xml"
+            | "cursor_to_xmlschema"
+            | "database_to_xml"
+            | "database_to_xml_and_xmlschema"
+            | "database_to_xmlschema"
+            | "query_to_xml"
+            | "query_to_xml_and_xmlschema"
+            | "query_to_xmlschema"
+            | "schema_to_xml"
+            | "schema_to_xml_and_xmlschema"
+            | "schema_to_xmlschema"
+            | "table_to_xml"
+            | "table_to_xml_and_xmlschema"
+            | "table_to_xmlschema"
+    ) {
+        return Err(ParseError::not_supported("XML"));
+    }
+    Ok(())
+}
+
+fn check_xml_type(t: &pg_query::protobuf::TypeName) -> Result<(), ParseError> {
+    let names = extract_key_columns(&t.names)?;
+    if matches!(names.as_slice(), [name] if matches!(name.as_str(), "xml" | "_xml"))
+        || matches!(names.as_slice(), [schema,name] if schema=="pg_catalog" && matches!(name.as_str(),"xml"|"_xml"))
+    {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "unsupported PostgreSQL type: xml",
+        ));
+    }
+    Ok(())
+}
+
 fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseError> {
     if let [schema, name] = extract_key_columns(names)?.as_slice() {
         if !is_pg_catalog(schema) {

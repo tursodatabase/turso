@@ -360,3 +360,22 @@ fn typed_comparison_proves_a_partial_index_is_not_null() {
         "{sql}: {program:#?}"
     );
 }
+
+#[test]
+fn prepare_rejects_unsupported_syntax() {
+    for mode in [TypingMode::Fallback, TypingMode::Strict] {
+        let conn = connect_with(mode);
+        for sql in [
+            "SELECT XMLPARSE(DOCUMENT '<root/>')",
+            "SELECT '<'::xml",
+            "SELECT '<x/>'::pg_catalog.xml",
+            "SELECT NULL::xml[]",
+            "SELECT xml_is_well_formed('<x/>')",
+            "SELECT 1 IS DOCUMENT",
+            "CREATE TABLE xml_value(v xml)",
+        ] {
+            let error = conn.execute(sql).expect_err(sql);
+            assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");
+        }
+    }
+}

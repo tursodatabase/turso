@@ -95,6 +95,7 @@ impl PostgreSQLTranslator {
         type_name: &pg_query::protobuf::TypeName,
         resolution: TypeResolution,
     ) -> Result<WrittenType, ParseError> {
+        super::check_xml_type(type_name)?;
         let location = usize::try_from(type_name.location).ok();
         let dimensions = type_name.array_bounds.len();
         let base = match self.resolve(&type_name.names, location, resolution)? {
