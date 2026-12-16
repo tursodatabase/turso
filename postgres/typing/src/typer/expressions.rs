@@ -5,6 +5,9 @@ use ast::Operator as Op;
 
 impl Typer<'_> {
     pub fn typed(&self, expr: &mut Expr) -> Result<TypedExpr> {
+        if let Some(bind) = self.bind_operand {
+            bind(expr)?;
+        }
         let value = self.expression(expr)?;
         match (&value.kind, &mut *expr) {
             (
@@ -263,6 +266,7 @@ impl Typer<'_> {
                 }
             }
             Expr::Binary(l, op, r) => self.binary(l, op, r),
+            Expr::MergedColumn(items) => self.merged_column(items),
             Expr::NotNull(e) if matches!(**e, Expr::RowId { .. }) => {
                 self.construct("row present", 16, vec![])
             }
@@ -315,7 +319,19 @@ impl Typer<'_> {
             Expr::Subscript { base, index } => {
                 self.subscript(self.typed(base)?, std::iter::once(index.as_mut()), false, 1)
             }
+            Expr::Between {
+                lhs,
+                not,
+                start,
+                end,
+            } => self.between(lhs, start, end, *not),
             Expr::InList { lhs, not, rhs } => self.in_list(self.typed(lhs)?, self.list(rhs)?, *not),
+            Expr::SubqueryResult {
+                subquery_id,
+                lhs,
+                not_in,
+                query_type,
+            } => self.subquery_result(*subquery_id, lhs.as_deref_mut(), *not_in, query_type),
             Expr::Like {
                 lhs,
                 rhs,
@@ -439,7 +455,44 @@ impl Typer<'_> {
             _ => crate::execution::binary_operator_name(op)
                 .ok_or_else(|| Unsupported::Node(op.into()))?,
         };
-        self.op(symbol, self.typed(l)?, self.typed(r)?)
+        self.binary_operands(&[symbol.into()], l, r)
+    }
+
+    fn binary_operands(&self, names: &[String], l: &mut Expr, r: &mut Expr) -> Result<TypedExpr> {
+        // A row comparison checks the width and types of the query
+        // before resolving the expressions of the row.
+        if matches!(l, Expr::Parenthesized(items) if items.len() > 1)
+            && matches!(r, Expr::Subquery(_) | Expr::SubqueryResult { .. })
+        {
+            if let Some(bind) = self.bind_operand {
+                bind(r)?;
+            }
+            let Expr::SubqueryResult { subquery_id, .. } = r else {
+                return Err(Unsupported::Node("unbound subquery").into());
+            };
+            return self.compare_query(names, l, self.subquery(*subquery_id)?, None);
+        }
+        self.operator(names, vec![self.typed(l)?, self.typed(r)?], None)
+    }
+
+    fn merged_column(&self, items: &mut [Box<Expr>]) -> Result<TypedExpr> {
+        let mut columns = self.list(items)?.into_iter();
+        let mut merged = columns.next().expect("merged column has sources");
+        for next in columns {
+            self.op("=", merged.clone(), next.clone())?;
+            let join = match next.kind {
+                Kind::Column { relation, .. } => self
+                    .bound
+                    .borrow()
+                    .joins
+                    .get(&relation)
+                    .copied()
+                    .unwrap_or(ast::JoinType::INNER),
+                _ => ast::JoinType::INNER,
+            };
+            merged = self.join_column(merged, next, join)?;
+        }
+        Ok(merged)
     }
 
     fn call_expr(
@@ -464,6 +517,28 @@ impl Typer<'_> {
             return self.function_call(&["pg_catalog".into(), name.into()], self.list(args)?, mods);
         }
         self.call(name, args, schema_expr.syntax.as_deref(), mods)
+    }
+
+    fn subquery_result(
+        &self,
+        subquery_id: ast::TableInternalId,
+        lhs: Option<&mut Expr>,
+        not_in: bool,
+        query_type: &ast::SubqueryType,
+    ) -> Result<TypedExpr> {
+        let query = self.subquery(subquery_id)?;
+        if let Some(lhs) = lhs {
+            let value = self.compare_query(&["=".into()], lhs, query, Some(Quantifier::Any))?;
+            if not_in {
+                self.construct("not", 16, vec![value])
+            } else {
+                Ok(value)
+            }
+        } else if matches!(query_type, ast::SubqueryType::Exists { .. }) {
+            self.construct("exists", 16, vec![query.into_node(self, RECORDOID)?])
+        } else {
+            self.scalar_query(query, false)
+        }
     }
 
     fn like(
@@ -513,6 +588,11 @@ impl Typer<'_> {
                 Ok(_) => 20,
                 Err(_) => 1700,
             },
+            Literal::Keyword(word)
+                if turso_pg_parser::role_keyword::RoleKeyword::from_word(word).is_some() =>
+            {
+                19
+            }
             Literal::CurrentDate => 1082,
             Literal::CurrentTime => 1266,
             Literal::CurrentTimestamp => 1184,
@@ -672,10 +752,26 @@ impl Typer<'_> {
         }
         e.argument_types
             .extend(conditions.iter().map(|c| c.ty.id.0));
+        e.invalid_collation |= conditions.iter().any(|e| e.invalid_collation);
         e.children.append(&mut conditions);
         e.arity = e.children.len();
         Ok(e)
     }
+    fn between(
+        &self,
+        lhs: &mut Expr,
+        start: &mut Expr,
+        end: &mut Expr,
+        not: bool,
+    ) -> Result<TypedExpr> {
+        let (a, b) = if not { ("<", ">") } else { (">=", "<=") };
+        let mut other = lhs.clone();
+        let left = self.binary_operands(&[a.into()], lhs, start)?;
+        let left = self.boolean(left)?;
+        let right = self.binary_operands(&[b.into()], &mut other, end)?;
+        self.construct("between", 16, vec![left, self.boolean(right)?])
+    }
+
     pub(super) fn array_input(
         &self,
         expr: &mut Expr,
