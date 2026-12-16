@@ -1275,3 +1275,14 @@ expect error {}
 expect @tursopg {
     t
 }
+
+@compat-gap "function:percentile_cont"
+test ordered-set-argument-aggregates-an-outer-column {
+    SELECT (SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8))
+    FROM (SELECT 0.5::float8 AS x) AS ty;
+}
+expect {
+    1
+}
+@sqlstate 42803
+expect @tursopg error {}

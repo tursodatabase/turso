@@ -86,6 +86,7 @@ impl Typer<'_> {
         let aggregate = detail.code == FuncDetailCode::Aggregate;
         let window = over.is_some();
         let oid = detail.funcid as u32;
+        let mut hypothetical = false;
         match detail.code {
             FuncDetailCode::NotFound => {
                 if names.len() == 1
@@ -162,8 +163,21 @@ impl Typer<'_> {
                     if kind != 'n' && window {
                         return Err(reject("0A000", "ordered aggregate as window"));
                     }
-                    if kind != 'n' && detail.nvargs == 0 && count != direct {
-                        return Err(reject("42883", "direct arguments"));
+                    hypothetical = kind == 'h';
+                    if kind != 'n' {
+                        // parse_func.c counts a shared variadic argument once
+                        // in pg_aggregate, but once per input in the call.
+                        let declared = args.len() - detail.nvargs.saturating_sub(1);
+                        let matches = if detail.nvargs == 0 || count < declared {
+                            count == direct
+                        } else if kind == 'h' {
+                            detail.nvargs == 2 * mods.within.len()
+                        } else {
+                            detail.nvargs > mods.within.len()
+                        };
+                        if !matches {
+                            return Err(reject("42883", "direct arguments"));
+                        }
                     }
                 }
                 if args.is_empty() && !mods.star {
@@ -173,6 +187,9 @@ impl Typer<'_> {
         }
         let (targets, result) = self.signature(&actual, &detail.true_typeids, detail.rettype)?;
         let mut children = self.arguments(args, &targets)?;
+        if hypothetical {
+            self.hypothetical_arguments(&mut children, &detail.true_typeids, direct)?;
+        }
         if mods.variadic
             && children
                 .last()
@@ -281,6 +298,40 @@ impl Typer<'_> {
             .map(|c| c.ty.id.0)
             .collect();
         self.node_with_signature(kind, result, children, argument_types)
+    }
+
+    fn hypothetical_arguments(
+        &self,
+        args: &mut [TypedExpr],
+        declared: &[i64],
+        direct: usize,
+    ) -> Result<()> {
+        // unify_hypothetical_args prefers the ordering column. Coerce
+        // both arguments of each pair before checking the next pair.
+        let (values, keys) = args.split_at_mut(direct);
+        let extra = direct - keys.len();
+        for (i, (arg, key)) in values[extra..].iter_mut().zip(keys).enumerate() {
+            if declared[extra + i] != ANYOID {
+                continue;
+            }
+            let common = self.common_types(&[key.oid(), arg.oid()], "WITHIN GROUP")?;
+            for input in [arg, key] {
+                if input.oid() == common {
+                    continue;
+                }
+                // PostgreSQL calls coerce_type directly. If the types share
+                // a category but lack a cast, it reports an internal error.
+                *input = self
+                    .convert(input.clone(), ty(common), Coercion::Implicit)
+                    .map_err(|e| match e {
+                        Error::Rejected(ref r) if r.sqlstate() == "42846" => {
+                            reject("XX000", "no conversion for hypothetical argument")
+                        }
+                        _ => e,
+                    })?;
+            }
+        }
+        Ok(())
     }
 
     fn aggregate_order(

@@ -354,7 +354,7 @@ impl<'a> Typer<'a> {
         &self,
         kind: Kind,
         oid: i64,
-        children: Vec<TypedExpr>,
+        mut children: Vec<TypedExpr>,
         argument_types: Vec<u32>,
     ) -> Result<TypedExpr> {
         if matches!(oid, 142 | 143) {
@@ -369,7 +369,7 @@ impl<'a> Typer<'a> {
             oid: input,
             explicit,
             conflict,
-        } = Self::input_collation(&kind, &children[..argument_types.len()])?;
+        } = self.input_collation(&kind, &mut children[..argument_types.len()])?;
         let collation = if default == 0 || conflict {
             0
         } else if input == 0 {
@@ -390,7 +390,7 @@ impl<'a> Typer<'a> {
             children,
         })))
     }
-    fn input_collation(kind: &Kind, args: &[TypedExpr]) -> Result<InputCollation> {
+    fn input_collation(&self, kind: &Kind, args: &mut [TypedExpr]) -> Result<InputCollation> {
         // parse_collate.c. A row and a query keep independent collations.
         if matches!(
             kind,
@@ -400,10 +400,39 @@ impl<'a> Typer<'a> {
         ) {
             return Ok(InputCollation::default());
         }
+        let mut count = args.len();
+        if let Kind::Function {
+            oid,
+            aggregate: true,
+            direct,
+            variadic,
+            ..
+        } = *kind
+        {
+            if let Some(('h', _)) = self.catalog.aggregate(oid) {
+                // assign_hypothetical_collations combines each hypothetical
+                // value with its own ordering column. Variadic sort keys
+                // never select a single collation for the whole aggregate.
+                let (values, keys) = args.split_at_mut(direct);
+                let extra = direct - keys.len();
+                for (arg, key) in values[extra..].iter().zip(keys.iter_mut()) {
+                    let mut pair = InputCollation::default();
+                    pair.merge(arg)?;
+                    pair.merge(key)?;
+                    if pair.conflict {
+                        return Err(reject("42P21", "implicit collations"));
+                    }
+                    key.collation = pair.oid;
+                }
+                if variadic != 0 || keys.len() != 1 {
+                    count = extra;
+                }
+            }
+        }
         // An aggregate's extra ORDER BY keys and FILTER have their own
         // collations. Only the arguments select the aggregate's collation.
         let mut input = InputCollation::default();
-        for arg in args {
+        for arg in &args[..count] {
             input.merge(arg)?;
         }
         Ok(input)

@@ -284,6 +284,45 @@ SELECT 1 IN (i::text, 'x') FROM ty
 SELECT 1 NOT IN ('x', i::text) FROM ty
 SELECT 1 IN ('x', i::text, false) FROM ty
 SELECT 1 IN (false, i::text, 'x') FROM ty
+SELECT rank(1,2) WITHIN GROUP (ORDER BY i) FROM ty
+SELECT rank(1) WITHIN GROUP (ORDER BY i,x) FROM ty
+SELECT dense_rank() WITHIN GROUP (ORDER BY i) FROM ty
+SELECT cume_dist(1,2) WITHIN GROUP (ORDER BY i) FROM ty
+SELECT percent_rank(1) WITHIN GROUP (ORDER BY i,x) FROM ty
+SELECT rank(1,2) WITHIN GROUP (ORDER BY i,x) FROM ty
+SELECT rank() OVER (ORDER BY i) FROM ty
+SELECT rank($1) WITHIN GROUP (ORDER BY i) FROM ty
+SELECT rank($1) WITHIN GROUP (ORDER BY a) FROM ty
+SELECT rank(1) WITHIN GROUP (ORDER BY $1)
+SELECT rank('a') WITHIN GROUP (ORDER BY 1)
+SELECT rank(true) WITHIN GROUP (ORDER BY i) FROM ty
+SELECT rank('1') WITHIN GROUP (ORDER BY i) FROM ty
+SELECT rank($1,$2) WITHIN GROUP (ORDER BY i,a) FROM ty
+SELECT rank($1,$1) WITHIN GROUP (ORDER BY i,x) FROM ty
+SELECT dense_rank($1) WITHIN GROUP (ORDER BY 'a')
+SELECT percent_rank($1) WITHIN GROUP (ORDER BY $2)
+SELECT cume_dist(1) WITHIN GROUP (ORDER BY 1::bigint)
+SELECT rank(1) WITHIN GROUP (ORDER BY 'a')
+SELECT rank('a') WITHIN GROUP (ORDER BY 'b')
+SELECT rank(1) WITHIN GROUP (ORDER BY 1.0)
+SELECT rank($1) WITHIN GROUP (ORDER BY 1::int) FILTER (WHERE $1=1::bigint)
+SELECT rank('x',false) WITHIN GROUP (ORDER BY 1,1)
+SELECT rank('x',1) WITHIN GROUP (ORDER BY 1,'x'::text)
+SELECT rank('x',1) WITHIN GROUP (ORDER BY true,'x'::text)
+SELECT rank(1,1) WITHIN GROUP (ORDER BY 'x',true)
+SELECT rank(1) WITHIN GROUP (ORDER BY 1::money)
+SELECT rank(1::money) WITHIN GROUP (ORDER BY 1)
+SELECT rank(1::oid) WITHIN GROUP (ORDER BY 1::numeric)
+SELECT rank(1::regprocedure) WITHIN GROUP (ORDER BY 1::regtype)
+SELECT rank(1::int) WITHIN GROUP (ORDER BY 1::inet)
+SELECT rank('a' COLLATE "C",'b' COLLATE "POSIX") WITHIN GROUP (ORDER BY a,a) FROM ty
+SELECT dense_rank('a' COLLATE "C") WITHIN GROUP (ORDER BY a COLLATE "POSIX") FROM ty
+SELECT rank(s.v) WITHIN GROUP (ORDER BY s.w) FROM (SELECT a COLLATE "C" AS v, a COLLATE "POSIX" AS w FROM ty) AS s GROUP BY s.v
+SELECT rank(s.v) WITHIN GROUP (ORDER BY s.w) FROM (SELECT a COLLATE "C" AS v, a COLLATE "POSIX" AS w FROM ty) AS s
+SELECT rank('a' COLLATE "C", 'b') WITHIN GROUP (ORDER BY a, a COLLATE "POSIX") FROM ty
+SELECT rank('a', 'b' COLLATE "POSIX") WITHIN GROUP (ORDER BY a COLLATE "C",a) FROM ty
+SELECT rank('a' COLLATE "C", 'b') WITHIN GROUP (ORDER BY a COLLATE "POSIX", a COLLATE "C") FROM ty
+SELECT dense_rank('a') WITHIN GROUP (ORDER BY a COLLATE "C") FROM ty
 SELECT i AS z, x AS z FROM ty GROUP BY z
 SELECT i AS z, i+1 AS z FROM ty GROUP BY z
 SELECT i AS z, i AS z FROM ty GROUP BY z
@@ -378,6 +417,10 @@ SELECT (1, min(1) OVER ()) IN (SELECT 1, 1)
 SELECT (1, min(1) OVER ()) = (SELECT 1, 1)
 SELECT (min(i) OVER (), 1) IN (SELECT 1, min(i) OVER ()) FROM ty
 SELECT min(i) OVER () IN (1, 2) FROM ty
+SELECT (SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8)) FROM (SELECT 0.5::float8 AS x) AS ty
+SELECT (SELECT percentile_cont(stddev(x)) WITHIN GROUP (ORDER BY interval '1 hour')) FROM ty
+SELECT (SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8)) FROM ty
+SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8) FROM ty
 SELECT json_object(ARRAY['x','y'])
 SELECT jsonb_object(NULL::text[])
 SELECT jsonb_object(ARRAY['x'],ARRAY['y'])
