@@ -609,10 +609,17 @@ impl Dialect for PostgresDialect {
         Visibility {
             result_aliases: match clause {
                 ClauseKind::GroupBy | ClauseKind::OrderBy => ResultAliases::WholeTerm,
-                ClauseKind::Where | ClauseKind::On | ClauseKind::Having => ResultAliases::None,
+                ClauseKind::Where
+                | ClauseKind::On
+                | ClauseKind::Having
+                | ClauseKind::LimitOffset => ResultAliases::None,
             },
             enclosing_queries: true,
         }
+    }
+
+    fn bind_offset_first(&self) -> bool {
+        true
     }
 
     fn cte_body_sees_queries_around_its_use(&self) -> bool {

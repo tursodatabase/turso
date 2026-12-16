@@ -752,6 +752,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// every clause reads the enclosing queries.
     fn clause_scope(&self, clause: ClauseKind) -> Visibility;
 
+    /// Whether to bind OFFSET before LIMIT. The first use can fix a parameter type.
+    fn bind_offset_first(&self) -> bool;
+
     /// Whether the body of a CTE can name the columns of the queries around
     /// the FROM clause that uses the CTE.
     ///
@@ -1302,6 +1305,7 @@ pub enum CastDecision {
 /// A clause of a SELECT whose names `Dialect::clause_scope` describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClauseKind {
+    LimitOffset,
     Where,
     On,
     GroupBy,

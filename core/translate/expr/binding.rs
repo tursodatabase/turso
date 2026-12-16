@@ -2651,12 +2651,8 @@ fn bind_subquery(
     let query = scope
         .query
         .expect("a clause that binds subqueries belongs to a query");
-    // Like SQLite, a subquery in LIMIT or OFFSET cannot name the tables of the
-    // queries around it.
     let outer_query_refs = match referenced_tables.as_deref() {
-        Some(tables) if scope.clause != SubqueryOrigin::SelectLimitOffset => {
-            scope.flatten(tables)?
-        }
+        Some(tables) => scope.flatten(tables)?,
         _ => crate::alloc::vec![],
     };
     let (select, lhs, not_in, is_exists) = match std::mem::take(expr) {

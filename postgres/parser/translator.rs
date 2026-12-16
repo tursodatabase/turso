@@ -6589,7 +6589,7 @@ impl PostgreSQLTranslator {
         limit_offset: &Option<Box<pg_query::protobuf::Node>>,
     ) -> Result<Option<ast::Limit>, ParseError> {
         let count = match limit_count {
-            Some(node) => self.translate_limit_value(node, "LIMIT", "-1")?,
+            Some(node) => self.translate_limit_value(node)?,
             None => None,
         };
 
@@ -6597,21 +6597,17 @@ impl PostgreSQLTranslator {
         // EXISTS evaluates the result columns of a query with OFFSET
         // (simplify_EXISTS_query).
         let offset = match limit_offset {
-            Some(node) => Some(
-                self.translate_limit_value(node, "OFFSET", "0")?
-                    .unwrap_or_else(|| {
-                        Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into())))
-                    }),
-            ),
+            Some(node) => Some(self.translate_limit_value(node)?.unwrap_or_else(|| {
+                Box::new(ast::Expr::Literal(ast::Literal::Numeric("0".into())))
+            })),
             None => None,
         };
 
         match (count, offset) {
             (Some(expr), offset) => Ok(Some(ast::Limit { expr, offset })),
             (None, Some(off)) => {
-                // OFFSET without LIMIT: use LIMIT -1 (unlimited) with the offset
-                let unlimited =
-                    Box::new(ast::Expr::Literal(ast::Literal::Numeric("-1".to_string())));
+                // LIMIT NULL has no bound. Lower it to the engine sentinel after typing.
+                let unlimited = Box::new(ast::Expr::Literal(ast::Literal::Null));
                 Ok(Some(ast::Limit {
                     expr: unlimited,
                     offset: Some(off),
@@ -6621,24 +6617,31 @@ impl PostgreSQLTranslator {
         }
     }
 
-    /// Non-negative integer literals are kept as written because the planner
-    /// optimizes literal limits.
     fn translate_limit_value(
         &self,
         node: &pg_query::protobuf::Node,
-        clause: &str,
-        when_null: &str,
     ) -> Result<Option<Box<ast::Expr>>, ParseError> {
         let value = self.translate_expr(node)?;
-        match &value {
-            ast::Expr::Literal(ast::Literal::Null) => return Ok(None),
-            ast::Expr::Literal(ast::Literal::Numeric(n))
-                if n.parse::<i64>().is_ok_and(|n| n >= 0) =>
-            {
-                return Ok(Some(Box::new(value)));
-            }
-            _ => {}
+        Ok((!matches!(value, ast::Expr::Literal(ast::Literal::Null))).then(|| Box::new(value)))
+    }
+
+    /// Apply the execution checks after the dialect has typed the bound operand.
+    pub fn lower_limit(value: &mut ast::Expr, offset: bool) {
+        if !offset && matches!(value, ast::Expr::Literal(ast::Literal::Null)) {
+            *value = ast::Expr::Literal(ast::Literal::Numeric("-1".into()));
+            return;
         }
+        let (clause, when_null) = if offset {
+            ("OFFSET", "0")
+        } else {
+            ("LIMIT", "-1")
+        };
+        if matches!(value, ast::Expr::Literal(ast::Literal::Numeric(n)) | ast::Expr::TypedConst{value:ast::Literal::Numeric(n),..} if n.parse::<i64>().is_ok_and(|v|v>=0))
+        {
+            return;
+        }
+        let target = value;
+        let value = std::mem::take(target);
         let value = ast::Expr::Cast {
             binding: None,
             expr: Box::new(value),
@@ -6656,10 +6659,7 @@ impl PostgreSQLTranslator {
             ],
         );
         let no_limit = ast::Expr::Literal(ast::Literal::Numeric(when_null.into()));
-        Ok(Some(Box::new(function_call(
-            "coalesce",
-            vec![checked_value, no_limit],
-        ))))
+        *target = function_call("coalesce", vec![checked_value, no_limit]);
     }
 
     /// `only_target_in_scope` is false when the FROM clause of an UPDATE adds
@@ -14841,22 +14841,18 @@ mod tests {
         let parsed = crate::parse(sql).unwrap();
         let translated = translator.translate(&parsed).unwrap();
 
-        if let ast::Stmt::Select(select) = translated {
-            let lim = select
-                .limit
-                .as_ref()
-                .expect("Should have limit (LIMIT -1 OFFSET 5)");
-            // LIMIT should be -1 (unlimited)
-            if let ast::Expr::Literal(ast::Literal::Numeric(n)) = lim.expr.as_ref() {
-                assert_eq!(n, "-1");
-            } else {
-                panic!("Expected Numeric(-1) limit");
-            }
-            // OFFSET should be present
-            assert!(lim.offset.is_some(), "Should have OFFSET");
-        } else {
-            panic!("Expected Select");
-        }
+        let ast::Stmt::Select(select) = translated else {
+            panic!("expected SELECT");
+        };
+        let mut limit = select.limit.expect("OFFSET requires a limit");
+        assert!(matches!(
+            *limit.expr,
+            ast::Expr::Literal(ast::Literal::Null)
+        ));
+        assert!(matches!(limit.offset.as_deref(),
+            Some(ast::Expr::Literal(ast::Literal::Numeric(n))) if n == "5"));
+        PostgreSQLTranslator::lower_limit(&mut limit.expr, false);
+        assert!(matches!(*limit.expr, ast::Expr::Literal(ast::Literal::Numeric(n)) if n == "-1"));
     }
 
     #[test]

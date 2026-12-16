@@ -394,6 +394,14 @@ fn using_star_has_one_column_order_for_types_and_values() {
 }
 
 #[test]
+fn limit_can_reference_an_outer_column() {
+    let mut stmt = connect()
+        .prepare("SELECT (SELECT 42 LIMIT n) FROM (VALUES (1)) t(n)")
+        .unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap()[0][0].as_int(), Some(42));
+}
+
+#[test]
 fn group_by_checks_an_alias_only_when_no_input_column_matches() {
     let conn = connect();
     conn.execute("CREATE TABLE grouping(i integer)").unwrap();

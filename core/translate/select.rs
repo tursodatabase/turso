@@ -587,7 +587,14 @@ fn finish_compound_select_plan(
         ..*scope
     };
     let (limit, offset) = limit.map_or(Ok((None, None)), |limit| {
-        parse_limit(limit, &scope, resolver, program, connection)
+        parse_limit(
+            limit,
+            Some(&mut last.table_references),
+            &scope,
+            resolver,
+            program,
+            connection,
+        )
     })?;
     last.non_from_clause_subqueries
         .extend(query.subqueries.into_inner());
@@ -1145,7 +1152,14 @@ fn bind_clauses_and_plan(
         }
 
         (plan.limit, plan.offset) = limit.map_or(Ok((None, None)), |l| {
-            parse_limit(l, scope, resolver, program, connection)
+            parse_limit(
+                l,
+                Some(&mut plan.table_references),
+                scope,
+                resolver,
+                program,
+                connection,
+            )
         })?;
 
         if let Some(typing) = resolver.statement {

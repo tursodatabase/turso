@@ -1934,6 +1934,7 @@ pub(crate) fn emit_jump_if_other_spelling(
 /// hence [LimitCtx::initialize_counter] being false in those cases.
 pub(crate) fn init_limit(
     program: &mut ProgramBuilder,
+    tables: Option<&TableReferences>,
     t_ctx: &mut TranslateCtx,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
@@ -1948,7 +1949,7 @@ pub(crate) fn init_limit(
 
     if limit_ctx.initialize_counter {
         if let Some(expr) = limit {
-            emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
+            emit_limit_counter(program, tables, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
         }
     }
 
@@ -1958,6 +1959,7 @@ pub(crate) fn init_limit(
             t_ctx.reg_offset = Some(offset_reg);
             t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
                 program,
+                tables,
                 expr,
                 offset_reg,
                 limit_ctx.reg_limit,
@@ -1981,6 +1983,7 @@ pub(crate) fn init_limit(
 /// the counter changes after the bytecode sets it.
 pub(crate) fn emit_limit_counter(
     program: &mut ProgramBuilder,
+    tables: Option<&TableReferences>,
     limit: &Expr,
     reg_limit: usize,
     resolver: &Resolver,
@@ -2014,7 +2017,7 @@ pub(crate) fn emit_limit_counter(
         _ => {
             _ = translate_expr_no_constant_opt(
                 program,
-                None,
+                tables,
                 limit,
                 reg_limit,
                 resolver,
@@ -2036,6 +2039,7 @@ pub(crate) fn emit_limit_counter(
 /// bytecode sets it.
 pub(crate) fn emit_offset_counter(
     program: &mut ProgramBuilder,
+    tables: Option<&TableReferences>,
     offset: &Expr,
     reg_offset: usize,
     reg_limit: usize,
@@ -2068,7 +2072,7 @@ pub(crate) fn emit_offset_counter(
         _ => {
             _ = translate_expr_no_constant_opt(
                 program,
-                None,
+                tables,
                 offset,
                 reg_offset,
                 resolver,

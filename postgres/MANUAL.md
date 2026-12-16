@@ -1102,3 +1102,9 @@ this error.
 
 `SELECT *` lists the columns of a `USING` join first, in the order
 that they appear in `USING`.
+
+### `LIMIT` and `OFFSET`
+
+A subquery can use columns from an enclosing query in `LIMIT` and
+`OFFSET`. The frontend checks `OFFSET` before `LIMIT` when it infers
+parameter types, including after a set operation.

@@ -396,8 +396,15 @@ impl Dialect for SqliteDialect {
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: ResultAliases::AnyName,
-            enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
+            enclosing_queries: !matches!(
+                clause,
+                ClauseKind::GroupBy | ClauseKind::OrderBy | ClauseKind::LimitOffset
+            ),
         }
+    }
+
+    fn bind_offset_first(&self) -> bool {
+        false
     }
 
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
