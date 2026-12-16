@@ -33,7 +33,7 @@ inductive mvcc.TransactionState where
 | Committed : Std.U64 → mvcc.TransactionState
 
 /-- [turso_protocols::mvcc::Phase]
-    Source: 'protocols/src/mvcc.rs', lines 132:0-159:1
+    Source: 'protocols/src/mvcc.rs', lines 133:0-160:1
     Visibility: public -/
 @[discriminant isize]
 inductive mvcc.Phase where
@@ -49,7 +49,7 @@ inductive mvcc.Phase where
 | Removed : mvcc.Phase
 
 /-- [turso_protocols::mvcc::Shared]
-    Source: 'protocols/src/mvcc.rs', lines 163:0-172:1
+    Source: 'protocols/src/mvcc.rs', lines 164:0-173:1
     Visibility: public -/
 structure mvcc.Shared where
   clock : Std.U64
@@ -58,7 +58,7 @@ structure mvcc.Shared where
   last_committed : Std.U64
 
 /-- [turso_protocols::mvcc::Tx]
-    Source: 'protocols/src/mvcc.rs', lines 184:0-189:1
+    Source: 'protocols/src/mvcc.rs', lines 185:0-190:1
     Visibility: public -/
 structure mvcc.Tx where
   phase : mvcc.Phase
@@ -67,27 +67,25 @@ structure mvcc.Tx where
   has_writes : Bool
 
 /-- [turso_protocols::mvcc::Event]
-    Source: 'protocols/src/mvcc.rs', lines 202:0-241:1
+    Source: 'protocols/src/mvcc.rs', lines 203:0-242:1
     Visibility: public -/
 @[discriminant isize]
 inductive mvcc.Event where
 | BeginTx : mvcc.Event
-| WriteRow : mvcc.Event
 | CallAcquireExclusiveTx : mvcc.Event
 | AcquireScanTx : Std.U64 → Option mvcc.TransactionState → mvcc.Event
 | AcquireCheckLastCommit : mvcc.Event
 | GiveUpExclusiveTx : mvcc.Event
-| CommitTakeTimestamp : mvcc.Event
+| CommitTakeTimestamp : Bool → mvcc.Event
 | CommitStoreState : Bool → mvcc.Event
 | CommitMarkCommitted : mvcc.Event
-| CommitDependencyAbort : mvcc.Event
 | CommitPublishTimestamp : mvcc.Event
 | ReleaseExclusiveTx : mvcc.Event
 | RollbackTx : mvcc.Event
 | RemoveTx : mvcc.Event
 
 /-- [turso_protocols::mvcc::AcquireResult]
-    Source: 'protocols/src/mvcc.rs', lines 245:0-248:1
+    Source: 'protocols/src/mvcc.rs', lines 246:0-249:1
     Visibility: public -/
 @[discriminant isize]
 inductive mvcc.AcquireResult where

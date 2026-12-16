@@ -79,10 +79,6 @@ inductive Step : Sys → Sys → Prop where
       s.lock = none → s.clock.val + 1 = next.val →
       Step s
         ({ s.set x { pc := .active, begin := s.clock } with clock := next })
-  /-- The transaction writes a row. -/
-  | write (s : Sys) (x : U64) :
-      (s.tx x).pc = .active ∨ (s.tx x).pc = .holding →
-      Step s (s.set x { s.tx x with ws := true })
   /-- `acquire_exclusive_tx`: the CAS of `exclusive_tx` from no holder to `x`
   succeeds. It runs in `get_timestamp`, which takes the lock and moves the
   clock. -/
@@ -126,18 +122,19 @@ inductive Step : Sys → Sys → Prop where
       Step s
         { s.set x { s.tx x with pc := .active } with excl := r.getD s.excl }
   /-- The commit prepare takes the commit timestamp and the clock lock, and
-  checks `commit_conflict`. -/
-  | prepCheck (s : Sys) (x next : U64) (c : Bool) :
+  checks `commit_conflict`. `ro` tells if the transaction has no writes. -/
+  | prepCheck (s : Sys) (x next : U64) (c ro : Bool) :
       (s.tx x).pc = .active ∨ (s.tx x).pc = .holding →
       s.lock = none → s.clock.val + 1 = next.val →
       mvcc.commit_conflict s.excl x = ok c →
       Step s
-        { s.set x { s.tx x with pc := .prepared c s.clock }
+        { s.set x { s.tx x with pc := .prepared c s.clock, ws := !ro }
           with clock := next, lock := some x }
   /-- The end of the closure of the commit prepare stores the state that
   `prepare_state` gives. When it gives no state, the commit fails and the
   transaction aborts. `schema` is the result of the schema checks, which the
-  model does not have. The step releases the clock lock. -/
+  model does not have. The step releases the clock lock. A failed commit keeps
+  the state `Active` and keeps `exclusive_tx`. -/
   | prepStore (s : Sys) (x ts : U64) (c schema : Bool)
       (r : Option mvcc.TransactionState) :
       (s.tx x).pc = .prepared c ts →
@@ -145,7 +142,8 @@ inductive Step : Sys → Sys → Prop where
       Step s
         (match r with
         | some st => { s.set x { s.tx x with pc := .committing ts, st := st } with lock := none }
-        | none => { s.set x { s.tx x with pc := .releasing, st := .Aborted } with lock := none })
+        | none => { s.set x { s.tx x with pc := if s.excl = x then .holding else .active }
+            with lock := none })
   /-- The state goes to `Committed`. A transaction with writes then raises
   `last_committed_tx_ts`; a read-only one can skip it. -/
   | commit (s : Sys) (x ts : U64) (publishes : Bool) :
@@ -153,7 +151,7 @@ inductive Step : Sys → Sys → Prop where
       Step s
         (s.set x { s.tx x with
           pc := if publishes then .publishing ts else .releasing, st := .Committed ts })
-  /-- A commit dependency aborted after `Preparing`: the transaction aborts. -/
+  /-- `rollback_tx` after `Preparing`, when a commit dependency aborted. -/
   | abortPrepared (s : Sys) (x ts : U64) :
       (s.tx x).pc = .committing ts →
       Step s (s.set x { s.tx x with pc := .releasing, st := .Aborted })
@@ -172,10 +170,10 @@ inductive Step : Sys → Sys → Prop where
   | rollback (s : Sys) (x : U64) :
       (s.tx x).pc = .active ∨ (s.tx x).pc = .holding →
       Step s (s.set x { s.tx x with pc := .releasing, st := .Aborted })
-  /-- `finish_committed_tx` and the end of `rollback_tx` remove the
-  transaction from the map. -/
+  /-- `remove_tx` removes the transaction from the map. A failed
+  `begin_exclusive_tx` removes an `active` transaction. -/
   | remove (s : Sys) (x : U64) :
-      (s.tx x).pc = .finished →
+      (s.tx x).pc = .finished ∨ (s.tx x).pc = .active →
       Step s (s.set x { s.tx x with pc := .removed })
 
 /-- The states that the steps reach from `init`. -/

@@ -9,7 +9,6 @@ theorem step_inv {s s' : Sys} (h : Inv s) (hs : Step s s') :
     Inv s' := by
   cases hs with
   | begin x next hx0 hpc hl hn => exact inv_begin h hx0 hpc hl hn
-  | write x hpc => exact inv_write h hpc
   | cas x next v hpc hv hl hn =>
     rw [acquire_ok] at hv
     split at hv
@@ -33,7 +32,7 @@ theorem step_inv {s s' : Sys} (h : Inv s) (hs : Step s s') :
     rw [release_ok, if_pos (h.holderHold x hpc)] at hr
     subst hr
     exact inv_drop h (Or.inr hpc)
-  | prepCheck x next c hpc hl hn hc =>
+  | prepCheck x next c ro hpc hl hn hc =>
     exact inv_prepCheck h hpc hl hn ((commit_conflict_ok _ _ _).1 hc)
   | prepStore x ts c sc r hpc hr =>
     rw [prepare_state_ok] at hr
@@ -104,7 +103,6 @@ theorem held_step {s s' : Sys} {x : U64} (hs : Step s s')
     by_cases hz : x = z
     · subst hz; simp [hpc, Pc.held] at hp
     · simp [hz, hex, hp]
-  | write z _ => by_cases hz : x = z <;> simp_all [Pc.held]
   | cas z next v hpc hv _ _ =>
     rw [acquire_ok, hex, ite_eq_right hx0] at hv; cases hv
   | casFail z next _ _ _ _ => simp [hex, hp]
@@ -123,7 +121,7 @@ theorem held_step {s s' : Sys} {x : U64} (hs : Step s s')
     · subst hz; simp [hpc]
     · rw [release_ok, hex, ite_eq_right hz] at hr; subst hr
       simp [hz, hex, hp]
-  | prepCheck z next c hpc _ _ _ =>
+  | prepCheck z next c ro hpc _ _ _ =>
     by_cases hz : x = z
     · subst hz; rcases hpc with hpc | hpc <;> simp_all [Pc.held]
     · simp [hz, hex, hp]
@@ -148,7 +146,7 @@ theorem held_step {s s' : Sys} {x : U64} (hs : Step s s')
     · simp [hz, hex, hp]
   | remove z hpc =>
     by_cases hz : x = z
-    · subst hz; simp [hpc, Pc.held] at hp
+    · subst hz; rcases hpc with hpc | hpc <;> simp [hpc, Pc.held] at hp
     · simp [hz, hex, hp]
 
 /-- A step keeps the commit of a transaction with writes. -/
@@ -166,7 +164,6 @@ theorem committed_step {s s' : Sys} {y ey : U64} (h : Inv s)
     by_cases hz : y = z
     · subst hz; simp [hpc, Pc.early] at hearly
     · simp [hz, hy, hw]
-  | write z _ => by_cases hz : y = z <;> simp_all
   | cas z next v hpc _ _ _ =>
     by_cases hz : y = z
     · subst hz; simp [hpc, Pc.early] at hearly
@@ -184,7 +181,7 @@ theorem committed_step {s s' : Sys} {y ey : U64} (h : Inv s)
     by_cases hz : y = z
     · subst hz; simp [hpc, Pc.early] at hearly
     · simp [hz, hy, hw]
-  | prepCheck z next c hpc _ _ _ =>
+  | prepCheck z next c ro hpc _ _ _ =>
     by_cases hz : y = z
     · subst hz; rcases hpc with hpc | hpc <;> simp [hpc, Pc.early] at hearly
     · simp [hz, hy, hw]

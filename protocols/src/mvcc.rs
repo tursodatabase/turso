@@ -125,9 +125,10 @@ pub fn committed_since_begin(begin_ts: u64, last_committed: u64) -> bool {
 }
 
 /// The steps of one transaction in the protocol. Each step is one atomic
-/// action of `core/mvcc/database/mod.rs`. `core` does not call [`step`] yet:
-/// it runs the same actions with the functions above. The Lean model runs
-/// [`step`] for each transaction in each order.
+/// action of `core/mvcc/database/mod.rs`. `core` runs the actions with the
+/// functions above. Debug builds of `core` also run [`step`] at each action
+/// and check that the results agree. The Lean model runs [`step`] for each
+/// transaction in each order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     /// The transaction did not begin. It is not in the transaction map.
@@ -203,8 +204,6 @@ pub enum Event {
     /// `begin_tx` takes the begin timestamp and inserts the transaction in the
     /// map.
     BeginTx,
-    /// The transaction writes a row.
-    WriteRow,
     /// `acquire_exclusive_tx` does the CAS of `exclusive_tx` under the clock
     /// lock.
     CallAcquireExclusiveTx,
@@ -221,22 +220,24 @@ pub enum Event {
     /// `exclusive_tx`.
     GiveUpExclusiveTx,
     /// The commit prepare takes the commit timestamp and the clock lock, and
-    /// checks `exclusive_tx`.
-    CommitTakeTimestamp,
+    /// checks `exclusive_tx`. `read_only` tells if the transaction has no
+    /// writes. The commit decides it before it takes the timestamp.
+    CommitTakeTimestamp { read_only: bool },
     /// The end of the closure of the commit prepare. `schema_conflict` is the
-    /// result of the schema checks.
+    /// result of the schema checks. When the commit fails, the transaction
+    /// stays `Active` and keeps `exclusive_tx` if it holds it.
     CommitStoreState { schema_conflict: bool },
     /// The state goes to `Committed`.
     CommitMarkCommitted,
-    /// A commit dependency aborted after `Preparing`.
-    CommitDependencyAbort,
     /// `publish_committed_tx` raises `last_committed_tx_ts`.
     CommitPublishTimestamp,
     /// The end of a commit or of a rollback releases `exclusive_tx`.
     ReleaseExclusiveTx,
-    /// `rollback_tx` stores `Aborted`.
+    /// `rollback_tx` stores `Aborted`. It also runs after `Preparing`, when a
+    /// commit dependency aborts.
     RollbackTx,
-    /// `finish_committed_tx` removes the transaction from the map.
+    /// `remove_tx` removes the transaction from the map. A failed
+    /// `begin_exclusive_tx` also removes an `Active` transaction.
     RemoveTx,
 }
 
@@ -285,12 +286,6 @@ pub fn step(
                 has_writes: false,
             };
             shared.clock += 1;
-        }
-        Event::WriteRow => {
-            if !matches!(tx.phase, Phase::Active | Phase::Holding) {
-                return None;
-            }
-            tx.has_writes = true;
         }
         Event::CallAcquireExclusiveTx => {
             if !matches!(tx.phase, Phase::Active) || shared.clock_lock.is_some() {
@@ -344,10 +339,11 @@ pub fn step(
             shared.exclusive_tx = released(shared.exclusive_tx, tx_id);
             tx.phase = Phase::Active;
         }
-        Event::CommitTakeTimestamp => {
+        Event::CommitTakeTimestamp { read_only } => {
             if !matches!(tx.phase, Phase::Active | Phase::Holding) || shared.clock_lock.is_some() {
                 return None;
             }
+            tx.has_writes = !read_only;
             tx.phase = Phase::Prepared {
                 conflict: commit_conflict(shared.exclusive_tx, tx_id),
                 end_ts: shared.clock,
@@ -365,8 +361,11 @@ pub fn step(
                     tx.phase = Phase::Committing(end_ts);
                 }
                 None => {
-                    tx.state = TransactionState::Aborted;
-                    tx.phase = Phase::Releasing;
+                    tx.phase = if is_holder(shared.exclusive_tx, tx_id) {
+                        Phase::Holding
+                    } else {
+                        Phase::Active
+                    };
                 }
             }
             shared.clock_lock = None;
@@ -382,13 +381,6 @@ pub fn step(
             } else {
                 Phase::Releasing
             };
-        }
-        Event::CommitDependencyAbort => {
-            let Phase::Committing(_) = tx.phase else {
-                return None;
-            };
-            tx.state = TransactionState::Aborted;
-            tx.phase = Phase::Releasing;
         }
         Event::CommitPublishTimestamp => {
             let Phase::Publishing(end_ts) = tx.phase else {
@@ -407,14 +399,17 @@ pub fn step(
             tx.phase = Phase::Finished;
         }
         Event::RollbackTx => {
-            if !matches!(tx.phase, Phase::Active | Phase::Holding) {
+            if !matches!(
+                tx.phase,
+                Phase::Active | Phase::Holding | Phase::Committing(_)
+            ) {
                 return None;
             }
             tx.state = TransactionState::Aborted;
             tx.phase = Phase::Releasing;
         }
         Event::RemoveTx => {
-            if !matches!(tx.phase, Phase::Finished) {
+            if !matches!(tx.phase, Phase::Active | Phase::Finished) {
                 return None;
             }
             tx.phase = Phase::Removed;
@@ -456,8 +451,7 @@ mod tests {
                     other: None,
                 },
                 Event::AcquireCheckLastCommit,
-                Event::WriteRow,
-                Event::CommitTakeTimestamp,
+                Event::CommitTakeTimestamp { read_only: false },
             ],
         );
         assert_eq!(shared.exclusive_tx, 1);
@@ -577,16 +571,55 @@ mod tests {
             INITIAL_TX,
             &[
                 Event::BeginTx,
-                Event::WriteRow,
-                Event::CommitTakeTimestamp,
+                Event::CommitTakeTimestamp { read_only: false },
                 Event::CommitStoreState {
                     schema_conflict: false,
                 },
             ],
         );
-        assert_eq!(tx.state, TransactionState::Aborted);
-        assert_eq!(tx.phase, Phase::Releasing);
+        assert_eq!(tx.state, TransactionState::Active);
+        assert_eq!(tx.phase, Phase::Active);
         assert_eq!(shared.clock_lock, None);
+    }
+
+    #[test]
+    fn failed_commit_keeps_exclusive() {
+        let (shared, tx) = run(
+            INITIAL_SHARED,
+            1,
+            INITIAL_TX,
+            &[
+                Event::BeginTx,
+                Event::CallAcquireExclusiveTx,
+                Event::AcquireCheckLastCommit,
+                Event::CommitTakeTimestamp { read_only: false },
+                Event::CommitStoreState {
+                    schema_conflict: true,
+                },
+            ],
+        );
+        assert_eq!(tx.state, TransactionState::Active);
+        assert_eq!(tx.phase, Phase::Holding);
+        assert_eq!(shared.exclusive_tx, 1);
+        assert_eq!(shared.clock_lock, None);
+        // A commit dependency aborts after `Preparing`: the rollback releases.
+        let (shared, tx) = run(
+            shared,
+            1,
+            tx,
+            &[
+                Event::CommitTakeTimestamp { read_only: false },
+                Event::CommitStoreState {
+                    schema_conflict: false,
+                },
+                Event::RollbackTx,
+                Event::ReleaseExclusiveTx,
+                Event::RemoveTx,
+            ],
+        );
+        assert_eq!(tx.state, TransactionState::Aborted);
+        assert_eq!(tx.phase, Phase::Removed);
+        assert_eq!(shared.exclusive_tx, NO_EXCLUSIVE_TX);
     }
 
     #[test]

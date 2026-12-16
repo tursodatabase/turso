@@ -238,28 +238,28 @@ def mvcc.committed_since_begin
   ok (begin_ts < last_committed)
 
 /-- [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::Phase}::clone]:
-    Source: 'protocols/src/mvcc.rs', lines 131:9-131:14
+    Source: 'protocols/src/mvcc.rs', lines 132:9-132:14
     Visibility: public -/
 def mvcc.Phase.Insts.CoreCloneClone.clone
   (self : mvcc.Phase) : Result mvcc.Phase := do
   ok self
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::Phase}]
-    Source: 'protocols/src/mvcc.rs', lines 131:9-131:14 -/
+    Source: 'protocols/src/mvcc.rs', lines 132:9-132:14 -/
 @[reducible]
 def mvcc.Phase.Insts.CoreCloneClone : core.clone.Clone mvcc.Phase := {
   clone := mvcc.Phase.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::marker::Copy for turso_protocols::mvcc::Phase}]
-    Source: 'protocols/src/mvcc.rs', lines 131:16-131:20 -/
+    Source: 'protocols/src/mvcc.rs', lines 132:16-132:20 -/
 @[reducible]
 def mvcc.Phase.Insts.CoreMarkerCopy : core.marker.Copy mvcc.Phase := {
   cloneInst := mvcc.Phase.Insts.CoreCloneClone
 }
 
 /-- [turso_protocols::mvcc::{impl core::fmt::Debug for turso_protocols::mvcc::Phase}::fmt]:
-    Source: 'protocols/src/mvcc.rs', lines 131:22-131:27
+    Source: 'protocols/src/mvcc.rs', lines 132:22-132:27
     Visibility: public -/
 def mvcc.Phase.Insts.CoreFmtDebug.fmt
   (self : mvcc.Phase) (f : core.fmt.Formatter) :
@@ -292,14 +292,14 @@ def mvcc.Phase.Insts.CoreFmtDebug.fmt
   | mvcc.Phase.Removed => core.fmt.Formatter.write_str f (toStr "Removed")
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::fmt::Debug for turso_protocols::mvcc::Phase}]
-    Source: 'protocols/src/mvcc.rs', lines 131:22-131:27 -/
+    Source: 'protocols/src/mvcc.rs', lines 132:22-132:27 -/
 @[reducible]
 def mvcc.Phase.Insts.CoreFmtDebug : core.fmt.Debug mvcc.Phase := {
   fmt := mvcc.Phase.Insts.CoreFmtDebug.fmt
 }
 
 /-- [turso_protocols::mvcc::{impl core::cmp::PartialEq<turso_protocols::mvcc::Phase> for turso_protocols::mvcc::Phase}::eq]:
-    Source: 'protocols/src/mvcc.rs', lines 131:29-131:38
+    Source: 'protocols/src/mvcc.rs', lines 132:29-132:38
     Visibility: public -/
 def mvcc.Phase.Insts.CoreCmpPartialEqPhase.eq
   (self : mvcc.Phase) (other : mvcc.Phase) : Result Bool := do
@@ -372,7 +372,7 @@ def mvcc.Phase.Insts.CoreCmpPartialEqPhase.eq
   else ok false
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::cmp::PartialEq<turso_protocols::mvcc::Phase> for turso_protocols::mvcc::Phase}]
-    Source: 'protocols/src/mvcc.rs', lines 131:29-131:38 -/
+    Source: 'protocols/src/mvcc.rs', lines 132:29-132:38 -/
 @[reducible]
 def mvcc.Phase.Insts.CoreCmpPartialEqPhase : core.cmp.PartialEq mvcc.Phase
   mvcc.Phase := {
@@ -380,21 +380,21 @@ def mvcc.Phase.Insts.CoreCmpPartialEqPhase : core.cmp.PartialEq mvcc.Phase
 }
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::marker::StructuralPartialEq for turso_protocols::mvcc::Phase}]
-    Source: 'protocols/src/mvcc.rs', lines 131:29-131:38 -/
+    Source: 'protocols/src/mvcc.rs', lines 132:29-132:38 -/
 @[reducible]
 def mvcc.Phase.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq mvcc.Phase := {
 }
 
 /-- [turso_protocols::mvcc::{impl core::cmp::Eq for turso_protocols::mvcc::Phase}::assert_fields_are_eq]:
-    Source: 'protocols/src/mvcc.rs', lines 131:40-131:42
+    Source: 'protocols/src/mvcc.rs', lines 132:40-132:42
     Visibility: public -/
 def mvcc.Phase.Insts.CoreCmpEq.assert_fields_are_eq
   (self : mvcc.Phase) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::cmp::Eq for turso_protocols::mvcc::Phase}]
-    Source: 'protocols/src/mvcc.rs', lines 131:40-131:42 -/
+    Source: 'protocols/src/mvcc.rs', lines 132:40-132:42 -/
 @[reducible]
 def mvcc.Phase.Insts.CoreCmpEq : core.cmp.Eq mvcc.Phase := {
   partialEqInst := mvcc.Phase.Insts.CoreCmpPartialEqPhase
@@ -402,28 +402,28 @@ def mvcc.Phase.Insts.CoreCmpEq : core.cmp.Eq mvcc.Phase := {
 }
 
 /-- [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::Shared}::clone]:
-    Source: 'protocols/src/mvcc.rs', lines 162:9-162:14
+    Source: 'protocols/src/mvcc.rs', lines 163:9-163:14
     Visibility: public -/
 def mvcc.Shared.Insts.CoreCloneClone.clone
   (self : mvcc.Shared) : Result mvcc.Shared := do
   ok self
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::Shared}]
-    Source: 'protocols/src/mvcc.rs', lines 162:9-162:14 -/
+    Source: 'protocols/src/mvcc.rs', lines 163:9-163:14 -/
 @[reducible]
 def mvcc.Shared.Insts.CoreCloneClone : core.clone.Clone mvcc.Shared := {
   clone := mvcc.Shared.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::marker::Copy for turso_protocols::mvcc::Shared}]
-    Source: 'protocols/src/mvcc.rs', lines 162:16-162:20 -/
+    Source: 'protocols/src/mvcc.rs', lines 163:16-163:20 -/
 @[reducible]
 def mvcc.Shared.Insts.CoreMarkerCopy : core.marker.Copy mvcc.Shared := {
   cloneInst := mvcc.Shared.Insts.CoreCloneClone
 }
 
 /-- [turso_protocols::mvcc::INITIAL_SHARED]
-    Source: 'protocols/src/mvcc.rs', lines 175:0-180:2
+    Source: 'protocols/src/mvcc.rs', lines 176:0-181:2
     Visibility: public -/
 @[global_simps, irreducible]
 def mvcc.INITIAL_SHARED : mvcc.Shared :=
@@ -435,27 +435,27 @@ def mvcc.INITIAL_SHARED : mvcc.Shared :=
   }
 
 /-- [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::Tx}::clone]:
-    Source: 'protocols/src/mvcc.rs', lines 183:9-183:14
+    Source: 'protocols/src/mvcc.rs', lines 184:9-184:14
     Visibility: public -/
 def mvcc.Tx.Insts.CoreCloneClone.clone (self : mvcc.Tx) : Result mvcc.Tx := do
   ok self
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::Tx}]
-    Source: 'protocols/src/mvcc.rs', lines 183:9-183:14 -/
+    Source: 'protocols/src/mvcc.rs', lines 184:9-184:14 -/
 @[reducible]
 def mvcc.Tx.Insts.CoreCloneClone : core.clone.Clone mvcc.Tx := {
   clone := mvcc.Tx.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::marker::Copy for turso_protocols::mvcc::Tx}]
-    Source: 'protocols/src/mvcc.rs', lines 183:16-183:20 -/
+    Source: 'protocols/src/mvcc.rs', lines 184:16-184:20 -/
 @[reducible]
 def mvcc.Tx.Insts.CoreMarkerCopy : core.marker.Copy mvcc.Tx := {
   cloneInst := mvcc.Tx.Insts.CoreCloneClone
 }
 
 /-- [turso_protocols::mvcc::INITIAL_TX]
-    Source: 'protocols/src/mvcc.rs', lines 192:0-197:2
+    Source: 'protocols/src/mvcc.rs', lines 193:0-198:2
     Visibility: public -/
 @[global_simps, irreducible]
 def mvcc.INITIAL_TX : mvcc.Tx :=
@@ -467,35 +467,35 @@ def mvcc.INITIAL_TX : mvcc.Tx :=
   }
 
 /-- [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::Event}::clone]:
-    Source: 'protocols/src/mvcc.rs', lines 201:9-201:14
+    Source: 'protocols/src/mvcc.rs', lines 202:9-202:14
     Visibility: public -/
 def mvcc.Event.Insts.CoreCloneClone.clone
   (self : mvcc.Event) : Result mvcc.Event := do
   ok self
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::Event}]
-    Source: 'protocols/src/mvcc.rs', lines 201:9-201:14 -/
+    Source: 'protocols/src/mvcc.rs', lines 202:9-202:14 -/
 @[reducible]
 def mvcc.Event.Insts.CoreCloneClone : core.clone.Clone mvcc.Event := {
   clone := mvcc.Event.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::marker::Copy for turso_protocols::mvcc::Event}]
-    Source: 'protocols/src/mvcc.rs', lines 201:16-201:20 -/
+    Source: 'protocols/src/mvcc.rs', lines 202:16-202:20 -/
 @[reducible]
 def mvcc.Event.Insts.CoreMarkerCopy : core.marker.Copy mvcc.Event := {
   cloneInst := mvcc.Event.Insts.CoreCloneClone
 }
 
 /-- [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::AcquireResult}::clone]:
-    Source: 'protocols/src/mvcc.rs', lines 244:9-244:14
+    Source: 'protocols/src/mvcc.rs', lines 245:9-245:14
     Visibility: public -/
 def mvcc.AcquireResult.Insts.CoreCloneClone.clone
   (self : mvcc.AcquireResult) : Result mvcc.AcquireResult := do
   ok self
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::clone::Clone for turso_protocols::mvcc::AcquireResult}]
-    Source: 'protocols/src/mvcc.rs', lines 244:9-244:14 -/
+    Source: 'protocols/src/mvcc.rs', lines 245:9-245:14 -/
 @[reducible]
 def mvcc.AcquireResult.Insts.CoreCloneClone : core.clone.Clone
   mvcc.AcquireResult := {
@@ -503,7 +503,7 @@ def mvcc.AcquireResult.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::marker::Copy for turso_protocols::mvcc::AcquireResult}]
-    Source: 'protocols/src/mvcc.rs', lines 244:16-244:20 -/
+    Source: 'protocols/src/mvcc.rs', lines 245:16-245:20 -/
 @[reducible]
 def mvcc.AcquireResult.Insts.CoreMarkerCopy : core.marker.Copy
   mvcc.AcquireResult := {
@@ -511,7 +511,7 @@ def mvcc.AcquireResult.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- [turso_protocols::mvcc::{impl core::fmt::Debug for turso_protocols::mvcc::AcquireResult}::fmt]:
-    Source: 'protocols/src/mvcc.rs', lines 244:22-244:27
+    Source: 'protocols/src/mvcc.rs', lines 245:22-245:27
     Visibility: public -/
 def mvcc.AcquireResult.Insts.CoreFmtDebug.fmt
   (self : mvcc.AcquireResult) (f : core.fmt.Formatter) :
@@ -522,7 +522,7 @@ def mvcc.AcquireResult.Insts.CoreFmtDebug.fmt
   | mvcc.AcquireResult.Busy => core.fmt.Formatter.write_str f (toStr "Busy")
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::fmt::Debug for turso_protocols::mvcc::AcquireResult}]
-    Source: 'protocols/src/mvcc.rs', lines 244:22-244:27 -/
+    Source: 'protocols/src/mvcc.rs', lines 245:22-245:27 -/
 @[reducible]
 def mvcc.AcquireResult.Insts.CoreFmtDebug : core.fmt.Debug mvcc.AcquireResult
   := {
@@ -530,7 +530,7 @@ def mvcc.AcquireResult.Insts.CoreFmtDebug : core.fmt.Debug mvcc.AcquireResult
 }
 
 /-- [turso_protocols::mvcc::{impl core::cmp::PartialEq<turso_protocols::mvcc::AcquireResult> for turso_protocols::mvcc::AcquireResult}::eq]:
-    Source: 'protocols/src/mvcc.rs', lines 244:29-244:38
+    Source: 'protocols/src/mvcc.rs', lines 245:29-245:38
     Visibility: public -/
 def mvcc.AcquireResult.Insts.CoreCmpPartialEqAcquireResult.eq
   (self : mvcc.AcquireResult) (other : mvcc.AcquireResult) : Result Bool := do
@@ -539,7 +539,7 @@ def mvcc.AcquireResult.Insts.CoreCmpPartialEqAcquireResult.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::cmp::PartialEq<turso_protocols::mvcc::AcquireResult> for turso_protocols::mvcc::AcquireResult}]
-    Source: 'protocols/src/mvcc.rs', lines 244:29-244:38 -/
+    Source: 'protocols/src/mvcc.rs', lines 245:29-245:38 -/
 @[reducible]
 def mvcc.AcquireResult.Insts.CoreCmpPartialEqAcquireResult : core.cmp.PartialEq
   mvcc.AcquireResult mvcc.AcquireResult := {
@@ -547,14 +547,14 @@ def mvcc.AcquireResult.Insts.CoreCmpPartialEqAcquireResult : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::marker::StructuralPartialEq for turso_protocols::mvcc::AcquireResult}]
-    Source: 'protocols/src/mvcc.rs', lines 244:29-244:38 -/
+    Source: 'protocols/src/mvcc.rs', lines 245:29-245:38 -/
 @[reducible]
 def mvcc.AcquireResult.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq mvcc.AcquireResult := {
 }
 
 /-- Trait implementation: [turso_protocols::mvcc::{impl core::cmp::Eq for turso_protocols::mvcc::AcquireResult}]
-    Source: 'protocols/src/mvcc.rs', lines 244:40-244:42 -/
+    Source: 'protocols/src/mvcc.rs', lines 245:40-245:42 -/
 @[reducible]
 impl_def mvcc.AcquireResult.Insts.CoreCmpEq : core.cmp.Eq mvcc.AcquireResult
   := {
@@ -564,7 +564,7 @@ impl_def mvcc.AcquireResult.Insts.CoreCmpEq : core.cmp.Eq mvcc.AcquireResult
 }
 
 /-- [turso_protocols::mvcc::released]:
-    Source: 'protocols/src/mvcc.rs', lines 252:0-257:1 -/
+    Source: 'protocols/src/mvcc.rs', lines 253:0-258:1 -/
 def mvcc.released (holder : Std.U64) (tx_id : Std.U64) : Result Std.U64 := do
   let o ← mvcc.release holder tx_id
   match o with
@@ -572,7 +572,7 @@ def mvcc.released (holder : Std.U64) (tx_id : Std.U64) : Result Std.U64 := do
   | some next => ok next
 
 /-- [turso_protocols::mvcc::step]:
-    Source: 'protocols/src/mvcc.rs', lines 264:0-424:1
+    Source: 'protocols/src/mvcc.rs', lines 265:0-419:1
     Visibility: public -/
 def mvcc.step
   (shared : mvcc.Shared) (tx_id : Std.U64) (tx : mvcc.Tx) (event : mvcc.Event)
@@ -610,22 +610,6 @@ def mvcc.step
               begin_ts := shared.clock,
               has_writes := false
             }, none))
-    else ok none
-  | mvcc.Event.WriteRow =>
-    let (p, b) ←
-      match tx.phase with
-      | mvcc.Phase.NotStarted => ok (mvcc.Phase.NotStarted, false)
-      | mvcc.Phase.Active => ok (mvcc.Phase.Active, true)
-      | mvcc.Phase.AcquireScan _ => ok (tx.phase, false)
-      | mvcc.Phase.Holding => ok (mvcc.Phase.Holding, true)
-      | mvcc.Phase.Prepared _ _ => ok (tx.phase, false)
-      | mvcc.Phase.Committing _ => ok (tx.phase, false)
-      | mvcc.Phase.Publishing _ => ok (tx.phase, false)
-      | mvcc.Phase.Releasing => ok (mvcc.Phase.Releasing, false)
-      | mvcc.Phase.Finished => ok (mvcc.Phase.Finished, false)
-      | mvcc.Phase.Removed => ok (mvcc.Phase.Removed, false)
-    if b
-    then ok (some (shared, { tx with phase := p, has_writes := true }, none))
     else ok none
   | mvcc.Event.CallAcquireExclusiveTx =>
     let (p, b) ←
@@ -731,7 +715,7 @@ def mvcc.step
       ok (some ({ shared with exclusive_tx := i },
         { tx with phase := mvcc.Phase.Active }, none))
     else ok none
-  | mvcc.Event.CommitTakeTimestamp =>
+  | mvcc.Event.CommitTakeTimestamp read_only =>
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok false
@@ -753,7 +737,12 @@ def mvcc.step
         let b2 ← mvcc.commit_conflict shared.exclusive_tx tx_id
         let i ← shared.clock + 1#u64
         ok (some ({ shared with clock := i, clock_lock := (some tx_id) },
-          { tx with phase := (mvcc.Phase.Prepared b2 shared.clock) }, none))
+          {
+            tx
+              with
+              phase := (mvcc.Phase.Prepared b2 shared.clock),
+              has_writes := (¬ read_only)
+          }, none))
     else ok none
   | mvcc.Event.CommitStoreState schema_conflict =>
     match tx.phase with
@@ -766,13 +755,14 @@ def mvcc.step
         mvcc.prepare_state conflict schema_conflict (¬ tx.has_writes) end_ts
       match o with
       | none =>
-        ok (some ({ shared with clock_lock := none },
-          {
-            tx
-              with
-              phase := mvcc.Phase.Releasing,
-              state := mvcc.TransactionState.Aborted
-          }, none))
+        let b ← mvcc.is_holder shared.exclusive_tx tx_id
+        if b
+        then
+          ok (some ({ shared with clock_lock := none },
+            { tx with phase := mvcc.Phase.Holding }, none))
+        else
+          ok (some ({ shared with clock_lock := none },
+            { tx with phase := mvcc.Phase.Active }, none))
       | some state =>
         ok (some ({ shared with clock_lock := none },
           { tx with phase := (mvcc.Phase.Committing end_ts), state }, none))
@@ -806,25 +796,6 @@ def mvcc.step
               phase := mvcc.Phase.Releasing,
               state := (mvcc.TransactionState.Committed end_ts)
           }, none))
-    | mvcc.Phase.Publishing _ => ok none
-    | mvcc.Phase.Releasing => ok none
-    | mvcc.Phase.Finished => ok none
-    | mvcc.Phase.Removed => ok none
-  | mvcc.Event.CommitDependencyAbort =>
-    match tx.phase with
-    | mvcc.Phase.NotStarted => ok none
-    | mvcc.Phase.Active => ok none
-    | mvcc.Phase.AcquireScan _ => ok none
-    | mvcc.Phase.Holding => ok none
-    | mvcc.Phase.Prepared _ _ => ok none
-    | mvcc.Phase.Committing _ =>
-      ok (some (shared,
-        {
-          tx
-            with
-            phase := mvcc.Phase.Releasing,
-            state := mvcc.TransactionState.Aborted
-        }, none))
     | mvcc.Phase.Publishing _ => ok none
     | mvcc.Phase.Releasing => ok none
     | mvcc.Phase.Finished => ok none
@@ -875,7 +846,7 @@ def mvcc.step
       | mvcc.Phase.AcquireScan _ => ok false
       | mvcc.Phase.Holding => ok true
       | mvcc.Phase.Prepared _ _ => ok false
-      | mvcc.Phase.Committing _ => ok false
+      | mvcc.Phase.Committing _ => ok true
       | mvcc.Phase.Publishing _ => ok false
       | mvcc.Phase.Releasing => ok false
       | mvcc.Phase.Finished => ok false
@@ -894,7 +865,7 @@ def mvcc.step
     let b ←
       match tx.phase with
       | mvcc.Phase.NotStarted => ok false
-      | mvcc.Phase.Active => ok false
+      | mvcc.Phase.Active => ok true
       | mvcc.Phase.AcquireScan _ => ok false
       | mvcc.Phase.Holding => ok false
       | mvcc.Phase.Prepared _ _ => ok false

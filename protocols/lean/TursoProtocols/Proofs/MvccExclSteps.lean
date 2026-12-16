@@ -21,12 +21,6 @@ theorem inv_begin {s : Sys} {x next : U64} (h : Inv s)
   cases h
   inv_tac
 
-theorem inv_write {s : Sys} {x : U64} (h : Inv s)
-    (hpc : (s.tx x).pc = .active ∨ (s.tx x).pc = .holding) :
-    Inv (s.set x { s.tx x with ws := true }) := by
-  cases h
-  inv_tac
-
 theorem inv_cas {s : Sys} {x next : U64} (h : Inv s)
     (hpc : (s.tx x).pc = .active) (he : s.excl = NX) (hl : s.lock = none)
     (hn : s.clock.val + 1 = next.val) :
@@ -109,19 +103,21 @@ theorem inv_checkHold {s : Sys} {x : U64} {next : Nat} (h : Inv s)
   cases h
   inv_tac
 
-theorem inv_prepCheck {s : Sys} {x next : U64} {c : Bool} (h : Inv s)
+theorem inv_prepCheck {s : Sys} {x next : U64} {c ro : Bool} (h : Inv s)
     (hpc : (s.tx x).pc = .active ∨ (s.tx x).pc = .holding) (hl : s.lock = none)
     (hn : s.clock.val + 1 = next.val)
     (hc : c = true ↔ s.excl ≠ x ∧ s.excl ≠ NX) :
-    Inv { s.set x { s.tx x with pc := .prepared c s.clock }
+    Inv { s.set x { s.tx x with pc := .prepared c s.clock, ws := !ro }
       with clock := next, lock := some x } := by
   cases h
   inv_tac
 
 theorem inv_prepAbort {s : Sys} {x ts : U64} {c : Bool} (h : Inv s)
     (hpc : (s.tx x).pc = .prepared c ts) :
-    Inv { s.set x { s.tx x with pc := .releasing, st := .Aborted } with lock := none } := by
+    Inv { s.set x { s.tx x with pc := if s.excl = x then .holding else .active }
+      with lock := none } := by
   cases h
+  by_cases he : s.excl = x <;> simp only [he, ite_true, ite_false] <;>
   inv_tac
 
 theorem inv_prepStore {s : Sys} {x ts : U64} {c : Bool} (h : Inv s)
@@ -174,7 +170,7 @@ theorem inv_rollback {s : Sys} {x : U64} (h : Inv s)
   inv_tac
 
 theorem inv_remove {s : Sys} {x : U64} (h : Inv s)
-    (hpc : (s.tx x).pc = .finished) :
+    (hpc : (s.tx x).pc = .finished ∨ (s.tx x).pc = .active) :
     Inv (s.set x { s.tx x with pc := .removed }) := by
   cases h
   inv_tac
