@@ -939,6 +939,34 @@ fn first_lossy_char(bytes: &[u8]) -> char {
         .unwrap_or('\u{FFFD}')
 }
 
+/// The leading part of a BLOB that printf inspects for `precision`, cut to
+/// the most bytes that can affect the converted prefix or prove the result
+/// too big, and then ended at the first NUL byte.
+fn printf_blob_scan(
+    blob: &[u8],
+    max_bytes: usize,
+    precision: Option<usize>,
+    char_precision: bool,
+) -> &[u8] {
+    let bound = match (precision, char_precision) {
+        // Without precision, a prefix longer than the limit is too big.
+        (None, _) => max_bytes.saturating_add(1),
+        // Each output character consumes at most 4 input bytes.
+        (Some(precision), true) => precision
+            .min(max_bytes.saturating_add(1))
+            .saturating_mul(4)
+            .saturating_add(4),
+        (Some(precision), false) => {
+            if precision > max_bytes.saturating_add(3) {
+                max_bytes.saturating_add(4)
+            } else {
+                precision.saturating_add(4)
+            }
+        }
+    };
+    sqlite_bytes_prefix(&blob[..blob.len().min(bound)])
+}
+
 /// The text prefix that printf reads for a value, truncated to `precision`
 /// bytes or characters before it is materialized. A BLOB is converted chunk
 /// by chunk, so a precision-limited result never converts the whole value and
@@ -953,9 +981,8 @@ fn text_prefix_for_printf<'a>(
         Value::Null => Ok(None),
         Value::Text(text) => Ok(Some(Cow::Borrowed(sqlite_text_prefix(text.as_str())))),
         Value::Blob(blob) => {
+            let bytes = printf_blob_scan(blob, max_bytes, precision, char_precision);
             let Some(precision) = precision else {
-                let raw = &blob[..blob.len().min(max_bytes.saturating_add(1))];
-                let bytes = sqlite_bytes_prefix(raw);
                 if lossy_utf8_len(bytes) > max_bytes {
                     return Err(crate::LimboError::TooBig);
                 }
@@ -963,14 +990,6 @@ fn text_prefix_for_printf<'a>(
             };
             let mut out = String::new();
             if char_precision {
-                // Each output character consumes at most 4 input bytes. Stop
-                // after enough characters to reach precision or prove that
-                // the output bytes exceed the limit, then search for NUL only
-                // inside that bounded slice.
-                let chars_to_inspect = precision.min(max_bytes.saturating_add(1));
-                let byte_bound = chars_to_inspect.saturating_mul(4).saturating_add(4);
-                let raw = &blob[..blob.len().min(byte_bound)];
-                let bytes = sqlite_bytes_prefix(raw);
                 let mut chars = 0usize;
                 'chars: for chunk in bytes.utf8_chunks() {
                     for ch in chunk.valid().chars() {
@@ -1002,13 +1021,6 @@ fn text_prefix_for_printf<'a>(
                     }
                 }
             } else {
-                let byte_bound = if precision > max_bytes.saturating_add(3) {
-                    max_bytes.saturating_add(4)
-                } else {
-                    precision.saturating_add(4)
-                };
-                let raw = &blob[..blob.len().min(byte_bound)];
-                let bytes = sqlite_bytes_prefix(raw);
                 'bytes: for chunk in bytes.utf8_chunks() {
                     for ch in chunk.valid().chars() {
                         if out.len().saturating_add(ch.len_utf8()) > precision {
@@ -2051,6 +2063,26 @@ mod tests {
         let too_long = Value::from_slice(&[b'a', b'a', b'a']).unwrap();
         let result = exec_printf_values_with_limit(&format, &[&too_long], 2);
         assert!(matches!(result, Err(crate::LimboError::TooBig)));
+    }
+
+    #[test]
+    fn printf_blob_scan_is_bounded_by_precision_and_limit() {
+        let blob = [0xff; 1000];
+        // Byte precision below the budget bound inspects precision + 4 bytes;
+        // a larger precision is capped at max_bytes + 4.
+        assert_eq!(printf_blob_scan(&blob, 4, Some(6), false).len(), 10);
+        assert_eq!(printf_blob_scan(&blob, 4, Some(100), false).len(), 8);
+        // Character precision inspects min(precision, max_bytes + 1) * 4 + 4.
+        assert_eq!(printf_blob_scan(&blob, 4, Some(2), true).len(), 12);
+        assert_eq!(printf_blob_scan(&blob, 4, Some(100), true).len(), 24);
+        // Without precision, a prefix of max_bytes + 1 bytes can prove a result
+        // too big.
+        assert_eq!(printf_blob_scan(&blob, 4, None, true).len(), 5);
+
+        // A NUL inside the bound still ends the prefix.
+        let mut with_nul = blob;
+        with_nul[7] = 0;
+        assert_eq!(printf_blob_scan(&with_nul, 4, Some(100), false).len(), 7);
     }
 
     #[test]
