@@ -286,6 +286,8 @@ fn count_comparison_uses_a_semi_or_anti_join() -> anyhow::Result<()> {
             .named(format!("query plan of {query}"))
             .has_no_step_containing("CORRELATED")
             .has_no_step_containing("scalar_subquery")
+            // Join-first, the fallback, reads the inner table with a LEFT JOIN.
+            .has_no_step_containing("LEFT-JOIN")
             .has_step_containing("inner_rows_outer_id (outer_id=?)");
     }
     Ok(())
