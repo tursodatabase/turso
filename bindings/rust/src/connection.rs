@@ -220,12 +220,21 @@ impl Connection {
 
     async fn step_transaction_control(&self, sql: &str) -> Result<()> {
         let mut stmt = self.session.inner.prepare_single(sql)?;
-        std::future::poll_fn(|cx| match stmt.step(Some(cx.waker()))? {
-            TursoStatusCode::Done => Poll::Ready(Ok(())),
-            TursoStatusCode::Io => self.poll_statement_io(&stmt, cx),
-            TursoStatusCode::Row => unreachable!("transaction control does not return rows"),
-        })
-        .await
+        std::future::poll_fn(|cx| self.poll_execute(&mut stmt, cx)).await?;
+        Ok(())
+    }
+
+    pub(crate) fn poll_execute(
+        &self,
+        stmt: &mut TursoStatement,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<u64>> {
+        let result = stmt.execute(Some(cx.waker()))?;
+        match result.status {
+            TursoStatusCode::Io => self.poll_statement_io(stmt, cx),
+            TursoStatusCode::Done => Poll::Ready(Ok(result.rows_changed)),
+            TursoStatusCode::Row => unreachable!("execute consumes all rows"),
+        }
     }
 
     pub(crate) fn poll_statement_io<T>(

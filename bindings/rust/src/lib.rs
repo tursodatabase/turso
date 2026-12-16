@@ -48,7 +48,7 @@ pub mod sync;
 
 pub use batch::{BatchResult, BatchStatement, IntoBatchStatement};
 pub use connection::Connection;
-use turso_sdk_kit::rsapi::{TursoError, TursoStatusCode};
+use turso_sdk_kit::rsapi::TursoError;
 pub use turso_sdk_kit::IoBackend;
 pub use value::Value;
 
@@ -437,17 +437,9 @@ impl Future for Execute<'_> {
     ) -> Poll<Result<u64>> {
         let this = &mut *self;
         let mut state = this.stmt.state().lock().unwrap();
-        let stmt = &mut state.inner;
-        this.needs_reset = true;
-        let result = stmt.execute(Some(cx.waker()))?;
-        match result.status {
-            TursoStatusCode::Io => this.stmt.conn.poll_statement_io(stmt, cx),
-            TursoStatusCode::Done => {
-                this.needs_reset = false;
-                Poll::Ready(Ok(result.rows_changed))
-            }
-            TursoStatusCode::Row => unreachable!("execute consumes all rows"),
-        }
+        let result = this.stmt.conn.poll_execute(&mut state.inner, cx);
+        this.needs_reset = !matches!(result, Poll::Ready(Ok(_)));
+        result
     }
 }
 
