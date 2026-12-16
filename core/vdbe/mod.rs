@@ -2134,7 +2134,7 @@ impl ProgramState {
                 let sequence_explicit = self.sequence_outer_savepoint_rolled_back.take();
                 let sequence_db = sequence_target
                     .map(|(db, _)| db)
-                    .or(sequence_explicit.map(|(db, _)| db));
+                    .or_else(|| sequence_explicit.map(|(db, _)| db));
                 let mut sequence_error = None;
                 let sequence_rolled_back = if let Some((_, rolled_back)) = sequence_explicit {
                     Some(rolled_back)
