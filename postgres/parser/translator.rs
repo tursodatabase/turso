@@ -11,7 +11,6 @@ use crate::names::{
     schema_qualifier, strip_mangled_prefix, unqualified_name,
 };
 use crate::policy_condition::written_condition;
-use crate::role_keyword::RoleKeyword;
 use crate::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_DUPLICATE_OBJECT,
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_GROUPING_ERROR, SQLSTATE_INVALID_COLUMN_REFERENCE,
@@ -4198,9 +4197,7 @@ impl PostgreSQLTranslator {
             Some(pg_query::protobuf::node::Node::MinMaxExpr(minmax)) => {
                 self.translate_min_max(minmax)
             }
-            Some(pg_query::protobuf::node::Node::SqlvalueFunction(svf)) => {
-                self.translate_sql_value_function(svf)
-            }
+            Some(pg_query::protobuf::node::Node::SqlvalueFunction(svf)) => syntax::sql_value(svf),
             Some(pg_query::protobuf::node::Node::SetToDefault(_)) => {
                 // DEFAULT in a VALUES row — core's resolve_defaults_in_row()
                 // replaces Expr::Default with the column's schema default.
@@ -4566,116 +4563,6 @@ impl PostgreSQLTranslator {
             },
             schema_expr: Default::default(),
         })
-    }
-
-    /// Translates a function that SQL names without parentheses, such as CURRENT_DATE.
-    #[inline(never)]
-    fn translate_sql_value_function(
-        &self,
-        svf: &pg_query::protobuf::SqlValueFunction,
-    ) -> Result<ast::Expr, ParseError> {
-        use pg_query::protobuf::SqlValueFunctionOp;
-        if matches!(
-            SqlValueFunctionOp::try_from(svf.op),
-            Ok(SqlValueFunctionOp::SvfopCurrentTimeN
-                | SqlValueFunctionOp::SvfopCurrentTimestampN
-                | SqlValueFunctionOp::SvfopLocaltimeN
-                | SqlValueFunctionOp::SvfopLocaltimestampN)
-        ) {
-            // pg_query gives the N variants only when a precision was
-            // written. PostgreSQL rounds to it; tursopg cannot yet.
-            let error = ParseError::not_supported(
-                "a fractional-second precision on CURRENT_TIME/CURRENT_TIMESTAMP/LOCALTIME/LOCALTIMESTAMP",
-            );
-            return Err(
-                if svf.op == SqlValueFunctionOp::SvfopCurrentTimestampN as i32 && svf.typmod == 0 {
-                    error.with_hint("Use date_trunc('second', CURRENT_TIMESTAMP + interval '500 milliseconds').")
-                } else {
-                    error
-                },
-            );
-        }
-        // CURRENT_TIME returns a timetz, which tursopg refuses.
-        match SqlValueFunctionOp::try_from(svf.op) {
-            // CURRENT_DATE is the date of now(), the time the
-            // transaction started, in the session time zone (UTC).
-            Ok(SqlValueFunctionOp::SvfopCurrentDate) => Ok(ast::Expr::Cast {
-                binding: None,
-                expr: Box::new(function_call("now", vec![])),
-                type_name: Some(ast::Type {
-                    name: "date".to_string(),
-                    size: None,
-                    array_dimensions: 0,
-                }),
-            }),
-            Ok(SqlValueFunctionOp::SvfopCurrentTime | SqlValueFunctionOp::SvfopCurrentTimeN) => {
-                check_type_is_supported("timetz", 0)?;
-                Ok(ast::Expr::Literal(ast::Literal::CurrentTime))
-            }
-            Ok(SqlValueFunctionOp::SvfopLocaltime | SqlValueFunctionOp::SvfopLocaltimeN) => {
-                Ok(ast::Expr::Cast {
-                    binding: None,
-                    expr: Box::new(function_call("now", vec![])),
-                    type_name: Some(ast::Type {
-                        name: "time".to_string(),
-                        size: None,
-                        array_dimensions: 0,
-                    }),
-                })
-            }
-            // CURRENT_TIMESTAMP is now(), the time the transaction
-            // started, and LOCALTIMESTAMP is that time as a timestamp
-            // in the session's time zone, which is always UTC.
-            Ok(
-                SqlValueFunctionOp::SvfopCurrentTimestamp
-                | SqlValueFunctionOp::SvfopCurrentTimestampN,
-            ) => Ok(function_call("now", vec![])),
-            Ok(
-                SqlValueFunctionOp::SvfopLocaltimestamp | SqlValueFunctionOp::SvfopLocaltimestampN,
-            ) => Ok(ast::Expr::Cast {
-                binding: None,
-                expr: Box::new(function_call("now", vec![])),
-                type_name: Some(ast::Type {
-                    name: "timestamp".to_string(),
-                    size: None,
-                    array_dimensions: 0,
-                }),
-            }),
-            Ok(SqlValueFunctionOp::SvfopCurrentUser) => Ok(RoleKeyword::CurrentUser.literal()),
-            Ok(SqlValueFunctionOp::SvfopCurrentRole) => Ok(RoleKeyword::CurrentRole.literal()),
-            Ok(SqlValueFunctionOp::SvfopUser) => Ok(RoleKeyword::User.literal()),
-            Ok(SqlValueFunctionOp::SvfopSessionUser) => Ok(RoleKeyword::SessionUser.literal()),
-            // The bare keywords route through the frontend scalars so both
-            // syntaxes share one implementation and agree with pg_catalog.
-            Ok(SqlValueFunctionOp::SvfopCurrentSchema) => Ok(ast::Expr::FunctionCall {
-                name: exact_name("current_schema"),
-                distinctness: None,
-                args: vec![],
-                order_by: vec![],
-                within_group: vec![],
-                filter_over: ast::FunctionTail {
-                    filter_clause: None,
-                    over_clause: None,
-                },
-                schema_expr: Default::default(),
-            }),
-            Ok(SqlValueFunctionOp::SvfopCurrentCatalog) => Ok(ast::Expr::FunctionCall {
-                name: exact_name("current_database"),
-                distinctness: None,
-                args: vec![],
-                order_by: vec![],
-                within_group: vec![],
-                filter_over: ast::FunctionTail {
-                    filter_clause: None,
-                    over_clause: None,
-                },
-                schema_expr: Default::default(),
-            }),
-            _ => Err(ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!("Unsupported SqlValueFunction op: {}", svf.op),
-            )),
-        }
     }
 
     /// Translates an ARRAY[...] constructor.
