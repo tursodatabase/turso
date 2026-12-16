@@ -78,6 +78,7 @@ impl Rows {
     /// The statement completes only when [`Rows::next`] returns `Ok(None)`.
     /// Until then this returns `None`; it also returns `None` if the statement
     /// fails or did not insert a row.
+    #[turso_macros::keep_visibility("public API, mirrors bindings/rust Rows::last_insert_rowid")]
     pub fn last_insert_rowid(&self) -> Option<i64> {
         if self.exhausted {
             self.last_insert_rowid
