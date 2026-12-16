@@ -392,7 +392,7 @@ impl Database {
 /// A prepared statement.
 pub struct Statement {
     conn: Connection,
-    inner: Arc<Mutex<StatementState>>,
+    inner: Option<Arc<Mutex<StatementState>>>,
 }
 
 impl Clone for Statement {
@@ -400,6 +400,17 @@ impl Clone for Statement {
         Self {
             conn: self.conn.for_statement(),
             inner: self.inner.clone(),
+        }
+    }
+}
+
+impl Drop for Statement {
+    fn drop(&mut self) {
+        // A count check would race when two clones drop together. Exactly
+        // one call to into_inner takes the last reference.
+        if let Some(state) = self.inner.take().and_then(Arc::into_inner) {
+            let stmt = state.into_inner().unwrap_or_else(|err| err.into_inner());
+            self.conn.close_statement(stmt.inner);
         }
     }
 }
@@ -425,7 +436,7 @@ impl Future for Execute<'_> {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<u64>> {
         let this = &mut *self;
-        let mut state = this.stmt.inner.lock().unwrap();
+        let mut state = this.stmt.state().lock().unwrap();
         let stmt = &mut state.inner;
         this.needs_reset = true;
         let result = stmt.execute(Some(cx.waker()))?;
@@ -445,7 +456,7 @@ impl Drop for Execute<'_> {
         // The caller can keep the prepared statement after cancelling the
         // future. Reset it before the caller releases the connection.
         if self.needs_reset {
-            if let Err(err) = self.stmt.inner.lock().unwrap().inner.reset() {
+            if let Err(err) = self.stmt.state().lock().unwrap().inner.reset() {
                 tracing::error!("failed to reset cancelled statement: {err}");
             }
         }
@@ -456,11 +467,21 @@ impl Statement {
     fn new(conn: &Connection, stmt: Box<turso_sdk_kit::rsapi::TursoStatement>) -> Self {
         Self {
             conn: conn.for_statement(),
-            inner: Arc::new(Mutex::new(StatementState {
+            inner: Some(Arc::new(Mutex::new(StatementState {
                 inner: stmt,
                 generation: 0,
-            })),
+            }))),
         }
+    }
+
+    fn state(&self) -> &Arc<Mutex<StatementState>> {
+        self.inner.as_ref().expect("statement is live until drop")
+    }
+
+    // A local statement never escapes the call that already holds the
+    // connection. Release it now so batches do not retain every statement.
+    fn drop_in_operation(mut self) {
+        self.inner.take();
     }
 
     /// Query the database with this prepared statement.
@@ -505,7 +526,7 @@ impl Statement {
 
     fn bind(&self, params: impl IntoParams) -> Result<u64> {
         let params = params.into_params()?;
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.state().lock().unwrap();
         state.generation += 1;
         let stmt = &mut state.inner;
         stmt.reset()?;
@@ -528,12 +549,12 @@ impl Statement {
 
     /// Returns the number of columns in the result set.
     pub fn column_count(&self) -> usize {
-        self.inner.lock().unwrap().inner.column_count()
+        self.state().lock().unwrap().inner.column_count()
     }
 
     /// Returns the name of the column at the given index.
     pub fn column_name(&self, idx: usize) -> Result<String> {
-        let stmt = &self.inner.lock().unwrap().inner;
+        let stmt = &self.state().lock().unwrap().inner;
         if idx >= stmt.column_count() {
             return Err(Error::Misuse(format!(
                 "column index {idx} out of bounds (statement has {} columns)",
@@ -547,7 +568,7 @@ impl Statement {
 
     /// Returns the names of all columns in the result set.
     pub fn column_names(&self) -> Vec<String> {
-        let stmt = &self.inner.lock().unwrap().inner;
+        let stmt = &self.state().lock().unwrap().inner;
         let n = stmt.column_count();
         (0..n)
             .map(|i| {
@@ -559,7 +580,7 @@ impl Statement {
 
     /// Returns the index of the column with the given name.
     pub fn column_index(&self, name: &str) -> Result<usize> {
-        let stmt = &self.inner.lock().unwrap().inner;
+        let stmt = &self.state().lock().unwrap().inner;
         let n = stmt.column_count();
         for i in 0..n {
             let col_name = stmt
@@ -576,7 +597,7 @@ impl Statement {
 
     /// Returns columns of the result of this prepared statement.
     pub fn columns(&self) -> Vec<Column> {
-        let stmt = &self.inner.lock().unwrap().inner;
+        let stmt = &self.state().lock().unwrap().inner;
 
         let n = stmt.column_count();
 
@@ -596,7 +617,7 @@ impl Statement {
     /// Reset internal statement state after previous execution so it can be reused again
     pub fn reset(&self) -> Result<()> {
         let _operation = self.conn.reserve_statement()?;
-        let mut state = self.inner.lock().unwrap();
+        let mut state = self.state().lock().unwrap();
         state.generation += 1;
         state.inner.reset()?;
         Ok(())
@@ -604,7 +625,7 @@ impl Statement {
 
     /// Returns the number of rows modified (insert/delete operations) by the most recent executed statement.
     pub fn n_change(&self) -> u64 {
-        self.inner.lock().unwrap().inner.n_change() as u64
+        self.state().lock().unwrap().inner.n_change() as u64
     }
 
     /// Execute a query that returns the first [`Row`].

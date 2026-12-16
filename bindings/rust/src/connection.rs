@@ -7,6 +7,7 @@ use crate::IntoParams;
 use crate::Row;
 use crate::Rows;
 use crate::Statement;
+use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -37,14 +38,19 @@ struct Session {
 struct ConnectionState {
     running: Option<u64>,
     cursors: usize,
-    // Closing a cursor can finish a write. If another operation is waiting
-    // for I/O, that operation must reset the cursor before it releases the gate.
-    deferred_resets: Vec<(Arc<Mutex<crate::StatementState>>, u64)>,
+    // Both resetting a cursor and dropping the last statement can enter
+    // the SDK. Finish them before releasing the current operation.
+    deferred: VecDeque<Cleanup>,
     /// The action to apply for a dropped `Transaction`, with the generation of
     /// the transaction that is open when the handle drops.
     pending: Option<(u64, DropBehavior)>,
     next_handle: u64,
     transaction: Option<ActiveTransaction>,
+}
+
+enum Cleanup {
+    Reset(Arc<Mutex<crate::StatementState>>, u64),
+    Drop(Box<TursoStatement>),
 }
 
 struct ActiveTransaction {
@@ -145,16 +151,31 @@ impl Connection {
     pub(crate) fn close_cursor(&self, reset: Option<(Arc<Mutex<crate::StatementState>>, u64)>) {
         let mut state = self.session.state.lock().unwrap();
         state.cursors -= 1;
-        if let Some(reset) = reset {
-            state.deferred_resets.push(reset);
-            if state.running.is_none() {
-                state.running = Some(self.handle);
-                drop(state);
-                drop(ConnectionOperationGuard {
-                    session: self.session.clone(),
-                });
-            }
+        if let Some((stmt, generation)) = reset {
+            self.schedule_cleanup(state, Cleanup::Reset(stmt, generation));
         }
+    }
+
+    pub(crate) fn close_statement(&self, stmt: Box<TursoStatement>) {
+        let state = self.session.state.lock().unwrap();
+        self.schedule_cleanup(state, Cleanup::Drop(stmt));
+    }
+
+    fn schedule_cleanup(
+        &self,
+        mut state: std::sync::MutexGuard<'_, ConnectionState>,
+        cleanup: Cleanup,
+    ) {
+        if state.running.is_some() {
+            state.deferred.push_back(cleanup);
+            return;
+        }
+        state.running = Some(self.handle);
+        drop(state);
+        let _operation = ConnectionOperationGuard {
+            session: self.session.clone(),
+        };
+        cleanup.run();
     }
 
     pub(crate) async fn begin_transaction(&self, behavior: TransactionBehavior) -> Result<u64> {
@@ -230,7 +251,9 @@ impl Connection {
     pub async fn execute(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<u64> {
         let _operation = self.start_statement().await?;
         let mut stmt = self.prepare_inner(sql)?;
-        stmt.execute_without_operation_guard(params).await
+        let result = stmt.execute_without_operation_guard(params).await;
+        stmt.drop_in_operation();
+        result
     }
 
     /// Execute a batch of SQL statements on the database.
@@ -428,6 +451,8 @@ impl Connection {
         } else {
             0
         };
+        drop(rows);
+        prepared.drop_in_operation();
         Ok(BatchResult::new(
             columns,
             buffered,
@@ -460,6 +485,7 @@ impl Connection {
         while let Some((stmt, offset)) = conn.prepare_first(sql)? {
             let mut stmt = Statement::new(self, stmt);
             let _ = stmt.execute_without_operation_guard(()).await?;
+            stmt.drop_in_operation();
             sql = &sql[offset..];
         }
         Ok(())
@@ -702,16 +728,23 @@ impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
         loop {
             let mut state = self.session.state.lock().unwrap();
-            if state.deferred_resets.is_empty() {
+            let Some(cleanup) = state.deferred.pop_front() else {
                 state.observe_transaction(&self.session.inner);
                 state.running = None;
                 return;
-            }
-            let resets = std::mem::take(&mut state.deferred_resets);
+            };
+            // The engine can invoke callbacks during cleanup.
             drop(state);
-            // Reset can call into the engine. Do not hold the state lock
-            // across callbacks, or while dropping the last statement handle.
-            for (stmt, generation) in resets {
+            cleanup.run();
+        }
+    }
+}
+
+impl Cleanup {
+    fn run(self) {
+        match self {
+            Self::Drop(stmt) => drop(stmt),
+            Self::Reset(stmt, generation) => {
                 let mut stmt = stmt.lock().unwrap();
                 if stmt.generation == generation {
                     if let Err(err) = stmt.inner.reset() {
@@ -727,6 +760,23 @@ impl Drop for ConnectionOperationGuard {
 mod tests {
     use super::*;
     use crate::Builder;
+
+    #[tokio::test]
+    async fn last_statement_handle_waits_for_the_current_operation() -> Result<()> {
+        let db = Builder::new_local(":memory:").build().await?;
+        let conn = db.connect()?;
+        let stmt = conn.prepare("SELECT 1").await?;
+        let alias = stmt.clone();
+        let operation = conn.reserve_statement()?;
+        drop(stmt);
+        assert!(conn.session.state.lock().unwrap().deferred.is_empty());
+        drop(alias);
+        let queued = conn.session.state.lock().unwrap().deferred.len();
+        assert_eq!(queued, 1);
+        drop(operation);
+        assert!(conn.session.state.lock().unwrap().deferred.is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rollback_batch_preserves_both_errors() {

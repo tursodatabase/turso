@@ -90,7 +90,7 @@ impl Rows {
             }
         }
         let result = std::future::poll_fn(|cx| {
-            let mut state = self.inner.inner.lock().unwrap();
+            let mut state = self.inner.state().lock().unwrap();
             if state.generation != self.generation {
                 return Poll::Ready(Err(Error::Misuse("statement was reset".into())));
             }
@@ -114,7 +114,7 @@ impl Rows {
             self.inner.conn.close_cursor(
                 result
                     .is_err()
-                    .then(|| (self.inner.inner.clone(), self.generation)),
+                    .then(|| (self.inner.state().clone(), self.generation)),
             );
         }
         self.operation = None;
@@ -129,7 +129,7 @@ impl Drop for Rows {
             Cursor::Reading => self
                 .inner
                 .conn
-                .close_cursor(Some((self.inner.inner.clone(), self.generation))),
+                .close_cursor(Some((self.inner.state().clone(), self.generation))),
             Cursor::Batch | Cursor::Done => {}
         }
     }
