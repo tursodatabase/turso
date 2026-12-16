@@ -12,6 +12,7 @@ mod guided;
 pub(super) mod live_pg;
 mod snapshot;
 mod source;
+mod structure;
 
 use crate::{Connection, DatabaseOpts, OpenFlags};
 use coverage::{Coverage, Edge};
@@ -26,6 +27,7 @@ use turso_pg_typing::Analysis;
 pub(crate) struct Observation {
     catalog: Option<Snapshot>,
     tree: Mutex<Option<Analysis>>,
+    expressions: Option<Mutex<Vec<turso_core::ast::Expr>>>,
 }
 
 fn observation(conn: &turso_core::Connection) -> Option<&Observation> {
@@ -41,6 +43,12 @@ pub(crate) fn snapshot(conn: &turso_core::Connection) -> Option<&Snapshot> {
 pub(crate) fn observe(conn: &turso_core::Connection, tree: Analysis) {
     if let Some(state) = observation(conn) {
         *state.tree.lock().unwrap() = Some(tree);
+    }
+}
+
+pub(crate) fn observe_expr(conn: &turso_core::Connection, expr: &turso_core::ast::Expr) {
+    if let Some(expressions) = observation(conn).and_then(|o| o.expressions.as_ref()) {
+        expressions.lock().unwrap().push(expr.clone());
     }
 }
 

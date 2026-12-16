@@ -704,6 +704,8 @@ impl StatementTyping for Statement {
     }
 
     fn lower_expression(&self, expr: &mut ast::Expr) -> Result<()> {
+        #[cfg(test)]
+        crate::type_differential::observe_expr(&self.connection, expr);
         lower_expression(&self.connection.syms.read(), expr, &self.params.borrow())
     }
 
