@@ -8099,7 +8099,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Generate a commit timestamp and call `f` with it while the clock
     /// lock is held, atomically publishing the timestamp before release.
     /// See [`crate::mvcc::clock::MvccClock`] for the full explanation.
-    pub fn get_commit_timestamp<F: FnOnce(u64, &ClockLocked)>(&self, f: F) -> u64 {
+    fn get_commit_timestamp<F: FnOnce(u64, &ClockLocked)>(&self, f: F) -> u64 {
         self.clock.get_timestamp(f)
     }
 

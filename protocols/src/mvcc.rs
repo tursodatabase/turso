@@ -185,8 +185,8 @@ pub const INITIAL_SHARED: Shared = Shared {
 pub struct Tx {
     pub phase: Phase,
     pub state: TransactionState,
-    pub begin_ts: u64,
-    pub has_writes: bool,
+    begin_ts: u64,
+    has_writes: bool,
 }
 
 /// A transaction before it begins.
