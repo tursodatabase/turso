@@ -920,6 +920,186 @@ async fn test_transaction_prepared_statement() {
     assert_eq!(id, 1);
 }
 
+// #9328. Poll the competing INSERT exactly when the scan yields, without
+// depending on the kernel, the speed of the disk or a particular scheduler.
+#[cfg(feature = "io_memory_yield")]
+#[tokio::test]
+async fn test_clone_cannot_write_while_scan_waits_for_io() -> turso::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    for in_transaction in [false, true] {
+        let db = Builder::new_local("scan.db")
+            .with_io("memory_yield")
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        let writer = conn.clone();
+        conn.execute_batch("PRAGMA cache_size=4; CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB);")
+            .await?;
+        if in_transaction {
+            conn.execute("BEGIN", ()).await?;
+        }
+        let mut fill = conn
+            .prepare("INSERT INTO t VALUES (?, zeroblob(2000))")
+            .await?;
+        for id in 1..=800 {
+            fill.execute([id]).await?;
+        }
+        let mut insert = writer
+            .prepare_cached("INSERT INTO t VALUES(801, NULL)")
+            .await?;
+        let mut held = writer.query("SELECT 1 UNION ALL SELECT 2", ()).await?;
+        assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 1);
+        let mut rows = conn.query("SELECT id FROM t ORDER BY id", ()).await?;
+        let mut waits = 0;
+        for id in 1..=800 {
+            let mut next = std::pin::pin!(rows.next());
+            let mut cx = Context::from_waker(Waker::noop());
+            let row = match next.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => value?,
+                Poll::Pending => {
+                    waits += 1;
+                    assert!(matches!(insert.execute(()).await, Err(Error::Misuse(_))));
+                    assert!(matches!(
+                        writer.execute("DELETE FROM t", ()).await,
+                        Err(Error::Misuse(_))
+                    ));
+                    assert!(matches!(held.next().await, Err(Error::Misuse(_))));
+                    assert!(matches!(insert.reset(), Err(Error::Misuse(_))));
+                    next.await?
+                }
+            };
+            assert_eq!(row.unwrap().get::<i64>(0)?, id);
+        }
+        assert!(waits > 1, "must suspend between rows");
+        assert!(rows.next().await?.is_none());
+        assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 2);
+        assert!(held.next().await?.is_none());
+        assert_eq!(insert.execute(()).await?, 1);
+        if in_transaction {
+            conn.execute("COMMIT", ()).await?;
+        }
+        assert_eq!(query_i64(&conn, "SELECT count(*) FROM t").await, 801);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "io_memory_yield")]
+#[tokio::test]
+async fn test_clone_can_retry_after_cancelling_prepared_write() -> turso::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let db = Builder::new_local("cancel.db")
+        .with_io("memory_yield")
+        .build()
+        .await?;
+    let conn = db.connect()?;
+    conn.execute("CREATE TABLE t(x)", ()).await?;
+    let other = conn.clone();
+    let mut insert = conn.prepare("INSERT INTO t VALUES (?)").await?;
+    let alias = insert.clone();
+    let mut held = other.query("SELECT 42", ()).await?;
+    {
+        let mut write = std::pin::pin!(insert.execute([1]));
+        assert!(write
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(matches!(held.next().await, Err(Error::Misuse(_))));
+        assert!(matches!(alias.reset(), Err(Error::Misuse(_))));
+        assert!(matches!(
+            other.execute_batch("SELECT 1").await,
+            Err(Error::Misuse(_))
+        ));
+        assert!(matches!(
+            other.prepare("SELECT 1").await,
+            Err(Error::Misuse(_))
+        ));
+        db.connect()?.execute("SELECT 1", ()).await?;
+    }
+    assert_eq!(held.next().await?.unwrap().get::<i64>(0)?, 42);
+    assert!(held.next().await?.is_none());
+    other.execute_batch("INSERT INTO t VALUES (2)").await?;
+    assert_eq!(insert.execute([3]).await?, 1);
+    assert_eq!(
+        query_i64(&conn, "SELECT sum(x) FROM t WHERE x > 1").await,
+        5
+    );
+    Ok(())
+}
+
+#[cfg(feature = "io_memory_yield")]
+#[tokio::test]
+async fn test_cancelled_next_resumes_or_releases_on_drop() -> turso::Result<()> {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let db = Builder::new_local("resume.db")
+        .with_io("memory_yield")
+        .build()
+        .await?;
+    let conn = db.connect()?;
+    let other = conn.clone();
+    conn.execute("CREATE TABLE t(x)", ()).await?;
+    let mut stmt = conn.prepare("INSERT INTO t VALUES (?)").await?;
+    for resume in [true, false] {
+        let mut rows = stmt.query([1]).await?;
+        {
+            let mut next = std::pin::pin!(rows.next());
+            assert!(next
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+        }
+        assert!(matches!(
+            other.execute("SELECT 1", ()).await,
+            Err(Error::Misuse(_))
+        ));
+        if resume {
+            assert!(rows.next().await?.is_none());
+            assert_eq!(query_i64(&other, "SELECT count(*) FROM t").await, 1);
+        }
+        drop(rows);
+        other.execute_batch("DELETE FROM t").await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_old_rows_cannot_step_or_reset_reused_statement() -> turso::Result<()> {
+    let conn = memory_connection().await;
+    let mut stmt = conn.prepare("SELECT ? UNION ALL SELECT 2").await?;
+    let mut old = stmt.query([1]).await?;
+    assert_eq!(old.next().await?.unwrap().get::<i64>(0)?, 1);
+    let mut new = stmt.query([3]).await?;
+    assert!(matches!(old.next().await, Err(Error::Misuse(_))));
+    assert_eq!(new.next().await?.unwrap().get::<i64>(0)?, 3);
+    let mut latest = stmt.query([4]).await?;
+    assert_eq!(latest.next().await?.unwrap().get::<i64>(0)?, 4);
+    drop(new);
+    assert_eq!(latest.next().await?.unwrap().get::<i64>(0)?, 2);
+    assert!(latest.next().await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dropping_returning_rows_releases_retained_statement() -> turso::Result<()> {
+    let mut conn = memory_connection().await;
+    conn.execute("CREATE TABLE t(x)", ()).await?;
+    let tx = conn.transaction().await?;
+    let mut stmt = tx
+        .prepare("INSERT INTO t VALUES(1),(2) RETURNING x")
+        .await?;
+    let mut rows = stmt.query(()).await?;
+    assert!(rows.next().await?.is_some());
+    drop(rows);
+    tx.commit().await?;
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM t").await, 2);
+    drop(stmt);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_dropped_transaction_on_clones_and_prepared_statements() -> turso::Result<()> {
     let db = Builder::new_local(":memory:").build().await?;

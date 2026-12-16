@@ -1,22 +1,44 @@
-use crate::{
-    assert_send_sync, connection::ConnectionOperationGuard, Column, Error, Result, Statement, Value,
-};
+use crate::{connection::ConnectionOperationGuard, Column, Error, Result, Statement, Value};
 use std::fmt::Debug;
-use std::future::Future;
+use std::task::Poll;
+use turso_sdk_kit::rsapi::TursoStatusCode;
+
+#[derive(PartialEq)]
+enum Cursor {
+    // The batch holds the connection for all of its statements.
+    Batch,
+    Bound,
+    Reading,
+    Done,
+}
 
 /// Results of a prepared statement query.
 pub struct Rows {
     inner: Statement,
-    _operation_guard: Option<ConnectionOperationGuard>,
-    first_step: bool,
+    generation: u64,
+    cursor: Cursor,
+    // A cancelled next() can be resumed. Only this cursor can step the
+    // suspended statement, until it returns a row or the cursor is dropped.
+    operation: Option<ConnectionOperationGuard>,
 }
 
 impl Rows {
-    pub(crate) fn new(inner: Statement, operation_guard: Option<ConnectionOperationGuard>) -> Self {
+    pub(crate) fn new(
+        inner: Statement,
+        generation: u64,
+        operation: Option<ConnectionOperationGuard>,
+    ) -> Self {
+        let cursor = if let Some(guard) = operation {
+            guard.open_cursor();
+            Cursor::Bound
+        } else {
+            Cursor::Batch
+        };
         Self {
             inner,
-            first_step: operation_guard.is_some(),
-            _operation_guard: operation_guard,
+            generation,
+            cursor,
+            operation: None,
         }
     }
 
@@ -46,42 +68,70 @@ impl Rows {
     }
 
     /// Fetch the next row of this result set.
+    ///
+    /// If this call is cancelled during I/O, resume it with `next()` or
+    /// drop the rows to release the connection.
     pub async fn next(&mut self) -> Result<Option<Row>> {
-        // query() binds parameters. The transaction can be dropped before this
-        // first call actually executes the SQL, including a prepared COMMIT.
-        // Keep the original guard while a clone finishes any pending cleanup.
-        if self.first_step {
-            self._operation_guard = Some(self.inner.conn.start_statement().await?);
-            self.first_step = false;
-        }
-        struct Next {
-            columns: usize,
-            stmt: Statement,
-        }
-
-        impl Future for Next {
-            type Output = Result<Option<Row>>;
-
-            fn poll(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Self::Output> {
-                self.stmt.step(self.columns, cx)
+        if self.operation.is_none() {
+            match self.cursor {
+                Cursor::Done => return Ok(None),
+                Cursor::Batch => {}
+                Cursor::Bound => {
+                    // A transaction can drop between binding and the first
+                    // step. Even a lazy COMMIT must run cleanup first.
+                    self.operation = Some(self.inner.conn.start_statement().await?);
+                    self.cursor = Cursor::Reading;
+                }
+                Cursor::Reading => {
+                    // Let a write with RETURNING finish even when rollback
+                    // is pending. Cleanup cannot run until the write ends.
+                    self.operation = Some(self.inner.conn.reserve_statement()?);
+                }
             }
         }
-
-        assert_send_sync!(Next);
-
-        let next = Next {
-            columns: self.inner.inner.lock().unwrap().column_count(),
-            stmt: self.inner.clone(),
-        };
-
-        let result = next.await;
-        if !matches!(result, Ok(Some(_))) {
-            self._operation_guard.take();
+        let result = std::future::poll_fn(|cx| {
+            let mut state = self.inner.inner.lock().unwrap();
+            if state.generation != self.generation {
+                return Poll::Ready(Err(Error::Misuse("statement was reset".into())));
+            }
+            let stmt = &mut state.inner;
+            match stmt.step(Some(cx.waker()))? {
+                TursoStatusCode::Row => {
+                    let columns = stmt.column_count();
+                    let mut values = Vec::with_capacity(columns);
+                    for i in 0..columns {
+                        values.push(stmt.row_value(i)?);
+                    }
+                    Poll::Ready(Ok(Some(Row { values })))
+                }
+                TursoStatusCode::Done => Poll::Ready(Ok(None)),
+                TursoStatusCode::Io => self.inner.conn.poll_statement_io(stmt, cx),
+            }
+        })
+        .await;
+        if !matches!(result, Ok(Some(_))) && self.cursor != Cursor::Batch {
+            self.cursor = Cursor::Done;
+            self.inner.conn.close_cursor(
+                result
+                    .is_err()
+                    .then(|| (self.inner.inner.clone(), self.generation)),
+            );
         }
+        self.operation = None;
         result
+    }
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        match self.cursor {
+            Cursor::Bound => self.inner.conn.close_cursor(None),
+            Cursor::Reading => self
+                .inner
+                .conn
+                .close_cursor(Some((self.inner.inner.clone(), self.generation))),
+            Cursor::Batch | Cursor::Done => {}
+        }
     }
 }
 

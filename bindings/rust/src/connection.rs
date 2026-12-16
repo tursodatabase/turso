@@ -8,47 +8,31 @@ use crate::Row;
 use crate::Rows;
 use crate::Statement;
 use std::fmt::Debug;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use turso_sdk_kit::rsapi::{TursoStatement, TursoStatusCode};
 pub type Result<T> = std::result::Result<T, Error>;
 
-// Low bits count active statements, including open Rows. Deferred cleanup can
-// run alongside those statements, but only one cleanup may run at a time.
-// A batch reserves the entire word, so it requires an idle connection.
-const CLEANUP_BIT: usize = 1 << (usize::BITS - 1);
-
-/// A caller's operation on the connection.
-#[derive(Clone, Copy)]
+/// Each call that drives the engine owns the connection until it returns a
+/// row or finishes. Only a batch also needs all cursors to be closed.
+#[derive(Clone, Copy, PartialEq)]
 enum Operation {
     Statement,
     Batch,
 }
 
-/// What a guard holds in the gate. A caller does not hold a cleanup
-/// reservation directly: the connection takes it around deferred cleanup.
-#[derive(Clone, Copy)]
-enum Reservation {
-    Statement,
-    Cleanup,
-    Batch,
-}
-
-struct ConnectionOperationGate {
-    state: AtomicUsize,
-}
-
 pub(crate) struct ConnectionOperationGuard {
-    gate: Arc<ConnectionOperationGate>,
-    reservation: Reservation,
+    state: Arc<Mutex<ConnectionState>>,
 }
 
-/// The transaction state that the clones of one connection share.
 #[derive(Default)]
-struct TransactionState {
+struct ConnectionState {
+    running: bool,
+    cursors: usize,
+    // Closing a cursor can finish a write. If another operation is waiting
+    // for I/O, that operation must reset the cursor before it releases the gate.
+    deferred_resets: Vec<(Arc<Mutex<crate::StatementState>>, u64)>,
     /// The action to apply for a dropped `Transaction`, with the generation of
     /// the transaction that is open when the handle drops.
     pending: Option<(u64, DropBehavior)>,
@@ -58,7 +42,12 @@ struct TransactionState {
     begins: u64,
 }
 
-// A database connection.
+/// A database connection.
+///
+/// Clones share a database session. Use [`crate::Database::connect`] for each
+/// independent task. While one call waits for I/O, another call on the same
+/// connection returns [`Error::Misuse`]. A cursor between rows lets another
+/// statement run. A batch requires all cursors to finish or close.
 pub struct Connection {
     /// Inner is an Option so that when a Connection is dropped we can take the inner
     /// (Actual connection) out of it and put it back into the ConnectionPool
@@ -66,12 +55,8 @@ pub struct Connection {
     /// inner connection has been recyled into the connection pool
     inner: Option<Arc<turso_sdk_kit::rsapi::TursoConnection>>,
     pub(crate) transaction_behavior: TransactionBehavior,
-    /// The pending cleanup of a dropped `Transaction` and the generation of the
-    /// transaction that a live handle started. Clones share this state because
-    /// they all use the same inner connection.
-    transaction_state: Arc<Mutex<TransactionState>>,
+    state: Arc<Mutex<ConnectionState>>,
     pub(crate) extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
-    operation_gate: Arc<ConnectionOperationGate>,
 }
 
 assert_send_sync!(Connection);
@@ -81,9 +66,8 @@ impl Clone for Connection {
         Self {
             inner: self.inner.clone(),
             transaction_behavior: self.transaction_behavior,
-            transaction_state: self.transaction_state.clone(),
+            state: self.state.clone(),
             extra_io: self.extra_io.clone(),
-            operation_gate: self.operation_gate.clone(),
         }
     }
 }
@@ -97,9 +81,8 @@ impl Connection {
         let connection = Connection {
             inner: Some(conn),
             transaction_behavior: TransactionBehavior::Deferred,
-            transaction_state: Arc::new(Mutex::new(TransactionState::default())),
+            state: Arc::new(Mutex::new(ConnectionState::default())),
             extra_io,
-            operation_gate: Arc::new(ConnectionOperationGate::new()),
         };
         connection
     }
@@ -108,72 +91,49 @@ impl Connection {
         self.begin_operation(Operation::Statement).await
     }
 
-    /// Report an interrupted deferred commit, apply any deferred cleanup of a
-    /// dropped `Transaction`, and take the guard for `operation`. Every SQL
-    /// entry point starts here, so a new one cannot skip a step.
     async fn begin_operation(&self, operation: Operation) -> Result<ConnectionOperationGuard> {
-        self.check_interrupted_commit()?;
-        match operation {
-            Operation::Batch => {
-                let guard = self.operation_gate.acquire(Operation::Batch)?;
-                self.maybe_handle_dangling_tx_without_operation_guard()
-                    .await?;
-                Ok(guard)
-            }
-            Operation::Statement => {
-                if self.has_dangling_tx() {
-                    let _cleanup = self.operation_gate.acquire_cleanup()?;
-                    self.maybe_handle_dangling_tx_without_operation_guard()
-                        .await?;
-                }
-                self.operation_gate.acquire(Operation::Statement)
-            }
-        }
+        let guard = self.reserve(operation)?;
+        self.maybe_handle_dangling_tx_without_operation_guard()
+            .await?;
+        Ok(guard)
     }
 
-    /// Report a deferred commit that ended before it finished, once.
-    fn check_interrupted_commit(&self) -> Result<()> {
-        if self.take_interrupted_commit() {
-            return Err(Error::Error(
-                "the dropped transaction's commit was interrupted; check whether it was committed"
-                    .to_string(),
+    pub(crate) fn reserve_statement(&self) -> Result<ConnectionOperationGuard> {
+        self.reserve(Operation::Statement)
+    }
+
+    fn reserve(&self, operation: Operation) -> Result<ConnectionOperationGuard> {
+        let mut state = self.state.lock().unwrap();
+        if state.running || (operation == Operation::Batch && state.cursors != 0) {
+            return Err(Error::Misuse(
+                "connection is busy with another operation".to_string(),
             ));
         }
-        Ok(())
+        state.running = true;
+        Ok(ConnectionOperationGuard {
+            state: self.state.clone(),
+        })
     }
 
-    fn has_dangling_tx(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(|conn| !conn.get_auto_commit())
-            && self.transaction_state.lock().unwrap().pending.is_some()
-    }
-
-    /// Report and clear a deferred commit whose transaction ended before the
-    /// commit finished. A caller can cancel the call that runs the commit
-    /// while it waits for I/O, and the commit then may or may not have reached
-    /// the disk. Returning an error once stops later statements from
-    /// continuing as if the commit had finished. A cleanup that is still
-    /// running holds the cleanup bit, so its commit is not reported.
-    fn take_interrupted_commit(&self) -> bool {
-        let Some(inner) = self.inner.as_ref() else {
-            return false;
-        };
-        if !inner.get_auto_commit() || self.operation_gate.cleanup_active() {
-            return false;
+    pub(crate) fn close_cursor(&self, reset: Option<(Arc<Mutex<crate::StatementState>>, u64)>) {
+        let mut state = self.state.lock().unwrap();
+        state.cursors -= 1;
+        if let Some(reset) = reset {
+            state.deferred_resets.push(reset);
+            if !state.running {
+                state.running = true;
+                drop(state);
+                drop(ConnectionOperationGuard {
+                    state: self.state.clone(),
+                });
+            }
         }
-        let mut state = self.transaction_state.lock().unwrap();
-        if matches!(state.pending, Some((_, DropBehavior::Commit))) {
-            state.pending = None;
-            return true;
-        }
-        false
     }
 
     /// Record that a `Transaction` handle started a transaction and return the
     /// number of that begin.
     pub(crate) fn note_transaction_begin(&self) -> u64 {
-        let mut state = self.transaction_state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.begins += 1;
         state.begins
     }
@@ -183,7 +143,7 @@ impl Connection {
     /// another one; the handle acts on that one, as SQL and rusqlite do, but
     /// not after another handle started a transaction.
     pub(crate) fn transaction_target(&self, begins: u64) -> Result<u64> {
-        let state = self.transaction_state.lock().unwrap();
+        let state = self.state.lock().unwrap();
         if state.begins != begins {
             return Err(Error::Misuse("transaction is no longer active".to_string()));
         }
@@ -195,7 +155,7 @@ impl Connection {
     /// Store the cleanup of a dropped `Transaction` handle. A transaction that
     /// another handle started after this one stays untouched.
     pub(crate) fn defer_transaction(&self, begins: u64, behavior: DropBehavior) {
-        let mut state = self.transaction_state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let Some(conn) = self.inner.as_ref() else {
             return;
         };
@@ -246,9 +206,8 @@ impl Connection {
     /// Query the database with SQL.
     pub async fn query(&self, sql: impl AsRef<str>, params: impl IntoParams) -> Result<Rows> {
         let operation = self.start_statement().await?;
-        let mut stmt = self.prepare(sql).await?;
+        let mut stmt = self.prepare_inner(sql)?;
         stmt.query_with_operation_guard(params, Some(operation))
-            .await
     }
 
     /// Execute SQL statement on the database.
@@ -442,8 +401,8 @@ impl Connection {
     /// Execute one statement of a batch, buffering its rows.
     async fn execute_batch_statement(&self, stmt: BatchStatement) -> Result<BatchResult> {
         let rowid_before = self.last_insert_rowid();
-        let mut prepared = self.prepare(&stmt.sql).await?;
-        let mut rows = prepared.query_without_operation_guard(stmt.params).await?;
+        let mut prepared = self.prepare_inner(&stmt.sql)?;
+        let mut rows = prepared.query_without_operation_guard(stmt.params)?;
         let columns = rows.columns();
         let mut buffered = Vec::new();
         while let Some(row) = rows.next().await? {
@@ -471,38 +430,27 @@ impl Connection {
 
     /// Prepare a SQL statement for later execution.
     pub async fn prepare(&self, sql: impl AsRef<str>) -> Result<Statement> {
-        let conn = self.get_inner_connection()?;
-        let stmt = conn.prepare_single(sql)?;
+        let _operation = self.reserve_statement()?;
+        self.prepare_inner(sql)
+    }
 
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+    fn prepare_inner(&self, sql: impl AsRef<str>) -> Result<Statement> {
+        let stmt = self.get_inner_connection()?.prepare_single(sql)?;
+        Ok(Statement::new(self, stmt))
     }
 
     /// Prepare a SQL statement for later execution, caching it in the connection.
     pub async fn prepare_cached(&self, sql: impl AsRef<str>) -> Result<Statement> {
-        let conn = self.get_inner_connection()?;
-        let stmt = conn.prepare_cached(sql)?;
-
-        #[allow(clippy::arc_with_non_send_sync)]
-        let statement = Statement {
-            conn: self.clone(),
-            inner: Arc::new(Mutex::new(stmt)),
-        };
-        Ok(statement)
+        let _operation = self.reserve_statement()?;
+        let stmt = self.get_inner_connection()?.prepare_cached(sql)?;
+        Ok(Statement::new(self, stmt))
     }
 
     async fn prepare_execute_batch(&self, sql: impl AsRef<str>) -> Result<()> {
         let conn = self.get_inner_connection()?;
         let mut sql = sql.as_ref();
         while let Some((stmt, offset)) = conn.prepare_first(sql)? {
-            let mut stmt = Statement {
-                conn: self.clone(),
-                inner: Arc::new(Mutex::new(stmt)),
-            };
+            let mut stmt = Statement::new(self, stmt);
             let _ = stmt.execute_without_operation_guard(()).await?;
             sql = &sql[offset..];
         }
@@ -520,11 +468,22 @@ impl Connection {
     }
 
     async fn maybe_handle_dangling_tx_without_operation_guard(&self) -> Result<()> {
-        let Some((generation, mut behavior)) = self.transaction_state.lock().unwrap().pending
-        else {
+        let Some((generation, mut behavior)) = self.state.lock().unwrap().pending else {
             return Ok(());
         };
         let conn = self.get_inner_connection()?;
+        // A cancelled commit can leave autocommit on before the result is
+        // known. Report the uncertainty once, before running any more SQL.
+        if conn.get_auto_commit() {
+            self.state.lock().unwrap().pending = None;
+            if behavior == DropBehavior::Commit {
+                return Err(Error::Error(
+                    "the dropped transaction's commit was interrupted; check whether it was committed"
+                        .to_string(),
+                ));
+            }
+            return Ok(());
+        }
         let mut commit_error = None;
         while !conn.get_auto_commit() && conn.explicit_transaction_generation() == generation {
             let sql = match behavior {
@@ -542,7 +501,7 @@ impl Connection {
                 {
                     // This transaction cannot commit. Record the rollback before
                     // polling it so another call can finish it after cancellation.
-                    let mut current = self.transaction_state.lock().unwrap();
+                    let mut current = self.state.lock().unwrap();
                     if current.pending != Some((generation, behavior)) {
                         return Err(error);
                     }
@@ -555,7 +514,7 @@ impl Connection {
                     // cannot run. Report the error once instead of on every
                     // later call.
                     if conn.get_auto_commit() {
-                        let mut current = self.transaction_state.lock().unwrap();
+                        let mut current = self.state.lock().unwrap();
                         if current.pending == Some((generation, behavior)) {
                             current.pending = None;
                         }
@@ -564,7 +523,7 @@ impl Connection {
                 }
             }
         }
-        let mut current = self.transaction_state.lock().unwrap();
+        let mut current = self.state.lock().unwrap();
         if current.pending == Some((generation, behavior)) {
             current.pending = None;
         }
@@ -576,7 +535,7 @@ impl Connection {
         sql: impl AsRef<str>,
         params: impl IntoParams,
     ) -> Result<u64> {
-        let mut stmt = self.prepare(sql).await?;
+        let mut stmt = self.prepare_inner(sql)?;
         stmt.execute_without_operation_guard(params).await
     }
 
@@ -619,6 +578,7 @@ impl Connection {
     /// Flush dirty pages to disk.
     /// This will write the dirty pages to the WAL.
     pub fn cacheflush(&self) -> Result<()> {
+        let _operation = self.reserve_statement()?;
         let conn = self.get_inner_connection()?;
         conn.cacheflush()?;
         Ok(())
@@ -715,58 +675,33 @@ impl Debug for Connection {
     }
 }
 
-impl ConnectionOperationGate {
-    fn new() -> Self {
-        Self {
-            state: AtomicUsize::new(0),
-        }
-    }
-
-    /// Whether a deferred cleanup holds the gate.
-    fn cleanup_active(&self) -> bool {
-        self.state.load(Ordering::Acquire) & CLEANUP_BIT != 0
-    }
-
-    fn acquire(self: &Arc<Self>, operation: Operation) -> Result<ConnectionOperationGuard> {
-        self.reserve(match operation {
-            Operation::Statement => Reservation::Statement,
-            Operation::Batch => Reservation::Batch,
-        })
-    }
-
-    fn acquire_cleanup(self: &Arc<Self>) -> Result<ConnectionOperationGuard> {
-        self.reserve(Reservation::Cleanup)
-    }
-
-    fn reserve(self: &Arc<Self>, reservation: Reservation) -> Result<ConnectionOperationGuard> {
-        self.state
-            .fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |state| match reservation {
-                    Reservation::Batch if state == 0 => Some(usize::MAX),
-                    Reservation::Cleanup if state < CLEANUP_BIT - 1 => Some(state | CLEANUP_BIT),
-                    Reservation::Statement if state < CLEANUP_BIT - 1 => Some(state + 1),
-                    _ => None,
-                },
-            )
-            .map_err(|_| Error::Misuse("connection is busy with another operation".to_string()))?;
-        Ok(ConnectionOperationGuard {
-            gate: self.clone(),
-            reservation,
-        })
+impl ConnectionOperationGuard {
+    pub(crate) fn open_cursor(&self) {
+        self.state.lock().unwrap().cursors += 1;
     }
 }
 
 impl Drop for ConnectionOperationGuard {
     fn drop(&mut self) {
-        let reservation = match self.reservation {
-            Reservation::Statement => 1,
-            Reservation::Cleanup => CLEANUP_BIT,
-            Reservation::Batch => usize::MAX,
-        };
-        let previous = self.gate.state.fetch_sub(reservation, Ordering::Release);
-        debug_assert!(previous >= reservation);
+        loop {
+            let mut state = self.state.lock().unwrap();
+            if state.deferred_resets.is_empty() {
+                state.running = false;
+                return;
+            }
+            let resets = std::mem::take(&mut state.deferred_resets);
+            drop(state);
+            // Reset can call into the engine. Do not hold the state lock
+            // across callbacks, or while dropping the last statement handle.
+            for (stmt, generation) in resets {
+                let mut stmt = stmt.lock().unwrap();
+                if stmt.generation == generation {
+                    if let Err(err) = stmt.inner.reset() {
+                        tracing::error!("failed to close cursor: {err}");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -774,19 +709,6 @@ impl Drop for ConnectionOperationGuard {
 mod tests {
     use super::*;
     use crate::Builder;
-
-    #[test]
-    fn one_cleanup_can_run_with_existing_statements() {
-        let gate = Arc::new(ConnectionOperationGate::new());
-        let reader = gate.acquire(Operation::Statement).unwrap();
-        let cleanup = gate.acquire_cleanup().unwrap();
-        assert!(gate.acquire_cleanup().is_err());
-        assert!(gate.acquire(Operation::Statement).is_err());
-        drop(reader);
-        assert!(gate.acquire(Operation::Batch).is_err());
-        drop(cleanup);
-        assert!(gate.acquire(Operation::Batch).is_ok());
-    }
 
     #[tokio::test]
     async fn rollback_batch_preserves_both_errors() {

@@ -48,7 +48,7 @@ pub mod sync;
 
 pub use batch::{BatchResult, BatchStatement, IntoBatchStatement};
 pub use connection::Connection;
-use turso_sdk_kit::rsapi::TursoError;
+use turso_sdk_kit::rsapi::{TursoError, TursoStatusCode};
 pub use turso_sdk_kit::IoBackend;
 pub use value::Value;
 
@@ -393,149 +393,139 @@ impl Database {
 #[derive(Clone)]
 pub struct Statement {
     conn: Connection,
-    inner: Arc<Mutex<Box<turso_sdk_kit::rsapi::TursoStatement>>>,
+    inner: Arc<Mutex<StatementState>>,
 }
 
-struct Execute {
-    stmt: Statement,
-    _operation_guard: Option<connection::ConnectionOperationGuard>,
+struct StatementState {
+    inner: Box<turso_sdk_kit::rsapi::TursoStatement>,
+    // Rows can outlive a reset or a new query on a clone of the statement.
+    generation: u64,
 }
 
-assert_send_sync!(Execute);
+struct Execute<'a> {
+    stmt: &'a Statement,
+    needs_reset: bool,
+}
 
-impl Future for Execute {
+assert_send_sync!(Execute<'_>);
+
+impl Future for Execute<'_> {
     type Output = Result<u64>;
 
     fn poll(
-        self: std::pin::Pin<&mut Self>,
+        mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        loop {
-            match self.stmt.step(0, cx)? {
-                Poll::Ready(Some(_)) => continue,
-                Poll::Ready(None) => {
-                    let n_change = self.stmt.inner.lock().unwrap().n_change();
-                    return Poll::Ready(Ok(n_change as u64));
-                }
-                Poll::Pending => return Poll::Pending,
+    ) -> Poll<Result<u64>> {
+        let this = &mut *self;
+        let mut state = this.stmt.inner.lock().unwrap();
+        let stmt = &mut state.inner;
+        this.needs_reset = true;
+        let result = stmt.execute(Some(cx.waker()))?;
+        match result.status {
+            TursoStatusCode::Io => this.stmt.conn.poll_statement_io(stmt, cx),
+            TursoStatusCode::Done => {
+                this.needs_reset = false;
+                Poll::Ready(Ok(result.rows_changed))
+            }
+            TursoStatusCode::Row => unreachable!("execute consumes all rows"),
+        }
+    }
+}
+
+impl Drop for Execute<'_> {
+    fn drop(&mut self) {
+        // The caller can keep the prepared statement after cancelling the
+        // future. Reset it before the caller releases the connection.
+        if self.needs_reset {
+            if let Err(err) = self.stmt.inner.lock().unwrap().inner.reset() {
+                tracing::error!("failed to reset cancelled statement: {err}");
             }
         }
     }
 }
 
 impl Statement {
-    fn step(&self, columns: usize, cx: &mut std::task::Context<'_>) -> Poll<Result<Option<Row>>> {
-        let mut stmt = self.inner.lock().unwrap();
-        match stmt.step(Some(cx.waker()))? {
-            turso_sdk_kit::rsapi::TursoStatusCode::Row => {
-                let mut values = Vec::with_capacity(columns);
-                for i in 0..columns {
-                    let value = stmt.row_value(i)?;
-                    values.push(value);
-                }
-                Poll::Ready(Ok(Some(Row { values })))
-            }
-            turso_sdk_kit::rsapi::TursoStatusCode::Done => Poll::Ready(Ok(None)),
-            turso_sdk_kit::rsapi::TursoStatusCode::Io => self.conn.poll_statement_io(&stmt, cx),
+    fn new(conn: &Connection, stmt: Box<turso_sdk_kit::rsapi::TursoStatement>) -> Self {
+        Self {
+            conn: conn.clone(),
+            inner: Arc::new(Mutex::new(StatementState {
+                inner: stmt,
+                generation: 0,
+            })),
         }
     }
+
     /// Query the database with this prepared statement.
     pub async fn query(&mut self, params: impl IntoParams) -> Result<Rows> {
-        let operation_guard = self.conn.start_statement().await?;
-        self.query_with_operation_guard(params, Some(operation_guard))
-            .await
+        let operation = self.conn.start_statement().await?;
+        self.query_with_operation_guard(params, Some(operation))
     }
 
-    pub(crate) async fn query_without_operation_guard(
+    pub(crate) fn query_without_operation_guard(
         &mut self,
         params: impl IntoParams,
     ) -> Result<Rows> {
-        self.query_with_operation_guard(params, None).await
+        self.query_with_operation_guard(params, None)
     }
 
-    async fn query_with_operation_guard(
+    fn query_with_operation_guard(
         &mut self,
         params: impl IntoParams,
-        operation_guard: Option<connection::ConnectionOperationGuard>,
+        operation: Option<connection::ConnectionOperationGuard>,
     ) -> Result<Rows> {
-        self.reset()?;
-
-        let mut stmt = self.inner.lock().unwrap();
-        let params = params.into_params()?;
-        match params {
-            params::Params::None => (),
-            params::Params::Positional(values) => {
-                for (i, value) in values.into_iter().enumerate() {
-                    stmt.bind_positional(i + 1, value.into())?;
-                }
-            }
-            params::Params::Named(values) => {
-                for (name, value) in values.into_iter() {
-                    let position = stmt.named_position(name)?;
-                    stmt.bind_positional(position, value.into())?;
-                }
-            }
-        }
-        let rows = Rows::new(self.clone(), operation_guard);
-        Ok(rows)
+        let generation = self.bind(params)?;
+        Ok(Rows::new(self.clone(), generation, operation))
     }
 
     /// Execute this prepared statement.
     pub async fn execute(&mut self, params: impl IntoParams) -> Result<u64> {
-        let operation_guard = self.conn.start_statement().await?;
-        self.execute_with_operation_guard(params, Some(operation_guard))
-            .await
+        let _operation = self.conn.start_statement().await?;
+        self.execute_without_operation_guard(params).await
     }
 
     pub(crate) async fn execute_without_operation_guard(
         &mut self,
         params: impl IntoParams,
     ) -> Result<u64> {
-        self.execute_with_operation_guard(params, None).await
+        self.bind(params)?;
+        Execute {
+            stmt: self,
+            needs_reset: false,
+        }
+        .await
     }
 
-    async fn execute_with_operation_guard(
-        &mut self,
-        params: impl IntoParams,
-        operation_guard: Option<connection::ConnectionOperationGuard>,
-    ) -> Result<u64> {
-        {
-            // Reset the statement before executing
-            self.inner.lock().unwrap().reset()?;
-        }
+    fn bind(&self, params: impl IntoParams) -> Result<u64> {
         let params = params.into_params()?;
+        let mut state = self.inner.lock().unwrap();
+        state.generation += 1;
+        let stmt = &mut state.inner;
+        stmt.reset()?;
         match params {
             params::Params::None => (),
             params::Params::Positional(values) => {
                 for (i, value) in values.into_iter().enumerate() {
-                    let mut stmt = self.inner.lock().unwrap();
                     stmt.bind_positional(i + 1, value.into())?;
                 }
             }
             params::Params::Named(values) => {
                 for (name, value) in values.into_iter() {
-                    let mut stmt = self.inner.lock().unwrap();
                     let position = stmt.named_position(name)?;
                     stmt.bind_positional(position, value.into())?;
                 }
             }
         }
-
-        let execute = Execute {
-            stmt: self.clone(),
-            _operation_guard: operation_guard,
-        };
-        execute.await
+        Ok(state.generation)
     }
 
     /// Returns the number of columns in the result set.
     pub fn column_count(&self) -> usize {
-        self.inner.lock().unwrap().column_count()
+        self.inner.lock().unwrap().inner.column_count()
     }
 
     /// Returns the name of the column at the given index.
     pub fn column_name(&self, idx: usize) -> Result<String> {
-        let stmt = self.inner.lock().unwrap();
+        let stmt = &self.inner.lock().unwrap().inner;
         if idx >= stmt.column_count() {
             return Err(Error::Misuse(format!(
                 "column index {idx} out of bounds (statement has {} columns)",
@@ -549,7 +539,7 @@ impl Statement {
 
     /// Returns the names of all columns in the result set.
     pub fn column_names(&self) -> Vec<String> {
-        let stmt = self.inner.lock().unwrap();
+        let stmt = &self.inner.lock().unwrap().inner;
         let n = stmt.column_count();
         (0..n)
             .map(|i| {
@@ -561,7 +551,7 @@ impl Statement {
 
     /// Returns the index of the column with the given name.
     pub fn column_index(&self, name: &str) -> Result<usize> {
-        let stmt = self.inner.lock().unwrap();
+        let stmt = &self.inner.lock().unwrap().inner;
         let n = stmt.column_count();
         for i in 0..n {
             let col_name = stmt
@@ -578,7 +568,7 @@ impl Statement {
 
     /// Returns columns of the result of this prepared statement.
     pub fn columns(&self) -> Vec<Column> {
-        let stmt = self.inner.lock().unwrap();
+        let stmt = &self.inner.lock().unwrap().inner;
 
         let n = stmt.column_count();
 
@@ -597,14 +587,16 @@ impl Statement {
 
     /// Reset internal statement state after previous execution so it can be reused again
     pub fn reset(&self) -> Result<()> {
-        let mut stmt = self.inner.lock().unwrap();
-        stmt.reset()?;
+        let _operation = self.conn.reserve_statement()?;
+        let mut state = self.inner.lock().unwrap();
+        state.generation += 1;
+        state.inner.reset()?;
         Ok(())
     }
 
     /// Returns the number of rows modified (insert/delete operations) by the most recent executed statement.
     pub fn n_change(&self) -> u64 {
-        self.inner.lock().unwrap().n_change() as u64
+        self.inner.lock().unwrap().inner.n_change() as u64
     }
 
     /// Execute a query that returns the first [`Row`].
