@@ -3804,7 +3804,7 @@ pub(crate) fn append_string_literal(
 /// Appends to `data` the TEXTRAW JSONB string element for `text`: the
 /// header for [ElementType::TEXTRAW] and the bytes of `text` as they are.
 #[turso_macros::allocation_site(crate::alloc::ValueBlobAllocationSite::JsonbConstruction)]
-pub(super) fn append_string_raw(
+fn append_string_raw(
     data: &mut ValueBlob,
     text: &str,
 ) -> std::result::Result<(), TryReserveError> {
