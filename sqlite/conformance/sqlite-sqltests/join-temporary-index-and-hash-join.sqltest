@@ -1,0 +1,227 @@
+# When the best read of the inner table of a join is an index scan, or a range
+# seek with one bound from an earlier table, it reads a part of the table that
+# grows with the table. Then the planner also tries a temporary index with an
+# equality term that the best read does not use, and a hash join. Without
+# them, the work grows with the square of the rows. An equality seek, and a
+# range seek with constant bounds or with two bounds from earlier tables, keep
+# their plans.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE logs(id INTEGER PRIMARY KEY, user_id INT, msg TEXT);
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 60)
+    INSERT INTO logs SELECT v, v % 7, 'm' || (v % 5) FROM n;
+    INSERT INTO logs VALUES (61, NULL, 'mx'), (62, NULL, 'mx'), (63, 3, NULL);
+
+    CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE memberships(
+        group_id INT NOT NULL, user_id INT NOT NULL, role TEXT,
+        PRIMARY KEY (group_id, user_id)
+    );
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 20)
+    INSERT INTO users SELECT v, 'u' || v FROM n;
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 10)
+    INSERT INTO memberships
+    SELECT g.v, n.v, 'member'
+    FROM n, (SELECT 1 AS v UNION ALL SELECT 2 UNION ALL SELECT 3) g
+    WHERE (n.v + g.v) % 2 = 0 OR g.v = 3;
+
+    CREATE TABLE events(id INTEGER PRIMARY KEY, user_id INT, kind TEXT, ts INT, payload TEXT);
+    CREATE INDEX events_user_ts ON events(user_id, ts);
+    CREATE INDEX events_kind_ts ON events(kind, ts);
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 40)
+    INSERT INTO events SELECT v, v % 4, 'k' || (v % 3), v % 9, 'p' || v FROM n;
+    INSERT INTO events VALUES (41, NULL, 'k1', NULL, 'p41'), (42, 2, 'k1', NULL, 'p42');
+
+    CREATE TABLE accounts(id INTEGER PRIMARY KEY, opened_at INT);
+    CREATE INDEX accounts_opened_at ON accounts(opened_at);
+    CREATE TABLE orders(id INTEGER PRIMARY KEY, account_id INT, amount INT, created_at INT, note TEXT);
+    CREATE INDEX orders_created_at ON orders(created_at);
+    CREATE INDEX orders_account_id ON orders(account_id);
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 10)
+    INSERT INTO accounts SELECT v, v * 10 FROM n;
+    WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v + 1 FROM n WHERE v < 50)
+    INSERT INTO orders SELECT v, v % 12, v % 4, v * 3, 'n' || v FROM n;
+}
+
+# The earlier rows with the same key. The best real read is `rowid < ?`.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test earlier-rows-with-same-key-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM logs a JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
+}
+expect {
+    1|0|0|SCAN logs AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_logs_t2 (user_id=? AND id<?)
+}
+
+@setup tables
+test earlier-rows-with-same-key {
+    SELECT count(*), total(a.id * 1000 + b.id)
+    FROM logs a JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
+}
+expect {
+    237|10087671.0
+}
+
+@setup tables
+test earlier-rows-with-same-key-is {
+    SELECT count(*), total(a.id * 1000 + b.id)
+    FROM logs a JOIN logs b ON b.user_id IS a.user_id AND b.id < a.id;
+}
+expect {
+    238|10149732.0
+}
+
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test left-join-earlier-rows-with-same-key-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), count(b.id)
+    FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
+}
+expect {
+    1|0|0|SCAN logs AS a
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_logs_t2 (user_id=? AND id<?) LEFT-JOIN
+}
+
+@setup tables
+test left-join-earlier-rows-with-same-key {
+    SELECT count(*), count(b.id), total(a.id * 1000 + b.id)
+    FROM logs a LEFT JOIN logs b ON b.user_id = a.user_id AND b.id < a.id;
+}
+expect {
+    246|237|10087671.0
+}
+
+@setup tables
+test earlier-rows-with-same-key-order-by-desc {
+    SELECT a.id, b.id
+    FROM logs a JOIN logs b ON b.user_id = a.user_id AND b.id < a.id
+    ORDER BY a.id DESC, b.id DESC
+    LIMIT 5;
+}
+expect {
+    63|59
+    63|52
+    63|45
+    63|38
+    63|31
+}
+
+# `user_id` is the second column of the primary key. The best real read is a
+# scan of the primary key index.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test exists-on-second-primary-key-column-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM users u
+    WHERE EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id);
+}
+expect {
+    1|0|0|SCAN users AS u
+    2|0|0|SEARCH m USING COVERING INDEX ephemeral_memberships_t3 (user_id=?)
+}
+
+@setup tables
+test exists-on-second-primary-key-column {
+    SELECT count(*), total(u.id) FROM users u
+    WHERE EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id);
+}
+expect {
+    10|55.0
+}
+
+# `ts` is the second column of both indexes. The best real read is a scan of
+# an index.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test self-join-on-second-index-column-gets-temporary-index-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM events a JOIN events b ON a.ts = b.ts;
+}
+expect {
+    1|0|0|SCAN events AS a USING COVERING INDEX events_kind_ts
+    2|0|0|SEARCH b USING COVERING INDEX ephemeral_events_t2 (ts=?)
+}
+
+@setup tables
+test self-join-on-second-index-column {
+    SELECT count(*), total(a.id * 1000 + b.id) FROM events a JOIN events b ON a.ts = b.ts;
+}
+expect {
+    180|3693690.0
+}
+
+# Two bounds from an earlier table make a window. The estimate cannot show its
+# width, so the range seek of the real index keeps its plan.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test window-on-real-index-keeps-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM accounts a JOIN orders o
+    ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20;
+}
+expect {
+    1|0|0|SCAN accounts AS a
+    2|0|0|SEARCH o USING COVERING INDEX orders_created_at (created_at>=? AND created_at<=?)
+}
+
+@setup tables
+test window-on-real-index {
+    SELECT count(*), total(a.id * 1000 + o.id) FROM accounts a JOIN orders o
+    ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20;
+}
+expect {
+    54|298215.0
+}
+
+# The window keeps the temporary index out also with an unindexed equality
+# term. The hash join, which reads each table once, keeps its plan.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test window-on-real-index-with-unindexed-equality-keeps-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM accounts a JOIN orders o
+    ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20
+    AND o.amount = a.id % 4;
+}
+expect {
+    1|0|0|HASH JOIN accounts AS a
+    2|0|0|SCAN orders AS o
+}
+
+@setup tables
+test window-on-real-index-with-unindexed-equality {
+    SELECT count(*), total(a.id * 1000 + o.id) FROM accounts a JOIN orders o
+    ON o.created_at >= a.opened_at + 5 AND o.created_at <= a.opened_at + 20
+    AND o.amount = a.id % 4;
+}
+expect {
+    13|66274.0
+}
+
+# A temporary index on (account_id, amount) could seek both terms, but the
+# equality seek on the real index keeps its plan.
+@setup tables
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test equality-seek-on-real-index-keeps-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*) FROM logs l JOIN orders o
+    ON o.account_id = l.user_id AND o.amount = l.id % 4;
+}
+expect {
+    1|0|0|SCAN logs AS l
+    2|0|0|SEARCH o USING INDEX orders_account_id (account_id=?)
+}
+
+@setup tables
+test equality-seek-on-real-index {
+    SELECT count(*), total(l.id * 1000 + o.id) FROM logs l JOIN orders o
+    ON o.account_id = l.user_id AND o.amount = l.id % 4;
+}
+expect {
+    82|2542981.0
+}
