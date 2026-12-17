@@ -1019,7 +1019,7 @@ fn emit_deduplicating_set_op(
     });
     program.preassign_label_to_next_insn(corrupt_label);
     program.emit_insn(Insn::Halt {
-        constraint_info: None,
+        error_info: None,
         err_code: crate::error::SQLITE_ERROR,
         description: compact_str::format_compact!(
             "materialized view {view_name} state is corrupted"

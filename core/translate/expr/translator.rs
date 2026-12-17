@@ -636,7 +636,7 @@ fn translate_subquery_result_expr(
             }
             if let Some(row_count_reg) = *row_count_reg {
                 program.emit_insn(Insn::HaltIfNull {
-                    constraint_info: None,
+                    error_info: Some(Box::new(HaltErrorInfo::CardinalityViolation)),
                     target_reg: row_count_reg,
                     err_code: SQLITE_ERROR,
                     description: CompactString::const_new(
@@ -3179,7 +3179,7 @@ fn translate_raise_expr(
             }
             // RAISE(IGNORE): halt the trigger subprogram and skip the triggering row
             program.emit_insn(Insn::Halt {
-                constraint_info: None,
+                error_info: None,
                 err_code: 0,
                 description: CompactString::default(),
                 on_error: crate::vdbe::insn::HaltAction::Ignore,
@@ -3201,7 +3201,7 @@ fn translate_raise_expr(
                 Some(e) => match e.as_ref() {
                     ast::Expr::Literal(ast::Literal::String(s)) => {
                         program.emit_insn(Insn::Halt {
-                            constraint_info: None,
+                            error_info: None,
                             err_code,
                             description: sanitize_string(s).into(),
                             on_error: crate::vdbe::insn::HaltAction::Raise(action),
@@ -3213,7 +3213,7 @@ fn translate_raise_expr(
                         let reg = program.alloc_register();
                         translate_expr(program, referenced_tables, e, reg, resolver)?;
                         program.emit_insn(Insn::Halt {
-                            constraint_info: None,
+                            error_info: None,
                             err_code,
                             description: CompactString::default(),
                             on_error: crate::vdbe::insn::HaltAction::Raise(action),

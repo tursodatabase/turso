@@ -274,6 +274,28 @@ expect error {}
 
 # The errors below come from a statement that runs.
 
+@setup odd_names
+test subquery-with-two-rows-in-update {
+    UPDATE "no such table" SET a = (SELECT "no such column" FROM "no such table");
+}
+@sqlstate 21000
+expect error {}
+
+@setup odd_names
+test upsert-writes-a-row-twice {
+    CREATE TABLE u(a int PRIMARY KEY, "no such column" int);
+    INSERT INTO u VALUES (1, 1), (1, 2) ON CONFLICT (a) DO UPDATE SET "no such column" = 3;
+}
+@sqlstate 21000
+expect error {}
+
+@setup odd_names
+test add-not-null-column-called-no-such-table-to-a-table-with-rows {
+    ALTER TABLE "no such table" ADD COLUMN "no such table" int NOT NULL;
+}
+@sqlstate 23502
+expect error {}
+
 test release-missing-savepoint-called-no-such-table {
     BEGIN;
     RELEASE SAVEPOINT "no such table";

@@ -1010,6 +1010,8 @@ impl DatabaseReplayGenerator {
             Ok(()) => Ok(()),
             Err(
                 error @ (turso_core::LimboError::SqlError(_)
+                | turso_core::LimboError::ColumnContainsNulls(_)
+                | turso_core::LimboError::CardinalityViolation(_)
                 | turso_core::LimboError::Constraint(_)
                 | turso_core::LimboError::InvalidBoolean(_)
                 | turso_core::LimboError::ConstraintViolation(_)),

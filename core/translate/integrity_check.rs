@@ -126,7 +126,7 @@ fn emit_integrity_result_row(program: &mut ProgramBuilder, registers: &Registers
         decrement_by: 1,
     });
     program.emit_insn(Insn::Halt {
-        constraint_info: None,
+        error_info: None,
         err_code: 0,
         on_error: crate::vdbe::insn::HaltAction::ABORT,
         description_reg: None,

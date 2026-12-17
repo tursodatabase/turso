@@ -1239,7 +1239,7 @@ fn emit_window_check_offset(
         (true, FrameBoundPosition::End) => "frame ending offset must be a non-negative integer",
     };
     program.emit_insn(Insn::Halt {
-        constraint_info: None,
+        error_info: None,
         err_code: crate::error::SQLITE_ERROR,
         description: msg.into(),
         on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -3995,7 +3995,7 @@ fn emit_first_value_nth_value_lookup(
             });
             program.preassign_label_to_next_insn(lbl_n_err);
             program.emit_insn(Insn::Halt {
-                constraint_info: None,
+                error_info: None,
                 err_code: crate::error::SQLITE_ERROR,
                 description: CompactString::const_new(
                     "second argument to nth_value must be a positive integer",
@@ -4069,7 +4069,7 @@ fn emit_first_value_nth_value_lookup(
         });
         program.preassign_label_to_next_insn(lbl_missing_row);
         program.emit_insn(Insn::Halt {
-            constraint_info: None,
+            error_info: None,
             err_code: crate::error::SQLITE_ERROR,
             description: CompactString::const_new(
                 "first_value/nth_value could not find a saved row within its frame",

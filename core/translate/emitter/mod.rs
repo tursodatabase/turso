@@ -47,7 +47,8 @@ use crate::vdbe::{
         CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, SelfTableContext,
     },
     insn::{
-        to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, InsertFlags, Insn,
+        to_u32, CmpInsFlags, ConstraintInfo, DeferredFkCounter, FkCounterKind, HaltErrorInfo,
+        InsertFlags, Insn,
     },
     BranchOffset, CursorID,
 };
@@ -2507,7 +2508,7 @@ fn emit_check_constraint_bytecode(
                     }
                 }
                 program.emit_insn(Insn::Halt {
-                    constraint_info: Some(Box::new(constraint_info)),
+                    error_info: HaltErrorInfo::constraint(constraint_info),
                     err_code: SQLITE_CONSTRAINT_CHECK,
                     description: constraint_name.into(),
                     on_error: crate::vdbe::insn::HaltAction::Error(

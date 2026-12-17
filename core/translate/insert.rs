@@ -65,8 +65,8 @@ use crate::{
             CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, ProgramBuilderOpts,
         },
         insn::{
-            to_u32, ConstraintInfo, FkCounterKind, IdxInsertFlags, InsertFlags, Insn,
-            RegisterOrLiteral,
+            to_u32, ConstraintInfo, FkCounterKind, HaltErrorInfo, IdxInsertFlags, InsertFlags,
+            Insn, RegisterOrLiteral,
         },
         BranchOffset,
     },
@@ -1821,7 +1821,7 @@ fn emit_rowid_generation(
         });
 
         program.emit_insn(Insn::Halt {
-            constraint_info: None,
+            error_info: None,
             err_code: crate::error::SQLITE_FULL,
             description: CompactString::const_new("database or disk is full"),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -2172,7 +2172,7 @@ fn emit_notnulls(
                 )?;
             }
             program.emit_insn(Insn::HaltIfNull {
-                constraint_info: Some(Box::new(constraint_info)),
+                error_info: HaltErrorInfo::constraint(constraint_info),
                 target_reg: check_reg,
                 err_code: SQLITE_CONSTRAINT_NOTNULL,
                 description: {
@@ -3598,7 +3598,7 @@ fn emit_pk_uniqueness_check(
             );
             emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
             program.emit_insn(Insn::Halt {
-                constraint_info: Some(Box::new(constraint_info)),
+                error_info: HaltErrorInfo::constraint(constraint_info),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
                 description: raw_desc,
                 on_error: crate::vdbe::insn::HaltAction::Error(
@@ -3658,12 +3658,12 @@ fn emit_pk_uniqueness_check(
         let raw_desc =
             compact_str::format_compact!("{}.{}", ctx.table.name.as_str(), rowid_column_name);
         program.emit_insn(Insn::Halt {
-            constraint_info: Some(Box::new(ConstraintInfo::primary_key(
+            error_info: HaltErrorInfo::constraint(ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
                 [rowid_column_name],
                 [insertion.key_register()],
-            ))),
+            )),
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: raw_desc,
             on_error: crate::vdbe::insn::HaltAction::Error(
@@ -3826,7 +3826,7 @@ fn emit_unique_index_check(
         emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
         let err_code = constraint_info.kind.sqlite_extended_result_code();
         program.emit_insn(Insn::Halt {
-            constraint_info: Some(Box::new(constraint_info)),
+            error_info: HaltErrorInfo::constraint(constraint_info),
             err_code,
             description: raw_desc,
             on_error: crate::vdbe::insn::HaltAction::Error(

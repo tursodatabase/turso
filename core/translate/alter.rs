@@ -52,7 +52,10 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, AddConstraintData, Cookie, Insn, RegisterOrLiteral},
+        insn::{
+            to_u32, AddColumnData, AddConstraintData, Cookie, HaltErrorInfo, Insn,
+            RegisterOrLiteral,
+        },
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -297,11 +300,12 @@ fn emit_halt_if_table_has_rows(
     program: &mut ProgramBuilder,
     original_btree: &Arc<BTreeTable>,
     database_id: usize,
+    error_info: Option<Box<HaltErrorInfo>>,
     message: &str,
 ) -> Result<()> {
     emit_if_table_has_rows(program, original_btree, database_id, |program| {
         program.emit_insn(Insn::Halt {
-            constraint_info: None,
+            error_info,
             err_code: 1,
             description: message.into(),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -441,7 +445,7 @@ fn emit_column_constraints_validation(
                         value_type,
                     });
                     program.emit_insn(Insn::Halt {
-                        constraint_info: None,
+                        error_info: None,
                         err_code: 1,
                         description: CompactString::const_new("type mismatch on DEFAULT"),
                         on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -491,7 +495,7 @@ fn emit_column_constraints_validation(
                     target_pc: notnull_passed,
                 });
                 program.emit_insn(Insn::Halt {
-                    constraint_info: None,
+                    error_info: Some(Box::new(HaltErrorInfo::ColumnContainsNulls)),
                     err_code: 1,
                     description: CompactString::const_new("NOT NULL constraint failed"),
                     on_error: crate::vdbe::insn::HaltAction::ABORT,
@@ -1142,6 +1146,7 @@ pub(super) fn translate_alter_table(
                     program,
                     &original_btree,
                     database_id,
+                    None,
                     "cannot add a STORED column",
                 )?;
             }
@@ -1178,20 +1183,24 @@ pub(super) fn translate_alter_table(
                     && !computes_default_for_existing_rows
                     && effective_default.is_none_or(crate::util::expr_contains_null);
 
-                let (needs_empty_table_check, error_message) = if needs_notnull_check {
-                    (true, "Cannot add a NOT NULL column with default value NULL")
+                let rejection = if needs_notnull_check {
+                    Some((
+                        Some(Box::new(HaltErrorInfo::ColumnContainsNulls)),
+                        "Cannot add a NOT NULL column with default value NULL",
+                    ))
                 } else if has_non_constant_default && !computes_default_for_existing_rows {
-                    (true, "Cannot add a column with non-constant default")
+                    Some((None, "Cannot add a column with non-constant default"))
                 } else {
-                    (false, "")
+                    None
                 };
 
-                if needs_empty_table_check {
+                if let Some((error_info, message)) = rejection {
                     emit_halt_if_table_has_rows(
                         program,
                         &original_btree,
                         database_id,
-                        error_message,
+                        error_info,
+                        message,
                     )?;
                 }
 
@@ -1200,6 +1209,7 @@ pub(super) fn translate_alter_table(
                         program,
                         &original_btree,
                         database_id,
+                        None,
                         "type mismatch on DEFAULT",
                     )?;
                 }

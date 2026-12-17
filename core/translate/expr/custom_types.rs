@@ -714,7 +714,7 @@ pub(super) fn emit_domain_cast_constraints(
 
     if resolved.not_null() {
         program.emit_insn(Insn::HaltIfNull {
-            constraint_info: None,
+            error_info: None,
             target_reg: reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: compact_str::format_compact!(
@@ -768,7 +768,7 @@ pub(super) fn emit_domain_cast_constraints(
             });
 
             program.emit_insn(Insn::Halt {
-                constraint_info: None,
+                error_info: None,
                 err_code: SQLITE_CONSTRAINT_CHECK,
                 description: compact_str::format_compact!(
                     "value for domain {} violates check constraint \"{}\"",

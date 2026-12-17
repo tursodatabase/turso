@@ -27,7 +27,7 @@ use crate::translate::ProgramBuilder;
 use crate::util::{renamed_automatic_index_name, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX};
 use crate::vdbe::builder::CursorType;
 use crate::vdbe::insn::{
-    to_u32, CmpInsFlags, ConstraintInfo, Cookie, IdxInsertFlags, InsertFlags, Insn,
+    to_u32, CmpInsFlags, ConstraintInfo, Cookie, HaltErrorInfo, IdxInsertFlags, InsertFlags, Insn,
     RegisterOrLiteral, TypeText,
 };
 use crate::{turso_assert, CaptureDataChangesExt, Result, MAIN_DB_ID};
@@ -1126,7 +1126,7 @@ fn emit_create_type_row(
         program.emit_insn(Insn::Halt {
             err_code: constraint_info.kind.sqlite_extended_result_code(),
             description: format_unique_violation_desc(&types_table, index),
-            constraint_info: Some(Box::new(constraint_info)),
+            error_info: HaltErrorInfo::constraint(constraint_info),
             on_error: crate::vdbe::insn::HaltAction::ABORT,
             description_reg: None,
         });

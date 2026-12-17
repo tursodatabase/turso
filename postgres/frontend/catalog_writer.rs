@@ -310,7 +310,7 @@ impl CatalogWriter {
         program.emit_insn(Insn::Goto { target_pc: found });
         program.preassign_label_to_next_insn(not_found);
         program.emit_insn(Insn::Halt {
-            constraint_info: None,
+            error_info: None,
             err_code: SQLITE_ERROR,
             description: missing.into(),
             on_error: HaltAction::ABORT,
@@ -414,7 +414,7 @@ impl CatalogWriter {
             collation: CollationSeq::for_internal_values(),
         });
         program.emit_insn(Insn::Halt {
-            constraint_info: None,
+            error_info: None,
             err_code: SQLITE_ERROR,
             description: format!(
                 "cannot insert a row of a built-in object into {}",
@@ -484,7 +484,7 @@ impl CatalogWriter {
                 num_regs: index.columns.len(),
             });
             program.emit_insn(Insn::Halt {
-                constraint_info: None,
+                error_info: None,
                 err_code: SQLITE_CONSTRAINT_UNIQUE,
                 description: format!(
                     "duplicate key value violates unique constraint \"{}\"",

@@ -6,6 +6,40 @@ use turso_core::{Connection, LimboError, Result, Statement, StepResult, Value};
 
 use crate::common::{assert_checkpoint_preserves_content, ExecRows, TempDatabase};
 
+#[turso_macros::test]
+fn test_missing_savepoint_and_null_in_not_null_column_keep_the_transaction(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, NULL)").unwrap();
+
+    for (id, sql, message) in [
+        (2, "RELEASE nosuch", "no such savepoint: nosuch"),
+        (3, "ROLLBACK TO nosuch", "no such savepoint: nosuch"),
+        (
+            4,
+            "ALTER TABLE t ALTER COLUMN v TO v INTEGER NOT NULL",
+            "NOT NULL constraint failed",
+        ),
+        (
+            5,
+            "ALTER TABLE t ADD COLUMN w INTEGER NOT NULL",
+            "Cannot add a NOT NULL column with default value NULL",
+        ),
+    ] {
+        conn.execute("BEGIN").unwrap();
+        conn.execute(format!("INSERT INTO t VALUES ({id}, 0)"))
+            .unwrap();
+        let error = conn.execute(sql).unwrap_err();
+        assert_eq!(error.to_string(), message);
+        assert!(!error.is_constraint_failure(), "{sql}: {error:?}");
+        assert!(!conn.get_auto_commit(), "{sql}");
+        conn.execute("COMMIT").unwrap();
+        let ids: Vec<(i64,)> = conn.exec_rows("SELECT max(id) FROM t");
+        assert_eq!(ids, [(id,)], "{sql}");
+    }
+}
+
 // Test a scenario where there are two concurrent deferred transactions:
 //
 // 1. Both transactions T1 and T2 start at the same time.

@@ -312,6 +312,16 @@ pub enum LimboError {
     QueryOnly(&'static str),
     #[error("malformed JSON")]
     MalformedJson,
+    /// A query that must give at most one row for a place gave more.
+    /// `Insn::Halt` raises it when the statement runs. Like `SqlError`, it
+    /// is not a constraint violation.
+    #[error("{0}")]
+    CardinalityViolation(String),
+    /// ALTER TABLE adds a NOT NULL column or makes a column NOT NULL, but a
+    /// row of the table would have a NULL in it. SQLite reports SQLITE_ERROR
+    /// for it, so it is not a constraint violation, as with `SqlError`.
+    #[error("{0}")]
+    ColumnContainsNulls(String),
     /// A statement uses something the engine does not support, such as a
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]

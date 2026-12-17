@@ -86,7 +86,7 @@ pub(crate) fn emit_array_leaf_loop(
         target_pc: is_array_label,
     });
     program.emit_insn(Insn::Halt {
-        constraint_info: None,
+        error_info: None,
         err_code: SQLITE_ERROR,
         description: CompactString::const_new("expected an array, but the value is not an array"),
         on_error: crate::vdbe::insn::HaltAction::ABORT,

@@ -30,7 +30,9 @@ use crate::{
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, Insn, Subprogram},
+        insn::{
+            CmpInsFlags, ConstraintInfo, FkCount, FkCounterKind, HaltErrorInfo, Insn, Subprogram,
+        },
         BranchOffset, PreparedProgram,
     },
     Connection, LimboError, Result,
@@ -547,7 +549,7 @@ pub(super) fn emit_fk_restrict_halt(
     constraint_info: Option<Box<ConstraintInfo>>,
 ) -> Result<()> {
     program.emit_insn(Insn::Halt {
-        constraint_info,
+        error_info: constraint_info.and_then(|info| HaltErrorInfo::constraint(*info)),
         err_code: SQLITE_CONSTRAINT_FOREIGNKEY,
         description: CompactString::const_new("FOREIGN KEY constraint failed"),
         on_error: crate::vdbe::insn::HaltAction::ABORT,

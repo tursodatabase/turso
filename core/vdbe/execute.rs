@@ -53,7 +53,8 @@ use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
 use crate::vdbe::insn::{
-    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram, TypeText,
+    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, HaltErrorInfo, InsertFlags,
+    Subprogram, TypeText,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
@@ -3951,7 +3952,7 @@ pub(crate) fn halt(
     err_code: usize,
     description: &str,
     on_error: HaltAction,
-    constraint_info: Option<&ConstraintInfo>,
+    error_info: Option<&HaltErrorInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
     let mv_store = state.mv_store(connection).cloned();
@@ -3987,15 +3988,35 @@ pub(crate) fn halt(
         | SQLITE_CONSTRAINT_TRIGGER => Some(build_constraint_violation_error(
             program,
             state,
-            constraint_info,
+            match error_info {
+                Some(HaltErrorInfo::Constraint(info)) => Some(info),
+                _ => None,
+            },
             err_code,
             description,
         )),
         SQLITE_FULL => Some(LimboError::DatabaseFull),
         // SQLITE_ERROR is a generic error (e.g. ALTER TABLE validation), not a constraint.
-        // SqlError displays bare like sqlite3_errmsg and abort() doesn't apply
-        // ON CONFLICT resolution to it.
-        SQLITE_ERROR => Some(LimboError::SqlError(description.to_string())),
+        // SqlError and the kinds display bare like sqlite3_errmsg and abort() doesn't
+        // apply ON CONFLICT resolution to them.
+        SQLITE_ERROR => {
+            let message = description.to_string();
+            Some(match error_info {
+                None => LimboError::SqlError(message),
+                Some(HaltErrorInfo::CardinalityViolation) => {
+                    LimboError::CardinalityViolation(message)
+                }
+                Some(HaltErrorInfo::ColumnContainsNulls) => {
+                    LimboError::ColumnContainsNulls(message)
+                }
+                Some(HaltErrorInfo::InvalidParameterValue) => {
+                    LimboError::InvalidParameterValue(message)
+                }
+                Some(HaltErrorInfo::Constraint(_)) => {
+                    unreachable!("a constraint error has a SQLITE_CONSTRAINT code")
+                }
+            })
+        }
         _ => Some(LimboError::Constraint(format!(
             "undocumented halt error code {description}"
         ))),
@@ -4489,7 +4510,7 @@ pub(super) fn op_halt(
 ) -> InsnResult {
     load_insn!(
         Halt {
-            constraint_info,
+            error_info,
             err_code,
             description,
             on_error,
@@ -4513,7 +4534,7 @@ pub(super) fn op_halt(
         *err_code,
         &desc,
         *on_error,
-        constraint_info.as_deref(),
+        error_info.as_deref(),
     )
 }
 
@@ -4526,7 +4547,7 @@ pub(super) fn op_halt_if_null(
 ) -> InsnResult {
     load_insn!(
         HaltIfNull {
-            constraint_info,
+            error_info,
             target_reg,
             err_code,
             description,
@@ -4543,7 +4564,7 @@ pub(super) fn op_halt_if_null(
             *err_code,
             description,
             HaltAction::Error(*on_error),
-            constraint_info.as_deref(),
+            error_info.as_deref(),
         )
     } else {
         state.pc += 1;

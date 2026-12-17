@@ -464,8 +464,11 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::UndefinedCast(_) => ERRCODE_CANNOT_COERCE,
         LimboError::NotImmutable(_) => ERRCODE_INVALID_OBJECT_DEFINITION,
         LimboError::WrongObjectState(_) => ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        LimboError::SqlError(msg) => sql_error_sqlstate(msg),
-        LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+        LimboError::CardinalityViolation(_) => ERRCODE_CARDINALITY_VIOLATION,
+        LimboError::ColumnContainsNulls(_) => ERRCODE_NOT_NULL_VIOLATION,
+        LimboError::SqlError(_) | LimboError::PlanningError(_) => {
+            ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
+        }
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
         LimboError::InvalidTextRepresentation(_)
         | LimboError::InvalidBoolean(_)
@@ -530,19 +533,6 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::WrongObjectKind(_)
         | LimboError::InvalidFunctionType { .. } => ERRCODE_WRONG_OBJECT_TYPE,
         _ => ERRCODE_INTERNAL_ERROR,
-    }
-}
-
-/// The SQLSTATE of an error that a statement of the engine raised when it ran.
-fn sql_error_sqlstate(msg: &str) -> &'static str {
-    if msg.contains("ON CONFLICT DO UPDATE command cannot affect row a second time")
-        || msg.contains("more than one row returned by a subquery used as an expression")
-    {
-        ERRCODE_CARDINALITY_VIOLATION
-    } else if msg == "NOT NULL constraint failed" {
-        ERRCODE_NOT_NULL_VIOLATION
-    } else {
-        ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION
     }
 }
 
