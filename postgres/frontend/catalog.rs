@@ -313,6 +313,14 @@ impl Dialect for PostgresDialect {
         Ok(encode_pg_schema_sql(&sql))
     }
 
+    fn table_statement_with_call_schemas(
+        &self,
+        _statement: &str,
+        _calls: &[turso_core::dialect::CallSchema],
+    ) -> Result<String> {
+        unreachable!("the typer of this dialect gives no schema for a function")
+    }
+
     fn format_rewritten_table_sql(&self, stmt: &turso_core::ast::Stmt) -> Result<String> {
         let turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } = stmt else {
             return Err(LimboError::InternalError(
@@ -908,6 +916,13 @@ impl Dialect for PostgresDialect {
 
     fn typing(&self) -> &dyn DialectTyping {
         &self.typing
+    }
+
+    fn typer<'a>(
+        &'a self,
+        _schema: Option<&'a Schema>,
+    ) -> Option<&'a dyn turso_core::dialect::DialectTyper> {
+        None
     }
 }
 

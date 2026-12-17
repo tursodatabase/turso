@@ -21,6 +21,8 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 mod checks;
+pub mod code;
+pub mod typer;
 mod typing;
 
 pub use crate::functions::builtin::{
@@ -38,6 +40,17 @@ pub use catalog::{
     RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
+pub use code::{
+    AggregateCode, AggregateRequest, AggregateState, ArrayCode, CallContext, CallSite,
+    ComparisonCode, DialectAggregate, DialectAggregateState, DialectArray, DialectCall,
+    DialectOrdering, IoCoercion, NodeCode, ScalarCode, ScalarRequest, SetCode, SetRows,
+};
+pub use typer::{
+    AssignKind, AssignTarget, BinaryExprSide, CallKind, CallShape, CallTarget, ChosenCall,
+    DeclaredType, DialectTyper, DomainCheck, DomainConstraints, ExprPlace, FunctionProperties,
+    FunctionVolatility, HashKeys, KeyNeed, KeyOrder, KeySearch, OperatorFamily, ResultListUse,
+    SequenceCode, SqlBody, StatementTyper, Strategy, UnifyPlace,
+};
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
@@ -289,6 +302,27 @@ pub trait Dialect: Send + Sync + 'static {
         body: &CreateTableBody,
     ) -> Result<String>;
 
+    /// The text of `statement`, a `CREATE TABLE`, `ALTER TABLE`, `CREATE
+    /// INDEX` or `CREATE POLICY` statement in the syntax of the dialect,
+    /// with the schema of each call of `calls` before the name of the call,
+    /// in the expressions of the statement that the schema stores: a
+    /// DEFAULT, a CHECK constraint, a key and the predicate of an index, and
+    /// a condition of a policy. A call of `statement` that is not in `calls`
+    /// stays as it is. The stored text of a table is made from the result
+    /// ([`Dialect::format_table_sql`]), and it is read with the search path
+    /// of no session. The stored conditions of a policy are the conditions
+    /// of the result, and each statement that applies the policy reads them
+    /// with its own search path.
+    ///
+    /// The engine calls this only with calls for which the typer of the
+    /// dialect gave a schema ([`DialectTyper::written_name_schema`]), so a
+    /// dialect whose typer gives none does not come here.
+    fn table_statement_with_call_schemas(
+        &self,
+        statement: &str,
+        calls: &[CallSchema],
+    ) -> Result<String>;
+
     /// Produce stored SQL after the engine rewrites a `CREATE TABLE` AST.
     ///
     /// Schema rewrites cannot reuse the original frontend text because it no
@@ -534,6 +568,19 @@ pub trait Dialect: Send + Sync + 'static {
     /// How the dialect types expressions. A dialect that implements
     /// [DialectTyping] itself returns `self`.
     fn typing(&self) -> &dyn DialectTyping;
+
+    /// The dialect's type system for `schema`, the schema of the main
+    /// database that a statement is compiled against. A dialect can store
+    /// types and functions of its users in the schema, and its typer must
+    /// see them. `schema` is None for a definition that is read without a
+    /// schema: the stored SQL of a table that [Dialect::parse_table_sql]
+    /// reads, and the columns of a virtual table that a module declares.
+    /// A dialect that implements [DialectTyper] itself returns `Some(self)`.
+    ///
+    /// None for a dialect with no type system of this kind, such as SQLite.
+    /// Its statements have no typed nodes and its columns have no types of
+    /// a dialect, so the rules of the engine run for them.
+    fn typer<'a>(&'a self, schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper>;
 
     /// The id of the role named `name`, case-sensitively, when the dialect
     /// stores roles. A dialect without roles has none, so a connection can
@@ -1433,6 +1480,18 @@ pub enum ForeignKeyColumnCountCheck {
     /// referenced table, its columns and its unique key are looked up, as in
     /// PostgreSQL.
     AfterTargetLookup,
+}
+
+/// A call that a statement writes without a schema, and the schema of the
+/// function that the typer chose for it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CallSchema {
+    /// The name of the function as the statement writes it.
+    pub name: String,
+    /// The number of arguments that the statement writes.
+    pub args: usize,
+    /// The name of the schema of the function.
+    pub schema: String,
 }
 
 /// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that

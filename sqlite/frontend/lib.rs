@@ -12,9 +12,10 @@ use turso_core::ast::{self, CreateTableBody, Privilege, QualifiedName, Stmt};
 use turso_core::dialect::{
     call_builtin_scalar, format_table_sql, parse_table_sql_ast, reject_postgres_table_sql,
     resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
-    CastDecision, CastSource, Catalog, ClauseKind, Dependent, DropColumnInTableForeignKey,
-    ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, FunctionChoice, OperandType,
-    OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
+    CastDecision, CastSource, Catalog, ClauseKind, Dependent, DialectTyper,
+    DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder,
+    FunctionChoice, OperandType, OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog,
+    TypeRef, Visibility,
 };
 use turso_core::schema::{
     BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
@@ -134,6 +135,10 @@ impl Dialect for SqliteDialect {
         self
     }
 
+    fn typer<'a>(&'a self, _schema: Option<&'a Schema>) -> Option<&'a dyn DialectTyper> {
+        None
+    }
+
     fn format_error(&self, error: LimboError) -> LimboError {
         error.into_sqlite_error()
     }
@@ -160,6 +165,14 @@ impl Dialect for SqliteDialect {
         body: &CreateTableBody,
     ) -> Result<String> {
         format_table_sql(tbl_name, body)
+    }
+
+    fn table_statement_with_call_schemas(
+        &self,
+        _statement: &str,
+        _calls: &[turso_core::dialect::CallSchema],
+    ) -> Result<String> {
+        unreachable!("the typer of this dialect gives no schema for a function")
     }
 
     fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String> {
