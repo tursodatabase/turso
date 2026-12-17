@@ -360,7 +360,7 @@ fn analyze_top_level<'a>(
     let mut parameters = crate::parameters::Parameters::new();
     walk_stmt_expressions(&stmt, &mut |expr| {
         if let ast::Expr::Parameter(parameter) = expr {
-            parameters.register_parameter(parameter);
+            parameters.register_parameter(parameter)?;
         }
         Ok(WalkControl::Continue)
     })?;

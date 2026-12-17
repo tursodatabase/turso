@@ -3352,7 +3352,7 @@ fn translate_parameter_expr(
         | ast::ParameterKind::Numbered
         | ast::ParameterKind::Declared(_)
         | ast::ParameterKind::Named(_) => {
-            let index = program.parameters.register_parameter(parameter);
+            let index = program.parameters.register_parameter(parameter)?;
             program.emit_insn(Insn::Variable {
                 index,
                 dest: target_register,
