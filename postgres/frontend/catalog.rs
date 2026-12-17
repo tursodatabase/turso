@@ -3029,19 +3029,23 @@ impl SnapshotRows for PgAttributeTable {
         };
 
         let roles = schema_roles(&schema);
+        let classes = crate::classes::class_catalog(&schema);
+        // attacl of the column `column` of a relation whose columns have
+        // the lists `acls`.
+        let column_acl = |acls: Option<&crate::acl::ColumnAcls>, column: &str| {
+            acls.and_then(|acls| acls.get(column))
+                .map_or(Value::Null, |acl| {
+                    Value::build_text(acl.display_text(&|oid| {
+                        role_name_by_oid(roles, oid).unwrap_or_else(|| oid.to_string())
+                    }))
+                })
+        };
         for (namespace, name, table, table_oid) in user_tables_with_oids(&schema) {
-            let column_acls = crate::classes::class_catalog(&schema)
+            let column_acls = classes
                 .and_then(|catalog| catalog.get_by_name(namespace, &name))
                 .map(|class| &class.attacls);
             for (position, column) in table.columns().iter().enumerate() {
-                let acl = column_acls.and_then(|acls| acls.get(&column.name)).map_or(
-                    Value::Null,
-                    |acl| {
-                        Value::build_text(acl.display_text(&|oid| {
-                            role_name_by_oid(roles, oid).unwrap_or_else(|| oid.to_string())
-                        }))
-                    },
-                );
+                let acl = column_acl(column_acls, &column.name);
                 let extras = AttributeExtras {
                     has_default: (column.default.is_some() && column.identity.is_none())
                         || column.is_stored_generated(),
@@ -3122,13 +3126,15 @@ impl SnapshotRows for PgAttributeTable {
             }
         }
         for &(oid, name, _, _) in BUILTIN_CATALOGS.iter() {
+            let column_acls = classes
+                .and_then(|catalog| catalog.get_by_oid(oid))
+                .map(|class| &class.attacls);
             for (position, column) in builtin_catalog_columns(&schema, name).iter().enumerate() {
-                rows.push(attribute_row(
-                    oid,
-                    position,
-                    column.into(),
-                    &AttributeExtras::NONE,
-                ));
+                let extras = AttributeExtras {
+                    acl: column_acl(column_acls, &column.name),
+                    ..AttributeExtras::NONE
+                };
+                rows.push(attribute_row(oid, position, column.into(), &extras));
             }
         }
         rows

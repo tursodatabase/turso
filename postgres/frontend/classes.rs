@@ -242,6 +242,7 @@ impl ClassCatalog {
         }
         // The file stores only user relations. Built-in identities belong to the binary.
         for &(oid, name, kind, _) in crate::catalog::BUILTIN_CATALOGS.iter() {
+            let builtin = u32::try_from(oid).expect("the oid of a built-in relation is an oid");
             catalog.add(RelationClass {
                 oid,
                 relname: name.to_string(),
@@ -251,8 +252,11 @@ impl ClassCatalog {
                 relownedby: None,
                 engine_name: Some(name.to_string()),
                 relindrelid: 0,
-                relacl: None,
-                attacls: ColumnAcls::default(),
+                // The privileges that initdb gives the relation and its
+                // columns. pg_init_privs has the same lists, and pg_dump
+                // writes a GRANT or a REVOKE for each difference.
+                relacl: Acl::of_builtin_relation(builtin),
+                attacls: ColumnAcls::of_builtin_relation(builtin),
                 relrowsecurity: false,
                 relpolicies: TablePolicies::default(),
             });

@@ -329,6 +329,42 @@ expect {
     2200|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
 }
 
+# initdb gives each catalog its privileges, and pg_init_privs keeps a copy.
+# pg_dump compares the two, and writes a GRANT or a REVOKE for a difference.
+test pg-class-relacl-of-a-catalog-is-the-list-that-initdb-granted {
+    SELECT relname, relacl FROM pg_class
+    WHERE relname IN ('pg_class', 'pg_subscription', 'pg_init_privs') ORDER BY 1;
+    SELECT count(*) FROM pg_class c
+    JOIN pg_init_privs p
+      ON p.objoid = c.oid AND p.classoid = 'pg_class'::regclass AND p.objsubid = 0
+    WHERE c.relacl::text IS DISTINCT FROM p.initprivs::text;
+}
+expect {
+    pg_class|{postgres=arwdDxtm/postgres,=r/postgres}
+    pg_init_privs|{postgres=arwdDxtm/postgres,=r/postgres}
+    pg_subscription|{postgres=arwdDxtm/postgres}
+    0
+}
+
+# PUBLIC may read each column of pg_subscription but subconninfo.
+test pg-attribute-attacl-of-a-catalog-column-is-the-list-that-initdb-granted {
+    SELECT attname, attacl FROM pg_attribute
+    WHERE attrelid = 'pg_subscription'::regclass AND attnum > 0
+      AND (attacl IS NULL OR attnum <= 2) ORDER BY attnum;
+    SELECT count(*), count(DISTINCT attrelid) FROM pg_attribute WHERE attacl IS NOT NULL;
+    SELECT count(*) FROM pg_attribute a
+    LEFT JOIN pg_init_privs p
+      ON p.objoid = a.attrelid AND p.classoid = 'pg_class'::regclass AND p.objsubid = a.attnum
+    WHERE a.attnum > 0 AND a.attacl::text IS DISTINCT FROM p.initprivs::text;
+}
+expect {
+    oid|{=r/postgres}
+    subdbid|{=r/postgres}
+    subconninfo|
+    17|1
+    0
+}
+
 test pg-function-support-catalogs-are-empty {
     SET search_path TO '';
     SELECT * FROM pg_transform;

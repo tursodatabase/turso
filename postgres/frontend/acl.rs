@@ -10,6 +10,7 @@ use std::fmt;
 use turso_core::ast;
 use turso_core::schema::RelationKind;
 use turso_core::{parse_text_array_of_texts, text_array_literal, Value};
+use turso_pg_catalog::{Oid, PgClass, PG_ATTRIBUTE, PG_AUTHID};
 
 /// The oid that stands for `PUBLIC`, every role, which the text form writes
 /// as an empty name. PostgreSQL's `ACL_ID_PUBLIC`.
@@ -258,6 +259,33 @@ impl Acl {
         }
     }
 
+    /// The list `items` of a built-in row of pg_class or pg_attribute. The
+    /// items name the roles of the built-in rows of pg_authid.
+    fn of_builtin_row(items: &[&str]) -> Self {
+        let role_oid = |name: &str| {
+            PG_AUTHID
+                .iter()
+                .find(|role| role.rolname == name)
+                .map(|role| i64::from(role.oid))
+        };
+        let items = items.iter().map(|item| {
+            AclItem::parse(item, &role_oid)
+                .unwrap_or_else(|| panic!("the built-in list item {item} is an aclitem"))
+        });
+        Self {
+            items: items.collect(),
+        }
+    }
+
+    /// `relacl` of the built-in relation `relation`: the list that initdb
+    /// gives it. None for a relation with no list.
+    pub(crate) fn of_builtin_relation(relation: Oid) -> Option<Self> {
+        PgClass::by_oid(relation)
+            .expect("a built-in relation has a built-in row of pg_class")
+            .relacl
+            .map(Self::of_builtin_row)
+    }
+
     /// Reads the stored form, which [`Acl::stored_text`] writes.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         Self::parse_items(text, &|item| AclItem::parse(item, &|oid| oid.parse().ok()))
@@ -419,6 +447,20 @@ pub(crate) struct ColumnAcls {
 }
 
 impl ColumnAcls {
+    /// `attacl` of each column of the built-in relation `relation`: the
+    /// lists that initdb gives its columns.
+    pub(crate) fn of_builtin_relation(relation: Oid) -> Self {
+        let by_column = PG_ATTRIBUTE
+            .iter()
+            .filter(|column| column.attrelid == relation)
+            .filter_map(|column| {
+                let acl = Acl::of_builtin_row(column.attacl?);
+                Some((column.attname.to_string(), acl))
+            })
+            .collect();
+        Self { by_column }
+    }
+
     /// Reads the stored form, which [`ColumnAcls::stored_text`] writes.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let elements = parse_text_array_of_texts(text)?;

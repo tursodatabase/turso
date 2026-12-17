@@ -117,6 +117,9 @@ Catalog indexes are not implemented, so built-in catalogs report
 privileges that `initdb` granted on its relations, functions and schemas. The
 rows come from the running binary, as the built-in rows of `pg_description` do.
 No statement writes the catalog.
+`pg_class.relacl` of a catalog and `pg_attribute.attacl` of a catalog column
+show the same privileges, as in PostgreSQL, so pg_dump finds no difference to
+write. A read of a catalog does not check them.
 `pg_index` is a stored table with one row for each index. It also shows the
 rows of the indexes of PostgreSQL's system catalogs, which come from the
 running binary. `indkey`, `indoption`, `indclass` and `indcollation` hold the columns of the
