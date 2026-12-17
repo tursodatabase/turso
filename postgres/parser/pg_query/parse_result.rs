@@ -5,7 +5,7 @@ use std::string::String;
 
 use itertools::join;
 
-use crate::*;
+use super::*;
 
 macro_rules! cast {
     ($target: expr, $pat: path) => {{
@@ -20,7 +20,7 @@ macro_rules! cast {
 
 impl protobuf::ParseResult {
     pub fn deparse(&self, options: DeparseOptions) -> Result<String> {
-        crate::deparse(self, options)
+        super::deparse(self, options)
     }
 
     // Note: this doesn't iterate over every possible node type, since we only care about a subset of nodes.
@@ -250,7 +250,7 @@ impl ParseResult {
 
     /// Converts the parsed query back into a SQL string
     pub fn deparse(&self, options: DeparseOptions) -> Result<String> {
-        crate::deparse(&self.protobuf, options)
+        super::deparse(&self.protobuf, options)
     }
 
     /// Intelligently truncates queries to a max length.
@@ -258,12 +258,13 @@ impl ParseResult {
     /// # Example
     ///
     /// ```rust
+    /// # use turso_pg_parser::pg_query;
     /// let query = "INSERT INTO \"x\" (a, b, c, d, e, f) VALUES ($1)";
     /// let result = pg_query::parse(query, 0).unwrap();
     /// assert_eq!(result.truncate(32).unwrap(), "INSERT INTO x (...) VALUES (...)")
     /// ```
     pub fn truncate(&self, max_length: usize) -> Result<String> {
-        crate::truncate(&self.protobuf, max_length)
+        super::truncate(&self.protobuf, max_length)
     }
 
     /// Returns all statement types in the query

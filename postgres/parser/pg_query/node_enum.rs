@@ -1,4 +1,4 @@
-use crate::*;
+use super::*;
 
 pub use protobuf::node::Node as NodeEnum;
 use std::collections::VecDeque;
@@ -14,9 +14,9 @@ pub enum Context {
 
 impl NodeEnum {
     pub fn deparse(&self, options: DeparseOptions) -> Result<String> {
-        crate::deparse(
+        super::deparse(
             &protobuf::ParseResult {
-                version: crate::bindings::PG_VERSION_NUM as i32,
+                version: super::bindings::PG_VERSION_NUM as i32,
                 stmts: vec![protobuf::RawStmt { stmt: Some(Box::new(Node { node: Some(self.clone()) })), stmt_location: 0, stmt_len: 0 }],
             },
             options,

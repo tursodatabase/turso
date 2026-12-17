@@ -6,6 +6,7 @@
 //! statement of its own, such as pg_dump, is the reason for this: a driver
 //! uses the extended query protocol instead.
 
+use crate::pg_query;
 use pg_query::protobuf::a_const::Val;
 use pg_query::protobuf::{AConst, Node};
 use pg_query::{NodeEnum, NodeRef};

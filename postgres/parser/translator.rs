@@ -10,6 +10,7 @@ use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
     schema_qualifier, strip_mangled_prefix, unqualified_name,
 };
+use crate::pg_query;
 use crate::policy_condition::written_condition;
 use crate::role_keyword::RoleKeyword;
 use crate::table_functions::table_function;
