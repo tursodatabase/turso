@@ -1267,8 +1267,7 @@ pub(super) fn emit_upsert(
                 });
                 let bt = table.require_btree()?;
                 let description = format_unique_violation_desc(&bt, idx_meta);
-                let regs: Vec<usize> = (0..k).map(|i| ins + i).collect();
-                let mut constraint_info = ConstraintInfo::unique_index(&bt, idx_meta, regs);
+                let mut constraint_info = ConstraintInfo::unique_index(&bt, idx_meta, ins..ins + k);
                 emit_constraint_values_output(program, resolver, &bt, &mut constraint_info, &[])?;
                 let err_code = constraint_info.kind.sqlite_extended_result_code();
                 program.emit_insn(Insn::Halt {

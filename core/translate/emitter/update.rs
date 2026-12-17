@@ -2955,11 +2955,11 @@ fn emit_rowid_conflict_halt(
                 .unwrap()
                 .primary_key_constraint_name
                 .clone(),
-            vec![rowid_alias_index.map_or_else(
+            [rowid_alias_index.map_or_else(
                 || "rowid".to_string(),
                 |idx| target_table.table.columns()[idx].name.clone(),
             )],
-            vec![target_reg],
+            [target_reg],
         ))),
         err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
         description: raw_desc,
@@ -2978,11 +2978,8 @@ fn emit_unique_conflict_halt(
     num_cols: usize,
     on_conflict: ResolveType,
 ) -> crate::Result<()> {
-    let mut constraint_info = ConstraintInfo::unique_index(
-        btree_table,
-        index,
-        (idx_start_reg..idx_start_reg + num_cols).collect(),
-    );
+    let mut constraint_info =
+        ConstraintInfo::unique_index(btree_table, index, idx_start_reg..idx_start_reg + num_cols);
     emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
     let err_code = constraint_info.kind.sqlite_extended_result_code();
     program.emit_insn(Insn::Halt {

@@ -2178,7 +2178,7 @@ fn emit_notnulls(
                 target_pc: ctx.loop_labels.row_done,
             });
         } else {
-            let all_regs: Vec<usize> = insertion
+            let all_regs: smallvec::SmallVec<[usize; 2]> = insertion
                 .row_registers()
                 .filter(|(column, _)| !column.is_virtual_generated())
                 .map(|(_, reg)| reg)
@@ -2189,7 +2189,7 @@ fn emit_notnulls(
                 constraint_name: None,
                 index_name: None,
                 table_name: ctx.table.name.as_str().to_string(),
-                column_names: vec![col_name],
+                column_names: smallvec::smallvec![col_name],
                 row_values: !all_regs.is_empty(),
                 violation_regs: all_regs,
                 foreign_key: None,
@@ -3642,14 +3642,8 @@ fn emit_pk_uniqueness_check(
             let mut constraint_info = ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
-                ctx.table
-                    .primary_key_columns
-                    .iter()
-                    .map(|(n, _)| n.clone())
-                    .collect(),
-                (0..ctx.table.primary_key_columns.len())
-                    .map(|i| pk_regs + i)
-                    .collect(),
+                ctx.table.primary_key_columns.iter().map(|(n, _)| n.clone()),
+                pk_regs..pk_regs + ctx.table.primary_key_columns.len(),
             );
             emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
             program.emit_insn(Insn::Halt {
@@ -3713,8 +3707,8 @@ fn emit_pk_uniqueness_check(
             constraint_info: Some(Box::new(ConstraintInfo::primary_key(
                 ctx.table.name.as_str(),
                 ctx.table.primary_key_constraint_name.clone(),
-                vec![rowid_column_name.to_string()],
-                vec![insertion.key_register()],
+                [rowid_column_name.to_string()],
+                [insertion.key_register()],
             ))),
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: raw_desc,
@@ -3871,11 +3865,8 @@ fn emit_unique_index_check(
     } else {
         // ABORT/FAIL/ROLLBACK: halt on conflict.
         let raw_desc = format_unique_violation_desc(ctx.table, index);
-        let mut constraint_info = ConstraintInfo::unique_index(
-            ctx.table,
-            index,
-            (0..num_cols).map(|i| idx_start_reg + i).collect(),
-        );
+        let mut constraint_info =
+            ConstraintInfo::unique_index(ctx.table, index, idx_start_reg..idx_start_reg + num_cols);
         emit_constraint_values_output(program, resolver, ctx.table, &mut constraint_info, &[])?;
         let err_code = constraint_info.kind.sqlite_extended_result_code();
         program.emit_insn(Insn::Halt {

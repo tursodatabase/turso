@@ -1677,19 +1677,18 @@ fn emit_kept_key_check(
 
 /// Builds the error info for a missing parent row, and emits the OUTPUT of the
 /// child key values it reports. Emit it on the violation path only.
-pub(crate) fn fk_constraint_info(
+pub(super) fn fk_constraint_info(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     child_table: &BTreeTable,
     fk: &ForeignKey,
     regs: Vec<usize>,
 ) -> Result<ConstraintInfo> {
-    let columns = fk.child_columns.to_vec();
     let name = fk.constraint_name.clone();
     let mut info = ConstraintInfo::fk(
         child_table.name.as_str(),
         name,
-        columns,
+        fk.child_columns.iter().cloned(),
         regs,
         fk.parent_table.as_str().to_string(),
     );
@@ -2457,8 +2456,8 @@ fn emit_fk_referenced_parent_violation(
         constraint_name: fk_ref.fk.constraint_name.clone(),
         index_name: None,
         table_name: fk_ref.parent_table.name.as_str().to_string(),
-        column_names: fk_ref.parent_cols.to_vec(),
-        violation_regs: parent_key_regs,
+        column_names: fk_ref.parent_cols.iter().cloned().collect(),
+        violation_regs: parent_key_regs.into(),
         row_values: false,
         foreign_key: Some(crate::ForeignKeyViolation::ReferencedParent {
             child_table: fk_ref.child_table.name.as_str().to_string(),

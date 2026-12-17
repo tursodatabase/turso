@@ -525,8 +525,12 @@ pub struct ConstraintInfo {
     pub constraint_name: Option<String>,
     pub index_name: Option<String>,
     pub table_name: String,
-    pub column_names: Vec<String>,
-    pub violation_regs: Vec<usize>,
+    /// The columns of the constraint. Most constraints have one column, so
+    /// the list keeps one name inline.
+    pub(crate) column_names: smallvec::SmallVec<[String; 1]>,
+    /// The registers of the values that the error reports. A key of one or
+    /// two columns, such as a rowid, fits inline.
+    pub(crate) violation_regs: smallvec::SmallVec<[usize; 2]>,
     /// Whether `violation_regs` hold the whole row, which PostgreSQL shows
     /// as "Failing row contains", and not the key of `column_names`. The
     /// names of the columns of the row are not kept: only the translation
@@ -536,25 +540,29 @@ pub struct ConstraintInfo {
 }
 
 impl ConstraintInfo {
-    pub fn primary_key(
+    pub(crate) fn primary_key(
         table: &str,
         name: Option<String>,
-        cols: Vec<String>,
-        regs: Vec<usize>,
+        cols: impl IntoIterator<Item = String>,
+        regs: impl IntoIterator<Item = usize>,
     ) -> Self {
         Self {
             kind: crate::ConstraintKind::PrimaryKey,
             constraint_name: name,
             index_name: None,
             table_name: table.to_string(),
-            column_names: cols,
-            violation_regs: regs,
+            column_names: cols.into_iter().collect(),
+            violation_regs: regs.into_iter().collect(),
             row_values: false,
             foreign_key: None,
         }
     }
 
-    pub fn unique_index(table: &BTreeTable, index: &Index, regs: Vec<usize>) -> Self {
+    pub(crate) fn unique_index(
+        table: &BTreeTable,
+        index: &Index,
+        regs: impl IntoIterator<Item = usize>,
+    ) -> Self {
         let kind = if table.is_primary_key_index(index) {
             crate::ConstraintKind::PrimaryKey
         } else {
@@ -566,7 +574,7 @@ impl ConstraintInfo {
             index_name: Some(index.name.as_str().to_string()),
             table_name: table.name.key(),
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
-            violation_regs: regs,
+            violation_regs: regs.into_iter().collect(),
             row_values: false,
             foreign_key: None,
         }
@@ -578,33 +586,34 @@ impl ConstraintInfo {
             constraint_name: None,
             index_name: None,
             table_name: table.to_string(),
-            column_names: vec![col],
-            violation_regs: vec![],
+            column_names: smallvec::smallvec![col],
+            violation_regs: smallvec::SmallVec::new(),
             row_values: false,
             foreign_key: None,
         }
     }
 
     /// A CHECK constraint, with the registers of the whole row.
-    pub fn check(table: &str, name: Option<String>, regs: Vec<usize>) -> Self {
+    pub fn check(table: &str, name: Option<String>, regs: impl IntoIterator<Item = usize>) -> Self {
+        let violation_regs: smallvec::SmallVec<[usize; 2]> = regs.into_iter().collect();
         Self {
             kind: crate::ConstraintKind::Check,
             constraint_name: name,
             index_name: None,
             table_name: table.to_string(),
-            column_names: vec![],
-            row_values: !regs.is_empty(),
-            violation_regs: regs,
+            column_names: smallvec::SmallVec::new(),
+            row_values: !violation_regs.is_empty(),
+            violation_regs,
             foreign_key: None,
         }
     }
 
     /// A child row references a key that no row of `parent_table` has.
-    pub fn fk(
+    pub(crate) fn fk(
         child_table: &str,
         name: Option<String>,
-        cols: Vec<String>,
-        regs: Vec<usize>,
+        cols: impl IntoIterator<Item = String>,
+        regs: impl IntoIterator<Item = usize>,
         parent_table: String,
     ) -> Self {
         Self {
@@ -612,8 +621,8 @@ impl ConstraintInfo {
             constraint_name: name,
             index_name: None,
             table_name: child_table.to_string(),
-            column_names: cols,
-            violation_regs: regs,
+            column_names: cols.into_iter().collect(),
+            violation_regs: regs.into_iter().collect(),
             row_values: false,
             foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
         }

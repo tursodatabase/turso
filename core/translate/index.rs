@@ -783,11 +783,8 @@ pub(crate) fn emit_refill_index(
                 for i in 0..columns.len() {
                     program.emit_column_or_rowid(pseudo_cursor_id, i, key_start + i);
                 }
-                let mut info = ConstraintInfo::unique_index(
-                    tbl,
-                    idx,
-                    (key_start..key_start + columns.len()).collect(),
-                );
+                let mut info =
+                    ConstraintInfo::unique_index(tbl, idx, key_start..key_start + columns.len());
                 emit_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
                 Some(Box::new(info))
             } else {

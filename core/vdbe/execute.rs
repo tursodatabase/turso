@@ -4169,7 +4169,7 @@ fn build_constraint_violation_error(
         violation.table_name = Some(info.table_name.clone());
         violation.constraint_name.clone_from(&info.constraint_name);
         violation.index_name.clone_from(&info.index_name);
-        violation.column_names.clone_from(&info.column_names);
+        violation.column_names = info.column_names.to_vec();
         if !program.hides_constraint_values {
             violation.values = info
                 .violation_regs

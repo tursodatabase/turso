@@ -2424,9 +2424,11 @@ fn emit_check_constraint_bytecode(
             | ResolveType::Fail
             | ResolveType::Rollback
             | ResolveType::Replace => {
-                let col_regs: Vec<usize> = column_mappings.iter().map(|(_, r)| *r).collect();
-                let mut constraint_info =
-                    ConstraintInfo::check(table_name, check_constraint.name.clone(), col_regs);
+                let mut constraint_info = ConstraintInfo::check(
+                    table_name,
+                    check_constraint.name.clone(),
+                    column_mappings.iter().map(|(_, r)| *r),
+                );
                 // Only an error that shows its values reads the names.
                 if let Some(table) = referenced_tables.joined_tables()[0].table.btree() {
                     if resolver.catalog.dialect.constraint_errors_show_values() {
