@@ -797,7 +797,10 @@ fn test_spilled_hash_join_counts_the_same_on_every_probe_pass() {
         .collect();
     assert_eq!(rows, expected);
 
-    let metrics = stmt.metrics().hash_join;
+    let metrics = stmt
+        .metrics()
+        .hash_join
+        .expect("the statement ran a hash join");
     assert!(metrics.spill_chunks > 0, "build did not spill: {metrics:?}");
     assert!(
         metrics.grace_partitions_processed > 0,

@@ -2829,6 +2829,26 @@ impl IndexInfo {
         index: &Index,
         alloc: A,
     ) -> Result<Self, TryReserveError> {
+        let (key_info, has_rowid, num_cols, is_unique) = Self::parts_of_index(index);
+        Self::new_in(key_info, has_rowid, num_cols, is_unique, alloc)
+    }
+
+    /// Whether this IndexInfo is equal to the one that
+    /// [Self::new_from_index_in] builds for `index`. Unlike a comparison with
+    /// a new IndexInfo, it does not allocate.
+    #[turso_macros::spec(ensures: |out| *out
+        == Self::new_from_index(index).is_ok_and(|built| built == *self))]
+    pub(crate) fn describes(&self, index: &Index) -> bool {
+        let (key_info, has_rowid, num_cols, is_unique) = Self::parts_of_index(index);
+        self.has_rowid == has_rowid
+            && self.num_cols == num_cols
+            && self.is_unique == is_unique
+            && key_info.eq(self.key_info.iter().cloned())
+    }
+
+    /// The fields of the IndexInfo of `index`: the key info as an iterator,
+    /// then `has_rowid`, `num_cols` and `is_unique`.
+    fn parts_of_index(index: &Index) -> (impl Iterator<Item = KeyInfo> + '_, bool, usize, bool) {
         // A backing_btree stores the index method's complete opaque key. Unlike
         // an ordinary secondary index, it must not append the base-table rowid.
         // MVCC's commit-time conflict validation handles these
@@ -2848,13 +2868,8 @@ impl IndexInfo {
                 collation: CollationSeq::BINARY,
                 nulls_order: None,
             }));
-        Self::new_in(
-            key_info,
-            has_rowid,
-            index.columns.len() + (has_rowid as usize),
-            index.unique,
-            alloc,
-        )
+        let num_cols = index.columns.len() + (has_rowid as usize);
+        (key_info, has_rowid, num_cols, index.unique)
     }
 }
 
@@ -5722,6 +5737,58 @@ mod tests {
 
         for value in values {
             assert_eq!(value.try_clone().unwrap(), value);
+        }
+    }
+
+    /// An MVCC cursor shares the IndexInfo of the keys of an index only when
+    /// `describes` accepts it. Thus `describes` must accept an IndexInfo
+    /// exactly when it is equal to the IndexInfo of the index.
+    #[test]
+    fn index_info_describes_only_an_equal_index() {
+        use crate::ast::NullsOrder;
+        use crate::schema::ident::Ident;
+        use crate::schema::IndexColumn;
+
+        let one_column = Index {
+            name: Ident::internal("i".to_string()),
+            table_name: "t".to_string(),
+            root_page: 2,
+            columns: IndexColumn::new_many(["a"]),
+            unique: false,
+            ephemeral: false,
+            has_rowid: true,
+            where_clause: None,
+            prefilter: None,
+            index_method: None,
+            on_conflict: None,
+            constraint_name: None,
+            bound: None,
+        };
+        let variant = |change: fn(&mut Index)| {
+            let mut index = one_column.clone();
+            change(&mut index);
+            index
+        };
+        let indexes = [
+            one_column.clone(),
+            variant(|index| index.unique = true),
+            variant(|index| index.has_rowid = false),
+            variant(|index| index.columns[0].order = SortOrder::Desc),
+            variant(|index| index.columns[0].collation = CollationSeq::NOCASE),
+            variant(|index| index.columns[0].nulls_order = Some(NullsOrder::Last)),
+            variant(|index| index.columns = IndexColumn::new_many(["a", "b"])),
+            // Another column with the same order: the IndexInfo is equal.
+            variant(|index| index.columns = IndexColumn::new_many(["b"])),
+        ];
+        for described in &indexes {
+            let index_info = IndexInfo::new_from_index(described).unwrap();
+            assert_that!(index_info.describes(described)).is_true();
+            for index in &indexes {
+                let equal = index_info == IndexInfo::new_from_index(index).unwrap();
+                assert_that!(index_info.describes(index))
+                    .described_as(format!("{index_info:?} and {index:?}"))
+                    .is_equal_to(equal);
+            }
         }
     }
 }

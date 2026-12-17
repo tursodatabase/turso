@@ -1,6 +1,6 @@
 {
   "name": "@tursodatabase/sync-react-native",
-  "version": "0.9.0-pre.9",
+  "version": "0.9.0-pre.10",
   "description": "React Native bindings for TursoDB",
   "main": "lib/commonjs/index.js",
   "module": "lib/module/index.js",
@@ -97,6 +97,8 @@
     ]
   },
   "overrides": {
-    "minimatch@>=9 <11": "^11.0.4"
+    "minimatch@>=9 <11": "^11.0.4",
+    "glob": "^14.0.6",
+    "test-exclude": "^8.0.0"
   }
 }

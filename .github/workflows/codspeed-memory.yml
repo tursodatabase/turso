@@ -129,6 +129,8 @@ jobs:
             filter: "::w[^:/]*/update-churn/"
           - name: update-churn (other modes)
             filter: "::([^w:/][^:/]*)?/update-churn/"
+          - name: indexed-insert
+            filter: indexed-insert
           - name: fts-queries
           - name: footprint
     steps:
@@ -142,8 +144,32 @@ jobs:
       - name: Install cargo-codspeed
         uses: ./.github/actions/install-cargo-codspeed
 
+      # Every shard downloads the same archive at the same time. On
+      # 2026-12-16 the download step of the CodSpeed workflow passed in 6 of
+      # 40 shards and left a truncated file, so the archive is tested, and
+      # a failed or truncated download is tried once more below.
       - name: Download benchmark binaries
-        uses: actions/download-artifact@v4
+        id: download_binaries
+        continue-on-error: true
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: codspeed-memory-benchmarks
+
+      - name: Test benchmark binaries archive
+        id: test_archive
+        if: steps.download_binaries.outcome == 'success'
+        continue-on-error: true
+        run: zstd -q -t --long=31 codspeed-memory-benchmarks.tar.zst
+
+      - name: Wait before retrying the download
+        if: steps.download_binaries.outcome == 'failure' || steps.test_archive.outcome == 'failure'
+        run: |
+          rm -f codspeed-memory-benchmarks.tar.zst
+          sleep 30
+
+      - name: Download benchmark binaries (retry)
+        if: steps.download_binaries.outcome == 'failure' || steps.test_archive.outcome == 'failure'
+        uses: actions/download-artifact@v8.0.2
         with:
           name: codspeed-memory-benchmarks
 

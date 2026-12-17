@@ -427,6 +427,10 @@ impl DialectTyping for TestDialect {
             .then_some(TestDialect::TYPED)
     }
 
+    fn can_be_rowid_alias(&self, ty: &turso_core::ast::Type) -> bool {
+        !ty.is_array() && ty.name.eq_ignore_ascii_case("INTEGER")
+    }
+
     /// The dialect has one type, so it is the common type of any inputs.
     fn common_type(
         &self,
@@ -2222,24 +2226,6 @@ fn schema_has_at_most_one_type_of_conditions() {
     );
 }
 
-#[test]
-fn a_type_with_an_encode_cannot_be_a_rowid_alias() {
-    let Err(error) = turso_core::schema::builtin::schema_builder(
-        turso_core::schema::ident::SqliteIdentRules::get(),
-        true,
-    )
-    .unwrap()
-    .builtin_type(&EncodedRowid) else {
-        panic!("a rowid alias type with an ENCODE was accepted");
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("must have BASE integer and no ENCODE"),
-        "{error}"
-    );
-}
-
 /// The type of conditions: it stores the integers 1 and 0 as they are.
 #[derive(Debug)]
 struct Truth;
@@ -2284,37 +2270,6 @@ impl Type for Verdict {
     }
 
     fn is_type_of_conditions(&self) -> bool {
-        true
-    }
-
-    fn order(&self) -> Order {
-        Order::Stored
-    }
-}
-
-/// A type that says its primary key is the rowid although it has an ENCODE,
-/// which a schema refuses.
-#[derive(Debug)]
-struct EncodedRowid;
-
-impl Type for EncodedRowid {
-    fn name(&self) -> &str {
-        "encoded_rowid"
-    }
-
-    fn params(&self) -> Vec<turso_core::ast::TypeParam> {
-        vec![value_param("integer")]
-    }
-
-    fn base(&self) -> &str {
-        "integer"
-    }
-
-    fn encode(&self) -> Option<Conversion> {
-        Some(Conversion::Unchanged)
-    }
-
-    fn can_be_rowid_alias(&self) -> bool {
         true
     }
 

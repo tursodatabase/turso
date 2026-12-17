@@ -48,6 +48,38 @@ impl Default for Parameters {
 }
 
 impl Parameters {
+    /// Register an `crate::ast::Parameter` in the parameter list. Returns the
+    /// `NonZeroUsize` index for use in `Insn::Variable`.
+    // Translation registers each parameter of a statement two times, and a
+    // multirow INSERT can have thousands of parameters.
+    #[inline]
+    pub(crate) fn register_parameter(
+        &mut self,
+        parameter: &crate::ast::Parameter,
+    ) -> NonZero<usize> {
+        let index = usize::try_from(parameter.index.get())
+            .expect("u32 parameter index must fit into usize")
+            .try_into()
+            .expect("parameter index must be non-zero");
+        match &parameter.kind {
+            crate::ast::ParameterKind::Named(name) => {
+                self.push_named_at(name.as_ref(), index);
+            }
+            crate::ast::ParameterKind::Numbered => {
+                self.push_numbered(index);
+            }
+            crate::ast::ParameterKind::Anonymous | crate::ast::ParameterKind::Declared(_) => {
+                self.push_index(index);
+            }
+            crate::ast::ParameterKind::CallerColumn { .. } => {
+                unreachable!(
+                    "a statement does not bind a column of its caller: the Param opcode reads it"
+                )
+            }
+        }
+        index
+    }
+
     pub fn new() -> Self {
         Self {
             next_index: 1.try_into().unwrap(),
@@ -132,13 +164,15 @@ impl Parameters {
         // neither renames it nor makes "?N" resolvable — and a numbered
         // slot keeps "?N" across later bare-? occurrences.
         let numbered = numbered && !self.index_to_name.contains_key(&index);
-        match self.present.insert(index, numbered) {
-            None => self.list.push(Parameter::Indexed(index)),
-            Some(was_numbered) => {
-                if was_numbered && !numbered {
-                    self.present.insert(index, true);
-                }
-            }
+        // An index that is present only gets its numbered bit. An insert would
+        // also work, but it makes room for a new entry before it looks for the
+        // key, so it grows a full map. A statement registers each of its
+        // parameters two times.
+        if let Some(was_numbered) = self.present.get_mut(&index) {
+            *was_numbered |= numbered;
+        } else {
+            self.present.insert(index, numbered);
+            self.list.push(Parameter::Indexed(index));
         }
         tracing::trace!("indexed parameter at {index}");
         index

@@ -20,7 +20,7 @@ use crate::{
         self,
         display::PlanContext,
         emitter::TransactionMode,
-        plan::{BitSet, Plan, TableReferences},
+        plan::{BitSet, NameSource, Plan, TableReferences},
     },
     turso_assert, turso_soft_unreachable,
     vdbe::{
@@ -282,6 +282,10 @@ pub struct Statement {
     reprepare_cmd: Option<Box<Cmd>>,
     /// The parser that reads the SQL text when the statement is prepared again.
     sql_text: SqlText,
+    /// The number of times that a step prepared the statement again. Unlike
+    /// [`StatementStatusCounter::Reprepare`], it cannot be reset and it does
+    /// not include the statements of subprograms.
+    reprepare_count: u64,
 }
 
 crate::assert::assert_send_sync!(Statement);
@@ -376,6 +380,7 @@ impl Statement {
             nested_guard_active,
             analyze_refresh: None,
             reprepare_cmd: None,
+            reprepare_count: 0,
             sql_text: if origin.is_engine() {
                 SqlText::Engine
             } else {
@@ -533,6 +538,14 @@ impl Statement {
             StatementStatusCounter::RowsRead => metrics.rows_read,
             StatementStatusCounter::RowsWritten => metrics.rows_written,
         }
+    }
+
+    /// Returns the number of times that a step prepared this statement again.
+    /// When the number changes, the result columns can be different, so a
+    /// caller that keeps a copy of their names or types must read them again.
+    /// [`Self::reset_stmt_status`] and [`Self::reset_metrics`] do not reset it.
+    pub fn reprepare_count(&self) -> u64 {
+        self.reprepare_count
     }
 
     pub fn reset_stmt_status(&mut self, counter: StatementStatusCounter) {
@@ -1292,6 +1305,7 @@ impl Statement {
         )?;
         self.state.metrics.reprepares = self.state.metrics.reprepares.saturating_add(1);
         self.program = new_program;
+        self.reprepare_count = self.reprepare_count.wrapping_add(1);
         // Load the parameters back into the state
         self.state.parameters = parameters;
         Ok(())
@@ -1334,13 +1348,22 @@ impl Statement {
                 let short = self.connection.get_short_column_names();
 
                 // 2. For column and rowid references, apply full/short column name logic.
+                // A column that the planner bound as an expression is not a column
+                // reference, also after a rewrite replaced it with a column of a subquery.
                 let reference =
                     crate::translate::expr::unwrap_parens(&column.expr).unwrap_or(&column.expr);
                 match reference {
                     crate::ast::Expr::Column { table, .. }
-                    | crate::ast::Expr::RowId { table, .. } => {
+                    | crate::ast::Expr::RowId { table, .. }
+                        if !matches!(column.name_source, NameSource::Text) =>
+                    {
                         if full {
-                            // full_column_names=ON: use REAL_TABLE_NAME.COLUMN
+                            // full_column_names=ON: use REAL_TABLE_NAME.COLUMN. The column that
+                            // the planner bound gives them, because a rewrite can move the
+                            // reference into a subquery.
+                            if let Some((table, name)) = column.name_source.column() {
+                                return Cow::Owned(format!("{}.{}", table.legacy_name(), name));
+                            }
                             if let Some((_, table_ref)) = self
                                 .program
                                 .table_references
@@ -1349,9 +1372,7 @@ impl Statement {
                                 let col_name = match reference {
                                     crate::ast::Expr::Column {
                                         column: col_idx, ..
-                                    } => table_ref
-                                        .get_column_at(*col_idx)
-                                        .and_then(|c| c.name.as_deref()),
+                                    } => table_ref.get_column_at(*col_idx).map(|c| c.name.as_str()),
                                     // The rowid alias column, else rowid.
                                     _ => column.name(&self.program.table_references),
                                 }
@@ -1490,7 +1511,7 @@ impl Statement {
         };
         let (column, declared_type) = match table_column {
             Some(table_column) => (
-                table_column.name.clone()?,
+                table_column.name.clone(),
                 Some(table_column.declared_type()).filter(|ty| !ty.is_empty()),
             ),
             None => ("rowid".to_string(), Some("INTEGER".to_string())),
@@ -1622,6 +1643,15 @@ impl Statement {
     }
 
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
+        // The first push to a Vec makes room for 4 values, also when the
+        // program has one parameter. Thus the first bind makes room for the
+        // parameters of the program only. A clear of the bindings keeps the
+        // room.
+        if self.state.parameters.capacity() == 0 {
+            self.state
+                .parameters
+                .reserve_exact(self.program.parameters.count());
+        }
         self.state.bind_at(index, value)?;
         Ok(())
     }

@@ -16,7 +16,7 @@ use crate::dialect::{
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
 };
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
@@ -42,6 +42,14 @@ impl Dialect for DialectThatCannotParse {
 
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
+    }
+
+    fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
+        |_, _| super::ForeignKeyComparison::StoredValues
+    }
+
+    fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
+        super::UnchangedChildKeyCheck::Always
     }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
@@ -80,6 +88,10 @@ impl Dialect for DialectThatCannotParse {
 
     fn name(&self) -> &'static str {
         "cannot-parse"
+    }
+
+    fn enforces_foreign_keys_by_default(&self) -> bool {
+        false
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -200,6 +212,14 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
+    fn result_column_name_from_subquery(
+        &self,
+        _expr: &ast::Expr,
+        _first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        None
+    }
+
     fn binds_names_at_create(&self) -> bool {
         false
     }
@@ -274,7 +294,7 @@ impl Dialect for DialectThatCannotParse {
         Vec::new()
     }
 
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         _schema: &Schema,
         _namespace: NamespaceId,
@@ -283,6 +303,29 @@ impl Dialect for DialectThatCannotParse {
         _privilege: Privilege,
     ) -> bool {
         true
+    }
+
+    fn role_has_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _column: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
+    }
+
+    fn role_has_any_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
     }
 
     fn table_rls_enabled(&self, _schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {
@@ -308,6 +351,10 @@ impl Dialect for DialectThatCannotParse {
 
     fn checks_restrict_before_actions(&self) -> bool {
         false
+    }
+
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        true
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -505,6 +552,10 @@ impl DialectTyping for DialectThatCannotParse {
         None
     }
 
+    fn can_be_rowid_alias(&self, _ty: &crate::ast::Type) -> bool {
+        false
+    }
+
     fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
         unreachable!("DialectThatCannotParse assigns no dialect types")
     }
@@ -559,6 +610,7 @@ impl DialectChecks for DialectThatCannotParse {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }
@@ -592,6 +644,37 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_truncate(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+        _dependents: &[Dependent],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _index: &Index,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _column_index: usize,
+    ) -> Result<()> {
         Ok(())
     }
 }

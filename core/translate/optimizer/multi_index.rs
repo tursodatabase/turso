@@ -374,11 +374,11 @@ impl<'p> AccessMethodSearch<'_, 'p> {
             {
                 continue;
             }
-            constraint.constraining_expr = Some(constraint.get_constraining_expr(
+            constraint.constraining_expr = Some(Box::new(constraint.get_constraining_expr(
                 &synthetic_where_terms,
                 Some(table_references),
                 None,
-            ));
+            )));
         }
         Ok((synthetic_where_terms, table_constraints))
     }
@@ -1207,7 +1207,7 @@ mod tests {
 
     fn create_column(c: &TestColumn) -> Column {
         Column::new(
-            Some(c.name.clone()),
+            c.name.clone(),
             c.ty.to_string(),
             None,
             None,
@@ -1264,6 +1264,7 @@ mod tests {
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         }
     }

@@ -26,6 +26,7 @@ pub(crate) fn proc_function(prosrc: &str) -> Option<ProcFunction> {
         "date_finite" => Some(crate::pg_type::date_finite),
         "timestamp_finite" => Some(crate::pg_type::timestamp_finite),
         "interval_finite" => Some(crate::pg_type::interval_finite),
+        "json_array_length" | "jsonb_array_length" => Some(crate::pg_type::json_array_length),
         _ => None,
     }
 }

@@ -50,12 +50,15 @@ pub struct TranslateResult {
     pub postreqs: Vec<ast::Stmt>,
     /// The sequences of the serial columns of a CREATE TABLE statement.
     pub serial_sequences: Vec<SerialSequence>,
-    /// The name that the translation chose for a constraint that ALTER TABLE
-    /// ADD CONSTRAINT adds without a name. The `usize` is the byte offset in
-    /// the statement text where the constraint starts. The connection can
-    /// prepare a statement again from its text, and a new translation can
-    /// choose another name. So the text must name the constraint.
-    pub chosen_constraint_name: Option<(usize, String)>,
+    /// The names that the translation chose for the constraints that CREATE
+    /// TABLE or ALTER TABLE ADD CONSTRAINT adds without a name, in the order
+    /// of the text. Each `usize` is the byte offset in the statement text
+    /// where the constraint starts. A name depends on the other constraints
+    /// of the schema, and the schema can change before the text is
+    /// translated again: when the connection prepares the statement again,
+    /// or when the schema loads the stored text of the table. So the text
+    /// must name the constraints.
+    pub chosen_constraint_names: Vec<(usize, String)>,
     /// The name and number of arguments of each call that the statement
     /// writes with the schema pg_catalog. The translation drops that
     /// schema, so a frontend that knows functions of other schemas checks
@@ -95,9 +98,10 @@ type InternalFunctionCheck = Box<dyn Fn(&str) -> bool>;
 /// the table, and the name to check.
 type ConstraintNameCheck = Box<dyn Fn(Option<&str>, &str, &str) -> NameUse>;
 
-/// What the schema of a table already uses a name for. ALTER TABLE ADD
-/// CONSTRAINT uses this to choose the name of a new constraint, or to refuse
-/// the name that the statement gives.
+/// What the schema of a table already uses a name for. CREATE TABLE and ALTER
+/// TABLE ADD CONSTRAINT use this to choose the name of a new constraint. ALTER
+/// TABLE ADD CONSTRAINT also uses it to refuse the name that the statement
+/// gives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NameUse {
     /// A table, index, view or sequence of the schema has the name.
@@ -114,8 +118,8 @@ pub struct PostgreSQLTranslator {
     translating_index: std::cell::Cell<bool>,
     /// Set while a CREATE TABLE or ALTER TABLE statement is being translated.
     translating_table_definition: std::cell::Cell<bool>,
-    /// `TranslateResult::chosen_constraint_name` of the translation.
-    chosen_constraint_name: std::cell::RefCell<Option<(usize, String)>>,
+    /// `TranslateResult::chosen_constraint_names` of the translation.
+    chosen_constraint_names: std::cell::RefCell<Vec<(usize, String)>>,
     /// `TranslateResult::catalog_qualified_calls` of the translation.
     catalog_qualified_calls: std::cell::RefCell<Vec<(String, usize)>>,
     /// None when nothing is known about the schema, as in tests.
@@ -139,6 +143,92 @@ pub struct PostgreSQLTranslator {
     refuses_repeated_unique_column: bool,
     /// The declared type of each parameter, by position.
     parameter_types: Vec<ast::Type>,
+}
+
+/// PostgreSQL keeps one index for a PRIMARY KEY and a UNIQUE constraint on
+/// exactly the same columns, in the same order, so such a UNIQUE constraint
+/// is dropped. The key takes the name of the dropped constraint when it has
+/// none, as PostgreSQL does.
+fn merge_unique_with_primary_key(
+    columns: &mut [ast::ColumnDefinition],
+    constraints: &mut Vec<ast::NamedTableConstraint>,
+) {
+    let key = constraints
+        .iter()
+        .find_map(|c| match &c.constraint {
+            ast::TableConstraint::PrimaryKey { columns, .. } => Some(
+                columns
+                    .iter()
+                    .filter_map(|c| match c.expr.as_ref() {
+                        ast::Expr::Id(name) => Some(name.as_str().to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<String>>(),
+            ),
+            _ => None,
+        })
+        .or_else(|| {
+            columns.iter().find_map(|col| {
+                col.constraints
+                    .iter()
+                    .any(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+                    .then(|| vec![col.col_name.as_str().to_string()])
+            })
+        });
+    let Some(key) = key else { return };
+    let key: Vec<&str> = key.iter().map(String::as_str).collect();
+    let mut dropped_name = None;
+    constraints.retain(|c| match &c.constraint {
+        ast::TableConstraint::Unique { columns, .. } => {
+            let unique: Vec<&str> = columns
+                .iter()
+                .filter_map(|c| match c.expr.as_ref() {
+                    ast::Expr::Id(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if unique != key {
+                return true;
+            }
+            dropped_name = dropped_name.take().or_else(|| c.name.clone());
+            false
+        }
+        _ => true,
+    });
+    if let [only] = key.as_slice() {
+        for col in columns
+            .iter_mut()
+            .filter(|col| col.col_name.as_str() == *only)
+        {
+            col.constraints.retain(|c| {
+                if !matches!(c.constraint, ast::ColumnConstraint::Unique(_)) {
+                    return true;
+                }
+                dropped_name = dropped_name.take().or_else(|| c.name.clone());
+                false
+            });
+        }
+    }
+    let Some(dropped_name) = dropped_name else {
+        return;
+    };
+    if let Some(key) = constraints
+        .iter_mut()
+        .find(|c| matches!(c.constraint, ast::TableConstraint::PrimaryKey { .. }))
+    {
+        if key.name.is_none() {
+            key.name = Some(dropped_name);
+        }
+        return;
+    }
+    for col in columns.iter_mut() {
+        for c in col.constraints.iter_mut() {
+            if matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }) && c.name.is_none()
+            {
+                c.name = Some(dropped_name.clone());
+            }
+        }
+    }
 }
 
 impl PostgreSQLTranslator {
@@ -376,7 +466,7 @@ impl PostgreSQLTranslator {
             cmd,
             postreqs: vec![],
             serial_sequences: vec![],
-            chosen_constraint_name: self.chosen_constraint_name.take(),
+            chosen_constraint_names: self.chosen_constraint_names.take(),
             catalog_qualified_calls: self.catalog_qualified_calls.take(),
         })
     }
@@ -700,8 +790,6 @@ impl PostgreSQLTranslator {
         // Collect implicit sequence names for serial columns
         let mut serial_sequences: Vec<SerialSequence> = Vec::new();
 
-        // Extract table name for serial sequence naming
-        let tbl_name_str = tbl_name.name.as_str().to_string();
         let mut check_names = std::collections::HashSet::new();
         for elt in &create.table_elts {
             match &elt.node {
@@ -753,6 +841,7 @@ impl PostgreSQLTranslator {
                     let (col, foreign_key) = self.translate_create_table_column(
                         col_def,
                         has_table_pk,
+                        relation,
                         &tbl_name,
                         &mut serial_sequences,
                         &mut check_names,
@@ -764,10 +853,8 @@ impl PostgreSQLTranslator {
                     // clauses before the FOREIGN KEY table constraints. As a
                     // table constraint, the key keeps its place in the text.
                     if let Some(fk) = foreign_key {
-                        table_constraints.push(self.pg_fk_to_table_constraint(
-                            &fk,
-                            std::slice::from_ref(&col_def.colname),
-                        ));
+                        let columns = std::slice::from_ref(&col_def.colname);
+                        table_constraints.push(self.pg_fk_to_table_constraint(&fk, columns));
                     }
                 }
                 Node::Constraint(constraint) => {
@@ -809,19 +896,28 @@ impl PostgreSQLTranslator {
                             });
                         }
                         ConstrType::ConstrForeign => {
-                            let fk = extract_foreign_key(constraint)?;
+                            let mut fk = extract_foreign_key(constraint)?;
                             let columns = extract_key_columns(&constraint.fk_attrs)?;
+                            fk.name = Some(self.new_table_constraint_name(
+                                relation,
+                                constraint,
+                                Some(columns.join("_")),
+                                "fkey",
+                                &mut check_names,
+                            ));
                             table_constraints.push(self.pg_fk_to_table_constraint(&fk, &columns));
                         }
                         ConstrType::ConstrCheck => {
                             if let Some(ref raw_expr) = constraint.raw_expr {
                                 let expr = self.translate_expr(raw_expr)?;
                                 table_constraints.push(ast::NamedTableConstraint {
-                                    name: Some(pg_check_constraint_name(
-                                        &tbl_name_str,
+                                    name: Some(exact_name(self.new_table_constraint_name(
+                                        relation,
                                         constraint,
+                                        check_constraint_column(constraint),
+                                        "check",
                                         &mut check_names,
-                                    )),
+                                    ))),
                                     constraint: ast::TableConstraint::Check {
                                         expr: Box::new(expr),
                                         source: None,
@@ -849,6 +945,7 @@ impl PostgreSQLTranslator {
             }
         }
 
+        merge_unique_with_primary_key(&mut columns, &mut table_constraints);
         let stmt = ast::Stmt::CreateTable {
             temporary: false,
             if_not_exists: create.if_not_exists,
@@ -916,7 +1013,7 @@ impl PostgreSQLTranslator {
             cmd: ast::Cmd::Stmt(stmt),
             postreqs,
             serial_sequences,
-            chosen_constraint_name: None,
+            chosen_constraint_names: self.chosen_constraint_names.take(),
             catalog_qualified_calls: self.catalog_qualified_calls.take(),
         })
     }
@@ -994,6 +1091,7 @@ impl PostgreSQLTranslator {
         &self,
         col_def: &pg_query::protobuf::ColumnDef,
         has_table_pk: bool,
+        relation: &pg_query::protobuf::RangeVar,
         tbl_name: &ast::QualifiedName,
         serial_sequences: &mut Vec<SerialSequence>,
         check_names: &mut std::collections::HashSet<String>,
@@ -1058,11 +1156,13 @@ impl PostgreSQLTranslator {
                 ConstrType::ConstrCheck => {
                     if let Some(ref raw_expr) = constraint.raw_expr {
                         check_constraints.push(ast::NamedColumnConstraint {
-                            name: Some(pg_check_constraint_name(
-                                tbl_name.name.as_str(),
+                            name: Some(exact_name(self.new_table_constraint_name(
+                                relation,
                                 constraint,
+                                check_constraint_column(constraint),
+                                "check",
                                 check_names,
-                            )),
+                            ))),
                             constraint: ast::ColumnConstraint::Check {
                                 expr: Box::new(self.translate_expr(raw_expr)?),
                                 source: None,
@@ -1076,7 +1176,15 @@ impl PostgreSQLTranslator {
                             "multiple REFERENCES on one column",
                         ).with_hint("Declare each foreign key as a separate table constraint: FOREIGN KEY (col) REFERENCES table."));
                     }
-                    foreign_key = Some(extract_foreign_key(constraint)?);
+                    let mut fk = extract_foreign_key(constraint)?;
+                    fk.name = Some(self.new_table_constraint_name(
+                        relation,
+                        constraint,
+                        Some(name.clone()),
+                        "fkey",
+                        check_names,
+                    ));
+                    foreign_key = Some(fk);
                 }
                 ConstrType::ConstrGenerated => {
                     stored_generated_constraint =
@@ -1786,13 +1894,41 @@ impl PostgreSQLTranslator {
             reject_foreign_key_actions_on_generated_column(constraint)?;
         }
         if constraint.conname.is_empty() {
-            *self.chosen_constraint_name.borrow_mut() =
-                Some((constraint.location as usize, name.clone()));
+            self.chosen_constraint_names
+                .borrow_mut()
+                .push((constraint.location as usize, name.clone()));
         }
         Ok(ast::NamedTableConstraint {
             name: Some(exact_name(name)),
             constraint: table_constraint,
         })
+    }
+
+    /// The name of the FOREIGN KEY or CHECK constraint `constraint` of the new
+    /// table `relation`. If the statement gives a name, this is that name. If
+    /// not, this is PostgreSQL's `<table>_<columns>_<label>`, with the first
+    /// number that makes the name differ from `used_names`, the names of the
+    /// other constraints of the statement, and from the names of the
+    /// constraints of the schema. PostgreSQL's ChooseConstraintName looks in
+    /// pg_constraint only, so the name can be the name of a relation.
+    fn new_table_constraint_name(
+        &self,
+        relation: &pg_query::protobuf::RangeVar,
+        constraint: &pg_query::protobuf::Constraint,
+        columns: Option<String>,
+        label: &str,
+        used_names: &mut std::collections::HashSet<String>,
+    ) -> String {
+        if !constraint.conname.is_empty() {
+            return constraint.conname.clone();
+        }
+        let name = self.default_constraint_name(relation, columns.as_deref(), label, |name, _| {
+            !used_names.insert(name.to_string())
+        });
+        self.chosen_constraint_names
+            .borrow_mut()
+            .push((constraint.location as usize, name.clone()));
+        name
     }
 
     /// The engine's UNIQUE table constraint on `columns`. With
@@ -1838,34 +1974,58 @@ impl PostgreSQLTranslator {
     ) -> Result<String, ParseError> {
         use pg_query::protobuf::ConstrType;
 
-        let schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
-        let table = bare_table_name(&relation.relname);
-        let name_use = |name: &str| {
-            self.constraint_name_use
-                .as_ref()
-                .map_or_else(NameUse::default, |name_use| {
-                    name_use(schema, &relation.relname, name)
-                })
-        };
         if constraint.conname.is_empty() {
             let is_index = contype == ConstrType::ConstrUnique;
-            return available_object_name(table, columns, label, |name| {
-                let name_use = name_use(name);
-                Ok(name_use.constraint || (is_index && name_use.relation))
-            });
+            return Ok(
+                self.default_constraint_name(relation, columns, label, |_, name_use| {
+                    is_index && name_use.relation
+                }),
+            );
         }
         let name = &constraint.conname;
         // PostgreSQL checks the name of a foreign key before its parent table.
         // It checks the name of a UNIQUE or CHECK constraint after the columns
         // and the expression. So for these constraints, the PostgreSQL catalog
         // checks the name when the engine adds the constraint.
-        if contype == ConstrType::ConstrForeign && name_use(name).constraint_of_table {
+        if contype == ConstrType::ConstrForeign && self.name_use(relation, name).constraint_of_table
+        {
+            let table = bare_table_name(&relation.relname);
             return Err(ParseError::sqlstate(
                 SQLSTATE_DUPLICATE_OBJECT,
                 format!("constraint \"{name}\" for relation \"{table}\" already exists"),
             ));
         }
         Ok(name.clone())
+    }
+
+    /// PostgreSQL's default name `<table>_<columns>_<label>` of a constraint
+    /// of the table `relation`, with the first number for which no constraint
+    /// of the schema has the name and `is_taken` returns false. `is_taken`
+    /// gets each name with what the schema uses the name for.
+    fn default_constraint_name(
+        &self,
+        relation: &pg_query::protobuf::RangeVar,
+        columns: Option<&str>,
+        label: &str,
+        mut is_taken: impl FnMut(&str, NameUse) -> bool,
+    ) -> String {
+        let table = bare_table_name(&relation.relname);
+        available_object_name(table, columns, label, |name| {
+            let name_use = self.name_use(relation, name);
+            Ok::<_, std::convert::Infallible>(name_use.constraint || is_taken(name, name_use))
+        })
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// What the schema of the table `relation` uses `name` for. Nothing when
+    /// the translator knows nothing about the schema.
+    fn name_use(&self, relation: &pg_query::protobuf::RangeVar, name: &str) -> NameUse {
+        let schema = (!relation.schemaname.is_empty()).then_some(relation.schemaname.as_str());
+        self.constraint_name_use
+            .as_ref()
+            .map_or_else(NameUse::default, |name_use| {
+                name_use(schema, &relation.relname, name)
+            })
     }
 
     /// Translates the `OWNER TO` subcommand of `ALTER TABLE`, `ALTER VIEW`,
@@ -2280,14 +2440,12 @@ impl PostgreSQLTranslator {
         &self,
         truncate: &pg_query::protobuf::TruncateStmt,
     ) -> Result<ast::Stmt, ParseError> {
+        check_truncate_options(truncate)?;
+        // The frontend runs a TRUNCATE of several tables as one TRUNCATE for
+        // each (try_extract_truncate), but the dialect's parse hook, which
+        // core's prepare calls, translates the statement as written.
         if truncate.relations.len() > 1 {
-            return Err(ParseError::not_supported("TRUNCATE of several tables").with_hint("Run one TRUNCATE per table in one transaction, starting with the tables that reference the others."));
-        }
-        if truncate.restart_seqs {
-            return Err(ParseError::not_supported("TRUNCATE ... RESTART IDENTITY").with_hint("Run TRUNCATE, then run SELECT setval('seq', 1, false) for each sequence the table's columns own (use its start value if that is not 1)."));
-        }
-        if truncate.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32 {
-            return Err(ParseError::not_supported("TRUNCATE ... CASCADE").with_hint("Remove CASCADE, and also TRUNCATE each table that references this table, in one transaction, starting with the referencing tables."));
+            return Err(ParseError::not_supported("TRUNCATE of several tables"));
         }
         let relation = truncate
             .relations
@@ -2511,6 +2669,7 @@ impl PostgreSQLTranslator {
             }
             return Ok(ast::Stmt::Insert {
                 overriding_system_value,
+                default_columns: vec![],
                 with: self.translate_with_clause(&insert.with_clause)?,
                 or_conflict: None,
                 tbl_name,
@@ -2533,6 +2692,7 @@ impl PostgreSQLTranslator {
             }
         };
 
+        let mut default_columns = Vec::new();
         let (body, columns) = if !select_stmt.values_lists.is_empty() {
             if !select_stmt.sort_clause.is_empty()
                 || select_stmt.limit_count.is_some()
@@ -2549,13 +2709,16 @@ impl PostgreSQLTranslator {
             // VALUES clause — compute which columns are DEFAULT in ALL rows.
             let (rows, default_mask) =
                 self.translate_values(&select_stmt.values_lists, has_explicit_columns)?;
-            // Strip columns that use DEFAULT in every row
-            let filtered_columns: Vec<ast::Name> = columns
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| !default_mask.get(*i).copied().unwrap_or(false))
-                .map(|(_, col)| col)
-                .collect();
+            // Strip columns that use DEFAULT in every row. The INSERT still
+            // needs the INSERT privilege on them, as in PostgreSQL.
+            let mut filtered_columns: Vec<ast::Name> = Vec::new();
+            for (i, column) in columns.into_iter().enumerate() {
+                if default_mask.get(i).copied().unwrap_or(false) {
+                    default_columns.push(column);
+                } else {
+                    filtered_columns.push(column);
+                }
+            }
             // If ALL named columns are DEFAULT, use DEFAULT VALUES.
             // But only when the INSERT had explicit column names — an empty
             // column list means "all columns" (positional VALUES), not defaults.
@@ -2596,6 +2759,7 @@ impl PostgreSQLTranslator {
 
         Ok(ast::Stmt::Insert {
             overriding_system_value,
+            default_columns,
             with,
             or_conflict: None,
             tbl_name,
@@ -3004,7 +3168,9 @@ impl PostgreSQLTranslator {
             }
             let name = if res_target.name.is_empty() {
                 match derived_column_name(val) {
-                    Some(name) => name,
+                    Some(ColumnName::Known(name)) => name,
+                    // Only the binding of the query knows this name.
+                    Some(ColumnName::OfStarSubquery) => return false,
                     None if matches!(val.node, Some(Node::AConst(_))) => "?column?".to_string(),
                     None => return false,
                 }
@@ -4151,10 +4317,16 @@ impl PostgreSQLTranslator {
                         } else {
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                Some(match derived_column_name(val) {
-                                    Some(name) => ast::As::Elided(exact_name(name)),
-                                    None => ast::As::ImplicitColumnName(exact_name("?column?")),
-                                })
+                                match derived_column_name(val) {
+                                    Some(ColumnName::Known(name)) => {
+                                        Some(ast::As::Elided(exact_name(name)))
+                                    }
+                                    // The binding of the query names the column.
+                                    Some(ColumnName::OfStarSubquery) => None,
+                                    None => {
+                                        Some(ast::As::ImplicitColumnName(exact_name("?column?")))
+                                    }
+                                }
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };
@@ -4818,8 +4990,7 @@ impl PostgreSQLTranslator {
                     Ok(ast::Expr::Literal(ast::Literal::String(quoted)))
                 }
                 pg_query::protobuf::a_const::Val::Fval(f) => {
-                    let text =
-                        non_decimal_literal_as_decimal(&f.fval).unwrap_or_else(|| f.fval.clone());
+                    let text = decimal_literal(&f.fval);
                     if text.parse::<i64>().is_ok() {
                         return Ok(ast::Expr::Literal(ast::Literal::Numeric(text)));
                     }
@@ -7636,28 +7807,6 @@ fn result_column_names(select: &ast::Select) -> Option<Vec<Option<String>>> {
     }
 }
 
-fn pg_check_constraint_name(
-    table_name: &str,
-    constraint: &pg_query::protobuf::Constraint,
-    used_names: &mut std::collections::HashSet<String>,
-) -> ast::Name {
-    if !constraint.conname.is_empty() {
-        return exact_name(constraint.conname.clone());
-    }
-    let table_name = bare_table_name(table_name);
-    let base = match check_constraint_column(constraint) {
-        Some(column) => format!("{table_name}_{column}_check"),
-        None => format!("{table_name}_check"),
-    };
-    let mut name = base.clone();
-    let mut suffix = 1;
-    while !used_names.insert(name.clone()) {
-        name = format!("{base}{suffix}");
-        suffix += 1;
-    }
-    exact_name(name)
-}
-
 /// The column that the expression of the CHECK constraint `constraint` names,
 /// if the expression names exactly one column. PostgreSQL puts that column in
 /// the name that it chooses for a CHECK constraint without a name.
@@ -8090,7 +8239,10 @@ pub fn is_catalog_table_name(name: &str) -> bool {
 /// tursopg implements. A lookup of the name in pg_class, in the
 /// information_schema namespace, would replace it.
 pub fn is_information_schema_view(name: &str) -> bool {
-    matches!(name, "schemata" | "tables" | "columns")
+    matches!(
+        name,
+        "schemata" | "tables" | "columns" | "column_privileges"
+    )
 }
 
 /// Whether `name` is a table or view of pg_catalog: a catalog table name
@@ -8133,22 +8285,39 @@ pub fn is_catalog_view_name(name: &str) -> bool {
 /// expression they wrap, and a field selection is named after the field. Only
 /// when the wrapped expression has no name is a cast named after its outermost
 /// target type and a CASE `case`, so `1::int::text` is named `text`.
-fn derived_column_name(node: &pg_query::protobuf::Node) -> Option<String> {
-    expression_name(node).or_else(|| cast_or_case_name(node))
+fn derived_column_name(node: &pg_query::protobuf::Node) -> Option<ColumnName> {
+    expression_name(node).or_else(|| cast_or_case_name(node).map(ColumnName::Known))
 }
 
-fn expression_name(node: &pg_query::protobuf::Node) -> Option<String> {
+/// The name that PostgreSQL derives for a result column without an alias.
+enum ColumnName {
+    Known(String),
+    /// The name of the first column of a scalar subquery whose leftmost
+    /// SELECT has a `*` or `t.*` target. PostgreSQL expands the star before
+    /// it names the subquery. The translator does not know the columns of
+    /// the star, so the binding of the query gives the name
+    /// (`Dialect::result_column_name_from_subquery`).
+    OfStarSubquery,
+}
+
+fn expression_name(node: &pg_query::protobuf::Node) -> Option<ColumnName> {
     use pg_query::protobuf::node::Node;
     let name = match &node.node {
-        Some(Node::FuncCall(func_call)) => return last_string(&func_call.funcname),
-        Some(Node::ColumnRef(col_ref)) => return last_string(&col_ref.fields),
+        Some(Node::FuncCall(func_call)) => {
+            return last_string(&func_call.funcname).map(ColumnName::Known)
+        }
+        Some(Node::ColumnRef(col_ref)) => {
+            return last_string(&col_ref.fields).map(ColumnName::Known)
+        }
         Some(Node::TypeCast(type_cast)) => return expression_name(type_cast.arg.as_deref()?),
         Some(Node::CaseExpr(case_expr)) => return expression_name(case_expr.defresult.as_deref()?),
         Some(Node::CollateClause(collate)) => return expression_name(collate.arg.as_deref()?),
         Some(Node::AIndirection(indirection)) => {
             return last_string(&indirection.indirection)
+                .map(ColumnName::Known)
                 .or_else(|| expression_name(indirection.arg.as_deref()?))
         }
+        Some(Node::SubLink(sub_link)) => return sub_link_name(sub_link),
         Some(Node::AArrayExpr(_)) => "array",
         Some(Node::CoalesceExpr(_)) => "coalesce",
         Some(Node::MinMaxExpr(min_max)) => {
@@ -8183,7 +8352,58 @@ fn expression_name(node: &pg_query::protobuf::Node) -> Option<String> {
         }
         _ => return None,
     };
-    Some(name.to_string())
+    Some(ColumnName::Known(name.to_string()))
+}
+
+/// The name of a subquery in an expression, as PostgreSQL's
+/// FigureColnameInternal() gives it: `exists` for EXISTS, `array` for
+/// ARRAY(SELECT ...), and for a scalar subquery the name of the column that
+/// the subquery gives, which is `?column?` when the column has no name. When
+/// a `*` gives the column, only the binding of the query knows its name. A
+/// subquery that compares values, as IN does, has no name.
+fn sub_link_name(sub_link: &pg_query::protobuf::SubLink) -> Option<ColumnName> {
+    use pg_query::protobuf::{node::Node, SubLinkType};
+    match sub_link.sub_link_type() {
+        SubLinkType::ExistsSublink => Some(ColumnName::Known("exists".to_string())),
+        SubLinkType::ArraySublink => Some(ColumnName::Known("array".to_string())),
+        SubLinkType::ExprSublink => {
+            let Some(Node::SelectStmt(select)) = &sub_link.subselect.as_deref()?.node else {
+                return None;
+            };
+            // A set operation names its columns after its leftmost SELECT.
+            let mut leftmost: &pg_query::protobuf::SelectStmt = select;
+            while is_set_operation(leftmost) {
+                leftmost = leftmost.larg.as_deref()?;
+            }
+            // VALUES names its columns column1, column2, and so on.
+            if leftmost.target_list.is_empty() && !leftmost.values_lists.is_empty() {
+                return Some(ColumnName::Known("column1".to_string()));
+            }
+            let Some(Node::ResTarget(target)) = &leftmost.target_list.first()?.node else {
+                return None;
+            };
+            if !target.name.is_empty() {
+                return Some(ColumnName::Known(target.name.clone()));
+            }
+            let value = target.val.as_deref()?;
+            let is_star = match &value.node {
+                Some(Node::AStar(_)) => true,
+                Some(Node::ColumnRef(col_ref)) => col_ref
+                    .fields
+                    .last()
+                    .is_some_and(|f| matches!(f.node, Some(Node::AStar(_)))),
+                _ => false,
+            };
+            if is_star {
+                return Some(ColumnName::OfStarSubquery);
+            }
+            Some(
+                derived_column_name(value)
+                    .unwrap_or_else(|| ColumnName::Known("?column?".to_string())),
+            )
+        }
+        _ => None,
+    }
 }
 
 fn cast_or_case_name(node: &pg_query::protobuf::Node) -> Option<String> {
@@ -9234,8 +9454,8 @@ fn is_decimal_number(text: &str) -> bool {
 /// Writes a hex (`0x`), octal (`0o`) or binary (`0b`) integer literal in
 /// decimal digits. Turso's numeric literal parser reads only decimal and hex
 /// text, and reads hex the SQLite way, so a value above i64 wraps around.
-/// Returns `None` for a decimal literal.
-fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
+/// Strip digit separators before deciding whether a value fits in an integer.
+fn decimal_literal(literal: &str) -> String {
     let literal = literal.replace('_', "");
     let (sign, unsigned) = match literal.strip_prefix('-') {
         Some(rest) => ("-", rest),
@@ -9245,13 +9465,13 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
         Some("0x" | "0X") => 16,
         Some("0o" | "0O") => 8,
         Some("0b" | "0B") => 2,
-        _ => return None,
+        _ => return literal,
     };
     // Decimal digits, least significant first. A literal can be longer than
     // any integer type, so the digits are converted one at a time.
     let mut decimal = vec![0u32];
     for c in unsigned[2..].chars() {
-        let mut carry = c.to_digit(radix)?;
+        let mut carry = c.to_digit(radix).expect("the parser checked each digit");
         for digit in decimal.iter_mut() {
             let value = *digit * radix + carry;
             *digit = value % 10;
@@ -9267,7 +9487,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
         .rev()
         .map(|d| char::from_digit(*d, 10).unwrap())
         .collect();
-    Some(format!("{sign}{digits}"))
+    format!("{sign}{digits}")
 }
 
 /// Extract an integer value from a DefElem's arg node.
@@ -9275,10 +9495,7 @@ fn extract_def_elem_int(elem: &pg_query::protobuf::DefElem) -> Option<i64> {
     use pg_query::protobuf::node::Node;
     match elem.arg.as_ref().and_then(|n| n.node.as_ref()) {
         Some(Node::Integer(i)) => Some(i.ival as i64),
-        Some(Node::Float(f)) => non_decimal_literal_as_decimal(&f.fval)
-            .unwrap_or_else(|| f.fval.clone())
-            .parse::<i64>()
-            .ok(),
+        Some(Node::Float(f)) => decimal_literal(&f.fval).parse::<i64>().ok(),
         _ => None,
     }
 }
@@ -10449,10 +10666,11 @@ pub fn unnamed_index_name<E>(
             continue;
         };
         let name = if elem.name.is_empty() {
-            elem.expr
-                .as_deref()
-                .and_then(derived_column_name)
-                .unwrap_or_else(|| "expr".to_string())
+            match elem.expr.as_deref().and_then(derived_column_name) {
+                Some(ColumnName::Known(name)) => name,
+                // PostgreSQL refuses a subquery in an index expression.
+                Some(ColumnName::OfStarSubquery) | None => "expr".to_string(),
+            }
         } else {
             elem.name.clone()
         };
@@ -10742,6 +10960,60 @@ pub fn try_extract_drop_relations(parse_result: &ParseResult) -> Option<PgDropRe
     })
 }
 
+/// TRUNCATE that names several tables. The frontend runs one TRUNCATE per
+/// table, in the order written.
+#[derive(Debug, Clone)]
+pub struct PgTruncateStmt {
+    /// The parts of each name: the table, or its schema and the table.
+    pub names: Vec<Vec<String>>,
+}
+
+/// Extracts a TRUNCATE of several tables for the frontend to run.
+fn try_extract_truncate(parse_result: &ParseResult) -> Result<Option<PgTruncateStmt>, ParseError> {
+    use pg_query::NodeRef;
+
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::TruncateStmt(truncate), ..)) = nodes.first() else {
+        return Ok(None);
+    };
+    if truncate.relations.len() < 2 {
+        return Ok(None);
+    }
+    check_truncate_options(truncate)?;
+    let mut names = Vec::with_capacity(truncate.relations.len());
+    for node in &truncate.relations {
+        let Some(pg_query::protobuf::node::Node::RangeVar(rv)) = &node.node else {
+            return Err(ParseError::internal_error("TRUNCATE: missing table name"));
+        };
+        if !rv.catalogname.is_empty() {
+            return Err(ParseError::not_supported("a cross-database reference"));
+        }
+        let mut parts = Vec::with_capacity(2);
+        if !rv.schemaname.is_empty() {
+            parts.push(rv.schemaname.clone());
+        }
+        parts.push(rv.relname.clone());
+        names.push(parts);
+    }
+    Ok(Some(PgTruncateStmt { names }))
+}
+
+fn check_truncate_options(truncate: &pg_query::protobuf::TruncateStmt) -> Result<(), ParseError> {
+    if truncate.restart_seqs {
+        return Err(
+            ParseError::not_supported("TRUNCATE ... RESTART IDENTITY").with_hint(
+                "Run TRUNCATE, then run SELECT setval('seq', 1, false) for each sequence the table's columns own (use its start value if that is not 1).",
+            ),
+        );
+    }
+    if truncate.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32 {
+        return Err(ParseError::not_supported("TRUNCATE ... CASCADE").with_hint(
+            "Remove CASCADE, and list the referencing tables in the same TRUNCATE statement.",
+        ));
+    }
+    Ok(())
+}
+
 /// A REFRESH MATERIALIZED VIEW statement. Turso materialized views are live
 /// (auto-updating), so REFRESH does nothing.
 #[derive(Debug, Clone)]
@@ -10800,7 +11072,9 @@ pub fn is_drop_matview(parse_result: &ParseResult) -> bool {
 pub struct PgGrantStmt {
     /// `REVOKE ... FROM roles` rather than `GRANT ... TO roles`.
     pub revoke: bool,
-    pub privileges: Vec<ast::Privilege>,
+    /// The privileges, each with the columns that it is on, such as
+    /// `SELECT (a, b)`. Only a privilege on tables can have columns.
+    pub privileges: Vec<ast::AccessPrivilege>,
     /// `ON SEQUENCE` or `ON ALL SEQUENCES IN SCHEMA` rather than tables.
     pub on_sequences: bool,
     pub tables: PgGrantTables,
@@ -10846,9 +11120,9 @@ impl PgGrantee {
 }
 
 /// Extracts a GRANT or REVOKE statement on tables, sequences or schemas.
-/// Only privileges on whole relations and on schemas are stored, so column
-/// privileges, other objects, grant options and `GRANTED BY` are rejected
-/// rather than reported as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
+/// Only privileges on relations, on their columns and on schemas are stored,
+/// so other objects, grant options and `GRANTED BY` are rejected rather than
+/// reported as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
 /// privilege depends on another, so both revoke the same.
 pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStmt>, ParseError> {
     use pg_query::protobuf::node::Node;
@@ -10870,37 +11144,55 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
             "{statement} on objects other than tables, sequences and schemas"
         )));
     };
+    // As in PostgreSQL, only a statement on tables can have privileges on
+    // columns.
+    let columns_allowed = !on_schemas && !on_sequences;
+    let mut privileges: Vec<ast::AccessPrivilege> = Vec::new();
     // pg_query gives `ALL [PRIVILEGES]` as no privileges.
-    let privileges = if grant.privileges.is_empty() {
-        vec![ast::Privilege::All]
-    } else {
-        grant
-            .privileges
+    if grant.privileges.is_empty() {
+        privileges.push(ast::Privilege::All.into());
+    }
+    for privilege in &grant.privileges {
+        let Some(Node::AccessPriv(privilege)) = &privilege.node else {
+            return Err(ParseError::internal_error(format!(
+                "{statement}: unexpected privilege node"
+            )));
+        };
+        if privilege.cols.is_empty() {
+            let privilege = if on_schemas {
+                schema_privilege(&privilege.priv_name)?
+            } else {
+                relation_privilege(&privilege.priv_name, on_sequences)?
+            };
+            privileges.push(privilege.into());
+            continue;
+        }
+        if !columns_allowed {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_INVALID_GRANT_OPERATION,
+                "column privileges are only valid for relations",
+            ));
+        }
+        let columns = privilege
+            .cols
             .iter()
-            .map(|privilege| {
-                let Some(Node::AccessPriv(privilege)) = &privilege.node else {
-                    return Err(ParseError::internal_error(format!(
-                        "{statement}: unexpected privilege node"
-                    )));
-                };
-                if on_schemas {
-                    if !privilege.cols.is_empty() {
-                        return Err(ParseError::sqlstate(
-                            SQLSTATE_INVALID_GRANT_OPERATION,
-                            "column privileges are only valid for relations",
-                        ));
-                    }
-                    return schema_privilege(&privilege.priv_name);
-                }
-                if !privilege.cols.is_empty() {
-                    return Err(ParseError::not_supported(format!(
-                        "{statement} of column privileges"
-                    )));
-                }
-                relation_privilege(&privilege.priv_name, on_sequences)
+            .map(|column| match &column.node {
+                Some(Node::String(column)) => Ok(ast::Name::exact(column.sval.clone())),
+                _ => Err(ParseError::internal_error(format!(
+                    "{statement}: unexpected column node"
+                ))),
             })
-            .collect::<Result<_, _>>()?
-    };
+            .collect::<Result<_, _>>()?;
+        privileges.push(ast::AccessPrivilege {
+            // pg_query gives `ALL [PRIVILEGES] (columns)` as no name.
+            privilege: if privilege.priv_name.is_empty() {
+                ast::Privilege::All
+            } else {
+                relation_privilege(&privilege.priv_name, false)?
+            },
+            columns,
+        });
+    }
     if grant.grant_option {
         return Err(ParseError::not_supported(if grant.is_grant {
             "GRANT ... WITH GRANT OPTION"
@@ -11524,6 +11816,7 @@ pub enum FrontendStmt {
     DropRelations(PgDropRelationsStmt),
     CreateFunction(Box<PgCreateFunctionStmt>),
     DropFunction(PgDropFunctionStmt),
+    Truncate(PgTruncateStmt),
     RefreshMatview(PgRefreshMatviewStmt),
     CommentOn(PgCommentOnStmt),
     Grant(PgGrantStmt),
@@ -11574,6 +11867,9 @@ pub fn frontend_stmt(
     }
     if let Some(stmt) = try_extract_drop_relations(parse_result) {
         return Ok(Some(FrontendStmt::DropRelations(stmt)));
+    }
+    if let Some(stmt) = try_extract_truncate(parse_result)? {
+        return Ok(Some(FrontendStmt::Truncate(stmt)));
     }
     if let Some(stmt) = try_extract_refresh_matview(parse_result)? {
         return Ok(Some(FrontendStmt::RefreshMatview(stmt)));
@@ -13042,6 +13338,7 @@ mod tests {
                 FrontendStmt::DropRelations(_) => "drop relations",
                 FrontendStmt::CreateFunction(_) => "create function",
                 FrontendStmt::DropFunction(_) => "drop function",
+                FrontendStmt::Truncate(_) => "truncate",
                 FrontendStmt::RefreshMatview(_) => "refresh matview",
                 FrontendStmt::CommentOn(_) => "comment on",
                 FrontendStmt::Grant(_) => "grant",
@@ -13068,6 +13365,7 @@ mod tests {
                 "create function",
             ),
             ("DROP FUNCTION IF EXISTS app.f(int)", "drop function"),
+            ("TRUNCATE a, b", "truncate"),
             ("REFRESH MATERIALIZED VIEW mv", "refresh matview"),
             ("COMMENT ON TABLE t IS 'x'", "comment on"),
             ("GRANT SELECT ON t TO alice", "grant"),
@@ -16612,6 +16910,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn create_table_reports_the_names_that_it_chooses() {
+        let sql = "CREATE TABLE s.t (a int REFERENCES p CHECK (a > 0), \
+                   CONSTRAINT t_a_fkey1 FOREIGN KEY (a) REFERENCES p, CHECK (a < 9))";
+        let parsed = crate::parse(sql).unwrap();
+        // A constraint of the schema has the name t_a_fkey, and a constraint
+        // of the statement has the name t_a_fkey1.
+        let translated = PostgreSQLTranslator::new()
+            .with_constraint_name_check(|schema, table, name| {
+                assert_eq!((schema, table), (Some("s"), "t"));
+                NameUse {
+                    relation: name == "t_a_check",
+                    constraint: name == "t_a_fkey",
+                    constraint_of_table: false,
+                }
+            })
+            .translate_with_prereqs(&parsed)
+            .unwrap();
+        let chosen: Vec<(&str, &str)> = translated
+            .chosen_constraint_names
+            .iter()
+            .map(|(location, name)| (&sql[*location..*location + 5], name.as_str()))
+            .collect();
+        assert_eq!(
+            chosen,
+            [
+                ("REFER", "t_a_fkey2"),
+                ("CHECK", "t_a_check"),
+                ("CHECK", "t_a_check1")
+            ]
+        );
+    }
+
     /// Translates `sql`, an ALTER TABLE ADD CONSTRAINT statement, for a schema
     /// that uses each name as `name_use` says. Returns the name of the new
     /// constraint, or the SQLSTATE and the message of the error.
@@ -17596,7 +17927,7 @@ mod tests {
             .unwrap(),
             Some(PgGrantStmt {
                 revoke: false,
-                privileges: vec![ast::Privilege::Select],
+                privileges: vec![ast::Privilege::Select.into()],
                 on_sequences: false,
                 tables: PgGrantTables::Named(vec![
                     ast::QualifiedName::single(exact_name("t")),
@@ -17615,14 +17946,25 @@ mod tests {
             grant("GRANT SELECT ON ALL TABLES IN SCHEMA public, app TO anon").unwrap(),
             Some(PgGrantStmt {
                 revoke: false,
-                privileges: vec![ast::Privilege::Select],
+                privileges: vec![ast::Privilege::Select.into()],
                 on_sequences: false,
                 tables: PgGrantTables::AllInSchemas(vec!["public".to_string(), "app".to_string()]),
                 roles: vec![PgGrantee::Role("anon".to_string())],
             })
         );
         assert_eq!(grant("SELECT 1").unwrap(), None);
-        let privileges = |sql: &str| grant(sql).unwrap().unwrap().privileges;
+        let privileges = |sql: &str| -> Vec<ast::Privilege> {
+            grant(sql)
+                .unwrap()
+                .unwrap()
+                .privileges
+                .into_iter()
+                .map(|privilege| {
+                    assert!(privilege.columns.is_empty());
+                    privilege.privilege
+                })
+                .collect()
+        };
         assert_eq!(
             privileges("GRANT INSERT, update, DELETE, TRUNCATE ON t TO alice"),
             vec![
@@ -17678,7 +18020,7 @@ mod tests {
             ),
             Some(PgGrantStmt {
                 revoke: true,
-                privileges: vec![ast::Privilege::Select, ast::Privilege::Insert],
+                privileges: vec![ast::Privilege::Select.into(), ast::Privilege::Insert.into()],
                 on_sequences: false,
                 tables: PgGrantTables::Named(vec![
                     ast::QualifiedName::single(exact_name("t")),
@@ -17696,7 +18038,7 @@ mod tests {
             revoke("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon"),
             Some(PgGrantStmt {
                 revoke: true,
-                privileges: vec![ast::Privilege::All],
+                privileges: vec![ast::Privilege::All.into()],
                 on_sequences: true,
                 tables: PgGrantTables::AllInSchemas(vec!["public".to_string()]),
                 roles: vec![PgGrantee::Role("anon".to_string())],
@@ -17722,7 +18064,7 @@ mod tests {
             grant("GRANT USAGE, CREATE ON SCHEMA auth, \"App\" TO PUBLIC, alice"),
             Some(PgGrantStmt {
                 revoke: false,
-                privileges: vec![ast::Privilege::Usage, ast::Privilege::Create],
+                privileges: vec![ast::Privilege::Usage.into(), ast::Privilege::Create.into()],
                 on_sequences: false,
                 tables: PgGrantTables::Schemas(vec!["auth".to_string(), "App".to_string()]),
                 roles: vec![PgGrantee::Public, PgGrantee::Role("alice".to_string())],
@@ -17732,7 +18074,7 @@ mod tests {
             grant("REVOKE ALL PRIVILEGES ON SCHEMA auth FROM alice CASCADE"),
             Some(PgGrantStmt {
                 revoke: true,
-                privileges: vec![ast::Privilege::All],
+                privileges: vec![ast::Privilege::All.into()],
                 on_sequences: false,
                 tables: PgGrantTables::Schemas(vec!["auth".to_string()]),
                 roles: vec![PgGrantee::Role("alice".to_string())],
@@ -17766,15 +18108,52 @@ mod tests {
     }
 
     #[test]
-    fn grant_other_than_on_whole_tables_is_not_supported() {
+    fn grant_names_its_column_privileges() {
+        let grant = |sql: &str| {
+            try_extract_grant(&crate::parse(sql).unwrap())
+                .unwrap()
+                .unwrap()
+        };
+        let on_columns = |privilege, columns: &[&str]| ast::AccessPrivilege {
+            privilege,
+            columns: columns.iter().map(|column| exact_name(*column)).collect(),
+        };
+
+        let mixed = grant("GRANT SELECT (a, \"B\"), INSERT, UPDATE (c) ON t TO alice");
+        assert!(!mixed.revoke);
+        assert_eq!(
+            mixed.privileges,
+            vec![
+                on_columns(ast::Privilege::Select, &["a", "B"]),
+                ast::Privilege::Insert.into(),
+                on_columns(ast::Privilege::Update, &["c"]),
+            ]
+        );
+
+        let all = grant("REVOKE ALL (a) ON t FROM alice");
+        assert!(all.revoke);
+        assert_eq!(
+            all.privileges,
+            vec![on_columns(ast::Privilege::All, &["a"])]
+        );
+
+        // The frontend refuses a privilege that a column cannot have.
+        assert_eq!(
+            grant("GRANT DELETE (a) ON t TO alice").privileges,
+            vec![on_columns(ast::Privilege::Delete, &["a"])]
+        );
+    }
+
+    #[test]
+    fn grant_other_than_on_tables_columns_and_schemas_is_not_supported() {
         for (sql, message) in [
             (
-                "GRANT SELECT (a) ON t TO alice",
-                "GRANT of column privileges is not supported",
+                "GRANT SELECT (a) ON SEQUENCE s TO alice",
+                "column privileges are only valid for relations",
             ),
             (
-                "GRANT SELECT, UPDATE (a) ON t TO alice",
-                "GRANT of column privileges is not supported",
+                "GRANT SELECT (a) ON ALL SEQUENCES IN SCHEMA public TO alice",
+                "column privileges are only valid for relations",
             ),
             (
                 "GRANT INSERT ON SEQUENCE s TO alice",
@@ -17819,10 +18198,6 @@ mod tests {
             (
                 "REVOKE SELECT ON t FROM alice GRANTED BY postgres",
                 "REVOKE ... GRANTED BY is not supported",
-            ),
-            (
-                "REVOKE SELECT (a) ON t FROM alice",
-                "REVOKE of column privileges is not supported",
             ),
             (
                 "REVOKE EXECUTE ON FUNCTION f() FROM alice",

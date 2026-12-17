@@ -25,8 +25,9 @@ pub(crate) fn type_expr(
     expr: &mut ast::Expr,
     context: &dyn ast::TypingContext,
     typing: TypingMode,
+    catalog: &dyn Catalog,
 ) -> Result<()> {
-    match turso_pg_typing::type_expr(expr, &RegisteredNames, context) {
+    match turso_pg_typing::type_expr(expr, catalog, context) {
         Ok((typed, _)) => {
             *expr = typed;
             return Ok(());
@@ -49,7 +50,7 @@ pub(crate) fn type_expr(
     walk_expr_mut(expr, &mut |node| {
         // A constant or a column alone keeps its node, because the
         // hand-written rules of the expression that holds it read that node.
-        match turso_pg_typing::type_expr(node, &RegisteredNames, context) {
+        match turso_pg_typing::type_expr(node, catalog, context) {
             Ok((typed @ (ast::Expr::TypedCall { .. } | ast::Expr::Coalesce { .. }), _)) => {
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
@@ -80,24 +81,16 @@ fn not_boolean(construct: &str, found: ast::DialectType) -> turso_core::LimboErr
 pub(crate) fn expr_type(
     expr: &ast::Expr,
     context: &dyn ast::TypingContext,
+    catalog: &dyn Catalog,
 ) -> Option<ast::DialectType> {
-    turso_pg_typing::expr_type(expr, &RegisteredNames, context)
-}
-
-/// The type that a column declared as `name` has: the built-in type that
-/// tursopg registers under that name.
-pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {
-    let oid = RegisteredNames.type_oid(name)?;
-    Some(ast::DialectType {
-        id: ast::TypeId(oid),
-        modifier: ast::TypeMod::NONE,
-    })
+    turso_pg_typing::expr_type(expr, catalog, context)
 }
 
 /// The PostgreSQL catalog, where a type name is found as tursopg registers
 /// it. The translator writes the names of the registered types, such as
 /// bigint, not the pg_type names, such as int8.
-struct RegisteredNames;
+#[derive(Debug, Default)]
+pub(crate) struct RegisteredNames;
 
 impl Catalog for RegisteredNames {
     fn type_oid(&self, name: &str) -> Option<u32> {

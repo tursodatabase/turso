@@ -914,8 +914,10 @@ fn translate_cast_expr(
                     Some(resolved) => resolved.primitive,
                     None => cast_type_name.clone(),
                 };
+            // emit_array_encode_as() reads the type of the elements from a
+            // column. No code reads the name of this column.
             let mut column = Column::new(
-                None,
+                "cast".to_string(),
                 element_type_name,
                 None,
                 None,
@@ -1091,7 +1093,8 @@ pub(crate) fn apply_dialect_cast(
     let Some(type_name) = type_name else {
         return Ok(CastDecision::EngineRules);
     };
-    use super::expr_type::{cast_source_of, type_ref_of_name, written_type_params};
+
+    use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
     let source = || {
         cast_source_of(
             operand,
@@ -1099,15 +1102,19 @@ pub(crate) fn apply_dialect_cast(
             resolver.schema(),
         )
     };
-    let target = type_ref_of_name(
-        &crate::util::dequote(&type_name.name),
-        type_name.array_dimensions,
-        written_type_params(type_name)
-            .into_iter()
-            .map(|param| *param)
-            .collect(),
+    let target = cast_target_of(
+        type_ref_of_name(
+            &crate::util::dequote(&type_name.name),
+            type_name.array_dimensions,
+            written_type_params(type_name)
+                .into_iter()
+                .map(|param| *param)
+                .collect(),
+            resolver.schema(),
+        ),
         resolver.schema(),
-    );
+    )?;
+
     resolver
         .catalog
         .dialect
@@ -2247,11 +2254,7 @@ fn translate_function_call_star_expr(
                     // Add column name as a string literal
                     // Note: ast::Literal::String values must be wrapped in single quotes
                     // because sanitize_string() strips the first and last character
-                    let col_name = col
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("column{}", col_idx + 1));
-                    let quoted_col_name = format!("'{col_name}'");
+                    let quoted_col_name = format!("'{}'", col.name);
                     args.push(Box::new(ast::Expr::Literal(ast::Literal::String(
                         quoted_col_name,
                     ))));
@@ -3265,7 +3268,7 @@ fn translate_parameter_expr(
         | ast::ParameterKind::Numbered
         | ast::ParameterKind::Declared(_)
         | ast::ParameterKind::Named(_) => {
-            let index = program.register_parameter(parameter);
+            let index = program.parameters.register_parameter(parameter);
             program.emit_insn(Insn::Variable {
                 index,
                 dest: target_register,

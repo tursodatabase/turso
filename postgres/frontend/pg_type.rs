@@ -49,11 +49,12 @@ pub(crate) use datetime::interval::{
     IntervalOperator, StoredInterval, INTERVAL_AVG, INTERVAL_SUM,
 };
 pub(crate) use datetime::{
-    date_finite, date_out_of_range, date_text, date_to_timestamp, interval_finite,
-    register_date_operator_functions, register_datetime_functions, time_out_of_range, time_text,
-    timestamp_at_zone, timestamp_finite, timestamp_from_unix, timestamp_json_text,
-    timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamp_to_time,
-    timestamptz_at_zone, timestamptz_json_text, timestamptz_text, truncate_timestamp, DateOperator,
+    date_finite, date_out_of_range, date_text, date_to_timestamp, foreign_key_conversion,
+    interval_finite, register_date_operator_functions, register_datetime_functions,
+    time_out_of_range, time_text, timestamp_at_zone, timestamp_finite, timestamp_from_unix,
+    timestamp_json_text, timestamp_out_of_range, timestamp_text, timestamp_to_date,
+    timestamp_to_time, timestamptz_at_zone, timestamptz_json_text, timestamptz_text,
+    truncate_timestamp, DateOperator,
 };
 pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
@@ -61,6 +62,7 @@ pub use integer::IntegerType;
 pub(crate) use integer_casts::register_integer_cast_functions;
 pub(crate) use integer_comparisons::register_integer_comparison_functions;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
+pub(crate) use json::json_array_length;
 pub(crate) use length::{
     bpchar_length_coercion, length_coercion_function, varchar_length_coercion,
 };

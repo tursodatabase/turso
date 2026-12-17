@@ -67,12 +67,14 @@ pub struct Constraint {
     /// None for expression-index constraints.
     pub table_col_pos: Option<usize>,
     /// The expression constrained by this constraint, if it is not a simple column reference.
-    pub expr: Option<ast::Expr>,
+    /// Boxed, because few constraints have it and the planner makes a
+    /// constraint for each side of each WHERE term that a table can use.
+    pub expr: Option<Box<ast::Expr>>,
     /// For multi-index scan branches: the constraining expression and its affinity.
     /// When set, `get_constraining_expr` uses this instead of looking up in where_clause.
     /// This is needed because multi-index branches come from sub-expressions of an OR/AND,
-    /// not directly from a top-level WHERE term.
-    pub constraining_expr: Option<(ast::Operator, ast::Expr, Affinity)>,
+    /// not directly from a top-level WHERE term. Boxed for the same reason as `expr`.
+    pub(super) constraining_expr: Option<Box<(ast::Operator, ast::Expr, Affinity)>>,
     /// A bitmask representing the set of tables that appear on the *constraining* side
     /// of the comparison expression. For example, in SELECT * FROM t1,t2,t3 WHERE t1.x = t2.x + t3.x,
     /// the lhs_mask contains t2 and t3. Thus, this constraint can only be used if t2 and t3
@@ -174,7 +176,7 @@ impl Constraint {
     ) -> (ast::Operator, ast::Expr, Affinity) {
         // For multi-index branches, use the pre-computed constraining expression
         if let Some(constraining) = &self.constraining_expr {
-            return constraining.clone();
+            return constraining.as_ref().clone();
         }
 
         let (idx, side) = self.where_clause_pos;
@@ -794,24 +796,27 @@ pub fn constraints_from_where_clause(
     // A term's collation is the same for every table it constrains, and
     // deciding it means working out the types of its operands, so each term's
     // collation is decided at most once, the first time a table needs it.
-    let mut term_collations: Vec<Option<CollationSeq>> = vec![None; where_clause.len()];
-    table_references
-        .joined_tables()
-        .iter()
-        .map(|table_reference| {
-            table_constraints_from_where_clause(
-                table_reference,
-                where_clause,
-                &mut term_collations,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            )
-        })
-        .collect()
+    // Most WHERE clauses have a few terms, so the slots of 4 terms are inline.
+    let mut term_collations: SmallVec<[Option<CollationSeq>; 4]> =
+        smallvec::smallvec![None; where_clause.len()];
+    // A collect into a `Result` does not know the number of tables, so its
+    // list starts with room for 4 entries of 160 bytes, also for one table.
+    let joined_tables = table_references.joined_tables();
+    let mut constraints = Vec::with_capacity(joined_tables.len());
+    for table_reference in joined_tables {
+        constraints.push(table_constraints_from_where_clause(
+            table_reference,
+            where_clause,
+            &mut term_collations,
+            table_references,
+            available_indexes,
+            subqueries,
+            schema,
+            params,
+            resolver,
+        )?);
+    }
+    Ok(constraints)
 }
 
 /// Collect the [Constraint]s that `where_clause` puts on one table, and the
@@ -837,31 +842,36 @@ pub fn table_constraints_from_where_clause(
         .iter()
         .position(|c| c.is_rowid_alias());
 
+    // Room for a candidate for each index and for the rowid candidate below:
+    // a collect of a filter would make room for 4 candidates, also for a
+    // table without an index.
+    let indexes = available_indexes.indexes_for_table(table_reference.internal_id);
+    let mut candidates = Vec::with_capacity(indexes.map_or(0, |indexes| indexes.len()) + 1);
+    if let Some(indexes) = indexes {
+        candidates.extend(
+            indexes
+                .iter()
+                // Skip IndexMethod-based indexes (FTS, vector, etc.) - they use
+                // pattern matching rather than btree index scans
+                .filter(|index| index.index_method.is_none())
+                // A partial index can omit rows that a later RIGHT JOIN
+                // or FULL JOIN must keep.
+                .filter(|index| {
+                    index.where_clause.is_none()
+                        || !table_references
+                            .is_left_of_right_or_full_join(table_reference.internal_id)
+                })
+                .map(|index| ConstraintUseCandidate {
+                    index: Some(index.clone()),
+                    refs: Vec::new(),
+                }),
+        );
+    }
     let mut cs = TableConstraints {
         table_id: table_reference.internal_id,
         constraints: Vec::new(),
         temporary_index_terms: SmallVec::new(),
-        candidates: available_indexes
-            .indexes_for_table(table_reference.internal_id)
-            .map_or(Vec::new(), |indexes| {
-                indexes
-                    .iter()
-                    // Skip IndexMethod-based indexes (FTS, vector, etc.) - they use
-                    // pattern matching rather than btree index scans
-                    .filter(|index| index.index_method.is_none())
-                    // A partial index can omit rows that a later RIGHT JOIN
-                    // or FULL JOIN must keep.
-                    .filter(|index| {
-                        index.where_clause.is_none()
-                            || !table_references
-                                .is_left_of_right_or_full_join(table_reference.internal_id)
-                    })
-                    .map(|index| ConstraintUseCandidate {
-                        index: Some(index.clone()),
-                        refs: Vec::new(),
-                    })
-                    .collect()
-            }),
+        candidates,
     };
     // Add a candidate for the rowid index, which is always available when the table has a rowid alias.
     cs.candidates.push(ConstraintUseCandidate {
@@ -992,7 +1002,7 @@ pub fn table_constraints_from_where_clause(
                         subqueries,
                     ) =>
                     {
-                        (None, Some(constrained.clone()), false, None, None)
+                        (None, Some(Box::new(constrained.clone())), false, None, None)
                     }
                     _ => continue,
                 };
@@ -2476,7 +2486,7 @@ impl AccessMethodSearch<'_, '_> {
         // Store the pre-computed constraining expression for multi-index branches
         let stored_constraining_expr = operator
             .as_ast_operator()
-            .map(|ast_op| (ast_op, constraining_expr.clone(), affinity));
+            .map(|ast_op| Box::new((ast_op, constraining_expr.clone(), affinity)));
 
         let constraint = Constraint {
             where_clause_pos: (where_term_idx, side),

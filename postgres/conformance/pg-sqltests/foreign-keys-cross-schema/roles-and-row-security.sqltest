@@ -1,0 +1,104 @@
+# Foreign keys to another schema when the role of the session has no
+# privilege on the other table, or row-level security hides its rows, through
+# the PostgreSQL frontend. As in PostgreSQL, the checks and the actions of a
+# foreign key read and change the other table without the privileges and the
+# policies of the role.
+#
+# A role needs USAGE on the schema auth for each statement of its own that
+# names a table of auth. The checks and the actions of a foreign key need no
+# USAGE on the schema of the other table.
+#
+# PostgreSQL roles belong to the whole server, so every test uses its own
+# role name.
+
+@database :memory:
+
+setup users_and_profiles {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY, email text);
+    CREATE TABLE profiles (id int PRIMARY KEY, user_id int REFERENCES auth.users (id));
+    INSERT INTO auth.users VALUES (1, 'ada@example.com'), (2, 'bob@example.com');
+    INSERT INTO profiles VALUES (10, 1);
+}
+
+@setup users_and_profiles
+test insert-by-a-role-without-privileges-on-the-parent-is-accepted {
+    CREATE ROLE csfk_noparent_alice;
+    GRANT INSERT ON profiles TO csfk_noparent_alice;
+    SET ROLE csfk_noparent_alice;
+    INSERT INTO profiles VALUES (11, 2);
+    RESET ROLE;
+    SELECT id, user_id FROM profiles ORDER BY id;
+}
+expect {
+    10|1
+    11|2
+}
+
+test delete-by-a-role-without-privileges-on-the-child-cascades-into-a-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE customers (id int PRIMARY KEY);
+    CREATE TABLE app.orders (
+        id int PRIMARY KEY,
+        customer_id int REFERENCES public.customers (id) ON DELETE CASCADE
+    );
+    INSERT INTO customers VALUES (1), (2);
+    INSERT INTO app.orders VALUES (100, 1), (200, 2);
+    CREATE ROLE csfk_nochild_alice;
+    GRANT SELECT, DELETE ON customers TO csfk_nochild_alice;
+    SET ROLE csfk_nochild_alice;
+    DELETE FROM customers WHERE id = 1;
+    RESET ROLE;
+    SELECT id, customer_id FROM app.orders;
+}
+expect {
+    200|2
+}
+
+# auth.users has row-level security and no policy, so the role sees no user.
+# The check of the foreign key still finds user 2.
+@setup users_and_profiles
+test row-security-on-the-parent-does-not-hide-its-rows-from-the-check {
+    ALTER TABLE auth.users ENABLE ROW LEVEL SECURITY;
+    CREATE ROLE csfk_parentrls_alice;
+    GRANT USAGE ON SCHEMA auth TO csfk_parentrls_alice;
+    GRANT SELECT ON auth.users TO csfk_parentrls_alice;
+    GRANT INSERT ON profiles TO csfk_parentrls_alice;
+    SET ROLE csfk_parentrls_alice;
+    SELECT count(*) FROM auth.users;
+    INSERT INTO profiles VALUES (11, 2);
+    RESET ROLE;
+    SELECT id, user_id FROM profiles ORDER BY id;
+}
+expect {
+    0
+    10|1
+    11|2
+}
+
+# profiles has row-level security and no policy, so the role sees no profile.
+# The cascade still deletes the profile.
+test cascade-deletes-rows-of-another-schema-that-row-security-hides {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int REFERENCES auth.users (id) ON DELETE CASCADE
+    );
+    INSERT INTO auth.users VALUES (1);
+    INSERT INTO profiles VALUES (10, 1);
+    ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
+    CREATE ROLE csfk_cascaderls_alice;
+    GRANT USAGE ON SCHEMA auth TO csfk_cascaderls_alice;
+    GRANT SELECT, DELETE ON auth.users TO csfk_cascaderls_alice;
+    GRANT SELECT ON profiles TO csfk_cascaderls_alice;
+    SET ROLE csfk_cascaderls_alice;
+    SELECT count(*) FROM profiles;
+    DELETE FROM auth.users WHERE id = 1;
+    RESET ROLE;
+    SELECT count(*) FROM profiles;
+}
+expect {
+    0
+    0
+}

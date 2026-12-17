@@ -96,7 +96,7 @@ const SCRIPT: &[(&str, Kind, Expect)] = &[
         Kind::Write,
         Expect::Ok(TxState::Idle),
     ),
-    // RESTRICT: PostgreSQL reports 23001, tursopg may report 23503 (D-51).
+    // RESTRICT reports 23001 (restrict_violation).
     (
         "DELETE FROM auth.users WHERE id = 2",
         Kind::Write,

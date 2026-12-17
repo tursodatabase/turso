@@ -30,7 +30,6 @@ use crate::schema::{
     RelationKind, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
     SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
-use crate::security::permission::Object;
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::catalog::CatalogContext;
@@ -733,6 +732,7 @@ fn validate(
             resolver.dialect.supports_namespaces(),
             resolver.schema().ident_rules(),
             resolver.dialect.foreign_key_column_count_check(),
+            &*connection.dialect(),
         )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
@@ -872,8 +872,9 @@ fn check_foreign_key_targets(
 }
 
 /// Fails when the role lacks the REFERENCES privilege on the parent table of
-/// `fk`, as in PostgreSQL: the checks of the foreign key read the parent
-/// table. A parent that the schema does not have yet is the new table itself.
+/// `fk` and on a column that `fk` refers to, as in PostgreSQL: the checks of
+/// the foreign key read these columns of the parent table. A parent that the
+/// schema does not have yet is the new table itself.
 pub(crate) fn check_references_privilege(
     fk: &ForeignKey,
     database_id: usize,
@@ -886,7 +887,25 @@ pub(crate) fn check_references_privilege(
     let Some(parent) = parent else {
         return Ok(());
     };
-    roles::check_privilege(
+    let parent_columns: Vec<&str> = if fk.parent_columns.is_empty() {
+        parent
+            .primary_key_columns
+            .iter()
+            .map(|(column, _)| column.as_str())
+            .collect()
+    } else {
+        fk.parent_columns.iter().map(String::as_str).collect()
+    };
+    // A key that names a column that the parent does not have is an error of
+    // its own. Only the privilege on the table lets the statement get there.
+    let referenced: Option<Vec<&str>> = parent_columns
+        .iter()
+        .map(|column| {
+            let (_, column) = parent.get_column(column)?;
+            Some(column.name.as_str())
+        })
+        .collect();
+    roles::check_privilege_on_columns(
         resolver,
         connection,
         NamespaceRef {
@@ -895,7 +914,7 @@ pub(crate) fn check_references_privilege(
         },
         parent.name.as_str(),
         ast::Privilege::References,
-        || Object::Table(parent.name.as_str().to_string()),
+        &referenced.unwrap_or_default(),
     )
 }
 
@@ -1540,6 +1559,7 @@ fn emit_ctas_insert(
         resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
+        &*connection.dialect(),
     )?);
     // SQLite applies the derived CTAS affinity in MakeRecord. This keeps each
     // stored value consistent with the declared type of the CTAS column.
@@ -1851,6 +1871,7 @@ pub fn translate_create_table(
         resolver.catalog.dialect.supports_namespaces(),
         resolver.schema().ident_rules(),
         resolver.catalog.dialect.foreign_key_column_count_check(),
+        &*connection.dialect(),
     )?;
     // The schema of the table's database does the same when it loads the
     // table, so the catalog sees the table as a later statement will.
@@ -2099,10 +2120,16 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
         crate::translate::expr::expr_type::column_modifiers(column),
         resolver.schema(),
     );
+    // A DEFAULT is written to the column as an assignment is, so a domain
+    // takes it as the type the domain is based on.
+    let cast_target =
+        crate::translate::expr::expr_type::cast_target_of(column_type.clone(), resolver.schema())?;
+
     resolver.catalog.dialect.checks().check_column_default(
-        column.name.as_deref().unwrap_or_default(),
+        column.name.as_str(),
         &source,
         &column_type,
+        &cast_target,
     )
 }
 
@@ -2459,10 +2486,8 @@ pub fn translate_drop_table(
         );
     };
     let database_id = namespace.database_id;
-    let mangled_name = resolver.mangle_name(
-        namespace,
-        &normalize_ident(resolver.schema().ident_rules(), name),
-    );
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), name);
+    let mangled_name = resolver.mangle_name(namespace, &normalized_name);
 
     program.begin_write_on_database(database_id, resolver)?;
 
@@ -2480,13 +2505,13 @@ pub fn translate_drop_table(
         resolver,
         connection,
         namespace,
-        &normalize_ident(resolver.schema().ident_rules(), name),
+        &normalized_name,
     );
     let owned_sequences = if table.btree().is_some() && namespace.database_id == MAIN_DB_ID {
         resolver.catalog.dialect.owned_sequences(
             resolver.schema(),
             namespace.id,
-            &normalize_ident(resolver.schema().ident_rules(), name),
+            &normalized_name,
             None,
         )
     } else {
@@ -2497,7 +2522,7 @@ pub fn translate_drop_table(
         connection,
         namespace,
         &owned_sequences,
-        DroppedWithSequences::Table(&normalize_ident(resolver.schema().ident_rules(), name)),
+        DroppedWithSequences::Table(&normalized_name),
     )? {
         dependents.push(usage);
     }
@@ -2510,7 +2535,7 @@ pub fn translate_drop_table(
                         connection,
                         schema,
                         namespace.id,
-                        &normalize_ident(resolver.schema().ident_rules(), name),
+                        &normalized_name,
                     )
                 })
             ),
@@ -2523,7 +2548,6 @@ pub fn translate_drop_table(
     // bytecode.
     let scratch_reg = program.alloc_register();
     let table_name_and_root_page_register = program.alloc_register();
-    let normalized_name = normalize_ident(resolver.schema().ident_rules(), name);
     let indices: Vec<_> = resolver.with_schema(database_id, |s| {
         s.get_indices(namespace.id, tbl_name.name.as_str())
             .chain(s.get_unowned_backing_btrees(namespace.id, tbl_name.name.as_str()))
@@ -2611,7 +2635,7 @@ pub fn translate_drop_table(
         let sqlite_schema_cursor_id_1 =
             program.alloc_cursor_id(CursorType::BTreeTable(schema_table));
         let columns = crate::alloc::try_vec![Column::new(
-            Some("rowid".to_string()),
+            "rowid".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -2992,10 +3016,11 @@ pub(crate) enum DroppedWithSequences<'a> {
 /// Describes the first object that still calls a sequence function on one
 /// of `sequences` of `namespace` once `dropped` is gone: a column default,
 /// generated column, CHECK constraint, row security policy, index, view or
-/// trigger. Objects of the namespace that the connection is dropping do not
-/// count.
-// FIXME: this walks every expression the schema stores. Replace it with the
-// dependency rows of pg_depend once they are stored.
+/// trigger. Objects of a relation in the connection's removal scope do not
+/// count, because the statement removes them too.
+// FIXME(pg-depend): This finds the users of the sequences by walking every
+// expression that the schema stores. The pg_depend rows of the sequences
+// replace this scan.
 pub(crate) fn find_object_using_sequence(
     resolver: &Resolver,
     connection: &Connection,
@@ -3006,8 +3031,9 @@ pub(crate) fn find_object_using_sequence(
     if sequences.is_empty() {
         return Ok(None);
     }
-    let namespace_being_dropped = (namespace.database_id == MAIN_DB_ID)
-        .then(|| connection.namespace_being_dropped())
+
+    let removal_scope = (namespace.database_id == MAIN_DB_ID)
+        .then(|| connection.removal_scope())
         .flatten();
     let is_dropped_table = |owner_namespace: NamespaceId, table_name: &str| {
         owner_namespace == namespace.id
@@ -3025,24 +3051,23 @@ pub(crate) fn find_object_using_sequence(
         if database_id != namespace.database_id {
             return false;
         }
-        if namespace_being_dropped == Some(owner_namespace) {
+
+        if removal_scope
+            .as_ref()
+            .is_some_and(|scope| scope.removes(owner_namespace, owner.relation_name()))
+        {
             return true;
         }
         match owner {
             SchemaExprOwner::ColumnDefault { table, column } => {
                 is_dropped_table(owner_namespace, &table.legacy_name())
-                    || column.name.as_deref().is_some_and(|column| {
-                        is_dropped_column(owner_namespace, &table.legacy_name(), column)
-                    })
+                    || is_dropped_column(owner_namespace, &table.legacy_name(), &column.name)
             }
             SchemaExprOwner::CheckConstraint { table, constraint } => {
                 is_dropped_table(owner_namespace, &table.legacy_name())
                     || constraint.column.as_deref().is_some_and(|column| {
                         is_dropped_column(owner_namespace, &table.legacy_name(), column)
-                            && check_expr_references_column(
-                                &constraint.expr,
-                                &normalize_ident(resolver.schema().ident_rules(), column),
-                            )
+                            && check_expr_references_column(&constraint.expr, column)
                     })
             }
             SchemaExprOwner::GeneratedColumn { table, .. }
@@ -3070,8 +3095,11 @@ pub(crate) fn find_object_using_sequence(
     for (database_id, _, _) in connection.list_all_databases() {
         resolver.with_schema(database_id, |schema| {
             walk_schema_expressions(schema, dialect, &mut |owner_namespace, owner, expr| {
-                if usage.is_none() && !is_dropped(database_id, owner_namespace, &owner) {
+                // Most nodes call no sequence, so the owner test, which scans
+                // the removal scope and allocates, runs only on a call.
+                if usage.is_none() {
                     usage = checked_sequence_called_by(expr)
+                        .filter(|_| !is_dropped(database_id, owner_namespace, &owner))
                         .map(|sequence| (owner.to_string(), sequence));
                 }
                 Ok(if usage.is_some() {
@@ -3581,6 +3609,30 @@ pub fn translate_create_domain(
     }
     if let Some(ref def) = default {
         validate_type_expr(def, "domain DEFAULT", &resolver.catalog)?;
+        // A column of the domain takes this DEFAULT as a value of the base
+        // type, so the dialect checks it as the DEFAULT of a column of that
+        // type, named as the domain (as PostgreSQL's DefineDomain does).
+        let source = || {
+            crate::translate::expr::expr_type::cast_source_of(
+                def,
+                &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
+                resolver.schema(),
+            )
+        };
+        let base = crate::translate::expr::expr_type::type_ref_of_name(
+            &base_normalized,
+            0,
+            Vec::new(),
+            resolver.schema(),
+        );
+        let cast_target =
+            crate::translate::expr::expr_type::cast_target_of(base.clone(), resolver.schema())?;
+        resolver.catalog.dialect.checks().check_column_default(
+            &shown,
+            &source,
+            &base,
+            &cast_target,
+        )?;
     }
     // A CAST to the domain from its own CHECK or DEFAULT would run that
     // expression again without end.
@@ -3878,7 +3930,7 @@ fn find_type_use(
                 if type_registry_key(&column.ty_str) == registry_key {
                     return Ok(Some(format!(
                         "column {} in table {}",
-                        column.name.as_deref().unwrap_or("?"),
+                        column.name.as_str(),
                         table.legacy_name()
                     )));
                 }
@@ -4054,7 +4106,6 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         output: _,
         subscript: _,
         params_optional: _,
-        can_be_rowid_alias: _,
         array_element: _,
         sql: _,
         domain_checks,

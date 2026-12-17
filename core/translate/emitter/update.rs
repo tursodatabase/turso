@@ -48,6 +48,7 @@ use crate::{
         subquery::{emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery},
         trigger_exec::{
             fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
+            UpdatedColumns,
         },
         ProgramBuilder,
     },
@@ -505,7 +506,7 @@ fn prepare_update_write_phase(
     let returning_buffer = match plan.returning.as_deref() {
         Some(returning) if !returning.is_empty() => Some(ReturningBufferCtx::open(
             program,
-            &plan.target_table.table.legacy_name(),
+            &plan.target_table.table.legacy_name_ref(),
             returning,
             &target_tables,
         )?),
@@ -563,6 +564,7 @@ fn prepare_update_write_phase(
                 indexed: None,
                 plan_estimate: None,
                 row_filter: None,
+                permissions: None,
             }],
             vec![],
         );
@@ -577,6 +579,7 @@ fn prepare_update_write_phase(
             rowid_referenced: false,
             outer_join_may_null_extend: false,
             scope_depth: 0,
+            permissions: None,
         });
         // CTEs are also visible during the write phase, so add them here.
         for outer_ref in plan.from_tables.outer_query_refs() {
@@ -663,16 +666,7 @@ fn emit_notnull_constraint_check(
     skip_row_label: BranchOffset,
     resolver: &Resolver,
 ) -> crate::Result<()> {
-    let description = || {
-        format!(
-            "{}.{}",
-            table_name,
-            table_column
-                .name
-                .as_ref()
-                .expect("Column name must be present")
-        )
-    };
+    let description = || format!("{}.{}", table_name, table_column.name);
     match or_conflict {
         ResolveType::Ignore => {
             program.emit_insn(Insn::IsNull {
@@ -705,7 +699,7 @@ fn emit_notnull_constraint_check(
         // (non-null) value or the substituted default: a column may declare
         // DEFAULT (NULL), so substituting the default does not resolve the
         // violation and SQLite aborts.
-        let col_name = table_column.name.as_deref().unwrap_or("").to_string();
+        let col_name = table_column.name.clone();
         program.emit_insn(Insn::HaltIfNull {
             constraint_info: Some(Box::new(ConstraintInfo::not_null(table_name, col_name))),
             target_reg,
@@ -920,7 +914,7 @@ fn emit_update_column_values<'a>(
                     program.mark_last_insn_constant();
                     let mut updated = false;
                     if let Some(ddl_query_for_cdc_update) = column_ctx.cdc_update_alter_statement {
-                        if table_column.name.as_deref() == Some("sql") {
+                        if table_column.name == "sql" {
                             program.emit_string8(ddl_query_for_cdc_update.to_string(), new_value);
                             updated = true;
                         }
@@ -940,13 +934,11 @@ fn emit_update_column_values<'a>(
                 GeneratedType::NotGenerated | GeneratedType::Stored { .. } => {
                     let column_idx_in_index = column_ctx.index.as_ref().and_then(|(idx, _)| {
                         idx.columns.iter().position(|c| {
-                            table_column.name.as_ref().is_some_and(|tc_name| {
-                                crate::schema::ident::same(
-                                    table_references.ident_rules(),
-                                    &c.name,
-                                    tc_name,
-                                )
-                            })
+                            crate::schema::ident::same(
+                                table_references.ident_rules(),
+                                &c.name,
+                                &table_column.name,
+                            )
                         })
                     });
 
@@ -1232,16 +1224,13 @@ fn emit_update_insns<'a>(
     // BEFORE triggers set.
     let mut changed_columns = updated_column_indices;
     changed_columns.union_with(columns_modified_by_triggers)?;
-    let updated_column_names: Vec<_> = set_clauses
-        .iter()
-        .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-        .try_collect()?;
+    let updated_column_names = UpdatedColumns::SetClauses(set_clauses);
     let has_any_update_triggers = if let Some(btree_table) = target_table.table.btree() {
         has_triggers_including_temp(
             &t_ctx.resolver,
             update_namespace,
             TriggerEvent::Update,
-            Some(&updated_column_names),
+            Some(updated_column_names),
             &btree_table,
             connection,
         )
@@ -1315,7 +1304,7 @@ fn emit_update_insns<'a>(
         } else {
             None
         };
-    let table_name = target_table.table.legacy_name();
+    let table_name = target_table.table.legacy_name_ref();
     let start = if is_virtual_table { beg + 2 } else { beg + 1 };
     let target_btree = target_table.table.btree();
     let affected_columns = match target_btree.as_deref() {
@@ -1361,7 +1350,7 @@ fn emit_update_insns<'a>(
             update_namespace,
             TriggerEvent::Update,
             TriggerTime::Before,
-            Some(&updated_column_names),
+            Some(updated_column_names),
             &btree_table,
             connection,
         ),
@@ -1426,7 +1415,7 @@ fn emit_update_insns<'a>(
                 &t_ctx.resolver,
                 update_namespace,
                 TriggerEvent::Update,
-                Some(&updated_column_names),
+                Some(updated_column_names),
                 &btree_table,
                 connection,
             );
@@ -1618,6 +1607,8 @@ fn emit_update_insns<'a>(
     {
         let columns = target_table.table.columns();
         let is_strict = target_table.table.is_strict();
+        // One entry for each column and one for the rowid.
+        t_ctx.resolver.register_columns.reserve(columns.len() + 1);
         for (idx, col) in columns.iter().enumerate() {
             let register_column =
                 RegisterColumn::table_column(col, is_strict, t_ctx.resolver.schema());
@@ -1674,11 +1665,7 @@ fn emit_update_insns<'a>(
         let virtual_col_names: HashSet<String> = cols
             .iter()
             .filter(|c| c.is_virtual_generated())
-            .filter_map(|c| {
-                c.name
-                    .as_ref()
-                    .map(|n| normalize_ident(connection.ident_rules(), n))
-            })
+            .map(|c| normalize_ident(connection.ident_rules(), &c.name))
             .collect();
         let expr_references_virtual = |expr: &ast::Expr| {
             !virtual_col_names.is_empty()
@@ -1873,15 +1860,19 @@ fn emit_update_insns<'a>(
         }
 
         // Rows that row-level security does not let the role write fail
-        // before the CHECK constraints, as in PostgreSQL.
-        crate::translate::row_security::emit_row_checks(
-            program,
-            &mut t_ctx.resolver,
-            row_checks,
-            &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
-            effective_rowid_reg,
-            layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
-        )?;
+        // before the CHECK constraints, as in PostgreSQL. Most UPDATEs have
+        // no row checks, so the copy of the target table that the checks
+        // read is made only when there are checks.
+        if !row_checks.is_empty() {
+            crate::translate::row_security::emit_row_checks(
+                program,
+                &mut t_ctx.resolver,
+                row_checks,
+                &TableReferences::new(vec![target_table.as_ref().clone()], vec![]),
+                effective_rowid_reg,
+                layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
+            )?;
+        }
 
         if !btree_table.check_constraints.is_empty() {
             // As SQLite's checkConstraintUnchanged, a CHECK runs when it reads
@@ -2267,7 +2258,7 @@ fn emit_update_insns<'a>(
                     update_namespace,
                     TriggerEvent::Update,
                     TriggerTime::After,
-                    Some(&updated_column_names),
+                    Some(updated_column_names),
                     &btree_table,
                     connection,
                 );
@@ -2951,16 +2942,7 @@ fn emit_rowid_conflict_halt(
 ) {
     let table_name = target_table.table.name();
     let raw_desc = if let Some(idx) = rowid_alias_index {
-        table_name.to_string()
-            + "."
-            + target_table
-                .table
-                .columns()
-                .get(idx)
-                .unwrap()
-                .name
-                .as_ref()
-                .map_or("", |v| v)
+        table_name.to_string() + "." + target_table.table.columns().get(idx).unwrap().name.as_str()
     } else {
         table_name.to_string() + ".rowid"
     };
@@ -2975,7 +2957,7 @@ fn emit_rowid_conflict_halt(
                 .clone(),
             vec![rowid_alias_index.map_or_else(
                 || "rowid".to_string(),
-                |idx| target_table.table.columns()[idx].name.clone().unwrap(),
+                |idx| target_table.table.columns()[idx].name.clone(),
             )],
             vec![target_reg],
         ))),

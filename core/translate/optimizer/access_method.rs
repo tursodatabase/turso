@@ -2381,7 +2381,7 @@ fn materialized_subquery_ephemeral_index(
         }
         index_columns
             .push_within_capacity(IndexColumn {
-                name: column.name.clone().unwrap_or_default(),
+                name: column.name.clone(),
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,
@@ -2399,7 +2399,7 @@ fn materialized_subquery_ephemeral_index(
         }
         index_columns
             .push_within_capacity(IndexColumn {
-                name: column.name.clone().unwrap_or_default(),
+                name: column.name.clone(),
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: col_pos,

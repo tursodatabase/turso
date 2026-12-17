@@ -4136,7 +4136,16 @@ impl StateTransition for WriteRowStateMachine {
                     None
                 } else {
                     let row_data = self.row.data.as_ref().expect("table rows should have data");
-                    let mut record = ImmutableRecord::new(row_data.len())?;
+                    // The record takes a buffer from the record pool of the pager, and the
+                    // insert gives it back, so the checkpoint of each row needs no new buffer.
+                    let buf = self
+                        .cursor
+                        .read()
+                        .pager
+                        .cursors()
+                        .take_record_buf()
+                        .unwrap_or_else(crate::types::RecordBuf::alloc);
+                    let mut record = ImmutableRecord::from_buf(buf);
                     record.start_serialization(row_data)?;
                     Some(record)
                 };
@@ -4225,6 +4234,14 @@ impl StateTransition for WriteRowStateMachine {
                     IOResult::IO(io) => {
                         return Ok(TransitionResult::Io(io));
                     }
+                }
+                // The insert copied the record into the page.
+                if let Some(record) = self.record.take() {
+                    self.cursor
+                        .read()
+                        .pager
+                        .cursors()
+                        .recycle_record_buf(record.retire());
                 }
                 self.state = WriteRowState::Next;
                 Ok(TransitionResult::Continue)
@@ -7077,6 +7094,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // lookup finds the transaction after the remove above, and only the
             // connection of the transaction reads its write set.
             drop(tx.write_set.lock().take());
+            // For the same reason, free the room of the savepoint stack now. Each
+            // savepoint keeps a copy of the database header, so the room for the
+            // savepoints of a statement is about 1 KiB.
+            drop(std::mem::take(&mut *tx.savepoint_stack.write()));
             if held_checkpoint_read {
                 self.blocking_checkpoint_lock.unlock();
             }
@@ -9106,6 +9127,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Current epoch of `index_rows` key-set mutations; see the field docs.
     pub(crate) fn index_rows_epoch(&self) -> u64 {
         self.index_rows_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Returns the IndexInfo of the first key of the index when `is_usable`
+    /// accepts it. Each key keeps the IndexInfo of the cursor that inserted
+    /// it. Thus a cursor that shares this IndexInfo does not keep a copy alive
+    /// with each key that it inserts.
+    pub(super) fn shared_index_info(
+        &self,
+        index_id: MVTableId,
+        is_usable: impl FnOnce(&IndexInfo) -> bool,
+    ) -> Option<Arc<IndexInfo>> {
+        let rows = self.index_rows.get(&index_id)?;
+        let first = rows.value().front()?;
+        let metadata = &first.key().metadata;
+        is_usable(metadata).then(|| Arc::clone(metadata))
     }
 
     /// An index version was inserted, deleted or rolled back, or a key removed; see field docs.

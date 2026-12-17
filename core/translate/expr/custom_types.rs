@@ -854,8 +854,7 @@ pub(crate) fn emit_store_value(
 }
 
 /// Runs the COERCE of the type of the rowid alias column `column` on the
-/// rowid in `reg`. A rowid alias of a custom type has no ENCODE (see
-/// `Type::can_be_rowid_alias`).
+/// rowid in `reg`.
 pub(crate) fn emit_coerce_rowid(
     program: &mut ProgramBuilder,
     column: &Column,

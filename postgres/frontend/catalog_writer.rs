@@ -17,7 +17,10 @@ use turso_core::{
     SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
+use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
+
 use crate::catalog_table::Catalog;
+use crate::error::sqlstate_error;
 use crate::oids::{emit_allocate_oid, FIRST_NORMAL_OBJECT_ID};
 
 /// The cursors of one statement's writes to the stored table of a catalog.
@@ -83,6 +86,23 @@ impl CatalogWriter {
             object_oid_column: Some(catalog.object_oid_column()),
             ..writer
         }))
+    }
+
+    /// [`Self::open`] for a statement that needs the table. Fails when the
+    /// database has no such table, which only happens for a database that
+    /// the frontend never opened writable.
+    pub(crate) fn open_existing(
+        program: &mut ProgramBuilder,
+        schema: &Schema,
+        catalog: &Catalog,
+    ) -> Result<Self> {
+        Self::open(program, schema, catalog)?.ok_or_else(|| {
+            sqlstate_error(
+                SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                format!("the database has no {} table", catalog.name()),
+                None,
+            )
+        })
     }
 
     /// Opens the table `table_name` of the frontend in the main database and
@@ -171,7 +191,8 @@ impl CatalogWriter {
     /// The registers of a new row whose rowid is the next oid of the
     /// database. The rowid of a catalog table is the oid of the object that
     /// the row describes, so every catalog takes its oids here, from the one
-    /// counter of [`crate::oids`].
+    /// counter of [`crate::oids`]. The insert of the row puts the oid in the
+    /// column `oid` of a catalog whose `oid` is not the rowid.
     pub(crate) fn alloc_row_with_oid(
         &self,
         program: &mut ProgramBuilder,
@@ -499,4 +520,32 @@ impl CatalogWriter {
             raise_error_if_no_matching_entry: true,
         });
     }
+}
+
+/// Emits the text `{"<key>":<oid>}` into the register `dest`, with the oid
+/// that the register `oid_reg` holds. It is the stored form of a column of
+/// the type `pg_node_tree` whose row only names the object that has the
+/// expression. The statement only has the oid in a register, so the
+/// bytecode makes the text.
+pub(crate) fn emit_oid_reference(
+    program: &mut ProgramBuilder,
+    key: &str,
+    oid_reg: usize,
+    dest: usize,
+) {
+    program.emit_insn(Insn::String8 {
+        value: format!("{{\"{key}\":"),
+        dest,
+    });
+    program.emit_insn(Insn::Concat {
+        lhs: dest,
+        rhs: oid_reg,
+        dest,
+    });
+    let end_reg = program.emit_string8_new_reg("}".to_string());
+    program.emit_insn(Insn::Concat {
+        lhs: dest,
+        rhs: end_reg,
+        dest,
+    });
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::schema::BTreeCharacteristics;
+use crate::translate::plan::{result_column_name_from_subquery, NonFromClauseSubquery};
 use crate::vdbe::builder::CursorType;
 
 /// Emit literal values - shared between regular and RETURNING expression evaluation
@@ -118,13 +119,16 @@ pub fn emit_function_call(
 }
 
 /// Process a RETURNING clause, converting ResultColumn expressions into ResultSetColumn structures
-/// with proper column binding and alias handling.
+/// with proper column binding and alias handling. `subqueries` holds the
+/// planned subqueries of the clause.
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
+    subqueries: &[NonFromClauseSubquery],
+    resolver: &Resolver,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
-    // plan_subqueries_from_returning bound the names, so they are not bound
+    // bind_returning bound the names, so they are not bound
     // here again.
     crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
         |rc| match rc {
@@ -155,7 +159,13 @@ pub fn process_returning_clause(
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }
-                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
+                    Some(ast::As::ReplacedColumnName(_)) => (None, None),
+                    // A dialect can name a column without a name after a
+                    // scalar subquery in it.
+                    None => (
+                        result_column_name_from_subquery(expr, subqueries, resolver),
+                        None,
+                    ),
                 };
 
                 result_columns.push(ResultSetColumn {
@@ -165,6 +175,7 @@ pub fn process_returning_clause(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::of(expr, Some(&*table_references)),
                 });
             }
             ast::ResultColumn::Star => {
@@ -186,16 +197,17 @@ pub fn process_returning_clause(
 
                     result_columns.push(ResultSetColumn {
                         expr: column_expr,
-                        alias: column.name.clone(),
+                        alias: Some(column.name.clone()),
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
                         values_type: None,
+                        name_source: NameSource::Expression,
                     });
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                unreachable!("plan_subqueries_from_returning refuses TABLE.* in RETURNING")
+                unreachable!("bind_returning refuses TABLE.* in RETURNING")
             }
         }
     }
@@ -226,8 +238,12 @@ impl ReturningBufferCtx {
     ) -> Result<Self> {
         let columns = result_columns
             .iter()
-            .map(|column| {
-                let name = column.name(table_references).map(String::from);
+            .enumerate()
+            .map(|(index, column)| {
+                let name = column.name(table_references).map_or_else(
+                    || crate::translate::plan::default_column_name(index),
+                    String::from,
+                );
                 Column::new_default_text(name, String::new(), None)
             })
             .try_collect()?;

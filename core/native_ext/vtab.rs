@@ -54,6 +54,9 @@ pub trait VirtualTable: Debug + Send + Sync {
 }
 
 pub trait VirtualTableCursor: Send + Sync {
+    /// Starts a new scan with `args`. The engine can call it many times on
+    /// one cursor: for each row of an outer loop, and for each run of a
+    /// correlated subquery.
     fn filter(&mut self, args: &[Value], idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool>;
     fn next(&mut self) -> IOResultOr<bool>;
     fn column(&mut self, column: usize) -> IOResultOr<Value>;

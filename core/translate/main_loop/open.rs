@@ -65,7 +65,9 @@ impl OpenLoop {
         mode: OperationMode,
         subqueries: &mut [NonFromClauseSubquery],
     ) -> Result<()> {
-        let live_table_ids: HashSet<_> = join_order.iter().map(|member| member.table_id).collect();
+        // Only a hash join reads the ids of the tables in the join order, so
+        // the set is made at the first hash join.
+        let mut live_table_ids: Option<HashSet<_>> = None;
         // Each loop emits the terms of its own place, so the place of each
         // term is found once for all the loops.
         let placements = place_terms(
@@ -123,6 +125,9 @@ impl OpenLoop {
 
             match &table.op {
                 Operation::HashJoin(hash_join_op) => {
+                    let live_table_ids = live_table_ids.get_or_insert_with(|| {
+                        join_order.iter().map(|member| member.table_id).collect()
+                    });
                     HashProbeSetupEmitter::new(
                         program,
                         t_ctx,
@@ -135,7 +140,7 @@ impl OpenLoop {
                         loop_start,
                         loop_end,
                         next,
-                        &live_table_ids,
+                        live_table_ids,
                     )
                     .emit()?;
                 }

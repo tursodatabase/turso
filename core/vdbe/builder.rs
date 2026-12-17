@@ -12,7 +12,7 @@ use crate::{
     translate::{
         collate::CollationSeq,
         emitter::{MaterializedColumnRef, Resolver, TransactionMode},
-        plan::{ColumnMask, ResultSetColumn, TableReferences},
+        plan::{ColumnMask, NameSource, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
 };
@@ -294,7 +294,9 @@ pub struct ProgramBuilder {
     /// A span of instructions from (offset_start_inclusive, offset_end_exclusive),
     /// that are deemed to be compile-time constant and can be hoisted out of loops
     /// so that they get evaluated only once at the start of the program.
-    pub constant_spans: Vec<(usize, usize)>,
+    /// The list keeps four spans inline: a statement with a few parameters or
+    /// literals, such as a one-row INSERT, then needs no allocation for it.
+    pub constant_spans: smallvec::SmallVec<[(usize, usize); 4]>,
     /// Constant expressions that `resolve_expr` moved to the init section, with
     /// the register that holds the value of each. An equal constant reads that
     /// register instead of loading the value again, as SQLite's
@@ -344,10 +346,6 @@ pub struct ProgramBuilder {
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
-    /// Stack of views currently being expanded, keyed by `(database_id, name)`
-    /// so a view is distinguished from a same-named view in another attached or
-    /// temp schema. Used to detect self-referential views.
-    views_being_expanded: Vec<(usize, String)>,
     /// If this ProgramBuilder is building trigger subprogram, a ref to the trigger is stored here.
     pub trigger: Option<Arc<Trigger>>,
     pub table_reference_counter: TableRefIdCounter,
@@ -407,7 +405,7 @@ pub struct ProgramBuilder {
     pub trigger_conflict_override: Option<ResolveType>,
     /// Counter for CTE identity tracking. Each CTE definition gets a unique ID
     /// so that multiple references to the same CTE can share materialized data.
-    next_cte_id: usize,
+    pub(crate) next_cte_id: usize,
     /// Counter for subquery numbering in EXPLAIN QUERY PLAN output.
     next_subquery_eqp_id: usize,
     /// Write-context for union-typed columns: tells `union_value('tag', val)`
@@ -426,6 +424,9 @@ pub struct ProgramBuilder {
     /// `PreparedProgram::has_materialized_views`), so this can't go stale
     /// while the built program runs.
     has_materialized_views: bool,
+    /// The privileges on relations that the statement checks each time it
+    /// starts to run. The epilogue emits an instruction for each of them.
+    required_permissions: Vec<crate::security::permission::RelationPermissions>,
     /// Nesting level of this program: 0 for the program of a statement, and one
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
@@ -842,35 +843,6 @@ macro_rules! emit_explain {
 }
 
 impl ProgramBuilder {
-    /// Register an `ast::Parameter` in the parameter list. Returns the
-    /// `NonZeroUsize` index for use in `Insn::Variable`.
-    // Translation registers each parameter of a statement two times, and a
-    // multirow INSERT can have thousands of parameters.
-    #[inline]
-    pub fn register_parameter(&mut self, parameter: &ast::Parameter) -> NonZeroUsize {
-        let index = usize::try_from(parameter.index.get())
-            .expect("u32 parameter index must fit into usize")
-            .try_into()
-            .expect("parameter index must be non-zero");
-        match &parameter.kind {
-            ast::ParameterKind::Named(name) => {
-                self.parameters.push_named_at(name.as_ref(), index);
-            }
-            ast::ParameterKind::Numbered => {
-                self.parameters.push_numbered(index);
-            }
-            ast::ParameterKind::Anonymous | ast::ParameterKind::Declared(_) => {
-                self.parameters.push_index(index);
-            }
-            ast::ParameterKind::CallerColumn { .. } => {
-                unreachable!(
-                    "a statement does not bind a column of its caller: the Param opcode reads it"
-                )
-            }
-        }
-        index
-    }
-
     /// Run a nested emission scope without leaking its result-column register base
     /// into the surrounding builder state.
     pub fn with_scoped_result_cols_start<T>(
@@ -979,7 +951,7 @@ impl ProgramBuilder {
             next_hash_table_id: HASH_TABLE_ID_BASE,
             insns: Vec::with_capacity(opts.approx_num_insns),
             cursor_ref: Vec::with_capacity(opts.num_cursors),
-            constant_spans: Vec::new(),
+            constant_spans: smallvec::SmallVec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
             expr_depth: 0,
@@ -1019,10 +991,10 @@ impl ProgramBuilder {
             subquery_result_regs: HashMap::default(),
             next_cte_id: 0,
             materialized_ctes: HashMap::default(),
-            views_being_expanded: Vec::new(),
             next_subquery_eqp_id: 1,
             target_union_type: None,
             has_materialized_views: false,
+            required_permissions: Vec::new(),
             subprogram_depth,
         }
     }
@@ -1042,12 +1014,13 @@ impl ProgramBuilder {
         id
     }
 
-    /// Allocate a unique CTE identity. Each CTE definition in a query gets a unique ID
-    /// so that multiple references to the same CTE can share materialized data via OpenDup.
-    pub const fn alloc_cte_id(&mut self) -> usize {
-        let id = self.next_cte_id;
-        self.next_cte_id += 1;
-        id
+    pub(crate) fn binding(&mut self) -> crate::translate::bind::BindContext<'_> {
+        crate::translate::bind::BindContext::new(
+            self.ident_rules,
+            &mut self.table_reference_counter,
+            &mut self.next_cte_id,
+            self.trigger.is_some(),
+        )
     }
 
     /// Check if a CTE has already been materialized.
@@ -1059,36 +1032,6 @@ impl ProgramBuilder {
     /// Register a materialized CTE so that subsequent references can share it via OpenDup.
     pub fn register_materialized_cte(&mut self, cte_id: usize, info: MaterializedCteInfo) {
         self.materialized_ctes.insert(cte_id, info);
-    }
-
-    /// Expand a view with circular-reference tracking. Restore the stack even
-    /// when expansion returns an error.
-    pub fn with_view_expansion<T>(
-        &mut self,
-        database_id: usize,
-        name: &str,
-        expand: impl FnOnce(&mut Self) -> crate::Result<T>,
-    ) -> crate::Result<T> {
-        // check
-        if self
-            .views_being_expanded
-            .iter()
-            .any(|(db, n)| *db == database_id && n == name)
-        {
-            crate::bail_parse_error!("view {} is circularly defined", name);
-        }
-
-        // push
-        self.views_being_expanded
-            .push((database_id, name.to_owned()));
-
-        // expand
-        let result = expand(self);
-
-        // pop
-        self.views_being_expanded.pop();
-
-        result
     }
 
     /// The union type that `union_value()` resolves its tags against.
@@ -1410,7 +1353,7 @@ impl ProgramBuilder {
     }
 
     /// Get the index of the next constant span.
-    pub const fn constant_spans_next_idx(&self) -> usize {
+    pub fn constant_spans_next_idx(&self) -> usize {
         self.constant_spans.len()
     }
 
@@ -1655,6 +1598,7 @@ impl ProgramBuilder {
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
@@ -2640,6 +2584,14 @@ impl ProgramBuilder {
         self.flags.set_rollback(true);
     }
 
+    /// Makes the program check `relations` each time it starts to run.
+    pub(crate) fn require_permissions(
+        &mut self,
+        relations: Vec<crate::security::permission::RelationPermissions>,
+    ) {
+        self.required_permissions = relations;
+    }
+
     /// Clean up and finalize the program, resolving any remaining labels
     /// Note that although these are the final instructions, typically an SQLite
     /// query will jump to the Transaction instruction via init_label.
@@ -2700,6 +2652,15 @@ impl ProgramBuilder {
                         });
                     }
                 }
+            }
+
+            // The checks read the roles and the privileges, so they run
+            // after the transactions start, when the statement sees the
+            // schema that it runs with.
+            for relation in std::mem::take(&mut self.required_permissions) {
+                self.emit_insn(Insn::CheckPermissions {
+                    relation: Box::new(relation),
+                });
             }
 
             if !self.constant_spans.is_empty() {
