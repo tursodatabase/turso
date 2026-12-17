@@ -1433,7 +1433,7 @@ pub fn generate_drop_table<C: Capabilities>(
 ) -> Result<Stmt, GenError> {
     let policy = generator.policy();
     let schema = generator.schema();
-    let unreferenced: Vec<&Table> = match policy.dialect {
+    let mut candidates: Vec<&Table> = match policy.dialect {
         Dialect::Sqlite => Vec::new(),
         Dialect::Postgres => schema
             .tables
@@ -1441,17 +1441,61 @@ pub fn generate_drop_table<C: Capabilities>(
             .filter(|table| !is_referenced_by_another_table(schema, table))
             .collect(),
     };
-    let table = if unreferenced.is_empty() {
-        ctx.choose(&schema.tables)
-    } else {
-        ctx.choose(&unreferenced).copied()
+    if candidates.is_empty() {
+        candidates = schema.tables.iter().collect();
     }
-    .ok_or_else(|| GenError::schema_empty("tables"))?;
+    if candidates.is_empty() {
+        return Err(GenError::schema_empty("tables"));
+    }
+    let gap = KnownGap::DropTableUndercountsMissingParentInSqlite;
+    if policy.avoids(gap) {
+        let in_transaction = ctx.transaction().is_open();
+        let before = candidates.len();
+        candidates
+            .retain(|table| !drop_can_undercount_missing_parent(schema, table, in_transaction));
+        if candidates.len() < before {
+            ctx.record_avoided_gap(gap);
+        }
+    }
+    let Some(table) = ctx.choose(&candidates).copied() else {
+        // Every table would show the gap: write DROP TABLE IF EXISTS of a
+        // new name, which drops nothing.
+        let names = schema.tables.iter().map(|t| t.name.clone()).collect();
+        return Ok(Stmt::DropTable(DropTableStmt {
+            table: ctx.gen_unique_name("tbl", &names),
+            if_exists: true,
+        }));
+    };
 
     Ok(Stmt::DropTable(DropTableStmt {
         table: table.qualified_name(),
         if_exists: ctx.gen_bool_with_prob(policy.drop_table_config.if_exists_probability),
     }))
+}
+
+/// Whether DROP TABLE of `table` can show
+/// [`KnownGap::DropTableUndercountsMissingParentInSqlite`]: a foreign key of
+/// `table` has no parent table, and SQLite deletes the rows of `table`
+/// before it drops it. SQLite does that when a foreign key references
+/// `table`, or when deferred violations are open, which needs an open
+/// transaction.
+fn drop_can_undercount_missing_parent(
+    schema: &Schema,
+    table: &Table,
+    in_transaction: bool,
+) -> bool {
+    let has_missing_parent = table
+        .foreign_keys
+        .iter()
+        .any(|fk| schema.parent_of(fk).is_none());
+    let is_referenced = || {
+        schema
+            .tables
+            .iter()
+            .flat_map(|t| &t.foreign_keys)
+            .any(|fk| fk.parent_table == table.name && fk.parent_database == table.database)
+    };
+    has_missing_parent && (in_transaction || is_referenced())
 }
 
 /// Generate an ALTER TABLE statement.
