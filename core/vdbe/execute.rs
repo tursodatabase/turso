@@ -698,8 +698,8 @@ pub fn op_null(
         Insn::Null { dest, dest_end } | Insn::BeginSubrtn { dest, dest_end } => {
             let Some(dest_end) = *dest_end else {
                 state.registers.set_null(*dest);
-                if !state.rowsets.is_empty() {
-                    state.rowsets.remove(dest);
+                if let Some(rowsets) = state.rowsets.as_deref_mut() {
+                    rowsets.remove(dest);
                 }
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
@@ -711,9 +711,9 @@ pub fn op_null(
             // state. In SQLite the RowSet lives inside the register and is
             // destroyed by OP_Null; we keep RowSets in a side map, so we must
             // remove them explicitly.
-            if !state.rowsets.is_empty() {
+            if let Some(rowsets) = state.rowsets.as_deref_mut() {
                 for i in *dest..=dest_end {
-                    state.rowsets.remove(&i);
+                    rowsets.remove(&i);
                 }
             }
         }
@@ -10448,7 +10448,11 @@ pub fn op_rowset_add(
         }
     };
 
-    let rowset = state.rowsets.entry(*rowset_reg).or_default();
+    let rowset = state
+        .rowsets
+        .get_or_insert_with(Box::default)
+        .entry(*rowset_reg)
+        .or_default();
 
     rowset.insert(rowid)?;
 
@@ -10475,7 +10479,10 @@ pub fn op_rowset_read(
     );
     assert!(pc_if_empty.is_offset());
 
-    let rowset = state.rowsets.get_mut(rowset_reg);
+    let rowset = state
+        .rowsets
+        .as_deref_mut()
+        .and_then(|rowsets| rowsets.get_mut(rowset_reg));
 
     match rowset {
         Some(rowset) => {
@@ -10539,7 +10546,11 @@ pub fn op_rowset_test(
         }
     };
 
-    let rowset = state.rowsets.entry(*rowset_reg).or_default();
+    let rowset = state
+        .rowsets
+        .get_or_insert_with(Box::default)
+        .entry(*rowset_reg)
+        .or_default();
 
     let found = if *batch == 0 {
         // SQLite rowsets assume that in each batch, the caller makes sure no

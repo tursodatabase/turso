@@ -1290,13 +1290,16 @@ pub struct ProgramState {
     /// Number of trigger and foreign key action programs that execute this
     /// program, one inside the other. It is 0 for the program of a statement.
     pub(crate) subprogram_depth: usize,
-    /// RowSet objects stored by register index
-    rowsets: FxHashMap<usize, RowSet>,
+    /// RowSet objects stored by register index. None until the first RowSet
+    /// instruction runs, because most programs have none.
+    rowsets: Option<Box<FxHashMap<usize, RowSet>>>,
     // Cache of unused allocated Vecs
     pub(crate) spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
-    /// Used to avoid unnecessary seeks on ephemeral indexes and hash tables
-    pub(crate) bloom_filters: FxHashMap<usize, BloomFilter>,
+    /// Used to avoid unnecessary seeks on ephemeral indexes and hash tables.
+    /// None until the first bloom filter is made, because most programs have
+    /// none.
+    bloom_filters: Option<Box<FxHashMap<usize, BloomFilter>>>,
     /// Number of deferred foreign key violations when the statement started.
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations counter
     /// is reset to this value.
@@ -1426,9 +1429,9 @@ impl ProgramState {
             auto_txn_cleanup: TxnCleanup::None,
             fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
             fk_violations: StmtFkViolations::default(),
-            rowsets: FxHashMap::default(),
+            rowsets: None,
             spare_agg_payloads: Vec::new(),
-            bloom_filters: FxHashMap::default(),
+            bloom_filters: None,
             hash_tables: FxHashMap::default(),
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
@@ -1649,11 +1652,11 @@ impl ProgramState {
         self.auto_txn_cleanup = TxnCleanup::None;
         self.fk_violations.clear();
         *self.fk_deferred_violations_when_stmt_started.get_mut() = 0;
-        if !self.rowsets.is_empty() {
-            self.rowsets.clear();
+        if let Some(rowsets) = self.rowsets.as_deref_mut() {
+            rowsets.clear();
         }
-        if !self.bloom_filters.is_empty() {
-            self.bloom_filters.clear();
+        if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
+            bloom_filters.clear();
         }
         if !self.hash_tables.is_empty() {
             self.hash_tables.clear();
@@ -2250,17 +2253,20 @@ impl ProgramState {
 
     /// Gets or creates a bloom filter for the given cursor ID.
     pub fn get_or_create_bloom_filter(&mut self, cursor_id: usize) -> &mut BloomFilter {
-        self.bloom_filters.entry(cursor_id).or_default()
+        self.bloom_filters
+            .get_or_insert_with(Box::default)
+            .entry(cursor_id)
+            .or_default()
     }
 
     /// Gets an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter(&self, cursor_id: usize) -> Option<&BloomFilter> {
-        self.bloom_filters.get(&cursor_id)
+        self.bloom_filters.as_deref()?.get(&cursor_id)
     }
 
     /// Gets a mutable reference to an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter_mut(&mut self, cursor_id: usize) -> Option<&mut BloomFilter> {
-        self.bloom_filters.get_mut(&cursor_id)
+        self.bloom_filters.as_deref_mut()?.get_mut(&cursor_id)
     }
 
     pub fn get_fk_immediate_violations_during_stmt(&self) -> isize {
