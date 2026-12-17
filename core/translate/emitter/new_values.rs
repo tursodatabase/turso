@@ -64,13 +64,16 @@ pub(crate) fn emit_input_conversion(
         // The typer of a statement converts each value to the type of its
         // column when the statement is bound (StatementTyper::assign). It
         // has no rule for the cast and the type check of a STRICT table.
-        // What holds this: the frontend that types makes no STRICT table
-        // for a user, and it refuses INSERT, UPDATE and DELETE on its own
-        // STRICT catalog tables by the name of the target of the statement.
+        // What holds this: core refuses a STRICT table whose columns get
+        // their types from a typer (declared_value_type in core/schema.rs),
+        // so a STRICT table is a table of the engine. The PostgreSQL
+        // frontend refuses INSERT, UPDATE and DELETE on its own STRICT
+        // catalog tables by the name of the target of the statement.
         // Not proven: that no trigger and no foreign key action of a typed
-        // statement writes a STRICT table.
+        // statement writes a STRICT table of the engine, and that a typed
+        // statement of another dialect that types writes no such table.
         resolver.typing.assert_untyped(
-            "a statement with a typer writes no STRICT table: its dialect makes none, and it refuses a write to a table of the engine",
+            "a statement with a typer writes no STRICT table: core refuses a typed STRICT table, and the dialect refuses a write to a table of the engine",
         );
         let only_columns = match values {
             StatementValues::Stored => return Ok(()),

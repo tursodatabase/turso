@@ -9054,8 +9054,9 @@ fn typer_runs_keys_of_expressions_with_the_engine_order_of_their_type() {
 }
 
 /// The typer alone decides which type a column can have. The engine has rules
-/// for the types that it knows: an array only in a STRICT table, and no
-/// unknown type there.
+/// for the types that it knows, such as an array only in a STRICT table. A
+/// table with the types of the typer is not STRICT
+/// ([typer_refuses_a_strict_table]).
 #[test]
 fn typer_decides_the_types_of_columns() {
     let (_dialect, _db, conn) = typed_tables_db("typer_decides_the_types_of_columns.db");
@@ -9072,7 +9073,6 @@ fn typer_decides_the_types_of_columns() {
     );
     for sql in [
         "CREATE TABLE n (a nosuch)",
-        "CREATE TABLE n (a nosuch) STRICT",
         "ALTER TABLE k ADD COLUMN z nosuch",
         "ALTER TABLE k ALTER COLUMN p TO p nosuch",
     ] {
@@ -9082,6 +9082,36 @@ fn typer_decides_the_types_of_columns() {
             "{sql}: {error}"
         );
     }
+}
+
+/// A table whose columns have the types of the typer is not STRICT. STRICT
+/// is the type check of the engine, and a typed column has the type check of
+/// its typer. CREATE TABLE AS has no STRICT in its syntax, and its table is
+/// not STRICT.
+#[test]
+fn typer_refuses_a_strict_table() {
+    let (_dialect, _db, conn) = typed_tables_db("typer_refuses_a_strict_table.db");
+    for sql in [
+        "CREATE TABLE s (a INTEGER) STRICT",
+        "CREATE TABLE s (a INTEGER PRIMARY KEY, b TEXT) STRICT",
+        "CREATE TABLE s (a nosuch) STRICT",
+    ] {
+        assert_not_supported(
+            &conn,
+            sql,
+            "a STRICT table with columns that have the types of the dialect",
+        );
+    }
+    let sql = "CREATE TABLE s STRICT AS SELECT a FROM t";
+    let error = typed_error(&conn, sql);
+    assert!(matches!(error, LimboError::LexerError(_)), "{sql}: {error}");
+    conn.execute("CREATE TABLE c AS SELECT a, b FROM t")
+        .unwrap();
+    conn.execute("INSERT INTO c VALUES (4, 'w')").unwrap();
+    assert_eq!(
+        typed_rows(&conn, "SELECT a, b FROM c WHERE a = 4"),
+        ["4|'w'"]
+    );
 }
 
 /// The engine orders the keys of an index with the comparison function of

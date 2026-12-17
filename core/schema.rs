@@ -8286,8 +8286,13 @@ pub fn create_table(
                 let mut collation = None;
                 // Before the constraints: the type says who reads the
                 // COLLATE of the column.
-                let value_type =
-                    declared_value_type(col_name.as_str(), col_type.as_ref(), constraints, typing)?;
+                let value_type = declared_value_type(
+                    col_name.as_str(),
+                    col_type.as_ref(),
+                    constraints,
+                    is_strict,
+                    typing,
+                )?;
                 for c_def in constraints {
                     match &c_def.constraint {
                         ast::ColumnConstraint::Check { expr, source } => {
@@ -9151,15 +9156,27 @@ fn primary_key_is_row_id(
 
 /// The type that `typing` gives a column that is declared with `col_type`
 /// and `constraints`, or None in a dialect with no typer.
+/// `in_strict_table` says whether the column is in a STRICT table. A column
+/// of a STRICT table gets no type from a typer: with a typer, it is an error.
 fn declared_value_type(
     column: &str,
     col_type: Option<&ast::Type>,
     constraints: &[ast::NamedColumnConstraint],
+    in_strict_table: bool,
     typing: ColumnTyping<'_>,
 ) -> Result<Option<ast::ValueType>> {
     let Some(typer) = typing.typer else {
         return Ok(None);
     };
+    // STRICT is the type check of the engine. A column with a type of a
+    // typer has the type check of the typer, and the code that writes a
+    // STRICT table has no rule for the types of a typer
+    // (emit_input_conversion).
+    if in_strict_table {
+        return Err(LimboError::NotSupported(
+            "a STRICT table with columns that have the types of the dialect".to_string(),
+        ));
+    }
     let Some(col_type) = col_type else {
         bail_parse_error!("column \"{column}\" has no type");
     };
@@ -9367,8 +9384,13 @@ impl Column {
         let mut collation = None;
         // Before the constraints: the type says who reads the COLLATE of the
         // column.
-        let value_type =
-            declared_value_type(name, value.col_type.as_ref(), &value.constraints, typing)?;
+        let value_type = declared_value_type(
+            name,
+            value.col_type.as_ref(),
+            &value.constraints,
+            flags.contains(FromDefinitionFlags::InStrictTable),
+            typing,
+        )?;
 
         for ast::NamedColumnConstraint { constraint, .. } in &value.constraints {
             match constraint {
