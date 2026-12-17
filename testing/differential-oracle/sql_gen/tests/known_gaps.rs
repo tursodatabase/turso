@@ -4,6 +4,7 @@
 use sql_gen::ast::{AlterTableAction, CreateTableStmt, ForeignKeyClause, Stmt, TableConstraint};
 use sql_gen::generate::stmt::{
     PG_MAX_IDENTIFIER_BYTES, generate_alter_table, generate_create_index, generate_create_table,
+    generate_drop_table,
 };
 use sql_gen::generate::typed::pg_type_name;
 use sql_gen::schema::Trigger;
@@ -813,4 +814,63 @@ fn no_unique_index_only_permutes_a_parent_key_while_the_gap_is_avoided() {
     assert_eq!(permuted_indexes, 0);
     assert!(count > 0);
     assert!(permuted(AvoidedGaps::none()).0 > 0);
+}
+
+#[test]
+fn no_referenced_table_with_a_missing_parent_is_dropped_while_the_gap_is_avoided() {
+    // `orphan` references itself and `gone`, which does not exist. The
+    // self-reference makes SQLite delete the rows of `orphan` before it drops
+    // the table.
+    let key = |column: &str, parent_table: &str, parent_column: &str| ForeignKey {
+        columns: vec![column.to_string()],
+        parent_database: None,
+        parent_table: parent_table.to_string(),
+        parent_columns: vec![parent_column.to_string()],
+        on_delete: FkAction::NoAction,
+        on_update: FkAction::NoAction,
+        deferred: false,
+    };
+    let orphan = Table::new(
+        "orphan",
+        vec![
+            ColumnDef::new("id", DataType::Integer).primary_key(),
+            ColumnDef::new("x", DataType::Integer),
+            ColumnDef::new("r", DataType::Integer),
+        ],
+    )
+    .with_foreign_key(key("x", "gone", "id"))
+    .with_foreign_key(key("r", "orphan", "id"));
+    let other = Table::new("other", vec![ColumnDef::new("y", DataType::Integer)]);
+    let gap = KnownGap::DropTableUndercountsMissingParentInSqlite;
+    let dropped = |schema: &Schema, avoided| {
+        let policy = Policy {
+            avoided_gaps: avoided,
+            ..Policy::default().with_foreign_keys()
+        };
+        let (statements, count) = generate_all(schema, policy, gap, generate_drop_table);
+        let tables: Vec<String> = statements
+            .into_iter()
+            .map(|stmt| match stmt {
+                Stmt::DropTable(drop) => drop.table,
+                other => panic!("DROP TABLE expected, got {other}"),
+            })
+            .collect();
+        (tables, count)
+    };
+
+    let both = SchemaBuilder::new()
+        .table(orphan.clone())
+        .table(other)
+        .build();
+    let (tables, count) = dropped(&both, AvoidedGaps::all());
+    assert!(tables.iter().all(|table| table == "other"));
+    assert!(count > 0);
+    let (tables, _) = dropped(&both, AvoidedGaps::none());
+    assert!(tables.iter().any(|table| table == "orphan"));
+
+    // With no table to drop, the generator still writes a DROP TABLE, and it
+    // names no existing table.
+    let only_orphan = SchemaBuilder::new().table(orphan).build();
+    let (tables, _) = dropped(&only_orphan, AvoidedGaps::all());
+    assert!(tables.iter().all(|table| table != "orphan"));
 }
