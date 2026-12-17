@@ -659,6 +659,44 @@ pub(crate) fn bind_stored_self_reference(
     inline_calls(expr, analyzed)
 }
 
+/// Binds `value`, the value of a `(SELECT value)` in a row security policy of
+/// `table`, as the one column of a query, as PostgreSQL types the subquery
+/// that an InitPlan computes. Returns its type in a dialect that types.
+pub(crate) fn bind_policy_subquery_value(
+    value: &mut ast::Expr,
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    resolver: &Resolver<'_>,
+) -> Result<Option<ast::ValueType>> {
+    let (ty, analyzed) =
+        analyze_policy_subquery_value(value, table, internal_id, namespace, false, resolver)?;
+    inline_calls(value, analyzed)?;
+    Ok(ty)
+}
+
+/// Stage 1 of [bind_policy_subquery_value]. With `stored_schema` the value
+/// comes from the stored schema.
+fn analyze_policy_subquery_value(
+    value: &mut ast::Expr,
+    table: &Table,
+    internal_id: TableInternalId,
+    namespace: NamespaceRef,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Result<(Option<ast::ValueType>, Analyzed)> {
+    let kind = SelfReference::RowSecurityPolicy;
+    let scope = self_reference_scope(kind, Completion::ByCaller, stored_schema);
+    let (tables, analyzed) =
+        analyze_self_reference(value, table, internal_id, namespace, scope, resolver)?;
+    resolver.typing.finish_result_exprs(
+        &mut [&mut *value],
+        crate::dialect::ResultListUse::Query,
+        &tables,
+    )?;
+    Ok((resolver.typing.value_type(value, Some(&tables)), analyzed))
+}
+
 /// Which bind of the DEFAULT of a column [bind_column_default] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefaultBind {

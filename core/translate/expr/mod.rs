@@ -108,19 +108,14 @@ pub(crate) use arrays::{
     assert_engine_arrays, emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput,
 };
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub(crate) use binding::bind_domain_check;
-pub(crate) use binding::bind_generated_column;
 pub(super) use binding::bind_names_and_subqueries;
-pub(crate) use binding::bind_stored_generated_column;
-pub(crate) use binding::check_column_has_type;
-pub(crate) use binding::check_result_column_reads_no_aggregate;
-pub(crate) use binding::check_typed_sql_function_body;
-pub(super) use binding::find_unqualified_column;
-pub(super) use binding::for_each_outer_read;
-pub(super) use binding::lookup_unqualified_column;
-pub(crate) use binding::Completion;
-pub(crate) use binding::DefaultBind;
 pub use binding::{bind_and_rewrite_expr, BindScope};
+pub(crate) use binding::{
+    bind_domain_check, bind_generated_column, bind_policy_subquery_value,
+    bind_stored_generated_column, check_column_has_type, check_result_column_reads_no_aggregate,
+    check_typed_sql_function_body, Completion, DefaultBind,
+};
+pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
 pub(crate) use comparison::{

@@ -172,6 +172,19 @@ impl Typing {
         }
     }
 
+    /// [StatementTyping::finish_result_exprs].
+    pub(super) fn finish_result_exprs(
+        &self,
+        columns: &mut [&mut Expr],
+        usage: ResultListUse,
+        tables: &TableReferences,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.finish_result_exprs(columns, usage, tables),
+            None => Ok(()),
+        }
+    }
+
     /// [StatementTyping::value_type], or None when the statement has no
     /// typer.
     pub(super) fn value_type(
