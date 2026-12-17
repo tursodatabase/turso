@@ -8,6 +8,7 @@ use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
 use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
 use crate::security::roles::{RoleId, SessionRole};
+use crate::statement::StatementOrigin;
 use crate::types::IOResultOr;
 use crate::util::IOExt;
 #[cfg(feature = "io_memory_yield")]
@@ -1886,8 +1887,10 @@ impl Database {
                                 .conn
                                 .as_ref()
                                 .expect("conn must be initialized in Init phase");
-                            state.mvcc_convert_stmt =
-                                Some(conn.prepare_ast_stmt(journal_mode_mvcc_pragma())?);
+                            state.mvcc_convert_stmt = Some(conn.prepare_ast_stmt_with_origin(
+                                journal_mode_mvcc_pragma(),
+                                StatementOrigin::EngineSchemaWrite,
+                            )?);
                         }
                         let stmt = state.mvcc_convert_stmt.as_mut().expect("created above");
                         return_if_io!(stmt.run_ignore_rows_nonblock());

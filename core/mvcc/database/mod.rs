@@ -18,6 +18,7 @@ use crate::skiplist::SkipMap;
 use crate::state_machine::StateMachine;
 use crate::state_machine::StateTransition;
 use crate::state_machine::TransitionResult;
+use crate::statement::StatementOrigin;
 use crate::storage::btree::BTreeCursor;
 use crate::storage::btree::BTreeKey;
 use crate::storage::btree::CursorTrait;
@@ -5396,18 +5397,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         loop {
             match st {
                 InitMetadataTableState::Start => {
-                    let stmt = connection.prepare_sqlite(format!(
-                        "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
-                    ))?;
+                    let stmt = connection.prepare_with_origin(
+                        format!(
+                            "CREATE TABLE IF NOT EXISTS {MVCC_META_TABLE_NAME}(k TEXT, v INTEGER NOT NULL)"
+                        ),
+                        StatementOrigin::EngineSchemaWrite,
+                    )?;
                     *st = InitMetadataTableState::CreateTable {
                         stmt: Box::new(stmt),
                     };
                 }
                 InitMetadataTableState::CreateTable { stmt } => {
                     return_if_io!(stmt.run_ignore_rows_nonblock());
-                    let stmt = connection.prepare_sqlite(format!(
-                        "INSERT OR IGNORE INTO {MVCC_META_TABLE_NAME}(rowid, k, v) VALUES (1, '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}', 0)"
-                    ))?;
+                    let stmt = connection.prepare_with_origin(
+                        format!(
+                            "INSERT OR IGNORE INTO {MVCC_META_TABLE_NAME}(rowid, k, v) VALUES (1, '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}', 0)"
+                        ),
+                        StatementOrigin::EngineSchemaWrite,
+                    )?;
                     *st = InitMetadataTableState::Insert {
                         stmt: Box::new(stmt),
                     };
@@ -5450,11 +5457,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         loop {
             match st {
                 ReadPersistentTxTsMaxState::Start => {
-                    let query_result = connection.query(format!(
+                    let stmt = match connection.prepare_engine_metadata_read(&format!(
                         "SELECT v FROM {MVCC_META_TABLE_NAME}
                          WHERE k = '{MVCC_META_KEY_PERSISTENT_TX_TS_MAX}'"
-                    ));
-                    let maybe_stmt = match query_result {
+                    )) {
                         Ok(stmt) => stmt,
                         Err(LimboError::ParseError(msg)) if msg.contains("no such table") => {
                             return Ok(IOResult::Done(None));
@@ -5466,21 +5472,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             .into());
                         }
                     };
-                    match maybe_stmt {
-                        Some(stmt) => {
-                            *st = ReadPersistentTxTsMaxState::Running {
-                                stmt: Box::new(stmt),
-                                value: None,
-                            };
-                        }
-                        // No statement to run — fall through to the missing-row
-                        // error path (matches the blocking variant).
-                        None => {
-                            return Self::validate_persistent_tx_ts_max(None)
-                                .map(IOResult::Done)
-                                .map_err(Into::into);
-                        }
-                    }
+                    *st = ReadPersistentTxTsMaxState::Running {
+                        stmt: Box::new(stmt),
+                        value: None,
+                    };
                 }
                 ReadPersistentTxTsMaxState::Running { stmt, value } => {
                     return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
@@ -9837,11 +9832,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     else {
                         unreachable!("state is ReadCookie");
                     };
-                    let stmt = connection
-                        .query(
-                            "SELECT rowid, type, name, tbl_name, rootpage, sql FROM sqlite_schema",
-                        )?
-                        .map(Box::new);
+                    let stmt = connection.prepare_engine_metadata_read(
+                        "SELECT rowid, type, name, tbl_name, rootpage, sql FROM sqlite_schema",
+                    )?;
+                    let stmt = Some(Box::new(stmt));
                     *st = RecoverLogicalLogState::QuerySchema {
                         reader,
                         preserved_tvfs,

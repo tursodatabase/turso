@@ -3611,9 +3611,19 @@ impl Connection {
     /// preparing the statement again, after another connection changes the
     /// schema, translates the AST itself.
     pub fn prepare_ast_stmt(self: &Arc<Self>, statement: crate::ast::Stmt) -> Result<Statement> {
+        self.prepare_ast_stmt_with_origin(statement, StatementOrigin::Root)
+    }
+
+    /// Prepares `statement`, a statement of `origin` that its maker built as
+    /// an AST. See [`Self::prepare_ast_stmt`].
+    pub(crate) fn prepare_ast_stmt_with_origin(
+        self: &Arc<Self>,
+        statement: crate::ast::Stmt,
+        origin: StatementOrigin,
+    ) -> Result<Statement> {
         let sql = statement.to_string();
         let cmd = crate::ast::Cmd::Stmt(statement);
-        let mut stmt = self.prepare_translated_cmd(cmd.clone(), &sql)?;
+        let mut stmt = self.prepare_cmd_with_input_and_origin(cmd.clone(), &sql, origin)?;
         stmt.reprepare_from(cmd);
         Ok(stmt)
     }
