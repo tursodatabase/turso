@@ -939,7 +939,7 @@ impl ProgramBuilder {
             next_free_cursor_id: 0,
             free_cursor_ids: Vec::new(),
             next_hash_table_id: HASH_TABLE_ID_BASE,
-            insns: Vec::with_capacity(opts.approx_num_insns),
+            insns: take_spare_insns(opts.approx_num_insns),
             cursor_ref: Vec::with_capacity(opts.num_cursors),
             constant_spans: smallvec::SmallVec::new(),
             reusable_constants: Vec::new(),
@@ -2880,17 +2880,22 @@ impl ProgramBuilder {
 
         // The estimates of the translation reserve room for more instructions
         // than most programs have. A prepared program can stay in a statement
-        // cache for a long time, so free the room that it does not use. A
-        // shrink is a `realloc`. glibc shrinks the block in place. mimalloc
-        // keeps the block when the list uses at least half of it, and else
-        // copies the list into a smaller block. Thus a list of more than 128
-        // instructions (8 KiB) that uses less than half of its block does not
-        // shrink: the copy of such a list made the prepare of large queries
-        // 5% slower.
+        // cache for a long time, so it keeps no room that it does not use. A
+        // program of up to 128 instructions (8 KiB) gets a list of its exact
+        // size, and the list of the builder, emptied, is the spare list of
+        // the next builder of this thread. Thus a prepare allocates the list
+        // of its program one time, and not the list of the builder too. A
+        // larger list shrinks with a `realloc` if it uses at least half of
+        // its block. glibc shrinks the block in place. mimalloc keeps the
+        // block when the list uses at least half of it, and else copies the
+        // list into a smaller block: the copy of such a list made the
+        // prepare of large queries 5% slower.
         let insns_len = self.insns.len();
-        if self.insns.capacity() > insns_len
-            && (insns_len <= 128 || self.insns.capacity() <= 2 * insns_len)
-        {
+        if insns_len <= 128 {
+            let mut insns = Vec::with_capacity(insns_len);
+            insns.append(&mut self.insns);
+            keep_spare_insns(std::mem::replace(&mut self.insns, insns));
+        } else if self.insns.capacity() <= 2 * insns_len {
             self.insns.shrink_to_fit();
         }
 
@@ -2968,6 +2973,38 @@ impl ProgramBuilder {
             sql,
         )?;
         Ok(Program::from_prepared(Arc::new(prepared)))
+    }
+}
+
+/// The largest spare instruction list that a thread keeps: 256 instructions
+/// (16 KiB).
+const MAX_SPARE_INSNS: usize = 256;
+
+crate::thread::thread_local! {
+    /// The instruction list of the last program of up to 128 instructions
+    /// that a builder of this thread built, emptied, for the next builder.
+    /// See [ProgramBuilder::build_prepared_program].
+    static SPARE_INSNS: std::cell::Cell<Vec<Insn>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// An empty instruction list with room for at least `capacity` instructions.
+/// It is the spare list of this thread, if the thread has one that is large
+/// enough.
+fn take_spare_insns(capacity: usize) -> Vec<Insn> {
+    let spare = SPARE_INSNS.with(std::cell::Cell::take);
+    if spare.capacity() >= capacity {
+        spare
+    } else {
+        Vec::with_capacity(capacity)
+    }
+}
+
+/// Keeps `insns`, which is empty, as the spare list of this thread, unless
+/// it is larger than [MAX_SPARE_INSNS].
+fn keep_spare_insns(insns: Vec<Insn>) {
+    turso_assert!(insns.is_empty(), "a spare instruction list is empty");
+    if insns.capacity() <= MAX_SPARE_INSNS {
+        SPARE_INSNS.with(|spare| spare.set(insns));
     }
 }
 
