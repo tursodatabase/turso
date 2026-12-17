@@ -1169,48 +1169,63 @@ fn optimize_correlated_select_plan(
 
     // Planning changes the query, so copy it for the rewrite first.
     let unplanned = Box::new(plan.clone());
-    let Some(mut rewritten) = unnested_select_plan_form(unplanned, resolver, &[])? else {
-        return optimize_select_plan_form(plan, resolver, cache);
-    };
 
     #[cfg(feature = "simulator")]
     if resolver.subquery_unnesting_mode() == crate::SubqueryUnnestingMode::Forced {
+        let Some(mut rewritten) = unnested_select_plan_form(unplanned, resolver, &[])? else {
+            return optimize_select_plan_form(plan, resolver, cache);
+        };
         let rewritten_table_plan =
             find_select_plan_form(&mut rewritten, resolver, cache, false, None)?;
         if !rewritten_form_is_emittable(&rewritten) {
             return optimize_select_plan_form(plan, resolver, cache);
         }
         std::mem::swap(plan, &mut rewritten);
-        apply_select_table_plan(plan, rewritten_table_plan, resolver)?;
-        return Ok(());
+        return apply_select_table_plan(plan, rewritten_table_plan, resolver);
     }
 
-    // After planning, the aggregate rewrites of some subqueries may be skipped,
-    // and then a second copy is needed to rewrite without them. Take it only
-    // when a subquery can qualify. Each level of nested subqueries copies the
-    // levels below it, so a copy on every level costs time that grows with the
-    // square of the depth. `plan` is not planned yet.
-    let spare = unnest::may_skip_aggregate_rewrites(plan, resolver).then(|| Box::new(plan.clone()));
+    if unnest::may_skip_aggregate_rewrites(plan, resolver) {
+        // The subqueries whose aggregate rewrites are skipped are known only
+        // after `plan` is planned.
+        let original_table_plan = find_select_plan_form(plan, resolver, cache, true, None)?;
+        let skip_aggregate_rewrites = unnest::subqueries_without_aggregate_rewrite(plan, resolver)?;
+        let Some(rewritten) =
+            unnested_select_plan_form(unplanned, resolver, &skip_aggregate_rewrites)?
+        else {
+            return apply_select_table_plan(plan, original_table_plan, resolver);
+        };
+        return keep_cheaper_select_plan_form(
+            plan,
+            original_table_plan,
+            rewritten,
+            resolver,
+            cache,
+        );
+    }
 
+    // Rewrite first: a query that no rewrite applies to is then planned
+    // without saving the plans of its subqueries for the comparison.
+    let Some(rewritten) = unnested_select_plan_form(unplanned, resolver, &[])? else {
+        return optimize_select_plan_form(plan, resolver, cache);
+    };
     let original_table_plan = find_select_plan_form(plan, resolver, cache, true, None)?;
+    keep_cheaper_select_plan_form(plan, original_table_plan, rewritten, resolver, cache)
+}
+
+/// Plans `rewritten`, the form of the query in which correlated subqueries are
+/// joins, and keeps it in `plan` when it costs no more than `plan`. `plan` is
+/// planned already, and `original_table_plan` holds its table reads.
+#[inline(never)]
+fn keep_cheaper_select_plan_form(
+    plan: &mut SelectPlan,
+    original_table_plan: Option<Box<TableAccessPlan>>,
+    mut rewritten: Box<SelectPlan>,
+    resolver: &Resolver,
+    cache: &mut SubqueryPlanCache,
+) -> Result<()> {
     // The query already returns no rows, so a cheaper form cannot be found.
     if plan.contains_constant_false_condition {
         return apply_select_table_plan(plan, original_table_plan, resolver);
-    }
-    if let Some(spare) = spare {
-        let skip_aggregate_rewrites = unnest::subqueries_without_aggregate_rewrite(plan, resolver)?;
-        if !skip_aggregate_rewrites.is_empty() {
-            tracing::debug!(
-                ?skip_aggregate_rewrites,
-                "skip aggregate rewrites of subqueries that search by a unique outer key"
-            );
-            let Some(without_skipped) =
-                unnested_select_plan_form(spare, resolver, &skip_aggregate_rewrites)?
-            else {
-                return apply_select_table_plan(plan, original_table_plan, resolver);
-            };
-            rewritten = without_skipped;
-        }
     }
     let cost_limit = plan.estimated_cost.map(Cost);
     let rewritten_table_plan =
@@ -1218,12 +1233,10 @@ fn optimize_correlated_select_plan(
     if use_unnested_form(plan, &rewritten) {
         // Equal work is better without one subquery call per outer row.
         std::mem::swap(plan, &mut rewritten);
-        apply_select_table_plan(plan, rewritten_table_plan, resolver)?;
+        apply_select_table_plan(plan, rewritten_table_plan, resolver)
     } else {
-        apply_select_table_plan(plan, original_table_plan, resolver)?;
+        apply_select_table_plan(plan, original_table_plan, resolver)
     }
-
-    Ok(())
 }
 
 /// Rewrites the correlated subqueries of `unplanned`, a copy of the query made

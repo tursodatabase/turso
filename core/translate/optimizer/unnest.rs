@@ -239,16 +239,19 @@ pub(crate) fn rewrite_correlated_subqueries(
                     }
                     UnnestMode::ViewMaintenance => &[],
                 };
-                if !skip_aggregate_rewrites.contains(&subquery_id) {
-                    if let Some(rewrite) =
-                        try_rewrite_single_value_aggregate(plan, subquery_index, resolver)?
-                    {
-                        if let AggregateRewrite::GroupedTable(replacement) = rewrite {
-                            aggregate_replacements.insert(subquery_id, replacement);
-                        }
-                        changed = true;
-                        continue;
+                if skip_aggregate_rewrites.contains(&subquery_id) {
+                    tracing::debug!(
+                        ?subquery_id,
+                        "skip aggregate rewrites of a subquery that searches by a unique outer key"
+                    );
+                } else if let Some(rewrite) =
+                    try_rewrite_single_value_aggregate(plan, subquery_index, resolver)?
+                {
+                    if let AggregateRewrite::GroupedTable(replacement) = rewrite {
+                        aggregate_replacements.insert(subquery_id, replacement);
                     }
+                    changed = true;
+                    continue;
                 }
             }
             _ => {}
@@ -332,8 +335,9 @@ fn only_outer_table_of_one_run(plan: &SelectPlan) -> Option<&JoinedTable> {
     outer_table.btree().map(|_| outer_table)
 }
 
-/// A correlated one-value subquery that reads one B-tree table for which
-/// ANALYZE stored no row count.
+/// A correlated one-value subquery that has an aggregate, so that the
+/// aggregate rewrites can apply to it, and that reads one B-tree table for
+/// which ANALYZE stored no row count.
 struct SkipCandidate<'a> {
     subquery_id: TableInternalId,
     inner_plan: &'a SelectPlan,
@@ -361,7 +365,8 @@ fn skip_candidates<'a>(
         let [inner_table] = inner_plan.table_references.joined_tables() else {
             continue;
         };
-        if inner_table.btree().is_some()
+        if !inner_plan.aggregates.is_empty()
+            && inner_table.btree().is_some()
             && super::analyze_row_count(resolver.schema(), inner_table).is_none()
         {
             candidates.push(SkipCandidate {
