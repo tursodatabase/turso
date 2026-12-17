@@ -1136,7 +1136,7 @@ fn emit_create_type_row(
             start_reg: to_u32(key_reg),
             count: to_u32(num_cols + 1),
             dest_reg: to_u32(index_record_reg),
-            index_name: Some(index.name.as_str().to_string()),
+            index_name: Some(index.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {

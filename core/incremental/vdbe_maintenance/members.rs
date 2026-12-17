@@ -297,7 +297,7 @@ pub(super) fn emit_add_to_member(
         start_reg: to_u32(row_start),
         count: to_u32(key_width + 1),
         dest_reg: to_u32(record_reg),
-        index_name: Some(table.index_name.clone()),
+        index_name: Some(table.index_name.as_str().into()),
         affinity_str: None,
     });
     program.emit_insn(Insn::IdxInsert {

@@ -1361,7 +1361,9 @@ pub enum Insn {
         start_reg: u32, // P1
         count: u32,     // P2
         dest_reg: u32,  // P3
-        index_name: Option<String>,
+        /// The name of the index of the record, for EXPLAIN. Most names are
+        /// short, so the name is kept inline.
+        index_name: Option<CompactString>,
         /// One affinity character for each column. Most tables have few
         /// columns, so the string is kept inline.
         affinity_str: Option<CompactString>,

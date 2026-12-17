@@ -1178,7 +1178,7 @@ pub(super) fn emit_upsert(
                 start_reg: to_u32(ins),
                 count: to_u32(k + 1),
                 dest_reg: to_u32(rec),
-                index_name: Some(idx_meta.name.as_str().to_string()),
+                index_name: Some(idx_meta.name.as_str().into()),
                 affinity_str: None,
             });
 

@@ -314,7 +314,7 @@ fn emit_values_to_index(
             start_reg: to_u32(record_start),
             count: to_u32(record_count),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.as_str().to_string()),
+            index_name: Some(index.name.as_str().into()),
             affinity_str: affinity_str
                 .as_ref()
                 .map(|s| CompactString::from(s.as_str())),
@@ -348,7 +348,7 @@ fn emit_values_to_table(
         start_reg: to_u32(start_reg),
         count: to_u32(row_len),
         dest_reg: to_u32(record_reg),
-        index_name: Some(table.name.key()),
+        index_name: Some(table.name.compact_key()),
         affinity_str: None,
     });
     program.emit_insn(Insn::NewRowid {

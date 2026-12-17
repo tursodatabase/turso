@@ -501,7 +501,7 @@ impl CatalogWriter {
             start_reg: to_u32(key_reg),
             count: to_u32(key_len),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.clone()),
+            index_name: Some(index.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::IdxInsert {

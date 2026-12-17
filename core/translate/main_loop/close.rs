@@ -1163,7 +1163,7 @@ pub(super) fn emit_autoindex(
         start_reg: to_u32(ephemeral_cols_start_reg),
         count: to_u32(num_regs_to_reserve),
         dest_reg: to_u32(record_reg),
-        index_name: Some(index.name.as_str().to_string()),
+        index_name: Some(index.name.as_str().into()),
         affinity_str: affinity_str.map(|s| CompactString::from(s.as_str())),
     });
     // Skip bloom filter for non-binary collations since it uses binary hashing.

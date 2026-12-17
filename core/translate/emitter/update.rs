@@ -2503,7 +2503,7 @@ fn emit_update_index_and_fk_checks(
             start_reg: to_u32(idx_start_reg),
             count: to_u32(num_cols + 1),
             dest_reg: to_u32(*record_reg),
-            index_name: Some(index.name.as_str().to_string()),
+            index_name: Some(index.name.as_str().into()),
             affinity_str: None,
         });
 

@@ -619,7 +619,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.as_str().to_string()),
+            index_name: Some(idx.name.as_str().into()),
             affinity_str: None,
         });
 
@@ -720,7 +720,7 @@ pub(crate) fn emit_refill_index(
             start_reg: to_u32(start_reg),
             count: to_u32(columns.len() + 1),
             dest_reg: to_u32(record_reg),
-            index_name: Some(idx.name.as_str().to_string()),
+            index_name: Some(idx.name.as_str().into()),
             affinity_str: None,
         });
         program.emit_insn(Insn::SorterInsert {
