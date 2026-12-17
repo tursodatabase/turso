@@ -163,6 +163,24 @@ pub(crate) fn as_typed_any_of_list(expr: &ast::Expr) -> Option<TypedAnyOfList<'_
     }
 }
 
+/// The left operand and the values of `expr` when it is an IN list: the
+/// `x IN (value, ...)` of the engine, or the form that
+/// [as_typed_any_of_list] reads.
+pub(crate) fn in_list_operands(expr: &ast::Expr) -> Option<(&ast::Expr, Vec<&ast::Expr>)> {
+    match expr {
+        // The caller reads NOT from its constraint.
+        ast::Expr::InList {
+            lhs,
+            not: _not,
+            rhs,
+        } => Some((
+            lhs.as_ref(),
+            rhs.iter().map(|value| value.as_ref()).collect(),
+        )),
+        _ => as_typed_any_of_list(expr).map(|list| (list.scalar, list.elements.iter().collect())),
+    }
+}
+
 /// Recursively unwrap parentheses from an expression
 /// e.g. (((t.x > 5))) -> t.x > 5
 pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {

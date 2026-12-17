@@ -832,6 +832,11 @@ impl AccessMethodSearch<'_, '_> {
     pub fn find_best_access_method(&self) -> Result<Option<AccessMethod>> {
         match &self.rhs_table.table {
             Table::BTree(_) => self.find_best_access_method_for_btree(),
+            Table::Virtual(vtab)
+                if matches!(vtab.vtab_type, crate::vtab::VirtualTableType::Function(_)) =>
+            {
+                self.find_best_access_method_for_function_scan()
+            }
             Table::Virtual(vtab) => self.find_best_access_method_for_vtab(vtab),
             Table::FromClauseSubquery(subquery) => {
                 self.find_best_access_method_for_subquery(subquery)
@@ -852,6 +857,51 @@ impl AccessMethodSearch<'_, '_> {
                 params: AccessMethodParams::RecursiveCteInput,
             })),
         }
+    }
+
+    /// The scan of a function in FROM, or None when an argument reads a
+    /// table that is not on its left in the join order.
+    fn find_best_access_method_for_function_scan(&self) -> Result<Option<AccessMethod>> {
+        let crate::translate::plan::Operation::Scan(crate::translate::plan::Scan::VirtualTable {
+            constraints,
+            ..
+        }) = &self.rhs_table.op
+        else {
+            unreachable!("name binding gives a function in FROM the scan of its arguments");
+        };
+        let table_references = self.planning_context.table_references;
+        let own_index = table_references
+            .joined_tables()
+            .iter()
+            .position(|table| table.internal_id == self.rhs_table.internal_id);
+        for argument in constraints {
+            let mut read = table_mask_from_expr(argument, table_references, &[])?;
+            if let Some(own_index) = own_index {
+                read.clear(own_index);
+            }
+            if !self.lhs_mask.contains_all_set_bits_of(&read) {
+                return Ok(None);
+            }
+        }
+        // FIXME(pg-range-function): PostgreSQL estimates the rows of the
+        // call from pg_proc.prorows (1000 for most functions that return a
+        // set). The dialect does not give the estimate to the engine yet.
+        let rows = RowCountEstimate::HardcodedFallback(1000.0);
+        Ok(Some(AccessMethod {
+            cost: estimate_cost_for_scan_or_seek(
+                None,
+                &[],
+                &[],
+                self.input_cardinality,
+                rows,
+                false,
+                self.planning_context.params,
+                None,
+            ),
+            estimated_rows_per_outer_row: 1000.0,
+            consumed_where_terms: Default::default(),
+            params: AccessMethodParams::FunctionScan,
+        }))
     }
 
     /// Return the best B-tree access method, or `None` if `INDEXED BY` leaves no valid method.
@@ -2008,12 +2058,14 @@ fn intrinsic_subquery_scan_direction(
         return Ok(None);
     };
     let cols = &order_target.columns;
+    let need = order_target.purpose.key_need();
 
     let matches_forwards = subquery_intrinsic_order_consumed(
         rhs_table.internal_id,
         subquery,
         IterationDirection::Forwards,
         cols,
+        need,
         resolver,
     )? == cols.len();
     if matches_forwards {
@@ -2026,6 +2078,7 @@ fn intrinsic_subquery_scan_direction(
             subquery,
             IterationDirection::Backwards,
             cols,
+            need,
             resolver,
         )? == cols.len();
     Ok(matches_backwards.then_some(IterationDirection::Backwards))

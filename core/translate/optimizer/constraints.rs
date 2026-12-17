@@ -14,10 +14,10 @@ use crate::{
         collate::{comparison_collation, CollationSeq},
         expr::{
             as_binary_components, bound_to_table, comparison_of, do_comparison_affinity,
-            expr_is_volatile, get_expr_affinity, opposite_cmp_op, truth_test_rhs, unwrap_parens,
-            walk_expr_mut, Comparison, Rhs, WalkControl,
+            expr_is_volatile, get_expr_affinity, in_list_operands, key_operand, opposite_cmp_op,
+            truth_test_rhs, unwrap_parens, walk_expr_mut, Comparison, Rhs, WalkControl,
         },
-        expression_index::index_expression_position,
+        expression_index::{index_expression_position, schema_expr_is},
         plan::{
             is_non_null_literal, InSeekSource, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
             NonFromClauseSubquery, Plan, QueryDestination, SubqueryState, TableReferences,
@@ -255,10 +255,7 @@ impl Constraint {
             && self.table_col_pos.is_some()
             && self.lhs_mask.is_empty()
             && !self.constraining_expr_is_volatile
-            && matches!(
-                where_clause[self.where_clause_pos.0].expr,
-                ast::Expr::InList { .. }
-            )
+            && in_list_operands(&where_clause[self.where_clause_pos.0].expr).is_some()
     }
 
     /// Whether this constraint can drive an index seek on its target column.
@@ -274,6 +271,15 @@ impl Constraint {
         let col = columns.get(pos).unwrap_or_else(|| {
             unreachable!("constraint table_col_pos {pos} out of bounds for {columns:?}")
         });
+        // FIXME(pg-opfamily): a table, a subquery or a view of a dialect that
+        // types gets no temporary index. The index would hold each column
+        // that the statement reads, and a column whose type has no order has
+        // no place in a key of the engine. PostgreSQL joins on a column with
+        // no index with a hash or a merge of the operator family of the join
+        // operator (pg_amop).
+        if col.value_type().is_some() {
+            return false;
+        }
         self.collation
             .clone()
             .is_none_or(|collation| collation == col.collation())
@@ -618,6 +624,16 @@ pub(super) fn add_implied_column_equalities(
         let Some((left, operator, right)) = as_binary_components(&term.expr)? else {
             continue;
         };
+        // FIXME(pg-opfamily): a comparison of a statement with a typer is a
+        // typed node, which this pass does not read. Two typed columns that
+        // are equal to a third are equal only when the two `=` operators are
+        // members of one operator family, and the derived comparison is the
+        // operator of DialectTyper::family_operator for the two types
+        // (PostgreSQL's EquivalenceClass). Without it the planner loses the
+        // join orders that need the derived equality.
+        resolver.typing.assert_untyped(
+            "a comparison of a statement with a typer is a typed node, not a comparison node of the engine",
+        );
         if operator.as_ast_operator() != Some(ast::Operator::Equals) {
             continue;
         }
@@ -952,6 +968,9 @@ pub fn table_constraints_from_where_clause(
                     BinaryExprSide::Lhs,
                 ),
             ] {
+                // A search reads the key under a node that changes no
+                // stored value.
+                let constrained = key_operand(constrained, resolver.catalog.typer_if_any());
                 let (table_col_pos, expr, is_rowid, table_column, index) = match constrained {
                     ast::Expr::Column {
                         table,
@@ -1073,11 +1092,12 @@ pub fn table_constraints_from_where_clause(
             // the term constrains no column of this table.
             comparison.collation(&context, &mut term_collations[i])?;
 
-            if let Some((table_col_pos, is_rowid)) = in_operand_column(
-                comparison.lhs,
-                table_reference.internal_id,
-                rowid_alias_column,
-            ) {
+            // A search reads the key under a node that changes no stored
+            // value.
+            let lhs = key_operand(comparison.lhs, resolver.catalog.typer_if_any());
+            if let Some((table_col_pos, is_rowid)) =
+                in_operand_column(lhs, table_reference.internal_id, rowid_alias_column)
+            {
                 // The constraint is for a test of equality with each value:
                 // IN, or NOT IN, which tests that no value is equal. A
                 // search for each value uses the first.
@@ -1257,12 +1277,22 @@ pub fn table_constraints_from_where_clause(
             .flat_map(|indexes| indexes.iter())
             .filter(|idx| idx.index_method.is_none())
         {
+            let typer = resolver.catalog.typer_if_any();
             if let Some(position_in_index) = match constraint.table_col_pos {
-                Some(pos) => index.column_table_pos_to_index_pos(pos),
-                None => constraint
-                    .expr
-                    .as_ref()
-                    .and_then(|e| index_expression_position(index, e, table_reference)),
+                Some(pos) => index.column_table_pos_to_index_pos(pos).or_else(|| {
+                    relabeled_key_position(
+                        index,
+                        typer,
+                        |key| matches!(key, ast::Expr::Column { column, .. } if *column == pos),
+                    )
+                }),
+                None => constraint.expr.as_ref().and_then(|e| {
+                    index_expression_position(index, e, table_reference).or_else(|| {
+                        relabeled_key_position(index, typer, |key| {
+                            schema_expr_is(Some(key), e, table_reference)
+                        })
+                    })
+                }),
             } {
                 // FIXME: An IN on the first index column still uses
                 // [crate::translate::plan::Search::InSeek].
@@ -1337,6 +1367,25 @@ pub fn table_constraints_from_where_clause(
     });
     cs.temporary_index_terms = automatic_index_terms(table_reference, &cs, schema);
     Ok(cs)
+}
+
+/// The position of the key expression of `index` that is a relabel node
+/// over a value that `is_key` accepts, when the node changes no stored
+/// value. The constraint has its key without such a node ([key_operand]),
+/// and the key of the index holds the same stored value with the node and
+/// without it. PostgreSQL ignores the node on the key of an index as on the
+/// operand of a term (match_index_to_operand).
+fn relabeled_key_position(
+    index: &Index,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
+    is_key: impl Fn(&ast::Expr) -> bool,
+) -> Option<usize> {
+    (0..index.columns.len()).position(|pos| {
+        index.bound_key_expr(pos).is_some_and(|key| {
+            let under = key_operand(key, typer);
+            !std::ptr::eq(under, key) && is_key(under)
+        })
+    })
 }
 
 /// The position of the column and whether it is the rowid, for the left
@@ -1485,8 +1534,8 @@ impl RangeConstraintRef {
         }) = self.eq
         {
             let constraint = &constraints[constraint_pos];
-            let ast::Expr::InList { lhs, rhs, not: _ } =
-                &where_clause[constraint.where_clause_pos.0].expr
+            let Some((lhs, rhs)) =
+                in_list_operands(&where_clause[constraint.where_clause_pos.0].expr)
             else {
                 unreachable!("an IN seek key must come from an IN list");
             };
@@ -1498,13 +1547,13 @@ impl RangeConstraintRef {
             );
             return SeekRangeConstraint {
                 in_values: Some(InSeekSource::LiteralList {
-                    values: rhs.iter().map(|value| *value.clone()).collect(),
+                    values: rhs.into_iter().cloned().collect(),
                     affinity,
                 }),
                 ..SeekRangeConstraint::new_eq(
                     self.sort_order,
                     self.nulls_order,
-                    (ast::Operator::Equals, lhs.as_ref().clone(), affinity),
+                    (ast::Operator::Equals, lhs.clone(), affinity),
                 )
             };
         }

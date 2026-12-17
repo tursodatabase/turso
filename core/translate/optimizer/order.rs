@@ -1,4 +1,5 @@
 use crate::ast::{self, SortOrder, TableInternalId};
+use crate::dialect::KeyNeed;
 use crate::schema::{impl_effective_nulls_order, Column, Table};
 use crate::translate::expr_context::ExprContext;
 use crate::vdbe::affinity::Affinity;
@@ -67,6 +68,22 @@ pub enum OrderTargetPurpose {
     Distinct,
 }
 
+impl OrderTargetPurpose {
+    /// What a dialect that types must have for the type of each key of the
+    /// target. Only an ORDER BY needs an order of the type. Each other
+    /// purpose needs rows with equal keys next to each other.
+    pub(super) fn key_need(&self) -> KeyNeed {
+        match self {
+            OrderTargetPurpose::EliminatesSort(EliminatesSortBy::Order) => KeyNeed::Order,
+            OrderTargetPurpose::EliminatesSort(
+                EliminatesSortBy::Group | EliminatesSortBy::GroupByAndOrder,
+            )
+            | OrderTargetPurpose::Extremum
+            | OrderTargetPurpose::Distinct => KeyNeed::Equality,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 /// An [OrderTarget] is considered in join optimization and index selection,
 /// so that if a given join ordering and its access methods satisfy the [OrderTarget],
@@ -90,7 +107,15 @@ impl OrderTarget {
         }
         let mut cols = Vec::new();
         for (expr, order, nulls) in list {
-            let collation = ExprContext::new(Some(tables), resolver).expr_collation(expr)?;
+            let context = ExprContext::new(Some(tables), resolver);
+            // A dialect that types gives the error of a type with no order.
+            let collation = match purpose.key_need() {
+                KeyNeed::Order => context.sort_key_collation(expr)?,
+                KeyNeed::Equality => context.expr_collation(expr)?,
+                KeyNeed::RecursiveUnion => {
+                    unreachable!("no purpose of an order target is the key of a recursive UNION")
+                }
+            };
             let Some(col) = expr_to_column_order(expr, order, nulls, collation, tables) else {
                 return Ok(None);
             };
@@ -401,6 +426,7 @@ pub(super) fn plan_satisfies_order_target(
                         from_clause_subquery,
                         *iter_dir,
                         &order_target.columns[target_col_idx..],
+                        order_target.purpose.key_need(),
                         resolver,
                     )?,
                     unique_prefix: false,
@@ -492,11 +518,15 @@ fn access_method_emits_unique_order_prefix(
 /// 1. An explicit final `ORDER BY` on the subquery.
 /// 2. GROUP BY keys (we always use a sorter, never hashing - FOR NOW).
 /// 3. A simple single-source finalized scan whose output order is already known.
+///
+/// `need` is what the target needs of the type of each key in a dialect that
+/// types ([OrderTargetPurpose::key_need]).
 pub(super) fn subquery_intrinsic_order_consumed(
     table_id: TableInternalId,
     subquery: &FromClauseSubquery,
     iter_dir: IterationDirection,
     target: &[ColumnOrder],
+    need: KeyNeed,
     resolver: &Resolver,
 ) -> Result<usize> {
     let Plan::Select(select_plan) = subquery.plan.as_ref() else {
@@ -513,6 +543,8 @@ pub(super) fn subquery_intrinsic_order_consumed(
                 .order_by
                 .iter()
                 .map(|(expr, order, nulls)| (expr.as_ref(), *order, *nulls)),
+            KeyNeed::Order,
+            resolver,
         )?;
         return Ok(match_intrinsic_order(&intrinsic, iter_dir, target));
     }
@@ -529,6 +561,8 @@ pub(super) fn subquery_intrinsic_order_consumed(
                 .zip(group_by.sort_order.iter().copied())
                 .zip(group_by.nulls_order.iter().copied())
                 .map(|((expr, order), nulls)| (expr, order, nulls)),
+            KeyNeed::Equality,
+            resolver,
         )?;
         let consumed = match_intrinsic_order(&intrinsic, iter_dir, target);
         if consumed > 0 {
@@ -541,12 +575,15 @@ pub(super) fn subquery_intrinsic_order_consumed(
         &subquery.columns,
         iter_dir,
         target,
+        need,
         resolver,
     )
 }
 
 /// Build a `ColumnOrder` list from expressions and sort directions by mapping
-/// each expression to a result column position.
+/// each expression to a result column position. `need` is what the subquery
+/// needed of the type of each of these keys when it put its rows in this
+/// order: an order for its ORDER BY, equality for its GROUP BY.
 fn build_intrinsic_order(
     table_id: TableInternalId,
     select_plan: &crate::translate::plan::SelectPlan,
@@ -558,6 +595,8 @@ fn build_intrinsic_order(
             Option<ast::NullsOrder>,
         ),
     >,
+    need: KeyNeed,
+    resolver: &Resolver,
 ) -> Result<Vec<ColumnOrder>> {
     let mut intrinsic = Vec::new();
     for (expr, order, nulls) in exprs {
@@ -573,7 +612,8 @@ fn build_intrinsic_order(
             table_id,
             target: ColumnTarget::Column(col_idx),
             order,
-            collation: subquery_columns[col_idx].collation(),
+            collation: subquery_columns[col_idx]
+                .key_collation(resolver.catalog.typer_if_any(), need)?,
             nulls_order: nulls,
         });
     }
@@ -629,6 +669,7 @@ fn finalized_scan_subquery_order_consumed(
     subquery_columns: &[Column],
     iter_dir: IterationDirection,
     target: &[ColumnOrder],
+    need: KeyNeed,
     resolver: &Resolver,
 ) -> Result<usize> {
     if select_plan.group_by.is_some()
@@ -681,7 +722,9 @@ fn finalized_scan_subquery_order_consumed(
         };
         // The outer query sees result columns of the materialized subquery, but
         // the ordering proof has to be checked against the inner scan columns.
-        if subquery_columns[result_col_idx].collation() != target_col.collation {
+        if subquery_columns[result_col_idx].key_collation(resolver.catalog.typer_if_any(), need)?
+            != target_col.collation
+        {
             return Ok(0);
         }
         let Some(mut inner_target_col) = expr_to_column_order(
@@ -726,6 +769,7 @@ fn finalized_scan_subquery_order_consumed(
                 from_clause_subquery,
                 effective_iter_dir,
                 &mapped_target,
+                need,
                 resolver,
             )?
         }

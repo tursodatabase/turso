@@ -464,6 +464,21 @@ impl StatementTyping {
             .push((query_free_aggregate(call), aggregate));
     }
 
+    /// The call site and the code of the aggregate call `call`, which
+    /// [Self::add_aggregate] kept.
+    pub(super) fn aggregate(
+        &self,
+        call: &Expr,
+    ) -> crate::sync::Arc<crate::dialect::DialectAggregate> {
+        let call = query_free_aggregate(call);
+        self.aggregates
+            .borrow()
+            .iter()
+            .find(|(kept, _)| *kept == call)
+            .map(|(_, aggregate)| aggregate.clone())
+            .expect("name binding keeps the code of each aggregate call that it writes")
+    }
+
     /// [StatementTyper::type_node] for `node`, whose names are bound to
     /// `tables`.
     pub(super) fn type_node(

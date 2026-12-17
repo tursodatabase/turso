@@ -765,7 +765,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
     }
 
     /// Install `HashCtx` and cache any payload-backed expressions for later reads.
-    fn install_context(&mut self, state: ProbeSetupState) -> Result<()> {
+    fn install_context(&mut self, state: ProbeSetupState, key_uses: &[HashUse<'_>]) -> Result<()> {
         let ProbeSetupState {
             build_table_cursor_id,
             payload_info,
@@ -863,6 +863,28 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             });
         }
 
+        // The hash table gave a build row whose keys are equal to the keys
+        // of the probe row. Where equal keys do not prove the term of a key
+        // ([HashUse::exact]), the term tests the two rows here: before each
+        // other condition of the join, and before the join records that the
+        // rows match.
+        for (join_key, _) in self
+            .hash_join_op
+            .join_keys
+            .iter()
+            .zip(key_uses)
+            .filter(|(_, key_use)| !key_use.exact)
+        {
+            super::conditions::emit_where_term(
+                self.program,
+                self.table_references,
+                &self.predicates[join_key.where_clause_idx],
+                hash_next_label,
+                true,
+                &self.t_ctx.resolver,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -877,7 +899,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             .collect::<Result<Vec<_>>>()?;
         let prepared = self.prepare_build(&key_uses)?;
         let state = self.emit_probe(prepared, &key_uses)?;
-        self.install_context(state)
+        self.install_context(state, &key_uses)
     }
 }
 

@@ -123,7 +123,9 @@ pub(crate) use binding::DefaultBind;
 pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
-pub(crate) use comparison::{comparison_of, opposite_cmp_op, Comparison, HashUse, Rhs};
+pub(crate) use comparison::{
+    comparison_of, key_operand, opposite_cmp_op, Comparison, HashUse, Rhs,
+};
 pub use condition::translate_condition_expr;
 pub(crate) use condition::{emit_schema_condition_flag, translate_check_constraint_jumps};
 pub(crate) use custom_type_operators::{
@@ -152,15 +154,18 @@ pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
 pub(crate) use typed::{assert_no_engine_code, translate_row_count, with_case_test};
-pub(crate) use utils::as_typed_any_of_list;
-pub(crate) use utils::as_typed_operator;
-pub(crate) use utils::column_reference_name;
 pub use utils::{
     as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,
     skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
+pub(crate) use utils::{
+    as_typed_any_of_list, as_typed_operator, column_reference_name, in_list_operands,
+};
 pub use vectors::expr_vector_size;
-pub(crate) use walk::{expr_contains_function, expression_can_fail_on_input, is_volatile_function};
+pub(crate) use walk::{
+    expr_contains_function, expression_can_fail_on_input, is_volatile_function,
+    typed_node_volatility,
+};
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,

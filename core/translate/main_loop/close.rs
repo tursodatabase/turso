@@ -807,7 +807,20 @@ fn assign_new_subquery_output(
             )
         }
         SubqueryType::Array { .. } => {
-            unreachable!("the typed path of the translator is not wired yet")
+            let Some(QueryDestination::ArraySubqueryResult { aggregate, .. }) =
+                plan.select_query_destination()
+            else {
+                panic!("an ARRAY subquery must build its array");
+            };
+            let aggregate = aggregate.clone();
+            let result_reg = program.alloc_register();
+            (
+                SubqueryType::Array { result_reg },
+                QueryDestination::ArraySubqueryResult {
+                    result_reg,
+                    aggregate,
+                },
+            )
         }
         SubqueryType::RowValue {
             num_regs,

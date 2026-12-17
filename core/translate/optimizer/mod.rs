@@ -12,7 +12,7 @@ use super::{
 use crate::alloc::{TursoIteratorExt, TursoVecExt};
 use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEvent};
 use crate::ast::{RefAct, ResolveType};
-use crate::dialect::{ClauseKind, DialectTyping, Volatility};
+use crate::dialect::{ClauseKind, DialectTyper, DialectTyping, Volatility};
 use crate::schema::ident::Ident;
 use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
@@ -2677,10 +2677,12 @@ fn where_term_rejects_null_row(
     table_id: ast::TableInternalId,
     table_references: Option<&TableReferences>,
     typing: &dyn DialectTyping,
+    typer: Option<&dyn DialectTyper>,
 ) -> bool {
     use ast::Operator::*;
-    let rejects =
-        |expr: &ast::Expr| where_term_rejects_null_row(expr, table_id, table_references, typing);
+    let rejects = |expr: &ast::Expr| {
+        where_term_rejects_null_row(expr, table_id, table_references, typing, typer)
+    };
     let is_direct_virtual_column = |expr: &ast::Expr| {
         let ast::Expr::Column { table, .. } = expr else {
             return false;
@@ -2704,6 +2706,25 @@ fn where_term_rejects_null_row(
 
         // A strict function returns NULL for a NULL argument, so one argument
         // that rejects is enough.
+        ast::Expr::Typed(typed) => match typed.as_ref() {
+            ast::Typed::Func { function, args, .. } | ast::Typed::Op { function, args, .. } => {
+                typer
+                    .expect("a typed node has the typer of its dialect")
+                    .function(*function)
+                    .strict
+                    && args.iter().any(&rejects)
+            }
+            // A cast of NULL is NULL.
+            ast::Typed::Relabel { arg, .. }
+            | ast::Typed::CoerceViaIo { arg, .. }
+            | ast::Typed::Collate { arg, .. } => rejects(arg),
+            // The other typed nodes can give a value that is not NULL for
+            // NULL inputs, or the check is not written for them yet.
+            _ => false,
+        },
+        ast::Expr::Unresolved(_) => {
+            unreachable!("name binding replaces each unresolved node")
+        }
         ast::Expr::TypedCall {
             function,
             args,
@@ -2979,6 +3000,7 @@ fn find_table_access_plan(
                             table_id,
                             Some(table_references),
                             resolver.catalog.dialect.typing(),
+                            resolver.catalog.typer_if_any(),
                         )
                 });
         if right_side_must_exist {
@@ -3009,6 +3031,7 @@ fn find_table_access_plan(
                     table_id,
                     Some(table_references),
                     resolver.catalog.dialect.typing(),
+                    resolver.catalog.typer_if_any(),
                 )
         });
         if !left_side_must_exist {
@@ -3532,6 +3555,9 @@ fn operation_for_unmatched_right_rows(
                 resolver,
             )
         }
+        // The arguments read no table on the left: a LATERAL reference is
+        // refused for a join that keeps unmatched right rows.
+        AccessMethodParams::FunctionScan => Ok(unmatched_table.op.clone()),
         AccessMethodParams::VirtualTable(access) => build_vtab_scan_op(
             where_clause_for_unmatched_rows,
             table_constraints,
@@ -4188,15 +4214,13 @@ fn btree_search_operation(
 }
 
 fn in_seek_source(in_expr: &Expr, affinity: Affinity) -> Result<InSeekSource> {
-    match in_expr {
-        Expr::InList {
-            rhs,
-            lhs: _lhs,
-            not: _not,
-        } => Ok(InSeekSource::LiteralList {
-            values: rhs.iter().map(|e| *e.clone()).collect(),
+    if let Some((_, values)) = crate::translate::expr::in_list_operands(in_expr) {
+        return Ok(InSeekSource::LiteralList {
+            values: values.into_iter().cloned().collect(),
             affinity,
-        }),
+        });
+    }
+    match in_expr {
         Expr::SubqueryResult {
             query_type: SubqueryType::In { cursor_id, .. },
             subquery_id: _subquery_id,
@@ -4602,8 +4626,32 @@ impl Optimizable for ast::Expr {
                 same_for_whole_statement && args.iter().all(|arg| arg.is_constant(resolver))
             }
             Expr::FunctionCallStar { .. } => false,
-            Expr::Typed(_) => {
-                unreachable!("the typed path of the translator is not wired yet")
+            // The typer gives each call its volatility. Only an immutable
+            // call is computed once, as PostgreSQL's eval_const_expressions
+            // folds only immutable functions: a stable call such as
+            // current_setting() runs for each row, so that it sees what a
+            // volatile call such as set_config() did before it in the row.
+            Expr::Typed(typed) => {
+                // The node around a CaseTest or a CoerceToDomainValue
+                // supplies its value, and the query of an aggregate computes
+                // its value from the rows. PostgreSQL does not compute a
+                // CoerceToDomain before the statement runs
+                // (eval_const_expressions), so that its checks fail only when
+                // a row needs the value.
+                let mut constant = !matches!(
+                    typed.as_ref(),
+                    ast::Typed::CaseTest { .. }
+                        | ast::Typed::CoerceToDomainValue { .. }
+                        | ast::Typed::CoerceToDomain { .. }
+                        | ast::Typed::Aggregate { .. }
+                ) && crate::translate::expr::typed_node_volatility(
+                    typed,
+                    resolver.catalog.typer(),
+                ) == crate::dialect::FunctionVolatility::Immutable;
+                typed.for_each_child(&mut |child| {
+                    constant = constant && child.is_constant(resolver)
+                });
+                constant
             }
             Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
             // Like the date and time functions above, a stable function
@@ -4669,6 +4717,8 @@ impl Optimizable for ast::Expr {
             // immutable functions before planning (eval_const_expressions).
             // Typed calls are not folded.
             Self::TypedConst { .. } | Self::TypedCall { .. } => Ok(None),
+            Self::Typed(_) => Ok(None),
+            Self::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
             Self::Literal(lit) => match lit {
                 ast::Literal::Numeric(b) => {
                     if let Ok(int_value) = b.parse::<i64>() {
@@ -5355,7 +5405,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5386,7 +5437,8 @@ mod tests {
             &expr,
             target_table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5420,7 +5472,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5442,7 +5495,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5470,13 +5524,15 @@ mod tests {
             &not_in_empty,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
         assert!(where_term_rejects_null_row(
             &in_value,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5503,7 +5559,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5525,7 +5582,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5547,7 +5605,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5582,7 +5641,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5624,7 +5684,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5649,7 +5710,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5681,7 +5743,8 @@ mod tests {
             &both_arms_on_table,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
 
         // t.a = 5 OR u.x = 5: the u arm can make the OR true on t's
@@ -5695,7 +5758,8 @@ mod tests {
             &one_arm_on_other_table,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5730,7 +5794,8 @@ mod tests {
             &expr,
             table,
             None,
-            &DialectThatCannotParse
+            &DialectThatCannotParse,
+            None
         ));
     }
 
@@ -5748,7 +5813,7 @@ mod tests {
         for name in ["abs", "fts_match"] {
             let expr = fn_call(name, vec![col.clone()]);
             assert!(
-                !where_term_rejects_null_row(&expr, table, None, &DialectThatCannotParse),
+                !where_term_rejects_null_row(&expr, table, None, &DialectThatCannotParse, None),
                 "{name}"
             );
         }

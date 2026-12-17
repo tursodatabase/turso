@@ -173,6 +173,16 @@ pub(crate) fn rewrite_correlated_subqueries(
     resolver: &Resolver<'_>,
     mode: UnnestMode<'_>,
 ) -> Result<bool> {
+    if resolver.typing.is_typed() {
+        // FIXME(pg-opfamily): the rewrite writes the equality of a column
+        // pair as a join condition and reads comparisons of the engine. In a
+        // dialect that types, the equality is the operator of
+        // DialectTyper::family_operator for the two types, and the rewrite
+        // is valid only for operators of one operator family (PostgreSQL's
+        // pull_up_sublinks). Without it a correlated subquery runs once for
+        // each outer row.
+        return Ok(false);
+    }
     if plan.table_references.has_right_or_full_join() {
         // SQLite keeps correlated subqueries inside the shared join body. A
         // later semi-join cannot take part in the unmatched-right scan.
