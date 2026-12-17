@@ -171,7 +171,7 @@ The `OR` clause specifies what happens when an INSERT violates a uniqueness or N
 
 Conflict actions do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the rows of a statement that leaves one of these violations.
 
-Conflict actions also do not apply to other errors, such as a value that a STRICT column refuses (`cannot store TEXT value in INTEGER column t.a`), also when a statement in a trigger stores such a value. The statement fails as with `ABORT`: `IGNORE` does not skip the row, `FAIL` does not keep the rows, and `ROLLBACK` does not end the transaction. In an explicit transaction, a statement that opens no statement journal keeps the rows that it inserted before such an error, as in SQLite before version 3.54.
+Conflict actions also do not apply to other errors. For example, a STRICT column can refuse a value (`cannot store TEXT value in INTEGER column t.a`), also a value that a statement in a trigger stores. The statement then fails as with `ABORT`, whatever its conflict action: `IGNORE` does not skip the row, and `ROLLBACK` does not end the transaction. In autocommit mode, the rows that the statement inserted before the error are not kept, also under `FAIL`. In an explicit transaction, these rows can stay, as in SQLite 3.50. For example, after `CREATE TABLE t(a INTEGER, b INTEGER) STRICT; BEGIN; INSERT INTO t VALUES (1, 1), (2, 'x');` the row `(1, 1)` stays. To remove such rows, roll back the transaction.
 
 ```sql
 -- Skip rows that violate a UNIQUE constraint

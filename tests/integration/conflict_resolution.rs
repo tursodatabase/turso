@@ -702,18 +702,17 @@ fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
     Ok(())
 }
 
-/// A value that a STRICT column refuses is not a constraint that the conflict
-/// clause handles. SQLite raises it from OP_TypeCheck with the default error
-/// action, ABORT, whatever the OR clause says. So OR FAIL and OR IGNORE do not
-/// keep the rows written before the error, OR ROLLBACK does not end the
-/// transaction, and OR IGNORE does not skip a row whose trigger fails this
-/// way. As for a datatype mismatch (see
-/// `test_datatype_mismatch_ignores_conflict_clause`), the rows written before
-/// the error stay in an explicit transaction when the statement opened no
-/// statement journal. That is SQLite before 3.54 (rusqlite bundles 3.50.2);
-/// SQLite 3.54 opens a statement journal for these statements and undoes the
-/// rows. The last case is a reduced differential fuzzer failure: a trigger
-/// and foreign keys make the statement may-abort.
+/// The conflict clause does not handle the error for a value that a STRICT
+/// column refuses. SQLite raises it from OP_TypeCheck with the default error
+/// action, ABORT, whatever the OR clause says. So OR IGNORE does not skip the
+/// row or a row whose trigger fails this way, OR ROLLBACK does not end the
+/// transaction, and in autocommit mode OR FAIL does not keep the rows written
+/// before the error. But, as for a datatype mismatch (see
+/// `test_datatype_mismatch_ignores_conflict_clause`), ABORT does not undo
+/// these rows in an explicit transaction when the statement opened no
+/// statement journal. SQLite 3.50.2, which rusqlite bundles, does the same.
+/// SQLite 3.54 undoes them when the statement writes an INTEGER PRIMARY KEY
+/// value, as the INSERT cases here do, and keeps them for the UPDATE cases.
 #[turso_macros::test(mvcc)]
 fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let mvcc = tmp_db.enable_mvcc;
@@ -810,6 +809,9 @@ fn test_strict_type_error_ignores_conflict_clause(tmp_db: TempDatabase) -> anyho
             },
             verify_sql: &["SELECT id, v FROM t ORDER BY id"],
         },
+        // Reduced from differential fuzzer seed 9463631971342339458. The
+        // trigger and the foreign keys make the statement may-abort, so it
+        // opens a statement journal.
         Case {
             setup: &[
                 "PRAGMA foreign_keys = ON",
