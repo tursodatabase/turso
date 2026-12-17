@@ -77,7 +77,6 @@ use analyze::translate_analyze;
 use index::{translate_create_index, translate_drop_index, translate_optimize, translate_reindex};
 use rollback::{translate_release, translate_rollback, translate_savepoint};
 use schema::{translate_create_table, translate_create_virtual_table, translate_drop_table};
-use select::translate_select;
 use tracing::{instrument, Level};
 use transaction::{translate_tx_begin, translate_tx_commit};
 
@@ -99,6 +98,49 @@ pub fn translate(
         stmt,
         ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }
     );
+
+    let mut parameters = crate::parameters::Parameters::new();
+    let qualifiers = connection.qualifiers(schema);
+    let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
+
+    walk_stmt_expressions(&stmt, &mut |expr| {
+        if let ast::Expr::Parameter(parameter) = expr {
+            parameters.register_parameter(parameter);
+        }
+        Ok(WalkControl::Continue)
+    })?;
+
+    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
+    // a read-only transaction when the command starts, before it looks up
+    // the relation, checks privileges or looks at what depends on it. Other
+    // writes are refused after translation, so that their name errors come
+    // first.
+    let refuses_read_only_first = matches!(
+        stmt,
+        ast::Stmt::DropTable { .. }
+            | ast::Stmt::Delete { truncate: true, .. }
+            | ast::Stmt::DropIndex { .. }
+            | ast::Stmt::AlterTable { .. }
+    );
+
+    if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
+        check_tx_read_only(&connection)?;
+    }
+
+    if matches!(origin, crate::statement::StatementOrigin::Root) {
+        check_privileges(&stmt, &mut resolver, &connection)?;
+    }
+
+    let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
+    let mut next_cte = 0;
+    let mut binder = bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte, false);
+    let stmt = analyze_statement(
+        Box::new(stmt),
+        &resolver,
+        &mut binder,
+        &connection,
+        &BindScope::default(),
+    )?;
 
     let capture_data_changes_info = if connection.is_mvcc_bootstrap_connection() {
         None
@@ -128,41 +170,15 @@ pub fn translate(
         .flags
         .set_writes_stored_values(connection.writes_stored_values());
 
+    program.table_reference_counter = ids;
+    program.next_cte_id = next_cte;
+    program.parameters = parameters;
     program.prologue();
-    let qualifiers = connection.qualifiers(schema);
-    let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
-
-    walk_stmt_expressions(&stmt, &mut |expr| {
-        if let ast::Expr::Parameter(parameter) = expr {
-            program.parameters.register_parameter(parameter);
-        }
-        Ok(WalkControl::Continue)
-    })?;
-
-    // PostgreSQL refuses DROP TABLE, TRUNCATE, DROP INDEX and ALTER TABLE in
-    // a read-only transaction when the command starts, before it looks up
-    // the relation, checks privileges or looks at what depends on it. Other
-    // writes are refused after translation, so that their name errors come
-    // first.
-    let refuses_read_only_first = matches!(
-        stmt,
-        ast::Stmt::DropTable { .. }
-            | ast::Stmt::Delete { truncate: true, .. }
-            | ast::Stmt::DropIndex { .. }
-            | ast::Stmt::AlterTable { .. }
-    );
-
-    if refuses_read_only_first && matches!(query_mode, QueryMode::Normal) {
-        check_tx_read_only(&connection)?;
-    }
-
-    if matches!(origin, crate::statement::StatementOrigin::Root) {
-        check_privileges(&stmt, &mut resolver, &connection)?;
-    }
-
     match stmt {
-        // There can be no nesting with pragma, so lift it up here
-        ast::Stmt::Pragma { name, body } => {
+        Statement::Other { stmt, .. } if matches!(*stmt, ast::Stmt::Pragma { .. }) => {
+            let ast::Stmt::Pragma { name, body } = *stmt else {
+                unreachable!()
+            };
             pragma::translate_pragma(
                 &resolver,
                 &name,
@@ -172,15 +188,8 @@ pub fn translate(
                 &mut program,
             )?;
         }
-        stmt => translate_inner(
-            Box::new(stmt),
-            &mut resolver,
-            &mut program,
-            &connection,
-            input,
-            &BindScope::default(),
-        )?,
-    };
+        stmt => translate_statement(stmt, &mut resolver, &mut program, &connection, input)?,
+    }
 
     let required_permissions = resolver.required_permissions.take();
     if !matches!(query_mode, QueryMode::Normal) {
@@ -451,7 +460,8 @@ pub fn translate_inner(
             std::mem::take(&mut resolver.in_subquery_column_types),
         )
     });
-    let result = translate_statement(stmt, resolver, program, connection, input, root);
+    let result = analyze_statement(stmt, resolver, &mut program.binding(), connection, root)
+        .and_then(|stmt| translate_statement(stmt, resolver, program, connection, input));
     if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
         resolver.row_value_subqueries = row_value_subqueries;
         resolver.in_subquery_column_types = in_subquery_column_types;
@@ -459,20 +469,25 @@ pub fn translate_inner(
     result
 }
 
-/// Translates one statement for [translate_inner], its only caller. The
-/// compilation of nested triggers and foreign key actions recurses through
-/// [translate_inner] one time for each level. This function is always
-/// inlined: in some builds, LLVM did not inline it, and the two frames
-/// together were more than twice as large as the one frame.
-#[inline(always)]
-fn translate_statement(
+/// Only queries and DML have a separate binding pass. Utility statements
+/// keep their existing translation path.
+enum Statement {
+    Query(BoundStatement),
+    Other {
+        stmt: Box<ast::Stmt>,
+        stored_names: StoredNames,
+        is_write: bool,
+    },
+}
+
+#[inline(never)]
+fn analyze_statement(
     mut stmt: Box<ast::Stmt>,
-    resolver: &mut Resolver,
-    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    binder: &mut bind::BindContext<'_>,
     connection: &Arc<Connection>,
-    input: &str,
     root: &BindScope,
-) -> Result<()> {
+) -> Result<Statement> {
     let is_write = matches!(
         *stmt,
         ast::Stmt::AlterTable { .. }
@@ -519,45 +534,15 @@ fn translate_statement(
         check_query_only(connection)?;
     }
 
-    let is_select = matches!(*stmt, ast::Stmt::Select { .. });
-    let is_dml = matches!(
+    if matches!(
         *stmt,
-        ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }
-    );
-
-    // PRAGMA count_changes: top-level INSERT/UPDATE/DELETE statements return one row
-    // with the number of rows they changed. Trigger bodies, foreign key actions and
-    // engine-internal nested statements never return count rows, matching SQLite.
-    let count_changes_column = if connection.get_count_changes()
-        && !connection.is_nested_stmt()
-        && !program.flags.is_subprogram()
-    {
-        match &*stmt {
-            ast::Stmt::Insert {
-                with: _with,
-                or_conflict: _or_conflict,
-                tbl_name: _tbl_name,
-                columns: _columns,
-                body: _body,
-                returning: _returning,
-                overriding_system_value: _overriding_system_value,
-                default_columns: _default_columns,
-            } => Some("rows inserted"),
-            ast::Stmt::Update(_) => Some("rows updated"),
-            ast::Stmt::Delete {
-                with: _with,
-                tbl_name: _tbl_name,
-                indexed: _indexed,
-                where_clause: _where_clause,
-                returning: _returning,
-                truncate: _truncate,
-            } => Some("rows deleted"),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
+        ast::Stmt::Select(_)
+            | ast::Stmt::Insert { .. }
+            | ast::Stmt::Update(_)
+            | ast::Stmt::Delete { .. }
+    ) {
+        return bind_statement(stmt, resolver, binder, connection, root).map(Statement::Query);
+    }
     let stored_names = bind_names_in_stored_expressions(&mut stmt, resolver)?;
     if resolver.catalog.dialect.binds_names_at_create() {
         if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
@@ -565,38 +550,43 @@ fn translate_statement(
         }
     }
 
-    // The compilation of nested triggers and foreign key actions recurses
-    // through this function one time for each level, with a DELETE, INSERT,
-    // UPDATE or SELECT. Each kind of statement is translated in a function
-    // that is not inlined, so that the values of the other kinds are not in
-    // the stack frame of this function.
-    match &*stmt {
-        ast::Stmt::Delete {
-            with: _with,
-            tbl_name: _tbl_name,
-            indexed: _indexed,
-            where_clause: _where_clause,
-            returning: _returning,
-            truncate: _truncate,
-        } => translate_delete_statement(stmt, resolver, program, connection, root)?,
-        ast::Stmt::Insert {
-            with: _with,
-            or_conflict: _or_conflict,
-            tbl_name: _tbl_name,
-            columns: _columns,
-            body: _body,
-            returning: _returning,
-            overriding_system_value: _overriding_system_value,
-            default_columns: _default_columns,
-        } => translate_insert_statement(stmt, resolver, program, connection, root)?,
-        ast::Stmt::Update(_) => {
-            translate_update_statement(stmt, resolver, program, connection, root)?
+    Ok(Statement::Other {
+        stmt,
+        stored_names,
+        is_write,
+    })
+}
+
+#[inline(always)]
+fn translate_statement(
+    stmt: Statement,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    input: &str,
+) -> Result<()> {
+    let is_select = matches!(stmt, Statement::Query(BoundStatement::Select(_)));
+    let is_dml = matches!(stmt, Statement::Query(_)) && !is_select;
+    let is_write = is_dml || matches!(stmt, Statement::Other { is_write: true, .. });
+    let count_changes_column = if connection.get_count_changes()
+        && !connection.is_nested_stmt()
+        && !program.flags.is_subprogram()
+    {
+        match &stmt {
+            Statement::Query(BoundStatement::Insert(_)) => Some("rows inserted"),
+            Statement::Query(BoundStatement::Update(_)) => Some("rows updated"),
+            Statement::Query(BoundStatement::Delete(_)) => Some("rows deleted"),
+            _ => None,
         }
-        ast::Stmt::Select(_) => {
-            translate_select_statement(stmt, resolver, program, connection, root)?
-        }
-        _ => translate_other_statement(stmt, resolver, program, connection, input, stored_names)?,
+    } else {
+        None
     };
+    match stmt {
+        Statement::Query(bound) => compile_statement(bound, resolver, program, connection)?,
+        Statement::Other {
+            stmt, stored_names, ..
+        } => translate_other_statement(stmt, resolver, program, connection, input, stored_names)?,
+    }
 
     if is_write {
         if is_dml {
@@ -674,170 +664,116 @@ fn check_tx_read_only(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Translates a DELETE for [translate_statement]. This function is not
-/// inlined, so that its stack frame has only the values of a DELETE.
-#[inline(never)]
-fn translate_delete_statement(
-    stmt: Box<ast::Stmt>,
-    resolver: &mut Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<Connection>,
-    root: &BindScope,
-) -> Result<()> {
-    let plan = plan_delete_statement(stmt, resolver, program, connection, root)?;
-    emit_program(connection, resolver, program, plan)
+/// Each variant owns all clauses of one statement. Keep large values off the
+/// stack because a trigger can recursively compile another statement.
+enum BoundStatement {
+    Select(Box<select::BoundQuery>),
+    Insert(Box<insert::BoundInsert>),
+    Update(Box<update::BoundUpdate>),
+    Delete(Box<delete::BoundDelete>),
 }
 
-/// Plans a DELETE for [translate_delete_statement]. This function is not
-/// inlined, so that the values of the planning are not in the stack frame of
-/// [translate_delete_statement], which is on the recursive path of nested
-/// programs (see [translate_inner]).
 #[inline(never)]
-fn plan_delete_statement(
+fn bind_statement(
     stmt: Box<ast::Stmt>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut bind::BindContext<'_>,
     connection: &Arc<Connection>,
     root: &BindScope,
-) -> Result<plan::Plan> {
-    let ast::Stmt::Delete {
-        tbl_name,
-        where_clause,
-        returning,
-        indexed,
-        with,
-        truncate,
-    } = *stmt
-    else {
-        unreachable!("plan_delete_statement plans a DELETE")
-    };
-    if where_clause.is_none() && connection.get_dml_require_where() {
-        bail_parse_error!(
-            "DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
-        );
+) -> Result<BoundStatement> {
+    Ok(match *stmt {
+        ast::Stmt::Select(select) => BoundStatement::Select(Box::new(select::bind_query(
+            select,
+            resolver,
+            binder,
+            plan::QueryDestination::ResultRows,
+            connection,
+            root,
+            false,
+        )?)),
+        ast::Stmt::Insert {
+            with,
+            or_conflict,
+            tbl_name,
+            columns,
+            body,
+            returning,
+            overriding_system_value,
+            default_columns,
+        } => BoundStatement::Insert(Box::new(insert::bind_insert_statement(
+            resolver,
+            or_conflict,
+            tbl_name,
+            columns,
+            default_columns,
+            body,
+            returning,
+            with,
+            overriding_system_value,
+            binder,
+            connection,
+            root,
+        )?)),
+        ast::Stmt::Update(update) => {
+            if update.where_clause.is_none() && connection.get_dml_require_where() {
+                bail_parse_error!("UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled");
+            }
+            BoundStatement::Update(Box::new(update::bind_update(
+                binder, resolver, update, connection, false, root,
+            )?))
+        }
+        ast::Stmt::Delete {
+            tbl_name,
+            where_clause,
+            returning,
+            indexed,
+            with,
+            truncate,
+        } => {
+            if where_clause.is_none() && connection.get_dml_require_where() {
+                bail_parse_error!("DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled");
+            }
+            BoundStatement::Delete(Box::new(delete::bind_delete(
+                &tbl_name,
+                resolver,
+                where_clause,
+                returning,
+                indexed,
+                with,
+                truncate,
+                binder,
+                connection,
+                root,
+            )?))
+        }
+        _ => unreachable!("only SELECT and DML have a bound statement"),
+    })
+}
+
+#[inline(never)]
+fn compile_statement(
+    stmt: BoundStatement,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    match stmt {
+        BoundStatement::Select(query) => {
+            select::compile_query(*query, resolver, program, connection)?;
+            Ok(())
+        }
+        BoundStatement::Insert(insert) => {
+            insert::compile_insert(*insert, resolver, program, connection)
+        }
+        BoundStatement::Update(update) => {
+            let plan = update::plan_update(*update, resolver, program, connection)?;
+            emit_program(connection, resolver, program, plan)
+        }
+        BoundStatement::Delete(delete) => {
+            let plan = delete::plan_delete(*delete, resolver, program, connection)?;
+            emit_program(connection, resolver, program, plan)
+        }
     }
-    let bound = delete::bind_delete(
-        &tbl_name,
-        resolver,
-        where_clause,
-        returning,
-        indexed,
-        with,
-        truncate,
-        &mut program.binding(),
-        connection,
-        root,
-    )?;
-    delete::plan_delete(bound, resolver, program, connection)
-}
-
-/// Translates an INSERT for [translate_statement]. This function is not
-/// inlined, so that its stack frame has only the values of an INSERT.
-#[inline(never)]
-fn translate_insert_statement(
-    stmt: Box<ast::Stmt>,
-    resolver: &mut Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<Connection>,
-    root: &BindScope,
-) -> Result<()> {
-    let ast::Stmt::Insert {
-        with,
-        or_conflict,
-        tbl_name,
-        columns,
-        body,
-        returning,
-        overriding_system_value,
-        default_columns,
-    } = *stmt
-    else {
-        unreachable!("translate_insert_statement translates an INSERT")
-    };
-    let bound = insert::bind_insert_statement(
-        resolver,
-        or_conflict,
-        tbl_name,
-        columns,
-        default_columns,
-        body,
-        returning,
-        with,
-        overriding_system_value,
-        &mut program.binding(),
-        connection,
-        root,
-    )?;
-    insert::compile_insert(bound, resolver, program, connection)
-}
-
-/// Translates an UPDATE for [translate_statement]. This function is not
-/// inlined, so that its stack frame has only the values of an UPDATE.
-#[inline(never)]
-fn translate_update_statement(
-    stmt: Box<ast::Stmt>,
-    resolver: &mut Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<Connection>,
-    root: &BindScope,
-) -> Result<()> {
-    let plan = plan_update_statement(stmt, resolver, program, connection, root)?;
-    emit_program(connection, resolver, program, plan)
-}
-
-/// Plans an UPDATE for [translate_update_statement]. This function is not
-/// inlined, so that the values of the planning are not in the stack frame of
-/// [translate_update_statement], which is on the recursive path of nested
-/// programs (see [translate_inner]).
-#[inline(never)]
-fn plan_update_statement(
-    stmt: Box<ast::Stmt>,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<Connection>,
-    root: &BindScope,
-) -> Result<plan::Plan> {
-    let ast::Stmt::Update(update) = *stmt else {
-        unreachable!("plan_update_statement plans an UPDATE")
-    };
-    if update.where_clause.is_none() && connection.get_dml_require_where() {
-        bail_parse_error!(
-            "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
-        );
-    }
-    let bound = update::bind_update(
-        &mut program.binding(),
-        resolver,
-        update,
-        connection,
-        false,
-        root,
-    )?;
-    update::plan_update(bound, resolver, program, connection)
-}
-
-/// Translates a SELECT for [translate_statement]. This function is not
-/// inlined, so that its stack frame has only the values of a SELECT.
-#[inline(never)]
-fn translate_select_statement(
-    stmt: Box<ast::Stmt>,
-    resolver: &mut Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<Connection>,
-    root: &BindScope,
-) -> Result<()> {
-    let ast::Stmt::Select(select) = *stmt else {
-        unreachable!("translate_select_statement translates a SELECT")
-    };
-    translate_select(
-        select,
-        resolver,
-        program,
-        plan::QueryDestination::ResultRows,
-        connection,
-        root,
-    )?;
-    Ok(())
 }
 
 /// Translates the statements that are not a DELETE, an INSERT, an UPDATE or
@@ -1307,6 +1243,90 @@ mod tests {
             query_type: ast::SubqueryType::RowValue { result_reg_start, .. }, ..
         } if result_reg_start == first_register)
         );
+    }
+
+    #[test]
+    fn bind_writes_without_a_program() {
+        let (db, conn) = open_database();
+        let mut schema = db.schema.lock().as_ref().try_clone().unwrap();
+        schema
+            .add_btree_table(NamespaceId::ROOT, Arc::new(autoincrement_table_t()))
+            .unwrap();
+        let qualifiers = conn.qualifiers(&schema);
+        let syms = SymbolTable::new();
+        let resolver = new_resolver(
+            &schema,
+            &conn,
+            &qualifiers,
+            &syms,
+            crate::statement::StatementOrigin::Root,
+        );
+        let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
+        let mut next_cte = 0;
+        let mut binder =
+            bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte, false);
+        let mut bind = |stmt| {
+            bind_statement(
+                Box::new(stmt),
+                &resolver,
+                &mut binder,
+                &conn,
+                &BindScope::default(),
+            )
+        };
+        let name = |s: &str| ast::Name::exact(s.to_string());
+        let table = || ast::QualifiedName::single(name("t"));
+        let column = |s| Box::new(ast::Expr::Id(name(s)));
+        let returning = |s| vec![ast::ResultColumn::Expr(column(s), None)];
+        // The backing sqlite_sequence table is absent. Only compilation needs it.
+        let mut insert = insert_into_t();
+        let ast::Stmt::Insert {
+            returning: result, ..
+        } = &mut insert
+        else {
+            unreachable!()
+        };
+        *result = returning("v");
+        assert!(matches!(
+            bind(insert.clone()),
+            Ok(BoundStatement::Insert(_))
+        ));
+        let ast::Stmt::Insert { columns, .. } = &mut insert else {
+            unreachable!()
+        };
+        columns[0] = name("missing");
+        assert!(bind(insert)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("no column named missing"));
+        let update = |target| {
+            ast::Stmt::Update(ast::Update {
+                with: None,
+                or_conflict: None,
+                tbl_name: table(),
+                indexed: None,
+                sets: vec![ast::Set {
+                    col_names: vec![name(target)],
+                    expr: column("v"),
+                }],
+                from: None,
+                where_clause: Some(column("id")),
+                returning: returning("v"),
+            })
+        };
+        assert!(matches!(bind(update("v")), Ok(BoundStatement::Update(_))));
+        assert!(bind(update("missing")).is_err());
+        let delete = |result| ast::Stmt::Delete {
+            with: None,
+            tbl_name: table(),
+            indexed: None,
+            where_clause: Some(column("id")),
+            returning: returning(result),
+            truncate: false,
+        };
+        assert!(matches!(bind(delete("v")), Ok(BoundStatement::Delete(_))));
+        assert!(bind(delete("missing")).is_err());
     }
 
     #[test]
