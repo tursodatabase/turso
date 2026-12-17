@@ -462,9 +462,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
-        LimboError::InvalidTextRepresentation(_) | LimboError::InvalidEnumLabel(_) => {
-            ERRCODE_INVALID_TEXT_REPRESENTATION
-        }
+        LimboError::InvalidTextRepresentation(_)
+        | LimboError::InvalidEnumLabel(_)
+        | LimboError::MalformedJson => ERRCODE_INVALID_TEXT_REPRESENTATION,
         LimboError::IntegerOverflow | LimboError::NumberOutOfRange(_) => {
             ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
         }
@@ -581,8 +581,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || msg.contains(" term out of range - should be between ")
     {
         ERRCODE_INVALID_COLUMN_REFERENCE
-    } else if msg == "malformed JSON" {
-        ERRCODE_INVALID_TEXT_REPRESENTATION
     } else if msg.starts_with('"')
         && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
     {
@@ -750,6 +748,10 @@ mod tests {
             ),
             (LimboError::DatabaseFull, ERRCODE_DISK_FULL),
             (LimboError::OutOfMemory, ERRCODE_OUT_OF_MEMORY),
+            (
+                LimboError::MalformedJson,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
+            ),
             (LimboError::Busy, ERRCODE_LOCK_NOT_AVAILABLE),
             (LimboError::ReadOnly, ERRCODE_READ_ONLY_SQL_TRANSACTION),
             (
@@ -858,7 +860,6 @@ mod tests {
                 "sequence must have same owner as table it is linked to",
                 ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
             ),
-            ("malformed JSON", ERRCODE_INVALID_TEXT_REPRESENTATION),
             (
                 "error in table t after drop column: no such column: a",
                 ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
