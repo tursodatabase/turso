@@ -1232,6 +1232,8 @@ impl<'a> HeaderColumns<'a> {
     /// `header` must be exactly the header bytes (so a varint can never stray into
     /// the body) and `hpos0` the offset of the first serial type, i.e. the width of
     /// the header-size varint.
+    #[spec(requires: read_varint(header)
+        .is_ok_and(|(size, width)| size == header.len() as u64 && width == hpos0))]
     fn new(header: &'a [u8], hpos0: usize, payload_size: usize) -> Self {
         Self {
             header,
@@ -9160,6 +9162,7 @@ impl PartialOrd for IntegrityCheckCellRange {
 /// divider in the parent stores the cell's real size after its child pointer. Padding the cell
 /// whenever it is headed for a leaf keeps balancing working with one size; the cell's own length
 /// prefix keeps readers from ever looking at the padding.
+#[spec(ensures: buf.len() >= cell_start + MINIMUM_CELL_SIZE)]
 fn ensure_min_cell_size(buf: &mut crate::alloc::Vec<u8>, cell_start: usize) {
     const ZEROS: [u8; MINIMUM_CELL_SIZE] = [0; MINIMUM_CELL_SIZE];
     let padding = (cell_start + MINIMUM_CELL_SIZE).saturating_sub(buf.len());
@@ -11216,6 +11219,7 @@ pub fn payload_overflow_threshold_max(page_type: PageType, usable_space: usize) 
 ///
 /// The remaining bytes are stored on overflow pages in both cases.
 #[inline]
+#[spec(ensures: |out| *out <= payload_overflow_threshold_max(_page_type, usable_space))]
 pub fn payload_overflow_threshold_min(_page_type: PageType, usable_space: usize) -> usize {
     // Same formula for all page types
     ((usable_space - 12) * 32 / 255) - 23
