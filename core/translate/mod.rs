@@ -81,7 +81,6 @@ use schema::{translate_create_table, translate_create_virtual_table, translate_d
 use select::translate_select;
 use tracing::{instrument, Level};
 use transaction::{translate_tx_begin, translate_tx_commit};
-use update::plan_update;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 #[turso_macros::trace_stack]
@@ -806,7 +805,15 @@ fn plan_update_statement(
             "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
         );
     }
-    plan_update(update, resolver, program, connection, root)
+    let bound = update::bind_update(
+        &mut program.binding(),
+        resolver,
+        update,
+        connection,
+        false,
+        root,
+    )?;
+    update::plan_update(bound, resolver, program, connection)
 }
 
 /// Translates a SELECT for [translate_statement]. This function is not
