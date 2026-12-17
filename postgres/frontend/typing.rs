@@ -948,3 +948,6 @@ pub(crate) use tablecmds::ForeignKeyOperators;
     reason = "the typer has no caller until a later pull request of the stack switches the frontend to it"
 )]
 pub(crate) use typer::{StatementTyper, Typer};
+
+#[cfg(test)]
+mod tests;
