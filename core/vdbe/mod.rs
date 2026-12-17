@@ -753,10 +753,10 @@ impl ProgramExecutionState {
 /// Allows HashBuild to resume cleanly after async I/O without re-reading the row.
 #[derive(Debug)]
 pub struct OpHashBuildState {
-    pub key_values: crate::alloc::Vec<Value>,
-    pub key_idx: usize,
-    pub payload_values: crate::alloc::Vec<Value>,
-    pub payload_idx: usize,
+    /// The join key values of the row, then its payload values.
+    pub values: crate::alloc::Vec<Value>,
+    key_idx: usize,
+    payload_idx: usize,
     pub rowid: Option<i64>,
     pub cursor_id: CursorID,
     pub hash_table_id: usize,
@@ -1251,8 +1251,9 @@ pub struct ProgramState {
     /// prepared statement keeps its program state for as long as it exists, so the first
     /// EXPLAIN step makes it.
     pub explain_state: RwLock<Option<Box<ExplainState>>>,
-    /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations.
-    distinct_key_values: Vec<Value>,
+    /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations. It has the
+    /// type of the probe keys of a hash table, because one function refills both.
+    distinct_key_values: crate::alloc::Vec<Value>,
     hash_tables: FxHashMap<usize, HashTable>,
     /// TempFile handles for ephemeral cursors, keyed by cursor_id.
     /// Dropping removes the temp file from disk.
@@ -1415,7 +1416,7 @@ impl ProgramState {
             seek_state: OpSeekState::Start,
             metrics: StatementMetrics::new(),
             cursor_work: new_cursor_work_handle(),
-            distinct_key_values: Vec::new(),
+            distinct_key_values: crate::alloc::vec![],
             op_vacuum_state: VacuumOpState::None,
             view_delta_state: ViewDeltaApplyState::NotStarted,
             populate_matviews_state: None,

@@ -1,0 +1,63 @@
+# Foreign keys to another schema in transaction blocks, through the
+# PostgreSQL frontend.
+
+@database :memory:
+
+setup users_and_profiles {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY, email text);
+    CREATE TABLE profiles (id int PRIMARY KEY, user_id int REFERENCES auth.users (id));
+    INSERT INTO auth.users VALUES (1, 'ada@example.com'), (2, 'bob@example.com');
+    INSERT INTO profiles VALUES (10, 1);
+}
+
+@setup users_and_profiles
+test parent-and-child-of-two-schemas-inserted-in-one-transaction-are-committed {
+    BEGIN;
+    INSERT INTO auth.users VALUES (3, 'cy@example.com');
+    INSERT INTO profiles VALUES (30, 3);
+    COMMIT;
+    SELECT id FROM auth.users ORDER BY id;
+    SELECT id, user_id FROM profiles ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+    10|1
+    30|3
+}
+
+@setup users_and_profiles
+test child-and-then-parent-deleted-in-one-transaction-are-committed {
+    BEGIN;
+    DELETE FROM profiles WHERE user_id = 1;
+    DELETE FROM auth.users WHERE id = 1;
+    COMMIT;
+    SELECT count(*) FROM profiles;
+    SELECT id FROM auth.users;
+}
+expect {
+    0
+    2
+}
+
+test rollback-restores-the-rows-that-a-cascade-deleted-in-another-schema {
+    CREATE SCHEMA auth;
+    CREATE TABLE auth.users (id int PRIMARY KEY);
+    CREATE TABLE profiles (
+        id int PRIMARY KEY,
+        user_id int REFERENCES auth.users (id) ON DELETE CASCADE
+    );
+    INSERT INTO auth.users VALUES (1);
+    INSERT INTO profiles VALUES (10, 1);
+    BEGIN;
+    DELETE FROM auth.users WHERE id = 1;
+    ROLLBACK;
+    SELECT id FROM auth.users;
+    SELECT id, user_id FROM profiles;
+}
+expect {
+    1
+    10|1
+}

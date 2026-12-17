@@ -6,9 +6,9 @@ use turso::Connection;
 use turso::params::Params;
 
 use super::profile::{
-    Phase, Profile, WorkItem, checkpoint::Checkpoint, insert::InsertHeavy, mixed::Mixed,
-    read::ReadHeavy, recursive_cte::RecursiveCte, scan::ScanHeavy, series_blob::SeriesBlob,
-    update_churn::UpdateChurn,
+    Phase, Profile, WorkItem, checkpoint::Checkpoint, indexed_insert::IndexedInsert,
+    insert::InsertHeavy, mixed::Mixed, read::ReadHeavy, recursive_cte::RecursiveCte,
+    scan::ScanHeavy, series_blob::SeriesBlob, update_churn::UpdateChurn,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum, serde::Serialize)]
@@ -36,6 +36,7 @@ pub enum WorkloadProfile {
     RecursiveCte,
     SeriesBlob,
     UpdateChurn,
+    IndexedInsert,
 }
 
 impl std::fmt::Display for WorkloadProfile {
@@ -48,6 +49,7 @@ impl std::fmt::Display for WorkloadProfile {
             WorkloadProfile::RecursiveCte => write!(f, "recursive-cte"),
             WorkloadProfile::SeriesBlob => write!(f, "series-blob"),
             WorkloadProfile::UpdateChurn => write!(f, "update-churn"),
+            WorkloadProfile::IndexedInsert => write!(f, "indexed-insert"),
         }
     }
 }
@@ -98,6 +100,7 @@ pub fn create_profile(
         WorkloadProfile::RecursiveCte => Box::new(RecursiveCte::new(iterations, batch_size)),
         WorkloadProfile::SeriesBlob => Box::new(SeriesBlob::new(iterations, batch_size)),
         WorkloadProfile::UpdateChurn => Box::new(UpdateChurn::new(iterations, batch_size)),
+        WorkloadProfile::IndexedInsert => Box::new(IndexedInsert::new(iterations, batch_size)),
     };
 
     if checkpoint {

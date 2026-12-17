@@ -364,6 +364,12 @@ pub enum Stmt {
         /// PostgreSQL `OVERRIDING SYSTEM VALUE`: the INSERT may write values to
         /// `GENERATED ALWAYS AS IDENTITY` columns. Not printed in SQL.
         overriding_system_value: bool,
+        /// PostgreSQL: the columns that the statement named and gave the
+        /// value `DEFAULT` in every row. They are not in `columns`, because
+        /// a column that is left out gets its default. As in PostgreSQL, the
+        /// INSERT still needs the INSERT privilege on them. Not printed in
+        /// SQL.
+        default_columns: Vec<Name>,
     },
     /// `PRAGMA`: pragma name, body
     Pragma {
@@ -1545,14 +1551,29 @@ pub struct GroupBy {
     pub having: Option<Box<Expr>>, // HAVING clause on a non-aggregate query
 }
 
+/// The text of a [Name]. Most names are short, thus the text of a name of up
+/// to 24 bytes stays inline, and the parse of the name makes no allocation. A
+/// `CompactString` takes 24 bytes, as a `String` does.
+type NameText = compact_str::CompactString;
+
 /// identifier or string or `CROSS` or `FULL` or `INNER` or `LEFT` or `NATURAL` or `OUTER` or `RIGHT`.
 ///
 /// Two Names are equal if they refer to the same identifier, regardless of
 /// quoting style (e.g. `ABORT` and `"ABORT"` are the same identifier).
-#[derive(Clone, Debug, Eq)]
+#[derive(Clone, Eq)]
 pub struct Name {
     quote: Option<char>,
-    value: String,
+    value: NameText,
+}
+
+impl std::fmt::Debug for Name {
+    /// The output of a derived `Debug` with a `String` value.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Name")
+            .field("quote", &self.quote)
+            .field("value", &self.as_str())
+            .finish()
+    }
 }
 
 impl PartialEq for Name {
@@ -1563,7 +1584,7 @@ impl PartialEq for Name {
 
 impl std::hash::Hash for Name {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.value.hash(state);
+        self.as_str().hash(state);
     }
 }
 
@@ -1573,7 +1594,7 @@ impl serde::Serialize for Name {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_str(&self.value)
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -1607,7 +1628,16 @@ impl Name {
     /// (e.g. if s = "\"str\"" - the name value will contain quotes and translation to SQL will give us """str""")
     pub fn exact(s: String) -> Self {
         Self {
-            value: s,
+            value: NameText::from(s),
+            quote: None,
+        }
+    }
+    /// As [Name::exact], from a copy of `s`. The copy of a name of up to 24
+    /// bytes stays inline, thus it makes no allocation. [Name::exact] takes
+    /// the buffer of a long String, and copies a short one and frees it.
+    pub fn exact_str(s: &str) -> Self {
+        Self {
+            value: NameText::new(s),
             quote: None,
         }
     }
@@ -1617,15 +1647,15 @@ impl Name {
     }
     pub const fn empty() -> Self {
         Self {
-            value: String::new(),
+            value: NameText::const_new(""),
             quote: None,
         }
     }
     /// Create a name parsed from a bracket-quoted identifier (`[name]`),
     /// remembering the bracket quoting so the name renders back as written.
-    pub const fn bracketed(s: String) -> Self {
+    pub fn bracketed(s: String) -> Self {
         Self {
-            value: s,
+            value: NameText::from(s),
             quote: Some('['),
         }
     }
@@ -1635,66 +1665,79 @@ impl Name {
         let bytes = s.as_bytes();
 
         if s.is_empty() {
-            return Name::exact(s.to_string());
+            return Name::empty();
         }
 
         if matches!(bytes[0], b'"' | b'\'' | b'`') {
             assert!(s.len() >= 2);
             assert!(bytes[bytes.len() - 1] == bytes[0]);
-            let s = match bytes[0] {
-                b'"' => s[1..s.len() - 1].replace("\"\"", "\""),
-                b'\'' => s[1..s.len() - 1].replace("''", "'"),
-                b'`' => s[1..s.len() - 1].replace("``", "`"),
-                _ => unreachable!(),
+            let quote = bytes[0] as char;
+            let inner = &s[1..s.len() - 1];
+            // A doubled quote stands for one quote. A name without one is
+            // copied as it is, without a String for the replace.
+            let doubled = [bytes[0]; 2];
+            let doubled = std::str::from_utf8(&doubled).expect("a quote is ASCII");
+            let value = if inner.contains(doubled) {
+                NameText::from(inner.replace(doubled, &doubled[..1]))
+            } else {
+                NameText::new(inner)
             };
             Name {
-                value: s,
-                quote: Some(bytes[0] as char),
+                value,
+                quote: Some(quote),
             }
         } else if bytes[0] == b'[' {
             assert!(s.len() >= 2);
             assert!(bytes[bytes.len() - 1] == b']');
-            Name::bracketed(s[1..s.len() - 1].to_string())
+            Name {
+                value: NameText::new(&s[1..s.len() - 1]),
+                quote: Some('['),
+            }
         } else {
-            Name::exact(s.to_string())
+            Name {
+                value: NameText::new(s),
+                quote: None,
+            }
         }
     }
 
     /// Return string value of the name
     pub fn as_str(&self) -> &str {
-        &self.value
+        self.value.as_str()
     }
 
-    /// Return the string value of the name, without a copy.
+    /// Return the string value of the name. A name of more than 24 bytes
+    /// gives its buffer without a copy.
     pub fn into_string(self) -> String {
-        self.value
+        self.value.into_string()
     }
 
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)
     pub fn as_literal(&self) -> String {
-        format!("'{}'", self.value.replace("'", "''"))
+        format!("'{}'", self.as_str().replace("'", "''"))
     }
 
     /// Convert value to the name string (e.g. double-quoted string with escaped double quotes)
     pub fn as_ident(&self) -> String {
         // let's keep original quotes if they were set
         // (parser.rs tests validates that behaviour)
+        let text = self.as_str();
         if self.quote == Some('[') {
             // A `]` cannot be escaped inside a bracket-quoted identifier, so
             // fall back to double quotes when the name contains one.
-            if !self.value.contains(']') {
-                return format!("[{}]", self.value);
+            if !text.contains(']') {
+                return format!("[{text}]");
             }
-            return format!("\"{}\"", self.value.replace('"', "\"\""));
+            return format!("\"{}\"", text.replace('"', "\"\""));
         }
         if let Some(quote) = self.quote {
             let single = quote.to_string();
             let double = single.clone() + &single;
             return quote.to_string()
-                + self.value.replace(&single, &double).as_str()
+                + text.replace(&single, &double).as_str()
                 + quote.to_string().as_str();
         }
-        let value = self.value.as_bytes();
+        let value = text.as_bytes();
         let safe_char = |&c: &u8| c.is_ascii_alphanumeric() || c == b'_';
         let starts_with_digit = value.first().is_some_and(|c| c.is_ascii_digit());
         if !value.is_empty()
@@ -1702,9 +1745,9 @@ impl Name {
             && value.iter().all(safe_char)
             && !is_quotable_keyword(value)
         {
-            self.value.clone()
+            text.to_string()
         } else {
-            format!("\"{}\"", self.value.replace("\"", "\"\""))
+            format!("\"{}\"", text.replace("\"", "\"\""))
         }
     }
 
@@ -1915,7 +1958,7 @@ pub enum GrantObjects {
     /// frontend expands a form like `ALL TABLES IN SCHEMA` before it builds
     /// this.
     Relations {
-        privileges: Vec<Privilege>,
+        privileges: Vec<AccessPrivilege>,
         /// Whether the statement grants on `SEQUENCE`s rather than on
         /// tables, which names any relation.
         on_sequences: bool,
@@ -1929,6 +1972,26 @@ pub enum GrantObjects {
     /// `roles`: each grantee becomes a member of each of the roles, which
     /// are named.
     Roles(Vec<String>),
+}
+
+/// A privilege of a `GRANT` or `REVOKE` on relations, with the columns that
+/// it is on, such as `SELECT (a, b)`: PostgreSQL's `AccessPriv`. Without
+/// columns, as in `SELECT`, it is on the whole of each relation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AccessPrivilege {
+    pub privilege: Privilege,
+    pub columns: Vec<Name>,
+}
+
+impl From<Privilege> for AccessPrivilege {
+    /// `privilege` on the whole of each relation.
+    fn from(privilege: Privilege) -> Self {
+        Self {
+            privilege,
+            columns: Vec::new(),
+        }
+    }
 }
 
 /// A privilege on a relation or a schema.

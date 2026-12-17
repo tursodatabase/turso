@@ -3338,7 +3338,7 @@ impl<'a> Parser<'a> {
                     if text.is_empty() {
                         None
                     } else {
-                        Some(As::ImplicitColumnName(Name::exact(text.to_string())))
+                        Some(As::ImplicitColumnName(Name::exact_str(text)))
                     }
                 });
                 Ok(ResultColumn::Expr(expr, alias))
@@ -5603,6 +5603,7 @@ impl<'a> Parser<'a> {
 
         Ok(Stmt::Insert {
             overriding_system_value: false,
+            default_columns: vec![],
             with,
             or_conflict: resolve_type,
             tbl_name,
@@ -13243,6 +13244,7 @@ mod tests {
                 b"INSERT INTO foo VALUES (1, 2)".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
                     overriding_system_value: false,
+                    default_columns: vec![],
                     with: None,
                     or_conflict: None,
                     tbl_name: QualifiedName {
@@ -13272,6 +13274,7 @@ mod tests {
                 b"REPLACE INTO foo VALUES (1, 2)".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
                     overriding_system_value: false,
+                    default_columns: vec![],
                     with: None,
                     or_conflict: Some(ResolveType::Replace),
                     tbl_name: QualifiedName {
@@ -13301,6 +13304,7 @@ mod tests {
                 b"WITH test AS (SELECT 1) INSERT INTO foo DEFAULT VALUES RETURNING bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
                     overriding_system_value: false,
+                    default_columns: vec![],
                     with: Some(With {
                         recursive: false,
                         ctes: vec![
@@ -13350,6 +13354,7 @@ mod tests {
                 b"WITH test AS (SELECT 1) REPLACE INTO foo DEFAULT VALUES RETURNING bar".as_slice(),
                 vec![Cmd::Stmt(Stmt::Insert {
                     overriding_system_value: false,
+                    default_columns: vec![],
                     with: Some(With {
                         recursive: false,
                         ctes: vec![

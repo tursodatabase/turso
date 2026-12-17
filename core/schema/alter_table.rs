@@ -813,8 +813,7 @@ mod rename_column_view {
         if let Some(table) = schema.get_table(namespace, table_name) {
             return Some(table.columns().iter().map(|col| col.name.clone()).collect());
         }
-        let table_norm = normalize_ident(schema.ident_rules(), table_name);
-        if let Some(view) = schema.get_view(namespace, &table_norm) {
+        if let Some(view) = schema.get_view(namespace, table_name) {
             return Some(view.columns.iter().map(|col| col.name.clone()).collect());
         }
         None
@@ -1269,7 +1268,7 @@ impl<'a> TableRenameScope<'a> {
     }
 
     fn is_old_name(&self, name: &ast::Name) -> bool {
-        self.rules.key(name.as_str()) == self.rules.key(self.old_tbl)
+        same(self.rules, name.as_str(), self.old_tbl)
     }
 
     fn new_name(&self) -> ast::Name {

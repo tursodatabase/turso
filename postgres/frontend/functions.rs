@@ -2859,6 +2859,12 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
                     conn, stored, relation,
                 ));
             }
+            // A column default is stored as its oid. The default is
+            // printed with the column names of its own table, whatever the
+            // relation argument is.
+            if let Some(oid) = crate::attrdefs::default_reference(expression.as_str()) {
+                return Ok(crate::catalog::column_default_text(conn, oid));
+            }
             // A condition of a policy is stored in a form that only the
             // frontend reads, as a pg_node_tree is. The form names the
             // table of the policy, so the relation argument is not used.
@@ -2866,7 +2872,7 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
                 return Ok(Some(text));
             }
 
-            // TursoPG stores adbin and conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
+            // TursoPG stores conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
             Ok(Some(expression.as_str().to_string()))
         }
         Some(Value::Null) => Ok(None),

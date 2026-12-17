@@ -1783,3 +1783,20 @@ test omitted-nullable-uuid-column-stays-null {
 expect {
     1|t
 }
+
+# PostgreSQL drops the UNIQUE constraint with its column. tursopg refuses,
+# as SQLite does. The differential fuzzer's KnownGap
+# TursopgRefusesDropConstrainedColumn avoids this.
+@compat-gap "syntax:alter-table"
+test drop-column-drops-its-unique-constraint {
+    CREATE TABLE t (a int, b int UNIQUE);
+    ALTER TABLE t DROP COLUMN b;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'u';
+}
+expect {
+    0
+}
+@sqlstate 42601
+expect @tursopg error {
+    cannot drop column "b": UNIQUE
+}

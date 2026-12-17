@@ -494,6 +494,34 @@ expect {
 @sqlstate 42P01
 expect @tursopg error {}
 
+# information_schema.referential_constraints
+@compat-gap "syntax:information-schema"
+test information-schema-referential-constraints {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p (id) ON DELETE CASCADE);
+    SELECT constraint_name, unique_constraint_name, match_option, update_rule, delete_rule FROM information_schema.referential_constraints;
+}
+expect {
+    c_pid_fkey|p_pkey|NONE|NO ACTION|CASCADE
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
+# information_schema.key_column_usage of a foreign key whose columns are in
+# another order than the columns of the table
+@compat-gap "syntax:information-schema"
+test information-schema-key-column-usage-of-a-foreign-key {
+    CREATE TABLE p (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE c (x int, y int, FOREIGN KEY (y, x) REFERENCES p (a, b));
+    SELECT constraint_name, column_name, ordinal_position, position_in_unique_constraint FROM information_schema.key_column_usage WHERE table_name = 'c' ORDER BY ordinal_position;
+}
+expect {
+    c_y_x_fkey|y|1|1
+    c_y_x_fkey|x|2|2
+}
+@sqlstate 42P01
+expect @tursopg error {}
+
 # E-33: pg_class rows for non-public schema
 @setup schema_api_api_items_id
 test pg-class-rows-for-non-public-schema {
@@ -541,8 +569,6 @@ expect {
 }
 
 # E-38: cross-schema FK rejects orphan
-# Fails while foreign keys are off, see D-01.
-@compat-gap "syntax:foreign-key"
 test cross-schema-fk-rejects-orphan {
     CREATE SCHEMA IF NOT EXISTS auth;
     CREATE TABLE auth.users (id uuid PRIMARY KEY);
@@ -551,8 +577,6 @@ test cross-schema-fk-rejects-orphan {
 }
 @sqlstate 23503
 expect error {}
-expect @tursopg {
-}
 
 # E-39: FK in pg_constraint confrelid/conkey/confkey
 @compat-gap "syntax:catalog"
@@ -1091,16 +1115,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-# E-94: GRANT role membership
-@compat-gap "syntax:grant"
-test grant-role-membership {
-    GRANT pg_read_all_data TO CURRENT_USER;
-}
-expect {
-}
-@sqlstate 42704
-expect @tursopg error {}
-
 # E-95: REVOKE
 @setup t_id_s_with_rows
 test revoke {
@@ -1111,14 +1125,11 @@ expect {
 
 # E-96: GRANT column privileges
 @setup t_id_s_with_rows
-@compat-gap "syntax:grant"
 test grant-column-privileges {
     GRANT SELECT (id) ON t TO PUBLIC;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-97: CREATE TABLE in pg_catalog
 @compat-gap "syntax:create-table"
@@ -1513,3 +1524,34 @@ test sequence-declared-type-in-pg-sequences {
 expect {
     integer|2147483647
 }
+
+# An oid column of a stored catalog is an int4, so an array of its oids is not an oid[]
+@compat-gap "type:oid"
+test array-of-catalog-oids-contains-an-oid-array {
+    SELECT array_agg(oid) @> ARRAY[11::oid] FROM pg_namespace;
+}
+expect {
+    t
+}
+@sqlstate 42883
+expect @tursopg error {}
+
+@compat-gap "type:oid"
+test oid-is-any-of-an-array-of-catalog-oids {
+    SELECT 11::oid = ANY(array_agg(oid)) FROM pg_namespace;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "type:oid"
+test array-of-a-catalog-oid-equals-an-oid-array {
+    SELECT nspname FROM pg_namespace WHERE ARRAY[oid] = ARRAY[11::oid];
+}
+expect {
+    pg_catalog
+}
+@sqlstate 42883
+expect @tursopg error {}

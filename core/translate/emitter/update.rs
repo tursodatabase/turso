@@ -564,6 +564,7 @@ fn prepare_update_write_phase(
                 indexed: None,
                 plan_estimate: None,
                 row_filter: None,
+                permissions: None,
             }],
             vec![],
         );
@@ -578,6 +579,7 @@ fn prepare_update_write_phase(
             rowid_referenced: false,
             outer_join_may_null_extend: false,
             scope_depth: 0,
+            permissions: None,
         });
         // CTEs are also visible during the write phase, so add them here.
         for outer_ref in plan.from_tables.outer_query_refs() {
@@ -1605,6 +1607,8 @@ fn emit_update_insns<'a>(
     {
         let columns = target_table.table.columns();
         let is_strict = target_table.table.is_strict();
+        // One entry for each column and one for the rowid.
+        t_ctx.resolver.register_columns.reserve(columns.len() + 1);
         for (idx, col) in columns.iter().enumerate() {
             let register_column =
                 RegisterColumn::table_column(col, is_strict, t_ctx.resolver.schema());

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::ast::{self, Expr, Over, TableInternalId};
 use crate::dialect::ClauseKind;
+use crate::translate::bind::BindContext;
 use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
@@ -26,7 +27,6 @@ use crate::{
     function::{AccumulatorFunc, AggFunc, WindowFunc},
     sync::Arc,
     translate::expr::bind_names_and_subqueries,
-    vdbe::builder::ProgramBuilder,
 };
 
 /// Valid ways to refer to the rowid of a btree table.
@@ -585,13 +585,13 @@ fn build_ordered_set_aggregate(
 }
 
 #[turso_macros::trace_stack]
-pub fn parse_where(
+pub(super) fn parse_where(
     where_clause: Option<Box<Expr>>,
     table_references: &mut TableReferences,
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &crate::sync::Arc<crate::Connection>,
 ) -> Result<()> {
     if let Some(mut where_expr) = where_clause {
@@ -606,7 +606,7 @@ pub fn parse_where(
             Some(table_references),
             scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
         break_predicate_at_and_boundaries(*where_expr, out_where_clause);
@@ -622,13 +622,13 @@ pub fn parse_where(
 ///
 /// Like SQLite, a term of an outer join, or of any join in a FROM clause that
 /// has a RIGHT or FULL join, cannot name a table to the right of its join.
-pub(crate) fn bind_join_conditions(
+pub(super) fn bind_join_conditions(
     where_terms: &mut [WhereTerm],
     table_references: &mut TableReferences,
     aliases: &[ResultSetColumn],
     scope: &BindScope,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
@@ -688,7 +688,7 @@ pub(crate) fn bind_join_conditions(
             Some(table_references),
             &term_scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
         if join.is_outer() || has_right_or_full_join {
@@ -1151,13 +1151,13 @@ fn loop_index_for_table_row(
 
 /// Binds the table-function arguments and adds them to `out_where_clause`.
 /// `scope` is the scope of a WHERE term of the query.
-pub(crate) fn append_vtab_predicates_to_where_clause(
+pub(super) fn append_vtab_predicates_to_where_clause(
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_earlier_tables = resolver
@@ -1186,7 +1186,7 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
             Some(table_references),
             &argument_scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
 
@@ -1313,11 +1313,11 @@ where
 
 #[allow(clippy::type_complexity)]
 #[turso_macros::trace_stack]
-pub fn parse_limit(
+pub(super) fn parse_limit(
     mut limit: Limit,
     scope: &BindScope,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
     // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
@@ -1331,7 +1331,7 @@ pub fn parse_limit(
     // (transformLimitClause). A typed LIMIT keeps the type of its expression
     // here. The counter holds a 64-bit integer, so the value is the same.
     for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
-        bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
+        bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)?;
     }
     Ok((Some(limit.expr), limit.offset))
 }

@@ -18,6 +18,8 @@
 //! the in-memory catalog in the same statement, and bumps the schema cookie
 //! so that other connections load the change.
 
+pub(crate) mod predefined;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -41,6 +43,7 @@ use crate::error::sqlstate_error;
 use crate::namespace::acl::schemas_naming_role;
 use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
+use predefined::{predefined_role_by_oid, predefined_role_oid};
 
 /// The table that stores the roles created with `CREATE ROLE`.
 pub(crate) const AUTHID_TABLE_NAME: &str = "__turso_internal_authid";
@@ -145,7 +148,11 @@ impl RoleCatalog {
         membership_rows: &[Vec<Value>],
     ) -> turso_core::Result<()> {
         let memberships = Memberships::new(membership_rows)?;
-        let exists = |id| id == RoleId::SUPERUSER || self.roles.contains_key(&id);
+        let exists = |id| {
+            id == RoleId::SUPERUSER
+                || predefined_role_oid(id).is_some()
+                || self.roles.contains_key(&id)
+        };
         if let Some(membership) = memberships.iter().find(|membership| {
             !exists(membership.role) || !exists(membership.member) || !exists(membership.grantor)
         }) {
@@ -252,6 +259,17 @@ impl RoleCatalog {
         assert!(previous.is_none(), "role {} already exists", role.name);
         self.roles.insert(role.id, role);
     }
+}
+
+/// The role that a catalog row stores as `id`, such as the owner of a
+/// function or the role of a membership: the superuser (0), the positive id
+/// of a stored role, or the id of a predefined role. None for any other
+/// value, which a valid row does not have.
+pub(crate) fn stored_role_id(id: i64) -> Option<RoleId> {
+    if id >= 0 {
+        return Some(RoleId::from_stored(id));
+    }
+    id.checked_neg().and_then(predefined_role_by_oid)
 }
 
 fn role_from_row(row: &[Value]) -> turso_core::Result<Role> {
@@ -417,13 +435,12 @@ pub(crate) fn translate_drop_role(
                         None,
                     ));
                 }
-                // The built-in superuser is not stored, so it is not found.
+                // The built-in superuser and the predefined roles are not
+                // stored, so they are not found, and the database system
+                // needs them.
                 roles.get(id)
             }
             Some(PgRole::DatabaseOwner) => None,
-            // tursopg does not have PostgreSQL's other predefined roles, but
-            // PostgreSQL would find them and refuse to drop them.
-            None if is_predefined_role(name) => None,
             None if if_exists => continue,
             None => return Err(crate::auth_members::role_does_not_exist(name)),
         };
@@ -469,29 +486,6 @@ pub(crate) fn translate_drop_role(
     Ok(())
 }
 
-/// Whether `name` is one of PostgreSQL 18's predefined roles.
-fn is_predefined_role(name: &str) -> bool {
-    matches!(
-        name,
-        "pg_database_owner"
-            | "pg_read_all_data"
-            | "pg_write_all_data"
-            | "pg_monitor"
-            | "pg_read_all_settings"
-            | "pg_read_all_stats"
-            | "pg_stat_scan_tables"
-            | "pg_read_server_files"
-            | "pg_write_server_files"
-            | "pg_execute_server_program"
-            | "pg_signal_backend"
-            | "pg_checkpoint"
-            | "pg_maintain"
-            | "pg_use_reserved_connections"
-            | "pg_create_subscription"
-            | "pg_signal_autovacuum_worker"
-    )
-}
-
 /// What keeps role `role` from being dropped, one line per object, as
 /// PostgreSQL describes them: the relations it owns, the relations and
 /// schemas whose access control list names it, and the policies that apply
@@ -519,6 +513,23 @@ fn role_dependents(schema: &Schema, connection: &Connection, role: RoleId) -> Ve
             .is_some_and(|acl| acl.names_role(role_oid))
         {
             dependents.push((class.oid, format!("privileges for {kind} {name}")));
+        }
+        // PostgreSQL lists the columns in the order that the table has them.
+        if !class.attacls.is_empty() {
+            let table = schema.get_btree_table(class.relnamespace, &class.relname);
+            let columns = table.iter().flat_map(|table| table.columns());
+            for column in columns.map(|column| column.name.as_str()) {
+                let names_role = class
+                    .attacls
+                    .get(column)
+                    .is_some_and(|acl| acl.names_role(role_oid));
+                if names_role {
+                    dependents.push((
+                        class.oid,
+                        format!("privileges for column {column} of {kind} {name}"),
+                    ));
+                }
+            }
         }
         for (details, policy) in class.relpolicies.iter() {
             // A policy that names PUBLIC applies to PUBLIC alone, as
@@ -624,6 +635,17 @@ impl CatalogApply for RoleDropped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_id_is_a_stored_role_or_a_predefined_role() {
+        assert_eq!(stored_role_id(0), Some(RoleId::SUPERUSER));
+        assert_eq!(stored_role_id(3), Some(RoleId::from_stored(3)));
+        // pg_read_all_data has the oid 6181.
+        assert_eq!(stored_role_id(-6181).map(RoleId::get), Some(-6181));
+        assert_eq!(stored_role_id(RoleId::PUBLIC.get()), None);
+        assert_eq!(stored_role_id(-5), None);
+        assert_eq!(stored_role_id(i64::MIN), None);
+    }
 
     #[test]
     fn dependents_detail_counts_the_objects_it_leaves_out() {

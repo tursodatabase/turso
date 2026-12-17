@@ -9129,6 +9129,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.index_rows_epoch.load(Ordering::SeqCst)
     }
 
+    /// Returns the IndexInfo of the first key of the index when `is_usable`
+    /// accepts it. Each key keeps the IndexInfo of the cursor that inserted
+    /// it. Thus a cursor that shares this IndexInfo does not keep a copy alive
+    /// with each key that it inserts.
+    pub(super) fn shared_index_info(
+        &self,
+        index_id: MVTableId,
+        is_usable: impl FnOnce(&IndexInfo) -> bool,
+    ) -> Option<Arc<IndexInfo>> {
+        let rows = self.index_rows.get(&index_id)?;
+        let first = rows.value().front()?;
+        let metadata = &first.key().metadata;
+        is_usable(metadata).then(|| Arc::clone(metadata))
+    }
+
     /// An index version was inserted, deleted or rolled back, or a key removed; see field docs.
     pub(crate) fn bump_index_rows_epoch(&self) {
         self.index_rows_epoch.fetch_add(1, Ordering::SeqCst);

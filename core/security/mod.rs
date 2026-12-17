@@ -31,7 +31,7 @@
 //!   [`crate::Dialect::role_is_superuser`] and
 //!   [`crate::Dialect::can_set_role`].
 //! - Relations: [`crate::Dialect::relation_owner`],
-//!   [`crate::Dialect::role_has_privilege`],
+//!   [`crate::Dialect::role_has_relation_privilege`],
 //!   [`crate::Dialect::table_rls_enabled`] and
 //!   [`crate::Dialect::row_security_policies`].
 //!

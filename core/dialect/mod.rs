@@ -34,8 +34,8 @@ pub use catalog::{
     CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
     CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
     DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
-    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, TableText, TempTriggerOfRenamedTable,
+    GrantedPrivilege, NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable,
+    RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
@@ -581,7 +581,37 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether `role` has `privilege` on relation `name` of `namespace`,
     /// from the privileges the dialect stores. A dialect without privileges
     /// gives every role every privilege.
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege` on column `column` of relation `name`
+    /// of `namespace`, from the privileges the dialect stores for single
+    /// columns. A privilege on the whole relation, which
+    /// [`Self::role_has_relation_privilege`] gives, does not count here: a
+    /// statement asks for it first, and asks for the columns it uses only
+    /// when the role lacks it. A dialect without column privileges gives
+    /// none.
+    fn role_has_column_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        name: &str,
+        column: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege` on at least one column of relation
+    /// `name` of `namespace`, as [`Self::role_has_column_privilege`] says for
+    /// one column. A statement that needs the privilege and uses no column
+    /// asks this, such as `SELECT count(*) FROM t`.
+    fn role_has_any_column_privilege(
         &self,
         schema: &Schema,
         namespace: NamespaceId,
@@ -632,6 +662,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// first. PostgreSQL fires the triggers of the keys in the order in which
     /// the keys were created.
     fn foreign_key_order(&self) -> ForeignKeyOrder;
+
+    /// Whether a new connection checks foreign keys. The connection can
+    /// change it later with [crate::Connection::set_foreign_keys_enabled].
+    ///
+    /// PostgreSQL always checks foreign keys. SQLite checks them only after
+    /// `PRAGMA foreign_keys = ON`.
+    fn enforces_foreign_keys_by_default(&self) -> bool;
 
     /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
     /// before the row is deleted or updated and before the action of any

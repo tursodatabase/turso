@@ -31,6 +31,7 @@ use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::sqlstate_error;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
+use crate::roles::stored_role_id;
 use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
 use crate::sql_functions::{created_definition, function_namespace, Definition, SqlFunction};
@@ -158,14 +159,14 @@ fn function_from_row(row: &[Value]) -> turso_core::Result<SqlFunction> {
     else {
         return Err(corrupt());
     };
-    if *oid < FIRST_NORMAL_OBJECT_ID || *owner < 0 {
+    if *oid < FIRST_NORMAL_OBJECT_ID {
         return Err(corrupt());
     }
     Ok(SqlFunction::from_stored(
         *oid,
         name.as_str().to_string(),
         NamespaceId::new(u32::try_from(*namespace).map_err(|_| corrupt())?),
-        RoleId::from_stored(*owner),
+        stored_role_id(*owner).ok_or_else(corrupt)?,
         usize::try_from(*argument_count).map_err(|_| corrupt())?,
         sql.as_str(),
     ))

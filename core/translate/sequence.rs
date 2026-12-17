@@ -336,7 +336,7 @@ pub fn emit_disk_read_nextval(
 /// in a transaction of its own when the connection has one that may not see
 /// the last `nextval`, as `nextval` does, because sequence state does not
 /// follow the snapshot of the transaction that reads it.
-pub fn emit_sequence_state_read(
+pub(super) fn emit_sequence_state_read(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -1353,22 +1353,21 @@ pub(crate) fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> b
 /// the first of the search path that has a sequence of the name. None when
 /// no namespace has the sequence; an error when the qualifier names no
 /// namespace.
-pub(crate) fn sequence_namespace(
+pub(super) fn sequence_namespace(
     seq_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<Option<NamespaceRef>> {
-    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let namespace = if seq_name.namespace.is_some() {
         resolver.resolve_namespace(seq_name)?
     } else {
-        match resolver.find_existing_sequence(&normalized_name) {
+        match resolver.find_existing_sequence(seq_name.name.as_str()) {
             Some(namespace) => namespace,
             None => return Ok(None),
         }
     };
     let exists = resolver.with_schema(namespace.database_id, |schema| {
         schema
-            .get_sequence(namespace.id, &normalized_name)
+            .get_sequence(namespace.id, seq_name.name.as_str())
             .is_some()
     });
     Ok(exists.then_some(namespace))

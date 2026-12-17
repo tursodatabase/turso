@@ -1220,6 +1220,7 @@ fn build_materialized_build_input_plan(
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;

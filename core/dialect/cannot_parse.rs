@@ -90,6 +90,10 @@ impl Dialect for DialectThatCannotParse {
         "cannot-parse"
     }
 
+    fn enforces_foreign_keys_by_default(&self) -> bool {
+        false
+    }
+
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
         self.parse_internal(sql)
     }
@@ -290,7 +294,7 @@ impl Dialect for DialectThatCannotParse {
         Vec::new()
     }
 
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         _schema: &Schema,
         _namespace: NamespaceId,
@@ -299,6 +303,29 @@ impl Dialect for DialectThatCannotParse {
         _privilege: Privilege,
     ) -> bool {
         true
+    }
+
+    fn role_has_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _column: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
+    }
+
+    fn role_has_any_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
     }
 
     fn table_rls_enabled(&self, _schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {

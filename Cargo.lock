@@ -7171,6 +7171,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "serde_json",
+ "smallvec",
  "tempfile",
  "thiserror 2.0.16",
  "tokio",
@@ -7231,6 +7232,7 @@ name = "turso_ast"
 version = "0.9.0-pre.10"
 dependencies = [
  "bitflags 2.13.2",
+ "compact_str",
  "miette",
  "serde",
  "strum",

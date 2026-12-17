@@ -550,10 +550,13 @@ fn extract_view_columns_inner(
                 columns.extend(expanded);
             }
             ast::ResultColumn::TableStar(table_ref) => {
-                let qualifier = normalize_ident(schema.ident_rules(), table_ref.as_str());
                 if let Some(source_index) = sources.iter().position(|source| {
                     source.qualifiers.iter().any(|candidate| {
-                        crate::schema::ident::same(schema.ident_rules(), candidate, &qualifier)
+                        crate::schema::ident::same(
+                            schema.ident_rules(),
+                            candidate,
+                            table_ref.as_str(),
+                        )
                     })
                 }) {
                     for source_column in sources[source_index]
@@ -597,6 +600,7 @@ pub(crate) fn extract_cte_columns(
     Ok(ctes)
 }
 
+/// The names of the columns of `select_table`, as the statements wrote them.
 pub(crate) fn select_table_column_names(
     namespace: NamespaceId,
     select_table: &ast::SelectTable,
@@ -608,7 +612,7 @@ pub(crate) fn select_table_column_names(
     Ok(source
         .columns
         .iter()
-        .map(|column| normalize_ident(schema.ident_rules(), &column.column.name))
+        .map(|column| column.column.name.clone())
         .collect())
 }
 

@@ -897,7 +897,7 @@ impl Connection {
                 crate::connection::SubqueryUnnestingMode::Auto,
             ),
             enable_load_extension: AtomicBool::new(db.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(false),
+            fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
             removal_scope: RwLock::new(None),
             defer_fk_pragma: CompiledFlag::new(false),
             fk_deferred_violations: AtomicIsize::new(0),
@@ -1004,7 +1004,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             return Ok(TempDatabase {
                 db,
@@ -1035,7 +1035,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             Ok(TempDatabase {
                 db,
@@ -1055,7 +1055,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = Arc::new(db._init(None, None)?);
+            let pager = db._init(None, None)?;
             pager.set_initial_page_size(page_size)?;
             Ok(TempDatabase { db, pager })
         }
@@ -1072,7 +1072,7 @@ impl Connection {
             None,
             self.db.dialect(),
         )?;
-        let pager = Arc::new(db._init(None, None)?);
+        let pager = db._init(None, None)?;
         pager.set_initial_page_size(self.get_page_size())?;
         Ok(TempDatabase {
             db,
@@ -3735,7 +3735,13 @@ impl Connection {
             [ast::Privilege::Select, ast::Privilege::Usage]
                 .into_iter()
                 .any(|privilege| {
-                    dialect.role_has_privilege(schema, namespace.id, sequence, role, privilege)
+                    dialect.role_has_relation_privilege(
+                        schema,
+                        namespace.id,
+                        sequence,
+                        role,
+                        privilege,
+                    )
                 })
         })
     }
@@ -4049,13 +4055,12 @@ impl Connection {
                 .current_qualifiers()
                 .get(&crate::util::normalize_ident(self.ident_rules(), namespace))
                 .ok_or_else(|| not_found(name))?;
-            let seq_name = crate::util::normalize_ident(self.ident_rules(), seq);
-            return get(namespace.target, &seq_name).ok_or_else(|| not_found(&seq_name));
+            return get(namespace.target, seq)
+                .ok_or_else(|| not_found(&crate::util::normalize_ident(self.ident_rules(), seq)));
         }
         let [bare_name] = names.as_slice() else {
             return Err(not_found(name));
         };
-        let seq_name = crate::util::normalize_ident(self.ident_rules(), bare_name);
         let mut namespaces = Vec::new();
         if self.temp.database.read().is_some() {
             namespaces.push(NamespaceRef::root_of(TEMP_DB_ID));
@@ -4067,8 +4072,8 @@ impl Connection {
         );
         namespaces
             .into_iter()
-            .find_map(|namespace| get(namespace, &seq_name))
-            .ok_or_else(|| not_found(&seq_name))
+            .find_map(|namespace| get(namespace, bare_name))
+            .ok_or_else(|| not_found(&crate::util::normalize_ident(self.ident_rules(), bare_name)))
     }
 
     /// Fails with `permission denied for schema` when `name`, the text of a

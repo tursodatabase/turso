@@ -2026,6 +2026,7 @@ pub(crate) fn write_set_plan(
         non_from_clause_subqueries,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     };
     WriteSetPlan {
         select,
@@ -2975,13 +2976,16 @@ fn find_table_access_plan(
 
     let mut access_methods_arena = Vec::new();
 
-    // For multi-table queries, collect index method candidates to pass to the DP algorithm.
-    // This allows the optimizer to consider index methods at any position in the join order.
+    // Most queries read one table, so the list keeps the estimate of one table
+    // inline.
     let base_table_rows = table_references
         .joined_tables()
         .iter()
         .map(|t| base_row_estimate(schema, t, params))
-        .collect::<Vec<_>>();
+        .collect::<SmallVec<[RowCountEstimate; 1]>>();
+
+    // For multi-table queries, collect index method candidates to pass to the DP algorithm.
+    // This allows the optimizer to consider index methods at any position in the join order.
 
     let index_method_candidates = if !is_single_table {
         collect_index_method_candidates(
@@ -3504,19 +3508,14 @@ fn apply_table_access_plan(
         }
     }
 
-    let (best_access_methods, best_table_numbers) = (
-        best_plan.best_access_methods().collect::<Vec<_>>(),
-        best_plan.table_numbers().collect::<Vec<_>>(),
-    );
-
     for table in table_references.joined_tables_mut() {
         table.plan_estimate = None;
     }
     let mut input_rows = initial_input_rows;
     let mut total_cost = 0.0;
-    for (position, (&table_idx, &access_method_idx)) in best_table_numbers
-        .iter()
-        .zip(&best_access_methods)
+    for (position, (table_idx, access_method_idx)) in best_plan
+        .table_numbers()
+        .zip(best_plan.best_access_methods())
         .enumerate()
     {
         let access_method = &access_methods_arena[access_method_idx];
@@ -3539,36 +3538,35 @@ fn apply_table_access_plan(
     // Collect hash join build/probe table indices. Build tables are excluded from the main
     // join order because they are consumed during hash build. A table may appear as both
     // probe and build (probe->build chaining) only when the build input is materialized.
-    let (hash_join_build_tables, hash_join_probe_tables): (TableMask, TableMask) =
-        best_access_methods
-            .iter()
-            .filter_map(|&am_idx| {
-                let arena = &access_methods_arena;
-                arena.get(am_idx).and_then(|am| {
-                    if let AccessMethodParams::HashJoin {
-                        build_table_idx,
-                        probe_table_idx,
-                        ..
-                    } = &am.params
-                    {
-                        Some((*build_table_idx, *probe_table_idx))
-                    } else {
-                        None
-                    }
-                })
+    let (hash_join_build_tables, hash_join_probe_tables): (TableMask, TableMask) = best_plan
+        .best_access_methods()
+        .filter_map(|am_idx| {
+            let arena = &access_methods_arena;
+            arena.get(am_idx).and_then(|am| {
+                if let AccessMethodParams::HashJoin {
+                    build_table_idx,
+                    probe_table_idx,
+                    ..
+                } = &am.params
+                {
+                    Some((*build_table_idx, *probe_table_idx))
+                } else {
+                    None
+                }
             })
-            .try_unzip()?;
+        })
+        .try_unzip()?;
     #[cfg(debug_assertions)]
     {
         let mut probe_tables: TableMask = TableMask::default();
         let mut build_tables: HashMap<usize, bool> = HashMap::default();
         let mut pos_by_table: Vec<Option<usize>> =
             vec![None; table_references.joined_tables().len()];
-        for (pos, table_idx) in best_table_numbers.iter().enumerate() {
-            pos_by_table[*table_idx] = Some(pos);
+        for (pos, table_idx) in best_plan.table_numbers().enumerate() {
+            pos_by_table[table_idx] = Some(pos);
         }
 
-        for &am_idx in best_access_methods.iter() {
+        for am_idx in best_plan.best_access_methods() {
             let arena = &access_methods_arena;
             let Some(am) = arena.get(am_idx) else {
                 continue;
@@ -3610,15 +3608,15 @@ fn apply_table_access_plan(
 
     // A collect of a filter does not know the number of tables, so its list
     // starts with room for 4 entries, also for one table.
-    let mut best_join_order: Vec<JoinOrderMember> = Vec::with_capacity(best_table_numbers.len());
+    let mut best_join_order: Vec<JoinOrderMember> = Vec::with_capacity(best_plan.data.len());
     best_join_order.extend(
-        best_table_numbers
-            .iter()
+        best_plan
+            .table_numbers()
             .filter(|table_number| {
-                !hash_join_build_tables.get(**table_number)
-                    || hash_join_probe_tables.get(**table_number)
+                !hash_join_build_tables.get(*table_number)
+                    || hash_join_probe_tables.get(*table_number)
             })
-            .map(|&table_number| JoinOrderMember {
+            .map(|table_number| JoinOrderMember {
                 table_id: table_references.joined_tables_mut()[table_number].internal_id,
                 original_idx: table_number,
                 is_outer: table_references.joined_tables_mut()[table_number]
@@ -3631,7 +3629,11 @@ fn apply_table_access_plan(
     // Mutate the Operations in `joined_tables` to use the selected access methods.
     // We iterate over ALL tables (including hash join build tables) to set their operations,
     // even though build tables are not in best_join_order.
-    for (i, &table_idx) in best_table_numbers.iter().enumerate() {
+    for (i, (table_idx, access_method_idx)) in best_plan
+        .table_numbers()
+        .zip(best_plan.best_access_methods())
+        .enumerate()
+    {
         // Skip tables that already have an IndexMethodQuery operation set.
         // This happens when the first table was optimized with a custom index (e.g., FTS)
         // and we're continuing to optimize remaining tables in a multi-table query.
@@ -3641,7 +3643,7 @@ fn apply_table_access_plan(
         ) {
             continue;
         }
-        let access_method = &mut access_methods_arena[best_access_methods[i]];
+        let access_method = &mut access_methods_arena[access_method_idx];
         match &mut access_method.params {
             AccessMethodParams::BTreeTable {
                 iter_dir,
@@ -3652,7 +3654,7 @@ fn apply_table_access_plan(
                 if *build_index {
                     turso_assert!(index.is_none(), "a new temporary index must not exist yet");
                     let prior_tables: TableMask =
-                        best_table_numbers.iter().take(i).copied().try_collect()?;
+                        best_plan.table_numbers().take(i).try_collect()?;
                     *constraint_refs = constraints::usable_constraints_for_lhs_mask(
                         &constraints_per_table[table_idx].constraints,
                         &constraints_per_table[table_idx].temporary_index_terms,
@@ -4869,24 +4871,7 @@ pub fn build_seek_def_from_constraints(
         // Zero-prefix seeks are used for extremum scans over an already ordered
         // source: start at one end of the cursor and stop after the first
         // qualifying row.
-        let (start_op, end_op) = match iter_dir {
-            IterationDirection::Forwards => (SeekOp::GE { eq_only: true }, SeekOp::GT),
-            IterationDirection::Backwards => (SeekOp::LE { eq_only: true }, SeekOp::LT),
-        };
-        return Ok(SeekDef {
-            prefix: Vec::new(),
-            iter_dir,
-            start: SeekKey {
-                last_component: SeekKeyComponent::None,
-                op: start_op,
-                affinity: Affinity::Blob,
-            },
-            end: SeekKey {
-                last_component: SeekKeyComponent::None,
-                op: end_op,
-                affinity: Affinity::Blob,
-            },
-        });
+        return Ok(equality_seek_def(Vec::new(), iter_dir));
     }
     // Extract the key values and operators
     let key = constraint_refs
@@ -4909,8 +4894,7 @@ pub fn build_seek_def_from_constraints(
 /// 2. end [SeekKey], which specifies the key that we will use to terminate the index scan that follows the seek.
 ///
 /// There are some nuances to how, and which parts of, the index key can be used in the start and end [SeekKey]s,
-/// depending on the operator and iteration order. This function explains those nuances inline when dealing with
-/// each case.
+/// depending on the operator and iteration order. [range_seek_key] gives the key for each bound of the last column.
 ///
 /// But to illustrate the general idea, consider the following examples:
 ///
@@ -4923,7 +4907,7 @@ pub fn build_seek_def_from_constraints(
 ///
 /// The preceding examples are for an ascending index. The logic is similar for descending indexes, but an important distinction is that
 /// since a descending index is laid out in reverse order, the comparison operators are reversed, e.g. LT becomes GT, LE becomes GE, etc.
-/// So when you see e.g. a SeekOp::GT below for a descending index, it actually means that we are seeking the first row where the index key is LESS than the seek key.
+/// So when you see e.g. a SeekOp::GT for a descending index, it actually means that we are seeking the first row where the index key is LESS than the seek key.
 ///
 fn build_seek_def(
     iter_dir: IterationDirection,
@@ -4934,24 +4918,7 @@ fn build_seek_def(
 
     // if we searching for exact key - emit definition immediately with prefix as a full key
     if last.eq.is_some() {
-        let (start_op, end_op) = match iter_dir {
-            IterationDirection::Forwards => (SeekOp::GE { eq_only: true }, SeekOp::GT),
-            IterationDirection::Backwards => (SeekOp::LE { eq_only: true }, SeekOp::LT),
-        };
-        return Ok(SeekDef {
-            prefix: key,
-            iter_dir,
-            start: SeekKey {
-                last_component: SeekKeyComponent::None,
-                op: start_op,
-                affinity: Affinity::Blob,
-            },
-            end: SeekKey {
-                last_component: SeekKeyComponent::None,
-                op: end_op,
-                affinity: Affinity::Blob,
-            },
-        });
+        return Ok(equality_seek_def(key, iter_dir));
     }
     turso_assert!(last.lower_bound.is_some() || last.upper_bound.is_some());
 
@@ -5029,254 +4996,107 @@ fn build_seek_def(
         }
     };
 
-    // For the commented examples below, keep in mind that since a descending index is laid out in reverse order, the comparison operators are reversed, e.g. LT becomes GT, LE becomes GE, etc.
-    // Also keep in mind that index keys are compared based on the number of columns given, so for example:
-    // - if key is GT(x:10), then (x=10, y=usize::MAX) is not GT because only X is compared. (x=11, y=<any>) is GT.
-    // - if key is GT(x:10, y:20), then (x=10, y=21) is GT because both X and Y are compared.
-    // - if key is GT(x:10, y:NULL), then (x=10, y=0) is GT because NULL is always LT in index key comparisons.
-    Ok(match iter_dir {
-        IterationDirection::Forwards => {
-            let (mut start, mut end) = match last.sort_order {
-                SortOrder::Asc => {
-                    let start = match last.lower_bound {
-                        // Forwards, Asc, GT: (x=10 AND y>20)
-                        // Start key: start from the first GT(x:10, y:20)
-                        Some((ast::Operator::Greater, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GT,
-                            affinity,
-                        },
-                        // Forwards, Asc, GE: (x=10 AND y>=20)
-                        // Start key: start from the first GE(x:10, y:20)
-                        Some((ast::Operator::GreaterEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GE { eq_only: false },
-                            affinity,
-                        },
-                        // Forwards, Asc, None, (x=10 AND y<30)
-                        // Start key: start from the first GE(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::GE { eq_only: false },
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    let end = match last.upper_bound {
-                        // Forwards, Asc, LT, (x=10 AND y<30)
-                        // End key: end at first GE(x:10, y:30)
-                        Some((ast::Operator::Less, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GE { eq_only: false },
-                            affinity,
-                        },
-                        // Forwards, Asc, LE, (x=10 AND y<=30)
-                        // End key: end at first GT(x:10, y:30)
-                        Some((ast::Operator::LessEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GT,
-                            affinity,
-                        },
-                        // Forwards, Asc, None, (x=10 AND y>20)
-                        // End key: end at first GT(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::GT,
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    (start, end)
-                }
-                SortOrder::Desc => {
-                    let start = match last.upper_bound {
-                        // Forwards, Desc, LT: (x=10 AND y<30)
-                        // Start key: start from the first GT(x:10, y:30)
-                        Some((ast::Operator::Less, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GT,
-                            affinity,
-                        },
-                        // Forwards, Desc, LE: (x=10 AND y<=30)
-                        // Start key: start from the first GE(x:10, y:30)
-                        Some((ast::Operator::LessEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GE { eq_only: false },
-                            affinity,
-                        },
-                        // Forwards, Desc, None: (x=10 AND y>20)
-                        // Start key: start from the first GE(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::GE { eq_only: false },
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    let end = match last.lower_bound {
-                        // Forwards, Asc, GT, (x=10 AND y>20)
-                        // End key: end at first GE(x:10, y:20)
-                        Some((ast::Operator::Greater, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GE { eq_only: false },
-                            affinity,
-                        },
-                        // Forwards, Asc, GE, (x=10 AND y>=20)
-                        // End key: end at first GT(x:10, y:20)
-                        Some((ast::Operator::GreaterEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::GT,
-                            affinity,
-                        },
-                        // Forwards, Asc, None, (x=10 AND y<30)
-                        // End key: end at first GT(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::GT,
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    (start, end)
+    // The scan starts at the bound that it reaches first: the lower bound when
+    // it reads an ascending column forwards or a descending column backwards,
+    // else the upper bound. It ends at the other bound.
+    let starts_at_lower_bound =
+        (iter_dir == IterationDirection::Forwards) == (last.sort_order == SortOrder::Asc);
+    let (start_bound, end_bound) = if starts_at_lower_bound {
+        (last.lower_bound, last.upper_bound)
+    } else {
+        (last.upper_bound, last.lower_bound)
+    };
+    let mut start = range_seek_key(start_bound, starts_at_lower_bound, iter_dir, true)?;
+    let mut end = range_seek_key(end_bound, !starts_at_lower_bound, iter_dir, false)?;
+    apply_null_boundaries(&mut start, &mut end);
+    Ok(SeekDef {
+        prefix: key,
+        iter_dir,
+        start,
+        end,
+    })
+}
+
+/// The [SeekDef] of a key that is all equalities: the scan reads the rows
+/// whose index key starts with `prefix`.
+fn equality_seek_def(prefix: Vec<SeekRangeConstraint>, iter_dir: IterationDirection) -> SeekDef {
+    let (start_op, end_op) = match iter_dir {
+        IterationDirection::Forwards => (SeekOp::GE { eq_only: true }, SeekOp::GT),
+        IterationDirection::Backwards => (SeekOp::LE { eq_only: true }, SeekOp::LT),
+    };
+    SeekDef {
+        prefix,
+        iter_dir,
+        start: SeekKey {
+            last_component: SeekKeyComponent::None,
+            op: start_op,
+            affinity: Affinity::Blob,
+        },
+        end: SeekKey {
+            last_component: SeekKeyComponent::None,
+            op: end_op,
+            affinity: Affinity::Blob,
+        },
+    }
+}
+
+/// The [SeekKey] at one end of the range of the last column of a seek key.
+/// `bound` is the lower bound of the range if `is_lower_bound`, else its upper
+/// bound. `is_start` says whether the scan starts or ends at this key.
+///
+/// The seek of the start key finds the first key in the range, and the scan
+/// stops at the first key after the range, which the end key finds. For
+/// example, a forwards scan of an ascending index on `(x, y)` with `x = 10` as
+/// the prefix gets these keys:
+///
+/// | bound     | start key       | end key         |
+/// |-----------|-----------------|-----------------|
+/// | `y > 20`  | GT (x:10, y:20) |                 |
+/// | `y >= 20` | GE (x:10, y:20) |                 |
+/// | `y < 30`  |                 | GE (x:10, y:30) |
+/// | `y <= 30` |                 | GT (x:10, y:30) |
+/// | none      | GE (x:10)       | GT (x:10)       |
+///
+/// A backwards scan uses LE and LT in place of GE and GT. A descending index
+/// keeps its keys in reverse order, so there the upper bound of a column is
+/// where a forwards scan starts, and GT finds the first key that is less than
+/// the bound value.
+fn range_seek_key(
+    bound: Option<(ast::Operator, ast::Expr, Affinity)>,
+    is_lower_bound: bool,
+    iter_dir: IterationDirection,
+    is_start: bool,
+) -> Result<SeekKey> {
+    let (last_component, includes_bound_value, affinity) = match bound {
+        Some((op, expr, affinity)) => {
+            let includes_bound_value = match (op, is_lower_bound) {
+                (ast::Operator::Greater, true) | (ast::Operator::Less, false) => false,
+                (ast::Operator::GreaterEquals, true) | (ast::Operator::LessEquals, false) => true,
+                (op, _) => {
+                    crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op)
                 }
             };
-            apply_null_boundaries(&mut start, &mut end);
-            SeekDef {
-                prefix: key,
-                iter_dir,
-                start,
-                end,
-            }
+            (SeekKeyComponent::Expr(expr), includes_bound_value, affinity)
         }
-        IterationDirection::Backwards => {
-            let (mut start, mut end) = match last.sort_order {
-                SortOrder::Asc => {
-                    let start = match last.upper_bound {
-                        // Backwards, Asc, LT: (x=10 AND y<30)
-                        // Start key: start from the first LT(x:10, y:30)
-                        Some((ast::Operator::Less, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LT,
-                            affinity,
-                        },
-                        // Backwards, Asc, LT: (x=10 AND y<=30)
-                        // Start key: start from the first LE(x:10, y:30)
-                        Some((ast::Operator::LessEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LE { eq_only: false },
-                            affinity,
-                        },
-                        // Backwards, Asc, None: (x=10 AND y>20)
-                        // Start key: start from the first LE(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::LE { eq_only: false },
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op)
-                        }
-                    };
-                    let end = match last.lower_bound {
-                        // Backwards, Asc, GT, (x=10 AND y>20)
-                        // End key: end at first LE(x:10, y:20)
-                        Some((ast::Operator::Greater, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LE { eq_only: false },
-                            affinity,
-                        },
-                        // Backwards, Asc, GT, (x=10 AND y>=20)
-                        // End key: end at first LT(x:10, y:20)
-                        Some((ast::Operator::GreaterEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LT,
-                            affinity,
-                        },
-                        // Backwards, Asc, None, (x=10 AND y<30)
-                        // End key: end at first LT(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::LT,
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    (start, end)
-                }
-                SortOrder::Desc => {
-                    let start = match last.lower_bound {
-                        // Backwards, Desc, LT: (x=10 AND y>20)
-                        // Start key: start from the first LT(x:10, y:20)
-                        Some((ast::Operator::Greater, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LT,
-                            affinity,
-                        },
-                        // Backwards, Desc, LE: (x=10 AND y>=20)
-                        // Start key: start from the first LE(x:10, y:20)
-                        Some((ast::Operator::GreaterEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LE { eq_only: false },
-                            affinity,
-                        },
-                        // Backwards, Desc, LE: (x=10 AND y<30)
-                        // Start key: start from the first LE(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::LE { eq_only: false },
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    let end = match last.upper_bound {
-                        // Backwards, Desc, LT, (x=10 AND y<30)
-                        // End key: end at first LE(x:10, y:30)
-                        Some((ast::Operator::Less, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LE { eq_only: false },
-                            affinity,
-                        },
-                        // Backwards, Desc, LT, (x=10 AND y<=30)
-                        // End key: end at first LT(x:10, y:30)
-                        Some((ast::Operator::LessEquals, bound, affinity)) => SeekKey {
-                            last_component: SeekKeyComponent::Expr(bound),
-                            op: SeekOp::LT,
-                            affinity,
-                        },
-                        // Backwards, Desc, LT, (x=10 AND y>20)
-                        // End key: end at first LT(x:10)
-                        None => SeekKey {
-                            last_component: SeekKeyComponent::None,
-                            op: SeekOp::LT,
-                            affinity: Affinity::Blob,
-                        },
-                        Some((op, _, _)) => {
-                            crate::bail_parse_error!("build_seek_def: invalid operator: {:?}", op,)
-                        }
-                    };
-                    (start, end)
-                }
-            };
-            apply_null_boundaries(&mut start, &mut end);
-            SeekDef {
-                prefix: key,
-                iter_dir,
-                start,
-                end,
-            }
-        }
+        // Without a bound, the key is the prefix, and the range has every key
+        // that starts with it.
+        None => (SeekKeyComponent::None, true, Affinity::Blob),
+    };
+    // The seek finds the first key in the range: a key equal to the start key
+    // only if the range includes the bound value. The scan ends at the first
+    // key after the range: a key equal to the end key only if the range does
+    // not include the bound value.
+    let op_includes_key = includes_bound_value == is_start;
+    let op = match (iter_dir, op_includes_key) {
+        (IterationDirection::Forwards, true) => SeekOp::GE { eq_only: false },
+        (IterationDirection::Forwards, false) => SeekOp::GT,
+        (IterationDirection::Backwards, true) => SeekOp::LE { eq_only: false },
+        (IterationDirection::Backwards, false) => SeekOp::LT,
+    };
+    Ok(SeekKey {
+        last_component,
+        op,
+        affinity,
     })
 }
 

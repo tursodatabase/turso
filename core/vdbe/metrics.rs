@@ -343,8 +343,9 @@ pub struct StatementMetrics {
     /// rewind to avoid double-counting. Exposed as `sqlite3_search_count`.
     pub search_count: i64,
 
-    // Hash join spill/probe metrics
-    pub hash_join: HashJoinMetrics,
+    /// Hash join spill/probe metrics. Only statements with a hash table write
+    /// them, so they are boxed at the first write: see [Self::hash_join_mut].
+    pub hash_join: Option<Box<HashJoinMetrics>>,
 
     /// Work inside the operations of MVCC cursors.
     pub cursor_work: CursorWork,
@@ -353,6 +354,21 @@ pub struct StatementMetrics {
 impl StatementMetrics {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The hash join metrics, for a write. The first call makes them.
+    pub(super) fn hash_join_mut(
+        &mut self,
+    ) -> Result<&mut HashJoinMetrics, crate::alloc::AllocError> {
+        if self.hash_join.is_none() {
+            self.hash_join = Some(crate::alloc::TursoTryNewExt::try_new(
+                HashJoinMetrics::default(),
+            )?);
+        }
+        Ok(self
+            .hash_join
+            .as_deref_mut()
+            .expect("the hash join metrics were made above"))
     }
 
     /// Get total row operations
@@ -381,7 +397,14 @@ impl StatementMetrics {
         self.btree_next = self.btree_next.wrapping_add(other.btree_next);
         self.btree_prev = self.btree_prev.wrapping_add(other.btree_prev);
         self.search_count = self.search_count.wrapping_add(other.search_count);
-        self.hash_join.merge(&other.hash_join);
+        if let Some(other_hash_join) = other.hash_join.as_deref() {
+            match self.hash_join.as_deref_mut() {
+                Some(hash_join) => hash_join.merge(other_hash_join),
+                // A merge cannot fail, so this copy is not a fallible allocation.
+                // Only a statement that ran a hash join has these metrics.
+                None => self.hash_join = Some(Box::new(other_hash_join.clone())),
+            }
+        }
         self.cursor_work.merge(&other.cursor_work);
     }
 
@@ -416,54 +439,48 @@ impl fmt::Display for StatementMetrics {
         writeln!(f, "    Next:             {}", self.btree_next)?;
         writeln!(f, "    Prev:             {}", self.btree_prev)?;
         writeln!(f, "  Hash Join:")?;
-        writeln!(
-            f,
-            "    Spill bytes:      {}",
-            self.hash_join.spill_bytes_written
-        )?;
-        writeln!(f, "    Spill chunks:     {}", self.hash_join.spill_chunks)?;
+        let no_hash_join = HashJoinMetrics::default();
+        let hash_join = self.hash_join.as_deref().unwrap_or(&no_hash_join);
+        writeln!(f, "    Spill bytes:      {}", hash_join.spill_bytes_written)?;
+        writeln!(f, "    Spill chunks:     {}", hash_join.spill_chunks)?;
         writeln!(
             f,
             "    Max chunks/part:  {}",
-            self.hash_join.spill_max_chunks_per_partition
+            hash_join.spill_max_chunks_per_partition
         )?;
         writeln!(
             f,
             "    Max part bytes:   {}",
-            self.hash_join.spill_max_partition_bytes
+            hash_join.spill_max_partition_bytes
         )?;
-        writeln!(
-            f,
-            "    Load bytes:       {}",
-            self.hash_join.load_bytes_read
-        )?;
-        writeln!(f, "    Probes:           {}", self.hash_join.probe_calls)?;
+        writeln!(f, "    Load bytes:       {}", hash_join.load_bytes_read)?;
+        writeln!(f, "    Probes:           {}", hash_join.probe_calls)?;
         writeln!(
             f,
             "    Probe spill bytes: {}",
-            self.hash_join.probe_spill_bytes_written
+            hash_join.probe_spill_bytes_written
         )?;
         writeln!(
             f,
             "    Probe spill chunks: {}",
-            self.hash_join.probe_spill_chunks
+            hash_join.probe_spill_chunks
         )?;
         writeln!(
             f,
             "    Grace partitions:  {}",
-            self.hash_join.grace_partitions_processed
+            hash_join.grace_partitions_processed
         )?;
         writeln!(
             f,
             "    Grace streamed:    {}",
-            self.hash_join.grace_probe_rows_streamed
+            hash_join.grace_probe_rows_streamed
         )?;
         writeln!(
             f,
             "    Grace buffered:    {}",
-            self.hash_join.grace_probe_rows_buffered
+            hash_join.grace_probe_rows_buffered
         )?;
-        writeln!(f, "    Grace matches:     {}", self.hash_join.grace_matches)?;
+        writeln!(f, "    Grace matches:     {}", hash_join.grace_matches)?;
         // The cursor work counters exist in debug builds only.
         #[cfg(debug_assertions)]
         {
@@ -566,7 +583,7 @@ mod tests {
         m1.btree_table_seeks = 3;
         m1.btree_index_seeks = 4;
         m1.btree_deferred_seeks = 2;
-        m1.hash_join.spill_bytes_written = 42;
+        m1.hash_join_mut().unwrap().spill_bytes_written = 42;
 
         let mut m2 = StatementMetrics::new();
         m2.rows_read = 200;
@@ -574,8 +591,8 @@ mod tests {
         m2.btree_table_seeks = 5;
         m2.btree_index_seeks = 6;
         m2.btree_deferred_seeks = 1;
-        m2.hash_join.spill_bytes_written = 8;
-        m2.hash_join.spill_max_partition_bytes = 1024;
+        m2.hash_join_mut().unwrap().spill_bytes_written = 8;
+        m2.hash_join_mut().unwrap().spill_max_partition_bytes = 1024;
 
         m1.merge(&m2);
         assert_eq!(m1.rows_read, 300);
@@ -583,8 +600,9 @@ mod tests {
         assert_eq!(m1.btree_table_seeks, 8);
         assert_eq!(m1.btree_index_seeks, 10);
         assert_eq!(m1.btree_deferred_seeks, 3);
-        assert_eq!(m1.hash_join.spill_bytes_written, 50);
-        assert_eq!(m1.hash_join.spill_max_partition_bytes, 1024);
+        let hash_join = m1.hash_join.as_deref().unwrap();
+        assert_eq!(hash_join.spill_bytes_written, 50);
+        assert_eq!(hash_join.spill_max_partition_bytes, 1024);
     }
 
     #[test]

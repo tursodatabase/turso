@@ -348,8 +348,8 @@ mod tests {
     fn a_catalog_has_the_sql_of_a_sqlite_table() {
         assert_eq!(
             PgCast::CREATE_SQL,
-            "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
-             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, \
+            "CREATE TABLE pg_cast(oid int4 PRIMARY KEY, castsource int4 NOT NULL, \
+             casttarget int4 NOT NULL, castfunc int4 NOT NULL, \
              castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
@@ -364,15 +364,11 @@ mod tests {
                 "CREATE INDEX pg_depend_reference_index ON pg_depend(refclassid, refobjid, refobjsubid)",
             ]
         );
-        assert!(
-            PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid INTEGER NOT NULL,")
-        );
-        // pg_proc keeps the unique index on its name and argument types.
+        assert!(PgDepend::CREATE_SQL.starts_with("CREATE TABLE pg_depend(classid int4 NOT NULL,"));
+        // pg_proc has the unique index on its name and argument types.
         assert_eq!(
             PgProc::INDEX_SQL,
-            [
-                "CREATE UNIQUE INDEX pg_proc_proname_args_nsp_index ON pg_proc(proname, proargtypes, pronamespace)"
-            ]
+            ["CREATE UNIQUE INDEX pg_proc_proname_args_nsp_index ON pg_proc(proname, proargtypes, pronamespace)"]
         );
     }
 
@@ -446,36 +442,25 @@ mod tests {
         }
     }
 
-    /// A built-in row has one value for each column of `CREATE_SQL`, and the
-    /// rowid of a row finds it.
+    /// A built-in row has one value for each column of `CREATE_SQL`, and a
+    /// catalog whose key is its `oid` has its rows in oid order.
     #[test]
-    fn each_builtin_row_fits_the_table_and_find_returns_it() {
+    fn each_builtin_row_fits_the_table() {
         let mut oid_catalogs = 0;
         for table in &BUILTIN_CATALOGS {
             let columns = column_names(table.create_sql);
-            let oid_is_rowid = table.create_sql.contains("(oid INTEGER PRIMARY KEY,");
-            if oid_is_rowid {
+            let oid_is_key = columns[0] == "oid" && table.rows.key_columns() == [0];
+            if oid_is_key {
                 oid_catalogs += 1;
-                assert_eq!(columns[0], "oid");
             }
             let mut previous_oid = None;
             for (index, row) in catalog_rows(table).iter().enumerate() {
                 assert_eq!(row.len(), columns.len(), "{} row {index}", table.name);
-                let rowid = if oid_is_rowid {
+                if oid_is_key {
                     let oid = row[0].as_int().unwrap();
                     assert!(previous_oid < Some(oid), "{} is in oid order", table.name);
                     previous_oid = Some(oid);
-                    oid
-                } else {
-                    index as i64 + 1
-                };
-                assert_eq!(table.rows.find(rowid), Some(index), "{}", table.name);
-            }
-            assert_eq!(table.rows.find(0), None, "{}", table.name);
-            assert_eq!(table.rows.find(-1), None, "{}", table.name);
-            if !oid_is_rowid {
-                let after_last = table.rows.len() as i64 + 1;
-                assert_eq!(table.rows.find(after_last), None, "{}", table.name);
+                }
             }
         }
         assert_eq!(oid_catalogs, 42);
@@ -532,10 +517,10 @@ mod tests {
     #[test]
     fn known_builtin_rows_have_their_values() {
         let table = |name: &str| BUILTIN_CATALOGS.iter().find(|t| t.name == name).unwrap();
-        let row = |name: &str, rowid: i64| {
+        let row = |name: &str, oid: i64| {
             let table = table(name);
             let mut row = Vec::new();
-            table.rows.row(table.rows.find(rowid).unwrap(), &mut row);
+            table.rows.row(table.rows.key_range(&[oid]).start, &mut row);
             row
         };
         let text = |text: &str| Cell::text(text);

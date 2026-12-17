@@ -191,7 +191,8 @@ impl CatalogWriter {
     /// The registers of a new row whose rowid is the next oid of the
     /// database. The rowid of a catalog table is the oid of the object that
     /// the row describes, so every catalog takes its oids here, from the one
-    /// counter of [`crate::oids`].
+    /// counter of [`crate::oids`]. The insert of the row puts the oid in the
+    /// column `oid` of a catalog whose `oid` is not the rowid.
     pub(crate) fn alloc_row_with_oid(
         &self,
         program: &mut ProgramBuilder,
@@ -519,4 +520,32 @@ impl CatalogWriter {
             raise_error_if_no_matching_entry: true,
         });
     }
+}
+
+/// Emits the text `{"<key>":<oid>}` into the register `dest`, with the oid
+/// that the register `oid_reg` holds. It is the stored form of a column of
+/// the type `pg_node_tree` whose row only names the object that has the
+/// expression. The statement only has the oid in a register, so the
+/// bytecode makes the text.
+pub(crate) fn emit_oid_reference(
+    program: &mut ProgramBuilder,
+    key: &str,
+    oid_reg: usize,
+    dest: usize,
+) {
+    program.emit_insn(Insn::String8 {
+        value: format!("{{\"{key}\":"),
+        dest,
+    });
+    program.emit_insn(Insn::Concat {
+        lhs: dest,
+        rhs: oid_reg,
+        dest,
+    });
+    let end_reg = program.emit_string8_new_reg("}".to_string());
+    program.emit_insn(Insn::Concat {
+        lhs: dest,
+        rhs: end_reg,
+        dest,
+    });
 }
