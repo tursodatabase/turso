@@ -747,7 +747,7 @@ pub(super) fn reject_change_of_policy_column(
                 resolver,
             )?;
             if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
-                bail_parse_error!(
+                bail_error!(UsedByOtherObject,
                     "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{}\" uses it",
                     policy.name
                 );
@@ -778,12 +778,12 @@ fn row_security_table(
             .get_materialized_view(namespace.id, &table_name)
             .is_some();
     if is_view {
-        bail_parse_error!("\"{table_name}\" is not a table");
+        bail_error!(WrongObjectKind, "\"{table_name}\" is not a table");
     }
     match schema.get_btree_table(namespace.id, &table_name) {
         Some(table) => Ok((namespace, table)),
         None if schema.get_table(namespace.id, &table_name).is_some() => {
-            bail_parse_error!("\"{table_name}\" is not a table")
+            bail_error!(WrongObjectKind, "\"{table_name}\" is not a table")
         }
         None => bail_error!(
             UndefinedTable,

@@ -3746,10 +3746,10 @@ pub(super) fn translate_alter_type(
         });
     };
     if type_def.is_builtin {
-        bail_parse_error!("cannot alter built-in type: {shown}");
+        bail_error!(WrongObjectKind, "cannot alter built-in type: {shown}");
     }
     let (Some(values), Some(identity)) = (type_def.enum_values(), type_def.enum_identity()) else {
-        bail_parse_error!("type {shown} is not an enum");
+        bail_error!(WrongObjectKind, "type {shown} is not an enum");
     };
     if let ast::AlterTypeBody::RenameValue { from, .. } = body {
         let registry_key = type_registry_key(&normalized_name);
@@ -3858,7 +3858,7 @@ pub(super) fn translate_drop_type(
 
     // Check if built-in type
     if type_def.is_builtin {
-        bail_parse_error!("cannot drop built-in type: {shown}");
+        bail_error!(UsedByOtherObject, "cannot drop built-in type: {shown}");
     }
 
     // Check if anything in any database uses this type
@@ -3871,7 +3871,10 @@ pub(super) fn translate_drop_type(
             None,
         )
     })? {
-        bail_parse_error!("cannot drop type {shown}: used by {type_use}");
+        bail_error!(
+            UsedByOtherObject,
+            "cannot drop type {shown}: used by {type_use}"
+        );
     }
 
     // Check if any other type/domain depends on this type
@@ -3879,7 +3882,10 @@ pub(super) fn translate_drop_type(
         find_type_using(schema, &registry_key, None)
     })? {
         let name = display_name_of_key(&name);
-        bail_parse_error!("cannot drop type {shown}: type {name} depends on it");
+        bail_error!(
+            UsedByOtherObject,
+            "cannot drop type {shown}: type {name} depends on it"
+        );
     }
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);

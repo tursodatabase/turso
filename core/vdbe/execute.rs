@@ -17778,7 +17778,7 @@ pub(super) fn op_drop_column(
         for (view_name, view) in schema.views(*namespace) {
             let view_select_sql = select_from_view_sql(&conn, *db, schema, *namespace, view_name);
             let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                LimboError::ParseError(format!(
+                LimboError::UsedByOtherObject(format!(
                     "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
                     column_name, view.sql,
                 ))
@@ -18275,7 +18275,7 @@ pub(super) fn op_alter_column(
                     let view_select_sql =
                         select_from_view_sql(&conn, *db, schema, NamespaceId::ROOT, view_name);
                     let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                        LimboError::ParseError(format!(
+                        LimboError::UsedByOtherObject(format!(
                             "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
                             old_column_name, view.sql,
                         ))

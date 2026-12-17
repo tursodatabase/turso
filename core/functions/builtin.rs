@@ -546,7 +546,7 @@ pub fn call_builtin_scalar(
                 &mangle_name(namespace.id, &sequence.name),
             ) {
                 Some(val) => Ok(Value::from_i64(val)),
-                None => Err(LimboError::ParseError(format!(
+                None => Err(LimboError::WrongObjectState(format!(
                     "currval of sequence \"{}\" is not yet defined in this session",
                     sequence.name
                 ))),

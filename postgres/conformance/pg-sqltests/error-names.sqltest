@@ -127,6 +127,27 @@ test order-by-ambiguous-name-called-no-such-column {
 @sqlstate 42702
 expect error {}
 
+test generated-column-called-no-such-table {
+    CREATE TABLE g(a int, "no such table" int GENERATED ALWAYS AS (a + 1) STORED);
+    INSERT INTO g(a, "no such table") VALUES (1, 2);
+}
+@sqlstate 428C9
+expect error {}
+
+test update-generated-column-called-already-exists {
+    CREATE TABLE g(a int, "c already exists" int GENERATED ALWAYS AS (a + 1) STORED);
+    UPDATE g SET "c already exists" = 2;
+}
+@sqlstate 428C9
+expect error {}
+
+test identity-column-called-no-such-column {
+    CREATE TABLE i("no such column" int GENERATED ALWAYS AS IDENTITY, b int);
+    INSERT INTO i("no such column", b) VALUES (1, 2);
+}
+@sqlstate 428C9
+expect error {}
+
 test create-table-in-missing-schema-called-no-such-table {
     CREATE TABLE "no such table".t(a int);
 }
@@ -195,6 +216,19 @@ test select-distinct-order-by-column-called-no-such-column {
 @sqlstate 42P10
 expect error {}
 
+test invalid-sequence-parameters-of-sequence-called-no-such-table {
+    CREATE SEQUENCE "no such table" INCREMENT BY 0;
+}
+@sqlstate 22023
+expect error {}
+
+test currval-before-nextval-of-sequence-called-no-such-sequence {
+    CREATE SEQUENCE "no such sequence";
+    SELECT currval('"no such sequence"');
+}
+@sqlstate 55000
+expect error {}
+
 test unique-constraint-on-missing-column-called-already-exists {
     CREATE TABLE t(a int, UNIQUE ("c already exists"));
 }
@@ -211,4 +245,11 @@ test cast-without-a-conversion {
     SELECT true::date;
 }
 @sqlstate 42846
+expect error {}
+
+test index-expression-compares-timestamp-with-timestamptz {
+    CREATE TABLE t(a timestamp, b timestamptz);
+    CREATE INDEX i ON t((a < b));
+}
+@sqlstate 42P17
 expect error {}

@@ -325,7 +325,7 @@ pub(super) fn translate_pragma(
         }
         TransactionMode::Write => {
             if query_only {
-                bail_parse_error!("Cannot execute write statement in query_only mode")
+                return Err(LimboError::QueryOnly("write statement"));
             }
             program.begin_write_on_database(database_id, resolver)?;
             program.begin_write_operation()?;

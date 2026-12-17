@@ -462,7 +462,11 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::MisusedAggregate(_) => ERRCODE_GROUPING_ERROR,
         LimboError::MisusedWindowFunction(_) => ERRCODE_WINDOWING_ERROR,
         LimboError::InvalidColumnReference(_) => ERRCODE_INVALID_COLUMN_REFERENCE,
+        LimboError::GeneratedColumnWrite(_) => ERRCODE_GENERATED_ALWAYS,
+        LimboError::InvalidParameterValue(_) => ERRCODE_INVALID_PARAMETER_VALUE,
         LimboError::UndefinedCast(_) => ERRCODE_CANNOT_COERCE,
+        LimboError::NotImmutable(_) => ERRCODE_INVALID_OBJECT_DEFINITION,
+        LimboError::WrongObjectState(_) => ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         LimboError::SqlError(msg) => sql_error_sqlstate(msg),
         LimboError::PlanningError(_) => ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
         LimboError::DivisionByZero => ERRCODE_DIVISION_BY_ZERO,
@@ -497,7 +501,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::SequenceExhausted(_) => ERRCODE_SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
         LimboError::NoActiveTransaction { .. } => ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
         LimboError::TransactionAlreadyActive => ERRCODE_ACTIVE_SQL_TRANSACTION,
-        LimboError::ReadOnly => ERRCODE_READ_ONLY_SQL_TRANSACTION,
+        LimboError::ReadOnly | LimboError::QueryOnly(_) => ERRCODE_READ_ONLY_SQL_TRANSACTION,
         LimboError::TxError(msg) => tx_error_sqlstate(msg),
         LimboError::TxTerminated | LimboError::StatementsInProgress(_) => {
             ERRCODE_INVALID_TRANSACTION_STATE
@@ -518,52 +522,28 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::Dialect(error) => error.code,
         LimboError::NotSupported(_) => ERRCODE_FEATURE_NOT_SUPPORTED,
         LimboError::PermissionDenied(_) => ERRCODE_INSUFFICIENT_PRIVILEGE,
-        LimboError::DependentObjects(_) => ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
+        LimboError::DependentObjects(_) | LimboError::UsedByOtherObject(_) => {
+            ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST
+        }
         LimboError::UndefinedObject { .. } | LimboError::UndefinedIndex { .. } => {
             ERRCODE_UNDEFINED_OBJECT
         }
-        LimboError::WrongObjectType(_) | LimboError::InvalidFunctionType { .. } => {
-            ERRCODE_WRONG_OBJECT_TYPE
-        }
+        LimboError::WrongObjectType(_)
+        | LimboError::WrongObjectKind(_)
+        | LimboError::InvalidFunctionType { .. } => ERRCODE_WRONG_OBJECT_TYPE,
         _ => ERRCODE_INTERNAL_ERROR,
     }
 }
 
 /// The SQLSTATE of a parse error that the engine raised.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
-        ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg.starts_with("type ") && msg.ends_with(" is not an enum") {
-        ERRCODE_WRONG_OBJECT_TYPE
-    } else if msg.starts_with("cannot rename value ")
+    if msg.starts_with("cannot rename value ")
         || msg.starts_with("cannot index an expression of enum type ")
         || msg.contains(" cannot be a key: the elements of an array of an enum type")
         || msg == turso_core::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED
         || is_refused_trigger_assignment(msg)
     {
         ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
-        || msg.starts_with("cannot drop type")
-        || msg.starts_with("cannot drop built-in type: ")
-        || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
-        || (msg.starts_with("error in table ")
-            && msg.contains(" after drop column: no such column"))
-    {
-        ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST
-    } else if msg.starts_with("cannot INSERT into generated column ")
-        || msg.starts_with("cannot UPDATE generated column ")
-        || is_identity_write_error(msg)
-    {
-        ERRCODE_GENERATED_ALWAYS
-    } else if is_invalid_sequence_parameter(msg) {
-        ERRCODE_INVALID_PARAMETER_VALUE
-    } else if msg == turso_core::GENERATION_EXPRESSION_NOT_IMMUTABLE
-        || msg == turso_core::INDEX_EXPRESSION_NOT_IMMUTABLE
-        || msg == turso_core::INDEX_PREDICATE_NOT_IMMUTABLE
-    {
-        // FIXME(pg-catalog): HACK. Raised for a timestamp compared with a timestamptz in a
-        // schema expression; delete together with timestamp_compared_with_timestamptz.
-        ERRCODE_INVALID_OBJECT_DEFINITION
     } else if msg.starts_with("cannot compare type ") {
         // tursopg refuses comparisons that PostgreSQL may run, and it does not know
         // which ones. PostgreSQL itself reports 42883 for some of these, so this
@@ -571,10 +551,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "malformed JSON" {
         ERRCODE_INVALID_TEXT_REPRESENTATION
-    } else if msg.starts_with('"')
-        && (msg.contains("\" is not a") || msg.ends_with("\" is an index"))
-    {
-        ERRCODE_WRONG_OBJECT_TYPE
     } else if msg.starts_with("cannot change ownership of identity sequence") {
         ERRCODE_FEATURE_NOT_SUPPORTED
     } else if msg == "subqueries in policies are not supported"
@@ -582,10 +558,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || (msg.starts_with("the row of ") && msg.ends_with(" is not supported"))
     {
         ERRCODE_FEATURE_NOT_SUPPORTED
-    } else if msg == "sequence must have same owner as table it is linked to" {
-        ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
-    } else if msg.contains("query_only mode") {
-        ERRCODE_READ_ONLY_SQL_TRANSACTION
     } else {
         ERRCODE_SYNTAX_ERROR
     }
@@ -597,17 +569,6 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
 fn is_refused_trigger_assignment(msg: &str) -> bool {
     (msg.starts_with("only a BEFORE INSERT") && msg.contains(" trigger can set NEW."))
         || msg.starts_with("a trigger cannot set the ")
-}
-
-fn is_identity_write_error(msg: &str) -> bool {
-    msg.starts_with("cannot insert a non-DEFAULT value into column \"")
-        || (msg.starts_with("column \"") && msg.ends_with("\" can only be updated to DEFAULT"))
-}
-
-fn is_invalid_sequence_parameter(msg: &str) -> bool {
-    msg == "INCREMENT must not be zero"
-        || (msg.starts_with("MINVALUE (") && msg.contains(") must be less than MAXVALUE ("))
-        || (msg.starts_with("START value (") && msg.contains(") cannot be "))
 }
 
 /// The SQLSTATE of an error that a statement of the engine raised when it ran.
@@ -815,9 +776,6 @@ mod tests {
                 "a SELECT DISTINCT ON expression that computes on an aggregate in a query without GROUP BY is not supported",
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
-            ("\"t\" is not a sequence", ERRCODE_WRONG_OBJECT_TYPE),
-            ("\"t\" is not an index", ERRCODE_WRONG_OBJECT_TYPE),
-            ("\"t_x\" is an index", ERRCODE_WRONG_OBJECT_TYPE),
             (
                 "cannot change ownership of identity sequence",
                 ERRCODE_FEATURE_NOT_SUPPORTED,
@@ -826,36 +784,12 @@ mod tests {
                 "subqueries in policies are not supported",
                 ERRCODE_FEATURE_NOT_SUPPORTED,
             ),
-            (
-                "cannot change column \"c\" of table \"t\" because policy \"p\" uses it",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
-            (
-                "sequence must have same owner as table it is linked to",
-                ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            ),
             ("malformed JSON", ERRCODE_INVALID_TEXT_REPRESENTATION),
-            (
-                "error in table t after drop column: no such column: a",
-                ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST,
-            ),
-            (
-                "cannot INSERT into generated column \"b\"",
-                ERRCODE_GENERATED_ALWAYS,
-            ),
-            (
-                "cannot UPDATE generated column \"b\"",
-                ERRCODE_GENERATED_ALWAYS,
-            ),
             (
                 "Invalid statement: syntax error at or near \"'malformed JSON'\"",
                 ERRCODE_SYNTAX_ERROR,
             ),
             ("unexpected token", ERRCODE_SYNTAX_ERROR),
-            (
-                "Cannot execute write statement in query_only mode",
-                ERRCODE_READ_ONLY_SQL_TRANSACTION,
-            ),
         ] {
             let e = LimboError::ParseError(msg.to_string());
             assert_eq!(

@@ -815,7 +815,7 @@ pub(super) fn translate_alter_table(
                     continue;
                 }
                 if !name_means_rowid_after_drop && reads_dropped_column(check.bound_expr()) {
-                    return Err(LimboError::ParseError(format!(
+                    return Err(LimboError::UsedByOtherObject(format!(
                         "error in table {table_name} after drop column: no such column: {column_name}"
                     )));
                 }
@@ -832,7 +832,7 @@ pub(super) fn translate_alter_table(
                 let affected = btree.columns_affected_by_update([dropped_index])?;
                 for idx in &affected {
                     if idx != dropped_index && btree.columns()[idx].is_generated() {
-                        return Err(LimboError::ParseError(format!(
+                        return Err(LimboError::UsedByOtherObject(format!(
                             "error in table {table_name} after drop column: no such column: {column_name}"
                         )));
                     }
@@ -1757,7 +1757,7 @@ pub(super) fn translate_alter_table(
                             )));
                         }
                         Err(e) => {
-                            return Err(LimboError::ParseError(format!(
+                            return Err(LimboError::UsedByOtherObject(format!(
                                 "error in trigger {} after rename column: {e}",
                                 trigger_entry.trigger.name
                             )));
@@ -2524,7 +2524,11 @@ fn translate_alter_owner(
     // ALTER TABLE accepts every relation kind, as in PostgreSQL; the other
     // forms want their own.
     if kind != RelationKind::Table && existing_kind != kind {
-        crate::bail_parse_error!("\"{normalized_name}\" is not {}", kind.with_article());
+        crate::bail_error!(
+            WrongObjectKind,
+            "\"{normalized_name}\" is not {}",
+            kind.with_article()
+        );
     }
     // The dialect decides what goes with the relation, such as a table's
     // indexes, and whose an index's owner is.
@@ -2618,7 +2622,7 @@ fn reject_alter_of_view(
         // SQLite has no ADD CONSTRAINT. The message is the one that ENABLE
         // ROW LEVEL SECURITY gives for a view.
         ast::AlterTableBody::AddConstraint(_) => {
-            crate::bail_parse_error!("\"{view_name}\" is not a table")
+            crate::bail_error!(WrongObjectKind, "\"{view_name}\" is not a table")
         }
         // These are translated before this check runs.
         ast::AlterTableBody::OwnerTo { .. }
@@ -3416,7 +3420,7 @@ fn rewrite_trigger_sql_for_column_rename(
             },
         );
         if has_bare_old_col {
-            return Err(LimboError::ParseError(format!(
+            return Err(LimboError::UsedByOtherObject(format!(
                 "error in trigger {}: no such column: {}",
                 trigger_name.name.as_str(),
                 old_col_norm
@@ -3497,7 +3501,7 @@ fn rewrite_trigger_sql_for_column_rename(
             trigger_database_id,
             target_database_id,
         )? {
-            return Err(LimboError::ParseError(format!(
+            return Err(LimboError::UsedByOtherObject(format!(
                 "error in trigger {}: no such column: {}",
                 trigger_name.name.as_str(),
                 bad_column

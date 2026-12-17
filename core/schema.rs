@@ -148,7 +148,7 @@ use crate::translate::expr::expr_type::{
 use crate::translate::plan::{BitSet, ColumnMask, Plan};
 use crate::util::{column_declared_type, type_from_name, UnparsedFromSqlIndex};
 use crate::Result;
-use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
+use crate::{bail_error, bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
 use bitflags::bitflags;
 use column_info::{ColumnInfo, NewColumnInfoParams};
 use core::fmt;
@@ -1218,25 +1218,25 @@ impl Sequence {
     ) -> crate::Result<Self> {
         let increment_by = increment.unwrap_or(1);
         if increment_by == 0 {
-            return Err(crate::LimboError::ParseError(
+            return Err(crate::LimboError::InvalidParameterValue(
                 "INCREMENT must not be zero".to_string(),
             ));
         }
         let min_val = min_value.unwrap_or(if increment_by > 0 { 1 } else { i64::MIN });
         let max_val = max_value.unwrap_or(if increment_by > 0 { i64::MAX } else { -1 });
         if min_val >= max_val {
-            return Err(crate::LimboError::ParseError(format!(
+            return Err(crate::LimboError::InvalidParameterValue(format!(
                 "MINVALUE ({min_val}) must be less than MAXVALUE ({max_val})"
             )));
         }
         let start_val = start.unwrap_or(if increment_by > 0 { min_val } else { max_val });
         if start_val < min_val {
-            return Err(crate::LimboError::ParseError(format!(
+            return Err(crate::LimboError::InvalidParameterValue(format!(
                 "START value ({start_val}) cannot be less than MINVALUE ({min_val})"
             )));
         }
         if start_val > max_val {
-            return Err(crate::LimboError::ParseError(format!(
+            return Err(crate::LimboError::InvalidParameterValue(format!(
                 "START value ({start_val}) cannot be greater than MAXVALUE ({max_val})"
             )));
         }
@@ -9299,7 +9299,12 @@ impl Column {
     /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
     pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
         if !matches!(self.generated_type, GeneratedType::NotGenerated) {
-            bail_parse_error!("cannot {} generated column \"{}\"", verb_phrase, col_name);
+            bail_error!(
+                GeneratedColumnWrite,
+                "cannot {} generated column \"{}\"",
+                verb_phrase,
+                col_name
+            );
         }
         Ok(())
     }
@@ -9307,7 +9312,8 @@ impl Column {
     /// Returns an error if this is a `GENERATED ALWAYS AS IDENTITY` column.
     pub(crate) fn ensure_insert_value_allowed(&self) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) {
-            bail_parse_error!(
+            bail_error!(
+                GeneratedColumnWrite,
                 "cannot insert a non-DEFAULT value into column \"{}\"",
                 self.name.as_str()
             );
@@ -9323,7 +9329,11 @@ impl Column {
     ) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) && !matches!(value, ast::Expr::Default)
         {
-            bail_parse_error!("column \"{}\" can only be updated to DEFAULT", col_name);
+            bail_error!(
+                GeneratedColumnWrite,
+                "column \"{}\" can only be updated to DEFAULT",
+                col_name
+            );
         }
         Ok(())
     }

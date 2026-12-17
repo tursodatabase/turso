@@ -1444,7 +1444,10 @@ pub(super) fn translate_alter_sequence_owned_by(
                     )
                 });
             if sequence_owner.is_some() && table_owner.is_some() && sequence_owner != table_owner {
-                bail_parse_error!("sequence must have same owner as table it is linked to");
+                bail_error!(
+                    WrongObjectState,
+                    "sequence must have same owner as table it is linked to"
+                );
             }
             Some(OwnerColumn {
                 table: normalized_table,

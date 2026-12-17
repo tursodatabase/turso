@@ -279,9 +279,37 @@ pub enum LimboError {
     /// as ORDER BY with a position after the last result column.
     #[error("{0}")]
     InvalidColumnReference(String),
+    /// A statement writes a column whose values only the engine makes: a
+    /// generated column or an identity column.
+    #[error("{0}")]
+    GeneratedColumnWrite(String),
+    /// A setting of an object or an argument of a function has a value that
+    /// it cannot have, such as a sequence with an increment of zero.
+    #[error("{0}")]
+    InvalidParameterValue(String),
     /// No cast between two types exists.
     #[error("{0}")]
     UndefinedCast(String),
+    /// A stored expression, such as the one of an index, must give the same
+    /// value each time, but does not.
+    #[error("{0}")]
+    NotImmutable(&'static str),
+    /// A change to an object was refused because another object uses it. It
+    /// has the message of a place whose message does not have the form of
+    /// `DependentObjects`.
+    #[error("{0}")]
+    UsedByOtherObject(String),
+    /// An object is not of the kind that a statement needs, such as a view
+    /// where the statement needs a table. It has the message of a place whose
+    /// message does not have the form of `WrongObjectType`.
+    #[error("{0}")]
+    WrongObjectKind(String),
+    /// An object exists, but is not in the state that an operation needs.
+    #[error("{0}")]
+    WrongObjectState(String),
+    /// PRAGMA query_only refuses a statement that writes.
+    #[error("Cannot execute {0} in query_only mode")]
+    QueryOnly(&'static str),
     /// A statement uses something the engine does not support, such as a
     /// feature in a place where the engine cannot run it.
     #[error("{0}")]
@@ -856,9 +884,16 @@ impl LimboError {
                 | Self::MisusedWindowFunction(_)
                 | Self::InvalidColumnReference(_)
                 | Self::InvalidFunctionType { .. }
+                | Self::GeneratedColumnWrite(_)
+                | Self::InvalidParameterValue(_)
+                | Self::NotImmutable(_)
                 | Self::NotSupported(_)
                 | Self::DependentObjects(_)
+                | Self::UsedByOtherObject(_)
                 | Self::WrongObjectType(_)
+                | Self::WrongObjectKind(_)
+                | Self::WrongObjectState(_)
+                | Self::QueryOnly(_)
         )
     }
 
