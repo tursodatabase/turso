@@ -468,7 +468,7 @@ impl RecursiveRefCounter<'_> {
                     0
                 }
             }
-            ast::SelectTable::TableCall(name, args, _) => {
+            ast::SelectTable::TableCall(name, args, _, _) => {
                 let mut count = if name.namespace.is_none() {
                     self.name_weight(&normalize_ident(self.rules, name.name.as_str()), scope)
                 } else {
@@ -547,7 +547,8 @@ impl RecursiveRefCounter<'_> {
             scope: &RecursiveRefScope,
         ) -> usize {
             match table {
-                ast::SelectTable::Table(name, _, _) | ast::SelectTable::TableCall(name, _, _) => {
+                ast::SelectTable::Table(name, _, _)
+                | ast::SelectTable::TableCall(name, _, _, _) => {
                     if name.namespace.is_some() {
                         return 0;
                     }
@@ -1072,7 +1073,7 @@ fn replace_select_table_alias(
 ) -> Box<ast::SelectTable> {
     match table.as_mut() {
         ast::SelectTable::Table(_, table_alias, _)
-        | ast::SelectTable::TableCall(_, _, table_alias)
+        | ast::SelectTable::TableCall(_, _, table_alias, _)
         | ast::SelectTable::Select {
             alias: table_alias, ..
         }
@@ -1106,18 +1107,24 @@ fn parse_named_table(
             indexed.clone(),
             connection,
         ),
-        ast::SelectTable::TableCall(qualified_name, args, maybe_alias) => parse_table(
-            table_references,
-            resolver,
-            binder,
-            from_scope,
-            vtab_predicates,
-            qualified_name,
-            maybe_alias.as_ref(),
-            args,
-            None, // table-valued functions don't support INDEXED BY
-            connection,
-        ),
+        ast::SelectTable::TableCall(qualified_name, args, maybe_alias, columns) => {
+            assert!(
+                columns.is_none(),
+                "only a dialect that types writes the columns of a function in FROM"
+            );
+            parse_table(
+                table_references,
+                resolver,
+                binder,
+                from_scope,
+                vtab_predicates,
+                qualified_name,
+                maybe_alias.as_ref(),
+                args,
+                None, // table-valued functions don't support INDEXED BY
+                connection,
+            )
+        }
         _ => unreachable!("the table is a named table or a table-valued function"),
     }
 }

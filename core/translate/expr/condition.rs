@@ -563,6 +563,9 @@ fn translate_leaf_condition_expr(
                 translate_expr(program, Some(referenced_tables), expr, result_reg, resolver)?;
                 emit_cond_jump(program, condition_metadata, result_reg);
             }
+            SubqueryType::Array { .. } => {
+                unreachable!("the typer wraps an ARRAY sublink in a typed node")
+            }
             SubqueryType::RowValue { num_regs, .. } => {
                 if *num_regs != 1 {
                     // A query like SELECT * FROM t WHERE (SELECT ...) must return a single column.
@@ -696,8 +699,12 @@ fn translate_leaf_condition_expr(
                 )?;
             }
         }
+        ast::Expr::Unresolved(_) => {
+            unreachable!("name binding replaces each unresolved node")
+        }
         ast::Expr::Literal(_)
         | ast::Expr::TypedConst { .. }
+        | ast::Expr::Typed(_)
         | ast::Expr::Cast { .. }
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::TypedCall { .. }

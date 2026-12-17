@@ -1193,6 +1193,9 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::Subquery(_)
         | Expr::Unary(..)
         | Expr::Parameter(_) => Ok(()),
+        Expr::Typed(_) | Expr::Unresolved(_) => unreachable!(
+            "the typer of a dialect checks the collations of its nodes, so this check does not see them"
+        ),
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -1688,6 +1691,9 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::NotNull(expr)
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
+        Expr::Typed(_) | Expr::Unresolved(_) => {
+            unreachable!("the typed path of the translator is not wired yet")
+        }
         Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
             args.iter().for_each(|arg| f(arg))
         }

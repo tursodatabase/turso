@@ -62,6 +62,9 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             database: _database,
             table: _table,
         } => Affinity::Integer,
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            unreachable!("the typed path of the translator is not wired yet")
+        }
         ast::Expr::Parameter(ast::Parameter {
             kind: ast::ParameterKind::CallerColumn { is_rowid: true, .. },
             ..
@@ -151,6 +154,9 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         }
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             expr_data_type(exprs.first().unwrap(), metadata)
+        }
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            unreachable!("the typed path of the translator is not wired yet")
         }
         // A literal's storage class is its data type; reuse the literal->Value
         // inference rather than re-deriving the class from the AST here.

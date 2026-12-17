@@ -806,6 +806,9 @@ fn assign_new_subquery_output(
                 QueryDestination::ExistsSubqueryResult { result_reg },
             )
         }
+        SubqueryType::Array { .. } => {
+            unreachable!("the typed path of the translator is not wired yet")
+        }
         SubqueryType::RowValue {
             num_regs,
             row_count_reg,
@@ -827,7 +830,11 @@ fn assign_new_subquery_output(
                 },
             )
         }
-        SubqueryType::In { affinity_str, .. } => {
+        SubqueryType::In {
+            affinity_str,
+            tests,
+            ..
+        } => {
             let (index, destination_affinity, is_delete) = match plan
                 .select_query_destination()
                 .expect("a subquery must have a query destination")
@@ -845,6 +852,7 @@ fn assign_new_subquery_output(
                 SubqueryType::In {
                     cursor_id,
                     affinity_str: affinity_str.clone(),
+                    tests: tests.clone(),
                 },
                 QueryDestination::EphemeralIndex {
                     cursor_id,

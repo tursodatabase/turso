@@ -460,14 +460,22 @@ fn plan_bound_subquery(
             SubqueryType::Exists { result_reg }
         }
         SubqueryType::RowValue { .. } => finish_row_value_subquery_plan(program, plan, resolver),
-        SubqueryType::In { .. } => finish_in_subquery_plan(
-            program,
-            plan,
-            subquery.internal_id,
-            lhs.expect("an IN subquery has a left side"),
-            referenced_tables,
-            resolver,
-        )?,
+        SubqueryType::Array { .. } => {
+            unreachable!("the typed path of the translator is not wired yet")
+        }
+        SubqueryType::In { ref tests, .. } => {
+            if !tests.is_empty() {
+                unreachable!("the typed path of the translator is not wired yet")
+            }
+            finish_in_subquery_plan(
+                program,
+                plan,
+                subquery.internal_id,
+                lhs.expect("an IN subquery has a left side"),
+                referenced_tables,
+                resolver,
+            )?
+        }
     };
     subquery.correlated = correlated;
     Ok(())
@@ -734,6 +742,7 @@ fn finish_in_subquery_plan(
     Ok(SubqueryType::In {
         cursor_id,
         affinity_str: in_affinity_str,
+        tests: Vec::new(),
     })
 }
 
@@ -2274,7 +2283,7 @@ pub fn emit_non_from_clause_subquery(
                     }
                 );
             }
-            SubqueryType::RowValue { .. } => {
+            SubqueryType::RowValue { .. } | SubqueryType::Array { .. } => {
                 emit_explain!(
                     program,
                     true,
@@ -2344,6 +2353,14 @@ pub fn emit_non_from_clause_subquery(
                 program.emit_insn(Insn::OpenEphemeral {
                     cursor_id: *cursor_id,
                     is_table: false,
+                });
+            }
+            // Each evaluation starts with no rows: AggFinal of a NULL state
+            // gives the array of no elements.
+            SubqueryType::Array { result_reg } => {
+                program.emit_insn(Insn::Null {
+                    dest: *result_reg,
+                    dest_end: None,
                 });
             }
             SubqueryType::RowValue {

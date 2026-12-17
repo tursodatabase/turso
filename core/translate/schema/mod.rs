@@ -614,6 +614,9 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
+        // The dialect typed the expression, so it checked the types.
+        ast::Expr::Typed(_) => {}
+        ast::Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
         // The child expressions of these variants are not checked. SQLite accepts
         // a CHECK with a mismatched comparison inside them, so databases that hold
         // such a CHECK must still open and vacuum.

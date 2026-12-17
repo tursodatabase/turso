@@ -176,6 +176,7 @@ impl LateralSelect {
                     self.json_group_array_subquery(join),
                 )))],
                 Some(alias(&join.alias)),
+                None,
             ),
         };
         ast::JoinedSelectTable {

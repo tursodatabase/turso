@@ -3789,6 +3789,7 @@ impl PostgreSQLTranslator {
             function_qualified_name(func_name),
             args,
             alias,
+            None,
         ))
     }
 
@@ -4009,6 +4010,7 @@ impl PostgreSQLTranslator {
                 ast::QualifiedName::single(exact_name("json_each")),
                 vec![Box::new(arg_json)],
                 Some(ast::As::Elided(exact_name("element"))),
+                None,
             );
             let element =
                 |column: &str| ast::Expr::Qualified(exact_name("element"), exact_name(column));
@@ -7572,7 +7574,7 @@ fn function_select(
                 distinctness: None,
                 columns,
                 from: Some(ast::FromClause {
-                    select: Box::new(ast::SelectTable::TableCall(function, args, None)),
+                    select: Box::new(ast::SelectTable::TableCall(function, args, None, None)),
                     joins: vec![],
                 }),
                 where_clause: None,

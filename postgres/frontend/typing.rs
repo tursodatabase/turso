@@ -67,6 +67,13 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             within_group,
             ..
         } => function_type(name, args, within_group, typer),
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            unreachable!("only a dialect with a typer constructs typed or unresolved nodes")
+        }
+        ast::Expr::SubqueryResult {
+            query_type: ast::SubqueryType::Array { .. },
+            ..
+        } => unreachable!("only a dialect with a typer plans an ARRAY sublink"),
         ast::Expr::AggregateOfEnclosingQuery { call, .. } => typer.type_of(call),
         ast::Expr::SubqueryResult {
             subquery_id,

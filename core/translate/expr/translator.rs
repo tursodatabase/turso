@@ -192,6 +192,11 @@ fn translate_expr_by_kind(
     resolver: &Resolver,
 ) -> Result<usize> {
     match expr {
+        // The typer of the statement wrote the node, and its dialect gives
+        // the code.
+        ast::Expr::Typed(_) => {
+            unreachable!("the typed path of the translator is not wired yet")
+        }
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -290,6 +295,9 @@ fn translate_expr_by_kind(
             target_register,
             resolver,
         ),
+        ast::Expr::Unresolved(_) => {
+            unreachable!("name binding replaces each unresolved node")
+        }
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
         }
@@ -395,7 +403,7 @@ fn translate_subquery_result_expr(
         unreachable!("translate_subquery_result_expr expects Expr::SubqueryResult");
     };
     match query_type {
-        SubqueryType::Exists { result_reg } => {
+        SubqueryType::Exists { result_reg } | SubqueryType::Array { result_reg } => {
             program.emit_insn(Insn::Copy {
                 src_reg: *result_reg,
                 dst_reg: target_register,
@@ -406,6 +414,7 @@ fn translate_subquery_result_expr(
         SubqueryType::In {
             cursor_id,
             affinity_str,
+            tests: _tests,
         } => {
             // jump here when we can definitely skip the row (result = 0/false)
             let label_skip_row = program.allocate_label();

@@ -1028,11 +1028,15 @@ fn translate_other_statement(
             roles::translate_drop_role(if_exists, roles, resolver, program, connection)?
         }
         ast::Stmt::Grant(grant) => roles::translate_grant(&grant, resolver, program, connection)?,
+        ast::Stmt::CreateFunction { types: Some(_), .. } => {
+            unreachable!("the typed path of the translator is not wired yet")
+        }
         ast::Stmt::CreateFunction {
             or_replace,
             name,
             argument_count,
             body,
+            types: None,
             sql,
         } => user_function::translate_create_function(
             or_replace,

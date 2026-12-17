@@ -12,7 +12,8 @@ pub enum WalkControl {
 macro_rules! define_walk_expr {
     (
         $(#[$attr:meta])*
-        $name:ident(&'a $($mut:tt)?), $iter:ident, F: $($bound:tt)+
+        $name:ident(&'a $($mut:tt)?), $iter:ident,
+        $typed_children:ident, $unresolved_children:ident, F: $($bound:tt)+
     ) => {
         $(#[$attr])*
         pub fn $name<'a, F>(expr: &'a $($mut)? ast::Expr, func: &mut F) -> Result<WalkControl>
@@ -120,6 +121,20 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
+                            ast::Expr::Typed(typed) => {
+                                let first = stack.len();
+                                $typed_children(typed, &mut |child| {
+                                    stack.push(WalkItem::Expr(child))
+                                });
+                                stack[first..].reverse();
+                            }
+                            ast::Expr::Unresolved(unresolved) => {
+                                let first = stack.len();
+                                $unresolved_children(unresolved, &mut |child| {
+                                    stack.push(WalkItem::Expr(child))
+                                });
+                                stack[first..].reverse();
+                            }
                             ast::Expr::FunctionCallStar { filter_over, .. } => {
                                 if let Some(over_clause) = &$($mut)? filter_over.over_clause {
                                     push_over_clause_walk_items(&mut stack, over_clause);
@@ -214,12 +229,47 @@ macro_rules! define_walk_expr {
 
 define_walk_expr! {
     /// Recursively walks an immutable expression, applying a function to each sub-expression.
-    walk_expr(&'a), iter, F: FnMut(&'a ast::Expr) -> Result<WalkControl>
+    walk_expr(&'a), iter, typed_children, unresolved_children,
+    F: FnMut(&'a ast::Expr) -> Result<WalkControl>
 }
 
 define_walk_expr! {
     /// Walks a mutable expression, applying a function to each sub-expression.
-    walk_expr_mut(&'a mut), iter_mut, F: FnMut(&mut ast::Expr) -> Result<WalkControl>
+    walk_expr_mut(&'a mut), iter_mut, typed_children_mut, unresolved_children_mut,
+    F: FnMut(&mut ast::Expr) -> Result<WalkControl>
+}
+
+fn typed_children<'a>(typed: &'a ast::Typed, visit: &mut dyn FnMut(&'a ast::Expr)) {
+    typed.for_each_child(visit)
+}
+
+fn typed_children_mut<'a>(typed: &'a mut ast::Typed, visit: &mut dyn FnMut(&'a mut ast::Expr)) {
+    let visited: std::result::Result<(), std::convert::Infallible> =
+        typed.for_each_child_mut(&mut |child| {
+            visit(child);
+            Ok(())
+        });
+    match visited {
+        Ok(()) => {}
+    }
+}
+
+fn unresolved_children<'a>(unresolved: &'a ast::Unresolved, visit: &mut dyn FnMut(&'a ast::Expr)) {
+    unresolved.for_each_child(visit)
+}
+
+fn unresolved_children_mut<'a>(
+    unresolved: &'a mut ast::Unresolved,
+    visit: &mut dyn FnMut(&'a mut ast::Expr),
+) {
+    let visited: std::result::Result<(), std::convert::Infallible> =
+        unresolved.for_each_child_mut(&mut |child| {
+            visit(child);
+            Ok(())
+        });
+    match visited {
+        Ok(()) => {}
+    }
 }
 
 /// Walks a mutable expression with each sub-expression before the expression
@@ -335,6 +385,10 @@ pub(crate) fn for_each_child_mut(
             for arg in args.iter_mut() {
                 visit(arg)?;
             }
+        }
+        ast::Expr::Typed(typed) => typed.for_each_child_mut(&mut |child| visit(child))?,
+        ast::Expr::Unresolved(unresolved) => {
+            unresolved.for_each_child_mut(&mut |child| visit(child))?
         }
         ast::Expr::FunctionCallStar { filter_over, .. } => {
             if let Some(filter_clause) = &mut filter_over.filter_clause {

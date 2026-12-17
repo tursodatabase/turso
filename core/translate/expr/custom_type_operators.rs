@@ -613,6 +613,9 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::RowId { .. }
         | ast::Expr::Subquery(_)
         | ast::Expr::Parameter(_) => (Vec::new(), Vec::new()),
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => unreachable!(
+            "the typer of a dialect chooses the operators of its nodes, so this choice does not see them"
+        ),
         ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }

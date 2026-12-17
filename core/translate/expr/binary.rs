@@ -492,7 +492,9 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         Expr::Parenthesized(exprs) => exprs.len(),
         Expr::SubqueryResult { query_type, .. } => match query_type {
             ast::SubqueryType::RowValue { num_regs, .. } => *num_regs,
-            ast::SubqueryType::Exists { .. } | ast::SubqueryType::In { .. } => 1,
+            ast::SubqueryType::Exists { .. }
+            | ast::SubqueryType::In { .. }
+            | ast::SubqueryType::Array { .. } => 1,
         },
         // Its width is known once it is planned, when the expression holding
         // it is checked again.
@@ -528,6 +530,16 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::RowId { .. }
         | Expr::Unary(..)
         | Expr::Parameter(_) => 1,
+        // A row value of a dialect that types has one component for each of
+        // its fields. Each other node of such a dialect is one value.
+        Expr::Typed(typed) => match typed.as_ref() {
+            ast::Typed::Row { args, .. } => args.len(),
+            _ => 1,
+        },
+        Expr::Unresolved(unresolved) => match unresolved.as_ref() {
+            ast::Unresolved::Row(args) => args.len(),
+            _ => 1,
+        },
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }

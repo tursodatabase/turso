@@ -2506,6 +2506,7 @@ fn function_statements() -> [turso_core::ast::Stmt; 2] {
             or_replace: false,
             name: name.clone(),
             argument_count: 0,
+            types: None,
             body: Box::new(turso_core::ast::Expr::Literal(
                 turso_core::ast::Literal::Numeric("42".to_string()),
             )),
@@ -2565,6 +2566,7 @@ fn a_printed_create_function_has_the_parameters_and_the_body() {
         or_replace: true,
         name: QualifiedName::single(Name::exact("plus".to_string())),
         argument_count: 2,
+        types: None,
         body: Box::new(Expr::Binary(parameter(1), Operator::Add, parameter(2))),
         sql: "CREATE OR REPLACE FUNCTION plus(a int, b int) RETURNS int AS 'SELECT a + b'"
             .to_string(),
@@ -2600,6 +2602,7 @@ fn create_function_with_a_body_that_calls_an_aggregate_is_refused() {
             or_replace: false,
             name: QualifiedName::single(Name::exact("total".to_string())),
             argument_count: 0,
+            types: None,
             body: Box::new(Expr::FunctionCall {
                 name: Name::exact("sum".to_string()),
                 distinctness: None,

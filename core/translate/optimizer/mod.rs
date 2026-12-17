@@ -734,6 +734,9 @@ fn subquery_resources(plan: &Plan) -> SubqueryResources {
         for subquery in subqueries {
             match &subquery.query_type {
                 SubqueryType::Exists { .. } => {}
+                SubqueryType::Array { result_reg } => {
+                    resources.register_ranges.insert((*result_reg, 1));
+                }
                 SubqueryType::RowValue {
                     result_reg_start,
                     num_regs,
@@ -4463,6 +4466,10 @@ impl Optimizable for ast::Expr {
             Expr::FunctionCall { .. } => false,
             Expr::FunctionCallStar { .. } => false,
             Expr::TypedCall { .. } => false,
+            Expr::Typed(typed) => {
+                matches!(typed.as_ref(), ast::Typed::Const { value, .. } if !value.is_null())
+            }
+            Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
             // A merged USING column is NULL when all of its source columns are NULL.
             Expr::MergedColumn(_) => false,
             Expr::Id(..) => panic!("Do not call is_nonnull before Id has been rewritten as Column"),
@@ -4587,6 +4594,10 @@ impl Optimizable for ast::Expr {
                 same_for_whole_statement && args.iter().all(|arg| arg.is_constant(resolver))
             }
             Expr::FunctionCallStar { .. } => false,
+            Expr::Typed(_) => {
+                unreachable!("the typed path of the translator is not wired yet")
+            }
+            Expr::Unresolved(_) => unreachable!("name binding replaces each unresolved node"),
             // Like the date and time functions above, a stable function
             // returns the same value for the whole statement.
             Expr::TypedCall { function, args, .. } => {

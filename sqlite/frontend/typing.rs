@@ -46,6 +46,13 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::TypedConst { .. } | ast::Expr::TypedCall { .. } => {
             unreachable!("SQLite does not construct typed nodes")
         }
+        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
+            unreachable!("SQLite does not construct typed or unresolved nodes")
+        }
+        ast::Expr::SubqueryResult {
+            query_type: ast::SubqueryType::Array { .. },
+            ..
+        } => unreachable!("SQLite has no ARRAY sublink"),
         ast::Expr::AggregateOfEnclosingQuery { call, .. } => typer.type_of(call),
         ast::Expr::SubqueryResult {
             subquery_id,
