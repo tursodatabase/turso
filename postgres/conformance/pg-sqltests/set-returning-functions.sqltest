@@ -357,3 +357,119 @@ expect {
     2|22|1
     3|33|1
 }
+
+# An argument of a set-returning function of a select list can call a
+# function that pg_proc defines in the SQL language: bit_length(bit),
+# textanycat, round(numeric) and log(numeric) are such functions. PostgreSQL
+# puts the body of such a function in place of its call (inline_function).
+test set-returning-function-in-a-select-list-with-an-sql-function-in-an-argument {
+    SELECT generate_series(1, bit_length(B'0'));
+    SELECT regexp_split_to_table(textanycat('a b', 1), ' ');
+    SELECT generate_series(1, round(log(100::numeric))::int);
+    SELECT generate_subscripts(ARRAY[7, 8, 9], bit_length(B'0'));
+    SELECT regexp_matches(textanycat('ab', 1), 'b(.)');
+    SELECT x FROM generate_series(1, bit_length(B'0')) AS x;
+}
+expect {
+    1
+    a
+    b1
+    1
+    2
+    1
+    2
+    3
+    {1}
+    1
+}
+
+test set-returning-function-in-a-select-list-with-an-sql-function-of-a-column-in-an-argument {
+    CREATE TABLE t (b bit varying(8), x int);
+    INSERT INTO t VALUES (B'101', 1), (B'01', 2);
+    SELECT x, generate_series(1, bit_length(b)) FROM t ORDER BY 1, 2;
+    SELECT x, generate_series(1, bit_length(b)) FROM t WHERE bit_length(b) = 2;
+}
+expect {
+    1|1
+    1|2
+    1|3
+    2|1
+    2|2
+    2|1
+    2|2
+}
+
+# The body of g calls f, and the body of f calls bit_length(bit).
+test set-returning-function-in-a-select-list-with-an-sql-function-of-a-user-in-an-argument {
+    CREATE FUNCTION f(n int) RETURNS int LANGUAGE sql AS 'SELECT n + bit_length(B''0'')';
+    CREATE FUNCTION g(n int) RETURNS int LANGUAGE sql AS 'SELECT f(f(n))';
+    SELECT generate_series(1, g(0));
+    SELECT g(1), generate_series(g(0), g(1));
+}
+expect {
+    1
+    2
+    3|2
+    3|3
+}
+
+test set-returning-function-with-an-sql-function-in-an-argument-in-the-select-list-of-a-subquery {
+    CREATE TABLE d (a int);
+    INSERT INTO d SELECT generate_series(1, bit_length(B'01'));
+    SELECT a FROM d ORDER BY a;
+    SELECT (SELECT generate_series(1, bit_length(B'0')));
+    WITH c AS (SELECT generate_series(1, bit_length(B'01')) AS g) SELECT g FROM c;
+    SELECT g FROM (SELECT generate_series(1, bit_length(B'01')) AS g) AS s ORDER BY g DESC;
+    SELECT generate_series(1, bit_length(B'0')) UNION ALL SELECT generate_series(5, 4 + bit_length(B'0'));
+    SELECT generate_series(1, bit_length(B'011')) LIMIT bit_length(B'01');
+}
+expect {
+    1
+    2
+    1
+    1
+    2
+    2
+    1
+    1
+    5
+    1
+    2
+}
+
+# tursopg computes each argument of the call as one expression. The call of
+# h0 is nested 30 levels deep and its body has 30 levels, so the argument
+# with the body in it is too deep for tursopg.
+@compat-gap "syntax:create-function"
+test set-returning-function-in-a-select-list-with-an-argument-that-nests-deeply-after-inlining {
+    CREATE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(x))))))))))))))))))))))))))))))';
+    SELECT generate_series(1, abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(h0(-1))))))))))))))))))))))))))))))));
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
+}
+
+# PostgreSQL computes the subquery as a subplan of the step that calls the
+# function (ProjectSet).
+@compat-gap "syntax:set-returning-function"
+test subquery-in-an-argument-of-a-set-returning-function-in-a-select-list {
+    CREATE TABLE t (x int);
+    INSERT INTO t VALUES (1), (2);
+    SELECT generate_series(1, (SELECT 2));
+    SELECT x, generate_series(x, (SELECT max(x) FROM t)) FROM t ORDER BY 1, 2;
+}
+expect {
+    1
+    2
+    1|1
+    1|2
+    2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in an argument of a set-returning function in a select list is not supported
+}

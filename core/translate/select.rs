@@ -397,11 +397,18 @@ pub(super) fn bind_select_arms(
                             resolver,
                         ) =>
                 {
+                    let columns_as_written = std::cell::RefCell::new(Vec::new());
                     resolver.typing.finish_unevaluated_result_list(
                         &mut select.result_columns,
                         &select.table_references,
-                        |expr| keep_only_window_calls(expr, &clauses.windows, |_| true),
+                        |expr| {
+                            columns_as_written.borrow_mut().push(expr.clone());
+                            keep_only_window_calls(expr, &clauses.windows, |_| true)
+                        },
                     )?;
+                    if let Some(clauses) = &mut select.bound_clauses {
+                        clauses.columns_as_written = columns_as_written.into_inner();
+                    }
                 }
                 // PostgreSQL completes the result list after every clause of
                 // the query (resolveTargetListUnknowns at the end of
@@ -1179,6 +1186,7 @@ fn bind_select_clauses(
         aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
+        columns_as_written: Vec::new(),
     }));
     Ok(Box::new(plan))
 }
@@ -1198,6 +1206,12 @@ pub(super) struct BoundSelectClauses {
     aggregates_before_order_by: usize,
     columns_never_evaluated: bool,
     exists_query: ExistsQuery,
+    /// The result columns as the query wrote them, when the typer of the
+    /// statement completed them in the form of an EXISTS query that
+    /// evaluates no result column ([bind_select_arms]). PostgreSQL checks
+    /// the columns of such a query as it checks any column, so the check of
+    /// the ungrouped columns of an enclosing query reads them.
+    columns_as_written: Vec<ast::Expr>,
 }
 
 impl BoundSelectClauses {
@@ -1231,6 +1245,7 @@ pub(super) fn plan_bound_select(
         aggregates_before_order_by,
         columns_never_evaluated,
         exists_query,
+        columns_as_written: _columns_as_written,
     } = *clauses;
     if let Some((namespace, sequence)) = sequence {
         let value = program.alloc_register();
@@ -2433,17 +2448,187 @@ fn first_ungrouped_column<'a>(
     subqueries_of_group_by: &[(ast::TableInternalId, ast::TableInternalId)],
     resolver: &Resolver,
 ) -> Result<Option<crate::dialect::UngroupedColumn<'a>>> {
-    let group_exprs: Vec<&ast::Expr> = group_by
-        .map(|group_by| group_by.exprs.iter().map(|expr| &**expr).collect())
-        .unwrap_or_default();
-    let is_grouped_column = |table, column| {
-        group_exprs.iter().any(|expr| {
-            matches!(expr, ast::Expr::Column { table: t, column: c, .. } if *t == table && *c == column)
-        })
+    let query = GroupingQuery {
+        plan,
+        group_exprs: group_by
+            .map(|group_by| group_by.exprs.iter().map(|expr| &**expr).collect())
+            .unwrap_or_default(),
+        subqueries_of_group_by,
+        resolver,
     };
-    let ungrouped = |table: ast::TableInternalId, column: usize, from_outer_query: bool| {
-        // A column of an outer query is grouped or not in that query.
-        let joined = plan
+    // The query completes its result list only after every clause, and a
+    // GROUP BY expression is completed as a sort key. A result column is
+    // completed the same way before it is compared, so that the same
+    // expression has the same collation on both sides.
+    let mut columns: Vec<ast::Expr> = plan.result_columns.iter().map(|c| c.expr.clone()).collect();
+    for column in &mut columns {
+        resolver.typing.finish(
+            column,
+            crate::dialect::ExprPlace::SortOrGroup,
+            Some(&plan.table_references),
+        )?;
+    }
+    let exprs = columns
+        .iter()
+        .chain(having.into_iter().flatten())
+        .chain(key.iter().map(|(expr, _, _)| expr.as_ref()))
+        .chain(windows.iter().flat_map(|window| {
+            window
+                .partition_by
+                .iter()
+                .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+        }));
+    for expr in exprs {
+        let first = query.first_ungrouped_column(expr)?;
+        if first.is_some() {
+            return Ok(first);
+        }
+    }
+    Ok(None)
+}
+
+/// A query that groups its rows, for [first_ungrouped_column].
+struct GroupingQuery<'a, 'q> {
+    plan: &'a SelectPlan,
+    group_exprs: Vec<&'q ast::Expr>,
+    /// Each scalar subquery of the query that has the text of a GROUP BY
+    /// expression, with the subquery of that expression.
+    subqueries_of_group_by: &'q [(ast::TableInternalId, ast::TableInternalId)],
+    resolver: &'q Resolver<'q>,
+}
+
+impl<'a> GroupingQuery<'a, '_> {
+    /// The first column that `expr`, an expression of a clause of the query,
+    /// reads outside of an aggregate and of the GROUP BY expressions
+    /// (check_ungrouped_columns_walker of PostgreSQL at the level of the
+    /// query).
+    fn first_ungrouped_column(
+        &self,
+        expr: &ast::Expr,
+    ) -> Result<Option<crate::dialect::UngroupedColumn<'a>>> {
+        // A scalar subquery with the text of a GROUP BY expression is that
+        // expression.
+        let is_subquery_of_group_by = |e: &ast::Expr| {
+            let ast::Expr::SubqueryResult { subquery_id, .. } = e else {
+                return false;
+            };
+            self.subqueries_of_group_by
+                .iter()
+                .filter(|(id, _)| id == subquery_id)
+                .any(|(_, grouped_id)| {
+                    self.group_exprs.iter().any(|group_expr| {
+                        matches!(group_expr, ast::Expr::SubqueryResult { subquery_id, .. } if subquery_id == grouped_id)
+                    })
+                })
+        };
+        let mut first = None;
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if first.is_some()
+                || self
+                    .group_exprs
+                    .iter()
+                    .any(|group_expr| exprs_are_equivalent_as_written(group_expr, e))
+                || aggregate_call_name(e, self.resolver).is_some()
+                || is_subquery_of_group_by(e)
+            {
+                return Ok(WalkControl::SkipChildren);
+            }
+            match e {
+                ast::Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
+                    first = self.ungrouped(*table, *column, false);
+                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } => {
+                    // PostgreSQL reads the left side of a subquery before
+                    // the subquery (the testexpr of a SubLink).
+                    if let Some(lhs) = lhs {
+                        first = self.first_ungrouped_column(lhs)?;
+                    }
+                    if first.is_none() {
+                        first = self.first_ungrouped_column_of_subquery(*subquery_id)?;
+                    }
+                    return Ok(WalkControl::SkipChildren);
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(first)
+    }
+
+    /// The first column of the query that the subquery `id` of a clause of
+    /// the query reads outside of an aggregate of the query, when the query
+    /// does not group by the column.
+    fn first_ungrouped_column_of_subquery(
+        &self,
+        id: ast::TableInternalId,
+    ) -> Result<Option<crate::dialect::UngroupedColumn<'a>>> {
+        let mut walk = SubqueryColumnWalk {
+            query: self,
+            enclosing: vec![self.plan],
+            in_aggregates: Vec::new(),
+            first: None,
+            is_complete: true,
+        };
+        let subquery_plan = walk.subquery(id)?;
+        if walk.first.is_some() {
+            return Ok(walk.first);
+        }
+        // The binder marks each column of an enclosing query that a query
+        // reads. Each mark of a column that the query does not group by must
+        // be a read that the walk found inside an aggregate of the query.
+        if let Some(subquery_plan) = subquery_plan {
+            crate::translate::expr::for_each_outer_read(subquery_plan, &mut |read| {
+                for column in read.col_used_mask.iter() {
+                    walk.is_complete &= walk.in_aggregates.contains(&(read.internal_id, column))
+                        || self.ungrouped(read.internal_id, column, true).is_none();
+                }
+                Ok(())
+            })?;
+        }
+        if !walk.is_complete {
+            // FIXME(pg-query-tree-walker): PostgreSQL finds each expression
+            // of a subquery with query_tree_walker, which the Query node
+            // keeps complete. A plan has no such walker: SubqueryColumnWalk
+            // names the places of a plan one by one. When the subquery reads
+            // a column that the query does not group by in a place that the
+            // walk does not name, the walk cannot say if the read is inside
+            // an aggregate of the query. A walker of each expression of a
+            // plan would replace this refusal.
+            return Err(crate::LimboError::NotSupported(
+                "a subquery that reads an ungrouped column of an outer query in a place that the \
+                 check of GROUP BY does not read is not supported"
+                    .to_string(),
+            ));
+        }
+        Ok(None)
+    }
+
+    /// The column `column` of `table` as an ungrouped column, when `table`
+    /// is a table of the query and the query does not group by the column.
+    /// A column of an outer query is grouped or not in that query.
+    fn ungrouped(
+        &self,
+        table: ast::TableInternalId,
+        column: usize,
+        from_outer_query: bool,
+    ) -> Option<crate::dialect::UngroupedColumn<'a>> {
+        let is_grouped_column = |table, column| {
+            self.group_exprs.iter().any(|expr| {
+                matches!(expr, ast::Expr::Column { table: t, column: c, .. } if *t == table && *c == column)
+            })
+        };
+        let joined = self
+            .plan
             .table_references
             .find_joined_table_by_internal_id(table)?;
         if is_grouped_column(table, column) {
@@ -2466,97 +2651,244 @@ fn first_ungrouped_column<'a>(
             from_outer_query,
             primary_key_is_grouped,
         })
-    };
-    // The query completes its result list only after every clause, and a
-    // GROUP BY expression is completed as a sort key. A result column is
-    // completed the same way before it is compared, so that the same
-    // expression has the same collation on both sides.
-    let mut columns: Vec<ast::Expr> = plan.result_columns.iter().map(|c| c.expr.clone()).collect();
-    for column in &mut columns {
-        resolver.typing.finish(
-            column,
-            crate::dialect::ExprPlace::SortOrGroup,
-            Some(&plan.table_references),
-        )?;
     }
-    // A scalar subquery with the text of a GROUP BY expression is that
-    // expression.
-    let is_subquery_of_group_by = |e: &ast::Expr| {
-        let ast::Expr::SubqueryResult { subquery_id, .. } = e else {
-            return false;
+}
+
+/// The walk of a subquery of a query that groups its rows, for the columns
+/// of that query: check_ungrouped_columns_walker of PostgreSQL below the
+/// level of the query (sublevels_up above 0). There a GROUP BY expression
+/// that is not a plain column is not looked for, and only an aggregate of
+/// the query hides the columns in it.
+struct SubqueryColumnWalk<'q, 'a, 'p> {
+    query: &'q GroupingQuery<'a, 'q>,
+    /// The queries around the place of the walk, the nearest last. The
+    /// subquery of an expression is in the list of one of them: its own
+    /// query, or the query that computes the aggregate call around it.
+    enclosing: Vec<&'p SelectPlan>,
+    /// The columns of the query that the walk found inside an aggregate of
+    /// the query.
+    in_aggregates: Vec<(ast::TableInternalId, usize)>,
+    /// The first column that the walk found outside of an aggregate of the
+    /// query, when the query does not group by it.
+    first: Option<crate::dialect::UngroupedColumn<'a>>,
+    /// False when the walk met a subquery whose plan it cannot read.
+    is_complete: bool,
+}
+
+impl<'p> SubqueryColumnWalk<'_, '_, 'p> {
+    /// Walks the subquery `id` of an expression, and returns its plan.
+    fn subquery(&mut self, id: ast::TableInternalId) -> Result<Option<&'p Plan>> {
+        let Some(plan) = self.subquery_plan(id) else {
+            self.is_complete = false;
+            return Ok(None);
         };
-        subqueries_of_group_by
-            .iter()
-            .filter(|(id, _)| id == subquery_id)
-            .any(|(_, grouped_id)| {
-                group_exprs.iter().any(|group_expr| {
-                    matches!(group_expr, ast::Expr::SubqueryResult { subquery_id, .. } if subquery_id == grouped_id)
-                })
-            })
-    };
-    // The subqueries that a clause reads outside of a GROUP BY expression and
-    // of an aggregate.
-    let mut ungrouped_subqueries = Vec::new();
-    let exprs = columns
-        .iter()
-        .chain(having.into_iter().flatten())
-        .chain(key.iter().map(|(expr, _, _)| expr.as_ref()))
-        .chain(windows.iter().flat_map(|window| {
-            window
-                .partition_by
+        self.plan(plan)?;
+        Ok(Some(plan))
+    }
+
+    /// The plan of the subquery `id` of an expression at the place of the
+    /// walk, when the subquery is bound and not planned yet.
+    fn subquery_plan(&self, id: ast::TableInternalId) -> Option<&'p Plan> {
+        let subquery = self.enclosing.iter().rev().find_map(|select| {
+            select
+                .non_from_clause_subqueries
                 .iter()
-                .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-        }));
-    let mut first = None;
-    for expr in exprs {
-        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-            if first.is_some()
-                || group_exprs
-                    .iter()
-                    .any(|group_expr| exprs_are_equivalent_as_written(group_expr, e))
-                || aggregate_call_name(e, resolver).is_some()
-                || is_subquery_of_group_by(e)
-            {
-                return Ok(WalkControl::SkipChildren);
-            }
-            if let ast::Expr::Column { table, column, .. } = e {
-                first = ungrouped(*table, *column, false);
-            }
-            if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
-                ungrouped_subqueries.push(*subquery_id);
-            }
-            Ok(WalkControl::Continue)
+                .find(|subquery| subquery.internal_id == id)
         })?;
-        if first.is_some() {
-            return Ok(first);
+        match &subquery.state {
+            SubqueryState::Unevaluated { plan } => plan.as_deref(),
+            SubqueryState::Evaluated { .. } => None,
         }
     }
-    // Such a subquery reads a column of this query as an outer column. A
-    // subquery that reads an aggregate of an outer query can read the column
-    // inside that aggregate, which this check cannot see, so it is not
-    // checked.
-    for subquery in &plan.non_from_clause_subqueries {
-        if !ungrouped_subqueries.contains(&subquery.internal_id)
-            || subquery.reads_aggregate.is_some()
-        {
-            continue;
+
+    /// Walks `plan` in the order of PostgreSQL's query_tree_walker: the
+    /// arms of a set operation are subqueries of its range table.
+    fn plan(&mut self, plan: &'p Plan) -> Result<()> {
+        match plan {
+            Plan::Select(select) => self.select(select),
+            Plan::CompoundSelect {
+                left,
+                right_most,
+                limit,
+                offset,
+                // Each key is the number of a result column.
+                order_by: _order_by,
+            } => {
+                for expr in offset.iter().chain(limit) {
+                    self.expr(expr, None)?;
+                }
+                for (arm, _) in left {
+                    self.select(arm)?;
+                }
+                self.select(right_most)
+            }
+            Plan::RecursiveCte(cte) => {
+                for expr in cte.offset.iter().chain(&cte.limit) {
+                    self.expr(expr, None)?;
+                }
+                self.plan(&cte.initial_query)?;
+                self.plan(&cte.recursive_query)
+            }
+            Plan::Delete(_) | Plan::Update(_) => {
+                unreachable!("a subquery of a query is a query")
+            }
         }
-        let SubqueryState::Unevaluated {
-            plan: Some(subquery_plan),
-        } = &subquery.state
-        else {
-            continue;
+    }
+
+    /// Walks the clauses of `select`, then its tables.
+    fn select(&mut self, select: &'p SelectPlan) -> Result<()> {
+        // An aggregate call in `select` belongs to the query when it is
+        // this many queries out (agglevelsup of PostgreSQL): the nearest
+        // query whose column the call reads computes it.
+        let level = select
+            .table_references
+            .outer_query_refs()
+            .iter()
+            .find(|outer| {
+                self.query
+                    .plan
+                    .table_references
+                    .find_joined_table_by_internal_id(outer.internal_id)
+                    .is_some()
+            })
+            .map(|outer| outer.scope_depth + 1);
+        self.enclosing.push(select);
+        let clauses = select.bound_clauses.as_deref();
+        let distinct_on = match clauses.and_then(|clauses| clauses.distinctness.as_ref()) {
+            Some(ast::SelectDistinctness::DistinctOn(exprs)) => exprs.as_slice(),
+            _ => &[],
         };
-        for outer_ref in subquery_plan.used_outer_query_refs() {
-            for column in outer_ref.col_used_mask.iter() {
-                let found = ungrouped(outer_ref.internal_id, column, true);
-                if found.is_some() {
-                    return Ok(found);
+        let group_by = select.group_by.as_deref();
+        let exprs = clauses
+            .into_iter()
+            .flat_map(|clauses| &clauses.columns_as_written)
+            .chain(select.result_columns.iter().map(|column| &column.expr))
+            .chain(select.order_by.iter().map(|(expr, _, _)| &**expr))
+            .chain(group_by.into_iter().flat_map(|group_by| &group_by.exprs))
+            .chain(distinct_on.iter().map(|expr| &**expr))
+            .chain(
+                clauses
+                    .into_iter()
+                    .flat_map(|clauses| &clauses.windows)
+                    .flat_map(|window| {
+                        window
+                            .partition_by
+                            .iter()
+                            .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+                    }),
+            )
+            .chain(select.where_clause.iter().map(|term| &term.expr))
+            .chain(
+                group_by
+                    .into_iter()
+                    .flat_map(|group_by| group_by.having.iter().flatten()),
+            )
+            .chain(select.offset.as_deref())
+            .chain(select.limit.as_deref())
+            .chain(select.values.iter().flatten().map(|expr| &**expr));
+        for expr in exprs {
+            self.expr(expr, level)?;
+        }
+        for table in select.table_references.joined_tables() {
+            if let Table::FromClauseSubquery(subquery) = &table.table {
+                self.plan(&subquery.plan)?;
+            }
+            // The arguments of a function in FROM.
+            if let Operation::Scan(crate::translate::plan::Scan::VirtualTable {
+                constraints, ..
+            }) = &table.op
+            {
+                for argument in constraints {
+                    self.expr(argument, level)?;
                 }
             }
         }
+        self.enclosing.pop();
+        Ok(())
     }
-    Ok(None)
+
+    /// Walks `expr`, an expression of a query in which an aggregate call of
+    /// the query that groups is `level` queries out.
+    fn expr(&mut self, expr: &ast::Expr, level: Option<usize>) -> Result<()> {
+        let is_aggregate_of_query = |e: &ast::Expr| {
+            let ast::Expr::Typed(typed) = e else {
+                return false;
+            };
+            matches!(&**typed, ast::Typed::Aggregate { levels_up, .. } if Some(*levels_up) == level)
+        };
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if self.first.is_some() {
+                return Ok(WalkControl::SkipChildren);
+            }
+            if is_aggregate_of_query(e) {
+                self.keep_reads_in_aggregate(e)?;
+                return Ok(WalkControl::SkipChildren);
+            }
+            match e {
+                ast::Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
+                    self.first = self.query.ungrouped(*table, *column, true);
+                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } => {
+                    // The left side first, as at the level of the query.
+                    if let Some(lhs) = lhs {
+                        self.expr(lhs, level)?;
+                    }
+                    self.subquery(*subquery_id)?;
+                    return Ok(WalkControl::SkipChildren);
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(())
+    }
+
+    /// Keeps the columns that `call`, an aggregate call of the query that
+    /// groups, reads. The binder gives the reads of a subquery in the call
+    /// to each query between the call and the query that computes it, so
+    /// they count too.
+    fn keep_reads_in_aggregate(&mut self, call: &ast::Expr) -> Result<()> {
+        walk_expr(call, &mut |part: &ast::Expr| -> Result<WalkControl> {
+            match part {
+                ast::Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                } => {
+                    self.in_aggregates.push((*table, *column));
+                }
+                ast::Expr::SubqueryResult {
+                    subquery_id,
+                    lhs: _lhs,
+                    not_in: _not_in,
+                    query_type: _query_type,
+                } => {
+                    if let Some(plan) = self.subquery_plan(*subquery_id) {
+                        crate::translate::expr::for_each_outer_read(plan, &mut |read| {
+                            let columns = read.col_used_mask.iter();
+                            self.in_aggregates
+                                .extend(columns.map(|column| (read.internal_id, column)));
+                            Ok(())
+                        })?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(())
+    }
 }
 
 /// DISTINCT ON drops rows after every result column was computed, and in a grouped query its

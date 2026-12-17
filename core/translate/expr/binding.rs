@@ -1929,7 +1929,7 @@ fn bind_typed_call(
             Err(crate::dialect::typer::not_wired("a window function call"))
         }
         crate::dialect::CallKind::SetReturning => {
-            bind_set_returning_call(binding, expr, &chosen, scope, resolver)
+            bind_set_returning_call(binding, expr, &chosen, scope, subqueries_before, resolver)
         }
     }
 }
@@ -1941,12 +1941,15 @@ fn bind_typed_call(
 /// row for each row of the function (ExecProjectSet). The scan as the last
 /// loop of the join gives the same rows in the same order when the query has
 /// one such call, the call is a whole result column, and no step of the
-/// query runs between the join and the result columns.
+/// query runs between the join and the result columns. `subqueries_before`
+/// is the number of subqueries that the query of `scope` had before the
+/// arguments of the call were bound.
 fn bind_set_returning_call(
     binding: &mut NameBinding<'_, '_, '_>,
     expr: &mut Expr,
     chosen: &crate::dialect::ChosenCall,
     scope: &BindScope<'_>,
+    subqueries_before: usize,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
     // FIXME(pg-project-set): PostgreSQL also runs a set-returning call in an
@@ -1972,10 +1975,34 @@ fn bind_set_returning_call(
             "more than one set-returning function in a select list is not supported".to_string(),
         ));
     }
-    let Expr::FunctionCall { name, .. } = &*expr else {
+    if query.subqueries.borrow().len() > subqueries_before {
+        // FIXME(pg-project-set): PostgreSQL computes a subquery of an
+        // argument as a plan of the ProjectSet node (an InitPlan or a
+        // SubPlan). The engine computes a subquery with the clause that
+        // holds it, and the arguments of a scan are in no clause: the main
+        // loop computes them when it opens the scan, and finds no subquery
+        // for them. A step as ProjectSet would compute the argument with
+        // the result columns, where the subquery is.
+        return Err(LimboError::NotSupported(
+            "a subquery in an argument of a set-returning function in a select list is not \
+             supported"
+                .to_string(),
+        ));
+    }
+    let Expr::FunctionCall { name, args, .. } = &mut *expr else {
         unreachable!("the typer keeps the node of a call that returns a set");
     };
     let name = name.as_str().to_string();
+    // The scan takes the arguments out of the expression that stage 2 of
+    // the bind walks. So stage 2 runs for each argument here, as it runs for
+    // each argument of a call in FROM. The main loop compiles each argument
+    // as an expression of its own.
+    for argument in args.iter_mut() {
+        let analyzed = Analyzed {
+            inlinable_calls: binding.inlinable_calls,
+        };
+        inline_calls(argument, analyzed)?;
+    }
     let mut scan = crate::translate::expand::function_scan_table(
         std::mem::take(expr),
         chosen,
