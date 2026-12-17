@@ -1360,7 +1360,7 @@ fn from_clause_visit_order(
     t_ctx: &mut TranslateCtx,
     tables: &mut TableReferences,
     join_order: &[JoinOrderMember],
-) -> Result<(Vec<usize>, TableMask)> {
+) -> Result<(smallvec::SmallVec<[usize; 2]>, TableMask)> {
     if tables.joined_tables().is_empty() {
         emit_explain!(program, false, EqpDetail::ConstantRow);
     }
@@ -1370,7 +1370,9 @@ fn from_clause_visit_order(
     // OpenDup a CTE whose backing table has not been created yet.
     pre_materialize_multi_ref_ctes_in_tables(program, tables, t_ctx, QueryLevel::Current)?;
 
-    let mut visit_order: Vec<usize> = join_order
+    // Most queries read one or two tables, which the list keeps inline. It
+    // takes 24 bytes, as a Vec does.
+    let mut visit_order: smallvec::SmallVec<[usize; 2]> = join_order
         .iter()
         .map(|member| member.original_idx)
         .collect();
