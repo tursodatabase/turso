@@ -1001,42 +1001,6 @@ pub(crate) fn type_from_name(type_name: &str) -> (Type, bool) {
     (Type::Numeric, false)
 }
 
-/// Older Turso versions kept the quotes of `"INTEGER"`, `'INTEGER'` and
-/// `` `INTEGER` `` when deciding whether an INTEGER PRIMARY KEY column is a
-/// rowid alias, and only removed the brackets of `[INTEGER]`. Existing
-/// databases depend on that, because a column that is not a rowid alias is
-/// stored in the record and has an automatic index.
-///
-/// This is the rule for the SQL of a stored table. A table in a new
-/// definition also accepts the quoted spellings: see
-/// [`is_rowid_alias_type_in_new_definition`].
-///
-/// An array type such as `INTEGER[]` is never a rowid alias, even though its
-/// element type name is `INTEGER`.
-pub(crate) fn is_rowid_alias_type(written_type: &ast::Type) -> bool {
-    !written_type.is_array()
-        && (written_type.name.eq_ignore_ascii_case("INTEGER")
-            || written_type.name.eq_ignore_ascii_case("[INTEGER]"))
-}
-
-/// Whether `type_name` is `"INTEGER"`, `'INTEGER'` or `` `INTEGER` ``.
-/// SQLite removes the quotes of a type name, so these make a rowid alias, but
-/// a table that an older Turso version wrote has an automatic index for them.
-pub(crate) fn is_quoted_integer_type_name(type_name: &str) -> bool {
-    ["\"INTEGER\"", "'INTEGER'", "`INTEGER`"]
-        .iter()
-        .any(|quoted| type_name.eq_ignore_ascii_case(quoted))
-}
-
-/// Whether `written_type` makes a PRIMARY KEY column of a new table or column
-/// definition a rowid alias, as SQLite decides it.
-pub(crate) fn is_rowid_alias_type_in_new_definition(written_type: &ast::Type) -> bool {
-    is_rowid_alias_type(written_type)
-        || (!written_type.is_array()
-            && written_type.size.is_none()
-            && is_quoted_integer_type_name(&written_type.name))
-}
-
 #[derive(Debug, Default, PartialEq)]
 pub struct OpenOptions<'a> {
     /// The authority component of the URI. may be 'localhost' or empty

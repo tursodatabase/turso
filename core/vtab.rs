@@ -224,6 +224,7 @@ impl VirtualTable {
             columns.push(Column::from_definition(
                 definition,
                 FromDefinitionFlags::empty(),
+                false,
             )?);
         }
         // Like SQLite, HIDDEN marks the column and is not part of its declared type.

@@ -34,6 +34,14 @@ pub trait DialectTyping {
     // Remove it when columns do too.
     fn declared_type(&self, name: &str) -> Option<ast::DialectType>;
 
+    /// Whether a column of the written type `ty` can be the rowid alias, the
+    /// only primary key of a table with a rowid.
+    fn can_be_rowid_alias(
+        &self,
+        ty: &ast::Type,
+        source: crate::schema::TableDefinitionSource,
+    ) -> bool;
+
     /// The common type of values of types `inputs`, as of a column of a UNION
     /// or a VALUES list, or None to leave the column to the engine's rules.
     /// The engine calls it only with types that this dialect assigned.

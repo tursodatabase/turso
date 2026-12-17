@@ -1073,12 +1073,12 @@ mod tests {
              FROM pg_description WHERE objoid = ?1 AND classoid = ?2"
         );
         // A catalog whose key is its oid has the oid as its PRIMARY KEY and
-        // no index on it. The types of a database make the key the rowid,
-        // so this table, which has no database, has no rowid column.
+        // no index on it. An int4 PRIMARY KEY is the rowid, which the types
+        // of PostgreSQL decide, so pg_collation has the rowid as its oid.
         // pg_collation is not on the list, but its stored table would have
         // this SQL.
         let collation = Catalog::of::<PgCollation>();
-        assert!(collation.table.get_rowid_alias_column().is_none());
+        assert!(collation.table.get_rowid_alias_column().is_some());
         assert!(
             collation.create_sql[0].starts_with("CREATE TABLE pg_collation (oid int4 PRIMARY KEY,")
         );

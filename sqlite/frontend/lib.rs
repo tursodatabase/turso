@@ -556,6 +556,21 @@ impl DialectTyping for SqliteDialect {
         None
     }
 
+    /// New definitions accept quoted INTEGER. Stored definitions must also
+    /// account for older Turso files with a separate primary key index.
+    fn can_be_rowid_alias(
+        &self,
+        ty: &ast::Type,
+        source: turso_core::schema::TableDefinitionSource,
+    ) -> bool {
+        !ty.is_array()
+            && (ty.name.eq_ignore_ascii_case("INTEGER")
+                || ty.name.eq_ignore_ascii_case("[INTEGER]")
+                || (matches!(source, turso_core::schema::TableDefinitionSource::New)
+                    && ty.size.is_none()
+                    && turso_core::schema::is_quoted_integer_type_name(&ty.name)))
+    }
+
     fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
         unreachable!("SqliteDialect assigns no dialect types")
     }
