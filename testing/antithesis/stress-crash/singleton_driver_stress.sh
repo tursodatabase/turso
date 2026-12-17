@@ -3,7 +3,8 @@
 # Kill the stress workload with SIGKILL at a random moment, then check that
 # Turso can open the database, recover it, and pass integrity checks.
 
-db_file=$(mktemp /tmp/stress-crash.XXXXXX.db)
+# --tmpdir creates the file in $TMPDIR, which is on the faulted volume in Antithesis.
+db_file=$(mktemp --tmpdir stress-crash.XXXXXX.db)
 tx_mode=$(python3 -c 'from antithesis.random import random_choice; print(random_choice(["sqlite", "concurrent"]))')
 kill_after=$(python3 -c 'from antithesis.random import get_random; print(get_random() % 60 + 1)')
 
