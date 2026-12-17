@@ -7891,16 +7891,15 @@ expect {
 }
 
 @cross-check-integrity
-test fk-delete-parent-with-large-integer-key-and-real-child-in-index-with-more-columns {
+test fk-delete-parent-with-child-index-on-expression-named-like-key {
     PRAGMA foreign_keys=ON;
-    CREATE TABLE p(id INTEGER PRIMARY KEY);
-    CREATE TABLE c(pid REAL REFERENCES p(id), seq INT);
-    CREATE INDEX ci ON c(pid, seq);
-    INSERT INTO p VALUES (9007199254740992), (9007199254740993);
-    INSERT INTO c VALUES (9007199254740992, 1);
-    DELETE FROM p WHERE id = 9007199254740993;
-    SELECT id FROM p;
+    CREATE TABLE p(x PRIMARY KEY);
+    CREATE TABLE c(b, "b + 1" REFERENCES p);
+    CREATE INDEX ci ON c(b + 1);
+    INSERT INTO p VALUES (2);
+    INSERT INTO c VALUES (0, 2);
+    DELETE FROM p;
 }
-expect {
-    9007199254740992
+expect error {
+    FOREIGN KEY constraint failed
 }
