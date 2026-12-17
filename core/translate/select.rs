@@ -64,6 +64,10 @@ pub fn translate_select(
     compile_query(query, resolver, program, connection)
 }
 
+/// Finds the column of the target table that the value at a position of a
+/// row of an INSERT is written to. None for a value with no column.
+pub(super) type InsertTargetColumn<'a, 'c> = &'a dyn Fn(usize) -> Option<&'c Column>;
+
 /// A SELECT whose names are bound and whose execution plan is pending.
 pub(super) struct BoundQuery {
     pub(super) plan: Plan,
@@ -178,6 +182,59 @@ fn cast_values_rows_to_columns(
                 **value = converted;
             }
         }
+    }
+    Ok(())
+}
+
+/// Converts each value that `plan`, the source of an INSERT, gives to the
+/// column that stores it, which `target_column` finds by the position of
+/// the value, in a dialect that types (transformInsertRow in PostgreSQL).
+pub(super) fn assign_insert_source(
+    plan: &mut Plan,
+    target_column: InsertTargetColumn<'_, '_>,
+    typing: &crate::translate::typing::StatementTyping,
+) -> Result<()> {
+    let Plan::Select(select) = plan else {
+        // FIXME(pg-typer-hooks): PostgreSQL converts the columns of the
+        // source above the source query, which it reads as a subquery in
+        // FROM. The engine reads the rows of the source as they are, so a
+        // conversion of each arm of a set operation, after the operation,
+        // needs that subquery here.
+        return Err(crate::dialect::typer::not_wired(
+            "an INSERT whose source is a set operation",
+        ));
+    };
+    let SelectPlan {
+        values,
+        result_columns,
+        table_references,
+        bound_clauses,
+        ..
+    } = &mut **select;
+    let assign = |value: &mut ast::Expr, position: usize| {
+        typing.assign_insert_value(value, target_column(position), Some(&*table_references))
+    };
+    if !values.is_empty() {
+        for row in values.iter_mut() {
+            for (position, value) in row.iter_mut().enumerate() {
+                assign(value, position)?;
+            }
+        }
+        return Ok(());
+    }
+    if bound_clauses
+        .as_ref()
+        .is_some_and(|clauses| clauses.is_distinct())
+    {
+        // FIXME(pg-typer-hooks): as for a set operation. A conversion of a
+        // result column here would run before DISTINCT compares the rows.
+        return Err(crate::dialect::typer::not_wired(
+            "an INSERT whose source is a SELECT DISTINCT",
+        ));
+    }
+    for (position, column) in result_columns.iter_mut().enumerate() {
+        assign(&mut column.expr, position)?;
+        column.value_type = Some(typing.value_type(&column.expr, Some(&*table_references)));
     }
     Ok(())
 }
@@ -1175,6 +1232,16 @@ pub(super) struct BoundSelectClauses {
     aggregates_before_order_by: usize,
     columns_never_evaluated: bool,
     exists_query: ExistsQuery,
+}
+
+impl BoundSelectClauses {
+    /// Whether the SELECT has DISTINCT or DISTINCT ON.
+    fn is_distinct(&self) -> bool {
+        matches!(
+            self.distinctness,
+            Some(ast::SelectDistinctness::Distinct | ast::SelectDistinctness::DistinctOn(_))
+        )
+    }
 }
 
 /// Plans the GROUP BY, ORDER BY, DISTINCT ON and windows of `plan`, whose

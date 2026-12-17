@@ -687,6 +687,7 @@ fn bind_update_clauses(
     let set_scope = BindScope {
         allows_aggregates: set_computes_aggregates,
         computes_aggregates: set_computes_aggregates,
+        completion: crate::translate::expr::Completion::ByCaller,
         ..where_scope.in_clause(set_origin)
     };
     for set in &mut body.sets {
@@ -700,6 +701,7 @@ fn bind_update_clauses(
                 connection,
             )
         })?;
+        resolver.typing.assign_set_values(set, &read_scope_tables)?;
     }
 
     let set_aggregates = query.aggregates.take();
@@ -888,6 +890,47 @@ fn build_update_from_select(
     // aggregate of this query runs after the aggregates are computed.
     assign_select_subquery_eval_phases(&mut write_set_plan.select)?;
     Ok(write_set_plan)
+}
+
+/// Converts the values of `set`, which are bound to `tables`, to the columns
+/// of the first table of `tables` that store them, in a dialect that types
+/// (transformUpdateTargetList in PostgreSQL). A name that is no column of the
+/// table is an error of the statement, which the code after this reports.
+pub(super) fn assign_set_values(
+    set: &mut ast::Set,
+    tables: &TableReferences,
+    typing: &crate::translate::typing::StatementTyping,
+) -> crate::Result<()> {
+    let table = &tables.joined_tables()[0].table;
+    let column = |name: &ast::Name| {
+        let name = table.ident_rules().key(name.as_str());
+        table.get_column_by_name(&name).map(|(_, column)| column)
+    };
+    let assign = |value: &mut Expr, name: &ast::Name| match (&*value, column(name)) {
+        (Expr::Default, _) | (_, None) => Ok(()),
+        (_, Some(column)) => typing.assign_to_column(
+            value,
+            column,
+            crate::dialect::AssignKind::Update,
+            Some(tables),
+        ),
+    };
+    match (set.col_names.as_slice(), set.expr.as_mut()) {
+        ([name], value) => assign(value, name),
+        (names, Expr::Parenthesized(values)) if values.len() == names.len() => {
+            for (value, name) in values.iter_mut().zip(names) {
+                assign(value, name)?;
+            }
+            Ok(())
+        }
+        // FIXME(pg-typer-hooks): PostgreSQL converts each column of the row
+        // that a subquery gives to its target column
+        // (transformMultiAssignRef). The engine has no node for one column
+        // of that row at this point.
+        _ => Err(crate::dialect::typer::not_wired(
+            "a SET of several columns to one row value",
+        )),
+    }
 }
 
 /// Binds a SET value with `bind`, or each value of a `SET (a, b) = (x, y)`.

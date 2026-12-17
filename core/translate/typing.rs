@@ -118,6 +118,32 @@ impl Typing {
         }
     }
 
+    /// [StatementTyping::assign_insert_value]. `column` finds the column
+    /// that stores the value.
+    pub(super) fn assign_insert_value<'c>(
+        &self,
+        value: &mut Expr,
+        column: impl FnOnce() -> Option<&'c Column>,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => typing.assign_insert_value(value, column(), tables),
+            None => Ok(()),
+        }
+    }
+
+    /// [crate::translate::update::assign_set_values].
+    pub(super) fn assign_set_values(
+        &self,
+        set: &mut ast::Set,
+        tables: &TableReferences,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => crate::translate::update::assign_set_values(set, tables, typing),
+            None => Ok(()),
+        }
+    }
+
     /// [StatementTyping::finish_result_list].
     pub(super) fn finish_result_list(
         &self,
@@ -346,6 +372,21 @@ impl Typing {
         }
     }
 
+    /// [crate::translate::select::assign_insert_source]. `target_column`
+    /// finds the column that stores the value at a position of a row.
+    pub(super) fn assign_insert_source(
+        &self,
+        plan: &mut Plan,
+        target_column: crate::translate::select::InsertTargetColumn<'_, '_>,
+    ) -> Result<()> {
+        match &self.0 {
+            Some(typing) => {
+                crate::translate::select::assign_insert_source(plan, target_column, typing)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// [crate::translate::collate::unify_values_columns].
     #[allow(clippy::vec_box)]
     pub(super) fn unify_values_columns(
@@ -563,6 +604,22 @@ impl StatementTyping {
         )?;
         assert_typed(body);
         Ok(())
+    }
+
+    /// Converts `value`, a value that an INSERT gives, to `column`, the
+    /// column that stores it (transformInsertRow in PostgreSQL). The
+    /// statement reports a value with no column, so such a value is only
+    /// completed as a stored value.
+    pub(super) fn assign_insert_value(
+        &self,
+        value: &mut Expr,
+        column: Option<&Column>,
+        tables: Option<&TableReferences>,
+    ) -> Result<()> {
+        match column {
+            Some(column) => self.assign_to_column(value, column, AssignKind::Insert, tables),
+            None => self.finish(value, ExprPlace::Stored, tables),
+        }
     }
 
     /// [StatementTyping::assign] for `expr`, a value that `column` stores.

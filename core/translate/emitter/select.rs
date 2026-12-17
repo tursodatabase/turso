@@ -12,6 +12,7 @@ use crate::{
             OperationMode, ResultSetColumn, TableMask, TranslateCtx,
         },
         expr::expr_references_subquery_id,
+        expr_context::ExprContext,
         group_by::{group_by_agg_phase, group_by_emit_row_phase, EmitGroupBy, GroupByRowSource},
         main_loop::{init_distinct, CloseLoop, InitLoop, LoopBodyEmitter, OpenLoop},
         optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
@@ -536,11 +537,16 @@ pub(crate) fn emit_materialized_build_inputs(
                 || build_table.selected_index_stores_used_columns()
             {
                 let payload_columns = collect_materialized_payload_columns(plan, &included_tables)?;
+                // The table stores the keys that the hash table keeps.
+                let context = ExprContext::new(Some(&plan.table_references), resolver);
                 let key_exprs: Vec<Expr> = hash_join_op
                     .join_keys
                     .iter()
-                    .map(|key| key.get_build_expr(&plan.where_clause).clone())
-                    .collect();
+                    .map(|key| {
+                        let key_use = key.hash_use(&plan.where_clause, &context)?;
+                        Ok(key_use.build_key.into_owned())
+                    })
+                    .collect::<Result<_>>()?;
                 let mode = MaterializedBuildInputMode::KeyPayload {
                     num_keys: key_exprs.len(),
                     payload_columns: payload_columns.clone(),

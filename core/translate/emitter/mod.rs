@@ -2141,14 +2141,7 @@ pub(crate) fn emit_offset_counter(
         target_pc: None,
     });
 
-    let combined_reg = program.alloc_register();
-    program.add_comment(program.offset(), "OFFSET + LIMIT");
-    program.emit_insn(Insn::OffsetLimit {
-        limit_reg: reg_limit,
-        offset_reg: reg_offset,
-        combined_reg,
-    });
-    Ok(combined_reg)
+    Ok(emit_limit_offset_sum(program, reg_limit, reg_offset))
 }
 
 /// Emits the sum of the LIMIT and OFFSET counters, and returns its register.

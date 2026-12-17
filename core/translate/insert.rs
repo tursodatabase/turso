@@ -477,6 +477,15 @@ pub(super) fn bind_insert_statement(
     };
     let targets = bind_insert_columns(&table, columns, num_values)?;
     let value_sources = if let InsertSource::Query(query) = &mut source {
+        // The typer of a statement converts each value to its column,
+        // whatever the table is.
+        resolver
+            .typing
+            .assign_insert_source(&mut query.plan, &|position| {
+                targets
+                    .get(position)
+                    .and_then(|target| target.column(&table))
+            })?;
         let targets = if table.is_strict() && !connection.writes_stored_values() {
             targets.iter().map(|target| target.column(&table)).collect()
         } else {
@@ -2693,8 +2702,41 @@ fn bind_insert_values(
                             // No tables are in scope, so a double-quoted name is a
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
-                            for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                bind_and_rewrite_expr(expr, Some(&mut no_tables), scope, resolver)?;
+                            let value_scope = BindScope {
+                                completion: crate::translate::expr::Completion::ByCaller,
+                                ..*scope
+                            };
+                            // FIXME(pg-insert-row): PostgreSQL types the
+                            // whole row (transformExpressionList) before it
+                            // converts each value to its column
+                            // (transformInsertRow). So both nodes of $1 in
+                            // `VALUES ($1, $1)` into an integer and a text
+                            // column are unknown when they are converted,
+                            // and the second conversion gives 42P08
+                            // "inconsistent types deduced for parameter $1".
+                            // Here each value is bound and converted before
+                            // the next one is bound, so the second $1 is
+                            // already an integer, which converts to text. Two
+                            // passes over the row, first binding and then
+                            // converting, replace this loop for a dialect
+                            // that types.
+                            for row in values_expr.iter_mut() {
+                                for (position, expr) in row.iter_mut().enumerate() {
+                                    bind_and_rewrite_expr(
+                                        expr,
+                                        Some(&mut no_tables),
+                                        &value_scope,
+                                        resolver,
+                                    )?;
+                                    // PostgreSQL converts each value of the
+                                    // row to its target column
+                                    // (transformInsertRow).
+                                    resolver.typing.assign_insert_value(
+                                        expr,
+                                        || insert_target_column(table, columns, position),
+                                        Some(&no_tables),
+                                    )?;
+                                }
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -3060,7 +3102,9 @@ impl InsertColumns {
             }
         }
         for (input, column) in record.iter_mut().zip(table.columns()) {
-            if input.value_index.is_none() && column.bound_default().is_none() {
+            // A generated column and a hidden column take no default.
+            let takes_default = !column.is_generated() && !column.hidden();
+            if input.value_index.is_none() && takes_default && column.bound_default().is_none() {
                 if let Some(default) = bound_column_default(column, table.is_strict(), resolver)? {
                     input.type_default = Some(Box::new(default.into_owned()));
                 }
