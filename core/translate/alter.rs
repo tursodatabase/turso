@@ -2,8 +2,8 @@ use crate::alloc::{TursoFromIterator, TursoIteratorExt, TursoTryWithCapacityExt,
 use crate::ast::{self, TableInternalId};
 use crate::dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, CatalogCmd, CmdContext,
-    Dialect, DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable,
-    RewrittenTrigger, RewrittenView, TempTriggerOfRenamedTable,
+    DropColumn, DropColumnInTableForeignKey, NewOwner, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, TempTriggerOfRenamedTable,
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
@@ -11,7 +11,7 @@ use crate::schema::RelationKind;
 use crate::sync::Arc;
 use crate::translate::row_security;
 use crate::types::StrictType;
-use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
+use crate::{turso_assert, turso_assert_eq, turso_assert_ne};
 
 use super::{
     index::emit_refill_index,
@@ -33,14 +33,14 @@ use crate::{
         collate::key_collation,
         emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
         expr::{
-            bind_self_reference, emit_stored_column, expr_type::column_type,
+            bind_generated_column, bind_self_reference, emit_stored_column, expr_type::column_type,
             translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
             SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         fkeys::{emit_fk_restrict_halt, fk_constraint_info},
         foreign_key_check::emit_check_of_child,
-        index::{check_index_key_column, expression_type_ordering},
+        index::{check_index_key_column, check_typed_index_key, expression_type_ordering},
         plan::{ColumnMask, ColumnUsedMask, JoinedTable, Operation, TableReferences},
         trigger::create_trigger_to_sql,
     },
@@ -1029,19 +1029,10 @@ pub fn translate_alter_table(
                 .col_type
                 .as_ref()
                 .is_some_and(|ty| rowid_alias_dialect.typing().can_be_rowid_alias(ty));
-            if resolver
-                .catalog
-                .dialect
-                .typer(Some(resolver.catalog.schema()))
-                .is_some()
-            {
-                unreachable!("the typed path of the translator is not wired yet");
-            }
-            let usage_role = crate::UsageRole::none();
             let typing = crate::schema::ColumnTyping {
-                typer: None,
-                search_order: &[],
-                usage_role: &usage_role,
+                typer: resolver.catalog.typer_if_any(),
+                search_order: resolver.catalog.search_order(),
+                usage_role: resolver.catalog.usage_role(),
             };
             let mut column = Column::from_definition(
                 &col_def,
@@ -1093,22 +1084,27 @@ pub fn translate_alter_table(
             // TODO: All quoted ids will be quoted with `[]`, we should store some info from the parsed AST
             btree.columns_mut().push(column.clone());
             let self_table = Table::BTree(Arc::new(btree.clone()));
+            let new_column = btree.columns().len() - 1;
             for constraint in &constraints {
-                let (expr, kind) = match &constraint.constraint {
-                    ast::ColumnConstraint::Check { expr, .. } => (expr, SelfReference::Check),
-                    ast::ColumnConstraint::Generated { expr, .. } => {
-                        (expr, SelfReference::GeneratedColumn)
-                    }
-                    _ => continue,
-                };
-                bind_self_reference(
-                    &mut expr.as_ref().clone(),
-                    &self_table,
-                    TableInternalId::SELF_TABLE,
-                    namespace,
-                    kind,
-                    resolver,
-                )?;
+                match &constraint.constraint {
+                    ast::ColumnConstraint::Check { expr, .. } => bind_self_reference(
+                        &mut expr.as_ref().clone(),
+                        &self_table,
+                        TableInternalId::SELF_TABLE,
+                        namespace,
+                        SelfReference::Check,
+                        resolver,
+                    )?,
+                    ast::ColumnConstraint::Generated { expr, .. } => bind_generated_column(
+                        &mut expr.as_ref().clone(),
+                        &self_table,
+                        new_column,
+                        TableInternalId::SELF_TABLE,
+                        namespace,
+                        resolver,
+                    )?,
+                    _ => {}
+                }
             }
 
             btree.replace_column_foreign_keys(
@@ -1181,11 +1177,45 @@ pub fn translate_alter_table(
                     .default
                     .as_ref()
                     .is_some_and(|default| !add_column_leaves_default_unstored(default));
-                computes_default_for_existing_rows = (has_non_constant_default
-                    || dialect_converts_default(&column, resolver)?)
-                    && connection
-                        .dialect()
-                        .add_column_computes_default_for_existing_rows();
+                let rewrites_rows = connection
+                    .dialect()
+                    .add_column_computes_default_for_existing_rows();
+                computes_default_for_existing_rows = if column.value_type().is_some() {
+                    // FIXME(pg-attmissingval): a row that is older than the
+                    // column has no value for it. The engine gives such a row the
+                    // literal of the DEFAULT clause, by its own rules. A dialect
+                    // that types has no typed value for the row to read there:
+                    // PostgreSQL keeps one in pg_attribute.attmissingval. Until a
+                    // column holds such a value, each row gets the typed default,
+                    // which reads the same and costs a rewrite of the table.
+                    let typed_default = column.default.is_some();
+                    if typed_default && !rewrites_rows {
+                        return Err(LimboError::NotSupported(
+                            "ADD COLUMN with a DEFAULT, in a dialect that types and does not \
+                             compute the default for the rows that exist"
+                                .to_string(),
+                        ));
+                    }
+                    // PostgreSQL gives the rows that exist a NULL converted to
+                    // the domain of a column with no DEFAULT, so that the
+                    // constraints of the domain run on it (ATExecAddColumn).
+                    let domain_without_default = column.default.is_none()
+                        && matches!(
+                            resolver.typing.null_of_column(&column, resolver)?,
+                            Some(ast::Expr::Typed(typed))
+                                if matches!(*typed, ast::Typed::CoerceToDomain { .. })
+                        );
+                    // A NOT NULL column with no default is checked on the NULL
+                    // that each row gets, as PostgreSQL does (ATRewriteTable).
+                    rewrites_rows
+                        && (has_non_constant_default
+                            || typed_default
+                            || domain_without_default
+                            || column.notnull())
+                } else {
+                    (has_non_constant_default || dialect_converts_default(&column, resolver)?)
+                        && rewrites_rows
+                };
                 // A default computed for each row is checked for NULL row by row
                 // in emit_column_constraints_validation.
                 let needs_notnull_check = column.notnull()
@@ -1539,19 +1569,10 @@ pub fn translate_alter_table(
                             btree.is_strict,
                             &resolver.catalog,
                         )?;
-                        if resolver
-                            .catalog
-                            .dialect
-                            .typer(Some(resolver.catalog.schema()))
-                            .is_some()
-                        {
-                            unreachable!("the typed path of the translator is not wired yet");
-                        }
-                        let usage_role = crate::UsageRole::none();
                         let typing = crate::schema::ColumnTyping {
-                            typer: None,
-                            search_order: &[],
-                            usage_role: &usage_role,
+                            typer: resolver.catalog.typer_if_any(),
+                            search_order: resolver.catalog.search_order(),
+                            usage_role: resolver.catalog.usage_role(),
                         };
                         let replacement_column = btree.column_for_alter(
                             column_index,
@@ -1705,9 +1726,8 @@ pub fn translate_alter_table(
                     altered_table,
                     &table_indexes,
                     column_index,
-                    resolver.schema(),
-                    resolver.catalog.symbol_table,
-                    resolver.catalog.dialect.as_ref(),
+                    namespace,
+                    resolver,
                 )?;
             }
 
@@ -2671,12 +2691,20 @@ fn reject_change_of_indexed_column_order(
     rewritten_table: &BTreeTable,
     indexes: &[Arc<Index>],
     column_index: usize,
-    schema: &Schema,
-    syms: &SymbolTable,
-    dialect: &dyn Dialect,
+    namespace: NamespaceRef,
+    resolver: &Resolver,
 ) -> Result<()> {
+    let schema = resolver.schema();
+    let syms = resolver.catalog.symbol_table;
+    let dialect = resolver.catalog.dialect.as_ref();
     let column_name = original_table.columns()[column_index].name.as_str();
     let new_column = &rewritten_table.columns()[column_index];
+    // A key expression over a column with a type of a dialect is bound to
+    // the new table, so that the typer gives it its new type.
+    let typed_table = new_column
+        .value_type()
+        .is_some()
+        .then(|| Table::BTree(Arc::new(rewritten_table.clone())));
     for index in indexes {
         for (pos, index_column) in index.columns.iter().enumerate() {
             let order_changes = if index_column.pos_in_table == column_index {
@@ -2691,8 +2719,30 @@ fn reject_change_of_indexed_column_order(
                         )));
                     }
                     Some(_) => false,
-                    None => index_column.collation != new_column.collation(),
+                    None => {
+                        index_column.collation
+                            != new_column.key_collation(
+                                dialect.typer(Some(schema)),
+                                crate::dialect::KeyNeed::Order,
+                            )?
+                    }
                 }
+            } else if let (Some(key), Some(table)) = (index_column.expression(), &typed_table) {
+                // The typer gives the key the type that it has over the new
+                // column. Only a type that the engine orders as the dialect
+                // does can be a key, so the order of an accepted key is the
+                // engine's order before and after.
+                let mut key = key.clone();
+                bind_self_reference(
+                    &mut key,
+                    table,
+                    TableInternalId::SELF_TABLE,
+                    namespace,
+                    SelfReference::IndexExpression,
+                    resolver,
+                )?;
+                check_typed_index_key(index_column, Some(&key), rewritten_table, resolver)?;
+                false
             } else if index_column.pos_in_table == EXPR_INDEX_SENTINEL {
                 // An index expression sorts in the order of its type, which
                 // the column's new type can change, as for `x * 2`. The bound

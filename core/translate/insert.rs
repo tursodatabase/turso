@@ -2619,6 +2619,9 @@ fn bound_column_default<'a>(
     if let Some(default) = column.bound_default() {
         return Ok(Some(Cow::Borrowed(default)));
     }
+    if let Some(null) = resolver.typing.null_of_column(column, resolver)? {
+        return Ok(Some(Cow::Owned(null)));
+    }
     let Some(resolved) = resolver.schema().resolve_type(&column.ty_str, is_strict)? else {
         return Ok(None);
     };
@@ -2626,7 +2629,12 @@ fn bound_column_default<'a>(
         return Ok(None);
     };
     let mut default = default.clone();
-    crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+    crate::translate::expr::bind_column_default(
+        &mut default,
+        crate::translate::expr::DefaultBind::Use,
+        column,
+        resolver,
+    )?;
     Ok(Some(Cow::Owned(default)))
 }
 

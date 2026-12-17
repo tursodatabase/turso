@@ -4416,13 +4416,43 @@ impl Schema {
                 )?;
                 Ok(expr)
             };
-            let bind_default = |expr: &Expr, name: &str| -> Result<Expr> {
+            let bind_generated = |expr: &Expr,
+                                  table: &Table,
+                                  column: usize,
+                                  id: NamespaceId,
+                                  name: &str|
+             -> Result<Expr> {
                 let mut expr = expr.clone();
-                crate::translate::expr::bind_column_default(&mut expr, true, &resolver).map_err(
-                    |err| {
-                        LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
-                    },
-                )?;
+                let namespace = crate::namespace::NamespaceRef {
+                    database_id: crate::MAIN_DB_ID,
+                    id,
+                };
+                crate::translate::expr::bind_stored_generated_column(
+                    &mut expr, table, column, namespace, &resolver,
+                )
+                .map_err(|err| {
+                    LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
+                })?;
+                Ok(expr)
+            };
+            // FIXME(pg-fmgr-sql): this binds a DEFAULT, with the bodies of
+            // the SQL functions that it calls, once and with no role.
+            // PostgreSQL parses the body of an SQL function as the caller at
+            // each call, so a body that names a schema without USAGE of the
+            // role of the INSERT fails with 42501 there and runs here. A
+            // DEFAULT that keeps the call, with the body bound for each
+            // statement, replaces this.
+            let bind_default = |expr: &Expr, column: &Column, name: &str| -> Result<Expr> {
+                let mut expr = expr.clone();
+                crate::translate::expr::bind_column_default(
+                    &mut expr,
+                    crate::translate::expr::DefaultBind::Stored,
+                    column,
+                    &resolver,
+                )
+                .map_err(|err| {
+                    LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
+                })?;
                 Ok(expr)
             };
             let binds_defaults = resolver.catalog.dialect.binds_names_at_create();
@@ -4457,9 +4487,11 @@ impl Schema {
                             .iter()
                             .enumerate()
                             .filter(|(_, column)| column.default_bound.is_none())
-                            .filter_map(|(pos, column)| Some((pos, column.default.as_deref()?)))
-                            .map(|(pos, expr)| {
-                                bind_default(expr, btree.name.as_str()).map(|e| (pos, e))
+                            .filter_map(|(pos, column)| {
+                                Some((pos, column, column.default.as_deref()?))
+                            })
+                            .map(|(pos, column, expr)| {
+                                bind_default(expr, column, btree.name.as_str()).map(|e| (pos, e))
                             })
                             .try_collect::<Result<Vec<_>>>()??;
                         if !defaults.is_empty() {
@@ -4482,8 +4514,8 @@ impl Schema {
                             _ => None,
                         })
                         .map(|(pos, expr)| {
-                            let kind = SelfReference::GeneratedColumn;
-                            bind(expr, table, id, kind, btree.name.as_str()).map(|e| (pos, e))
+                            bind_generated(expr, table, pos, id, btree.name.as_str())
+                                .map(|e| (pos, e))
                         })
                         .try_collect::<Result<Vec<_>>>()??;
                     if !generated.is_empty() {
@@ -4522,6 +4554,17 @@ impl Schema {
                                     .transpose()
                             })
                             .try_collect::<Result<Vec<_>>>()??;
+                        let btree = table
+                            .btree()
+                            .expect("an index with key expressions is on a B-tree table");
+                        for (column, key) in index.columns.iter().zip(&keys) {
+                            crate::translate::index::check_typed_index_key(
+                                column,
+                                key.as_ref(),
+                                &btree,
+                                &resolver,
+                            )?;
+                        }
                         bound_indexes.push((
                             id,
                             table_name.clone(),
@@ -9523,9 +9566,19 @@ impl Column {
     ) -> Result<()> {
         if let Some(default) = self.default.as_deref() {
             let mut checked = default.clone();
-            crate::translate::expr::bind_column_default(&mut checked, false, resolver)?;
+            crate::translate::expr::bind_column_default(
+                &mut checked,
+                crate::translate::expr::DefaultBind::Definition,
+                self,
+                resolver,
+            )?;
             let mut default = default.clone();
-            crate::translate::expr::bind_column_default(&mut default, true, resolver)?;
+            crate::translate::expr::bind_column_default(
+                &mut default,
+                crate::translate::expr::DefaultBind::Stored,
+                self,
+                resolver,
+            )?;
             self.default_bound = Some(Box::new(default));
         }
         Ok(())

@@ -1226,7 +1226,7 @@ pub(crate) fn check_inlined_depth(expr: &ast::Expr) -> Result<()> {
 
 /// Whether `expr` is more than `levels` levels deep. It calls itself for
 /// at most `levels` levels.
-fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
+pub(super) fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
     use crate::translate::expr::{walk_expr, WalkControl};
 
     if levels == 0 {
@@ -1317,7 +1317,7 @@ fn resolve_function(
 
 /// Adds `count` to `added`, the expressions that inlining has added for a
 /// call of function `called`, and fails when they are too many.
-fn count_added_expressions(added: &mut usize, count: usize, called: &str) -> Result<()> {
+pub(super) fn count_added_expressions(added: &mut usize, count: usize, called: &str) -> Result<()> {
     *added = added.saturating_add(count);
     if *added > MAX_INLINED_EXPRESSIONS {
         return Err(LimboError::NotSupported(format!(

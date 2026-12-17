@@ -154,6 +154,31 @@ impl Typing {
         );
     }
 
+    /// The value that the typer of the statement gives `column`, a column
+    /// with no DEFAULT, when the statement gives no value. PostgreSQL gives
+    /// such a column a NULL converted to the type of the column
+    /// (coerce_null_to_domain in rewriteTargetListIU), so that a domain
+    /// checks its constraints on the NULL. None with no typer.
+    pub(super) fn null_of_column(
+        &self,
+        column: &Column,
+        resolver: &crate::translate::emitter::Resolver,
+    ) -> Result<Option<Expr>> {
+        match &self.0 {
+            Some(_) => {
+                let mut null = Expr::Literal(ast::Literal::Null);
+                crate::translate::expr::bind_column_default(
+                    &mut null,
+                    crate::translate::expr::DefaultBind::Use,
+                    column,
+                    resolver,
+                )?;
+                Ok(Some(null))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// [crate::translate::collate::unify_values_columns].
     #[allow(clippy::vec_box)]
     pub(super) fn unify_values_columns(

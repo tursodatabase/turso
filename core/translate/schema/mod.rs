@@ -41,7 +41,8 @@ use crate::translate::expr::expr_type::{
     without_wrappers, BuiltinType, ExprType,
 };
 use crate::translate::expr::{
-    bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
+    bind_generated_column, bind_self_reference, takes_input_of_type, walk_expr, SelfReference,
+    WalkControl,
 };
 use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
