@@ -1,6 +1,6 @@
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{BTreeTable, Column, Trigger};
+use crate::schema::{ident::IdentRules, BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::expr::WalkControl;
@@ -22,7 +22,9 @@ use crate::turso_assert;
 use crate::util::{rewrite_select_expressions, single_value_of};
 use crate::vdbe::insn::Insn;
 use crate::vdbe::BranchOffset;
-use crate::{bail_parse_error, Dialect, Result};
+use crate::{bail_parse_error, CaptureDataChangesInfo, Connection, Dialect, Result};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 mod builder;
 use builder::{CompiledTriggerBody, TriggerBodyBuilder};
@@ -111,7 +113,6 @@ impl TriggerRow {
 
 /// Execute trigger commands by compiling them as a subprogram and emitting Program instruction
 /// Returns true if there are triggers that will fire.
-#[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
 fn execute_trigger_commands(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -136,19 +137,38 @@ fn execute_trigger_commands(
         tracing::debug!("Trigger is already compiling: {}", trigger.name);
         return Ok(false);
     }
-    let depth = crate::vdbe::nested_program_depth(program.subprogram_depth())?;
+    // The resolver keeps a copy of the depth of the program, so that a body
+    // compiles without the program.
+    turso_assert!(
+        resolver.fork_shared.trigger_bodies.program_depth() == program.subprogram_depth(),
+        "the resolver keeps the depth of the program that it compiles"
+    );
+    let depth = resolver.fork_shared.trigger_bodies.nested_depth()?;
     connection.compiling_triggers.push(trigger.clone());
     let _trigger_compilation_guard = TriggerCompilationGuard {
         connection: connection.clone(),
     };
 
-    let mut builder = TriggerBodyBuilder::new(
-        resolver, connection, program, trigger, ctx, namespace, depth,
-    )?;
-    compile_trigger_commands(trigger, &mut builder, resolver.catalog.dialect.as_ref())?;
-    let body = builder.build()?;
+    let body = compile_body(resolver, trigger, ctx, namespace, depth)?;
     emit_trigger_program_call(program, resolver, ctx, &body, ignore_jump_target)?;
     Ok(true)
+}
+
+/// Compiles the body of `trigger`, which a statement fires for the rows of
+/// `ctx`, at the nesting level `depth`. `namespace` is the namespace of the
+/// table of `ctx`.
+#[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
+fn compile_body(
+    resolver: &Resolver,
+    trigger: &Arc<Trigger>,
+    ctx: &TriggerContext,
+    namespace: NamespaceRef,
+    depth: usize,
+) -> Result<CompiledTriggerBody> {
+    let settings = resolver.fork_shared.trigger_bodies.settings();
+    let mut builder = TriggerBodyBuilder::new(resolver, &settings, trigger, ctx, namespace, depth)?;
+    compile_trigger_commands(trigger, &mut builder, resolver.catalog.dialect.as_ref())?;
+    builder.build()
 }
 
 /// Writes the commands of `trigger` into `builder`, in their order. A
@@ -375,6 +395,81 @@ fn emit_trigger_program_call(
         param_registers,
         ignore_jump_target,
     )
+}
+
+/// The settings and the nesting level with which the resolver of one
+/// top-level statement compiles trigger bodies. The resolver keeps them in the
+/// state that its forks share (see [crate::translate::emitter::ForkShared]),
+/// because they compile parts of the same statement.
+#[derive(Default)]
+pub(super) struct TriggerBodies(RefCell<TriggerBodiesState>);
+
+#[derive(Default)]
+struct TriggerBodiesState {
+    /// What a body takes from the program of the statement. None for a
+    /// resolver that does not compile a statement, which fires no trigger.
+    settings: Option<Rc<BodySettings>>,
+    /// The nesting level of the program whose statement the resolver
+    /// compiles now: 0 for the program of the top-level statement.
+    program_depth: usize,
+}
+
+/// What a trigger body takes from the program of the statement that fires
+/// it, as a nested program of the statement.
+struct BodySettings {
+    connection: Arc<Connection>,
+    ident_rules: &'static dyn IdentRules,
+    capture_data_changes_info: Option<CaptureDataChangesInfo>,
+    mvcc_enabled: bool,
+}
+
+impl TriggerBodies {
+    /// Gives the bodies that the resolver compiles the settings of
+    /// `program`, the program of the top-level statement, which runs on
+    /// `connection`. Each nested program of the statement has these settings.
+    pub(super) fn compile_for(&self, connection: &Arc<Connection>, program: &ProgramBuilder) {
+        self.0.borrow_mut().settings = Some(Rc::new(BodySettings {
+            connection: connection.clone(),
+            ident_rules: program.ident_rules(),
+            capture_data_changes_info: program.capture_data_changes_info().clone(),
+            mvcc_enabled: program.is_mvcc_enabled(),
+        }));
+    }
+
+    /// Runs `compile`, which compiles a statement of a program at the nesting
+    /// level `depth`, and gives its result. While `compile` runs, a body that
+    /// the statement fires is a program one level deeper. Then the level is
+    /// the level before the call again, also when `compile` fails.
+    ///
+    /// The compilation of nested triggers recurses through this function, so
+    /// it is always inlined, as `compile` is at its call, and adds no frame.
+    #[inline(always)]
+    pub(super) fn with_program_depth<T>(&self, depth: usize, compile: impl FnOnce() -> T) -> T {
+        let callers_depth = std::mem::replace(&mut self.0.borrow_mut().program_depth, depth);
+        let result = compile();
+        self.0.borrow_mut().program_depth = callers_depth;
+        result
+    }
+
+    fn settings(&self) -> Rc<BodySettings> {
+        self.0
+            .borrow()
+            .settings
+            .clone()
+            .expect("a statement that fires a trigger has the settings of its program")
+    }
+
+    /// The nesting level of a body that the program of the statement that the
+    /// resolver compiles fires. Fails past the trigger depth limit.
+    fn nested_depth(&self) -> Result<usize> {
+        crate::vdbe::nested_program_depth(self.program_depth())
+    }
+
+    /// The nesting level of the program whose statement the resolver
+    /// compiles now.
+    fn program_depth(&self) -> usize {
+        self.0.borrow().program_depth
+    }
 }
 
 /// The columns that an UPDATE assigns, by the names that its SET list
