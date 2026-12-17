@@ -45,6 +45,9 @@ mod statement;
 mod text;
 mod text_functions;
 mod time_zone;
+#[cfg(test)]
+#[path = "tests/type_differential/mod.rs"]
+mod type_differential;
 mod typing;
 mod typing_hook;
 mod unnest;

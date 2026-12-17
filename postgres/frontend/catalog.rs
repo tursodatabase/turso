@@ -79,7 +79,13 @@ const CONSTRAINT_OID_START: i64 = 1 << 30;
 
 #[derive(Debug, Default)]
 pub struct PostgresDialect {
-    typing: TypingMode,
+    typing: PostgresTyping<crate::typing_hook::RegisteredNames>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PostgresTyping<C> {
+    pub(crate) mode: TypingMode,
+    pub(crate) catalog: C,
 }
 
 /// What the PostgreSQL frontend does with a part of a statement that its
@@ -97,7 +103,12 @@ pub enum TypingMode {
 
 impl PostgresDialect {
     pub fn with_typing(typing: TypingMode) -> Self {
-        PostgresDialect { typing }
+        PostgresDialect {
+            typing: PostgresTyping {
+                mode: typing,
+                catalog: crate::typing_hook::RegisteredNames,
+            },
+        }
     }
 }
 
@@ -906,17 +917,17 @@ impl Dialect for PostgresDialect {
     }
 
     fn typing(&self) -> &dyn DialectTyping {
-        self
+        &self.typing
     }
 }
 
-impl DialectTyping for PostgresDialect {
+impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
     fn type_expr(
         &self,
         expr: &mut turso_core::ast::Expr,
         context: &dyn turso_core::ast::TypingContext,
     ) -> Result<()> {
-        crate::typing_hook::type_expr(expr, context, self.typing)
+        crate::typing_hook::type_expr(expr, context, self.mode, &self.catalog)
     }
 
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
@@ -937,7 +948,7 @@ impl DialectTyping for PostgresDialect {
     }
 
     fn untyped(&self, part: turso_core::dialect::Untyped) -> Result<()> {
-        match self.typing {
+        match self.mode {
             TypingMode::Fallback => Ok(()),
             TypingMode::Strict => Err(crate::error::not_supported(format_args!(
                 "a part of a statement that the PostgreSQL typer can't type ({part:?})"
@@ -949,7 +960,10 @@ impl DialectTyping for PostgresDialect {
     // because columns don't store an oid and a typmod (pg_attribute.atttypid,
     // atttypmod). Columns that store them replace this.
     fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
-        crate::typing_hook::declared_type(name)
+        Some(ast::DialectType {
+            id: ast::TypeId(self.catalog.type_oid(name)?),
+            modifier: ast::TypeMod::NONE,
+        })
     }
 
     fn can_be_rowid_alias(&self, ty: &turso_core::ast::Type) -> bool {
@@ -963,7 +977,7 @@ impl DialectTyping for PostgresDialect {
         &self,
         inputs: &[turso_core::ast::DialectType],
     ) -> Option<turso_core::ast::DialectType> {
-        turso_pg_typing::common_type(inputs, &turso_pg_typing::Builtins)
+        turso_pg_typing::common_type(inputs, &self.catalog)
     }
 
     fn coerce(
@@ -979,15 +993,7 @@ impl DialectTyping for PostgresDialect {
             turso_core::dialect::CastContext::Assignment => turso_pg_typing::Coercion::Assignment,
             turso_core::dialect::CastContext::Explicit => turso_pg_typing::Coercion::Explicit,
         };
-        turso_pg_typing::coerce(
-            expr.clone(),
-            from,
-            to,
-            context,
-            &turso_pg_typing::Builtins,
-            engine,
-        )
-        .ok()
+        turso_pg_typing::coerce(expr.clone(), from, to, context, &self.catalog, engine).ok()
     }
 }
 

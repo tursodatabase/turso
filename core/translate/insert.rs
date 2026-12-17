@@ -527,8 +527,8 @@ pub(super) struct BoundInsert {
     source: InsertSource,
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
-    table_references: TableReferences,
-    returning: BoundReturning,
+    pub(super) table_references: TableReferences,
+    pub(super) returning: BoundReturning,
     allow_dbpage_write: bool,
     upsert_actions: Vec<(ResolvedUpsertTarget, Box<Upsert>)>,
     do_updates: Vec<Option<BoundDoUpdate>>,
