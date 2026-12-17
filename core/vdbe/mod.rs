@@ -2589,7 +2589,7 @@ pub struct PreparedProgram {
     /// Whether the statement needs to be wrapped in a statement subtransaction
     /// when run as part of an interactive (non-autocommit) transaction.
     /// See `crate::vdbe::builder::ProgramBuilder::is_multi_write` and [crate::vdbe::builder::ProgramBuilder::may_abort] for more details.
-    pub needs_stmt_subtransactions: Arc<AtomicBool>,
+    pub needs_stmt_subtransactions: CopiedAtomicBool,
     /// Whether the statement may write more than one row; see
     /// `crate::vdbe::builder::ProgramBuilder::is_multi_write`.
     pub is_multi_write: bool,
@@ -2626,6 +2626,32 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     pub destroys_btree: bool,
+}
+
+/// An [AtomicBool] that a clone copies. [PreparedProgram] derives `Clone`,
+/// which an `AtomicBool` does not implement. Thus the flag of each program
+/// does not need an `Arc` and its allocation.
+#[derive(Debug)]
+pub struct CopiedAtomicBool(AtomicBool);
+
+impl CopiedAtomicBool {
+    pub(crate) fn new(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+}
+
+impl Clone for CopiedAtomicBool {
+    fn clone(&self) -> Self {
+        Self::new(self.0.load(Ordering::Relaxed))
+    }
+}
+
+impl Deref for CopiedAtomicBool {
+    type Target = AtomicBool;
+
+    fn deref(&self) -> &AtomicBool {
+        &self.0
+    }
 }
 
 #[derive(Clone)]
