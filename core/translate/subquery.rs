@@ -851,60 +851,18 @@ pub(super) fn bind_subqueries_from_values(
     Ok(())
 }
 
-/// Binds the names and the subqueries of `exprs`, which are in `clause` of a
-/// statement that is not a SELECT, and plans the subqueries.
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn bind_and_plan_subqueries<'a>(
-    program: &mut ProgramBuilder,
-    planned: &mut Vec<NonFromClauseSubquery>,
-    table_references: &mut TableReferences,
-    exprs: impl Iterator<Item = &'a mut ast::Expr>,
-    clause: SubqueryOrigin,
-    scope: &BindScope,
-    resolver: &Resolver,
-    connection: &Arc<Connection>,
-) -> Result<()> {
-    let query = QueryBindContext::default();
-    let scope = BindScope {
-        clause,
-        query: Some(&query),
-        ..*scope
-    };
-    let mut exprs: Vec<&mut ast::Expr> = exprs.collect();
-    for expr in exprs.iter_mut() {
-        bind_names_and_subqueries(
-            expr,
-            Some(table_references),
-            &scope,
-            resolver,
-            &mut program.binding(),
-            connection,
-        )?;
-    }
-    plan_bound_subqueries(
-        program,
-        exprs.into_iter(),
-        &mut query.subqueries.take(),
-        planned,
-        table_references,
-        resolver,
-    )?;
-    update_column_used_masks(table_references, planned)
-}
-
-/// Binds and plans the subqueries in RETURNING expressions.
+/// Binds the subqueries in RETURNING expressions.
 /// This is used by INSERT, UPDATE, and DELETE statements with RETURNING clauses.
 /// It refuses a TABLE.* term before it binds the list, so callers never see one.
 #[turso_macros::trace_stack]
-pub fn plan_subqueries_from_returning(
-    program: &mut ProgramBuilder,
-    non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
+pub(super) fn bind_returning(
+    binder: &mut BindContext<'_>,
     table_references: &mut TableReferences,
     returning: &mut [ast::ResultColumn],
     scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
-) -> Result<()> {
+) -> Result<BoundReturning> {
     // SQLite resolves the names of the list first, then expands it
     // (trigger.c, sqlite3ExpandReturning). The expansion refuses TABLE.*,
     // and its message replaces the message of a name error, as each
@@ -916,11 +874,6 @@ pub fn plan_subqueries_from_returning(
     {
         crate::bail_parse_error!("RETURNING may not use \"TABLE.*\" wildcards");
     }
-    let exprs = returning.iter_mut().filter_map(|rc| match rc {
-        ast::ResultColumn::Expr(expr, _) => Some(expr.as_mut()),
-        ast::ResultColumn::Star => None,
-        ast::ResultColumn::TableStar(_) => unreachable!("TABLE.* is refused above"),
-    });
     // SQLite's RETURNING reads the row the statement wrote, from registers,
     // as a pseudo table (NC_UBaseReg). PostgreSQL's RETURNING reads the FROM
     // entry of the target.
@@ -933,19 +886,62 @@ pub fn plan_subqueries_from_returning(
     } else {
         Vec::new()
     };
-    bind_and_plan_subqueries(
-        program,
-        non_from_clause_subqueries,
-        table_references,
-        exprs,
-        SubqueryOrigin::DmlReturning,
-        &BindScope {
-            pseudo_tables: &returned_row,
-            ..*scope
-        },
-        resolver,
-        connection,
-    )
+    let query = QueryBindContext::default();
+    let scope = BindScope {
+        clause: SubqueryOrigin::DmlReturning,
+        query: Some(&query),
+        pseudo_tables: &returned_row,
+        ..*scope
+    };
+    for expr in returning_exprs(returning) {
+        bind_names_and_subqueries(
+            expr,
+            Some(table_references),
+            &scope,
+            resolver,
+            binder,
+            connection,
+        )?;
+    }
+    let subqueries = query.subqueries.into_inner();
+    let columns =
+        super::expr::process_returning_clause(returning, table_references, &subqueries, resolver)?;
+    Ok(BoundReturning {
+        columns,
+        subqueries,
+    })
+}
+
+pub(super) struct BoundReturning {
+    pub(super) columns: Vec<super::plan::ResultSetColumn>,
+    pub(super) subqueries: Vec<NonFromClauseSubquery>,
+}
+
+impl BoundReturning {
+    pub(super) fn plan(
+        &mut self,
+        program: &mut ProgramBuilder,
+        tables: &mut TableReferences,
+        resolver: &Resolver,
+    ) -> Result<()> {
+        let bound = std::mem::take(&mut self.subqueries);
+        plan_clause_subqueries(
+            program,
+            &mut self.subqueries,
+            tables,
+            self.columns.iter_mut().map(|column| &mut column.expr),
+            bound,
+            resolver,
+        )
+    }
+}
+
+fn returning_exprs(returning: &mut [ast::ResultColumn]) -> impl Iterator<Item = &mut ast::Expr> {
+    returning.iter_mut().filter_map(|column| match column {
+        ast::ResultColumn::Expr(expr, _) => Some(expr.as_mut()),
+        ast::ResultColumn::Star => None,
+        ast::ResultColumn::TableStar(_) => unreachable!("bind_returning rejects TABLE.*"),
+    })
 }
 
 /// Binds and plans the subqueries in an expression that has no FROM clause,

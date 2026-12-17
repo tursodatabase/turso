@@ -27,7 +27,6 @@ use turso_macros::turso_assert;
 use super::emitter::emit_program;
 use super::emitter::update::set_value_sources;
 use super::expand::{parse_from, CteScope};
-use super::expr::process_returning_clause;
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
 use super::optimizer::write_set_plan;
@@ -39,8 +38,9 @@ use super::plan::{
 use super::planner::{append_vtab_predicates_to_where_clause, bind_join_conditions, parse_where};
 use super::select::first_aggregate_without_over_clause;
 use super::subquery::{
-    assign_select_subquery_eval_phases, mark_shared_cte_materialization_requirements,
-    plan_clause_subqueries, plan_from_clause_subqueries, plan_subqueries_from_returning,
+    assign_select_subquery_eval_phases, bind_returning,
+    mark_shared_cte_materialization_requirements, plan_clause_subqueries,
+    plan_from_clause_subqueries,
 };
 /*
 * Update is simple. By default we scan the table, and for each row, we check the WHERE
@@ -490,22 +490,17 @@ fn prepare_update_plan(
             vec![returning_target],
             read_scope_tables.outer_query_refs().to_vec(),
         );
-        plan_subqueries_from_returning(
-            program,
-            &mut non_from_clause_subqueries,
+        let mut bound = bind_returning(
+            &mut program.binding(),
             &mut returning_table_references,
             &mut body.returning,
             scope,
             resolver,
             connection,
         )?;
-
-        process_returning_clause(
-            &mut body.returning,
-            &mut returning_table_references,
-            &non_from_clause_subqueries,
-            resolver,
-        )?
+        bound.plan(program, &mut returning_table_references, resolver)?;
+        non_from_clause_subqueries.extend(bound.subqueries);
+        bound.columns
     } else {
         vec![]
     };

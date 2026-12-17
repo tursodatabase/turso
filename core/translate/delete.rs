@@ -7,7 +7,7 @@ use crate::sync::Arc;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
 use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
-use crate::translate::expr::{process_returning_clause, BindScope, QueryBindContext};
+use crate::translate::expr::{BindScope, QueryBindContext};
 use crate::translate::fkeys::{emit_fk_restrict_halt, open_read_table};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
@@ -16,7 +16,7 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::parse_where;
 use crate::translate::stmt_journal::table_has_fks;
-use crate::translate::subquery::{plan_select_arm, plan_subqueries_from_returning};
+use crate::translate::subquery::{bind_returning, plan_select_arm};
 use crate::translate::{roles, row_security};
 use crate::util::normalize_ident;
 use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
@@ -489,9 +489,6 @@ pub fn prepare_delete_plan(
         connection,
     )?;
     let where_subqueries = where_query.subqueries.into_inner();
-    // Plan subqueries in RETURNING expressions before processing
-    // (so SubqueryResult nodes are cloned into result_columns)
-    let mut non_from_clause_subqueries = vec![];
     // As for UPDATE, SQLite resolves RETURNING through the table name, not
     // through the alias of the target, so `RETURNING alias.col` fails.
     // PostgreSQL keeps the alias.
@@ -503,9 +500,8 @@ pub fn prepare_delete_plan(
         target.identifier = target.table.name().to_string();
         target.has_alias = false;
     }
-    plan_subqueries_from_returning(
-        program,
-        &mut non_from_clause_subqueries,
+    let mut bound = bind_returning(
+        &mut program.binding(),
         &mut table_references,
         &mut returning,
         scope,
@@ -516,12 +512,9 @@ pub fn prepare_delete_plan(
     target.identifier = alias;
     target.has_alias = has_alias;
 
-    let result_columns = process_returning_clause(
-        &mut returning,
-        &mut table_references,
-        &non_from_clause_subqueries,
-        resolver,
-    )?;
+    bound.plan(program, &mut table_references, resolver)?;
+    let result_columns = bound.columns;
+    let non_from_clause_subqueries = bound.subqueries;
 
     // Check if there are DELETE triggers. If so, we need to materialize the write set into a RowSet first.
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact

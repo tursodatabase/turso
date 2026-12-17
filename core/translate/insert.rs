@@ -32,10 +32,10 @@ use crate::{
         expand::CteScope,
         expr::{
             bind_and_rewrite_expr, emit_constraint_values_output, emit_returning_results,
-            emit_returning_scan_back, process_returning_clause,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, BindScope,
-            NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            emit_returning_scan_back, restore_returning_row_image_in_cache,
+            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
+            walk_expr, walk_expr_mut, BindScope, NoConstantOptReason, ReturningBufferCtx,
+            WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -49,8 +49,8 @@ use crate::{
         select::{bind_query, compile_query},
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
-            emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery,
-            plan_subqueries_from_returning,
+            bind_returning, emit_non_from_clause_subqueries_for_eval_at,
+            emit_non_from_clause_subquery,
         },
         trigger_exec::{
             columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
@@ -4118,21 +4118,16 @@ pub(crate) fn plan_returning(
     returning: &mut [ResultColumn],
     scope: &BindScope,
 ) -> Result<(Vec<ResultSetColumn>, Vec<NonFromClauseSubquery>)> {
-    // Plan subqueries in RETURNING expressions before processing
-    // (so SubqueryResult nodes are cloned into result_columns)
-    let mut returning_subqueries = vec![];
-    plan_subqueries_from_returning(
-        program,
-        &mut returning_subqueries,
+    let mut bound = bind_returning(
+        &mut program.binding(),
         table_references,
         returning,
         scope,
         resolver,
         connection,
     )?;
-    let result_columns =
-        process_returning_clause(returning, table_references, &returning_subqueries, resolver)?;
-    Ok((result_columns, returning_subqueries))
+    bound.plan(program, table_references, resolver)?;
+    Ok((bound.columns, bound.subqueries))
 }
 
 /// Emits the RETURNING row of an INSERT from the registers that hold the
