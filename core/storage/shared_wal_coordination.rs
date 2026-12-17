@@ -1337,6 +1337,10 @@ impl MappedSharedWalCoordination {
     ///
     /// # Precondition
     /// The caller MUST hold the WAL writer lock.
+    #[turso_macros::spec(
+        requires: self.local_lock_state.lock().writer_lock_held,
+        ensures: self.header().max_frame.load(Ordering::Acquire) >= max_frame,
+    )]
     pub(super) fn publish_commit(
         &self,
         max_frame: u64,
@@ -3385,7 +3389,9 @@ mod tests {
             let mapped = create_mapping(&path);
             assert_eq!(mapped.open_mode(), SharedWalCoordinationOpenMode::Exclusive);
             mapped.install_header_fields(4096, 17, 23);
+            assert!(mapped.try_acquire_writer(mapped.owner_record()));
             mapped.publish_commit(14, 31, 37, 9);
+            mapped.release_writer(mapped.owner_record());
             mapped.publish_backfill(8);
             assert_eq!(mapped.bump_checkpoint_seq(), 1);
             assert_eq!(mapped.bump_checkpoint_epoch(), 0);
@@ -3749,7 +3755,9 @@ mod tests {
         mapped.install_backfill_proof(snapshot, 11, 0xAABB_CCDD);
         assert!(mapped.validate_backfill_proof(snapshot, 11, 0xAABB_CCDD));
 
+        assert!(mapped.try_acquire_writer(mapped.owner_record()));
         mapped.publish_commit(15, 41, 43, 10);
+        mapped.release_writer(mapped.owner_record());
 
         assert!(!mapped.validate_backfill_proof(snapshot, 11, 0xAABB_CCDD));
         assert_eq!(
@@ -4059,8 +4067,10 @@ mod tests {
         let path = dir.path().join("coordination.tshm");
         let mapped = create_mapping(&path);
 
+        assert!(mapped.try_acquire_writer(mapped.owner_record()));
         mapped.publish_commit(12, 31, 37, 9);
         mapped.publish_commit(11, 41, 43, 8);
+        mapped.release_writer(mapped.owner_record());
 
         let snapshot = mapped.snapshot();
         assert_eq!(snapshot.max_frame, 12);
