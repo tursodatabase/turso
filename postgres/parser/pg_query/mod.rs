@@ -1,4 +1,6 @@
-#![doc = include_str!("../README.md")]
+//! A copy of the Rust crate pg_query, with the C library libpg_query that it
+//! contains. `VENDORED.md` in this directory says where each file comes from
+//! and what changed.
 
 mod bindings;
 mod error;

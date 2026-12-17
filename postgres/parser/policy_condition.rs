@@ -2,6 +2,7 @@
 //! The catalogs show it when they cannot print the condition as
 //! PostgreSQL's `pg_get_expr` does.
 
+use crate::pg_query;
 use pg_query::protobuf::{Node, SelectStmt};
 use pg_query::NodeEnum;
 

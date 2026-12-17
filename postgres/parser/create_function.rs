@@ -6,6 +6,7 @@
 //! run gets an error that names the first feature that tursopg does not
 //! support, so that each feature can be enabled on its own.
 
+use crate::pg_query;
 use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
 use crate::sqlstate::{

@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::iter::FromIterator;
 use std::string::String;
 
-use crate::protobuf::summary_result::Context;
-use crate::*;
+use super::protobuf::summary_result::Context;
+use super::*;
 
 /// Result from calling [summary].
 /// Where possible, this is API-compatible with [ParseResult].

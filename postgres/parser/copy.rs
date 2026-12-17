@@ -1,3 +1,4 @@
+use crate::pg_query;
 use pg_query::protobuf::{node::Node, Token};
 
 use crate::ParseError;

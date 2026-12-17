@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod cmdtag;
 pub mod copy;
@@ -7,6 +7,12 @@ pub mod datetime_unit;
 pub mod functions;
 mod identifier_list;
 mod names;
+// A copy of the crate pg_query: see pg_query/VENDORED.md. It calls the C
+// functions of libpg_query, so it needs unsafe code. rustfmt does not
+// format it, so that it keeps the format of the upstream code.
+#[allow(unsafe_code)]
+#[rustfmt::skip]
+pub mod pg_query;
 mod policy_condition;
 pub mod prepared;
 pub mod role_keyword;

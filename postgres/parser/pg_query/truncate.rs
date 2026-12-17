@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
-use crate::*;
+use super::*;
 
 #[derive(Debug)]
 enum TruncationAttr {

@@ -1,5 +1,6 @@
 //! How the translator reads the name of a type.
 
+use crate::pg_query;
 use super::{check_array_dimensions, type_name_integer_typmods, PostgreSQLTranslator};
 use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
