@@ -1029,8 +1029,8 @@ pub(super) fn compile_insert(
         insertion.row_registers(),
     )?;
 
-    // Evaluate CHECK constraints after NOT NULL default substitution and before index mutations.
-    let check_halt_on_error = ProgramBuilder::constraint_halt_on_error(ctx.on_conflict);
+    // Evaluate CHECK constraints after NOT NULL default substitution and before
+    // index mutations.
     emit_check_constraints(
         program,
         &ctx.table.check_constraints,
@@ -1040,7 +1040,6 @@ pub(super) fn compile_insert(
         insertion.row_registers(),
         connection,
         ctx.on_conflict,
-        check_halt_on_error,
         ctx.loop_labels.row_done,
         &table_references,
     )?;
@@ -3650,7 +3649,8 @@ fn emit_pk_uniqueness_check(
                 constraint_info: Some(Box::new(constraint_info)),
                 err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
                 description: raw_desc,
-                on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+                on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict)
+                    .map(crate::vdbe::insn::HaltAction::Error),
                 description_reg: None,
             });
         }
@@ -3712,7 +3712,8 @@ fn emit_pk_uniqueness_check(
             ))),
             err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
             description: raw_desc,
-            on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+            on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict)
+                .map(crate::vdbe::insn::HaltAction::Error),
             description_reg: None,
         });
     }
@@ -3873,7 +3874,8 @@ fn emit_unique_index_check(
             constraint_info: Some(Box::new(constraint_info)),
             err_code,
             description: raw_desc,
-            on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict),
+            on_error: ProgramBuilder::constraint_halt_on_error(preflight.effective_on_conflict)
+                .map(crate::vdbe::insn::HaltAction::Error),
             description_reg: None,
         });
     }

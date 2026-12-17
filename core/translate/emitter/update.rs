@@ -57,7 +57,7 @@ use crate::{
         affinity::Affinity,
         builder::{CursorKey, DmlColumnContext, DmlRowForm},
         insn::{
-            to_u32, CmpInsFlags, ConstraintInfo, IdxInsertFlags, InsertFlags, Insn,
+            to_u32, CmpInsFlags, ConstraintInfo, HaltAction, IdxInsertFlags, InsertFlags, Insn,
             RegisterOrLiteral,
         },
         BranchOffset,
@@ -114,6 +114,7 @@ pub fn emit_program_for_update(
         &mut update_loop.write_phase_tables,
         &plan.set_clauses,
         &update_loop.set_value_sources,
+        plan.or_conflict,
         plan.cdc_update_alter_statement.as_deref(),
         &plan.indexes_to_update,
         &plan.columns_modified_by_triggers,
@@ -168,11 +169,6 @@ fn open_update_loop<'a>(
     program: &mut ProgramBuilder,
     plan: &mut UpdatePlan,
 ) -> Result<Box<UpdateLoop<'a>>> {
-    program.set_resolve_type(plan.or_conflict.unwrap_or(ResolveType::Abort));
-    program
-        .flags
-        .set_has_statement_conflict(plan.or_conflict.is_some());
-
     let UpdateWritePhase {
         target_table,
         write_phase_tables,
@@ -344,8 +340,8 @@ fn open_update_loop<'a>(
         None
     };
     let any_replace = any_effective_replace(
-        program.flags.has_statement_conflict(),
-        program.resolve_type,
+        plan.or_conflict.is_some(),
+        plan.or_conflict.unwrap_or(ResolveType::Abort),
         rowid_alias_conflict,
         plan.indexes_to_update.iter().map(|idx| idx.on_conflict),
     );
@@ -621,6 +617,8 @@ struct UpdateColumnCtx<'a> {
     cdc_updates_register: Option<usize>,
     layout: &'a ColumnLayout,
     affected_columns: &'a ColumnMask,
+    /// Explicit `OR <conflict>` clause on the UPDATE statement, if any.
+    statement_or_conflict: Option<ResolveType>,
 }
 
 impl UpdateColumnCtx<'_> {
@@ -725,14 +723,9 @@ fn update_trigger_context(
     btree_table: &Arc<BTreeTable>,
     new_registers: Option<Vec<usize>>,
     old_registers: Option<Vec<usize>>,
-    or_conflict: ResolveType,
+    statement_or_conflict: Option<ResolveType>,
 ) -> TriggerContext {
-    let override_conflict = program.trigger_conflict_override.or_else(|| {
-        program
-            .flags
-            .has_statement_conflict()
-            .then_some(or_conflict)
-    });
+    let override_conflict = program.trigger_conflict_override.or(statement_or_conflict);
 
     let trigger_ctx = TriggerContext::new(btree_table.clone(), new_registers, old_registers);
     match override_conflict {
@@ -830,7 +823,10 @@ fn emit_update_column_values<'a>(
                             rowid_set_clause_reg,
                             table_column,
                             column_ctx.table_name,
-                            notnull_conflict_resolution(program, table_column),
+                            notnull_conflict_resolution(
+                                column_ctx.statement_or_conflict,
+                                table_column,
+                            ),
                             skip_row_label,
                             &t_ctx.resolver,
                         )?;
@@ -900,7 +896,10 @@ fn emit_update_column_values<'a>(
                             target_reg,
                             table_column,
                             column_ctx.table_name,
-                            notnull_conflict_resolution(program, table_column),
+                            notnull_conflict_resolution(
+                                column_ctx.statement_or_conflict,
+                                table_column,
+                            ),
                             skip_row_label,
                             &t_ctx.resolver,
                         )?;
@@ -999,14 +998,13 @@ fn emit_update_column_values<'a>(
 }
 
 /// The UPDATE's OR clause wins over the column's own ON CONFLICT clause.
-fn notnull_conflict_resolution(program: &ProgramBuilder, table_column: &Column) -> ResolveType {
-    if program.flags.has_statement_conflict() {
-        program.resolve_type
-    } else {
-        table_column
-            .notnull_conflict_clause
-            .unwrap_or(ResolveType::Abort)
-    }
+fn notnull_conflict_resolution(
+    statement_or_conflict: Option<ResolveType>,
+    table_column: &Column,
+) -> ResolveType {
+    statement_or_conflict
+        .or(table_column.notnull_conflict_clause)
+        .unwrap_or(ResolveType::Abort)
 }
 
 /// Emit NOT NULL constraint checks for the columns the UPDATE changes, for the cases
@@ -1042,7 +1040,7 @@ fn emit_deferred_notnull_checks<'a>(
             target_reg,
             table_column,
             column_ctx.table_name,
-            notnull_conflict_resolution(program, table_column),
+            notnull_conflict_resolution(column_ctx.statement_or_conflict, table_column),
             skip_row_label,
             &t_ctx.resolver,
         )?;
@@ -1087,6 +1085,7 @@ fn emit_update_insns<'a>(
     table_references: &mut TableReferences,
     set_clauses: &[UpdateSetClause],
     set_value_sources: &[crate::dialect::CastSource],
+    statement_or_conflict: Option<ResolveType>,
     cdc_update_alter_statement: Option<&str>,
     indexes_to_update: &[Arc<Index>],
     columns_modified_by_triggers: &ColumnMask,
@@ -1104,7 +1103,7 @@ fn emit_update_insns<'a>(
 ) -> crate::Result<()> {
     let uses_write_set = temp_cursor_id.is_some();
     let iteration_cursor_id = temp_cursor_id.unwrap_or(target_table_cursor_id);
-    let or_conflict = program.resolve_type;
+    let or_conflict = statement_or_conflict.unwrap_or(ResolveType::Abort);
     let internal_id = target_table.internal_id;
     // Copy loop labels early to avoid borrow conflicts with mutable t_ctx borrow later
     let loop_labels = *t_ctx
@@ -1196,11 +1195,9 @@ fn emit_update_insns<'a>(
         .table
         .btree()
         .and_then(|bt| bt.rowid_alias_conflict_clause);
-    let effective_rowid_alias_conflict = if program.flags.has_statement_conflict() {
-        or_conflict
-    } else {
-        constraint_rowid_alias_conflict.unwrap_or(ResolveType::Abort)
-    };
+    let effective_rowid_alias_conflict = statement_or_conflict
+        .or(constraint_rowid_alias_conflict)
+        .unwrap_or(ResolveType::Abort);
 
     let not_exists_check_required = updates_rowid || iteration_cursor_id != target_table_cursor_id;
     let update_namespace = target_table.namespace;
@@ -1336,6 +1333,7 @@ fn emit_update_insns<'a>(
         cdc_updates_register,
         layout: &layout,
         affected_columns: &affected_columns,
+        statement_or_conflict,
     };
     let skip_set_clauses = false;
 
@@ -1508,7 +1506,7 @@ fn emit_update_insns<'a>(
                     &btree_table,
                     Some(new_registers),
                     Some(old_registers.clone()),
-                    or_conflict,
+                    statement_or_conflict,
                 );
 
                 for trigger in relevant_before_update_triggers {
@@ -1911,7 +1909,6 @@ fn emit_update_insns<'a>(
 
             let check_constraint_tables =
                 TableReferences::new(vec![target_table.as_ref().clone()], vec![]);
-            let check_halt_on_error = ProgramBuilder::constraint_halt_on_error(or_conflict);
             emit_check_constraints(
                 program,
                 &relevant_checks,
@@ -1921,7 +1918,6 @@ fn emit_update_insns<'a>(
                 layout.row_registers(btree_table.columns(), start, effective_rowid_reg),
                 connection,
                 or_conflict,
-                check_halt_on_error,
                 skip_row_label,
                 &check_constraint_tables,
             )?;
@@ -1947,7 +1943,7 @@ fn emit_update_insns<'a>(
         rowid_alias_index,
         updates_rowid,
         effective_rowid_alias_conflict,
-        or_conflict,
+        statement_or_conflict,
         skip_row_label,
         check_rowid_not_exists_label,
         &table_name,
@@ -2281,7 +2277,7 @@ fn emit_update_insns<'a>(
                         &btree_table,
                         Some(new_registers_after),
                         old_registers_after,
-                        or_conflict,
+                        statement_or_conflict,
                     );
 
                     // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body,
@@ -2351,7 +2347,7 @@ fn emit_update_index_and_fk_checks(
     rowid_alias_index: Option<usize>,
     updates_rowid: bool,
     effective_rowid_alias_conflict: ResolveType,
-    or_conflict: ResolveType,
+    statement_or_conflict: Option<ResolveType>,
     skip_row_label: BranchOffset,
     check_rowid_not_exists_label: Option<BranchOffset>,
     table_name: &str,
@@ -2360,6 +2356,7 @@ fn emit_update_index_and_fk_checks(
     affected_columns: &ColumnMask,
     affected_parent_fks: &[crate::schema::ResolvedFkRef],
 ) -> Result<()> {
+    let or_conflict = statement_or_conflict.unwrap_or(ResolveType::Abort);
     // =========================================================================
     // Three-phase index update — matches SQLite's separated architecture.
     // Phase 1: Evaluate partial WHERE predicates, build new index keys,
@@ -2385,7 +2382,7 @@ fn emit_update_index_and_fk_checks(
 
     let any_replace = target_table.table.btree().is_some_and(|table_btree| {
         any_effective_replace(
-            program.flags.has_statement_conflict(),
+            statement_or_conflict.is_some(),
             or_conflict,
             table_btree.rowid_alias_conflict_clause,
             indexes_to_update.iter().map(|idx| idx.on_conflict),
@@ -2413,7 +2410,8 @@ fn emit_update_index_and_fk_checks(
     let rowid_replace = target_table.table.btree().is_some()
         && updates_rowid
         && matches!(effective_rowid_alias_conflict, ResolveType::Replace);
-    let defer_rowid_replace = !program.flags.has_statement_conflict();
+    let defer_rowid_replace = statement_or_conflict.is_none();
+
     if rowid_replace && !defer_rowid_replace {
         emit_rowid_replace(
             program,
@@ -2536,11 +2534,10 @@ fn emit_update_index_and_fk_checks(
         // If the constraint check fails (Halt/Ignore/Replace), the old index
         // entry is still intact — no statement journal needed for rollback.
         if index.unique {
-            let idx_conflict = if program.flags.has_statement_conflict() {
-                or_conflict
-            } else {
-                index.on_conflict.unwrap_or(ResolveType::Abort)
-            };
+            let idx_conflict = statement_or_conflict
+                .or(index.on_conflict)
+                .unwrap_or(ResolveType::Abort);
+
             // REPLACE indexes must be sorted after all non-REPLACE indexes
             // (schema.rs:add_index ensures this). If a non-REPLACE index
             // appears after a REPLACE one, constraint check ordering is wrong.
@@ -2964,7 +2961,7 @@ fn emit_rowid_conflict_halt(
         ))),
         err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
         description: raw_desc,
-        on_error: ProgramBuilder::constraint_halt_on_error(on_conflict),
+        on_error: ProgramBuilder::constraint_halt_on_error(on_conflict).map(HaltAction::Error),
         description_reg: None,
     });
 }
@@ -2987,7 +2984,7 @@ fn emit_unique_conflict_halt(
         constraint_info: Some(Box::new(constraint_info)),
         err_code,
         description: format_unique_violation_desc(btree_table, index),
-        on_error: ProgramBuilder::constraint_halt_on_error(on_conflict),
+        on_error: ProgramBuilder::constraint_halt_on_error(on_conflict).map(HaltAction::Error),
         description_reg: None,
     });
     Ok(())

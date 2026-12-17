@@ -52,7 +52,7 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, InsertFlags, TypeText};
+use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, HaltAction, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -81,7 +81,7 @@ use crate::{
 };
 use crate::{
     error::{
-        ErrorAction, LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
+        LimboError, SQLITE_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_FOREIGNKEY,
         SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_TRIGGER,
         SQLITE_ERROR, SQLITE_FULL,
     },
@@ -159,7 +159,7 @@ use super::{
     },
     CommitState,
 };
-use crate::ast::{self, ForeignKeyClause, Name, QualifiedName, ResolveType};
+use crate::ast::{self, ForeignKeyClause, Name, QualifiedName};
 use crate::sync::RwLock;
 
 use super::sorter::Sorter;
@@ -3941,14 +3941,14 @@ pub fn op_prev(
 }
 
 #[expect(clippy::too_many_arguments)]
-pub fn halt(
+pub(crate) fn halt(
     program: &Program,
     state: &mut ProgramState,
     connection: &Arc<Connection>,
     pager: &Arc<Pager>,
     err_code: usize,
     description: &str,
-    on_error: Option<ResolveType>,
+    on_error: Option<HaltAction>,
     constraint_info: Option<&ConstraintInfo>,
 ) -> InsnResult {
     state.halt_in_progress = true;
@@ -3963,16 +3963,21 @@ pub fn halt(
     }
 
     // RAISE(IGNORE) signals the parent to skip the current row
-    if on_error == Some(ResolveType::Ignore) {
-        // RAISE(IGNORE) is not an error: the frame unwinds, but everything
-        // the trigger wrote before the RAISE is kept. Stage index-method
-        // writes now, exactly like the normal trigger-subprogram halt
-        // below, so the kept base rows keep their index entries too.
-        if program.is_trigger_subprogram() {
-            return_if_io!(state, index_method_stage_statement_all(state));
+    let on_error = match on_error {
+        Some(HaltAction::Ignore) => {
+            // RAISE(IGNORE) is not an error: the frame unwinds, but everything
+            // the trigger wrote before the RAISE is kept. Stage index-method
+            // writes now, exactly like the normal trigger-subprogram halt
+            // below, so the kept base rows keep their index entries too.
+            if program.is_trigger_subprogram() {
+                return_if_io!(state, index_method_stage_statement_all(state));
+            }
+
+            return Err(LimboError::RaiseIgnore.into());
         }
-        return Err(LimboError::RaiseIgnore.into());
-    }
+        Some(HaltAction::Error(action)) => Some(action),
+        None => None,
+    };
 
     let constraint_error = match err_code {
         0 => None,
@@ -4004,14 +4009,8 @@ pub fn halt(
         // one aborts. A FAIL error keeps the changes made before it, unless a
         // foreign key violation replaces it, and the dispatch loop commits
         // them in autocommit mode (see `Program::finish_pending_fail`).
-        let action = match on_error {
-            None => return Err(error.into()),
-            Some(ResolveType::Abort) => ErrorAction::Abort,
-            Some(ResolveType::Fail) => ErrorAction::Fail,
-            Some(ResolveType::Rollback) => ErrorAction::Rollback,
-            Some(ResolveType::Ignore | ResolveType::Replace) => crate::turso_assert_unreachable!(
-                "RAISE(IGNORE) returned above, and no Halt carries REPLACE"
-            ),
+        let Some(action) = on_error else {
+            return Err(error.into());
         };
         // A failed constraint keeps its action in the violation, so that the
         // caller sees the same error whatever the conflict resolution is. A
@@ -4522,7 +4521,7 @@ pub fn op_halt_if_null(
             pager,
             *err_code,
             description,
-            *on_error,
+            on_error.map(HaltAction::Error),
             constraint_info.as_deref(),
         )
     } else {

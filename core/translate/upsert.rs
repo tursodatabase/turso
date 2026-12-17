@@ -1031,7 +1031,6 @@ pub(super) fn emit_upsert(
                 .map(|(idx, col)| (col, layout.to_register(new_start, idx))),
             connection,
             ast::ResolveType::Abort,
-            None,
             ctx.loop_labels.row_done,
             table_references,
         )?;

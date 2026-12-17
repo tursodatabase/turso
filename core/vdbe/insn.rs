@@ -10,7 +10,7 @@ pub fn to_u32(v: usize) -> u32 {
 }
 
 use super::{execute, BranchOffset, CursorID, FuncCtx, InsnFunction, PageIdx};
-use crate::ast::{Name, ResolveType, SortOrder};
+use crate::ast::{Name, SortOrder};
 use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::{
@@ -25,6 +25,24 @@ use crate::{
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
 use turso_macros::Description;
+
+/// What `Insn::Halt` does when it stops a statement: an error action, or
+/// `Ignore` for `RAISE(IGNORE)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltAction {
+    Error(crate::error::ErrorAction),
+    Ignore,
+}
+
+impl HaltAction {
+    /// SQLite `OE_*` code used in `EXPLAIN` output (`P2` of `Halt`).
+    pub(super) const fn bit_value(self) -> u8 {
+        match self {
+            Self::Error(action) => action.bit_value(),
+            Self::Ignore => 4,
+        }
+    }
+}
 
 /// The program run by an `Insn::Program` instruction.
 ///
@@ -1308,8 +1326,8 @@ pub enum Insn {
         err_code: usize,
         description: String,
         /// The action of the error (see `LimboError::error_action`), or
-        /// IGNORE for RAISE(IGNORE). None is ABORT.
-        on_error: Option<ResolveType>,
+        /// `Ignore` for `RAISE(IGNORE)`. `None` is ABORT.
+        on_error: Option<HaltAction>,
         /// If set, read the error description from this register instead of
         /// the static `description` field (used by RAISE with expression messages).
         description_reg: Option<u32>,
@@ -1321,8 +1339,8 @@ pub enum Insn {
         target_reg: usize,   // P3
         description: String, // p4
         err_code: usize,     // p1
-        /// The action of the error. None is ABORT.
-        on_error: Option<ResolveType>, // p2
+        /// The action of the error. `None` is ABORT.
+        on_error: Option<crate::error::ErrorAction>, // p2
     },
 
     /// Fail the statement because a row it writes fails a condition of a

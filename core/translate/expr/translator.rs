@@ -3164,7 +3164,7 @@ fn translate_raise_expr(
                 constraint_info: None,
                 err_code: 0,
                 description: String::new(),
-                on_error: Some(ResolveType::Ignore),
+                on_error: Some(crate::vdbe::insn::HaltAction::Ignore),
                 description_reg: None,
             });
         }
@@ -3172,6 +3172,13 @@ fn translate_raise_expr(
             if !in_trigger && *resolve_type != ResolveType::Abort {
                 crate::bail_parse_error!("RAISE() may only be used within a trigger-program");
             }
+
+            let action = match resolve_type {
+                ResolveType::Fail => crate::error::ErrorAction::Fail,
+                ResolveType::Abort => crate::error::ErrorAction::Abort,
+                ResolveType::Rollback => crate::error::ErrorAction::Rollback,
+                ResolveType::Ignore | ResolveType::Replace => unreachable!(),
+            };
             let err_code = if in_trigger {
                 SQLITE_CONSTRAINT_TRIGGER
             } else {
@@ -3184,7 +3191,7 @@ fn translate_raise_expr(
                             constraint_info: None,
                             err_code,
                             description: sanitize_string(s),
-                            on_error: Some(*resolve_type),
+                            on_error: Some(crate::vdbe::insn::HaltAction::Error(action)),
                             description_reg: None,
                         });
                     }
@@ -3196,7 +3203,7 @@ fn translate_raise_expr(
                             constraint_info: None,
                             err_code,
                             description: String::new(),
-                            on_error: Some(*resolve_type),
+                            on_error: Some(crate::vdbe::insn::HaltAction::Error(action)),
                             description_reg: Some(crate::vdbe::insn::to_u32(reg)),
                         });
                     }

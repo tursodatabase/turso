@@ -2462,7 +2462,6 @@ fn emit_check_of_row(
             .map(|(idx, col)| (col, columns.to_column_reg(idx))),
         connection,
         ast::ResolveType::Abort,
-        None,
         skip_row_label,
         &table_references,
     )

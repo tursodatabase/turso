@@ -42,6 +42,18 @@ pub enum ErrorAction {
     Rollback,
 }
 
+impl ErrorAction {
+    /// SQLite `OE_*` code used in `EXPLAIN` output (`P2` of `Halt` and
+    /// `HaltIfNull`).
+    pub(crate) const fn bit_value(self) -> u8 {
+        match self {
+            Self::Rollback => 1,
+            Self::Abort => 2,
+            Self::Fail => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConstraintViolation {
     pub kind: ConstraintKind,
@@ -274,8 +286,7 @@ pub enum LimboError {
     /// key violation, it aborts the statement.
     ForeignKeyConstraint(String),
     /// A RAISE(ABORT | FAIL | ROLLBACK) error, with the action that it gives.
-    /// `Program::finish_pending_fail` also makes one to roll back the
-    /// transaction. See [LimboError::error_action].
+    /// See [LimboError::error_action].
     #[error("{1}")]
     Raise(ErrorAction, Box<LimboError>),
     #[error("RaiseIgnore")]

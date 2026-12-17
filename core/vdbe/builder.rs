@@ -400,12 +400,9 @@ pub struct ProgramBuilder {
     init_label: BranchOffset,
     start_offset: BranchOffset,
     pub(crate) reg_result_cols_start: Option<usize>,
-    /// The conflict resolution of the UPDATE that is translated: its OR
-    /// clause, else ABORT. The UPDATE translation sets and reads it.
-    pub(crate) resolve_type: ResolveType,
-    /// When set, all triggers fired from this program should use this conflict resolution.
-    /// This is used in UPSERT DO UPDATE context to ensure nested trigger's OR IGNORE/REPLACE
-    /// clauses don't suppress errors.
+    /// When set, all triggers fired from this program should use this conflict
+    /// resolution. This is used in UPSERT DO UPDATE context to ensure nested
+    /// trigger's OR IGNORE/REPLACE clauses don't suppress errors.
     pub(crate) trigger_conflict_override: Option<ResolveType>,
     /// Counter for CTE identity tracking. Each CTE definition gets a unique ID
     /// so that multiple references to the same CTE can share materialized data.
@@ -447,7 +444,6 @@ impl ProgramBuilderFlags {
     const MAY_ABORT: u16 = 1 << 2;
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
-    const HAS_STATEMENT_CONFLICT: u16 = 1 << 5;
     const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
     const READS_STORED_VALUES: u16 = 1 << 9;
@@ -576,17 +572,6 @@ impl ProgramBuilderFlags {
     #[inline]
     const fn set_is_subprogram(&mut self, v: bool) {
         self.set(Self::IS_SUBPROGRAM, v)
-    }
-
-    #[inline]
-    /// Whether the resolve_type was explicitly set from a statement-level OR clause.
-    /// When false, per-constraint ON CONFLICT clauses from CREATE TABLE should be used.
-    pub(crate) fn has_statement_conflict(self) -> bool {
-        self.get(Self::HAS_STATEMENT_CONFLICT)
-    }
-    #[inline]
-    pub(crate) fn set_has_statement_conflict(&mut self, v: bool) {
-        self.set(Self::HAS_STATEMENT_CONFLICT, v)
     }
 
     #[inline]
@@ -986,7 +971,6 @@ impl ProgramBuilder {
             emitted_function_call: false,
             emitted_abort: false,
             trigger,
-            resolve_type: ResolveType::Abort,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
             id_register_overrides: HashMap::default(),
@@ -1064,18 +1048,17 @@ impl ProgramBuilder {
         result
     }
 
-    pub(crate) const fn set_resolve_type(&mut self, resolve_type: ResolveType) {
-        self.resolve_type = resolve_type;
-    }
-
     /// The action that a constraint Halt carries for a constraint whose
     /// effective conflict resolution is `effective`. As in SQLite, a FAIL or
     /// ROLLBACK constraint halts with that action, and every other one with
     /// ABORT, the action of a Halt without one: an IGNORE or REPLACE
     /// constraint only halts when it cannot resolve the conflict.
-    pub(crate) fn constraint_halt_on_error(effective: ResolveType) -> Option<ResolveType> {
+    pub(crate) fn constraint_halt_on_error(
+        effective: ResolveType,
+    ) -> Option<crate::error::ErrorAction> {
         match effective {
-            ResolveType::Fail | ResolveType::Rollback => Some(effective),
+            ResolveType::Fail => Some(crate::error::ErrorAction::Fail),
+            ResolveType::Rollback => Some(crate::error::ErrorAction::Rollback),
             ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => None,
         }
     }
@@ -1618,18 +1601,26 @@ impl ProgramBuilder {
         if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
             self.emitted_function_call = true;
         }
-        if let Insn::Halt {
-            err_code, on_error, ..
-        }
-        | Insn::HaltIfNull {
-            err_code, on_error, ..
-        } = &insn
-        {
-            if Self::halt_may_abort(*err_code, *on_error) {
+
+        match &insn {
+            Insn::Halt {
+                err_code, on_error, ..
+            } if Self::halt_may_abort(*err_code, *on_error) => {
                 self.emitted_abort = true;
             }
-        } else if matches!(insn, Insn::FkRestrict { .. }) {
-            self.emitted_abort = true;
+            Insn::HaltIfNull {
+                err_code, on_error, ..
+            } if Self::halt_may_abort(
+                *err_code,
+                on_error.map(crate::vdbe::insn::HaltAction::Error),
+            ) =>
+            {
+                self.emitted_abort = true;
+            }
+            Insn::FkRestrict { .. } => {
+                self.emitted_abort = true;
+            }
+            _ => {}
         }
         if let Insn::Column {
             cursor_id,
@@ -1653,11 +1644,14 @@ impl ProgramBuilder {
     /// SQLITE_FULL (AUTOINCREMENT out of rowids) is left out: SQLite raises
     /// it from OP_NewRowid without sqlite3MayAbort(), and without a statement
     /// journal it rolls back the transaction.
-    fn halt_may_abort(err_code: usize, on_error: Option<ResolveType>) -> bool {
+    fn halt_may_abort(err_code: usize, on_error: Option<crate::vdbe::insn::HaltAction>) -> bool {
         if err_code == 0 || err_code == crate::error::SQLITE_FULL {
             return false;
         }
-        on_error.is_none_or(|action| action == ResolveType::Abort)
+
+        on_error.is_none_or(|action| {
+            action == crate::vdbe::insn::HaltAction::Error(crate::error::ErrorAction::Abort)
+        })
     }
 
     /// Emit a deferred table seek when the index can identify a table row.
