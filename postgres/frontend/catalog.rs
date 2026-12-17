@@ -41,8 +41,8 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_catalog::{
-    CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs,
-    PgNamespace, PgPolicy, PgSequence,
+    CatalogTable, PgAttrdef, PgClass, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex,
+    PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
@@ -1716,8 +1716,10 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_attrdef,
-            // pg_constraint, pg_depend, pg_description, pg_enum, pg_index,
-            // pg_init_privs, pg_namespace, pg_policy and pg_sequence.
+            // pg_class, pg_constraint, pg_depend, pg_description, pg_enum,
+            // pg_index, pg_init_privs, pg_namespace, pg_policy and
+            // pg_sequence.
+            (PG_CLASS_OID, PgClass::NAME, RelationKind::Table, false),
             (PgDepend::OID as i64, PgDepend::NAME, RelationKind::Table, false),
             (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
             (PgConstraint::OID as i64, PgConstraint::NAME, RelationKind::Table, false),
@@ -1728,6 +1730,36 @@ macro_rules! builtin_catalogs {
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
             (PgPolicy::OID as i64, PgPolicy::NAME, RelationKind::Table, false),
             (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
+            // register_catalog_modules registers these, which have no rows
+            // and the number of columns of PostgreSQL. pg_publication and
+            // pg_subscription are not here: they lack columns of PostgreSQL.
+            (3079, "pg_extension", RelationKind::Table, false),
+            (2620, "pg_trigger", RelationKind::Table, false),
+            (3381, "pg_statistic_ext", RelationKind::Table, false),
+            (2611, "pg_inherits", RelationKind::Table, false),
+            (3118, "pg_foreign_table", RelationKind::Table, false),
+            (3350, "pg_partitioned_table", RelationKind::Table, false),
+            (3456, "pg_collation", RelationKind::Table, false),
+            (12099, "pg_seclabels", RelationKind::View, false),
+            (6237, "pg_publication_namespace", RelationKind::Table, false),
+            (6106, "pg_publication_rel", RelationKind::Table, false),
+            (1213, "pg_tablespace", RelationKind::Table, true),
+            (3576, "pg_transform", RelationKind::Table, false),
+            (2616, "pg_opclass", RelationKind::Table, false),
+            (2753, "pg_opfamily", RelationKind::Table, false),
+            (3601, "pg_ts_parser", RelationKind::Table, false),
+            (3764, "pg_ts_template", RelationKind::Table, false),
+            (3600, "pg_ts_dict", RelationKind::Table, false),
+            (3602, "pg_ts_config", RelationKind::Table, false),
+            (2328, "pg_foreign_data_wrapper", RelationKind::Table, false),
+            (1417, "pg_foreign_server", RelationKind::Table, false),
+            (826, "pg_default_acl", RelationKind::Table, false),
+            (2607, "pg_conversion", RelationKind::Table, false),
+            (3541, "pg_range", RelationKind::Table, false),
+            (3466, "pg_event_trigger", RelationKind::Table, false),
+            (2995, "pg_largeobject_metadata", RelationKind::Table, false),
+            (2602, "pg_amop", RelationKind::Table, false),
+            (2603, "pg_amproc", RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -1744,7 +1776,6 @@ builtin_catalogs! {
     (1249, "pg_attribute", PgAttributeTable, Table, false),
     (1261, "pg_auth_members", PgAuthMembersTable, Table, true),
     (2605, "pg_cast", PgCastTable, Table, false),
-    (PG_CLASS_OID, "pg_class", PgClassTable, Table, false),
     (1262, "pg_database", PgDatabaseTable, Table, true),
     (12043, "pg_indexes", PgIndexesTable, View, false),
     (2612, "pg_language", PgLanguageTable, Table, false),
@@ -1769,77 +1800,15 @@ pub(crate) fn builtin_catalog_columns(
     if let Some(columns) = crate::catalog_table::overlay_columns(name) {
         return columns;
     }
-    let table = schema.get_table(NamespaceId::ROOT, name);
-    let fallback;
-    let columns = if let Some(table) = table.as_ref() {
-        table.columns()
-    } else {
-        // pg_class is not registered when bootstrap statements are built.
-        assert_eq!(name, "pg_class", "a registered catalog has a schema");
-        fallback = PostgresDialect::default()
-            .parse_table_sql(PgClassTable::SCHEMA, 0)
-            .expect("catalog DDL is valid");
-        fallback.columns()
-    };
-    columns
+    let table = schema
+        .get_table(NamespaceId::ROOT, name)
+        .unwrap_or_else(|| panic!("the catalog {name} is registered"));
+    table
+        .columns()
         .iter()
         .filter(|column| !column.hidden())
         .cloned()
         .collect()
-}
-
-/// Combines stored user relations with catalog definitions from this binary.
-#[derive(Debug)]
-struct PgClassTable;
-
-impl SnapshotRows for PgClassTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_class (\
-    oid INTEGER PRIMARY KEY, \
-    relname name NOT NULL, \
-    relnamespace INTEGER NOT NULL, \
-    reltype INTEGER NOT NULL, \
-    reloftype INTEGER NOT NULL, \
-    relowner INTEGER NOT NULL, \
-    relam INTEGER NOT NULL, \
-    relfilenode INTEGER NOT NULL, \
-    reltablespace INTEGER NOT NULL, \
-    relpages INTEGER NOT NULL, \
-    reltuples REAL NOT NULL, \
-    relallvisible INTEGER NOT NULL, \
-    relallfrozen INTEGER NOT NULL, \
-    reltoastrelid INTEGER NOT NULL, \
-    relhasindex BOOLEAN NOT NULL, \
-    relisshared BOOLEAN NOT NULL, \
-    relpersistence \"char\" NOT NULL, \
-    relkind \"char\" NOT NULL, \
-    relnatts INTEGER NOT NULL, \
-    relchecks INTEGER NOT NULL, \
-    relhasrules BOOLEAN NOT NULL, \
-    relhastriggers BOOLEAN NOT NULL, \
-    relhassubclass BOOLEAN NOT NULL, \
-    relrowsecurity BOOLEAN NOT NULL, \
-    relforcerowsecurity BOOLEAN NOT NULL, \
-    relispopulated BOOLEAN NOT NULL, \
-    relreplident \"char\" NOT NULL, \
-    relispartition BOOLEAN NOT NULL, \
-    relrewrite INTEGER NOT NULL, \
-    relfrozenxid INTEGER NOT NULL, \
-    relminmxid INTEGER NOT NULL, \
-    relacl TEXT, \
-    reloptions TEXT, \
-    relpartbound TEXT, \
-    tableoid INTEGER HIDDEN) STRICT";
-    /// Fixed PostgreSQL OID of pg_class, which describes tables and indexes.
-    /// Must match PostgreSQL for tableoid and pg_depend references used by pg_dump.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 1000.0;
-    const ESTIMATED_ROWS: u32 = 100;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        crate::classes::class_catalog(&schema)
-            .map_or_else(Vec::new, |catalog| catalog.rows(&schema))
-    }
 }
 
 /// The `(oid, name)` of each schema that `pg_namespace` lists: the built-in
@@ -1987,26 +1956,30 @@ fn namespace_names(conn: &Connection) -> HashMap<i64, String> {
 
 fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelation> {
     let namespaces = namespace_names(conn);
-    let oid = column_index::<PgClassTable>("oid");
-    let name = column_index::<PgClassTable>("relname");
-    let namespace = column_index::<PgClassTable>("relnamespace");
-    let kind = column_index::<PgClassTable>("relkind");
-    let mut relations: Vec<_> = PgClassTable::load_rows(conn)
+    let schema = conn.current_schema();
+    let mut relations: Vec<_> = crate::classes::class_catalog(&schema)
         .into_iter()
-        .filter_map(|row| {
-            let is_view = match row[kind].to_text()? {
-                "r" => false,
-                "v" => true,
+        .flat_map(|catalog| catalog.classes())
+        .filter_map(|class| {
+            let is_view = match class.relkind {
+                // As in pg_class, the query of CREATE TABLE ... AS does not
+                // see the table that its statement creates, which the
+                // schema does not have yet.
+                RelationKind::Table => {
+                    schema.get_btree_table(class.relnamespace, &class.relname)?;
+                    false
+                }
+                RelationKind::View => true,
                 _ => return None,
             };
-            let schema = namespaces.get(&row[namespace].as_int()?)?;
+            let schema = namespaces.get(&crate::namespace::namespace_oid(class.relnamespace))?;
             if BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
                 return None;
             }
             Some(InformationSchemaRelation {
-                oid: row[oid].as_int()?,
+                oid: class.oid,
                 schema: schema.clone(),
-                name: row[name].to_text()?.to_string(),
+                name: class.relname.clone(),
                 is_view,
             })
         })
@@ -5843,7 +5816,7 @@ pub(crate) enum IndexDefinitionPart {
 }
 
 /// Look up an index by OID and return its definition (CREATE INDEX ...).
-/// Uses the same OID assignment as [PgClassTable].
+/// The oid is the one that `pg_class` has for the index.
 pub(crate) fn pg_get_indexdef(
     conn: &Connection,
     target_oid: i64,
@@ -6251,9 +6224,7 @@ mod tests {
 
     #[test]
     fn column_index_finds_a_column_by_its_name_in_the_declared_schema() {
-        assert_eq!(column_index::<PgClassTable>("oid"), 0);
-        assert_eq!(column_index::<PgClassTable>("relnamespace"), 2);
-        assert_eq!(column_index::<PgClassTable>("relkind"), 17);
+        assert_eq!(column_index::<PgAttributeTable>("attrelid"), 0);
         assert_eq!(column_index::<PgAttributeTable>("attname"), 1);
         assert_eq!(column_index::<PgAttributeTable>("tableoid"), 26);
     }
@@ -6270,59 +6241,64 @@ mod tests {
         conn
     }
 
+    /// The load of the schema state gives each stored row of pg_class
+    /// the relation of the schema that it describes.
     #[test]
-    fn builtin_catalog_column_changes_preserve_stored_relations() {
+    fn stored_class_rows_load_with_the_relations_of_the_schema() {
         let db = crate::session::open_database_with_io(
             Arc::new(turso_core::MemoryIO::new()),
-            "builtin-catalog-column-changes.db",
+            "stored-class-rows.db",
             crate::OpenFlags::default(),
             crate::DatabaseOpts::new(),
         )
         .unwrap();
         let conn = connect_with_public(&db);
-        conn.execute("CREATE TABLE kept (id int PRIMARY KEY)")
+        conn.execute("CREATE TABLE kept (id int PRIMARY KEY, a text UNIQUE, b text UNIQUE)")
             .unwrap();
-        let mut schema =
-            turso_core::alloc::TryClone::try_clone(conn.current_schema().as_ref()).unwrap();
-        let rows = conn
-            .prepare_engine_schema_statement(
-                &crate::classes::schema_state_query(&schema)
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap()
-            .run_collect_rows()
-            .unwrap();
-        let oid = crate::classes::class_catalog(&schema)
-            .unwrap()
-            .classes()
-            .find(|class| class.relname == "kept")
-            .unwrap()
-            .oid;
-        // Simulate a new binary exposing fewer columns without changing the file.
-        let table = schema.table_mut(NamespaceId::ROOT, "pg_am").unwrap();
-        let Table::Virtual(table) = Arc::make_mut(table) else {
-            panic!("pg_am is virtual")
+        conn.execute("CREATE INDEX kept_b ON kept (b)").unwrap();
+        let schema = conn.current_schema();
+        let rows = |sql: &str| {
+            conn.prepare_engine_schema_statement(sql)
+                .unwrap()
+                .run_collect_rows()
+                .unwrap()
         };
-        Arc::make_mut(table).columns[0].set_hidden(true);
-        let index_rows = conn
-            .prepare_engine_schema_statement(&crate::indexes::schema_state_query(&schema).unwrap())
-            .unwrap()
-            .run_collect_rows()
-            .unwrap();
-        let mut catalog = crate::classes::ClassCatalog::from_rows(&rows).unwrap();
-        catalog.set_index_tables(&index_rows).unwrap();
-        let catalog = catalog.complete(&schema).unwrap();
-        assert_eq!(catalog.get_by_oid(oid).unwrap().relname, "kept");
-        let am = catalog
-            .rows(&schema)
-            .into_iter()
-            .find(|row| row[0].as_int() == Some(2601))
-            .unwrap();
+        let class_rows = rows(&crate::classes::schema_state_query(&schema).unwrap());
+        let index_rows = rows(&crate::indexes::schema_state_query(&schema).unwrap());
+        let mut catalog =
+            crate::classes::ClassCatalog::from_rows(&class_rows, schema_roles(&schema)).unwrap();
+        let index_keys = catalog.set_index_tables(&index_rows).unwrap();
+        let catalog = catalog.complete(&schema, &index_keys).unwrap();
+        let engine_name = |relname: &str| {
+            catalog
+                .classes()
+                .find(|class| class.relname == relname)
+                .unwrap_or_else(|| panic!("{relname} has a class"))
+                .engine_name
+                .clone()
+        };
+        assert_eq!(engine_name("kept").as_deref(), Some("kept"));
+        assert_eq!(engine_name("kept_b").as_deref(), Some("kept_b"));
+        // The primary key of a rowid table has no index in the schema.
+        assert_eq!(engine_name("kept_pkey"), None);
         assert_eq!(
-            am[18].as_int(),
-            Some(builtin_catalog_columns(&schema, "pg_am").len() as i64)
+            engine_name("kept_a_key").as_deref(),
+            Some("sqlite_autoindex___turso_ns2200_kept_1")
         );
+        assert_eq!(
+            engine_name("kept_b_key").as_deref(),
+            Some("sqlite_autoindex___turso_ns2200_kept_2")
+        );
+        // The catalog that the connection loaded has the same names.
+        let loaded = crate::classes::class_catalog(&schema).unwrap();
+        for class in catalog.classes() {
+            assert_eq!(
+                loaded.get_by_oid(class.oid).map(|class| &class.engine_name),
+                Some(&class.engine_name),
+                "{}",
+                class.relname
+            );
+        }
     }
 
     #[test]

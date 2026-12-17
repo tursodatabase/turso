@@ -161,7 +161,7 @@ fn a_row_for_a_relation_that_is_not_a_table_fails_the_load() {
             "CREATE SEQUENCE sq",
         ],
         "INSERT INTO pg_attrdef SELECT 99999, oid, 2, '{\"adbin\":99999}' \
-         FROM __turso_internal_classes WHERE relname = 'sq'",
+         FROM pg_class WHERE relname = 'sq'",
         "pg_attrdef has a row for column 2 of the relation",
     );
 }

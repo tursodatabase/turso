@@ -1475,9 +1475,6 @@ expect error {
     function pg_get_indexdef\(regclass, integer, integer\) does not exist
 }
 
-# tursopg does not know the type of a scalar subquery when it chooses the
-# function.
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef-of-a-scalar-subquery {
     CREATE TABLE t (a int);
     CREATE INDEX t_idx ON t (a);
@@ -1485,10 +1482,6 @@ test pg-get-indexdef-of-a-scalar-subquery {
 }
 expect {
     CREATE INDEX t_idx ON public.t USING btree (a)
-}
-@sqlstate 42P18
-expect @tursopg error {
-    could not determine data type of argument 1 of pg_get_indexdef\(\)
 }
 
 test pg-get-indexdef-of-a-null-argument-is-null {
@@ -3304,9 +3297,8 @@ expect {
     pg_tables|0|-1
 }
 
-# PostgreSQL indexes its physical catalogs. These catalog indexes are not
-# implemented by tursopg's virtual catalogs and must not be advertised.
-@compat-gap "syntax:catalog"
+# The built-in rows of pg_class have the values of PostgreSQL, which indexes
+# its catalogs.
 test pg-class-builtin-catalog-index-presence {
     SELECT relname, CASE WHEN relhasindex THEN 1 ELSE 0 END FROM pg_class
         WHERE relnamespace = 11 AND relname IN ('pg_class', 'pg_type') ORDER BY relname;
@@ -3314,10 +3306,6 @@ test pg-class-builtin-catalog-index-presence {
 expect {
     pg_class|1
     pg_type|1
-}
-expect @tursopg {
-    pg_class|0
-    pg_type|0
 }
 
 # Constraint indexes have SQL names even when their engine storage is a rowid
