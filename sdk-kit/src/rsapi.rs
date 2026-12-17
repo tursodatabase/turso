@@ -3239,7 +3239,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_statement_drop_while_a_query_panic_unwinds() {
+    fn test_statement_drop_while_a_query_panic_unwinds() {
         let db = TursoDatabase::new(config_with_features(None));
         assert!(!db.open().unwrap().is_io());
         let conn = db.connect().unwrap();
@@ -3263,7 +3263,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_connection_close_after_a_panic_poisoned_a_statement() {
+    fn test_connection_close_after_a_panic_poisoned_a_statement() {
         let db = TursoDatabase::new(config_with_features(None));
         assert!(!db.open().unwrap().is_io());
         let conn = db.connect().unwrap();
@@ -3285,7 +3285,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_statement_drop_after_a_panic_poisoned_its_locks() {
+    fn test_statement_drop_after_a_panic_poisoned_its_locks() {
         let db = TursoDatabase::new(config_with_features(None));
         assert!(!db.open().unwrap().is_io());
         let conn = db.connect().unwrap();
