@@ -196,8 +196,9 @@ expect {
     ab
 }
 
-# An assignment to a column that the table does not have fails. tursopg
-# refuses the trigger. PostgreSQL fails when the trigger runs.
+# An assignment to a column that the table does not have fails. PostgreSQL
+# fails when the trigger runs, and tursopg when it compiles the statement
+# that fires the trigger.
 @setup test_assign
 test assignment-to-missing-column-fails {
     CREATE TABLE t (a int, b int);
@@ -208,10 +209,10 @@ test assignment-to-missing-column-fails {
 expect error {
 }
 
-# tursopg can make a test_assign trigger only BEFORE INSERT and BEFORE
-# UPDATE. PostgreSQL also runs it AFTER INSERT, AFTER UPDATE and BEFORE
-# DELETE. The assignment of an AFTER trigger changes nothing, and BEFORE
-# DELETE deletes the row.
+# tursopg can run a test_assign trigger only BEFORE INSERT and BEFORE
+# UPDATE: a statement that fires it at another time fails. PostgreSQL also
+# runs it AFTER INSERT, AFTER UPDATE and BEFORE DELETE. The assignment of an
+# AFTER trigger changes nothing, and BEFORE DELETE deletes the row.
 @setup test_assign
 @compat-gap "syntax:create-trigger"
 test after-insert-trigger-with-assignment {
@@ -748,9 +749,9 @@ expect {
 expect @tursopg error {
 }
 
-# PostgreSQL ignores an assignment to a generated column. tursopg refuses it.
+# An assignment to a generated column has no effect: the statement computes
+# the column after its BEFORE triggers.
 @setup test_assign
-@compat-gap "syntax:create-trigger"
 test trigger-sets-generated-column {
     CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED);
     CREATE TRIGGER t_set_g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('g', '1');
@@ -760,8 +761,17 @@ test trigger-sets-generated-column {
 expect {
     5|10
 }
-@sqlstate 0A000
-expect @tursopg error {
+
+@setup test_assign
+test update-trigger-sets-generated-column {
+    CREATE TABLE t (a int, g int GENERATED ALWAYS AS (a * 2) STORED);
+    INSERT INTO t (a) VALUES (5);
+    CREATE TRIGGER t_set_g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION test_assign('g', '1');
+    UPDATE t SET a = 6;
+    SELECT a, g FROM t;
+}
+expect {
+    6|12
 }
 
 # A column can become generated after CREATE TRIGGER. The trigger then

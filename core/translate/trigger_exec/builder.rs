@@ -29,9 +29,9 @@ use crate::translate::subprogram::{build_subprogram, BuiltSubprogram};
 use crate::translate::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
-use crate::{Connection, QueryMode, Result};
+use crate::{bail_parse_error, Connection, QueryMode, Result};
 
-use super::{new_row_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
+use super::{assigned_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
 
 /// Writes the body of one trigger into a subprogram. Each `append_` call adds
 /// code after the code that is already there, so the order of the calls is
@@ -215,12 +215,18 @@ impl<'a> TriggerBodyBuilder<'a> {
         column: &ast::Name,
         mut value: ast::Expr,
     ) -> Result<()> {
-        let index = new_row_column(
-            self.trigger.time == TriggerTime::Before,
-            &self.trigger.event,
-            self.table,
-            column,
-        )?;
+        let is_before = self.trigger.time == TriggerTime::Before;
+        let has_new = TriggerRow::New.exists_for(&self.trigger.event);
+        if !is_before || !has_new {
+            bail_parse_error!(
+                "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
+                column.as_str()
+            );
+        }
+        let (index, table_column) = assigned_column(self.table, column)?;
+        if table_column.is_rowid_alias() {
+            bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
+        }
         let parameter = self.inputs.param(TriggerRow::New, Some(index));
         visit_expr_with_subqueries_mut(&mut value, &mut self.row_references())?;
         let select = ast::Select {

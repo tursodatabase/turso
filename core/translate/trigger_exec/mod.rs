@@ -357,7 +357,7 @@ fn trigger_cmd_to_stmt(
 /// command `SELECT f('column', value)` with no other clause, where `f` is the
 /// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
 /// None for any other command.
-pub(crate) fn trigger_assignment<'a>(
+fn trigger_assignment<'a>(
     command: &'a ast::TriggerCmd,
     dialect: &dyn Dialect,
 ) -> Option<(ast::Name, &'a Expr)> {
@@ -394,39 +394,9 @@ pub(crate) fn trigger_assignment<'a>(
     Some((ast::Name::exact(sanitize_string(column)), value))
 }
 
-/// The index of the column of `table` that an assignment to NEW.`column`
-/// sets, in a trigger that fires on `event`, BEFORE the event if
-/// `is_before`. Refuses the assignments that a trigger cannot make: in a
-/// trigger that is not BEFORE INSERT or BEFORE UPDATE, and to the rowid.
-pub(super) fn new_row_column(
-    is_before: bool,
-    event: &TriggerEvent,
-    table: &BTreeTable,
-    column: &ast::Name,
-) -> Result<usize> {
-    let has_new = matches!(
-        event,
-        TriggerEvent::Insert | TriggerEvent::Update | TriggerEvent::UpdateOf(_)
-    );
-    if !is_before || !has_new {
-        bail_parse_error!(
-            "only a BEFORE INSERT or UPDATE trigger can set NEW.{}",
-            column.as_str()
-        );
-    }
-    let (index, table_column) = assigned_column(table, column)?;
-    if table_column.is_rowid_alias() {
-        bail_parse_error!("a trigger cannot set the rowid NEW.{}", column.as_str());
-    }
-    Ok(index)
-}
-
 /// The index and the definition of the column of `table` that an
 /// assignment to NEW sets.
-pub(crate) fn assigned_column<'a>(
-    table: &'a BTreeTable,
-    column: &ast::Name,
-) -> Result<(usize, &'a Column)> {
+fn assigned_column<'a>(table: &'a BTreeTable, column: &ast::Name) -> Result<(usize, &'a Column)> {
     let Some(found) = table.get_column(column.as_str()) else {
         bail_parse_error!("no such column: NEW.{}", column.as_str());
     };
