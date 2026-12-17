@@ -549,6 +549,8 @@ impl File for UnixFile {
 /// Append iovec entries for `buf` to `iovecs`, splitting `buf` into chunks of
 /// at most `MAX_PWRITE_LEN` bytes. Stops once `iovecs.len()` reaches `max_iovecs`.
 /// Returns the number of bytes consumed from `buf`.
+#[turso_macros::spec(ensures: |out| *out <= buf.len()
+    && iovecs.iter().all(|iovec| iovec.iov_len <= MAX_PWRITE_LEN))]
 fn buf_to_iovecs(buf: &[u8], iovecs: &mut Vec<libc::iovec>, max_iovecs: usize) -> usize {
     let mut slice = buf;
     while !slice.is_empty() && iovecs.len() < max_iovecs {
