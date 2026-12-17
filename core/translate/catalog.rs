@@ -241,6 +241,25 @@ impl<'a> CatalogContext<'a> {
         self.schema
     }
 
+    /// The context of a statement that the engine writes about its own
+    /// tables while it compiles the statement of this context. It has the
+    /// rules of every statement of the engine (see
+    /// [`crate::statement::StatementOrigin::is_engine`]): the dialect of the
+    /// engine, names looked up in every database, and no USAGE checks.
+    pub(super) fn for_engine_statement(&self) -> Self {
+        Self::new(
+            self.schema,
+            self.database_schemas,
+            self.temp_database,
+            self.attached_databases,
+            self.qualifiers,
+            self.symbol_table,
+            self.enable_custom_types,
+            self.dialect.get_internal_dialect(),
+            None,
+        )
+    }
+
     /// The typer of the dialect for the schema of the statement, which
     /// holds the types and functions of users. For code that holds a typed
     /// node or a typed column: only a dialect with a typer makes them.

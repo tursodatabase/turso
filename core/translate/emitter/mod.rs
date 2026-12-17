@@ -607,6 +607,26 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// Forks the resolver to compile a statement that the engine writes
+    /// about its own tables inside the statement of this resolver, such as
+    /// the `UPDATE sqlite_schema` of an `ALTER TABLE`. The statement of the
+    /// engine has the rules of the engine, as a statement that the engine
+    /// prepares has (see [`StatementOrigin::is_engine`]): the dialect of the
+    /// database does not resolve it, and the typer of that dialect does not
+    /// type it. The tables of the engine have no types of the dialect.
+    pub(super) fn fork_for_engine_statement(&self) -> Resolver<'a> {
+        let catalog = self.catalog.for_engine_statement();
+        let typing = crate::translate::typing::Typing::start(&catalog);
+        Resolver {
+            catalog,
+            role_is_not_superuser: false,
+            row_security_role: RoleId::SUPERUSER,
+            origin: StatementOrigin::InternalHelper,
+            typing,
+            ..self.fork()
+        }
+    }
+
     /// The outermost SELECT opens a scope but does not count as nesting.
     pub(super) fn remaining_query_depth(&self) -> usize {
         ast::MAX_QUERY_DEPTH + 1 - self.fork_shared.query_nesting_depth.get()
