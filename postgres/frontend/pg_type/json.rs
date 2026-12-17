@@ -2,11 +2,11 @@
 
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
-use crate::functions::{invalid_json, jsonb_text};
+use crate::functions::{invalid_json, jsonb_text, skip_json_whitespace};
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
+use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
 
 /// PostgreSQL's json: JSON text, stored exactly as it is written, with its
 /// spaces, the order of its fields and fields with the same name. Only the
@@ -148,6 +148,39 @@ fn jsonb_encode(value: &Value, _params: &[Value]) -> Result<Value> {
         Value::Null => Ok(Value::Null),
         Value::Blob(_) => Err(binary_jsonb()),
         other => jsonb_input(&other.to_string()),
+    }
+}
+
+/// PostgreSQL's `json_array_length(json)` and `jsonb_array_length(jsonb)`: the
+/// number of elements at the top level of an array. As in PostgreSQL, the
+/// strings of the document are not decoded, so `["\u0000"]` has one element.
+pub(crate) fn json_array_length(args: &[Value]) -> Result<Value> {
+    let json = match &args[0] {
+        Value::Text(text) => text.as_str(),
+        Value::Blob(_) => return Err(binary_jsonb()),
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "{other} is not a json value"
+            )))
+        }
+    };
+    let mut start = 0;
+    skip_json_whitespace(json.as_bytes(), &mut start);
+    let not_an_array = |kind: &str| {
+        sqlstate_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("cannot get array length of a {kind}"),
+            None,
+        )
+    };
+    match json.as_bytes().get(start) {
+        Some(b'[') => {
+            let elements: Vec<serde::de::IgnoredAny> =
+                serde_json::from_str(json).map_err(|_| invalid_json())?;
+            Ok(Value::from_i64(elements.len() as i64))
+        }
+        Some(b'{') => Err(not_an_array("non-array")),
+        _ => Err(not_an_array("scalar")),
     }
 }
 

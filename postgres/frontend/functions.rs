@@ -2526,7 +2526,7 @@ fn copy_without_null_fields(
     Ok(())
 }
 
-fn skip_json_whitespace(bytes: &[u8], pos: &mut usize) {
+pub(crate) fn skip_json_whitespace(bytes: &[u8], pos: &mut usize) {
     while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
         *pos += 1;
     }
