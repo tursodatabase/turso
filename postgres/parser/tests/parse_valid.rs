@@ -855,3 +855,16 @@ fn test_alter_table_attach_partition() {
         assert!(parse(sql).is_ok(), "Failed to parse: {sql}");
     }
 }
+
+/// The vendored libpg_query must have the grammar of the PostgreSQL version
+/// that the tests compare tursopg with. See pg_query/VENDORED.md.
+#[test]
+fn test_vendored_libpg_query_has_the_reference_postgresql_version() {
+    let reference = include_str!("../../version").trim();
+    let header = include_str!("../pg_query/libpg_query/pg_query.h");
+    let expected = format!("#define PG_VERSION \"{reference}\"");
+    assert!(
+        header.lines().any(|line| line == expected),
+        "pg_query/libpg_query/pg_query.h does not have `{expected}`"
+    );
+}
