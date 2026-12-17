@@ -2282,7 +2282,7 @@ impl Pager {
             // The local tip can include uncommitted spill frames, and the shared
             // tip can include commits newer than this reader's snapshot.
             let committed = wal.get_max_frame().min(wal.get_max_frame_in_wal());
-            if committed != 0 && committed >= wal.get_min_frame() {
+            if committed != 0 && committed > wal.backfill_frame() {
                 let frame = Arc::new(Buffer::new_temporary(
                     sqlite3_ondisk::WAL_FRAME_HEADER_SIZE + page_size as usize,
                 ));
