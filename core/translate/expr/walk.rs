@@ -425,7 +425,7 @@ pub fn expr_references_subquery_id(expr: &ast::Expr, subquery_id: TableInternalI
 /// EXISTS, `IN (SELECT ...)`, or `IN table`, which the binder reads as a subquery)
 /// or already resolved into a subquery result. Use [expr_references_any_subquery]
 /// to see only the results of planned subqueries.
-pub fn expr_contains_subquery(expr: &ast::Expr) -> bool {
+pub(in crate::translate) fn expr_contains_subquery(expr: &ast::Expr) -> bool {
     let mut found = false;
     let _ = walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
         if matches!(

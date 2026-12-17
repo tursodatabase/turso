@@ -322,7 +322,7 @@ impl<'a> CteScope<'a> {
     }
 
     /// Whether a CTE named `name`, a normalized name, is visible here.
-    pub(crate) fn defines(&self, name: &str) -> bool {
+    pub(super) fn defines(&self, name: &str) -> bool {
         self.find(name).is_some()
     }
 

@@ -138,7 +138,7 @@ pub(super) fn translate_between_expr(
 
 /// Emits one comparison from the saved left operand. The two bounds can
 /// require different types or affinities for that operand.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_between_comparison(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,

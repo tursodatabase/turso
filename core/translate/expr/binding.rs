@@ -102,7 +102,7 @@ pub struct BindScope<'a> {
     /// The clause is a copy bound only to inspect what its names stand for.
     /// Binding it adds nothing to a query, so a subquery that an alias names
     /// keeps the id it has. See [BindScope::detached].
-    pub(crate) inspect_only: bool,
+    pub(in crate::translate) inspect_only: bool,
 
     // Outputs.
     /// The lists of the query that the clause belongs to. Binding the clause
@@ -265,7 +265,7 @@ impl<'a> BindScope<'a> {
     /// The pattern lists every field on purpose. A field that is added later
     /// does not compile until someone decides how an inspecting bind treats
     /// it.
-    pub(crate) fn detached(&self) -> BindScope<'a> {
+    pub(in crate::translate) fn detached(&self) -> BindScope<'a> {
         let BindScope {
             aliases,
             aliases_before_columns,
