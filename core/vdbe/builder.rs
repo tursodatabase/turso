@@ -939,13 +939,19 @@ impl ProgramBuilder {
             next_free_cursor_id: 0,
             free_cursor_ids: Vec::new(),
             next_hash_table_id: HASH_TABLE_ID_BASE,
-            insns: take_spare_insns(opts.approx_num_insns),
+            insns: take_spare(
+                SPARE_INSNS.with(std::cell::Cell::take),
+                opts.approx_num_insns,
+            ),
             cursor_ref: Vec::with_capacity(opts.num_cursors),
             constant_spans: smallvec::SmallVec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
             expr_depth: 0,
-            label_to_resolved_offset: Vec::with_capacity(opts.approx_num_labels),
+            label_to_resolved_offset: take_spare(
+                SPARE_LABELS.with(std::cell::Cell::take),
+                opts.approx_num_labels,
+            ),
             max_label_anchor: None,
             explain: ExplainInfo::default(),
             parameters: Parameters::new(),
@@ -2855,6 +2861,13 @@ impl ProgramBuilder {
         sql: &str,
     ) -> crate::Result<PreparedProgram> {
         self.resolve_labels()?;
+        // The labels are resolved, so the next builder of this thread can use
+        // the emptied label list.
+        keep_spare(
+            std::mem::take(&mut self.label_to_resolved_offset),
+            MAX_SPARE_LABELS,
+            |list| SPARE_LABELS.with(|spare| spare.set(list)),
+        );
 
         // Fill in the is_index field on Next and Prev, now that we know all cursor types
         for insn in self.insns.iter_mut() {
@@ -2894,7 +2907,11 @@ impl ProgramBuilder {
         if insns_len <= 128 {
             let mut insns = Vec::with_capacity(insns_len);
             insns.append(&mut self.insns);
-            keep_spare_insns(std::mem::replace(&mut self.insns, insns));
+            keep_spare(
+                std::mem::replace(&mut self.insns, insns),
+                MAX_SPARE_INSNS,
+                |list| SPARE_INSNS.with(|spare| spare.set(list)),
+            );
         } else if self.insns.capacity() <= 2 * insns_len {
             self.insns.shrink_to_fit();
         }
@@ -2980,18 +2997,23 @@ impl ProgramBuilder {
 /// (16 KiB).
 const MAX_SPARE_INSNS: usize = 256;
 
+/// The largest spare label list that a thread keeps: 256 labels (2 KiB).
+const MAX_SPARE_LABELS: usize = 256;
+
 crate::thread::thread_local! {
     /// The instruction list of the last program of up to 128 instructions
     /// that a builder of this thread built, emptied, for the next builder.
     /// See [ProgramBuilder::build_prepared_program].
     static SPARE_INSNS: std::cell::Cell<Vec<Insn>> = const { std::cell::Cell::new(Vec::new()) };
+    /// The label list of the last builder of this thread that built its
+    /// program, emptied, for the next builder.
+    static SPARE_LABELS: std::cell::Cell<Vec<Option<InsnReference>>> =
+        const { std::cell::Cell::new(Vec::new()) };
 }
 
-/// An empty instruction list with room for at least `capacity` instructions.
-/// It is the spare list of this thread, if the thread has one that is large
-/// enough.
-fn take_spare_insns(capacity: usize) -> Vec<Insn> {
-    let spare = SPARE_INSNS.with(std::cell::Cell::take);
+/// An empty list with room for at least `capacity` items. It is `spare`, a
+/// spare list of this thread, if that list has room enough.
+fn take_spare<T>(spare: Vec<T>, capacity: usize) -> Vec<T> {
     if spare.capacity() >= capacity {
         spare
     } else {
@@ -2999,12 +3021,12 @@ fn take_spare_insns(capacity: usize) -> Vec<Insn> {
     }
 }
 
-/// Keeps `insns`, which is empty, as the spare list of this thread, unless
-/// it is larger than [MAX_SPARE_INSNS].
-fn keep_spare_insns(insns: Vec<Insn>) {
-    turso_assert!(insns.is_empty(), "a spare instruction list is empty");
-    if insns.capacity() <= MAX_SPARE_INSNS {
-        SPARE_INSNS.with(|spare| spare.set(insns));
+/// Gives `list`, which is empty, to `keep`, which keeps it as a spare list of
+/// this thread, unless the list has room for more than `max` items.
+fn keep_spare<T>(list: Vec<T>, max: usize, keep: impl FnOnce(Vec<T>)) {
+    turso_assert!(list.is_empty(), "a spare list is empty");
+    if list.capacity() <= max {
+        keep(list);
     }
 }
 
