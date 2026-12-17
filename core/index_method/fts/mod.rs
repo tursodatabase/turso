@@ -84,7 +84,7 @@ use rows::{
 };
 
 /// Name identifier for the FTS index method, used in `CREATE INDEX ... USING fts`.
-pub const FTS_INDEX_METHOD_NAME: &str = "fts";
+pub(crate) const FTS_INDEX_METHOD_NAME: &str = "fts";
 
 /// The schema objects of one FTS index: one internal table and one key-only
 /// index over `(path, chunk_no, bytes)`.
@@ -135,7 +135,7 @@ fn key_info() -> KeyInfo {
 }
 
 /// Memory budget for Tantivy's per-segment writer arena.
-pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Memory budget of the segment writer for each buffered document. A batch of
 /// `BATCH_COMMIT_SIZE` documents gets an initial term table of 2^15 entries,
@@ -148,7 +148,7 @@ const SEGMENT_MEMORY_BUDGET_BYTES_PER_DOC: usize = 1024;
 const MIN_SEGMENT_MEMORY_BUDGET_BYTES: usize = 32 * 1024;
 
 /// Chunk size (512 KiB) for splitting segment files into backing rows.
-pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
+const DEFAULT_CHUNK_SIZE: usize = 512 * 1024;
 
 /// Documents and tombstones buffered before an intra-statement flush builds
 /// an immutable segment. Statement end always flushes whatever is buffered.
@@ -229,7 +229,7 @@ crate::thread::thread_local! {
 /// Standalone function that can be used without an FTS index.
 /// It tokenizes both the query and text using Tantivy's default tokenizer,
 /// finds matching terms, and wraps them with the specified tags.
-pub fn fts_highlight(text: &str, query: &str, before_tag: &str, after_tag: &str) -> String {
+pub(crate) fn fts_highlight(text: &str, query: &str, before_tag: &str, after_tag: &str) -> String {
     if text.is_empty() || query.is_empty() {
         return text.to_string();
     }
@@ -696,7 +696,7 @@ pub struct FtsIndexAttachment {
 }
 
 /// Supported tokenizer names for FTS indexes
-pub const SUPPORTED_TOKENIZERS: &[&str] = &[
+const SUPPORTED_TOKENIZERS: &[&str] = &[
     "default",    // Tantivy default: lowercase + punctuation split + 40 char limit
     "en_stem",    // Like default, plus English stemming ("running" matches "runs")
     "ru_stem",    // Lowercase and apply Russian Snowball stemming
@@ -773,7 +773,7 @@ impl<T: TokenStream> TokenStream for RussianYoToYeTokenStream<'_, T> {
 }
 
 /// Supported keys in the WITH clause of an FTS index
-pub const SUPPORTED_WITH_KEYS: &[&str] = &[
+const SUPPORTED_WITH_KEYS: &[&str] = &[
     "tokenizer",
     "weights",
     "min_gram",
@@ -783,7 +783,7 @@ pub const SUPPORTED_WITH_KEYS: &[&str] = &[
 ];
 
 /// Ngram window used when `min_gram`/`max_gram` are not given.
-pub const DEFAULT_NGRAM_WINDOW: (usize, usize) = (2, 3);
+const DEFAULT_NGRAM_WINDOW: (usize, usize) = (2, 3);
 
 impl FtsIndexAttachment {
     #[aristo::intent(
@@ -807,10 +807,7 @@ impl FtsIndexAttachment {
 
     /// Build the attachment with already parsed query patterns, in the
     /// order of [`query_pattern_sql`].
-    pub(crate) fn with_patterns(
-        cfg: IndexMethodConfiguration,
-        patterns: Vec<Select>,
-    ) -> Result<Self> {
+    fn with_patterns(cfg: IndexMethodConfiguration, patterns: Vec<Select>) -> Result<Self> {
         // Validate WITH clause keys the same way bad values are validated:
         // a typo like `tokenzier` must be an error, not a silently different
         // index. Keys are matched case-insensitively.
@@ -1392,7 +1389,7 @@ impl FtsHitStream {
 /// `SegmentWriter`, then publishes the segment by inserting registry and
 /// chunk rows through the ordinary (MVCC-aware) backing cursor. Insert-only
 /// statements never load the existing index at all.
-pub struct FtsCursor {
+struct FtsCursor {
     allocator: DynAllocator,
     schema: Schema,
     rowid_field: Field,
