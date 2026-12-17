@@ -145,6 +145,11 @@ impl Connection {
     /// Drive the schema-rebuild phases held in `state` (must be `Building`).
     /// Yields IO; on completion installs the finished schema (including any
     /// ANALYZE statistics loaded from `sqlite_stat1`) and resets `state`.
+    #[turso_macros::spec(
+        requires: matches!(state, ReparseSchemaState::Building(_)),
+        ensures: |out| !matches!(out, Ok(crate::types::IOResult::Done(_)))
+            || matches!(state, ReparseSchemaState::Start),
+    )]
     fn drive_reparse_building(
         self: &Arc<Connection>,
         state: &mut ReparseSchemaState,
