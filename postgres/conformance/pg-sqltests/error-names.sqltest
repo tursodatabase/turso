@@ -10,6 +10,20 @@ setup odd_names {
     INSERT INTO "no such table" VALUES (1, 10), (2, 20);
 }
 
+@setup odd_names
+test insert-names-a-missing-column-called-already-exists {
+    INSERT INTO "no such table"("b already exists") VALUES (1);
+}
+@sqlstate 42703
+expect error {}
+
+@setup odd_names
+test select-names-a-missing-column-called-no-such-savepoint {
+    SELECT "no such savepoint" FROM "no such table";
+}
+@sqlstate 42703
+expect error {}
+
 test select-names-a-missing-column-called-no-such-table {
     CREATE TABLE t(a int);
     SELECT "no such table" FROM t;
@@ -19,6 +33,12 @@ expect error {}
 
 test select-calls-a-missing-function-called-no-such-table {
     SELECT "no such table"(1);
+}
+@sqlstate 42883
+expect error {}
+
+test select-calls-a-missing-function-called-no-such-column {
+    SELECT "no such column"(1);
 }
 @sqlstate 42883
 expect error {}
@@ -39,4 +59,24 @@ test nextval-of-missing-sequence-called-already-exists {
     SELECT nextval('"s already exists"');
 }
 @sqlstate 42P01
+expect error {}
+
+@setup odd_names
+test owned-by-missing-column-called-already-exists {
+    CREATE SEQUENCE s;
+    ALTER SEQUENCE s OWNED BY "no such table"."c already exists";
+}
+@sqlstate 42703
+expect error {}
+
+test unique-constraint-on-missing-column-called-already-exists {
+    CREATE TABLE t(a int, UNIQUE ("c already exists"));
+}
+@sqlstate 42703
+expect error {}
+
+test primary-key-on-missing-column-called-already-exists {
+    CREATE TABLE t(a int, PRIMARY KEY ("c already exists"));
+}
+@sqlstate 42703
 expect error {}

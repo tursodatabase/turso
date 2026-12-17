@@ -3833,7 +3833,7 @@ impl Schema {
                     if unique_set.columns.len() == 1 {
                         let col_name = &unique_set.columns.first().unwrap().name;
                         let Some((_, column)) = table.get_column(col_name) else {
-                            return Err(LimboError::ParseError(format!(
+                            return Err(LimboError::UndefinedColumn(format!(
                                 "Column {col_name} not found in table {}",
                                 table.name.key()
                             )));
@@ -3872,7 +3872,7 @@ impl Schema {
                         Vec::try_with_capacity_ext(unique_set.columns.len())?;
                     for unique_column in unique_set.columns.iter() {
                         let Some((pos_in_table, _)) = table.get_column(&unique_column.name) else {
-                            return Err(crate::LimboError::ParseError(format!(
+                            return Err(crate::LimboError::UndefinedColumn(format!(
                                 "Column {} not found in table {}",
                                 unique_column.name,
                                 table.name.key()
@@ -10028,7 +10028,7 @@ impl Index {
         let mut primary_keys = Vec::try_with_capacity_ext(column_count)?;
         for (i, (col_name, order)) in table.primary_key_columns.iter().enumerate() {
             let Some((pos_in_table, _)) = table.get_column(col_name) else {
-                return Err(crate::LimboError::ParseError(format!(
+                return Err(crate::LimboError::UndefinedColumn(format!(
                     "Column {} not found in table {}",
                     col_name,
                     table.name.key()
@@ -10091,7 +10091,7 @@ impl Index {
                 .enumerate()
                 .find(|(pos_in_table, _)| pos == pos_in_table)
             else {
-                return Err(crate::LimboError::ParseError(format!(
+                return Err(crate::LimboError::UndefinedColumn(format!(
                     "Unique constraint column not found in table {}",
                     table.name.key()
                 )));

@@ -58,6 +58,7 @@ pub(crate) fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::InvalidArgument(..)
         | LimboError::ParseError(..)
         | LimboError::UndefinedTable(..)
+        | LimboError::UndefinedColumn(..)
         | LimboError::UndefinedSequence { .. }
         | LimboError::DependentObjects(..)
         | LimboError::UndefinedObject { .. }

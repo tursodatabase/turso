@@ -829,7 +829,8 @@ impl InteractionType {
                 );
                 if let Some(
                     turso_core::LimboError::ParseError(e)
-                    | turso_core::LimboError::UndefinedTable(e),
+                    | turso_core::LimboError::UndefinedTable(e)
+                    | turso_core::LimboError::UndefinedColumn(e),
                 ) = &err
                 {
                     // Cross-connection sequence-schema lag is a benign

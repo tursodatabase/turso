@@ -152,6 +152,7 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::CheckpointFailed(_) => "CheckpointFailed",
         LimboError::ParseError(_)
         | LimboError::UndefinedTable(_)
+        | LimboError::UndefinedColumn(_)
         | LimboError::UndefinedSequence { .. } => "ParseError",
         LimboError::DependentObjects(_) => "DependentObjects",
         LimboError::TxError(_) => "TxError",

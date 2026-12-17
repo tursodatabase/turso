@@ -973,7 +973,7 @@ fn test_insert_with_column_names(tmp_db: TempDatabase) -> anyhow::Result<()> {
         Ok(_) => panic!("Expected error but query succeeded."),
         Err(error) => {
             let error_msg = match error {
-                LimboError::ParseError(msg) => msg,
+                LimboError::UndefinedColumn(msg) => msg,
                 _ => panic!("Unexpected {error}"),
             };
 

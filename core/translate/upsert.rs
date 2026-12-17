@@ -42,7 +42,7 @@ use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_upd
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
 use crate::Connection;
 use crate::{
-    bail_parse_error,
+    bail_error, bail_parse_error,
     error::SQLITE_CONSTRAINT_NOTNULL,
     schema::{Index, Table},
     translate::{
@@ -1780,7 +1780,7 @@ fn collect_set_clauses_for_upsert(
                 }
                 None => match rowid_name_column_index(table, &ident) {
                     Some(idx) => idx,
-                    None => bail_parse_error!("no such column: {}", cn),
+                    None => bail_error!(UndefinedColumn, "no such column: {}", cn),
                 },
             };
             if let Some(existing) = out.iter_mut().find(|(i, _)| *i == idx) {

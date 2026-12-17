@@ -996,6 +996,7 @@ impl DatabaseReplayGenerator {
             Err(
                 error @ (turso_core::LimboError::ParseError(_)
                 | turso_core::LimboError::UndefinedTable(_)
+                | turso_core::LimboError::UndefinedColumn(_)
                 | turso_core::LimboError::UndefinedSequence { .. }
                 | turso_core::LimboError::LexerError(_)),
             ) => {

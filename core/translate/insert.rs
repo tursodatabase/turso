@@ -3100,7 +3100,8 @@ fn bind_insert_columns(
             {
                 Ok(InsertTarget::Rowid(name))
             } else {
-                crate::bail_parse_error!(
+                crate::bail_error!(
+                    UndefinedColumn,
                     "table {} has no column named {}",
                     &table.legacy_name(),
                     key

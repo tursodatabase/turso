@@ -1425,7 +1425,8 @@ pub(super) fn translate_alter_sequence_owned_by(
                 .get_column(column.as_str())
                 .map(|(_, column)| column.name.clone())
             else {
-                bail_parse_error!(
+                bail_error!(
+                    UndefinedColumn,
                     "column \"{}\" of relation \"{normalized_table}\" does not exist",
                     column.as_str()
                 );

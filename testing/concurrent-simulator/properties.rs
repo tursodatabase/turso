@@ -330,6 +330,7 @@ impl Property for FtsResultComparisonProperty {
             Err(
                 err @ (LimboError::ParseError(_)
                 | LimboError::UndefinedTable(_)
+                | LimboError::UndefinedColumn(_)
                 | LimboError::UndefinedSequence { .. }
                 | LimboError::InvalidArgument(_)),
             ) => {
@@ -389,6 +390,7 @@ impl Property for ScanConsistencyProperty {
             Err(
                 err @ (LimboError::ParseError(_)
                 | LimboError::UndefinedTable(_)
+                | LimboError::UndefinedColumn(_)
                 | LimboError::UndefinedSequence { .. }
                 | LimboError::InvalidArgument(_)),
             ) => {
