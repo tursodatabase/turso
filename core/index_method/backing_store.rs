@@ -154,7 +154,10 @@ pub struct BackingIndex {
 impl BackingIndex {
     /// An index on a table that core created for the method.
     // Only the FTS index method calls this function.
-    #[cfg_attr(not(feature = "fts"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "fts", not(target_family = "wasm"))),
+        expect(dead_code)
+    )]
     pub(super) fn on_backing_table(
         table: &BackingTable,
         name: impl Into<String>,
@@ -347,7 +350,10 @@ impl BackingStore {
     }
 
     // Only the FTS index method calls this function.
-    #[cfg_attr(not(feature = "fts"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "fts", not(target_family = "wasm"))),
+        expect(dead_code)
+    )]
     pub(super) fn root_page(&self) -> i64 {
         self.root_page
     }
