@@ -10,9 +10,7 @@ use turso_ext::{ConstraintInfo, ConstraintUsage, ResultCode};
 use crate::alloc::{TryClone, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::translate::collate::comparison_collation;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{
-    as_binary_components, do_comparison_affinity, walk_expr, WalkControl,
-};
+use crate::translate::expr::{comparison_of, do_comparison_affinity, walk_expr, WalkControl};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::optimizer::constraints::{
     convert_to_vtab_constraint, ordered_ephemeral_key_columns, partial_index,
@@ -1493,12 +1491,12 @@ pub(super) fn tables_in_hashable_equal_test(
     subqueries: &[NonFromClauseSubquery],
     resolver: &Resolver,
 ) -> Result<Option<(TableInternalId, TableInternalId)>> {
-    let Ok(Some((left, operator, right))) = as_binary_components(expr) else {
+    let Ok(Some(comparison)) = comparison_of(expr) else {
         return Ok(None);
     };
-    if !matches!(operator.as_ast_operator(), Some(ast::Operator::Equals)) {
+    let Some((left, right)) = comparison.equality_operands() else {
         return Ok(None);
-    }
+    };
     let (Some(left_table), Some(right_table)) = (one_table_in_expr(left), one_table_in_expr(right))
     else {
         return Ok(None);

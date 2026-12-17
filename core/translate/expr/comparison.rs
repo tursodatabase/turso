@@ -4,6 +4,8 @@
 //! can use the term, asks it here. So each step reads every kind of
 //! comparison node in the same way.
 
+use std::borrow::Cow;
+
 use super::{as_binary_components, comparison_affinity, get_expr_affinity, truth_test_rhs};
 use crate::ast;
 use crate::translate::collate::{comparison_collation, in_list_collation, CollationSeq};
@@ -85,6 +87,20 @@ pub(crate) struct KeyUse {
     /// The term can be true when the probe is NULL. See
     /// [crate::translate::optimizer::constraints::Constraint::null_matching].
     pub(in crate::translate) null_matching: bool,
+}
+
+/// How a hash table finds the pairs of rows for which a [Comparison] is
+/// true. The table keeps the key of each row of one operand, the build
+/// operand, and the statement looks up the key of each row of the other
+/// operand, the probe operand.
+pub(crate) struct HashUse<'a> {
+    /// The key of a row of the build operand.
+    pub(in crate::translate) build_key: Cow<'a, ast::Expr>,
+    /// The key of a row of the probe operand.
+    pub(in crate::translate) probe_key: Cow<'a, ast::Expr>,
+    /// How the hash table hashes and compares two keys. It can hash
+    /// ([CollationSeq::can_hash]).
+    pub(in crate::translate) collation: CollationSeq,
 }
 
 /// The comparison that `expr` is, or None when it is no comparison of a
@@ -176,6 +192,57 @@ impl<'a> Comparison<'a> {
                 }))
             }
         }
+    }
+
+    /// The two operands, when the term can be a test that two values are
+    /// equal, which a hash table can serve: `=` of the engine. None for each
+    /// other term. A caller reads the operands to decide that it has no use
+    /// for [Comparison::hash_use], which costs more.
+    pub(in crate::translate) fn equality_operands(&self) -> Option<(&'a ast::Expr, &'a ast::Expr)> {
+        let Rhs::Value(rhs) = self.rhs else {
+            return None;
+        };
+        match self.rule {
+            Rule::Engine(operator) => {
+                matches!(operator.as_ast_operator(), Some(ast::Operator::Equals))
+                    .then_some((self.lhs, rhs))
+            }
+        }
+    }
+
+    /// How a hash table that keeps the rows of the operand on `build_side`
+    /// finds the pairs of rows for which the term is true, or None when a
+    /// hash table cannot find them. The engine applies
+    /// [Comparison::conversion] to each key before the hash table reads it.
+    pub(in crate::translate) fn hash_use(
+        &self,
+        build_side: BinaryExprSide,
+        context: &ExprContext<'_, '_>,
+    ) -> Result<Option<HashUse<'a>>> {
+        let Some((lhs, rhs)) = self.equality_operands() else {
+            return Ok(None);
+        };
+        let (lhs_key, rhs_key, collation) = match self.rule {
+            Rule::Engine(_) => {
+                // The operands are the keys, and the hash table compares two
+                // keys as the term compares its operands. So values that the
+                // collation calls equal must get the same hash.
+                let collation = comparison_collation(lhs, rhs, context)?;
+                (Cow::Borrowed(lhs), Cow::Borrowed(rhs), collation)
+            }
+        };
+        if !collation.can_hash() {
+            return Ok(None);
+        }
+        let (build_key, probe_key) = match build_side {
+            BinaryExprSide::Lhs => (lhs_key, rhs_key),
+            BinaryExprSide::Rhs => (rhs_key, lhs_key),
+        };
+        Ok(Some(HashUse {
+            build_key,
+            probe_key,
+            collation,
+        }))
     }
 
     /// The collation that the term compares with, or None for a term that

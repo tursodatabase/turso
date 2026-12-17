@@ -16,8 +16,8 @@ use crate::{
         collate::{expr_text_collation, CollationSeq},
         emitter::{Resolver, UpdateRowSource},
         expr::{
-            as_binary_components, expr_data_type, get_expr_affinity, lookup_unqualified_column,
-            StorageClassMask,
+            comparison_of, expr_data_type, get_expr_affinity, lookup_unqualified_column,
+            Comparison, HashUse, StorageClassMask,
         },
         expr_context::{ExprContext, TableMetadata},
         expression_index::{index_expression_position, schema_expr_is, single_table_column_usage},
@@ -3178,10 +3178,7 @@ pub struct HashJoinKey {
 impl HashJoinKey {
     /// Get the build table's expression from the WHERE clause.
     pub fn get_build_expr<'a>(&self, where_clause: &'a [WhereTerm]) -> &'a ast::Expr {
-        let where_term = &where_clause[self.where_clause_idx];
-        let Ok(Some((lhs, _, rhs))) = as_binary_components(&where_term.expr) else {
-            panic!("HashJoinKey: expected a valid binary expression");
-        };
+        let (lhs, rhs) = self.operands(where_clause);
         if self.build_side == BinaryExprSide::Lhs {
             lhs
         } else {
@@ -3191,15 +3188,45 @@ impl HashJoinKey {
 
     /// Get the probe table's expression from the WHERE clause.
     pub fn get_probe_expr<'a>(&self, where_clause: &'a [WhereTerm]) -> &'a ast::Expr {
-        let where_term = &where_clause[self.where_clause_idx];
-        let Ok(Some((lhs, _, rhs))) = as_binary_components(&where_term.expr) else {
-            panic!("HashJoinKey: expected a valid binary expression");
-        };
+        let (lhs, rhs) = self.operands(where_clause);
         if self.build_side == BinaryExprSide::Lhs {
             rhs // probe is the opposite side
         } else {
             lhs
         }
+    }
+
+    /// How the hash table of the join, which keeps the rows of the build
+    /// table, finds the pairs of rows that pass the term of this key.
+    pub(super) fn hash_use<'a>(
+        &self,
+        where_clause: &'a [WhereTerm],
+        context: &ExprContext<'_, '_>,
+    ) -> Result<HashUse<'a>> {
+        let Some(hash_use) = self
+            .comparison(where_clause)
+            .hash_use(self.build_side, context)?
+        else {
+            panic!("HashJoinKey: the planner chose a term that a hash table can serve");
+        };
+        Ok(hash_use)
+    }
+
+    /// The term of this key in the WHERE clause.
+    pub(super) fn comparison<'a>(&self, where_clause: &'a [WhereTerm]) -> Comparison<'a> {
+        let where_term = &where_clause[self.where_clause_idx];
+        let Ok(Some(comparison)) = comparison_of(&where_term.expr) else {
+            panic!("HashJoinKey: expected a valid binary expression");
+        };
+        comparison
+    }
+
+    /// The left and the right operand of the term of this key.
+    fn operands<'a>(&self, where_clause: &'a [WhereTerm]) -> (&'a ast::Expr, &'a ast::Expr) {
+        let Some(operands) = self.comparison(where_clause).equality_operands() else {
+            panic!("HashJoinKey: expected a valid binary expression");
+        };
+        operands
     }
 }
 
