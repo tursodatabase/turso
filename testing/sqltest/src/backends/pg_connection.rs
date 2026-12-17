@@ -1,6 +1,7 @@
 use super::{BackendError, QueryResult};
 use std::time::Duration;
 use turso_pg_client::{BackendEvent, ConnParams, PgConn, error_message};
+use turso_pg_parser::pg_query;
 
 /// One connection to a server that speaks the PostgreSQL wire protocol.
 pub struct PgConnection {

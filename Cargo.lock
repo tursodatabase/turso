@@ -4379,22 +4379,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pg_query"
-version = "18.1.0"
-dependencies = [
- "bindgen 0.66.1",
- "cc",
- "fs_extra",
- "glob",
- "itertools 0.10.5",
- "prost 0.13.5",
- "prost-build",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "pgwire"
 version = "0.36.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6139,13 +6123,13 @@ name = "sql_gen"
 version = "0.9.0-pre.10"
 dependencies = [
  "anarchist-readable-name-generator-lib",
- "pg_query",
  "proptest",
  "rand 0.9.4",
  "serde",
  "sql_gen_macros",
  "strum",
  "turso_pg_client",
+ "turso_pg_parser",
 ]
 
 [[package]]
@@ -6202,7 +6186,6 @@ dependencies = [
  "miette",
  "num_cpus",
  "owo-colors 4.2.3",
- "pg_query",
  "pretty_assertions",
  "query-result-oracle",
  "rand 0.9.4",
@@ -6218,6 +6201,7 @@ dependencies = [
  "turso_ast",
  "turso_parser",
  "turso_pg_client",
+ "turso_pg_parser",
 ]
 
 [[package]]
@@ -7452,7 +7436,6 @@ dependencies = [
  "chrono",
  "hex",
  "parking_lot",
- "pg_query",
  "rustc-hash 2.1.1",
  "ryu",
  "serde",
@@ -7508,10 +7491,10 @@ dependencies = [
  "comfy-table",
  "hegeltest",
  "indicatif",
- "pg_query",
  "serde",
  "serde_json",
  "tempfile",
+ "turso_pg_parser",
  "url",
 ]
 
@@ -7519,9 +7502,17 @@ dependencies = [
 name = "turso_pg_parser"
 version = "0.9.0-pre.10"
 dependencies = [
+ "bindgen 0.66.1",
+ "cc",
  "criterion",
- "pg_query",
+ "fs_extra",
+ "glob",
+ "itertools 0.14.0",
  "phf",
+ "prost 0.13.5",
+ "prost-build",
+ "serde",
+ "serde_json",
  "thiserror 2.0.16",
  "turso_ast",
  "turso_pg_catalog",

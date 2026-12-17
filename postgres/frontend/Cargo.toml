@@ -38,7 +38,6 @@ turso_pg_tz = { workspace = true }
 turso_sqlite = { workspace = true }
 
 [dev-dependencies]
-pg_query = { workspace = true }
 turso_pg_client = { workspace = true }
 turso_core = { workspace = true, features = ["allocation_metric", "io_memory_yield", "test_helper"] }
 

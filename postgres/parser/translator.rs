@@ -3,7 +3,6 @@
 // This module translates pg_query's PostgreSQL AST into Turso's SQL AST
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
-use crate::pg_query;
 use crate::functions::{
     datetime_result_type, immutability_of, is_operator_function_of_time, is_system_column, pg_func,
 };
@@ -11,6 +10,7 @@ use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
     schema_qualifier, strip_mangled_prefix, unqualified_name,
 };
+use crate::pg_query;
 use crate::policy_condition::written_condition;
 use crate::role_keyword::RoleKeyword;
 use crate::sqlstate::{

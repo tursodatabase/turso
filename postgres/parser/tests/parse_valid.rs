@@ -868,14 +868,14 @@ fn test_prepare_keeps_the_case_of_a_named_argument() {
 }
 
 /// The vendored libpg_query must have the grammar of the PostgreSQL version
-/// that the tests compare tursopg with. See postgres/pg_query/VENDORED.md.
+/// that the tests compare tursopg with. See pg_query/VENDORED.md.
 #[test]
 fn test_vendored_libpg_query_has_the_reference_postgresql_version() {
     let reference = include_str!("../../version").trim();
-    let header = include_str!("../../pg_query/libpg_query/pg_query.h");
+    let header = include_str!("../pg_query/libpg_query/pg_query.h");
     let expected = format!("#define PG_VERSION \"{reference}\"");
     assert!(
         header.lines().any(|line| line == expected),
-        "postgres/pg_query/libpg_query/pg_query.h does not have `{expected}`"
+        "pg_query/libpg_query/pg_query.h does not have `{expected}`"
     );
 }

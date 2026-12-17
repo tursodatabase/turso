@@ -162,16 +162,16 @@ port to Rust of parts of src/backend/utils/adt/numeric.c of PostgreSQL:
 
 The PostgreSQL frontend vendors the default bool, integer, float, and bytea
 text-formatting routines from pgwire 0.36.3 in
-postgres/frontend/copy/pgwire_text.rs, with local buffer and API adaptations:
+postgres/frontend/text/pgwire_text.rs, with local buffer and API adaptations:
 
 * License: licenses/pgwire-mit-license.md (MIT License)
 * Homepage: https://github.com/sunng87/pgwire
 
-postgres/pg_query is a copy of pg_query, distributed by pganalyze, from our fork
-tursodatabase/pg_query.rs. It contains libpg_query, distributed by pganalyze,
+postgres/parser/pg_query is a copy of pg_query, distributed by pganalyze, from our
+fork tursodatabase/pg_query.rs. It contains libpg_query, distributed by pganalyze,
 which contains parts of the source code of PostgreSQL 18.7. libpg_query contains
 upb with utf8_range, distributed by Google, and xxHash, distributed by Yann
-Collet. postgres/pg_query/VENDORED.md lists the changes to these files:
+Collet. postgres/parser/pg_query/VENDORED.md lists the changes to these files:
 
 * License: licenses/pg_query-mit-license.md (MIT License)
 * License: licenses/libpg_query-bsd-license.md (BSD 3-Clause License)

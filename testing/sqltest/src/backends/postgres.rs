@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use turso_pg_client::{BackendEvent, ConnParams, PgConn, error_message};
+use turso_pg_parser::pg_query;
 
 /// How many CREATE DATABASE and DROP DATABASE statements run at the same time.
 const MAX_ADMIN_STATEMENTS: usize = 4;

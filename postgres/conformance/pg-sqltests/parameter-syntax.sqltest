@@ -1,7 +1,7 @@
 # The grammar of PostgreSQL accepts a parameter such as $1 only where an
 # expression can be. Two patches of libpg_query accept more: a parameter in
 # other places, and junk after a parameter. The vendored libpg_query in
-# postgres/pg_query does not have these patches, so tursopg refuses this SQL
+# postgres/parser/pg_query does not have these patches, so tursopg refuses this SQL
 # with the syntax error of PostgreSQL.
 
 @database :memory:

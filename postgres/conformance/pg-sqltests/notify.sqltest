@@ -1,6 +1,6 @@
 # The payload of NOTIFY is a string constant in the grammar of PostgreSQL.
 # A patch of libpg_query also accepts a parameter. The vendored libpg_query in
-# postgres/pg_query does not have this patch, so tursopg refuses a parameter
+# postgres/parser/pg_query does not have this patch, so tursopg refuses a parameter
 # with the syntax error of PostgreSQL. The error comes before the check that
 # refuses NOTIFY, because PostgreSQL refuses this SQL in its grammar.
 
