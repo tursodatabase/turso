@@ -233,7 +233,6 @@ expect @tursopg error {}
 
 # E-130: ADD CONSTRAINT UNIQUE on the column of an int PRIMARY KEY
 @setup t_id_s_with_rows
-@compat-gap "syntax:alter-table"
 test add-constraint-unique-on-the-column-of-the-primary-key {
     ALTER TABLE t ADD UNIQUE (id);
     SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'u';
@@ -241,8 +240,6 @@ test add-constraint-unique-on-the-column-of-the-primary-key {
 expect {
     t_id_key
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-131: a string constant that is a boolean as the condition of CHECK
 @setup t_id_s_with_rows

@@ -17791,6 +17791,7 @@ pub fn op_alter_column(
 
     let conn = connection.clone();
 
+    let dialect = conn.dialect();
     let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)
@@ -17803,7 +17804,7 @@ pub fn op_alter_column(
         let new_column = table
             .btree()
             .expect("only btree tables can be altered")
-            .column_for_alter(*column_index, definition, schema);
+            .column_for_alter(*column_index, definition, schema, &*dialect);
         (old_column_name, table.is_strict(), new_column)
     });
     let new_column = new_column?;

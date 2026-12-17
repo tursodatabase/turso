@@ -145,6 +145,92 @@ pub struct PostgreSQLTranslator {
     parameter_types: Vec<ast::Type>,
 }
 
+/// PostgreSQL keeps one index for a PRIMARY KEY and a UNIQUE constraint on
+/// exactly the same columns, in the same order, so such a UNIQUE constraint
+/// is dropped. The key takes the name of the dropped constraint when it has
+/// none, as PostgreSQL does.
+fn merge_unique_with_primary_key(
+    columns: &mut [ast::ColumnDefinition],
+    constraints: &mut Vec<ast::NamedTableConstraint>,
+) {
+    let key = constraints
+        .iter()
+        .find_map(|c| match &c.constraint {
+            ast::TableConstraint::PrimaryKey { columns, .. } => Some(
+                columns
+                    .iter()
+                    .filter_map(|c| match c.expr.as_ref() {
+                        ast::Expr::Id(name) => Some(name.as_str().to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<String>>(),
+            ),
+            _ => None,
+        })
+        .or_else(|| {
+            columns.iter().find_map(|col| {
+                col.constraints
+                    .iter()
+                    .any(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+                    .then(|| vec![col.col_name.as_str().to_string()])
+            })
+        });
+    let Some(key) = key else { return };
+    let key: Vec<&str> = key.iter().map(String::as_str).collect();
+    let mut dropped_name = None;
+    constraints.retain(|c| match &c.constraint {
+        ast::TableConstraint::Unique { columns, .. } => {
+            let unique: Vec<&str> = columns
+                .iter()
+                .filter_map(|c| match c.expr.as_ref() {
+                    ast::Expr::Id(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if unique != key {
+                return true;
+            }
+            dropped_name = dropped_name.take().or_else(|| c.name.clone());
+            false
+        }
+        _ => true,
+    });
+    if let [only] = key.as_slice() {
+        for col in columns
+            .iter_mut()
+            .filter(|col| col.col_name.as_str() == *only)
+        {
+            col.constraints.retain(|c| {
+                if !matches!(c.constraint, ast::ColumnConstraint::Unique(_)) {
+                    return true;
+                }
+                dropped_name = dropped_name.take().or_else(|| c.name.clone());
+                false
+            });
+        }
+    }
+    let Some(dropped_name) = dropped_name else {
+        return;
+    };
+    if let Some(key) = constraints
+        .iter_mut()
+        .find(|c| matches!(c.constraint, ast::TableConstraint::PrimaryKey { .. }))
+    {
+        if key.name.is_none() {
+            key.name = Some(dropped_name);
+        }
+        return;
+    }
+    for col in columns.iter_mut() {
+        for c in col.constraints.iter_mut() {
+            if matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }) && c.name.is_none()
+            {
+                c.name = Some(dropped_name.clone());
+            }
+        }
+    }
+}
+
 impl PostgreSQLTranslator {
     pub fn new() -> Self {
         Self::default()
@@ -859,6 +945,7 @@ impl PostgreSQLTranslator {
             }
         }
 
+        merge_unique_with_primary_key(&mut columns, &mut table_constraints);
         let stmt = ast::Stmt::CreateTable {
             temporary: false,
             if_not_exists: create.if_not_exists,
