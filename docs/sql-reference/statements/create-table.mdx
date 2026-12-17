@@ -89,7 +89,7 @@ CREATE TABLE users (
 
 When a column is declared as `INTEGER PRIMARY KEY`, it becomes an alias for the internal `rowid`, and inserted integer values are used as the row identifier directly. This is the most efficient primary key form.
 
-The PostgreSQL frontend exposes primary keys through its system catalogs, including an index entry for `INTEGER PRIMARY KEY`. This lets `pg_dump` include the primary key constraint without creating a separate physical index for the rowid. These catalog-only indexes use `__turso_internal_pk_index_<table>` names, adding leading underscores when a name is taken. Primary-key constraint names are independent of these internal index names. The PostgreSQL frontend rejects databases containing `WITHOUT ROWID` tables with an error when loading their schema.
+The PostgreSQL frontend exposes primary keys through its system catalogs, including an index entry for `INTEGER PRIMARY KEY`. This lets `pg_dump` include the primary key constraint without creating a separate physical index for the rowid. These catalog-only indexes use `__turso_internal_pk_index_<table>` names, adding leading underscores when a name is taken. Primary-key constraint names are independent of these internal index names. The PostgreSQL frontend rejects databases containing `WITHOUT ROWID` tables with an error when loading their schema. Turso keeps the name prefixes `sqlite_` and `__turso_` for its own objects. A table, index, view, trigger or sequence cannot have a name with one of these prefixes: the SQLite frontend refuses it with "Object name reserved for internal use", and the PostgreSQL frontend refuses it with SQLSTATE 0A000 (feature_not_supported).
 
 #### AUTOINCREMENT
 
@@ -146,6 +146,10 @@ CREATE TABLE accounts (
 ```
 
 In the PostgreSQL frontend, a `UNIQUE` or `PRIMARY KEY` constraint, of a column or of the table, cannot have a `json` column or a column of a domain over `json`: the statement fails with SQLSTATE `42704`, as in PostgreSQL, because `json` has no default B-tree operator class.
+
+In the PostgreSQL frontend, such a constraint also cannot have a `jsonb` column, an array column, or a column of type `timetz`, `money`, `bit`, `varbit`, `pg_lsn`, `macaddr8` or `oidvector`, or a column of a domain over one of these types: the statement fails with SQLSTATE `0A000`, where PostgreSQL accepts it.
+
+In the PostgreSQL frontend, a column of an enum type can have a `UNIQUE` or `PRIMARY KEY` constraint, and a foreign key can reference it.
 
 ### DEFAULT
 
@@ -333,6 +337,8 @@ The PostgreSQL frontend rejects a `CREATE TABLE` with a foreign key that referen
 When foreign key checks are on, the PostgreSQL frontend compares a child key with a parent key as PostgreSQL does. A `date` key and a `timestamp` or `timestamptz` key compare as the timestamp at midnight of the date. Thus the `date` child key `2024-01-01` references the `timestamp` parent key `2024-01-01 00:00:00`, but not the parent key `2024-01-01 12:00:00`. When the operator class of the parent key has no `=` operator for the type of the child key, the child key is first cast to the type of the operator class, as in PostgreSQL. Thus a `char(5)` child key loses the spaces at its end, so the child key `'ab'` references the `text` parent key `'ab'`, and a `numeric` child key is rounded to `float8` before it is compared with a `float8` parent key. As in PostgreSQL, a search for the child rows of such a key cannot use an index on the child key, so a `DELETE` or `UPDATE` of a parent key reads all rows of the child table.
 
 PostgreSQL checks the key of a child row that an `UPDATE` writes only when the key changes, or when the current transaction inserted the row. Turso does not record which transaction inserted a row. So in the PostgreSQL frontend, an `UPDATE` that writes the same key to a child row without a parent row fails with SQLSTATE `0A000` (feature not supported), where PostgreSQL can accept it. Examples are `UPDATE c SET k = k` on such a row, and an `ON UPDATE CASCADE` that moves a `timestamp` parent key from midnight to another time of the same day, which writes the same key to each `date` child row. An `ON DELETE SET DEFAULT` or `ON UPDATE SET DEFAULT` action is an exception: as in PostgreSQL, a default that equals the removed parent key fails with SQLSTATE `23503`. A key whose parent row an earlier change of the same statement removed, or that an earlier action of the same statement wrote, is an exception too, unless the action of that key itself writes the row, as in the `ON UPDATE CASCADE` example. Such a key is checked as PostgreSQL checks it: the statement fails with SQLSTATE `23503` if the key has no parent row at the end of the statement, and succeeds if a later row gives the key a parent. An example is `UPDATE t SET id = id + 10` on a table `t` whose rows reference other rows of `t`.
+
+In the PostgreSQL frontend, an `UPDATE` changes a key that a foreign key references when the stored bytes of the key change, as in PostgreSQL. A new key that is equal to the old one can have other bytes: the `numeric` value `1.00` for `1.0`, the `float8` value `-0` for `0`, or the `interval` value `24 hours` for `1 day`. Such an `UPDATE` runs the `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` action, so `ON UPDATE CASCADE` gives each child row the new bytes, and `ON UPDATE RESTRICT` fails with SQLSTATE `23001` when a child row references the key. `ON UPDATE NO ACTION` passes, because the new key is equal to the old one. In the SQLite frontend, an `UPDATE` changes such a key when the new value is not equal to the old one, as in SQLite.
 
 #### Syntax
 
