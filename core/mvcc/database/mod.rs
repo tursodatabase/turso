@@ -7234,6 +7234,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Use this anywhere the commit state machine would otherwise call
     /// `remove_tx` directly. Other call sites that don't have a connection
     /// context (e.g. tests poking internal state) keep using `remove_tx`.
+    #[spec(requires: self.txs.get(&tx_id).is_none_or(|entry| {
+        let tx = entry.value();
+        matches!(tx.state.load(), TransactionState::Committed(_))
+            && tx.commit_dep_counter.load(Ordering::Acquire) == 0
+    }))]
     fn finish_committed_tx(&self, tx_id: TxID, conn: &Connection, db_id: usize) {
         conn.set_mv_tx_for_db(db_id, None);
         self.remove_tx(tx_id);
