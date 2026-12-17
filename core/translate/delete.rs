@@ -88,10 +88,10 @@ fn validate_delete(
 }
 
 pub(super) struct BoundDelete {
-    tables: TableReferences,
+    pub(super) tables: TableReferences,
     predicates: Vec<super::plan::WhereTerm>,
     where_subqueries: Vec<super::plan::NonFromClauseSubquery>,
-    returning: BoundReturning,
+    pub(super) returning: BoundReturning,
     command: Command,
     has_where_clause: bool,
 }

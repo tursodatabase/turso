@@ -585,7 +585,7 @@ pub(super) struct BoundUpdate {
     set_queries: Vec<NonFromClauseSubquery>,
     where_queries: Vec<NonFromClauseSubquery>,
     set_aggregates: Vec<Aggregate>,
-    returning: Option<(TableReferences, BoundReturning)>,
+    pub(super) returning: Option<(TableReferences, BoundReturning)>,
 }
 
 fn bind_update_clauses(

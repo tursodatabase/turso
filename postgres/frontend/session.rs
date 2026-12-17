@@ -235,6 +235,24 @@ impl PgConnection {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn analyze(
+        &self,
+        sql: &str,
+    ) -> crate::Result<(Vec<Option<turso_core::ast::DialectType>>, usize)> {
+        let Translation::Translated(stmt) = translate_statement(&self.inner, sql)? else {
+            return Err(crate::error::not_supported("analysis of a frontend command").into());
+        };
+        let translated = stmt.translated;
+        let turso_core::ast::Cmd::Stmt(query) = translated.cmd else {
+            return Err(crate::error::not_supported("analysis of EXPLAIN").into());
+        };
+        if !translated.prereqs.is_empty() || !translated.postreqs.is_empty() {
+            return Err(crate::error::not_supported("analysis of a multi-step command").into());
+        }
+        Ok(self.inner().analyze_query(query).map_err(schema_error)?)
+    }
+
     pub fn prepare(&self, sql: impl AsRef<str>) -> crate::Result<crate::Statement> {
         prepare_statement(&self.inner, sql.as_ref()).map_err(Into::into)
     }
