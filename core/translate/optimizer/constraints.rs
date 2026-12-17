@@ -1589,6 +1589,7 @@ pub fn usable_constraints_for_lhs_mask(
 /// Like [usable_constraints_for_lhs_mask], but it writes the refs into `usable`,
 /// which must be empty. A caller that tries many candidates can use one buffer
 /// for all of them, and the refs are not copied when the function returns.
+#[turso_macros::spec(ensures: usable_constraints_form_seek_prefix(usable))]
 pub fn fill_usable_constraints_for_lhs_mask(
     constraints: &[Constraint],
     refs: &[ConstraintRef],
@@ -1734,6 +1735,17 @@ pub fn fill_usable_constraints_for_lhs_mask(
         usable.push(constraint_group);
         current_required_column_pos += 1;
     }
+}
+
+/// Checks the B-tree prefix rules of [usable_constraints_for_lhs_mask]: the
+/// index columns are 0, 1, 2, ... and only the last column can be a range.
+#[cfg(anodized_panic)]
+fn usable_constraints_form_seek_prefix(usable: &[RangeConstraintRef]) -> bool {
+    usable
+        .iter()
+        .enumerate()
+        .all(|(pos, cref)| cref.index_col_pos == pos)
+        && usable.iter().rev().skip(1).all(|cref| cref.eq.is_some())
 }
 
 pub fn usable_constraints_for_join_order<'a>(

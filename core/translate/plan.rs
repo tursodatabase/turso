@@ -1856,6 +1856,12 @@ pub fn unqualified_column_sources<'a, S>(
 /// ```
 ///
 /// The planner and view metadata both use this, so they report the same errors.
+#[turso_macros::spec(ensures: |out| match out {
+    Ok(found) => (has_right_or_full_join || found.len() <= 1)
+        && found.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && found.last().is_none_or(|&(source_index, _)| source_index < sources.len()),
+    Err(_) => true,
+})]
 pub fn left_using_column_sources<'a, S>(
     rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
@@ -2867,6 +2873,7 @@ impl<T: From<usize>> BitSet<T>
 where
     usize: From<T>,
 {
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     #[inline]
     pub fn set(&mut self, index: T) -> Result<(), alloc::TryReserveError> {
         let index: usize = index.into();
@@ -2907,6 +2914,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     pub fn clear(&mut self, index: T) {
         let index: usize = index.into();
         if index < Self::INLINE_BITS {
@@ -2975,6 +2983,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     pub fn subtract(&mut self, other: &Self) {
         self.inline &= !other.inline;
         if let (Some(self_ov), Some(other_ov)) = (&mut self.overflow, &other.overflow) {
@@ -2985,6 +2994,7 @@ where
         }
     }
 
+    #[turso_macros::spec(maintains: self.overflow_is_trimmed())]
     #[inline]
     pub fn union_with(&mut self, other: &Self) -> Result<(), alloc::TryReserveError> {
         self.inline |= other.inline;
@@ -3118,6 +3128,10 @@ where
 impl<T> TryFrom<u128> for BitSet<T> {
     type Error = alloc::TryReserveError;
 
+    #[turso_macros::spec(ensures: |out| match out {
+        Ok(set) => set.overflow_is_trimmed(),
+        Err(_) => true,
+    })]
     fn try_from(from: u128) -> Result<Self, Self::Error> {
         let high = (from >> 64) as u64;
         let overflow = match high != 0 {
@@ -3129,6 +3143,18 @@ impl<T> TryFrom<u128> for BitSet<T> {
             overflow,
             _phantom: PhantomData,
         })
+    }
+}
+
+#[cfg(anodized_panic)]
+impl<T> BitSet<T> {
+    /// Checks the invariant of `overflow`: it is `None`, or its last word is
+    /// not zero.
+    #[cfg(anodized_panic)]
+    fn overflow_is_trimmed(&self) -> bool {
+        self.overflow
+            .as_ref()
+            .is_none_or(|ov| ov.last().is_some_and(|&word| word != 0))
     }
 }
 
