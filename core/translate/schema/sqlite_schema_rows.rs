@@ -1121,11 +1121,8 @@ fn emit_create_type_row(
             record_reg: key_reg,
             num_regs: num_cols,
         });
-        let constraint_info = ConstraintInfo::unique_index(
-            &types_table,
-            index,
-            (key_reg..key_reg + num_cols).collect(),
-        );
+        let constraint_info =
+            ConstraintInfo::unique_index(&types_table, index, key_reg..key_reg + num_cols);
         program.emit_insn(Insn::Halt {
             err_code: constraint_info.kind.sqlite_extended_result_code(),
             description: format_unique_violation_desc(&types_table, index),

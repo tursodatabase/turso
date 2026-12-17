@@ -1476,8 +1476,9 @@ pub struct UpdateSetClause {
     pub column_index: usize,
     /// Names the SET list used for this column, as written. UPDATE OF triggers
     /// match against these, so `SET rowid` and `SET id` differ even when `id` is
-    /// the INTEGER PRIMARY KEY.
-    pub column_names: Vec<ast::Name>,
+    /// the INTEGER PRIMARY KEY. Most columns are named once, so the list keeps
+    /// one name inline.
+    pub(super) column_names: smallvec::SmallVec<[ast::Name; 1]>,
     /// The SET value. In UPDATE ... FROM, this reads the column of the
     /// scratch table that the write-set SELECT fills with the value.
     pub expr: Box<ast::Expr>,
@@ -1487,7 +1488,7 @@ impl UpdateSetClause {
     pub fn new(column_index: usize, column_name: ast::Name, expr: Box<ast::Expr>) -> Self {
         Self {
             column_index,
-            column_names: vec![column_name],
+            column_names: smallvec::smallvec![column_name],
             expr,
         }
     }

@@ -698,8 +698,8 @@ pub fn op_null(
         Insn::Null { dest, dest_end } | Insn::BeginSubrtn { dest, dest_end } => {
             let Some(dest_end) = *dest_end else {
                 state.registers.set_null(*dest);
-                if !state.rowsets.is_empty() {
-                    state.rowsets.remove(dest);
+                if let Some(rowsets) = state.rowsets.as_deref_mut() {
+                    rowsets.remove(dest);
                 }
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
@@ -711,9 +711,9 @@ pub fn op_null(
             // state. In SQLite the RowSet lives inside the register and is
             // destroyed by OP_Null; we keep RowSets in a side map, so we must
             // remove them explicitly.
-            if !state.rowsets.is_empty() {
+            if let Some(rowsets) = state.rowsets.as_deref_mut() {
                 for i in *dest..=dest_end {
-                    state.rowsets.remove(&i);
+                    rowsets.remove(&i);
                 }
             }
         }
@@ -1282,7 +1282,7 @@ fn ensure_index_method_context(
     // Arc, not a deep clone: an opcode that yields on IO re-enters and calls
     // this again — a cold FTS open does that hundreds of times per megabyte,
     // and cloning the context's four heap strings each time adds up.
-    if let Some(context) = state.index_method_contexts[cursor_id].as_ref() {
+    if let Some(context) = state.index_method_context(cursor_id) {
         return Ok(Arc::clone(context));
     }
     let context = Arc::new(crate::index_method::IndexMethodContext::new(
@@ -1290,7 +1290,7 @@ fn ensure_index_method_context(
         database_id,
         &attachment.definition(),
     )?);
-    state.index_method_contexts[cursor_id] = Some(Arc::clone(&context));
+    state.set_index_method_context(cursor_id, Arc::clone(&context));
     Ok(context)
 }
 
@@ -1947,7 +1947,7 @@ pub fn op_rewind(
     );
     assert!(pc_if_empty.is_offset());
     // Like SQLite, positioning the cursor cancels a DeferredSeek still pending on it.
-    state.deferred_seeks[*cursor_id] = None;
+    state.take_deferred_seek(*cursor_id);
     // Clear any bloom filter associated with this cursor so stale filter data
     // does not incorrectly reject valid matches in subsequent iterations.
     if let Some(filter) = state.get_bloom_filter_mut(*cursor_id) {
@@ -1991,7 +1991,7 @@ pub fn op_last(
     );
     assert!(pc_if_empty.is_offset());
     // Like SQLite, positioning the cursor cancels a DeferredSeek still pending on it.
-    state.deferred_seeks[*cursor_id] = None;
+    state.take_deferred_seek(*cursor_id);
     let is_empty = {
         let cursor = must_be_btree_cursor!(*cursor_id, program.cursor_ref, state, "Last");
         let cursor = cursor.as_btree_mut();
@@ -2032,7 +2032,7 @@ pub fn op_column(
         },
         insn
     );
-    let result = if state.active_op_state.is_idle() && state.deferred_seeks[*cursor_id].is_none() {
+    let result = if state.active_op_state.is_idle() && state.deferred_seek(*cursor_id).is_none() {
         let result = op_column_fetch(program, state, *cursor_id, *column, *dest, default)?;
         if matches!(result, InsnFunctionStepResult::Step) {
             state.pc += 1;
@@ -2073,7 +2073,7 @@ pub fn op_column_range(
         },
         insn
     );
-    let result = if state.active_op_state.is_idle() && state.deferred_seeks[*cursor_id].is_none() {
+    let result = if state.active_op_state.is_idle() && state.deferred_seek(*cursor_id).is_none() {
         let result =
             op_column_range_fetch(program, state, *cursor_id, *start_column, *dest, defaults)?;
         if matches!(result, InsnFunctionStepResult::Step) {
@@ -2157,7 +2157,7 @@ fn op_column_deferred(
                 if state.get_cursor(cursor_id).get_null_flag() {
                     fetch.write_null_regs(state);
                     break 'outer;
-                } else if let Some(deferred) = state.deferred_seeks[cursor_id].take() {
+                } else if let Some(deferred) = state.take_deferred_seek(cursor_id) {
                     *state.active_op_state.column() = OpColumnState::Seek {
                         rowid: deferred.rowid,
                         table_cursor_id: deferred.table_cursor_id,
@@ -4166,17 +4166,21 @@ fn build_constraint_violation_error(
     let mut violation = ConstraintViolation::new(kind, message);
     if let Some(info) = info {
         violation.kind = info.kind;
-        violation.table_name = Some(info.table_name.clone());
+        violation.table_name = Some(info.table_name.as_str().to_string());
         violation.constraint_name.clone_from(&info.constraint_name);
         violation.index_name.clone_from(&info.index_name);
-        violation.column_names.clone_from(&info.column_names);
+        violation.column_names = info
+            .column_names
+            .iter()
+            .map(|name| name.as_str().to_string())
+            .collect();
         if !program.hides_constraint_values {
             violation.values = info
                 .violation_regs
                 .iter()
                 .map(|&reg| state.registers[reg].get_value().clone())
                 .collect();
-            violation.row_values = !info.row_col_names.is_empty();
+            violation.row_values = info.row_values;
         }
         violation.foreign_key.clone_from(&info.foreign_key);
         violation.existing_row = program.checks_existing_rows;
@@ -4219,7 +4223,7 @@ pub(crate) fn index_method_stage_statement_all(state: &mut ProgramState) -> IORe
                 state.cursors[cursor_id].as_ref(),
                 Some(Cursor::IndexMethod(_))
             ) {
-                let Some(context) = state.index_method_contexts[cursor_id].clone() else {
+                let Some(context) = state.index_method_context(cursor_id).cloned() else {
                     return Err(LimboError::InternalError(format!(
                         "index-method cursor {cursor_id} has no execution context"
                     ))
@@ -4282,7 +4286,11 @@ pub(crate) fn index_method_abort_statement_all(state: &mut ProgramState) {
         let Some(Cursor::IndexMethod(cursor)) = cursor_opt else {
             continue;
         };
-        let Some(context) = state.index_method_contexts[cursor_id].as_ref() else {
+        let Some(context) = state
+            .index_method_contexts
+            .get(cursor_id)
+            .and_then(Option::as_ref)
+        else {
             // Every opcode that installs an index-method cursor builds its
             // context first, so this cursor cannot have pending work.
             debug_assert!(
@@ -4328,7 +4336,11 @@ pub(crate) fn index_method_on_transaction_committed_all(
         let Some(Cursor::IndexMethod(cursor)) = cursor_opt else {
             continue;
         };
-        let Some(context) = state.index_method_contexts[cursor_id].as_ref() else {
+        let Some(context) = state
+            .index_method_contexts
+            .get(cursor_id)
+            .and_then(Option::as_ref)
+        else {
             // Every opcode that installs an index-method cursor builds its
             // context first, so this cursor cannot have pending work.
             debug_assert!(
@@ -4376,13 +4388,11 @@ fn register_index_method_transactions(
         let Some(Cursor::IndexMethod(cursor)) = state.cursors[cursor_id].take() else {
             unreachable!("cursor kind checked above")
         };
-        let context = state.index_method_contexts[cursor_id]
-            .take()
-            .ok_or_else(|| {
-                LimboError::InternalError(format!(
-                    "index-method cursor {cursor_id} has no execution context"
-                ))
-            })?;
+        let context = state.take_index_method_context(cursor_id).ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "index-method cursor {cursor_id} has no execution context"
+            ))
+        })?;
         connection.register_index_method_transaction_cursor(
             crate::index_method::TransactionIndexMethodCursor { cursor, context },
         );
@@ -6607,7 +6617,7 @@ pub fn op_row_id(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(RowId { cursor_id, dest }, insn);
-    if let Some(deferred) = &state.deferred_seeks[*cursor_id] {
+    if let Some(deferred) = state.deferred_seek(*cursor_id) {
         let rowid = deferred.rowid;
         // SQLite gives a null row priority over a pending deferred seek.
         // A later outer join can leave both states set on one cursor.
@@ -6796,11 +6806,14 @@ pub fn op_deferred_seek(
     // SQLite clears the table's null row when the index identifies a row.
     // The table read stays deferred until a later instruction needs it.
     state.get_cursor(*table_cursor_id).set_null_flag(false);
-    state.deferred_seeks[*table_cursor_id] = Some(DeferredSeekState {
-        index_cursor_id: *index_cursor_id,
-        table_cursor_id: *table_cursor_id,
-        rowid,
-    });
+    state.set_deferred_seek(
+        *table_cursor_id,
+        DeferredSeekState {
+            index_cursor_id: *index_cursor_id,
+            table_cursor_id: *table_cursor_id,
+            rowid,
+        },
+    );
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -6817,15 +6830,15 @@ pub fn op_finish_seek(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(FinishSeek { cursor_id }, insn);
-    let Some(rowid) = state.deferred_seeks[*cursor_id]
-        .as_ref()
+    let Some(rowid) = state
+        .deferred_seek(*cursor_id)
         .map(|deferred| deferred.rowid)
     else {
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     };
     return_if_io!(state, seek_deferred_row(state, *cursor_id, rowid));
-    state.deferred_seeks[*cursor_id] = None;
+    state.take_deferred_seek(*cursor_id);
     count_deferred_seek(state);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -6922,7 +6935,7 @@ pub fn op_seek(
     );
     // Like SQLite, positioning the cursor cancels a DeferredSeek still pending on it.
     // Otherwise RowId and Column would keep reading the row that seek saved.
-    state.deferred_seeks[*cursor_id] = None;
+    state.take_deferred_seek(*cursor_id);
     let has_null_that_cannot_match = match insn {
         Insn::SeekGE {
             eq_only: true,
@@ -10439,7 +10452,11 @@ pub fn op_rowset_add(
         }
     };
 
-    let rowset = state.rowsets.entry(*rowset_reg).or_default();
+    let rowset = state
+        .rowsets
+        .get_or_insert_with(Box::default)
+        .entry(*rowset_reg)
+        .or_default();
 
     rowset.insert(rowid)?;
 
@@ -10466,7 +10483,10 @@ pub fn op_rowset_read(
     );
     assert!(pc_if_empty.is_offset());
 
-    let rowset = state.rowsets.get_mut(rowset_reg);
+    let rowset = state
+        .rowsets
+        .as_deref_mut()
+        .and_then(|rowsets| rowsets.get_mut(rowset_reg));
 
     match rowset {
         Some(rowset) => {
@@ -10530,7 +10550,11 @@ pub fn op_rowset_test(
         }
     };
 
-    let rowset = state.rowsets.entry(*rowset_reg).or_default();
+    let rowset = state
+        .rowsets
+        .get_or_insert_with(Box::default)
+        .entry(*rowset_reg)
+        .or_default();
 
     let found = if *batch == 0 {
         // SQLite rowsets assume that in each batch, the caller makes sure no
@@ -15232,21 +15256,24 @@ pub fn op_close(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(Close { cursor_id }, insn);
-    if let Some(Cursor::IndexMethod(cursor)) = state.cursors[*cursor_id].as_mut() {
-        let context = state.index_method_contexts[*cursor_id]
-            .as_ref()
+    if matches!(state.cursors[*cursor_id], Some(Cursor::IndexMethod(_))) {
+        let context = state
+            .index_method_context(*cursor_id)
+            .cloned()
             .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "index-method cursor {cursor_id} closed without an execution context"
                 ))
-            })?
-            .clone();
+            })?;
+        let Some(Cursor::IndexMethod(cursor)) = state.cursors[*cursor_id].as_mut() else {
+            unreachable!("cursor variant checked above");
+        };
         return_if_io!(state, cursor.stage_statement_commit(&context));
         let Some(Cursor::IndexMethod(cursor)) = state.cursors[*cursor_id].take() else {
             unreachable!("cursor variant checked above");
         };
-        let context = state.index_method_contexts[*cursor_id]
-            .take()
+        let context = state
+            .take_index_method_context(*cursor_id)
             .expect("index-method context checked above");
         state.closed_index_method_cursors.push((cursor, context));
     }

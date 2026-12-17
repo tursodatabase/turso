@@ -1154,9 +1154,9 @@ pub struct ProgramState {
     /// the list keeps inline with no allocation, in the size of a Vec.
     cursor_databases: SmallVec<[Option<usize>; 1]>,
     /// Immutable execution/storage context captured when each index-method
-    /// cursor is first opened for this statement.
-    pub(crate) index_method_contexts:
-        Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
+    /// cursor is first opened for this statement. Empty until the first
+    /// index-method cursor opens, because most programs have none.
+    index_method_contexts: Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
     /// Index-method cursors explicitly closed by bytecode after their
     /// statement work was prepared (CREATE INDEX closes its backfill cursor
     /// this way). Retain them until commit/rollback decides whether prepared
@@ -1181,6 +1181,8 @@ pub struct ProgramState {
     pre_op_registers: Option<Box<[String]>>,
     pub(crate) result_row: Option<Row>,
     last_compare: Option<std::cmp::Ordering>,
+    /// The DeferredSeek that waits on each table cursor. Empty until the
+    /// first DeferredSeek instruction runs, because most programs have none.
     deferred_seeks: Vec<Option<DeferredSeekState>>,
     /// Indicate whether a coroutine has ended for a given yield register.
     /// If an element is present, it means the coroutine with the given register number has ended.
@@ -1265,8 +1267,9 @@ pub struct ProgramState {
     /// here while those rows reach the materialized views, their index-method
     /// writes finish and, in autocommit mode, the transaction commits them.
     /// Each of these steps can wait for I/O (see
-    /// `Program::finish_pending_fail`).
-    pending_fail_error: Option<LimboError>,
+    /// `Program::finish_pending_fail`). Boxed, because few statements fail
+    /// and an error is larger than a pointer.
+    pending_fail_error: Option<Box<LimboError>>,
     /// True once the Halt opcode has started finishing the statement. The
     /// statement's outcome is decided at that point, so an interrupt request
     /// arriving during Halt's resumable work (staging index-method writes,
@@ -1287,13 +1290,16 @@ pub struct ProgramState {
     /// Number of trigger and foreign key action programs that execute this
     /// program, one inside the other. It is 0 for the program of a statement.
     pub(crate) subprogram_depth: usize,
-    /// RowSet objects stored by register index
-    rowsets: FxHashMap<usize, RowSet>,
+    /// RowSet objects stored by register index. None until the first RowSet
+    /// instruction runs, because most programs have none.
+    rowsets: Option<Box<FxHashMap<usize, RowSet>>>,
     // Cache of unused allocated Vecs
     pub(crate) spare_agg_payloads: Vec<crate::alloc::Vec<Value>>,
     /// Bloom filters stored by cursor ID for probabilistic set membership testing
-    /// Used to avoid unnecessary seeks on ephemeral indexes and hash tables
-    pub(crate) bloom_filters: FxHashMap<usize, BloomFilter>,
+    /// Used to avoid unnecessary seeks on ephemeral indexes and hash tables.
+    /// None until the first bloom filter is made, because most programs have
+    /// none.
+    bloom_filters: Option<Box<FxHashMap<usize, BloomFilter>>>,
     /// Number of deferred foreign key violations when the statement started.
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations counter
     /// is reset to this value.
@@ -1385,7 +1391,7 @@ impl ProgramState {
             pc: 0,
             cursors,
             cursor_databases,
-            index_method_contexts: vec![None; max_cursors],
+            index_method_contexts: Vec::new(),
             closed_index_method_cursors: Vec::new(),
             index_method_finalize_cursor: 0,
             index_method_finalize_subprogram_keys: None,
@@ -1397,7 +1403,7 @@ impl ProgramState {
             pre_op_registers: None,
             result_row: None,
             last_compare: None,
-            deferred_seeks: vec![None; max_cursors],
+            deferred_seeks: Vec::new(),
             ended_coroutine: vec![],
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
@@ -1423,9 +1429,9 @@ impl ProgramState {
             auto_txn_cleanup: TxnCleanup::None,
             fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
             fk_violations: StmtFkViolations::default(),
-            rowsets: FxHashMap::default(),
+            rowsets: None,
             spare_agg_payloads: Vec::new(),
-            bloom_filters: FxHashMap::default(),
+            bloom_filters: None,
             hash_tables: FxHashMap::default(),
             ephemeral_temp_files: FxHashMap::default(),
             uses_subjournal: false,
@@ -1568,11 +1574,15 @@ impl ProgramState {
         if let Some(max_cursors) = max_cursors {
             self.cursors.resize_with(max_cursors, || None);
             self.cursor_databases.resize(max_cursors, None);
-            self.index_method_contexts.resize_with(max_cursors, || None);
+            if !self.index_method_contexts.is_empty() {
+                self.index_method_contexts.resize_with(max_cursors, || None);
+            }
             if !self.cursor_seqs.is_empty() {
                 self.cursor_seqs.resize(max_cursors, 0);
             }
-            self.deferred_seeks.resize(max_cursors, None);
+            if !self.deferred_seeks.is_empty() {
+                self.deferred_seeks.resize(max_cursors, None);
+            }
         }
         self.result_row = None;
         if let Some(max_registers) = max_registers {
@@ -1581,11 +1591,11 @@ impl ProgramState {
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
         self.cursor_databases.fill(None);
-        for (cursor, context) in self
-            .cursors
-            .iter_mut()
-            .zip(self.index_method_contexts.iter_mut())
-        {
+        for (cursor_id, cursor) in self.cursors.iter_mut().enumerate() {
+            let context = self
+                .index_method_contexts
+                .get_mut(cursor_id)
+                .and_then(Option::take);
             if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
                 (cursor.as_mut(), context.as_ref())
             {
@@ -1598,7 +1608,6 @@ impl ProgramState {
                 Some(Cursor::Dyn(cursor, ..)) => cursor.recycle(),
                 _ => {}
             }
-            *context = None;
         }
         if !self.closed_index_method_cursors.is_empty() {
             // for performance reasons
@@ -1643,11 +1652,11 @@ impl ProgramState {
         self.auto_txn_cleanup = TxnCleanup::None;
         self.fk_violations.clear();
         *self.fk_deferred_violations_when_stmt_started.get_mut() = 0;
-        if !self.rowsets.is_empty() {
-            self.rowsets.clear();
+        if let Some(rowsets) = self.rowsets.as_deref_mut() {
+            rowsets.clear();
         }
-        if !self.bloom_filters.is_empty() {
-            self.bloom_filters.clear();
+        if let Some(bloom_filters) = self.bloom_filters.as_deref_mut() {
+            bloom_filters.clear();
         }
         if !self.hash_tables.is_empty() {
             self.hash_tables.clear();
@@ -1684,6 +1693,65 @@ impl ProgramState {
         self.cursor_seqs
             .get_mut(cursor_id)
             .expect("cursor_id should be valid")
+    }
+
+    /// The DeferredSeek that waits on the table cursor `cursor_id`.
+    #[inline]
+    fn deferred_seek(&self, cursor_id: CursorID) -> Option<&DeferredSeekState> {
+        self.deferred_seeks.get(cursor_id).and_then(Option::as_ref)
+    }
+
+    /// Removes the DeferredSeek that waits on the table cursor `cursor_id`.
+    #[inline]
+    fn take_deferred_seek(&mut self, cursor_id: CursorID) -> Option<DeferredSeekState> {
+        self.deferred_seeks
+            .get_mut(cursor_id)
+            .and_then(Option::take)
+    }
+
+    /// Records a DeferredSeek on the table cursor `cursor_id`. The first call
+    /// makes an entry for each cursor of the program.
+    fn set_deferred_seek(&mut self, cursor_id: CursorID, seek: DeferredSeekState) {
+        if self.deferred_seeks.is_empty() {
+            self.deferred_seeks.resize(self.cursors.len(), None);
+        }
+        self.deferred_seeks[cursor_id] = Some(seek);
+    }
+
+    /// The context of the index-method cursor `cursor_id`.
+    #[inline]
+    fn index_method_context(
+        &self,
+        cursor_id: CursorID,
+    ) -> Option<&std::sync::Arc<crate::index_method::IndexMethodContext>> {
+        self.index_method_contexts
+            .get(cursor_id)
+            .and_then(Option::as_ref)
+    }
+
+    /// Removes the context of the index-method cursor `cursor_id`.
+    #[inline]
+    fn take_index_method_context(
+        &mut self,
+        cursor_id: CursorID,
+    ) -> Option<std::sync::Arc<crate::index_method::IndexMethodContext>> {
+        self.index_method_contexts
+            .get_mut(cursor_id)
+            .and_then(Option::take)
+    }
+
+    /// Keeps `context` for the index-method cursor `cursor_id`. The first call
+    /// makes an entry for each cursor of the program.
+    fn set_index_method_context(
+        &mut self,
+        cursor_id: CursorID,
+        context: std::sync::Arc<crate::index_method::IndexMethodContext>,
+    ) {
+        if self.index_method_contexts.is_empty() {
+            self.index_method_contexts
+                .resize_with(self.cursors.len(), || None);
+        }
+        self.index_method_contexts[cursor_id] = Some(context);
     }
 
     /// Removes this statement from the connection's counts of reading and
@@ -2185,17 +2253,20 @@ impl ProgramState {
 
     /// Gets or creates a bloom filter for the given cursor ID.
     pub fn get_or_create_bloom_filter(&mut self, cursor_id: usize) -> &mut BloomFilter {
-        self.bloom_filters.entry(cursor_id).or_default()
+        self.bloom_filters
+            .get_or_insert_with(Box::default)
+            .entry(cursor_id)
+            .or_default()
     }
 
     /// Gets an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter(&self, cursor_id: usize) -> Option<&BloomFilter> {
-        self.bloom_filters.get(&cursor_id)
+        self.bloom_filters.as_deref()?.get(&cursor_id)
     }
 
     /// Gets a mutable reference to an existing bloom filter for the given cursor ID.
     pub fn get_bloom_filter_mut(&mut self, cursor_id: usize) -> Option<&mut BloomFilter> {
-        self.bloom_filters.get_mut(&cursor_id)
+        self.bloom_filters.as_deref_mut()?.get_mut(&cursor_id)
     }
 
     pub fn get_fk_immediate_violations_during_stmt(&self) -> isize {
@@ -2268,7 +2339,9 @@ pub(crate) struct StmtFkViolations {
     /// Earliest non-action violation among the currently open counts.
     open_violation: OpenFkViolation,
     /// First RESTRICT violation that `FkRestrict` kept because `count > 0`.
-    restrict_violation: Option<PendingFkRestrictViolation>,
+    /// Boxed, as the error of [OpenFkViolation::First], because few
+    /// statements have one.
+    restrict_violation: Option<Box<PendingFkRestrictViolation>>,
 }
 
 #[derive(Clone, Default)]
@@ -2278,7 +2351,7 @@ enum OpenFkViolation {
     None,
     /// The first non-action violation since `count` was last zero, with no
     /// decrement since to make its identity uncertain.
-    First(LimboError),
+    First(Box<LimboError>),
     /// A non-action violation was counted while `count` remained positive,
     /// but its exact key is unknown (another count was already open, or a
     /// decrement made it uncertain which violation remains open).
@@ -2309,7 +2382,7 @@ impl StmtFkViolations {
     fn count_violation(&mut self, first_error: impl FnOnce() -> Option<LimboError>) {
         if self.count == 0 {
             self.open_violation = match first_error() {
-                Some(err) => OpenFkViolation::First(err),
+                Some(err) => OpenFkViolation::First(Box::new(err)),
                 None => OpenFkViolation::Unknown,
             };
         } else if matches!(self.open_violation, OpenFkViolation::None) {
@@ -2347,10 +2420,10 @@ impl StmtFkViolations {
 
     fn record_restrict(&mut self, error: LimboError) {
         if self.restrict_violation.is_none() {
-            self.restrict_violation = Some(PendingFkRestrictViolation {
+            self.restrict_violation = Some(Box::new(PendingFkRestrictViolation {
                 error,
                 preceded_by_violation: !matches!(self.open_violation, OpenFkViolation::None),
-            });
+            }));
         }
     }
 
@@ -2363,7 +2436,7 @@ impl StmtFkViolations {
                 Some(restrict.error.clone())
             }
             (true, _) => Some(match &self.open_violation {
-                OpenFkViolation::First(err) => err.clone(),
+                OpenFkViolation::First(err) => LimboError::clone(err),
                 OpenFkViolation::None | OpenFkViolation::Unknown => {
                     LimboError::ForeignKeyConstraint("FOREIGN KEY constraint failed".to_string())
                 }
@@ -2516,7 +2589,7 @@ pub struct PreparedProgram {
     /// Whether the statement needs to be wrapped in a statement subtransaction
     /// when run as part of an interactive (non-autocommit) transaction.
     /// See `crate::vdbe::builder::ProgramBuilder::is_multi_write` and [crate::vdbe::builder::ProgramBuilder::may_abort] for more details.
-    pub needs_stmt_subtransactions: Arc<AtomicBool>,
+    pub needs_stmt_subtransactions: CopiedAtomicBool,
     /// Whether the statement may write more than one row; see
     /// `crate::vdbe::builder::ProgramBuilder::is_multi_write`.
     pub is_multi_write: bool,
@@ -2553,6 +2626,32 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     pub destroys_btree: bool,
+}
+
+/// An [AtomicBool] that a clone copies. [PreparedProgram] derives `Clone`,
+/// which an `AtomicBool` does not implement. Thus the flag of each program
+/// does not need an `Arc` and its allocation.
+#[derive(Debug)]
+pub struct CopiedAtomicBool(AtomicBool);
+
+impl CopiedAtomicBool {
+    pub(crate) fn new(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+}
+
+impl Clone for CopiedAtomicBool {
+    fn clone(&self) -> Self {
+        Self::new(self.0.load(Ordering::Relaxed))
+    }
+}
+
+impl Deref for CopiedAtomicBool {
+    type Target = AtomicBool;
+
+    fn deref(&self) -> &AtomicBool {
+        &self.0
+    }
 }
 
 #[derive(Clone)]
@@ -3313,10 +3412,10 @@ impl Program {
                 }
             }
         }
-        if let Err(abort_err) = self.abort(connection, pager, Some(&fail_error), state, true) {
+        if let Err(abort_err) = self.abort(connection, pager, Some(&*fail_error), state, true) {
             tracing::error!("Abort failed after keeping the FAIL changes: {abort_err}");
         }
-        Some(ProgramStep::Error(fail_error.into()))
+        Some(ProgramStep::Error(fail_error))
     }
 
     /// Commits the autocommit transaction of a statement that keeps its
@@ -3502,7 +3601,7 @@ impl Program {
                 && self.resolve_type == ResolveType::Fail)
                 || matches!(err, LimboError::Raise(ResolveType::Fail, _)) =>
             {
-                state.pending_fail_error = Some(err);
+                state.pending_fail_error = Some(Box::new(err));
                 None
             }
             err => {

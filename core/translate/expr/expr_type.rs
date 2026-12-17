@@ -453,7 +453,7 @@ impl ExprTyper<'_, '_> {
         subquery_id: ast::TableInternalId,
         column: usize,
     ) -> Option<ExprType> {
-        let subquery = self.env.resolver()?.row_value_subqueries.get(subquery_id)?;
+        let subquery = self.env.resolver()?.subqueries.row_value(subquery_id)?;
         Some(subquery.column(column)?.expr_type.clone())
     }
 

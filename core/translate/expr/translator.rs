@@ -428,8 +428,8 @@ fn translate_subquery_result_expr(
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
                 let read_as = read_untyped_operand_as(lhs_column, resolver.schema(), || {
                     let column_types = resolver
-                        .in_subquery_column_types
-                        .get(*subquery_id)
+                        .subqueries
+                        .in_column_types(*subquery_id)
                         .ok_or_else(|| {
                             LimboError::InternalError(format!(
                                 "IN subquery {subquery_id} has no result column types"

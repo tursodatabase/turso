@@ -1936,10 +1936,11 @@ fn add_schema_table(
         if !args.is_empty() {
             crate::bail_parse_error!("'{}' is not a function", table_name.as_str());
         }
+        // The key borrows the name when the name is already in key form.
         permissions = roles::require_privilege(
             resolver,
             namespace,
-            &table.name.key(),
+            &table.name.rules().key(table.name.as_str()),
             ast::Privilege::Select,
             || Object::Table(table.name.key()),
         );

@@ -5148,7 +5148,9 @@ impl Schema {
             fk_mismatch_err("<unknown>", &normalize_ident(self.ident_rules, table_name))
         })?;
 
-        let mut out = Vec::try_with_capacity_ext(4)?; // arbitrary estimate
+        // Most tables are not the parent of a foreign key, so the list makes
+        // no room before its first key.
+        let mut out = crate::alloc::vec![];
         for (child_namespace, objects) in &self.namespaces {
             for t in objects.tables.values() {
                 let Some(child) = t.btree() else {

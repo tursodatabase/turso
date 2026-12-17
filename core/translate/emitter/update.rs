@@ -699,9 +699,11 @@ fn emit_notnull_constraint_check(
         // (non-null) value or the substituted default: a column may declare
         // DEFAULT (NULL), so substituting the default does not resolve the
         // violation and SQLite aborts.
-        let col_name = table_column.name.clone();
         program.emit_insn(Insn::HaltIfNull {
-            constraint_info: Some(Box::new(ConstraintInfo::not_null(table_name, col_name))),
+            constraint_info: Some(Box::new(ConstraintInfo::not_null(
+                table_name,
+                &table_column.name,
+            ))),
             target_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
             description: description(),
@@ -2955,11 +2957,10 @@ fn emit_rowid_conflict_halt(
                 .unwrap()
                 .primary_key_constraint_name
                 .clone(),
-            vec![rowid_alias_index.map_or_else(
-                || "rowid".to_string(),
-                |idx| target_table.table.columns()[idx].name.clone(),
-            )],
-            vec![target_reg],
+            [rowid_alias_index.map_or("rowid", |idx| {
+                target_table.table.columns()[idx].name.as_str()
+            })],
+            [target_reg],
         ))),
         err_code: SQLITE_CONSTRAINT_PRIMARYKEY,
         description: raw_desc,
@@ -2978,12 +2979,9 @@ fn emit_unique_conflict_halt(
     num_cols: usize,
     on_conflict: ResolveType,
 ) -> crate::Result<()> {
-    let mut constraint_info = ConstraintInfo::unique_index(
-        btree_table,
-        index,
-        (idx_start_reg..idx_start_reg + num_cols).collect(),
-    );
-    emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info)?;
+    let mut constraint_info =
+        ConstraintInfo::unique_index(btree_table, index, idx_start_reg..idx_start_reg + num_cols);
+    emit_constraint_values_output(program, resolver, btree_table, &mut constraint_info, &[])?;
     let err_code = constraint_info.kind.sqlite_extended_result_code();
     program.emit_insn(Insn::Halt {
         constraint_info: Some(Box::new(constraint_info)),
