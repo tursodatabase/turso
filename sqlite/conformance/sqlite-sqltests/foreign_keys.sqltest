@@ -3510,6 +3510,23 @@ expect {
     10|100
 }
 
+# One child row has an ON DELETE CASCADE key and an immediate NO ACTION key
+# to the same parent row. The cascade deletes the child row, so at the end of
+# the statement no row references the deleted parent (#9290).
+@cross-check-integrity
+test fk-cascade-and-noaction-keys-on-same-child-row {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+    CREATE TABLE c(pid REFERENCES p(id) ON DELETE CASCADE, pname REFERENCES p(name));
+    INSERT INTO p VALUES(1,'a');
+    INSERT INTO c VALUES(1,'a');
+    DELETE FROM p WHERE id=1;
+    SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c);
+}
+expect {
+    0|0
+}
+
 # INSERT OR REPLACE with ON DELETE CASCADE
 @cross-check-integrity
 test fk-replace-delete-cascade {
