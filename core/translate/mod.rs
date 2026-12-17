@@ -75,7 +75,6 @@ use crate::{bail_parse_error, Connection, Result, SymbolTable};
 use alter::translate_alter_table;
 use analyze::translate_analyze;
 use index::{translate_create_index, translate_drop_index, translate_optimize, translate_reindex};
-use insert::translate_insert;
 use rollback::{translate_release, translate_rollback, translate_savepoint};
 use schema::{translate_create_table, translate_create_virtual_table, translate_drop_table};
 use select::translate_select;
@@ -755,7 +754,7 @@ fn translate_insert_statement(
     else {
         unreachable!("translate_insert_statement translates an INSERT")
     };
-    translate_insert(
+    let bound = insert::bind_insert_statement(
         resolver,
         or_conflict,
         tbl_name,
@@ -765,10 +764,11 @@ fn translate_insert_statement(
         returning,
         with,
         overriding_system_value,
-        program,
+        &mut program.binding(),
         connection,
         root,
-    )
+    )?;
+    insert::compile_insert(bound, resolver, program, connection)
 }
 
 /// Translates an UPDATE for [translate_statement]. This function is not

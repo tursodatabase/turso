@@ -115,6 +115,7 @@ pub(crate) use custom_type_operators::{
     emit_operator_call_on_registers, in_subquery_operator_casts, read_literal_operands,
 };
 pub(crate) use custom_types::read_untyped_operand_as;
+pub(super) use custom_types::Coerce;
 pub(crate) use custom_types::{
     emit_coerce_rowid, emit_constraint_values_output, emit_conversion_with_params,
     emit_dml_expr_index_value, emit_dml_partial_index_where, emit_encode_for_comparison,

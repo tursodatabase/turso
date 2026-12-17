@@ -28,7 +28,7 @@ use crate::translate::fkeys::{
 };
 use crate::translate::insert::{
     emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
-    plan_returning, InsertEmitCtx,
+    InsertEmitCtx,
 };
 use crate::translate::plan::ColumnMask;
 use crate::translate::roles;
@@ -55,9 +55,11 @@ use crate::{
         insert::Insertion,
         plan::{
             ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
-            OuterQueryReference, ResultSetColumn, SubqueryOrigin, TableReferences,
+            OuterQueryReference, SubqueryOrigin, TableReferences,
         },
-        subquery::{emit_non_from_clause_subquery, plan_clause_subqueries},
+        subquery::{
+            bind_returning, emit_non_from_clause_subquery, plan_clause_subqueries, BoundReturning,
+        },
     },
     util::{exprs_are_equivalent_as_written, normalize_ident},
     vdbe::{
@@ -166,8 +168,8 @@ pub enum ResolvedUpsertTarget {
 /// the INSERT has one. The keys and the WHERE of each index are bound to the
 /// same table, so that the bound expressions can be compared.
 #[expect(clippy::too_many_arguments)]
-pub fn resolve_upsert_target(
-    program: &mut ProgramBuilder,
+pub(super) fn resolve_upsert_target(
+    binder: &mut super::bind::BindContext<'_>,
     connection: &Arc<Connection>,
     resolver: &Resolver,
     scope: &BindScope,
@@ -225,7 +227,7 @@ pub fn resolve_upsert_target(
             Some(&mut tables),
             &scope,
             resolver,
-            &mut program.binding(),
+            binder,
             connection,
         )?;
         bound.push(expr);
@@ -307,18 +309,34 @@ pub struct BoundDoUpdate {
     tables: TableReferences,
     /// The `excluded` row in `tables`.
     excluded: ast::TableInternalId,
-    /// The planned subqueries of the SET values and of the WHERE.
     subqueries: Vec<NonFromClauseSubquery>,
-    /// The result columns of the RETURNING clause, as this arm emits them.
-    returning: Vec<ResultSetColumn>,
-    /// The planned subqueries of `returning`. They are not shared with the
-    /// insert path or with another arm, as the plan of a subquery owns its
-    /// cursors, registers and hash tables, and the code that builds a hash
-    /// table is emitted only with the first copy of a plan.
-    returning_subqueries: Vec<NonFromClauseSubquery>,
+    assignments: Vec<(usize, Box<ast::Expr>)>,
+    returning: BoundReturning,
 }
 
 impl BoundDoUpdate {
+    pub(super) fn plan(
+        &mut self,
+        program: &mut ProgramBuilder,
+        resolver: &Resolver,
+        insert_tables: &mut TableReferences,
+        where_clause: Option<&mut ast::Expr>,
+    ) -> crate::Result<()> {
+        let bound = std::mem::take(&mut self.subqueries);
+        plan_clause_subqueries(
+            program,
+            &mut self.subqueries,
+            &mut self.tables,
+            self.assignments
+                .iter_mut()
+                .map(|(_, value)| value.as_mut())
+                .chain(where_clause),
+            bound,
+            resolver,
+        )?;
+        self.returning.plan(program, insert_tables, resolver)
+    }
+
     /// The columns of the target table that the arm reads, in the SET values
     /// `sets` and in `where_clause`, which this arm bound. As in PostgreSQL, a
     /// read of a column of `excluded` counts as a read of that column of the
@@ -346,13 +364,13 @@ impl BoundDoUpdate {
 /// (NC_UUpsert), only a qualified name reads `excluded`, and an INSERT alias
 /// named `excluded` hides it. `scope` is the root scope of the INSERT.
 ///
-/// Then plans `returning`, the RETURNING clause as written, for this arm
+/// Binds `returning`, the RETURNING clause as written, for this arm
 /// against `insert_tables`. SQLite codes the RETURNING clause again at each
 /// place that writes a row (trigger.c codeReturningTrigger, which
 /// sqlite3Update calls for each DO UPDATE arm), with new cursors each time.
 #[expect(clippy::too_many_arguments)]
-pub fn bind_do_update(
-    program: &mut ProgramBuilder,
+pub(super) fn bind_do_update(
+    binder: &mut super::bind::BindContext<'_>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     insert_tables: &mut TableReferences,
@@ -385,7 +403,7 @@ pub fn bind_do_update(
     // `excluded` is a table of the scope around the target's, so the target's
     // columns come first for an unqualified name, a table that a subquery
     // calls `excluded` hides it, and a subquery that reads it is correlated.
-    let excluded = program.table_reference_counter.next();
+    let excluded = binder.table_reference_counter.next();
     tables.add_outer_query_reference(OuterQueryReference {
         identifier: "excluded".to_string(),
         has_alias: true,
@@ -407,7 +425,6 @@ pub fn bind_do_update(
         pseudo_tables: &pseudo_tables,
         ..*scope
     };
-    let mut subqueries = vec![];
     for set in sets.iter_mut() {
         bind_set_expr(&mut set.expr, &mut |expr| {
             bind_names_and_subqueries(
@@ -415,53 +432,38 @@ pub fn bind_do_update(
                 Some(&mut tables),
                 &set_scope,
                 resolver,
-                &mut program.binding(),
+                binder,
                 connection,
             )
         })?;
     }
-    plan_clause_subqueries(
-        program,
-        &mut subqueries,
-        &mut tables,
-        sets.iter_mut().map(|set| set.expr.as_mut()),
-        query.subqueries.take(),
-        resolver,
-    )?;
-    // SQLite binds the WHERE after the SET values (update.c sqlite3Update).
-    let where_scope = set_scope.in_clause(SubqueryOrigin::DmlWhere);
     if let Some(pred) = where_clause {
         bind_names_and_subqueries(
             pred,
             Some(&mut tables),
-            &where_scope,
+            &set_scope.in_clause(SubqueryOrigin::DmlWhere),
             resolver,
-            &mut program.binding(),
+            binder,
             connection,
         )?;
-        plan_clause_subqueries(
-            program,
-            &mut subqueries,
-            &mut tables,
-            std::iter::once(pred),
-            query.subqueries.take(),
-            resolver,
-        )?;
     }
-    let (returning, returning_subqueries) = plan_returning(
-        program,
-        resolver,
-        connection,
+    let assignments =
+        collect_set_clauses_for_upsert(&tables.joined_tables()[0].table, sets, resolver)?;
+    let subqueries = query.subqueries.into_inner();
+    let returning = bind_returning(
+        binder,
         insert_tables,
         &mut returning,
         scope,
+        resolver,
+        connection,
     )?;
     Ok(BoundDoUpdate {
+        assignments,
         tables,
         excluded,
         subqueries,
         returning,
-        returning_subqueries,
     })
 }
 
@@ -489,12 +491,11 @@ pub fn bind_do_update(
 /// Column references in the DO UPDATE expressions refer to the original
 /// (unchanged) row. To refer to would-be inserted values, use `excluded.x`.
 #[expect(clippy::too_many_arguments)]
-pub fn emit_upsert(
+pub(super) fn emit_upsert(
     program: &mut ProgramBuilder,
     table: &Table,
     ctx: &InsertEmitCtx,
     insertion: &Insertion,
-    sets: &[ast::Set],
     set_column_names: &[ast::Name],
     where_clause: Option<&ast::Expr>,
     do_update: &mut BoundDoUpdate,
@@ -626,10 +627,7 @@ pub fn emit_upsert(
         )?;
     }
 
-    // Apply SET; capture rowid change if any. As in UPDATE, the subqueries are
-    // planned before the SET clauses are split, so that `SET (a, b) = (SELECT ...)`
-    // knows how many values the subquery gives.
-    let set_pairs = &collect_set_clauses_for_upsert(table, sets, resolver)?;
+    let set_pairs = &do_update.assignments;
     let converts_values_before_not_null =
         resolver.catalog.dialect.converts_values_before_not_null();
     let key_may_be_generated = resolver.catalog.dialect.generates_integer_primary_keys();
@@ -1565,14 +1563,14 @@ pub fn emit_upsert(
     // RETURNING from NEW image + final rowid. It reads the row before the
     // AFTER triggers run, as in SQLite, so a subquery in it does not see what
     // a trigger writes.
-    if !do_update.returning.is_empty() {
+    if !do_update.returning.columns.is_empty() {
         let final_rowid_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
         emit_insert_returning_row(
             program,
             resolver,
             table_references,
-            &do_update.returning,
-            &mut do_update.returning_subqueries,
+            &do_update.returning.columns,
+            &mut do_update.returning.subqueries,
             new_start,
             final_rowid_reg,
             ctx.returning_buffer.as_ref(),
@@ -1795,7 +1793,7 @@ fn emit_generated_column_notnull_checks(
 /// Normalize the `SET` clause into `(column_index, Expr)` pairs using table layout.
 ///
 /// Supports multi-target row-value SETs: `SET (a, b) = (expr1, expr2)` and
-/// `SET (a, b) = (SELECT ...)`, whose subquery is planned already.
+/// `SET (a, b) = (SELECT ...)`, whose subquery is bound already.
 /// Enforces same number of column names and RHS values.
 /// If the same column is assigned multiple times, the last assignment wins.
 fn collect_set_clauses_for_upsert(
