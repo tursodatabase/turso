@@ -27,22 +27,54 @@ pub(crate) const EXPLAIN_QUERY_PLAN_JSON_COLUMNS_TYPE: [&str; 1] = ["TEXT"];
 
 #[derive(Debug, Clone, Default)]
 pub struct ExplainInfo {
-    /// map of instruction index to manual comment
-    pub(super) comments: Vec<(InsnReference, &'static str)>,
-    /// Shared CTEs materialized before the main query, for `EXPLAIN QUERY PLAN`
-    /// consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
-    pub(crate) cte_materializations: Vec<EqpCteMaterialization>,
+    /// The notes that only EXPLAIN and EXPLAIN QUERY PLAN make. None in the
+    /// programs of other statements, which thus keep 8 bytes and not 48.
+    notes: Option<Box<ExplainNotes>>,
     /// Cursor IDs opened as ephemeral (OpenEphemeral / OpenAutoindex / OpenDup).
     /// Cursor IDs are small, so the set keeps the first 64 of them inline.
     pub(super) ephemeral_cursors: BitSet,
 }
 
+/// The notes of the program of an EXPLAIN or an EXPLAIN QUERY PLAN.
+#[derive(Debug, Clone, Default)]
+struct ExplainNotes {
+    /// map of instruction index to manual comment
+    comments: Vec<(InsnReference, &'static str)>,
+    /// Shared CTEs materialized before the main query, for `EXPLAIN QUERY PLAN`
+    /// consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
+    cte_materializations: Vec<EqpCteMaterialization>,
+}
+
 impl ExplainInfo {
     pub(super) fn comment_at(&self, insn_index: InsnReference) -> Option<&'static str> {
-        self.comments
+        self.notes
+            .as_ref()?
+            .comments
             .iter()
             .find(|(offset, _)| *offset == insn_index)
             .map(|(_, comment)| *comment)
+    }
+
+    /// Adds `comment` to the instruction at `insn_index`.
+    pub(super) fn add_comment(&mut self, insn_index: InsnReference, comment: &'static str) {
+        self.notes_mut().comments.push((insn_index, comment));
+    }
+
+    /// The shared CTEs materialized before the main query, for `EXPLAIN QUERY
+    /// PLAN` consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
+    pub(crate) fn cte_materializations(&self) -> &[EqpCteMaterialization] {
+        self.notes
+            .as_ref()
+            .map_or(&[], |notes| notes.cte_materializations.as_slice())
+    }
+
+    pub(super) fn add_cte_materialization(&mut self, cte: EqpCteMaterialization) {
+        self.notes_mut().cte_materializations.push(cte);
+    }
+
+    /// The notes, which the first note makes.
+    fn notes_mut(&mut self) -> &mut ExplainNotes {
+        self.notes.get_or_insert_with(Box::default)
     }
 
     pub(super) fn build_ephemeral_cursors(
@@ -68,10 +100,13 @@ impl ExplainInfo {
     }
 
     pub(super) fn remap_insn_indices(&mut self, old_to_new: &[usize]) {
-        for (offset, _) in self.comments.iter_mut() {
+        let Some(notes) = self.notes.as_mut() else {
+            return;
+        };
+        for (offset, _) in notes.comments.iter_mut() {
             *offset = old_to_new[*offset as usize] as InsnReference;
         }
-        for cte in self.cte_materializations.iter_mut() {
+        for cte in notes.cte_materializations.iter_mut() {
             for node_id in cte.node_ids.iter_mut() {
                 *node_id = old_to_new[*node_id];
             }

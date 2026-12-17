@@ -967,10 +967,11 @@ pub fn program_plan_json(program: &Program) -> String {
     }
     nodes.push(']');
 
-    if !program.explain.cte_materializations.is_empty() {
+    let cte_materializations = program.explain.cte_materializations();
+    if !cte_materializations.is_empty() {
         let ctes = top.key("cte_materializations");
         ctes.push('[');
-        for (i, cte) in program.explain.cte_materializations.iter().enumerate() {
+        for (i, cte) in cte_materializations.iter().enumerate() {
             if i > 0 {
                 ctes.push(',');
             }

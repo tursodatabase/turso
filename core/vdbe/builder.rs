@@ -1803,8 +1803,7 @@ impl ProgramBuilder {
     pub(crate) fn add_comment(&mut self, insn_index: BranchOffset, comment: &'static str) {
         if let BuilderQueryMode::Explain | BuilderQueryMode::ExplainQueryPlan { .. } = self.mode {
             self.explain
-                .comments
-                .push((insn_index.as_offset_int(), comment));
+                .add_comment(insn_index.as_offset_int(), comment);
         }
     }
 
@@ -1856,13 +1855,11 @@ impl ProgramBuilder {
                 .filter(|&i| matches!(self.insns[i], Insn::Explain { .. }))
                 .collect();
             if !node_ids.is_empty() {
-                self.explain
-                    .cte_materializations
-                    .push(EqpCteMaterialization {
-                        cte_id,
-                        name: name.to_string(),
-                        node_ids,
-                    });
+                self.explain.add_cte_materialization(EqpCteMaterialization {
+                    cte_id,
+                    name: name.to_string(),
+                    node_ids,
+                });
             }
         }
         Ok(emitted)
