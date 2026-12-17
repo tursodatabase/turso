@@ -1557,7 +1557,7 @@ pub fn op_vopen(
     };
     let slot = state
         .cursors
-        .get_mut(*cursor_id)
+        .get(*cursor_id)
         .unwrap_or_else(|| panic!("cursor id {} out of bounds", *cursor_id));
     // A correlated subquery runs VOpen again for each outer row. The VFilter
     // after VOpen starts a new scan, so an open cursor is kept with its
@@ -1569,7 +1569,7 @@ pub fn op_vopen(
         ),
         _ => {
             let cursor = virtual_table.open(connection.clone())?;
-            slot.replace(Cursor::Virtual(cursor));
+            state.cursors[*cursor_id].replace(Cursor::Virtual(cursor));
         }
     }
     state.pc += 1;
@@ -17892,6 +17892,13 @@ pub fn op_alter_column(
     let conn = connection.clone();
 
     let dialect = conn.dialect();
+    // The statement checked the definition with the search order of the
+    // connection, so the column gets the same types here.
+    let search_order: Vec<_> = conn
+        .search_order()
+        .into_iter()
+        .map(|qualifier| qualifier.target)
+        .collect();
     let (old_column_name, is_strict, new_column) = conn.with_schema(*db, |schema| {
         let table = schema
             .get_table(*namespace, table_name)
@@ -17903,12 +17910,23 @@ pub fn op_alter_column(
             .clone();
         // RENAME COLUMN keeps the column and changes only its name. Its
         // definition is only the new name, which is not the definition of a
-        // column.
+        // column: a dialect that types refuses a column that has no type.
         let new_column = (!*rename).then(|| {
             table
                 .btree()
                 .expect("only btree tables can be altered")
-                .column_for_alter(*column_index, definition, schema, &*dialect)
+                .column_for_alter(
+                    *column_index,
+                    definition,
+                    schema,
+                    &*dialect,
+                    crate::schema::ColumnTyping {
+                        typer: conn.dialect().typer(Some(schema)),
+                        search_order: &search_order,
+                        // The statement checked the USAGE of its role.
+                        usage_role: &crate::UsageRole::none(),
+                    },
+                )
         });
         (old_column_name, table.is_strict(), new_column)
     });

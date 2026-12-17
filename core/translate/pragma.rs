@@ -2009,6 +2009,7 @@ fn without_rowid_primary_key_index(table: &BTreeTable) -> Result<Option<Index>> 
         primary_key.and_then(|us| us.conflict_clause),
         primary_key.map_or(&[], |us| us.columns.as_slice()),
         primary_key.and_then(|us| us.constraint_name.clone()),
+        None,
     )?;
     Ok(Some(index))
 }

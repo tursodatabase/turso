@@ -1,4 +1,5 @@
 use crate::alloc::{vec, Arc, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt, Vec};
+use crate::dialect::DialectTyper;
 use crate::namespace::NamespaceId;
 use crate::schema::{
     BTreeTable, FkCheckItem, FkCheckParent, ForeignKeyColumn, Index, Schema, Table,
@@ -26,9 +27,12 @@ pub fn translate_foreign_key_check(
     namespace_id: NamespaceId,
     table_name: Option<&str>,
 ) -> Result<()> {
-    let children = resolver.with_schema(database_id, |schema| match table_name {
-        Some(table_name) => children_of_table(schema, namespace_id, table_name),
-        None => children_of_all_tables(schema),
+    let children = resolver.with_schema(database_id, |schema| {
+        let typer = resolver.catalog.dialect.typer(Some(schema));
+        match table_name {
+            Some(table_name) => children_of_table(schema, typer, namespace_id, table_name),
+            None => children_of_all_tables(schema, typer),
+        }
     })?;
 
     for child in &children {
@@ -58,6 +62,7 @@ pub fn translate_foreign_key_check(
 
 fn children_of_table(
     schema: &Schema,
+    typer: Option<&dyn DialectTyper>,
     namespace_id: NamespaceId,
     table_name: &str,
 ) -> Result<Vec<ChildToCheck>> {
@@ -79,19 +84,22 @@ fn children_of_table(
     let Some(table) = table else {
         return Ok(vec![]);
     };
-    Ok(child_to_check(schema, namespace_id, table)?
+    Ok(child_to_check(schema, typer, namespace_id, table)?
         .into_iter()
         .try_collect()?)
 }
 
-fn children_of_all_tables(schema: &Schema) -> Result<Vec<ChildToCheck>> {
+fn children_of_all_tables(
+    schema: &Schema,
+    typer: Option<&dyn DialectTyper>,
+) -> Result<Vec<ChildToCheck>> {
     let mut children = vec![];
     for namespace_id in schema.namespace_ids() {
         for table in schema.tables(namespace_id) {
             let Table::BTree(table) = table.as_ref() else {
                 continue;
             };
-            children.extend(child_to_check(schema, namespace_id, table.clone())?);
+            children.extend(child_to_check(schema, typer, namespace_id, table.clone())?);
         }
     }
     Ok(children)
@@ -99,13 +107,14 @@ fn children_of_all_tables(schema: &Schema) -> Result<Vec<ChildToCheck>> {
 
 fn child_to_check(
     schema: &Schema,
+    typer: Option<&dyn DialectTyper>,
     namespace_id: NamespaceId,
     table: Arc<BTreeTable>,
 ) -> Result<Option<ChildToCheck>> {
     if table.foreign_keys.is_empty() {
         return Ok(None);
     }
-    let items = schema.resolved_fks_for_check(namespace_id, &table)?;
+    let items = schema.resolved_fks_for_check(namespace_id, &table, typer)?;
     Ok(Some(ChildToCheck { table, items }))
 }
 

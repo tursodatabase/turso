@@ -194,7 +194,7 @@ pub use numeric::{
     Numeric,
 };
 pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
-pub use security::roles::SessionRole;
+pub use security::roles::{SessionRole, UsageRole};
 pub use statement::{
     ColumnOrigin, ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter,
 };

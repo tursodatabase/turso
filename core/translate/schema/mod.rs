@@ -725,6 +725,15 @@ fn validate(
             check_column_type(c, table_name, is_strict, resolver)?;
         }
 
+        if resolver.dialect.typer(Some(resolver.schema())).is_some() {
+            unreachable!("the typed path of the translator is not wired yet");
+        }
+        let usage_role = crate::UsageRole::none();
+        let typing = crate::schema::ColumnTyping {
+            typer: None,
+            search_order: &[],
+            usage_role: &usage_role,
+        };
         let mut table = create_table(
             table_name,
             body,
@@ -733,6 +742,7 @@ fn validate(
             resolver.schema().ident_rules(),
             resolver.dialect.foreign_key_column_count_check(),
             &*connection.dialect(),
+            typing,
         )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
@@ -1551,6 +1561,20 @@ fn emit_ctas_insert(
     program.preassign_label_to_next_insn(jump_on_definition_label);
 
     // Open the new table for writing using the root page from CreateBtree.
+    if resolver
+        .catalog
+        .dialect
+        .typer(Some(resolver.catalog.schema()))
+        .is_some()
+    {
+        unreachable!("the typed path of the translator is not wired yet");
+    }
+    let usage_role = crate::UsageRole::none();
+    let typing = crate::schema::ColumnTyping {
+        typer: None,
+        search_order: &[],
+        usage_role: &usage_role,
+    };
     let ctas_btree = Arc::new(create_table(
         table_name,
         body,
@@ -1560,6 +1584,7 @@ fn emit_ctas_insert(
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
         &*connection.dialect(),
+        typing,
     )?);
     // SQLite applies the derived CTAS affinity in MakeRecord. This keeps each
     // stored value consistent with the declared type of the CTAS column.
@@ -1864,6 +1889,20 @@ pub fn translate_create_table(
     // https://github.com/sqlite/sqlite/blob/95f6df5b8d55e67d1e34d2bff217305a2f21b1fb/src/build.c#L2856-L2871
     // https://github.com/sqlite/sqlite/blob/95f6df5b8d55e67d1e34d2bff217305a2f21b1fb/src/build.c#L1334C5-L1336C65
 
+    if resolver
+        .catalog
+        .dialect
+        .typer(Some(resolver.catalog.schema()))
+        .is_some()
+    {
+        unreachable!("the typed path of the translator is not wired yet");
+    }
+    let usage_role = crate::UsageRole::none();
+    let typing = crate::schema::ColumnTyping {
+        typer: None,
+        search_order: &[],
+        usage_role: &usage_role,
+    };
     let mut table = create_table(
         &mangled_tbl_name,
         &body,
@@ -1872,6 +1911,7 @@ pub fn translate_create_table(
         resolver.schema().ident_rules(),
         resolver.catalog.dialect.foreign_key_column_count_check(),
         &*connection.dialect(),
+        typing,
     )?;
     // The schema of the table's database does the same when it loads the
     // table, so the catalog sees the table as a later statement will.

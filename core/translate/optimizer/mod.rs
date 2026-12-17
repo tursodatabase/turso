@@ -1912,7 +1912,11 @@ fn update_write_set_reason(
         // key that does not resolve cannot fail the UPDATE (#10496).
         if connection.foreign_keys_enabled() {
             let referencing_fks = resolver.with_schema(table_ref.namespace.database_id, |s| {
-                s.resolved_fks_referencing(table_ref.namespace.id, btree_table.name.as_str())
+                s.resolved_fks_referencing(
+                    table_ref.namespace.id,
+                    btree_table.name.as_str(),
+                    resolver.catalog.dialect.typer(Some(s)),
+                )
             })?;
             for fk in &referencing_fks {
                 if matches!(fk.fk.on_update, RefAct::NoAction | RefAct::Restrict) {

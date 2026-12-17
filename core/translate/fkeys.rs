@@ -188,7 +188,11 @@ pub fn affected_parent_fks_for_update(
     namespace: NamespaceRef,
 ) -> Result<crate::alloc::Vec<ResolvedFkRef>> {
     let mut affected_fks = resolver.with_schema(namespace.database_id, |s| {
-        s.resolved_fks_referencing(namespace.id, table_btree.name.as_str())
+        s.resolved_fks_referencing(
+            namespace.id,
+            table_btree.name.as_str(),
+            resolver.catalog.dialect.typer(Some(s)),
+        )
     })?;
     let affected_positions = if affected_fks.iter().any(|fk| !fk.parent_uses_rowid) {
         table_btree.columns_affected_by_update(updated_positions)?
@@ -612,7 +616,12 @@ pub fn emit_fk_update_checks(
         // columns it does not change: `resolved_fks_for_child` returns them.
         if child_key_changed || !affected_parent_fks.is_empty() {
             resolver.with_schema(database_id, |s| {
-                s.resolved_fks_for_child(namespace.id, table_name, Some(updated_cols))
+                s.resolved_fks_for_child(
+                    namespace.id,
+                    table_name,
+                    Some(updated_cols),
+                    resolver.catalog.dialect.typer(Some(s)),
+                )
             })?
         } else {
             crate::alloc::vec![]
@@ -1193,10 +1202,12 @@ pub(super) fn child_index_for_fk(
     database_id: usize,
     fk_ref: &ResolvedFkRef,
 ) -> Option<Arc<Index>> {
-    let casts_child_values = fk_ref
-        .columns
-        .iter()
-        .any(|column| matches!(column.comparison, ForeignKeyComparison::CastChild { .. }));
+    let casts_child_values = fk_ref.columns.iter().any(|column| {
+        matches!(
+            column.comparison,
+            ForeignKeyComparison::CastChild { .. } | ForeignKeyComparison::CastChildToType { .. }
+        )
+    });
 
     if casts_child_values {
         return None;
@@ -2101,6 +2112,10 @@ fn action_child_key(column: &ForeignKeyColumn, child_col: &str) -> Expr {
             expr: Box::new(child_key),
             type_name: Some(cast_type(to)),
         },
+        ForeignKeyComparison::CastChildToType { to } => Expr::Cast {
+            expr: Box::new(child_key),
+            type_name: Some(to.clone()),
+        },
         ForeignKeyComparison::StoredValues | ForeignKeyComparison::Converted(_) => child_key,
     }
 }
@@ -2521,9 +2536,17 @@ pub fn fks_referencing_deleted_table(
 ) -> Result<crate::alloc::Vec<ResolvedFkRef>> {
     resolver.with_schema(namespace.database_id, |s| {
         if program.flags.deletes_rows_of_dropped_table() {
-            s.resolved_fks_referencing_dropped_table(namespace.id, table_name)
+            s.resolved_fks_referencing_dropped_table(
+                namespace.id,
+                table_name,
+                resolver.catalog.dialect.typer(Some(s)),
+            )
         } else {
-            s.resolved_fks_referencing(namespace.id, table_name)
+            s.resolved_fks_referencing(
+                namespace.id,
+                table_name,
+                resolver.catalog.dialect.typer(Some(s)),
+            )
         }
     })
 }
@@ -2790,6 +2813,9 @@ pub(super) fn emit_child_key_in_parent_form(
             ForeignKeyComparison::CastChild { to } => {
                 emit_child_value_cast(program, resolver, child_table, column, to, reg, reg)?;
             }
+            ForeignKeyComparison::CastChildToType { .. } => {
+                unreachable!("the typed path of the translator is not wired yet")
+            }
         }
     }
 
@@ -2821,6 +2847,9 @@ pub(super) fn emit_child_value_in_parent_form(
             emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
             Ok(dest)
         }
+        ForeignKeyComparison::CastChildToType { .. } => {
+            unreachable!("the typed path of the translator is not wired yet")
+        }
     }
 }
 
@@ -2842,6 +2871,9 @@ fn emit_child_value_in_search_form(
             let dest = program.alloc_register();
             emit_child_value_cast(program, resolver, child_table, column, to, src, dest)?;
             Ok(dest)
+        }
+        ForeignKeyComparison::CastChildToType { .. } => {
+            unreachable!("the typed path of the translator is not wired yet")
         }
     }
 }

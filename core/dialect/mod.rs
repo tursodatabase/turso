@@ -1434,6 +1434,13 @@ pub enum ForeignKeyComparison {
     /// rows casts the value of each row, so it cannot seek an index of the
     /// child key.
     CastChild { to: &'static str },
+    /// The child value is cast to the type `to`, without type modifiers,
+    /// before it compares with a parent value. Only a dialect that types
+    /// gives this variant (see
+    /// [crate::dialect::DialectTyper::foreign_key_comparison]), and the
+    /// typer types the cast. A search of child rows casts the value of each
+    /// row, so it cannot seek an index of the child key.
+    CastChildToType { to: ast::Type },
 }
 
 /// The scalar functions that convert a key value of a foreign key between the

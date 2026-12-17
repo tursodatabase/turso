@@ -6,7 +6,7 @@ use crate::incremental::view::{
     create_dbsp_state_index, dbsp_version_marker_table_name, DBSP_CIRCUIT_VERSION,
 };
 use crate::index_method::{IndexMethodAttachment, IndexMethodConfiguration};
-use crate::namespace::{demangle_name, mangle_name, NamespaceId};
+use crate::namespace::{demangle_name, mangle_name, NamespaceId, NamespaceRef};
 use crate::return_if_io;
 use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
 use crate::stats::AnalyzeStats;
@@ -217,6 +217,7 @@ pub mod type_key;
 pub mod type_registry;
 pub mod view;
 
+use foreign_key_columns::typed_key_column_comparison;
 pub use foreign_key_columns::{ForeignKeyColumn, ParentKeyColumn};
 
 /// Recursively rewrite `Expr::Id("value")` (case-insensitive) to `Expr::Id(col_name)`.
@@ -2294,12 +2295,12 @@ impl Schema {
     /// Whether the column's values are encoded before they are stored: an array column, or a
     /// column whose type is a custom type of a STRICT table.
     pub fn column_has_custom_type(&self, column: &Column, is_strict: bool) -> bool {
-        column.is_array() || self.get_type_def(&column.ty_str, is_strict).is_some()
+        column.is_engine_array() || self.get_type_def(&column.ty_str, is_strict).is_some()
     }
 
     /// Whether the column has an array, STRUCT, or UNION type.
     pub fn column_has_composite_type(&self, column: &Column, is_strict: bool) -> bool {
-        column.is_array()
+        column.is_engine_array()
             || self
                 .resolve_type(&column.ty_str, is_strict)
                 .ok()
@@ -3835,6 +3836,7 @@ impl Schema {
                                 unique_set.conflict_clause,
                                 &unique_set.columns,
                                 unique_set.constraint_name.clone(),
+                                dialect.typer(Some(self)),
                             )?),
                         )?;
                     } else if mvcc_enabled {
@@ -3873,6 +3875,7 @@ impl Schema {
                                 unique_set.conflict_clause,
                                 &unique_set.columns,
                                 unique_set.constraint_name.clone(),
+                                dialect.typer(Some(self)),
                             )?),
                         )?;
                     } else if mvcc_enabled {
@@ -4616,7 +4619,7 @@ impl Schema {
             if let Some(column) = btree
                 .columns
                 .iter()
-                .find(|column| column.is_array() || !is_builtin_strict_type(&column.ty_str))
+                .find(|column| column.is_engine_array() || !is_builtin_strict_type(&column.ty_str))
             {
                 return Err(LimboError::ParseError(format!(
                     "column {}.{} has a custom type. {CUSTOM_TYPES_REMOVED_ADVICE}",
@@ -5058,6 +5061,7 @@ impl Schema {
         &self,
         namespace: NamespaceId,
         table_name: &str,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Vec<ResolvedFkRef>> {
         self.fks_referencing(
             namespace,
@@ -5069,6 +5073,7 @@ impl Schema {
                     child,
                     parent,
                     /*require_unique=*/ false,
+                    typer,
                 )
                 .map(Some)
             },
@@ -5083,6 +5088,7 @@ impl Schema {
         &self,
         namespace: NamespaceId,
         table_name: &str,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Vec<ResolvedFkRef>> {
         self.fks_referencing(
             namespace,
@@ -5094,6 +5100,7 @@ impl Schema {
                     child,
                     parent,
                     /*require_unique=*/ true,
+                    typer,
                 ) {
                     Ok(fk_ref) => Ok(Some(fk_ref)),
                     Err(LimboError::ForeignKeyConstraint(_)) => Ok(None),
@@ -5112,11 +5119,12 @@ impl Schema {
         &self,
         namespace: NamespaceId,
         child_tbl: &Arc<BTreeTable>,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Vec<(Arc<ForeignKey>, Option<ResolvedFkRef>)>> {
         let mut out = Vec::try_with_capacity_ext(child_tbl.foreign_keys.len())?;
 
         for fk in &child_tbl.foreign_keys {
-            match self.resolve_child_fk(namespace, fk, child_tbl) {
+            match self.resolve_child_fk(namespace, fk, child_tbl, typer) {
                 Ok(resolved) => {
                     out.push_within_capacity((Arc::clone(fk), resolved))
                         .expect("dropped child FK vector was preallocated");
@@ -5193,6 +5201,7 @@ impl Schema {
         namespace: NamespaceId,
         child_table: &str,
         updated_cols: Option<&ColumnMask>,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> crate::Result<Vec<ResolvedFkRef>> {
         let child = self
             .get_btree_table(namespace, child_table)
@@ -5211,7 +5220,7 @@ impl Schema {
             }
 
             let resolved = self
-                .resolve_child_fk(namespace, fk, &child)?
+                .resolve_child_fk(namespace, fk, &child, typer)?
                 .ok_or_else(|| {
                     fk_mismatch_err(
                         &child.name.key(),
@@ -5232,6 +5241,7 @@ impl Schema {
         namespace: NamespaceId,
         fk: &Arc<ForeignKey>,
         child: &Arc<BTreeTable>,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> crate::Result<Option<ResolvedFkRef>> {
         let parent_name = fk.parent_table.as_str();
         let Some(parent_tbl) = self.get_btree_table(fk.parent_namespace, parent_name) else {
@@ -5254,6 +5264,7 @@ impl Schema {
             child,
             &parent_tbl,
             /*require_unique=*/ true,
+            typer,
         )?;
 
         Ok(Some(resolved))
@@ -5263,13 +5274,14 @@ impl Schema {
         &self,
         namespace: NamespaceId,
         child: &Arc<BTreeTable>,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Vec<FkCheckItem>> {
         let mut foreign_keys: Vec<&Arc<ForeignKey>> = child.foreign_keys.iter().try_collect()?;
         foreign_keys.sort_by_key(|fk| std::cmp::Reverse(fk.decl_order));
 
         let mut out = Vec::try_with_capacity_ext(foreign_keys.len())?;
         for (fkid, fk) in foreign_keys.into_iter().enumerate() {
-            let Some(resolved) = self.resolve_child_fk(namespace, fk, child)? else {
+            let Some(resolved) = self.resolve_child_fk(namespace, fk, child, typer)? else {
                 let mut child_pos = Vec::try_with_capacity_ext(fk.child_columns.len())?;
                 for column_name in fk.child_columns.iter() {
                     let (pos, _) = child.get_column(column_name).ok_or_else(|| {
@@ -5326,6 +5338,7 @@ impl Schema {
         child: &Arc<BTreeTable>,
         parent_tbl: &Arc<BTreeTable>,
         require_unique: bool,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<ResolvedFkRef> {
         // child_columns is validated non-empty at parse time, but keep a defensive check
         // because schema can be loaded from user-provided sqlite files.
@@ -5370,27 +5383,58 @@ impl Schema {
 
             let child_column = &child.columns[child_pos];
             let parent_is_rowid = parent_column.is_rowid_alias();
-            let column = ForeignKeyColumn {
-                child_pos,
-                parent: ParentKeyColumn {
-                    pos: parent_pos,
-                    is_rowid: parent_is_rowid,
-                    collation: if parent_is_rowid {
-                        CollationSeq::BINARY
-                    } else {
-                        parent_column.collation()
+            // The key is on the two columns. The columns of a table have the
+            // types of the typer of its dialect or none, and a key is
+            // between two tables of one database.
+            let column = match (child_column.value_type(), parent_column.value_type()) {
+                // The typer decides the comparison, and the values of typed
+                // columns have no affinity.
+                (Some(_), Some(_)) => ForeignKeyColumn {
+                    child_pos,
+                    parent: ParentKeyColumn {
+                        pos: parent_pos,
+                        is_rowid: parent_is_rowid,
+                        collation: if parent_is_rowid {
+                            CollationSeq::BINARY
+                        } else {
+                            parent_column.key_collation(typer, crate::dialect::KeyNeed::Order)?
+                        },
                     },
+                    child_collation: None,
+                    comparison_affinity: Affinity::Blob,
+                    comparison: typed_key_column_comparison(
+                        typer,
+                        fk,
+                        child,
+                        child_column,
+                        parent_column,
+                    )?,
                 },
-                child_collation: child_column.collation(),
-                comparison_affinity: crate::translate::expr::do_comparison_affinity(
-                    parent_column.affinity(),
-                    child_column.affinity(),
-                ),
-                comparison: self.key_column_comparison(
-                    child,
-                    child_column,
-                    parent_tbl,
-                    parent_column,
+                (None, None) => ForeignKeyColumn {
+                    child_pos,
+                    parent: ParentKeyColumn {
+                        pos: parent_pos,
+                        is_rowid: parent_is_rowid,
+                        collation: if parent_is_rowid {
+                            CollationSeq::BINARY
+                        } else {
+                            parent_column.collation()
+                        },
+                    },
+                    child_collation: Some(child_column.collation()),
+                    comparison_affinity: crate::translate::expr::do_comparison_affinity(
+                        parent_column.affinity(),
+                        child_column.affinity(),
+                    ),
+                    comparison: self.key_column_comparison(
+                        child,
+                        child_column,
+                        parent_tbl,
+                        parent_column,
+                    ),
+                },
+                (Some(_), None) | (None, Some(_)) => unreachable!(
+                    "a foreign key between a column with a type of a dialect and a column with none"
                 ),
             };
             columns
@@ -6610,7 +6654,7 @@ impl BTreeTable {
             if only_columns.is_some_and(|only| !only.get(i)) {
                 col.ty_str = "ANY".to_string();
                 col.override_affinity(Affinity::Blob);
-            } else if col.is_array() {
+            } else if col.is_engine_array() {
                 // Arrays are stored as record-format blobs.
                 col.ty_str = "BLOB".to_string();
                 col.override_affinity(Affinity::Blob);
@@ -6647,7 +6691,7 @@ impl BTreeTable {
                     continue;
                 }
             }
-            if col.is_array() {
+            if col.is_engine_array() {
                 // Pre-encode: user input can be text ('[1,2]') or blob (ARRAY[]),
                 // so accept ANY here; the encoder handles conversion.
                 col.ty_str = "ANY".to_string();
@@ -6822,6 +6866,7 @@ impl BTreeTable {
         definition: &ColumnDefinition,
         schema: &Schema,
         dialect: &(impl crate::dialect::Dialect + ?Sized),
+        typing: ColumnTyping<'_>,
     ) -> Result<Column> {
         let can_be_rowid_alias = definition
             .col_type
@@ -6831,6 +6876,7 @@ impl BTreeTable {
             definition,
             FromDefinitionFlags::empty().with(FromDefinitionFlags::InStrictTable, self.is_strict),
             can_be_rowid_alias,
+            typing,
         )?;
         if self.is_strict {
             column.resolve_custom_type(schema)?;
@@ -6846,7 +6892,13 @@ impl BTreeTable {
             }
             column.set_primary_key(true);
             column.set_rowid_alias(
-                self.has_rowid && self.primary_key_columns.len() == 1 && can_be_rowid_alias,
+                self.has_rowid
+                    && self.primary_key_columns.len() == 1
+                    && primary_key_is_row_id(
+                        can_be_rowid_alias,
+                        column.value_type(),
+                        typing.typer,
+                    )?,
             );
         }
         Ok(column)
@@ -6919,6 +6971,13 @@ impl BTreeTable {
                     supports_namespaces,
                     dialect.ident_rules(),
                     dialect,
+                    // A stored definition names each type that is not built
+                    // in with its namespace.
+                    ColumnTyping {
+                        typer: dialect.typer(None),
+                        search_order: &[],
+                        usage_role: &crate::UsageRole::none(),
+                    },
                 )
             }
             Some(Cmd::Stmt(Stmt::CreateVirtualTable(vtab))) => Err(LimboError::Corrupt(format!(
@@ -6941,6 +7000,7 @@ impl BTreeTable {
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
         dialect: &(impl crate::dialect::Dialect + ?Sized),
+        typing: ColumnTyping<'_>,
     ) -> Result<BTreeTable> {
         // CREATE TABLE refused a stored table whose foreign key columns do
         // not match, so checking them when parsed finds nothing new.
@@ -6952,6 +7012,7 @@ impl BTreeTable {
             rules,
             ForeignKeyColumnCountCheck::WhenParsed,
             dialect,
+            typing,
         )
     }
 
@@ -7990,6 +8051,7 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
 /// a foreign key may name the mangled name of a table of one.
 /// `fk_column_count_check` says when a foreign key whose column lists differ
 /// in length is refused.
+#[expect(clippy::too_many_arguments)]
 pub fn create_table(
     tbl_name: &str,
     body: &CreateTableBody,
@@ -7998,6 +8060,7 @@ pub fn create_table(
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
     dialect: &(impl crate::dialect::Dialect + ?Sized),
+    typing: ColumnTyping<'_>,
 ) -> Result<BTreeTable> {
     trace!("Creating table {}", tbl_name);
     let has_rowid;
@@ -8157,6 +8220,10 @@ pub fn create_table(
                 let mut order = SortOrder::Asc;
                 let mut unique = false;
                 let mut collation = None;
+                // Before the constraints: the type says who reads the
+                // COLLATE of the column.
+                let value_type =
+                    declared_value_type(col_name.as_str(), col_type.as_ref(), constraints, typing)?;
                 for c_def in constraints {
                     match &c_def.constraint {
                         ast::ColumnConstraint::Check { expr, source } => {
@@ -8236,6 +8303,10 @@ pub fn create_table(
                                 constraint_name: c_def.name.as_ref().map(|n| n.as_str().to_owned()),
                             })?;
                         }
+                        // The typer read the collation with the type that it
+                        // gave the column (see declared_value_type), and the
+                        // engine's collations do not apply to such a column.
+                        ast::ColumnConstraint::Collate { .. } if value_type.is_some() => {}
                         ast::ColumnConstraint::Collate { ref collation_name } => {
                             let collation_seq = TextCollation::new(collation_name.as_str())?;
                             if collation_seq.is_custom() {
@@ -8310,9 +8381,13 @@ pub fn create_table(
                     .with(ColDefFlags::PrimaryKey, primary_key)
                     .with(
                         ColDefFlags::RowIdAlias,
-                        typename_exactly_integer
-                            && primary_key
-                            && !primary_key_desc_columns_constraint,
+                        primary_key
+                            && !primary_key_desc_columns_constraint
+                            && primary_key_is_row_id(
+                                typename_exactly_integer,
+                                value_type,
+                                typing.typer,
+                            )?,
                     )
                     .with(ColDefFlags::NotNull, notnull)
                     .with(ColDefFlags::ExplicitNotNull, explicit_notnull)
@@ -8344,6 +8419,9 @@ pub fn create_table(
                 col.ty_params = ty_params;
                 if let Some(t) = col_type.as_ref() {
                     col.apply_written_type(t);
+                }
+                if let Some(value_type) = value_type {
+                    col.set_value_type(value_type);
                 }
                 cols.try_push(col)?;
             }
@@ -8967,6 +9045,69 @@ pub struct Column {
     explicit_notnull: bool,
     /// ON CONFLICT clause for NOT NULL constraint on this column.
     pub notnull_conflict_clause: Option<ResolveType>,
+    /// The type and the collation that the dialect gives the column
+    /// (pg_attribute.atttypid, atttypmod and attcollation in PostgreSQL).
+    /// None in a dialect that does not type, and for a column that the
+    /// dialect has no type for, such as a column of a virtual table of the
+    /// engine.
+    value_type: Option<ast::ValueType>,
+}
+
+/// What the dialect decides for a declared column. The typer of the dialect
+/// gives the column its type, and `search_order` is the order of the
+/// namespaces in which the typer looks up a type name without a namespace
+/// ([crate::dialect::DialectTyper::column_type]).
+#[derive(Clone, Copy)]
+pub struct ColumnTyping<'a> {
+    /// None for a dialect with no typer: its columns get no type of a
+    /// dialect.
+    pub typer: Option<&'a dyn crate::dialect::DialectTyper>,
+    pub search_order: &'a [NamespaceRef],
+    /// The role whose USAGE a type name with a namespace needs.
+    pub usage_role: &'a crate::UsageRole,
+}
+
+/// Whether a column that is alone the PRIMARY KEY of a table with row ids is
+/// the row id of the table. The typer decides for the type that it gave the
+/// column. For a column with no type of a dialect, `can_be_rowid_alias` is
+/// the answer of the dialect for the type that the definition writes
+/// ([crate::dialect::DialectTyping::can_be_rowid_alias]).
+fn primary_key_is_row_id(
+    can_be_rowid_alias: bool,
+    value_type: Option<ast::ValueType>,
+    typer: Option<&dyn crate::dialect::DialectTyper>,
+) -> Result<bool> {
+    match value_type {
+        Some(value_type) => typer
+            .expect("a column with a type of a dialect has the typer of the dialect")
+            .primary_key_is_row_id(value_type),
+        None => Ok(can_be_rowid_alias),
+    }
+}
+
+/// The type that `typing` gives a column that is declared with `col_type`
+/// and `constraints`, or None in a dialect with no typer.
+fn declared_value_type(
+    column: &str,
+    col_type: Option<&ast::Type>,
+    constraints: &[ast::NamedColumnConstraint],
+    typing: ColumnTyping<'_>,
+) -> Result<Option<ast::ValueType>> {
+    let Some(typer) = typing.typer else {
+        return Ok(None);
+    };
+    let Some(col_type) = col_type else {
+        bail_parse_error!("column \"{column}\" has no type");
+    };
+    let collation = constraints
+        .iter()
+        .find_map(|constraint| match &constraint.constraint {
+            ast::ColumnConstraint::Collate { collation_name } => Some(collation_name),
+            _ => None,
+        });
+    typer
+        .column_type(col_type, collation, typing.search_order, typing.usage_role)
+        .map(Some)
 }
 
 #[derive(Default)]
@@ -9122,13 +9263,32 @@ impl Column {
             value_affinity: None,
             explicit_notnull: coldef.flags.contains(ColDefFlags::ExplicitNotNull),
             notnull_conflict_clause: coldef.notnull_conflict_clause,
+            value_type: None,
         }
     }
 
+    /// The type and the collation that the dialect gives the column, or None
+    /// when it gives none.
+    pub fn value_type(&self) -> Option<ast::ValueType> {
+        self.value_type
+    }
+
+    /// Gives the column the type `value_type` of a dialect that types. The
+    /// dialect converts each value before the engine stores or compares it,
+    /// so the column has no affinity.
+    pub(crate) fn set_value_type(&mut self, value_type: ast::ValueType) {
+        self.value_type = Some(value_type);
+        self.override_affinity(Affinity::Blob);
+    }
+
+    /// The column that `value` defines. `typing` gives the column its type
+    /// when the dialect types. `can_be_rowid_alias` is the answer of the
+    /// dialect for the written type of a column that gets no such type.
     pub fn from_definition(
         value: &ColumnDefinition,
         flags: FromDefinitionFlags,
         can_be_rowid_alias: bool,
+        typing: ColumnTyping<'_>,
     ) -> Result<Self> {
         let name = value.col_name.as_str();
 
@@ -9141,6 +9301,10 @@ impl Column {
         };
         let mut primary_key_order = SortOrder::Asc;
         let mut collation = None;
+        // Before the constraints: the type says who reads the COLLATE of the
+        // column.
+        let value_type =
+            declared_value_type(name, value.col_type.as_ref(), &value.constraints, typing)?;
 
         for ast::NamedColumnConstraint { constraint, .. } in &value.constraints {
             match constraint {
@@ -9165,6 +9329,9 @@ impl Column {
                         translate_ident_to_string_literal(expr).unwrap_or_else(|| expr.clone()),
                     );
                 }
+                // As in create_table, the typer read the collation of a
+                // column that it gave a type.
+                ast::ColumnConstraint::Collate { .. } if value_type.is_some() => {}
                 ast::ColumnConstraint::Collate { collation_name } => {
                     let collation_seq = TextCollation::new(collation_name.as_str())?;
                     if collation_seq.is_custom() {
@@ -9213,8 +9380,8 @@ impl Column {
         coldef.flags.set(
             ColDefFlags::RowIdAlias,
             coldef.flags.contains(ColDefFlags::PrimaryKey)
-                && can_be_rowid_alias
-                && primary_key_order != SortOrder::Desc,
+                && primary_key_order != SortOrder::Desc
+                && primary_key_is_row_id(can_be_rowid_alias, value_type, typing.typer)?,
         );
 
         let gen_type = generated.map(|expr| GeneratedType::new(expr, generated_stored));
@@ -9240,6 +9407,9 @@ impl Column {
         col.ty_params = ty_params;
         if let Some(t) = value.col_type.as_ref() {
             col.apply_written_type(t);
+        }
+        if let Some(value_type) = value_type {
+            col.set_value_type(value_type);
         }
         Ok(col)
     }
@@ -9430,9 +9600,36 @@ impl Column {
     /// it has one, otherwise the declared collation, BINARY when none.
     #[inline]
     pub fn collation(&self) -> CollationSeq {
+        // The order of a column of a dialect that types is in its type, and
+        // only the dialect knows it.
+        turso_assert!(
+            self.value_type.is_none(),
+            "Column::key_collation gives the order of a column of a dialect that types"
+        );
         match self.type_ordering.clone() {
             Some(ordering) => CollationSeq::Type(ordering),
             None => CollationSeq::Text(self.collation.unwrap_or(TextCollation::Binary)),
+        }
+    }
+    /// [Self::collation] for a column of each dialect, for a key with the
+    /// need `need`. In a dialect that types, keys on the column compare in
+    /// the order of its type: with the
+    /// comparison function that `typer` gives for it, or as the engine
+    /// compares the stored values when `typer` says that this is the same
+    /// order. Fails when the type has no order. `typer` is the typer of the
+    /// dialect of the table, which a column with a type has.
+    pub(crate) fn key_collation(
+        &self,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
+        need: crate::dialect::KeyNeed,
+    ) -> Result<CollationSeq> {
+        match self.value_type {
+            Some(ty) => crate::translate::collate::dialect_key_collation(
+                typer.expect("a column with a type of a dialect has the typer of the dialect"),
+                ty,
+                need,
+            ),
+            None => Ok(self.collation()),
         }
     }
     #[inline]
@@ -9466,7 +9663,14 @@ impl Column {
     /// that adds a column to a STRICT table calls this, so a column added by
     /// ALTER TABLE matches the same column read back from the schema.
     pub fn resolve_custom_type(&mut self, schema: &Schema) -> Result<()> {
-        if self.is_array() {
+        if self.value_type.is_some() {
+            // The type of a dialect says what the column stores, and the
+            // dialect converts and compares its values. No type of the
+            // schema applies to it.
+            self.value_affinity = None;
+            return Ok(());
+        }
+        if self.is_engine_array() {
             // Arrays are stored as record-format blobs regardless of element type.
             self.set_ty(Type::Blob);
             self.override_affinity(Affinity::Blob);
@@ -9553,9 +9757,20 @@ impl Column {
     pub fn set_hidden(&mut self, v: bool) {
         self.info.set_hidden(v)
     }
+    /// Whether the type that the column declares is written as an array,
+    /// such as `INTEGER[]`. To ask what the column stores, use
+    /// [Self::is_engine_array].
     #[inline]
     pub fn is_array(&self) -> bool {
         self.info.is_array()
+    }
+    /// Whether the column stores an array of the engine: a record blob that
+    /// ArrayEncode writes and ArrayDecode reads. A column with a type of a
+    /// dialect is never one. Its type says what it stores, and the functions
+    /// of the dialect read and write its arrays.
+    #[inline]
+    pub(crate) fn is_engine_array(&self) -> bool {
+        self.info.is_array() && self.value_type.is_none()
     }
     /// Number of array dimensions (0 = scalar, 1 = `[]`, 2 = `[][]`, etc.)
     #[inline]
@@ -9988,6 +10203,7 @@ impl Index {
         conflict_clause: Option<ResolveType>,
         constraint_columns: &[UniqueSetColumn],
         constraint_name: Option<String>,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Index> {
         let has_primary_key_index =
             table.get_rowid_alias_column().is_none() && !table.primary_key_columns.is_empty();
@@ -10005,14 +10221,17 @@ impl Index {
             };
             let (_, column) = table.get_column(col_name).unwrap();
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
+            let collation = match explicit_collation {
+                Some(collation) => CollationSeq::Text(collation),
+                None => column.key_collation(typer, crate::dialect::KeyNeed::Order)?,
+            };
             primary_keys
                 .push_within_capacity(IndexColumn {
                     name: normalize_ident(table.name.rules(), col_name),
                     order: *order,
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
-                    collation: explicit_collation
-                        .map_or_else(|| column.collation(), CollationSeq::Text),
+                    collation,
                     explicit_collation,
                     default: column.default.clone(),
                     expr: None,
@@ -10049,6 +10268,7 @@ impl Index {
         conflict_clause: Option<ResolveType>,
         constraint_columns: &[UniqueSetColumn],
         constraint_name: Option<String>,
+        typer: Option<&dyn crate::dialect::DialectTyper>,
     ) -> Result<Index> {
         let (index_name, root_page) = auto_index;
 
@@ -10066,14 +10286,17 @@ impl Index {
                 )));
             };
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
+            let collation = match explicit_collation {
+                Some(collation) => CollationSeq::Text(collation),
+                None => col.key_collation(typer, crate::dialect::KeyNeed::Order)?,
+            };
             unique_cols
                 .push_within_capacity(IndexColumn {
                     name: normalize_ident(table.name.rules(), col.name.as_str()),
                     order: *sort_order,
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
-                    collation: explicit_collation
-                        .map_or_else(|| col.collation(), CollationSeq::Text),
+                    collation,
                     explicit_collation,
                     default: col.default.clone(),
                     expr: None,
@@ -10534,6 +10757,7 @@ mod tests {
             1,
             None,
             &[],
+            None,
             None,
         );
         assert!(result.is_err());

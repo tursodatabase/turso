@@ -4733,7 +4733,12 @@ pub fn emit_fk_child_insert_checks(
 ) -> crate::Result<()> {
     let database_id = namespace.database_id;
     for fk_ref in resolver.with_schema(database_id, |s| {
-        s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
+        s.resolved_fks_for_child(
+            namespace.id,
+            child_tbl.name.as_str(),
+            None,
+            resolver.catalog.dialect.typer(Some(s)),
+        )
     })? {
         emit_fk_child_new_key_check(
             program,
@@ -4831,7 +4836,11 @@ pub fn emit_parent_side_fk_decrement_on_insert(
 ) -> crate::Result<()> {
     let database_id = namespace.database_id;
     for pref in resolver.with_schema(database_id, |s| {
-        s.resolved_fks_referencing(namespace.id, parent_table.name.as_str())
+        s.resolved_fks_referencing(
+            namespace.id,
+            parent_table.name.as_str(),
+            resolver.catalog.dialect.typer(Some(s)),
+        )
     })? {
         let is_deferred = resolver.fk_is_deferred(&pref.fk);
         if !is_deferred && !immediate_violations_possible {

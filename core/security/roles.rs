@@ -104,6 +104,7 @@ impl UsageRole {
     }
 
     /// Makes the lookups need USAGE of `role`, the role of the statement.
+    #[allow(dead_code, reason = "the typed code of the translator calls it")]
     pub(crate) fn set_statement_role(&self, role: RoleId) {
         *self.0.lock() = UsageState {
             statement: Some(role),
@@ -112,16 +113,19 @@ impl UsageRole {
     }
 
     /// Sets the role that a lookup needs now, and returns the one before.
+    #[allow(dead_code, reason = "the typed code of the translator calls it")]
     pub(crate) fn replace(&self, role: Option<RoleId>) -> Option<RoleId> {
         std::mem::replace(&mut self.0.lock().current, role)
     }
 
     /// The role of the statement, or None.
+    #[allow(dead_code, reason = "the typed code of the translator calls it")]
     pub(crate) fn statement_role(&self) -> Option<RoleId> {
         self.0.lock().statement
     }
 
     /// Sets both roles, and returns the ones before.
+    #[allow(dead_code, reason = "the typed code of the translator calls it")]
     pub(crate) fn replace_state(&self, state: UsageState) -> UsageState {
         std::mem::replace(&mut *self.0.lock(), state)
     }

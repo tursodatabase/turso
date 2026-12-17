@@ -1346,6 +1346,7 @@ fn emit_create_internal_table(
             primary_key.conflict_clause,
             &primary_key.columns,
             primary_key.constraint_name.clone(),
+            resolver.catalog.dialect.typer(Some(resolver.schema())),
         )?;
         indexes.push((Arc::new(index), RegisterOrLiteral::Register(index_root_reg)));
     }

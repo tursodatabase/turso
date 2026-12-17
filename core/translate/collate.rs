@@ -1,7 +1,9 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
 use crate::ast::{self, Expr, UnaryOperator};
-use crate::dialect::{CastContext, Dialect, DialectOrdering, OperandType, OperatorChoice, Untyped};
+use crate::dialect::{
+    CastContext, Dialect, DialectOrdering, KeyNeed, OperandType, OperatorChoice, Untyped,
+};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 use smallvec::SmallVec;
@@ -1003,6 +1005,38 @@ pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
         }
     }
     Ok(TextCollation::Binary)
+}
+
+/// How keys of type `ty` of a dialect that types compare with each other: as
+/// the engine compares the stored values when the dialect says that this is
+/// the order of the type ([crate::dialect::KeyOrder::engine_order]), else with
+/// the comparison function of the type. Fails when the type has no order
+/// that `need` asks for.
+pub(crate) fn dialect_key_collation(
+    typer: &dyn crate::dialect::DialectTyper,
+    ty: ast::ValueType,
+    need: KeyNeed,
+) -> Result<CollationSeq> {
+    key_order_collation(typer, ty, typer.key_order(ty, need)?)
+}
+
+/// [dialect_key_collation] for keys of type `ty` whose order the dialect
+/// gave as `order`.
+pub(super) fn key_order_collation(
+    typer: &dyn crate::dialect::DialectTyper,
+    ty: ast::ValueType,
+    order: crate::dialect::KeyOrder,
+) -> Result<CollationSeq> {
+    if order.engine_order {
+        return Ok(CollationSeq::BINARY);
+    }
+    // FIXME(pg-hash-opclass): a type with equality and no order (a hash
+    // operator class and no btree operator class, such as xid in PostgreSQL)
+    // is grouped by its hash and equality functions in PostgreSQL. The engine
+    // finds equal keys only through an order.
+    DialectOrdering::new(typer, ty, order)?
+        .map(|ordering| CollationSeq::Dialect(Arc::new(ordering)))
+        .ok_or_else(engine_cannot_compare)
 }
 
 /// The error of a statement of a dialect that types that needs a comparison

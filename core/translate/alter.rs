@@ -1029,11 +1029,26 @@ pub fn translate_alter_table(
                 .col_type
                 .as_ref()
                 .is_some_and(|ty| rowid_alias_dialect.typing().can_be_rowid_alias(ty));
+            if resolver
+                .catalog
+                .dialect
+                .typer(Some(resolver.catalog.schema()))
+                .is_some()
+            {
+                unreachable!("the typed path of the translator is not wired yet");
+            }
+            let usage_role = crate::UsageRole::none();
+            let typing = crate::schema::ColumnTyping {
+                typer: None,
+                search_order: &[],
+                usage_role: &usage_role,
+            };
             let mut column = Column::from_definition(
                 &col_def,
                 FromDefinitionFlags::empty()
                     .with(FromDefinitionFlags::InStrictTable, btree.is_strict),
                 can_be_rowid_alias,
+                typing,
             )?;
 
             if btree.columns().len() >= crate::types::MAX_COLUMN {
@@ -1524,11 +1539,26 @@ pub fn translate_alter_table(
                             btree.is_strict,
                             &resolver.catalog,
                         )?;
+                        if resolver
+                            .catalog
+                            .dialect
+                            .typer(Some(resolver.catalog.schema()))
+                            .is_some()
+                        {
+                            unreachable!("the typed path of the translator is not wired yet");
+                        }
+                        let usage_role = crate::UsageRole::none();
+                        let typing = crate::schema::ColumnTyping {
+                            typer: None,
+                            search_order: &[],
+                            usage_role: &usage_role,
+                        };
                         let replacement_column = btree.column_for_alter(
                             column_index,
                             &definition,
                             resolver.schema(),
                             &*connection.dialect(),
+                            typing,
                         )?;
                         let old_column = &btree.columns()[column_index];
                         // Switching between a rowid alias and a key with an automatic
@@ -2049,7 +2079,11 @@ fn translate_add_constraint(
             child.foreign_keys = crate::alloc::try_vec![fk.clone()]?;
             let child = Arc::new(child);
             let items = resolver.with_schema(database_id, |s| {
-                s.resolved_fks_for_check(namespace.id, &child)
+                s.resolved_fks_for_check(
+                    namespace.id,
+                    &child,
+                    resolver.catalog.dialect.typer(Some(s)),
+                )
             })?;
             emit_check_of_child(
                 program,
@@ -2267,6 +2301,7 @@ fn emit_unique_index_of_added_set(
         set.conflict_clause,
         &set.columns,
         set.constraint_name.clone(),
+        resolver.catalog.dialect.typer(Some(resolver.schema())),
     )?);
     let index_cursor_id = program.alloc_cursor_index(None, &index)?;
     emit_refill_index(
