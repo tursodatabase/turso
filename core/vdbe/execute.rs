@@ -53,7 +53,7 @@ use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
 use crate::vdbe::insn::{
-    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, TypeText,
+    AlterColumnData, ConstraintInfo, FkCounterKind, HaltAction, InsertFlags, Subprogram, TypeText,
 };
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
@@ -6283,14 +6283,16 @@ pub(super) fn op_program(
             OpProgramState::Start => {
                 // As in SQLite, the check of a running trigger comes before
                 // the check of the depth.
-                if calls_running_trigger(&subprogram, connection) {
+                if calls_running_trigger(insn, &subprogram, connection) {
                     state.active_op_state.clear();
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
                 }
-                // The compiler stops at the same depth. But a foreign key action
-                // that cascades to its own table executes one program for each
-                // level of the cascade, with no compilation.
+                // A statement compiles the body of a trigger one time and
+                // calls it at each level where the trigger fires, and a
+                // foreign key action that cascades to its own table executes
+                // one program for each level of the cascade. So this check
+                // finds the depth of each call.
                 if state.subprogram_depth >= crate::vdbe::MAX_TRIGGER_DEPTH {
                     return trigger_depth_error();
                 }
@@ -6448,18 +6450,39 @@ pub(super) fn op_program(
     }
 }
 
-/// Whether `subprogram` is the body of a trigger that runs. A trigger does
-/// not fire while it runs: its call does nothing, as in SQLite without
-/// PRAGMA recursive_triggers (OP_Program with P5).
+/// Whether the Program instruction `insn` calls `subprogram`, the body of a
+/// trigger that runs. A trigger does not fire while it runs: its call does
+/// nothing, as in SQLite without PRAGMA recursive_triggers (OP_Program with
+/// P5).
 ///
 /// This function is not inlined, so that its values are not in the stack
 /// frame of [op_program], which is on the recursive path of nested programs.
 #[inline(never)]
-fn calls_running_trigger(subprogram: &super::PreparedProgram, connection: &Connection) -> bool {
-    subprogram
-        .trigger
-        .as_ref()
-        .is_some_and(|trigger| connection.executing_triggers.contains(trigger))
+fn calls_running_trigger(
+    insn: &Insn,
+    subprogram: &super::PreparedProgram,
+    connection: &Connection,
+) -> bool {
+    let Some(trigger) = &subprogram.trigger else {
+        return false;
+    };
+    if connection.executing_triggers.contains(trigger) {
+        return true;
+    }
+    // Only the bodies that a statement compiles while it compiles a body call
+    // that body before its program exists, and the statement uses them only
+    // inside it.
+    turso_assert!(
+        !matches!(
+            insn,
+            Insn::Program {
+                program: Subprogram::Pending(_),
+                ..
+            }
+        ),
+        "a call of a trigger body that was being compiled runs only inside that trigger"
+    );
+    false
 }
 
 /// The error of a call past the trigger depth limit.

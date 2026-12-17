@@ -31,7 +31,7 @@ use crate::util::{visit_expr_with_subqueries_mut, visit_stmt_mut};
 use crate::vdbe::insn::Insn;
 use crate::{Connection, QueryMode, Result};
 
-use super::{new_row_column, resolve_row_reference, BodySettings, FiringStatement, TriggerRow};
+use super::{new_row_column, resolve_row_reference, BodyKey, BodySettings, TriggerRow};
 
 /// Writes the body of one trigger into a subprogram. Each `append_` call adds
 /// code after the code that is already there, so the order of the calls is
@@ -64,9 +64,9 @@ pub(super) struct TriggerBodyBuilder<'a> {
 }
 
 impl<'a> TriggerBodyBuilder<'a> {
-    /// Starts the body of `trigger`, which `statement` fires, with the
-    /// `settings` of the program of the statement. `depth` is the nesting
-    /// level of the body.
+    /// Starts the body of `key`, the trigger on `table` that a statement
+    /// fires, with the `settings` of the program of the statement. `depth`
+    /// is the nesting level of the body.
     ///
     /// This function is not inlined, so that the forked [Resolver] and the
     /// other values that it makes are not in the frame of its caller while the
@@ -76,11 +76,12 @@ impl<'a> TriggerBodyBuilder<'a> {
     pub(super) fn new(
         resolver: &Resolver<'a>,
         settings: &'a BodySettings,
-        trigger: &'a Arc<Trigger>,
-        statement: &FiringStatement<'a>,
+        key: &'a BodyKey,
+        table: &'a Arc<BTreeTable>,
         depth: usize,
     ) -> Result<Box<Self>> {
-        let namespace = statement.namespace;
+        let trigger = &key.trigger;
+        let namespace = key.namespace;
         // A statement of a trigger in an attached database writes an
         // unqualified table of that database. A trigger in the main or the
         // temp database keeps the name unqualified, so that the name finds a
@@ -128,11 +129,10 @@ impl<'a> TriggerBodyBuilder<'a> {
             },
         )?;
         // The triggers that the body fires take the same conflict resolution.
-        if let Some(conflict_override) = statement.conflict_override {
+        if let Some(conflict_override) = key.conflict_override {
             body_program.set_trigger_conflict_override(conflict_override);
         }
         body_program.prologue();
-        let table = statement.table;
         Ok(Box::new(Self {
             program: body_program,
             resolver: resolver.fork_for_trigger_body(trigger_namespace, trigger.name.clone()),
@@ -146,11 +146,11 @@ impl<'a> TriggerBodyBuilder<'a> {
             ),
             inputs: BodyInputs::new(
                 table,
-                statement.has_row(TriggerRow::New),
-                statement.has_row(TriggerRow::Old),
+                TriggerRow::New.exists_for(&trigger.event),
+                TriggerRow::Old.exists_for(&trigger.event),
             ),
             assigned_new_columns: ColumnMask::default(),
-            conflict_override: statement.conflict_override,
+            conflict_override: key.conflict_override,
             database,
             may_abort: false,
         }))

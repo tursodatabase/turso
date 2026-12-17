@@ -104,6 +104,7 @@ impl FkActionCompileStack {
                 parent_change,
                 slot: slot.clone(),
             });
+        shared.trigger_bodies.start_fk_action();
         FkActionCompileStackGuard {
             shared: Rc::clone(shared),
             slot,
@@ -149,6 +150,7 @@ impl Drop for FkActionCompileStackGuard {
             .pop()
             .expect("foreign-key action compilation stack underflow");
         debug_assert!(Arc::ptr_eq(&ended.slot, &self.slot));
+        self.shared.trigger_bodies.end_fk_action();
     }
 }
 
