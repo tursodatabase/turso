@@ -40,6 +40,15 @@ impl BuiltSubprogram {
 /// to the needs of `program`. Each register of `param_registers` holds a
 /// parameter of `callee`, in the order of the parameters. When `callee`
 /// stops with RAISE(IGNORE), `program` continues at `ignore_jump_target`.
+// A call that emits Insn::Program by hand sends no needs to its caller, so
+// the statement does not start the transactions of the subprogram. A
+// foreign-key action was called this way, and ROLLBACK kept the writes of
+// the TEMP triggers that it fired.
+#[turso_macros::funnel(
+    id = "subprogram-call",
+    bans = ["Insn::Program { $$$ }"],
+    scope = ["core/translate/**/*.rs"],
+)]
 pub(super) fn emit_subprogram_call(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -77,13 +86,15 @@ pub(super) fn emit_subprogram_call(
 }
 
 /// Emits the call of a subprogram whose build is not finished: a foreign-key
-/// action that fires itself again. `slot` gets the program when its build is
-/// finished. The parameters are as for [emit_subprogram_call].
+/// action that fires itself again, or a trigger body that a statement of the
+/// body fires again. `slot` gets the program when its build is finished. The
+/// parameters are as for [emit_subprogram_call].
 ///
 /// The call adds no needs to `program`. The callee calls `program`, directly
 /// or through other subprograms. When the build of the callee is finished,
 /// its own call adds the needs of the callee to its caller, and from there
 /// they go to the statement.
+#[turso_macros::funnel(id = "subprogram-call")]
 pub(super) fn emit_recursive_subprogram_call(
     program: &mut ProgramBuilder,
     slot: Arc<OnceLock<Weak<PreparedProgram>>>,
