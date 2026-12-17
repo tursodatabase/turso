@@ -438,7 +438,7 @@ fn table_stream_columns(
         .iter()
         .enumerate()
         .map(|(column_index, column)| {
-            column.name.as_ref().map(|_| ast::Expr::Column {
+            Some(ast::Expr::Column {
                 database: None,
                 table: logical_id,
                 column: column_index,
@@ -464,6 +464,7 @@ mod tests {
     fn scan(name: &str, id: usize) -> OpNode {
         OpNode::Scan {
             table: Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 id as i64 + 1,
                 name.to_string(),
                 crate::alloc::vec![],

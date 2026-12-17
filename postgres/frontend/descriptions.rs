@@ -2,8 +2,8 @@
 //!
 //! A row names its object as PostgreSQL does: `objoid` is the oid of the
 //! object, `classoid` the oid of the catalog that lists it, and `objsubid`
-//! the number of a column, 0 for the object itself. Relations, their columns
-//! and schemas have comments. `COMMENT ON` any other kind of object is
+//! the number of a column, 0 for the object itself. Relations, their columns,
+//! schemas and functions have comments. `COMMENT ON` any other kind of object is
 //! refused.
 //!
 //! `pg_description` is a catalog table (see [`crate::catalog_table`]): a
@@ -11,12 +11,12 @@
 //! an overlay of the same name that returns the built-in comments of
 //! PostgreSQL, which are in the binary, and the stored rows. `COMMENT ON`
 //! writes stored rows with statements of the engine in the user's
-//! transaction. A statement that drops a relation or a column
-//! deletes its comments in its own bytecode, and one that drops a schema is
+//! transaction. A statement that drops a relation, a column or a
+//! function deletes its comments in its own bytecode, and one that drops a schema is
 //! followed by an engine statement that does.
 //!
-//! A statement does not change a built-in comment: `COMMENT ON` a built-in
-//! object, such as the schema `public`, is refused. Objects that users
+//! A statement changes the built-in comment of the schema `public` alone:
+//! `COMMENT ON` another built-in object is refused. Objects that users
 //! create have oids from `FirstNormalObjectId` on, so their comments never
 //! have the key of a built-in comment.
 
@@ -25,7 +25,8 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::{
-    CmpInsFlags, CollationSeq, Connection, Insn, ProgramBuilder, Result, Value, MAIN_DB_ID,
+    CmpInsFlags, CollationSeq, Connection, Insn, LimboError, ProgramBuilder, Result, Value,
+    MAIN_DB_ID,
 };
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
@@ -33,13 +34,15 @@ use turso_pg_parser::sqlstate::{
 };
 use turso_pg_parser::translator::{
     is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
+    PG_PROC_OID,
 };
 
-use crate::catalog::namespace_oid;
 use crate::catalog_table::Catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
-use crate::classes::{class_catalog, RelationClass, FIRST_NORMAL_OBJECT_ID};
+use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
+use crate::namespace::acl::check_schema_usage;
+use crate::namespace::namespace_oid;
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
 
@@ -59,12 +62,15 @@ pub(crate) fn comment_statements(
     stmt: &PgCommentOnStmt,
 ) -> Result<Vec<String>> {
     let object = described_object(conn, &stmt.object)?;
-    if object.objoid < FIRST_NORMAL_OBJECT_ID {
+    let key = object.key();
+    // PostgreSQL stores a comment on a pinned object. The overlay of the
+    // catalog writes no row of one.
+    if !descriptions().is_writable(&key) {
         return Err(not_supported("COMMENT ON a built-in object"));
     }
-    let mut statements = vec![object.delete_statement()];
+    let mut statements = descriptions().delete_statements(&key)?;
     if let Some(comment) = &stmt.comment {
-        statements.push(descriptions().insert_statement(&[
+        statements.extend(descriptions().insert_statements(&[
             Value::from_i64(object.objoid),
             Value::from_i64(object.classoid),
             Value::from_i64(object.objsubid),
@@ -77,8 +83,8 @@ pub(crate) fn comment_statements(
 /// The engine statements that remove the comment of the schema `namespace`
 /// of `schema`, which the running statement drops.
 ///
-/// The built-in comment of a built-in schema, such as `public`, stays: a
-/// statement does not change a built-in row.
+/// The built-in comment of `public` goes too: the statements write its
+/// tombstone.
 ///
 /// A database without the stored table has no stored comments, and the
 /// statements are none. Only an open outside the frontend's own open path,
@@ -94,11 +100,11 @@ pub(crate) fn delete_schema_comment_statements(
         return Ok(Vec::new());
     }
     let comment = DescribedObject {
-        objoid: namespace_oid(schema, namespace),
+        objoid: namespace_oid(namespace),
         classoid: PG_NAMESPACE_OID,
         objsubid: 0,
     };
-    Ok(vec![comment.delete_statement()])
+    descriptions().delete_statements(&comment.key())
 }
 
 /// What `pg_description` names an object by.
@@ -109,9 +115,9 @@ struct DescribedObject {
 }
 
 impl DescribedObject {
-    /// The engine statement that deletes the stored comment of the object.
-    fn delete_statement(&self) -> String {
-        descriptions().delete_statement(&[self.objoid, self.classoid, self.objsubid])
+    /// The key of the comment of the object in `pg_description`.
+    fn key(&self) -> [i64; 3] {
+        [self.objoid, self.classoid, self.objsubid]
     }
 }
 
@@ -149,7 +155,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
         } => {
             let (namespace, class) = find_relation(conn, &schema, schema_name.as_deref(), table)?;
             let stored_table = match class.relkind {
-                RelationKind::Table => schema.get_btree_table(namespace, &table.to_lowercase()),
+                RelationKind::Table => schema.get_btree_table(namespace, table),
                 _ => None,
             };
             let Some(stored_table) = stored_table else {
@@ -173,12 +179,11 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
             })
         }
         PgCommentObject::Schema(name) => {
-            let folded_name = name.to_lowercase();
             let Some(namespace) = conn
-                .qualifier(&folded_name)
+                .qualifier(name)
                 .filter(|namespace| !namespace.is_database())
             else {
-                if crate::catalog::namespace_exists(conn, &folded_name) {
+                if crate::catalog::namespace_exists(conn, name) {
                     return Err(not_supported(format!("COMMENT ON SCHEMA {name}")));
                 }
                 return Err(crate::session::undefined_schema(name));
@@ -191,12 +196,49 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
                 ));
             }
             Ok(DescribedObject {
-                objoid: namespace_oid(&schema, namespace.target.id),
+                objoid: namespace_oid(namespace.target.id),
                 classoid: PG_NAMESPACE_OID,
                 objsubid: 0,
             })
         }
+        PgCommentObject::Function(target) => {
+            crate::sql_functions::check_is_not_built_in(conn, &schema, target)?;
+            let function = crate::sql_functions::find_named_function(conn, &schema, target, false)?
+                .ok_or_else(|| crate::sql_functions::undefined_function(conn, target))?;
+            crate::sql_functions::check_owner(conn, &schema, &function)?;
+            Ok(DescribedObject {
+                objoid: function.oid,
+                classoid: PG_PROC_OID,
+                objsubid: 0,
+            })
+        }
         PgCommentObject::Unsupported(kind) => Err(not_supported(format!("COMMENT ON {kind}"))),
+    }
+}
+
+/// Fails unless the current role has the privileges of the owner of the
+/// table `name`, of `schema_name` or else of the search path, as PostgreSQL
+/// finds and checks the table of ALTER TABLE, CREATE INDEX and CREATE
+/// POLICY: the schema, then the table, then its owner. Passes for a relation
+/// that is not a table and for a catalog: the statement says what it does
+/// with those.
+pub(crate) fn check_table_owner(
+    conn: &Arc<Connection>,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<()> {
+    let schema = conn.current_schema();
+    match lookup_relation(conn, &schema, schema_name, name)? {
+        Some((_, class)) if class.relkind == RelationKind::Table => {
+            check_owner(conn, &schema, class, "table")
+        }
+        Some(_) => Ok(()),
+        None if is_catalog_relation(schema_name, name)
+            || is_constraint_index(&schema, &lookup_namespaces(conn, schema_name), name) =>
+        {
+            Ok(())
+        }
+        None => Err(undefined_relation(schema_name, name)),
     }
 }
 
@@ -208,42 +250,64 @@ fn find_relation<'a>(
     schema_name: Option<&str>,
     name: &str,
 ) -> Result<(NamespaceId, &'a RelationClass)> {
+    lookup_relation(conn, schema, schema_name, name)?.ok_or_else(|| {
+        if is_catalog_relation(schema_name, name) {
+            return not_supported("COMMENT ON a system catalog relation");
+        }
+        if is_constraint_index(schema, &lookup_namespaces(conn, schema_name), name) {
+            return not_supported("COMMENT ON the index of a constraint");
+        }
+        undefined_relation(schema_name, name)
+    })
+}
+
+/// [`find_relation`], with None when pg_class lists no relation of that
+/// name. Fails when `schema_name` names no schema, or a schema that the
+/// current role has no USAGE on.
+fn lookup_relation<'a>(
+    conn: &Arc<Connection>,
+    schema: &'a Schema,
+    schema_name: Option<&str>,
+    name: &str,
+) -> Result<Option<(NamespaceId, &'a RelationClass)>> {
     if let Some(schema_name) = schema_name {
-        if !crate::catalog::namespace_exists(conn, &schema_name.to_lowercase()) {
+        if !crate::catalog::namespace_exists(conn, schema_name) {
             return Err(crate::session::undefined_schema(schema_name));
         }
+        check_schema_usage(conn, schema_name)?;
     }
     let classes = class_catalog(schema);
-    let folded_name = name.to_lowercase();
-    let namespaces: Vec<NamespaceId> = relation_lookup_namespaces(conn, schema_name)
+    Ok(lookup_namespaces(conn, schema_name)
+        .into_iter()
+        .find_map(|namespace| Some((namespace, classes?.get_by_name(namespace, name)?))))
+}
+
+/// The namespaces of the main database that a relation of `schema_name`, or
+/// else of the search path, is looked up in, in order.
+fn lookup_namespaces(conn: &Arc<Connection>, schema_name: Option<&str>) -> Vec<NamespaceId> {
+    relation_lookup_namespaces(conn, schema_name)
         .into_iter()
         .filter(|namespace| namespace.database_id() == MAIN_DB_ID)
         .map(|namespace| namespace.target.id)
-        .collect();
-    namespaces
-        .iter()
-        .find_map(|namespace| Some((*namespace, classes?.get_by_name(*namespace, &folded_name)?)))
-        .ok_or_else(|| {
-            if is_catalog_relation(schema_name, name) {
-                return not_supported("COMMENT ON a system catalog relation");
-            }
-            if is_constraint_index(schema, &namespaces, &folded_name) {
-                return not_supported("COMMENT ON the index of a constraint");
-            }
-            let name = match schema_name {
-                Some(schema_name) => format!("{schema_name}.{name}"),
-                None => name.to_string(),
-            };
-            sqlstate_error(
-                SQLSTATE_UNDEFINED_TABLE,
-                format!("relation \"{name}\" does not exist"),
-                None,
-            )
-        })
+        .collect()
+}
+
+/// PostgreSQL's error for a relation name, written with or without a
+/// schema, that names no relation.
+fn undefined_relation(schema_name: Option<&str>, name: &str) -> LimboError {
+    let name = match schema_name {
+        Some(schema_name) => format!("{schema_name}.{name}"),
+        None => name.to_string(),
+    };
+    sqlstate_error(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{name}\" does not exist"),
+        None,
+    )
 }
 
 fn is_catalog_relation(schema_name: Option<&str>, name: &str) -> bool {
-    match schema_name.map(str::to_lowercase).as_deref() {
+    match schema_name {
         Some("information_schema") => true,
         Some("pg_catalog") | None => is_catalog_table_name(name),
         Some(_) => false,
@@ -259,7 +323,7 @@ fn is_constraint_index(schema: &Schema, namespaces: &[NamespaceId], name: &str) 
     classes.classes().any(|class| {
         class.relkind == RelationKind::Index
             && namespaces.contains(&class.relnamespace)
-            && class.relname.eq_ignore_ascii_case(name)
+            && class.relname == name
     })
 }
 
@@ -283,18 +347,21 @@ fn check_owner(
     ))
 }
 
-/// What the running statement removes from a relation.
+/// What the running statement drops: a relation, a column of one, or a
+/// function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropped {
     /// The relation itself: its comment and the comments of its columns go.
     Relation,
+    /// A function: its comment goes.
+    Function,
     /// The column with this number. Its comment goes, and the comments of
     /// the columns after it move to the numbers those columns now have.
     Column(i64),
 }
 
 /// Deletes the comments that go with what the running statement drops from
-/// the relation with oid `oid`.
+/// the relation or function with oid `oid`.
 pub(crate) fn emit_delete_comments(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -309,7 +376,11 @@ pub(crate) fn emit_delete_comments(
     let objoid_reg = program.alloc_register();
     program.emit_int(oid, objoid_reg);
     let classoid_reg = program.alloc_register();
-    program.emit_int(PG_CLASS_OID, classoid_reg);
+    let classoid = match dropped {
+        Dropped::Relation | Dropped::Column(_) => PG_CLASS_OID,
+        Dropped::Function => PG_PROC_OID,
+    };
+    program.emit_int(classoid, classoid_reg);
 
     writer.for_each_row(program, |program, row, next| {
         for (column, expected_reg) in [(OBJOID_COLUMN, objoid_reg), (CLASSOID_COLUMN, classoid_reg)]

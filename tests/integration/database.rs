@@ -1030,80 +1030,10 @@ fn test_errors_on_zero_divisor_dialect() {
     use crate::common::TempDatabase;
     use std::sync::Arc;
     use turso_core::{Dialect, LimboError};
-    use turso_sqlite::SqliteDialect;
 
     struct DivisionRaisesErrorDialect;
+    #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
     impl Dialect for DivisionRaisesErrorDialect {
-        fn type_of(
-            &self,
-            expr: &turso_core::ast::Expr,
-            typer: &turso_core::dialect::ExprTyper,
-        ) -> turso_core::dialect::ExprType {
-            turso_sqlite::sqlite_type_of(expr, typer)
-        }
-
-        fn name(&self) -> &'static str {
-            SqliteDialect.name()
-        }
-
-        fn parse_internal(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-            turso_sqlite::SqliteDialect.parse_internal(sql)
-        }
-
-        fn parse_internal_column_definition(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-            turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-        }
-
-        fn parameter_marker_ranges(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-            turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-        }
-
-        fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-            Arc::new(SqliteDialect)
-        }
-        fn checks(&self) -> &dyn turso_core::DialectChecks {
-            &SqliteDialect
-        }
-        fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-            SqliteDialect.parse(sql)
-        }
-        fn parse_table_sql(
-            &self,
-            sql: &str,
-            root_page: i64,
-        ) -> turso_core::Result<turso_core::schema::BTreeTable> {
-            SqliteDialect.parse_table_sql(sql, root_page)
-        }
-        fn parse_table_sql_ast(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
-            SqliteDialect.parse_table_sql_ast(sql)
-        }
-        fn table_sql_for_replay(&self, sql: &str) -> turso_core::Result<String> {
-            SqliteDialect.table_sql_for_replay(sql)
-        }
-        fn format_table_sql(
-            &self,
-            input: &str,
-            tbl_name: &turso_core::ast::QualifiedName,
-            body: &turso_core::ast::CreateTableBody,
-        ) -> turso_core::Result<String> {
-            SqliteDialect.format_table_sql(input, tbl_name, body)
-        }
-        fn resolve_function(
-            &self,
-            name: &str,
-            arg_count: usize,
-        ) -> turso_core::Result<Option<turso_core::Func>> {
-            SqliteDialect.resolve_function(name, arg_count)
-        }
         fn errors_on_zero_divisor(&self) -> bool {
             true
         }
@@ -1135,38 +1065,6 @@ fn test_errors_on_zero_divisor_dialect() {
             rows[0][0]
         );
     }
-}
-
-/// SQLite lets a user create a table named like the namespaces table of a
-/// database that supports namespaces. Under the SQLite dialect it is an
-/// ordinary table, and loading the schema must not read it as one.
-#[test]
-fn test_a_sqlite_table_named_like_the_namespaces_table_is_an_ordinary_table() {
-    use crate::common::{limbo_exec_rows, TempDatabase};
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("main.db");
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE __turso_internal_namespaces(x); \
-             CREATE TABLE t(a); INSERT INTO t VALUES(5);",
-        )
-        .unwrap();
-    let db = TempDatabase::new_with_existent_with_opts(
-        &path,
-        turso_core::DatabaseOpts::new().with_vacuum(true),
-    );
-    let conn = db.connect_limbo();
-    assert_eq!(
-        limbo_exec_rows(&conn, "SELECT a FROM t"),
-        vec![vec![rusqlite::types::Value::Integer(5)]]
-    );
-    // VACUUM reloads the schema afterwards.
-    conn.execute("VACUUM").unwrap();
-    assert_eq!(
-        limbo_exec_rows(&conn, "SELECT a FROM t"),
-        vec![vec![rusqlite::types::Value::Integer(5)]]
-    );
 }
 
 #[test]

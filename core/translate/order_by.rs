@@ -75,7 +75,7 @@ pub struct EmitOrderBy;
 
 impl EmitOrderBy {
     /// Initialize resources needed for ORDER BY processing
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn init(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
@@ -96,7 +96,7 @@ impl EmitOrderBy {
                 {
                     crate::bail_parse_error!(
                         "cannot ORDER BY column '{}' of type '{}': type has no order",
-                        col.name.as_deref().unwrap_or("?"),
+                        col.name.as_str(),
                         type_def.display_name()
                     );
                 }
@@ -163,7 +163,7 @@ impl EmitOrderBy {
                 ))?;
             }
             let index = Arc::new(Index {
-                name: Ident::new(index_name),
+                name: Ident::internal(index_name),
                 table_name: String::new(),
                 ephemeral: true,
                 root_page: 0,
@@ -348,15 +348,6 @@ impl EmitOrderBy {
             let column_idx = remapping.orderby_sorter_idx;
             program.emit_column_or_rowid(cursor_id, column_idx, reg);
         }
-
-        // Decode array blobs to JSON text for display, after extracting from sorter
-        super::result_row::emit_array_decode_for_results(
-            program,
-            result_columns,
-            &plan.table_references,
-            start_reg,
-            &t_ctx.resolver,
-        )?;
 
         emit_result_row_and_limit(
             program,

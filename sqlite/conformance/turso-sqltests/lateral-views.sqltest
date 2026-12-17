@@ -1,0 +1,225 @@
+@database :memory:
+@skip-file-if sqlite "SQLite does not support LATERAL"
+
+# LATERAL subqueries read through views.
+
+setup data_in_subqueries {
+    CREATE TABLE t1(a INT, b TEXT);
+    CREATE TABLE t2(a INT, c INT, d TEXT);
+    CREATE TABLE t3(c INT, e TEXT);
+    INSERT INTO t1 VALUES (1, 'p'), (2, 'q'), (3, 'r'), (4, 's');
+    INSERT INTO t2 VALUES (1, 10, 'x'), (2, 20, 'y'), (2, 30, 'z'), (3, 40, 'w'), (5, 50, 'v');
+    INSERT INTO t3 VALUES (10, 'k'), (20, 'l'), (30, 'm'), (30, 'n'), (60, 'o');
+}
+
+setup data_correlation {
+    CREATE TABLE t1(a INT, b TEXT);
+    CREATE TABLE t2(a INT, c INT, d TEXT);
+    CREATE TABLE t3(c INT, e TEXT);
+    INSERT INTO t1 VALUES (1, 'p'), (2, 'q'), (3, 'r'), (4, 's');
+    INSERT INTO t2 VALUES (1, 10, 'x'), (2, 20, 'y'), (2, 30, 'z'), (3, 40, 'w'), (5, 50, 'v');
+    INSERT INTO t3 VALUES (10, 'k'), (20, 'l'), (30, 'm'), (30, 'n'), (60, 'o');
+}
+
+setup data_dml {
+    CREATE TABLE t1(a INT, b TEXT);
+    CREATE TABLE t2(a INT, c INT, d TEXT);
+    CREATE TABLE t4(a INT PRIMARY KEY, v INT);
+    INSERT INTO t1 VALUES (1, 'p'), (2, 'q'), (3, 'r'), (4, 's');
+    INSERT INTO t2 VALUES (1, 10, 'x'), (2, 20, 'y'), (2, 30, 'z'), (3, 40, 'w'), (5, 50, 'v');
+    INSERT INTO t4 VALUES (1, 0), (2, 0), (3, 0), (4, 0);
+}
+
+@setup data_in_subqueries
+test lateral-in-a-view {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    SELECT a, c FROM v1 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    2|30
+    3|40
+}
+
+@setup data_in_subqueries
+test lateral-in-a-view-with-where-outside {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    SELECT a, c FROM v1 WHERE c > 15 ORDER BY 1, 2;
+}
+expect {
+    2|20
+    2|30
+    3|40
+}
+
+@setup data_in_subqueries
+test lateral-in-a-view-with-left-join {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1 LEFT JOIN LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s ON true;
+    SELECT a, c FROM v1 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    2|30
+    3|40
+    4|
+}
+
+@setup data_in_subqueries
+test lateral-in-a-view-with-aggregate {
+    CREATE VIEW v1 AS SELECT t1.a, s.n FROM t1, LATERAL (SELECT count(*) AS n FROM t2 WHERE t2.a <= t1.a) AS s;
+    SELECT a, n FROM v1 ORDER BY 1;
+}
+expect {
+    1|1
+    2|3
+    3|4
+    4|4
+}
+
+@setup data_in_subqueries
+test lateral-reads-a-view-that-contains-a-lateral {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    SELECT v1.a, v1.c, u.e FROM v1, LATERAL (SELECT e FROM t3 WHERE t3.c = v1.c) AS u ORDER BY 1, 2, 3;
+}
+expect {
+    1|10|k
+    2|20|l
+    2|30|m
+    2|30|n
+}
+
+@setup data_in_subqueries
+test view-with-lateral-joined-to-a-table {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    SELECT v1.a, t3.e FROM v1 JOIN t3 ON t3.c = v1.c ORDER BY 1, 2;
+}
+expect {
+    1|k
+    2|l
+    2|m
+    2|n
+}
+
+@setup data_in_subqueries
+test view-with-lateral-read-in-a-scalar-subquery {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    SELECT t3.c, (SELECT count(*) FROM v1 WHERE v1.c = t3.c) FROM t3 ORDER BY 1, 2;
+}
+expect {
+    10|1
+    20|1
+    30|1
+    30|1
+    60|0
+}
+
+@setup data_in_subqueries
+test view-of-a-view-with-lateral {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    CREATE VIEW v2 AS SELECT a, sum(c) AS total FROM v1 GROUP BY a;
+    SELECT a, total FROM v2 ORDER BY 1;
+}
+expect {
+    1|10
+    2|50
+    3|40
+}
+
+@setup data_correlation
+test reads-a-view-on-its-left {
+    CREATE VIEW v1 AS SELECT a, b FROM t1 WHERE a > 1;
+    SELECT v1.a, s.c FROM v1, LATERAL (SELECT c FROM t2 WHERE t2.a = v1.a) AS s ORDER BY 1, 2;
+}
+expect {
+    2|20
+    2|30
+    3|40
+}
+
+@setup data_correlation
+test reads-an-aggregate-view-on-its-left {
+    CREATE VIEW v1 AS SELECT a, count(*) AS n FROM t2 GROUP BY a;
+    SELECT v1.a, v1.n, s.b FROM v1, LATERAL (SELECT b FROM t1 WHERE t1.a = v1.a) AS s ORDER BY 1;
+}
+expect {
+    1|1|p
+    2|2|q
+    3|1|r
+}
+
+@setup data_dml
+test view-with-lateral-then-insert-into-base-table {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    INSERT INTO t2 VALUES (4, 70, 'u');
+    SELECT a, c FROM v1 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    2|30
+    3|40
+    4|70
+}
+
+@setup data_dml
+test view-with-column-list-and-lateral {
+    CREATE VIEW v1(x, y) AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    SELECT x, y FROM v1 WHERE y > 15 ORDER BY 1, 2;
+}
+expect {
+    2|20
+    2|30
+    3|40
+}
+
+@setup data_dml
+test view-with-nested-lateral {
+    CREATE VIEW v1 AS SELECT t1.a, s.v FROM t1, LATERAL (SELECT u.v FROM t2, LATERAL (SELECT t2.c + t1.a AS v) AS u WHERE t2.a = t1.a) AS s;
+    SELECT a, v FROM v1 ORDER BY 1, 2;
+}
+expect {
+    1|11
+    2|22
+    2|32
+    3|43
+}
+
+@setup data_dml
+test insert-select-from-a-view-with-lateral {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    CREATE TABLE t5(a INT, c INT);
+    INSERT INTO t5 SELECT a, c FROM v1 WHERE a = 2;
+    SELECT a, c FROM t5 ORDER BY 1, 2;
+}
+expect {
+    2|20
+    2|30
+}
+
+@setup data_dml
+test rename-left-column-read-by-a-view-with-lateral {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    ALTER TABLE t1 RENAME COLUMN a TO k;
+    SELECT * FROM v1 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    2|30
+    3|40
+}
+
+@setup data_dml
+test rename-inner-column-read-by-a-view-with-lateral {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    ALTER TABLE t2 RENAME COLUMN c TO m;
+    SELECT * FROM v1 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    2|30
+    3|40
+}

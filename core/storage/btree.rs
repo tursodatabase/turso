@@ -48,8 +48,8 @@ use crate::{
     numeric::Numeric,
     return_corrupt, return_if_io,
     types::{
-        compare_immutable_iter, AsValueRef, IOResult, ImmutableRecord, ImmutableRecordRef, SeekKey,
-        SeekOp, Value, ValueRef,
+        compare_immutable_iter, AsValueRef, IOResult, ImmutableRecord, ImmutableRecordRef,
+        InlineValues, SeekKey, SeekOp, Value, ValueRef,
     },
     LimboError, Result,
 };
@@ -97,6 +97,10 @@ fn write_varint_to_vec(value: u64, payload: &mut crate::alloc::Vec<u8>) -> Resul
 fn take_vec<T>(values: &mut crate::alloc::Vec<T>) -> crate::alloc::Vec<T> {
     std::mem::replace(values, crate::alloc::vec![])
 }
+
+/// The largest part of a cell before its payload: the child pointer (4 bytes),
+/// the payload size varint (up to 9 bytes) and the rowid varint (up to 9 bytes).
+const MAX_CELL_HEADER: usize = 22;
 
 /// The B-Tree page header is 12 bytes for interior pages and 8 bytes for leaf pages.
 ///
@@ -839,6 +843,11 @@ pub trait CursorTrait: Any + Send + Sync {
     /// Check if cursor is poiting at a valid entry with a record.
     fn has_record(&self) -> bool;
     fn set_has_record(&mut self, has_record: bool);
+    /// Forgets the position of the cursor, as a new cursor has none: the cursor gives no row
+    /// until a seek or a rewind positions it again. It also drops what the cursor keeps from
+    /// that position: the record, the null row flag, a finished count, and a position that a
+    /// write through another cursor saved.
+    fn clear_position(&mut self);
     fn index_info(&self) -> Option<&Arc<IndexInfo>>;
 
     fn seek_end(&mut self) -> IOResultOr<()>;
@@ -858,7 +867,7 @@ pub trait CursorTrait: Any + Send + Sync {
     /// share a btree (e.g. OpenDup cursors) when the btree structure is
     /// modified by another cursor (e.g. clear_btree via ResetSorter).
     fn invalidate_btree_cache(&mut self) {}
-    /// Opt into the pager's cursor_registry. Default no-op so non-BTreeCursor
+    /// Opt into the cursor registry of the pager. Default no-op so non-BTreeCursor
     /// impls (MvccLazyCursor) stay out. Opt-in impls must unregister in Drop.
     fn register_with_pager(&self) {}
     /// Drops the cursor at statement reset. BTreeCursor keeps its heap
@@ -984,11 +993,11 @@ pub struct BTreeCursor {
     /// insert/delete. Carries iteration progress across IO re-entry
     /// (index records can yield via the overflow chain walk).
     pending_peer_save: Option<(
-        smallvec::SmallVec<[crate::storage::pager::RegisteredCursor; 4]>,
+        smallvec::SmallVec<[crate::storage::cursor_registry::RegisteredCursor; 4]>,
         usize,
     )>,
-    /// Mirrors SQLite's BTCF_Multiple. Toggled by Pager::register_cursor /
-    /// unregister_cursor when the bucket crosses the 1↔2 threshold; lets
+    /// Mirrors SQLite's BTCF_Multiple. Toggled by CursorRegistry::register /
+    /// unregister when the bucket crosses the 1↔2 threshold; lets
     /// drive_pending_peer_save skip the registry mutex in the common case.
     has_peers: crate::sync::atomic::AtomicBool,
     /// True if this cursor went through Cursor::new_btree (and thus pushed
@@ -1293,6 +1302,10 @@ impl BTreeCursor {
         Self::new_with_index_info(pager, root_page, num_columns, None)
     }
 
+    // Inlined, so that `new_boxed_with_index_info` writes the fields into its
+    // allocation. A call builds the cursor (1544 bytes) on the stack, and the
+    // cursor is then copied into the allocation.
+    #[inline(always)]
     fn new_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
@@ -1442,13 +1455,14 @@ impl BTreeCursor {
     /// cursor on the same pager when the pool has one. The allocation is
     /// taken before the cursor is built, so that the cursor is written into
     /// it and is not built on the stack and copied.
-    fn new_boxed_with_index_info(
+    pub(crate) fn new_boxed_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
         num_columns: usize,
         index_info: Option<Arc<IndexInfo>>,
     ) -> Box<Self> {
         let allocation = pager
+            .cursors()
             .take_cursor_allocation()
             .unwrap_or_else(Box::new_uninit);
         Box::write(
@@ -1470,8 +1484,7 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn is_empty_table(&mut self) -> IOResultOr<bool> {
         loop {
-            let state = self.is_empty_table_state.clone();
-            match state {
+            match std::mem::replace(&mut self.is_empty_table_state, EmptyTableState::Start) {
                 EmptyTableState::Start => {
                     // On spill `return_if_io!` propagates `IO` up unchanged —
                     // we have not produced a page yet, the state stays at
@@ -1497,10 +1510,13 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG, name = "prev"))]
     pub fn get_prev_record(&mut self) -> IOResultOr<()> {
         let mut inner = || {
+            if self.stack.current_page == -1 {
+                return Ok::<_, Box<crate::LimboError>>(IOResult::Done(false));
+            }
             loop {
                 // Resume hook: if a previous backwards-iteration call yielded
                 // for spill IO mid-descent, the loop-top mutations
-                // (cell_idx set, `stack.retreat()` for IndexInterior) have
+                // (cell_idx set, `stack.retreat()` for TableInterior) have
                 // already been applied. Retry the read+descend without
                 // re-running them.
                 if let Some(IterationPendingDescent::Backwards(target)) =
@@ -1574,21 +1590,23 @@ impl BTreeCursor {
                         if self.stack.has_parent() {
                             let child_page_id = self.stack.top_ref().get().id();
                             self.pop_upwards();
-                            // A forward seek, such as the one in restore_context, leaves an
-                            // index interior page at the cell whose left child we came from.
-                            // That cell sorts after the child, so step back to the one before it.
-                            let came_from_left_child_of_current_cell = {
-                                let contents = self.stack.top_ref().get_contents();
-                                let cell_idx = self.stack.current_cell_index();
-                                contents.page_type()? == PageType::IndexInterior
-                                    && cell_idx >= 0
-                                    && (cell_idx as usize) < contents.cell_count()
-                                    && contents
-                                        .cell_interior_read_left_child_page(cell_idx as usize)?
-                                        as usize
-                                        == child_page_id
-                            };
-                            if came_from_left_child_of_current_cell {
+                            // The parent is at the cell whose left child we came from
+                            // (see `PageStack::node_states`). An index interior cell sorts
+                            // after its left child, so step back to the cell before it.
+                            let contents = self.stack.top_ref().get_contents();
+                            let cell_idx = self.stack.current_cell_index();
+                            if contents.page_type()? == PageType::IndexInterior
+                                && cell_idx >= 0
+                                && (cell_idx as usize) < contents.cell_count()
+                            {
+                                let left_child = contents
+                                    .cell_interior_read_left_child_page(cell_idx as usize)?
+                                    as usize;
+                                turso_assert!(
+                                    left_child == child_page_id,
+                                    "parent cell index must point at the child we left",
+                                    { "parent_page": self.stack.top_ref().get().id(), "cell_idx": cell_idx, "left_child": left_child, "child_page": child_page_id }
+                                );
                                 self.stack.retreat();
                             }
                         } else {
@@ -1617,19 +1635,10 @@ impl BTreeCursor {
                     .unwrap()
                     .cell_interior_read_left_child_page(cell_idx)?;
 
-                if page_type == PageType::IndexInterior {
-                    // In backwards iteration, if we haven't just moved to this interior node from the
-                    // right child, but instead are about to move to the left child, we need to retreat
-                    // so that we don't come back to this node again.
-                    // For example:
-                    // this parent: key 666
-                    // left child has: key 663, key 664, key 665
-                    // we need to move to the previous parent (with e.g. key 662) when iterating backwards.
-                    self.stack.retreat();
-                }
-
+                // The parent stays at this cell (see `PageStack::node_states`).
+                //
                 // The loop-top mutations (cell_idx set above, optional
-                // `stack.retreat()` for IndexInterior) have already been
+                // `stack.retreat()` for TableInterior) have already been
                 // applied for this step. Route a spill yield through
                 // `iteration_pending_descent` so the resume hook at the top
                 // of the loop replays only the read+descend on re-entry.
@@ -1687,7 +1696,16 @@ impl BTreeCursor {
                 // so the reservation has a limit.
                 let capacity = (payload_size.min(OVERFLOW_READ_MAX_RESERVE as u64) as usize)
                     .max(payload.len());
-                let mut payload_buf = crate::alloc::vec![];
+                // The payload becomes the record of the cursor at the end of
+                // the read, so the read fills the buffer of that record, and
+                // needs no allocation when the buffer is large enough. The
+                // old content of the record is not needed: an empty record is
+                // read from its cell again.
+                let record = self
+                    .get_immutable_record_or_create()?
+                    .expect("record was allocated above");
+                let mut payload_buf = take_vec(record.as_blob_mut());
+                payload_buf.clear();
                 crate::with_btree_allocation_site!(
                     OverflowRead,
                     payload_buf.try_reserve_exact(capacity)
@@ -2297,7 +2315,8 @@ impl BTreeCursor {
         index_key: &ImmutableRecordRef<'_>,
         cmp: SeekOp,
     ) -> IOResultOr<()> {
-        let key_values = index_key.get_values_inline()?;
+        let mut key_values = InlineValues::new();
+        index_key.get_values_inline(&mut key_values)?;
         let record_comparer = {
             let index_info = self
                 .index_info
@@ -2438,7 +2457,6 @@ impl BTreeCursor {
         tie_breaker: Ordering,
         state: &mut InteriorPageBinarySearchState,
     ) -> Result<ControlFlow<IOResult<()>>> {
-        let iter_dir = cmp.iteration_direction();
         // Compare cells until the range is exhausted: only an overflow key
         // read can yield here, and it returns before the range changes, so
         // re-entry retries the same cell. The caller persists the state once
@@ -2567,17 +2585,10 @@ impl BTreeCursor {
             .get_page_contents_at_level(old_top_idx)
             .unwrap()
             .cell_interior_read_left_child_page(leftmost_matching_cell)?;
-        // We don't advance in case of forward iteration and index tree
-        // internal nodes because we will visit this node going up.
-        // In backwards iteration, we must retreat because otherwise we
-        // would unnecessarily visit this node again. Example:
-        //   parent:     key 666 (target found in left child)
-        //   left child: key 663, key 664, key 665
-        // we need to move to the previous parent (e.g. key 662) when
-        // iterating backwards so that we don't end up back here again.
+        // The parent stays at this cell for both seek directions (see
+        // `PageStack::node_states`).
         //
-        // On `IO(spill_c)` we MUST NOT mutate `cell_idx` (set or
-        // retreat) — see the Done branch.
+        // On `IO(spill_c)` we MUST NOT mutate `cell_idx` — see the Done branch.
         {
             let page = self.stack.get_page_at_level(old_top_idx).unwrap();
             turso_assert!(
@@ -2590,9 +2601,6 @@ impl BTreeCursor {
         match self.read_page(left_child_page as i64)? {
             IOResult::Done((mem_page, c)) => {
                 self.stack.set_cell_index(leftmost_matching_cell as i32);
-                if iter_dir == IterationDirection::Backwards {
-                    self.stack.retreat();
-                }
                 self.stack.push(mem_page)?;
                 self.seek_state = CursorSeekState::MovingBetweenPages {
                     eq_seen: state.eq_seen,
@@ -2888,7 +2896,8 @@ impl BTreeCursor {
         key: &ImmutableRecordRef<'_>,
         seek_op: SeekOp,
     ) -> IOResultOr<SeekResult> {
-        let key_values = key.get_values_inline()?;
+        let mut key_values = InlineValues::new();
+        key.get_values_inline(&mut key_values)?;
         let record_comparer = {
             let index_info = self
                 .index_info
@@ -3331,9 +3340,6 @@ impl BTreeCursor {
                     // Reuse the cell payload buffer to avoid allocations
                     let mut payload = take_vec(&mut self.reusable_cell_payload);
                     payload.clear();
-                    // Reserve capacity if needed (typical cell is small)
-                    // child pointer (4) + payload size varint (up to 9) + rowid varint (up to 9)
-                    const MAX_CELL_HEADER: usize = 22;
                     let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
                     if payload.capacity() < needed_capacity {
                         crate::with_btree_allocation_site!(
@@ -3727,6 +3733,9 @@ impl BTreeCursor {
             .overflow_cells
             .pop()
             .expect("overflow cell should be present");
+        // The list is empty now. Free it, so that the old leaf does not keep
+        // its capacity while it stays in the page cache.
+        old_rightmost_leaf_contents.clear_overflow_cells();
         turso_assert!(
             overflow_cell.index == old_rightmost_leaf_contents.cell_count(),
             "overflow cell must be the last cell in the leaf"
@@ -4152,7 +4161,7 @@ impl BTreeCursor {
                                 "clearing overflow cells from parent cell_idx={}",
                                 cell_idx
                             );
-                            parent_contents.overflow_cells.clear();
+                            parent_contents.clear_overflow_cells();
                         } else {
                             // grep for 'OVERFLOW CELL ADJUSTMENT' for explanation.
                             // here we can subtract overflow_cells.len() every time, because we are iterating right-to-left,
@@ -4977,7 +4986,7 @@ impl BTreeCursor {
                                 page.get().id(),
                                 page_contents.cell_count()
                             );
-                            page_contents.overflow_cells.clear();
+                            page_contents.clear_overflow_cells();
 
                             done[page_idx] = true;
                         }
@@ -5149,7 +5158,7 @@ impl BTreeCursor {
     }
 
     #[cfg(debug_assertions)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn post_balance_non_root_validation(
         parent_page: &PageRef,
         balance_info: &BalanceInfo,
@@ -5625,7 +5634,7 @@ impl BTreeCursor {
             &mut child_contents.overflow_cells,
             &mut root_contents.overflow_cells,
         );
-        root_contents.overflow_cells.clear();
+        root_contents.clear_overflow_cells();
 
         // 2. Modify root
         let new_root_page_type = match root_contents.page_type()? {
@@ -5641,7 +5650,7 @@ impl BTreeCursor {
         root_contents.write_first_freeblock(0);
 
         root_contents.write_fragmented_bytes_count(0);
-        root_contents.overflow_cells.clear();
+        root_contents.clear_overflow_cells();
         self.root_page = root.get().id() as i64;
         self.stack.clear();
         self.stack.push(root)?;
@@ -6466,14 +6475,16 @@ impl BTreeCursor {
             turso_assert!(page.is_loaded(), "page is not loaded", { "page_id": page.get().id() });
             match state {
                 OverwriteCellState::AllocatePayload => {
-                    let serial_types_len = record.column_count();
-                    // Reuse the cell payload buffer to avoid allocations
+                    // Reuse the cell payload buffer to avoid allocations. Make
+                    // room for the whole cell at once, as an insert does, so
+                    // that the fill does not grow the buffer again.
                     let mut new_payload = take_vec(&mut self.reusable_cell_payload);
                     new_payload.clear();
-                    if new_payload.capacity() < serial_types_len {
+                    let needed_capacity = record.get_payload().len() + MAX_CELL_HEADER;
+                    if new_payload.capacity() < needed_capacity {
                         crate::with_btree_allocation_site!(
                             CellPayload,
-                            new_payload.try_reserve(serial_types_len - new_payload.capacity())
+                            new_payload.try_reserve(needed_capacity - new_payload.capacity())
                         )?;
                     }
                     let rowid = return_if_io!(self.rowid());
@@ -6571,7 +6582,7 @@ impl BTreeCursor {
     #[cold]
     #[inline(never)]
     fn allocate_reusable_record(&mut self) -> Result<()> {
-        let record = match self.pager.take_record_buf() {
+        let record = match self.pager.cursors().take_record_buf() {
             Some(buf) => ImmutableRecord::from_buf(buf),
             None => {
                 let page_size = self.pager.get_page_size_unchecked().get();
@@ -6690,7 +6701,7 @@ impl BTreeCursor {
             // In this state, `drive_pending_peer_save` calls this function only
             // when the cursor has peers.
             let dyn_ref: &dyn CursorTrait = self;
-            let peers = self.pager.snapshot_peers_for_root(dyn_ref);
+            let peers = self.pager.cursors().snapshot_peers(dyn_ref);
             if peers.is_empty() {
                 return Ok(IOResult::Done(()));
             }
@@ -6883,7 +6894,7 @@ impl BTreeCursor {
         }
 
         for page in self.stack.stack.iter().flatten() {
-            page.get().overflow_cells.clear();
+            page.get().clear_overflow_cells();
         }
 
         // Insert/overwrite can stage overflow cells before balance_info is populated.
@@ -6892,7 +6903,7 @@ impl BTreeCursor {
         match &self.state {
             CursorState::Write(WriteState::Insert { page, .. })
             | CursorState::Write(WriteState::Overwrite { page, .. }) => {
-                page.get().overflow_cells.clear();
+                page.get().clear_overflow_cells();
             }
             CursorState::Write(WriteState::Start)
             | CursorState::Write(WriteState::Balancing)
@@ -6904,7 +6915,7 @@ impl BTreeCursor {
 
         if let Some(balance_info) = &self.balance_state.balance_info {
             for page in balance_info.pages_to_balance.iter().flatten() {
-                page.get().overflow_cells.clear();
+                page.get().clear_overflow_cells();
             }
         }
 
@@ -6918,7 +6929,7 @@ impl BTreeCursor {
             }
             | BalanceSubState::NonRootDoBalancingFinish { context } => {
                 for page in context.pages_to_balance_new.iter().flatten() {
-                    page.get().overflow_cells.clear();
+                    page.get().clear_overflow_cells();
                 }
             }
             BalanceSubState::Start
@@ -6937,7 +6948,7 @@ impl Drop for BTreeCursor {
     fn drop(&mut self) {
         self.clear_transient_overflow_cells();
         if let Some(record) = self.reusable_immutable_record.take() {
-            self.pager.recycle_record_buf(record.retire());
+            self.pager.cursors().recycle_record_buf(record.retire());
         }
         if !self
             .did_register
@@ -6946,7 +6957,7 @@ impl Drop for BTreeCursor {
             return;
         }
         let dyn_ref: &dyn CursorTrait = self;
-        self.pager.unregister_cursor(dyn_ref);
+        self.pager.cursors().unregister(dyn_ref);
     }
 }
 
@@ -7064,6 +7075,9 @@ impl CursorTrait for BTreeCursor {
 
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn prev(&mut self) -> IOResultOr<()> {
+        if self.valid_state == CursorValidState::Invalid {
+            return Ok(IOResult::Done(()));
+        }
         loop {
             match self.advance_state {
                 AdvanceState::Start => {
@@ -7432,12 +7446,13 @@ impl CursorTrait for BTreeCursor {
                         unreachable!("expected interior node replacement state");
                     };
 
-                    // Ensure we keep the parent page at the same position as before the replacement.
-                    self.stack
-                        .node_states
-                        .get_mut(btree_depth)
-                        .expect("parent page should be on the stack")
-                        .cell_idx = cell_idx as i32;
+                    // `get_prev_record` descends into the left child of this cell and
+                    // leaves the parent at the cell, which the replacement below needs.
+                    turso_assert_eq!(
+                        self.stack.node_states[btree_depth].cell_idx,
+                        cell_idx as i32,
+                        "the parent must still point at the replaced cell"
+                    );
                     let (cell_payload, leaf_cell_idx) = {
                         let leaf_page = self.stack.top_ref();
                         let leaf_contents = leaf_page.get_contents();
@@ -7673,7 +7688,7 @@ impl CursorTrait for BTreeCursor {
         // positions that wouldn't outlive the clear (cf. sqlite3BtreeClearTable,
         // btree.c:10194).
         if matches!(self.state, CursorState::None) {
-            self.pager.invalidate_peer_cursors(self);
+            self.pager.cursors().invalidate_peers(self);
             self.invalidate_count_cache();
             // Every page in this btree is about to be freed, so our own cached
             // rightmost page id is meaningless too (the id may even be
@@ -7693,7 +7708,7 @@ impl CursorTrait for BTreeCursor {
     fn btree_destroy(&mut self) -> IOResultOr<Option<usize>> {
         // See clear_btree for the state==None gate rationale.
         if matches!(self.state, CursorState::None) {
-            self.pager.invalidate_peer_cursors(self);
+            self.pager.cursors().invalidate_peers(self);
         }
         let destroyed = self.destroy_btree_contents(false)?;
         //  TODO: For now, no-op the result return None always. This will change once [AUTO_VACUUM](https://www.sqlite.org/lang_vacuum.html) is introduced
@@ -7943,11 +7958,11 @@ impl CursorTrait for BTreeCursor {
     }
 
     fn register_with_pager(&self) {
-        // Store before the push so a panic inside register_cursor still
+        // Store before the push so a panic inside CursorRegistry::register still
         // triggers an (idempotent) unregister via Drop.
         self.did_register
             .store(true, crate::sync::atomic::Ordering::Relaxed);
-        self.pager.register_cursor(self);
+        self.pager.cursors().register(self);
     }
 
     fn recycle(self: Box<Self>) {
@@ -7961,7 +7976,7 @@ impl CursorTrait for BTreeCursor {
             std::ptr::drop_in_place(raw);
             Box::from_raw(raw.cast::<std::mem::MaybeUninit<BTreeCursor>>())
         };
-        pager.recycle_cursor_allocation(allocation);
+        pager.cursors().recycle_cursor_allocation(allocation);
     }
 
     fn set_has_peers_for_external_writes(&self, has_peers: bool) {
@@ -8080,6 +8095,19 @@ impl CursorTrait for BTreeCursor {
     #[inline]
     fn set_has_record(&mut self, has_record: bool) {
         self.has_record = has_record
+    }
+
+    fn clear_position(&mut self) {
+        // A write through another cursor on this b-tree saves the position of
+        // this cursor, and the next read seeks to that position again. Drop
+        // it, as SQLite's sqlite3BtreeClearCursor drops the saved key.
+        self.clear_saved_seek();
+        // A new cursor has no page stack. Without the pages of the old
+        // position, no operation can use that position before the next seek.
+        // This also drops the row and a finished count.
+        self.invalidate_btree_cache();
+        self.set_null_flag(false);
+        self.invalidate_record();
     }
 
     #[inline]
@@ -9233,12 +9261,14 @@ struct PageStack {
     /// [ManuallyDrop] because as an optimization, [Self::drop] clears only the slots that actually hold pages.
     pub stack: std::mem::ManuallyDrop<[Option<PageRef>; BTCURSOR_MAX_DEPTH + 1]>,
     /// List of cell indices in the stack.
-    /// node_states[current_page] is the current cell index being consumed. Similarly
-    /// node_states[current_page-1] is the cell index of the parent of the current page
-    /// that we save in case of going back up.
-    /// There are two points that need special attention:
-    ///  If node_states[current_page] = -1, it indicates that the current iteration has reached the start of the current_page
-    ///  If node_states[current_page] = `cell_count`, it means that the current iteration has reached the end of the current_page
+    /// node_states[current_page] is the cell index being consumed on the current page.
+    /// It is -1 when iteration has passed the start of the page, `cell_count` when it
+    /// has passed the end, and `i32::MAX` after a backward push that has not yet
+    /// picked a cell.
+    /// For each ancestor level, the cell index tells which child pointer leads to the
+    /// next level: `k` for the left child of cell `k`, and `cell_count + 1` for the
+    /// rightmost child. `next()`, `prev()` and `balance_non_root()` depend on this.
+    /// `count()` breaks this rule while it runs and moves to the root when it ends.
     node_states: [BTreeNodeState; BTCURSOR_MAX_DEPTH + 1],
 }
 
@@ -10956,7 +10986,7 @@ pub enum CopyDataState {
 /// If the record is too large to fit in the cell, it will spill onto overflow pages.
 /// This function needs a separate [FillCellPayloadState] because allocating overflow pages
 /// may require I/O.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn fill_cell_payload(
     page: &PageRef,
     int_key: Option<i64>,
@@ -12490,7 +12520,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: Ident::new("testindex".to_string()),
+                name: Ident::internal("testindex".to_string()),
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many((0..10).map(|i| format!("test{i}"))),
@@ -12666,7 +12696,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: Ident::new("testindex".to_string()),
+                name: Ident::internal("testindex".to_string()),
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
@@ -13070,7 +13100,7 @@ mod tests {
                 .block(|| pager.btree_create(&CreateBTreeFlags::new_index()))
                 .unwrap() as i64;
             let index_def = Index {
-                name: Ident::new("testindex".to_string()),
+                name: Ident::internal("testindex".to_string()),
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(vec!["testcol"]),
@@ -14608,6 +14638,118 @@ mod tests {
         }
     }
 
+    /// A cursor that forgets its position gives no row and no rowid, and its next count walks
+    /// the b-tree again. OpenRead uses an open cursor again, and a read before the next seek
+    /// must not see what the cursor kept from its last run.
+    #[test]
+    pub fn clear_position_forgets_the_row_and_the_count() {
+        let (pager, root_page) = empty_btree();
+        let num_columns = 1;
+        let insert = |rowid: i64| {
+            let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+            let regs = &[Register::Value(Value::from_i64(rowid))];
+            let value = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
+            run_until_done(
+                || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(
+                || cursor.insert(&BTreeKey::new_table_rowid(rowid, Some(&value))),
+                pager.deref(),
+            )
+            .unwrap();
+        };
+        for rowid in 1..=5 {
+            insert(rowid);
+        }
+
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+        assert_eq!(run_until_done(|| cursor.count(), pager.deref()).unwrap(), 5);
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(3), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            Some(3)
+        );
+
+        // Another cursor adds a row, so the count that the cursor keeps is old.
+        insert(6);
+        cursor.clear_position();
+
+        assert!(!cursor.has_record());
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            None
+        );
+        assert_eq!(run_until_done(|| cursor.count(), pager.deref()).unwrap(), 6);
+        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            Some(1)
+        );
+    }
+
+    /// A write through another cursor saves the position of the cursor, and the next read
+    /// seeks to that position again. A cursor that forgets its position also forgets this
+    /// saved position. Otherwise, after OpenRead uses the cursor again, a NullRow gives the
+    /// row of the last run, as in
+    /// `UPDATE t SET c = (SELECT t3.c FROM t t2 LEFT JOIN t t3 ON t3.a = t2.b WHERE t2.a = t.a)`
+    /// when `t2.b` is NULL.
+    #[test]
+    pub fn clear_position_forgets_a_saved_position() {
+        let (pager, root_page) = empty_btree();
+        let num_columns = 1;
+        let mut writer = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+        for rowid in 1..=3 {
+            let regs = &[Register::Value(Value::from_i64(rowid))];
+            let value = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
+            run_until_done(
+                || writer.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(
+                || writer.insert(&BTreeKey::new_table_rowid(rowid, Some(&value))),
+                pager.deref(),
+            )
+            .unwrap();
+        }
+
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(2), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        // This is what the write of a peer cursor does to this cursor.
+        cursor.save_context(CursorContext {
+            key: CursorContextKey::TableRowId(2),
+            seek_op: SeekOp::GE { eq_only: true },
+        });
+        cursor.clear_position();
+
+        assert!(!cursor.needs_restore());
+        assert_eq!(cursor.stack.current_page, -1);
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            None
+        );
+        assert!(matches!(cursor.record().unwrap(), IOResult::Done(None)));
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(3), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            Some(3)
+        );
+    }
+
     #[test]
     pub fn test_big_payload_compute_free() {
         let pager = pager_of_new_database();
@@ -14718,6 +14860,38 @@ mod tests {
     }
 
     #[test]
+    fn seek_to_last_on_empty_table_reloads_root_after_cache_clear() {
+        let pager = empty_pager(4096, PageCache::default());
+        pager.begin_read_tx().unwrap();
+        run_until_done(
+            || pager.begin_write_tx(WalAutoActions::all_enabled()),
+            &pager,
+        )
+        .unwrap();
+        let page2 = run_until_done(|| pager.allocate_page(), &pager).unwrap();
+        btree_init_page(&page2, PageType::TableLeaf, 0, pager.usable_space());
+        let root_page = page2.get().id() as i64;
+        drop(page2);
+        commit_tx(&pager);
+
+        pager.begin_read_tx().unwrap();
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, 1);
+
+        run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
+        assert!(!cursor.has_record());
+
+        // Clear the cursor's page stack and flush clean cached pages, as happens
+        // after a peer clear/rollback and cache invalidation.
+        cursor.invalidate_btree_cache();
+        pager.clear_page_cache(false);
+
+        // A second seek_to_last() must re-read the root page instead of using an
+        // unloaded PageRef left behind in is_empty_table_state.
+        run_until_done(|| cursor.seek_to_last(), pager.deref()).unwrap();
+        assert!(!cursor.has_record());
+    }
+
+    #[test]
     fn new_rowid_after_delete_appends_after_last_row() {
         let (pager, root_page, mut cursor) = three_rows_with_middle_deleted();
         let new_rowid = append_with_new_rowid(&mut cursor, &pager);
@@ -14820,7 +14994,7 @@ mod tests {
         )
         .unwrap() as i64;
         let index = Index {
-            name: Ident::new("seek_empty_index".to_string()),
+            name: Ident::internal("seek_empty_index".to_string()),
             where_clause: None,
             prefilter: None,
             columns: IndexColumn::new_many(["value".to_string()]),
@@ -14879,6 +15053,265 @@ mod tests {
         .unwrap();
         assert_eq!(found, SeekResult::NotFound);
         assert!(!cursor.has_record());
+    }
+
+    /// Index shapes for the parent cell index tests. Index interior cells hold
+    /// the full key, so a long pad gives a small fan-out and a deep tree.
+    const PADDED_INDEX_SHAPES: [PaddedIndexShape; 2] = [
+        PaddedIndexShape {
+            pad_len: 96,
+            min_depth: 2,
+        },
+        PaddedIndexShape {
+            pad_len: 900,
+            min_depth: 4,
+        },
+    ];
+    const PADDED_INDEX_KEY_COUNT: i64 = 150;
+
+    #[derive(Clone, Copy, Debug)]
+    struct PaddedIndexShape {
+        pad_len: usize,
+        min_depth: usize,
+    }
+
+    #[test]
+    fn index_next_after_prev_returns_to_starting_key() {
+        for shape in PADDED_INDEX_SHAPES {
+            let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
+
+            run_until_done(|| cursor.last(), pager.deref()).unwrap();
+            let mut start_key = PADDED_INDEX_KEY_COUNT - 1;
+            assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), start_key);
+
+            while start_key > 0 {
+                run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                assert_eq!(
+                    read_index_key_i64(&mut cursor, pager.deref()),
+                    start_key - 1
+                );
+
+                run_until_done(|| cursor.next(), pager.deref()).unwrap();
+                assert_eq!(
+                    read_index_key_i64(&mut cursor, pager.deref()),
+                    start_key,
+                    "{shape:?}: next() after prev() must return to key {start_key}"
+                );
+
+                run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                assert_eq!(
+                    read_index_key_i64(&mut cursor, pager.deref()),
+                    start_key - 1
+                );
+                start_key -= 1;
+            }
+            run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+            assert!(!cursor.has_record(), "{shape:?}: prev() from key 0");
+        }
+    }
+
+    #[test]
+    fn index_delete_during_backward_scan_preserves_remaining_keys() {
+        for shape in PADDED_INDEX_SHAPES {
+            let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
+            let mut remaining: std::collections::BTreeSet<i64> =
+                (0..PADDED_INDEX_KEY_COUNT).collect();
+
+            // Delete the low keys in backward scans, so that the leftmost leaves
+            // underflow and `balance_non_root` runs on leaves that `prev()` entered.
+            // A delete that does not balance leaves the cursor for a following
+            // `next()`, so `prev()` then skips a key. Scan twice to delete enough
+            // keys.
+            let first_kept = PADDED_INDEX_KEY_COUNT / 5;
+            for _ in 0..2 {
+                run_until_done(|| cursor.last(), pager.deref()).unwrap();
+                while cursor.has_record() {
+                    let key = read_index_key_i64(&mut cursor, pager.deref());
+                    if key < first_kept {
+                        run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+                        assert!(remaining.remove(&key));
+                    }
+                    run_until_done(|| cursor.prev(), pager.deref()).unwrap();
+                }
+            }
+
+            assert_index_keys_and_integrity(&mut cursor, &pager, remaining);
+        }
+    }
+
+    #[test]
+    fn index_next_after_backward_seek_returns_following_key() {
+        for shape in PADDED_INDEX_SHAPES {
+            let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
+
+            for key in 0..PADDED_INDEX_KEY_COUNT {
+                // LT stops in the left child of a divider equal to the bound.
+                // LE stops in its right child.
+                for (op, bound) in [(SeekOp::LT, key + 1), (SeekOp::LE { eq_only: false }, key)] {
+                    seek_index_backward(&mut cursor, pager.deref(), op, bound);
+                    assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), key);
+
+                    run_until_done(|| cursor.next(), pager.deref()).unwrap();
+                    if key == PADDED_INDEX_KEY_COUNT - 1 {
+                        assert!(
+                            !cursor.has_record(),
+                            "{shape:?} {op:?}: next() from the last key"
+                        );
+                    } else {
+                        assert_eq!(
+                            read_index_key_i64(&mut cursor, pager.deref()),
+                            key + 1,
+                            "{shape:?} {op:?}: next() after a backward seek to key {key}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn index_delete_after_backward_seek_preserves_remaining_keys() {
+        for shape in PADDED_INDEX_SHAPES {
+            let (pager, mut cursor) = padded_index(PADDED_INDEX_KEY_COUNT, shape);
+
+            // Delete the low keys, so that the leftmost leaves underflow and
+            // `balance_non_root` runs on leaves that a backward seek entered.
+            let first_kept = PADDED_INDEX_KEY_COUNT / 5;
+            for key in (0..first_kept).rev() {
+                seek_index_backward(&mut cursor, pager.deref(), SeekOp::LT, key + 1);
+                assert_eq!(read_index_key_i64(&mut cursor, pager.deref()), key);
+                run_until_done(|| cursor.delete(), pager.deref()).unwrap();
+            }
+
+            assert_index_keys_and_integrity(
+                &mut cursor,
+                &pager,
+                first_kept..PADDED_INDEX_KEY_COUNT,
+            );
+        }
+    }
+
+    /// Builds an index on `(k, pad)` with the keys `0..count`. Each pad is
+    /// `shape.pad_len` bytes long, and the tree has at least `shape.min_depth`
+    /// levels.
+    fn padded_index(count: i64, shape: PaddedIndexShape) -> (Arc<Pager>, BTreeCursor) {
+        let (pager, _) = empty_btree();
+        let root_page = run_until_done(
+            || pager.btree_create(&crate::storage::pager::CreateBTreeFlags::new_index()),
+            pager.deref(),
+        )
+        .unwrap() as i64;
+        let index = Index {
+            name: Ident::internal("test_index".to_string()),
+            where_clause: None,
+            prefilter: None,
+            columns: IndexColumn::new_many(["k".to_string(), "pad".to_string()]),
+            table_name: "test_table".to_string(),
+            root_page,
+            unique: false,
+            ephemeral: false,
+            has_rowid: false,
+            index_method: None,
+            on_conflict: None,
+            constraint_name: None,
+            bound: None,
+        };
+        let mut cursor = BTreeCursor::new_index(pager.clone(), root_page, &index, 2).unwrap();
+        let pad = Value::Text(Text::new("x".repeat(shape.pad_len)));
+        for key in 0..count {
+            let regs = [
+                Register::Value(Value::from_i64(key)),
+                Register::Value(pad.clone()),
+            ];
+            let record = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
+            run_until_done(
+                || {
+                    cursor.seek(
+                        SeekKey::IndexKey(record.as_record_ref()),
+                        SeekOp::GE { eq_only: true },
+                    )
+                },
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(
+                || cursor.insert(&BTreeKey::new_index_key(record.as_record_ref())),
+                pager.deref(),
+            )
+            .unwrap();
+        }
+        run_until_done(|| cursor.last(), pager.deref()).unwrap();
+        let depth = cursor.stack.current() + 1;
+        assert!(
+            depth >= shape.min_depth,
+            "{shape:?}: the tree has only {depth} levels"
+        );
+        (pager, cursor)
+    }
+
+    /// Reads column 0 (`k`) of the current index entry.
+    fn read_index_key_i64(cursor: &mut BTreeCursor, pager: &Pager) -> i64 {
+        loop {
+            match cursor.record().unwrap() {
+                IOResult::Done(record) => {
+                    let record = record.expect("the cursor must be on an entry");
+                    return match record.get_value(0).unwrap() {
+                        ValueRef::Numeric(Numeric::Integer(v)) => v,
+                        other => panic!("expected integer index key, got {other:?}"),
+                    };
+                }
+                IOResult::IO(io) => io.wait(&*pager.io).unwrap(),
+            }
+        }
+    }
+
+    /// Puts the cursor on the last entry whose first column matches `op`
+    /// against `bound`. `op` must be `LT` or `LE`.
+    fn seek_index_backward(cursor: &mut BTreeCursor, pager: &Pager, op: SeekOp, bound: i64) {
+        let regs = [Register::Value(Value::from_i64(bound))];
+        let record = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
+        let result = run_until_done(
+            || cursor.seek(SeekKey::IndexKey(record.as_record_ref()), op),
+            pager,
+        )
+        .unwrap();
+        match result {
+            SeekResult::Found => {}
+            SeekResult::TryAdvance => run_until_done(|| cursor.prev(), pager).unwrap(),
+            SeekResult::NotFound => panic!("no entry matches {op:?} {bound}"),
+        }
+    }
+
+    /// Checks that a forward scan returns exactly `expected` and that the
+    /// b-tree passes the integrity check.
+    fn assert_index_keys_and_integrity(
+        cursor: &mut BTreeCursor,
+        pager: &Arc<Pager>,
+        expected: impl IntoIterator<Item = i64>,
+    ) {
+        let mut observed = Vec::new();
+        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+        while cursor.has_record() {
+            observed.push(read_index_key_i64(cursor, pager.deref()));
+            run_until_done(|| cursor.next(), pager.deref()).unwrap();
+        }
+        assert_eq!(observed, expected.into_iter().collect::<Vec<_>>());
+
+        let db_size = pager
+            .io
+            .block(|| pager.with_header(|header| header.database_size.get()))
+            .unwrap() as usize;
+        let mut check_state = IntegrityCheckState::new(db_size);
+        let mut errors = crate::alloc::vec![];
+        check_state
+            .start(cursor.root_page(), PageCategory::Normal, &mut errors)
+            .unwrap();
+        run_until_done(
+            || integrity_check(&mut check_state, &mut errors, pager, None),
+            pager.deref(),
+        )
+        .unwrap();
+        assert!(errors.is_empty(), "integrity errors: {errors:?}");
     }
 
     #[test]
@@ -15237,7 +15670,7 @@ mod tests {
         use test_log::test;
 
         /// Boxed cursor pinned to its heap location for the duration of the
-        /// test — register_cursor stores raw pointers, so the cursor must
+        /// test — CursorRegistry::register stores raw pointers, so the cursor must
         /// not be moved after registration.
         fn make_registered_cursor(
             pager: &Arc<Pager>,
@@ -15710,7 +16143,7 @@ mod tests {
             )
             .unwrap() as i64;
             let index = Index {
-                name: Ident::new("peer_index".to_string()),
+                name: Ident::internal("peer_index".to_string()),
                 where_clause: None,
                 prefilter: None,
                 columns: IndexColumn::new_many(["k".to_string(), "v".to_string()]),

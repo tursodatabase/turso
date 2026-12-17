@@ -90,7 +90,11 @@ fn policy(tc: TestCase, table: Table) -> Policy {
 fn predicate(tc: TestCase, table: Table) -> Predicate {
     let column = tc.draw(gs::sampled_from(&table.columns));
     match column.data_type {
-        DataType::Integer | DataType::BigInt => Predicate::Compare {
+        DataType::Integer
+        | DataType::BigInt
+        | DataType::SmallSerial
+        | DataType::Serial
+        | DataType::BigSerial => Predicate::Compare {
             column: column.name,
             comparison: tc.draw(gs::sampled_from(&[
                 Comparison::GreaterOrEqual,

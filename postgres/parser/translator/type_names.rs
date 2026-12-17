@@ -1,6 +1,6 @@
 //! How the translator reads the name of a type.
 
-use super::{check_array_dimensions, PostgreSQLTranslator};
+use super::{check_array_dimensions, type_name_integer_typmods, PostgreSQLTranslator};
 use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
 };
@@ -17,6 +17,8 @@ pub enum TypeResolution {
     Created,
     /// A type that the statement drops, which may not exist.
     Dropped,
+    /// The type that a cast names, written with `dimensions` array brackets.
+    CastTarget { dimensions: usize },
 }
 
 /// Gives the key of the user type that `schema.name` means, or None.
@@ -85,9 +87,17 @@ impl PostgreSQLTranslator {
         &self,
         type_name: &pg_query::protobuf::TypeName,
     ) -> Result<WrittenType, ParseError> {
+        self.read_type_name_as(type_name, TypeResolution::Existing)
+    }
+
+    pub(super) fn read_type_name_as(
+        &self,
+        type_name: &pg_query::protobuf::TypeName,
+        resolution: TypeResolution,
+    ) -> Result<WrittenType, ParseError> {
         let location = usize::try_from(type_name.location).ok();
         let dimensions = type_name.array_bounds.len();
-        let base = match self.resolve(&type_name.names, location, TypeResolution::Existing)? {
+        let base = match self.resolve(&type_name.names, location, resolution)? {
             Some(key) => key,
             None => {
                 let name = object_name(&type_name.names, is_default_schema, "type")?;
@@ -97,10 +107,15 @@ impl PostgreSQLTranslator {
                 name
             }
         };
-        Ok(WrittenType {
+        let written = WrittenType {
             base,
             dimensions: dimensions as u32,
-        })
+        };
+        if !type_name.typmods.is_empty() {
+            let modifiers = type_name_integer_typmods(type_name)?;
+            self.check_type_modifiers(&written.sql_name(), &modifiers)?;
+        }
+        Ok(written)
     }
 
     pub(super) fn column_type_name(
@@ -151,7 +166,11 @@ impl PostgreSQLTranslator {
             [schema, name] => (Some(schema.as_str()), name),
             _ => return Ok(None),
         };
-        if schema.is_some_and(is_pg_catalog) && resolution != TypeResolution::Created {
+        let needs_no_key = match resolution {
+            TypeResolution::Existing | TypeResolution::Dropped => true,
+            TypeResolution::Created | TypeResolution::CastTarget { .. } => false,
+        };
+        if schema.is_some_and(is_pg_catalog) && needs_no_key {
             return Ok(None);
         }
         let key = resolver(schema, name, resolution)?;
@@ -195,13 +214,12 @@ fn last_first(offsets: &RefCell<BTreeMap<usize, String>>) -> Vec<(usize, String)
 
 /// Whether a CAST to `written` may write a type modifier.
 pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
-    written.dimensions == 0
-        && ["varchar", "bpchar", "numeric"]
-            .iter()
-            .any(|takes| written.base.eq_ignore_ascii_case(takes))
+    ["varchar", "bpchar", "numeric"]
+        .iter()
+        .any(|takes| written.base.eq_ignore_ascii_case(takes))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// The Turso type that a CAST to `written` names.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -213,8 +231,8 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         // The dialect applies the casts to these types, and tells them apart
         // by their PostgreSQL names. An array keeps the SQLite name of its
         // element type, which is the name core's arrays know.
-        ("REAL" | "FLOAT4", false) => "float4",
-        ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
+        ("REAL" | "FLOAT4", _) => "float4",
+        ("DOUBLE PRECISION" | "FLOAT8", _) => "float8",
         ("TEXT", false) => "text",
         ("UUID", _) => "uuid",
         ("MACADDR", false) => "macaddr",
@@ -228,7 +246,6 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -249,9 +266,9 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("VARCHAR", _) => "varchar",
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
-        ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
-        ("BYTEA", false) => "bytea",
-        ("BYTEA" | "BLOB", _) => "BLOB",
+        ("TEXT", _) => "TEXT",
+        ("BYTEA", _) => "bytea",
+        ("BLOB", _) => "BLOB",
         _ => pg_type,
     };
 

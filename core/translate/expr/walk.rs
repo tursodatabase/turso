@@ -115,6 +115,11 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
+                            ast::Expr::TypedCall { args, .. } => {
+                                for arg in args.$iter().rev() {
+                                    stack.push(WalkItem::Expr(arg));
+                                }
+                            }
                             ast::Expr::FunctionCallStar { filter_over, .. } => {
                                 if let Some(over_clause) = &$($mut)? filter_over.over_clause {
                                     push_over_clause_walk_items(&mut stack, over_clause);
@@ -179,6 +184,7 @@ macro_rules! define_walk_expr {
                             | ast::Expr::Column { .. }
                             | ast::Expr::RowId { .. }
                             | ast::Expr::Literal(_)
+                            | ast::Expr::TypedConst { .. }
                             | ast::Expr::DoublyQualified(..)
                             | ast::Expr::Name(_)
                             | ast::Expr::Qualified(..)
@@ -229,7 +235,7 @@ where
 
 /// Calls `visit` on each direct sub-expression of `expr`, in the order that
 /// [walk_expr_mut] visits them.
-fn for_each_child_mut(
+pub(crate) fn for_each_child_mut(
     expr: &mut ast::Expr,
     visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
 ) -> Result<()> {
@@ -325,6 +331,11 @@ fn for_each_child_mut(
                 over_clause(over, visit)?;
             }
         }
+        ast::Expr::TypedCall { args, .. } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+        }
         ast::Expr::FunctionCallStar { filter_over, .. } => {
             if let Some(filter_clause) = &mut filter_over.filter_clause {
                 visit(filter_clause)?;
@@ -381,6 +392,7 @@ fn for_each_child_mut(
         | ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Literal(_)
+        | ast::Expr::TypedConst { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Name(_)
         | ast::Expr::Qualified(..)
@@ -475,6 +487,9 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         can_fail |= runs_custom_type_function(expr, env);
+        if let ast::Expr::TypedCall { function, .. } = expr {
+            can_fail |= !env.dialect().typing().function(*function).leakproof;
+        }
         if matches!(
             expr,
             ast::Expr::FunctionCall { .. }
@@ -502,8 +517,10 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     can_fail
 }
 
-/// Returns true if this expression calls a scalar function whose result can
-/// change between calls.
+/// Whether `expr` is nondeterministic: it calls a scalar function that is not
+/// deterministic, so two evaluations of `expr` can give different values, in
+/// one statement or in two. A stable function counts here, and does not for
+/// [expr_is_volatile].
 ///
 /// This is used when deciding whether two repeated window expressions can use
 /// one `WindowFunction` entry. For example, two copies of `sum(x) OVER w` can
@@ -511,27 +528,36 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
 /// `sum(x) FILTER (WHERE random() % 2 = 0) OVER w` cannot share the filter
 /// value, because SQLite runs `random()` separately at each place it appears.
 ///
-pub fn expr_contains_nondeterministic_scalar_function(
-    expr: &ast::Expr,
-    resolver: &Resolver<'_>,
-) -> Result<bool> {
-    expr_contains_function(expr, resolver, is_nondeterministic_scalar_like_function)
+pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
+    expr_contains_function(
+        expr,
+        &resolver.catalog,
+        is_nondeterministic_scalar_like_function,
+    )
 }
 
-/// Returns true if this expression calls a scalar function that can give a
-/// different value each time it runs within one statement, such as `random()`.
+/// Whether `expr` is volatile: it calls a volatile scalar function, one that
+/// can give a different value each time it runs within one statement, such as
+/// `random()`.
 ///
-/// Unlike [expr_contains_nondeterministic_scalar_function], the date and time
-/// functions do not count. Like SQLite's SQLITE_FUNC_SLOCHNG functions, they
-/// give the same value for the whole statement.
-pub fn expr_contains_function_that_changes_within_statement(
-    expr: &ast::Expr,
-    resolver: &Resolver<'_>,
-) -> Result<bool> {
-    expr_contains_function(expr, resolver, |func| {
-        is_nondeterministic_scalar_like_function(func)
-            && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
+/// Unlike [expr_is_nondeterministic], a stable function does not count: a date
+/// and time function, which like SQLite's SQLITE_FUNC_SLOCHNG functions gives
+/// the same value for the whole statement, or a function that the dialect says
+/// is stable.
+pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
+    expr_contains_function(expr, &resolver.catalog, |func| {
+        is_volatile_function(func, resolver.catalog.dialect.as_ref())
     })
+}
+
+/// Whether `func` is volatile: two calls of it with the same arguments within
+/// one statement can return different values, as for `random()`. A
+/// deterministic function, an aggregate, a window function, a date and time
+/// function and a function that `dialect` says is stable are not volatile.
+pub(crate) fn is_volatile_function(func: &Func, dialect: &dyn crate::dialect::Dialect) -> bool {
+    is_nondeterministic_scalar_like_function(func)
+        && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
+        && !dialect.is_stable_function(func)
 }
 
 fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
@@ -557,10 +583,10 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
 }
 
 /// Returns true if this expression calls a function for which
-/// `matches_function` returns true.
-pub(super) fn expr_contains_function(
+/// `matches_function` returns true. `catalog` resolves the names.
+pub(crate) fn expr_contains_function(
     expr: &ast::Expr,
-    resolver: &Resolver<'_>,
+    catalog: &crate::translate::catalog::CatalogContext<'_>,
     matches_function: impl Fn(&Func) -> bool,
 ) -> Result<bool> {
     let mut found = false;
@@ -578,12 +604,18 @@ pub(super) fn expr_contains_function(
                 within_group: _within_group,
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
-            } => resolver.resolve_function(name.as_str(), args.len())?,
+            } => catalog.resolve_function(name.as_str(), args.len())?,
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
-            } => resolver.resolve_function(name.as_str(), 0)?,
+            } => catalog.resolve_function(name.as_str(), 0)?,
+            ast::Expr::TypedCall {
+                function,
+                args,
+                result: _result,
+                comparison: _comparison,
+            } => Some(catalog.resolve_function_id(*function, args.len())?),
             _ => None,
         };
 

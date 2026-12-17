@@ -1,7 +1,7 @@
 use crate::ast::{self, PragmaName};
 use crate::sync::Arc;
 use crate::types::IOCompletions;
-use crate::util::{escape_sql_string_literal, normalize_ident, quote_identifier};
+use crate::util::{escape_sql_string_literal, quote_identifier};
 use crate::vtab::column_definition;
 use crate::{Completion, Connection, IOResult, LimboError, Statement, StepResult, Value};
 use bitflags::bitflags;
@@ -473,16 +473,15 @@ impl PragmaVirtualTableCursor {
             | "foreign_key_check" => false,
             _ => return None,
         };
-        let name = normalize_ident(name);
         let has_object = |namespace: &crate::Qualifier| {
             let id = namespace.target.id;
             self.conn.with_schema(namespace.database_id(), |schema| {
                 if names_an_index {
-                    schema.get_index_by_name(id, &name).is_some()
+                    schema.get_index_by_name(id, name).is_some()
                 } else {
-                    schema.get_table(id, &name).is_some()
-                        || schema.get_view(id, &name).is_some()
-                        || schema.get_materialized_view(id, &name).is_some()
+                    schema.get_table(id, name).is_some()
+                        || schema.get_view(id, name).is_some()
+                        || schema.get_materialized_view(id, name).is_some()
                 }
             })
         };

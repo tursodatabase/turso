@@ -1,0 +1,267 @@
+# json_array_length(json) and jsonb_array_length(jsonb): the number of
+# elements at the top level of an array. The expected results are
+# PostgreSQL 18's.
+
+@database :memory:
+
+test array-length-counts-top-level-elements {
+    SELECT json_array_length('[1,2,3,{"f1":1,"f2":[5,6]},4]'::json),
+           jsonb_array_length('[1,2,3,{"f1":1,"f2":[5,6]},4]'::jsonb);
+    SELECT json_array_length('[[1,2],[3,[4,5]],[]]'::json),
+           jsonb_array_length('[[1,2],[3,[4,5]],[]]'::jsonb);
+    SELECT json_array_length('[null, "a,b", "]"]'::json),
+           jsonb_array_length('[null, "a,b", "]"]'::jsonb);
+}
+expect {
+    5|5
+    3|3
+    3|3
+}
+
+test array-length-of-empty-array-is-zero {
+    SELECT json_array_length('[]'::json), jsonb_array_length('[]'::jsonb);
+    SELECT json_array_length('  [  ]  '::json), jsonb_array_length('  [  ]  '::jsonb);
+}
+expect {
+    0|0
+    0|0
+}
+
+test array-length-ignores-white-space-around-an-array {
+    SELECT json_array_length(E' \t\r\n[ 1 , 2 ] '::json), jsonb_array_length(E' \t\r\n[ 1 , 2 ] '::jsonb);
+}
+expect {
+    2|2
+}
+
+test array-length-of-null-is-null {
+    SELECT json_array_length(NULL) IS NULL, jsonb_array_length(NULL) IS NULL;
+    SELECT json_array_length(NULL::json) IS NULL, jsonb_array_length(NULL::jsonb) IS NULL;
+}
+expect {
+    t|t
+    t|t
+}
+
+test array-length-of-untyped-literal {
+    SELECT json_array_length('[1,2]'), jsonb_array_length('[1,2]');
+}
+expect {
+    2|2
+}
+
+test json-array-length-of-untyped-literal-that-is-not-json-errors {
+    SELECT json_array_length('[1,');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type json
+}
+
+test jsonb-array-length-of-untyped-literal-that-is-not-json-errors {
+    SELECT jsonb_array_length('[1,');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type json
+}
+
+test json-array-length-of-object-errors {
+    SELECT json_array_length('{"f1":1,"f2":[5,6]}'::json);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a non-array
+}
+
+test jsonb-array-length-of-object-errors {
+    SELECT jsonb_array_length('{"f1":1,"f2":[5,6]}'::jsonb);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a non-array
+}
+
+test json-array-length-of-empty-object-errors {
+    SELECT json_array_length(' {}'::json);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a non-array
+}
+
+test json-array-length-of-number-errors {
+    SELECT json_array_length('4'::json);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a scalar
+}
+
+test jsonb-array-length-of-number-errors {
+    SELECT jsonb_array_length('4'::jsonb);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a scalar
+}
+
+test json-array-length-of-string-errors {
+    SELECT json_array_length('"[1,2]"'::json);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a scalar
+}
+
+test jsonb-array-length-of-string-errors {
+    SELECT jsonb_array_length('"[1,2]"'::jsonb);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a scalar
+}
+
+test json-array-length-of-json-null-errors {
+    SELECT json_array_length('null'::json);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a scalar
+}
+
+test jsonb-array-length-of-json-null-errors {
+    SELECT jsonb_array_length('null'::jsonb);
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a scalar
+}
+
+test array-length-of-column {
+    CREATE TABLE t (id int PRIMARY KEY, j json, b jsonb);
+    INSERT INTO t VALUES (1, '[1,2,3]', '[1,2,3]'), (2, '[]', '[]'), (3, NULL, NULL), (4, '[[1,2]]', '[[1,2]]');
+    SELECT id, json_array_length(j), jsonb_array_length(b) FROM t ORDER BY id;
+    SELECT id FROM t WHERE jsonb_array_length(b) > 0 ORDER BY id;
+    SELECT sum(json_array_length(j)), max(jsonb_array_length(b)) FROM t;
+}
+expect {
+    1|3|3
+    2|0|0
+    3||
+    4|1|1
+    1
+    4
+    4|3
+}
+
+test jsonb-array-length-of-column-with-an-object-errors {
+    CREATE TABLE t (b jsonb);
+    INSERT INTO t VALUES ('[1]'), ('{"a":1}');
+    SELECT jsonb_array_length(b) FROM t;
+}
+@sqlstate 22023
+expect error {
+    cannot get array length of a non-array
+}
+
+test array-length-of-a-member {
+    SELECT json_array_length('{"a":[1,2]}'::json -> 'a'), jsonb_array_length('{"a":[1,2]}'::jsonb -> 'a');
+    SELECT jsonb_array_length('{"a":[1,2]}'::jsonb -> 'b') IS NULL;
+}
+expect {
+    2|2
+    t
+}
+
+# The json functions do not decode strings, and jsonb has no string with a
+# zero byte.
+test json-array-length-of-nul-escape {
+    SELECT json_array_length('["\u0000", "\ud800"]'::json);
+}
+expect {
+    2
+}
+
+test jsonb-array-length-of-nul-escape-errors {
+    SELECT jsonb_array_length('["\u0000"]');
+}
+@sqlstate 22P05
+expect error {
+    unsupported Unicode escape sequence
+}
+
+# json_array_length(json, path) is a function of SQLite.
+test json-array-length-with-a-path-errors {
+    SELECT json_array_length('{"a":[1,2]}'::json, '$.a');
+}
+@sqlstate 42883
+expect error {}
+
+test jsonb-array-length-with-a-path-errors {
+    SELECT jsonb_array_length('{"a":[1,2]}'::jsonb, '$.a');
+}
+@sqlstate 42883
+expect error {}
+
+test json-array-length-of-jsonb-errors {
+    SELECT json_array_length('[1]'::jsonb);
+}
+@sqlstate 42883
+expect error {
+    function json_array_length\(jsonb\) does not exist
+}
+
+test jsonb-array-length-of-json-errors {
+    SELECT jsonb_array_length('[1]'::json);
+}
+@sqlstate 42883
+expect error {
+    function jsonb_array_length\(json\) does not exist
+}
+
+test json-array-length-of-text-errors {
+    SELECT json_array_length('[1]'::text);
+}
+@sqlstate 42883
+expect error {
+    function json_array_length\(text\) does not exist
+}
+
+test jsonb-array-length-of-integer-errors {
+    SELECT jsonb_array_length(1);
+}
+@sqlstate 42883
+expect error {
+    function jsonb_array_length\(integer\) does not exist
+}
+
+# Only an immutable function may be in a generated column.
+test array-length-in-a-generated-column {
+    CREATE TABLE t (j json, b jsonb,
+        jn int GENERATED ALWAYS AS (json_array_length(j)) STORED,
+        bn int GENERATED ALWAYS AS (jsonb_array_length(b)) STORED);
+    INSERT INTO t (j, b) VALUES ('[1,2]', '[1,2,3]'), (NULL, '[]');
+    SELECT jn, bn FROM t ORDER BY bn;
+}
+expect {
+    |0
+    2|3
+}
+
+test jsonb-array-length-in-a-check-constraint {
+    CREATE TABLE t (b jsonb CHECK (jsonb_array_length(b) > 0));
+    INSERT INTO t VALUES ('[1]'), (NULL);
+    INSERT INTO t VALUES ('[]');
+}
+@sqlstate 23514
+expect error {}
+
+test array-length-rows-of-pg-proc {
+    SELECT oid, proname, prorettype, proisstrict, provolatile, pronargs FROM pg_proc
+    WHERE oid IN (3207, 3956) ORDER BY oid;
+}
+expect {
+    3207|jsonb_array_length|23|t|i|1
+    3956|json_array_length|23|t|i|1
+}

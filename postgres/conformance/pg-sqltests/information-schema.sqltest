@@ -2,6 +2,7 @@
 
 @database :memory:
 
+@compat-gap "syntax:create-view"
 test tables-lists-tables-and-views-of-user-schemas {
     CREATE SCHEMA api;
     CREATE TABLE t (id int PRIMARY KEY);
@@ -17,6 +18,8 @@ expect {
     public|t|BASE TABLE
     public|v|VIEW
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test columns-of-common-types {
     CREATE TABLE t (
@@ -71,6 +74,7 @@ expect {
     i||||||0
 }
 
+@compat-gap "syntax:create-view"
 test columns-of-a-view {
     CREATE TABLE t (id int PRIMARY KEY, label text);
     CREATE VIEW v AS SELECT id, label FROM t;
@@ -83,6 +87,8 @@ expect {
     v|id|1|integer
     v|label|2|text
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test columns-of-a-table-in-another-schema {
     CREATE SCHEMA api;
@@ -139,6 +145,7 @@ expect {
     b|timestamp with time zone|public|dt|timestamptz||||6
 }
 
+@compat-gap "syntax:create-view"
 test columns-of-a-view-over-a-not-null-domain {
     CREATE DOMAIN dnn AS int NOT NULL;
     CREATE TABLE w (a dnn);
@@ -152,3 +159,5 @@ expect {
     w|a|NO|dnn
     wv|a|NO|dnn
 }
+@sqlstate 0A000
+expect @tursopg error {}

@@ -350,7 +350,7 @@ fn bind_int(stmt: &mut Statement, index: usize, value: i64) {
 }
 
 fn bind_blob(stmt: &mut Statement, index: usize, value: &[u8]) {
-    stmt.bind_at(index.try_into().unwrap(), Value::from_blob(value.to_vec()))
+    stmt.bind_at(index.try_into().unwrap(), Value::from_slice(value).unwrap())
         .unwrap();
 }
 

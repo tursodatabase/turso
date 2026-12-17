@@ -1,0 +1,25 @@
+# Bans a default implementation of a method of the Dialect, DialectChecks and
+# DialectTyping traits.
+# A default would give each dialect that does not implement the method the
+# behavior of the default, without a decision. Without a default, a dialect
+# that leaves the method out does not compile. A test dialect that differs
+# from a dialect in a few methods forwards the other methods to it with
+# #[turso_macros::delegate].
+id: dialect-traits-have-no-default
+language: rust
+severity: error
+message: "Declare this method without a body, so that each dialect must implement it."
+files:
+  - core/dialect/**
+rule:
+  kind: function_item
+  has:
+    field: body
+    kind: block
+  inside:
+    kind: declaration_list
+    inside:
+      kind: trait_item
+      has:
+        field: name
+        regex: ^(Dialect|DialectChecks|DialectTyping)$

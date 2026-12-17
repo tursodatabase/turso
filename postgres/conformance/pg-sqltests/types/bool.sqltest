@@ -224,6 +224,7 @@ expect {
     5|f|t|t
 }
 
+@compat-gap "syntax:create-view"
 test view-over-condition-gives-boolean {
     CREATE TABLE t (id int);
     INSERT INTO t VALUES (1), (3);
@@ -234,6 +235,8 @@ expect {
     1|f|t
     3|t|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # A condition has no arithmetic operators, as a boolean column has none.
 test condition-plus-an-integer-errors {

@@ -1,0 +1,19 @@
+@database :memory:
+
+test an-element-of-a-text-array-stays-the-text-that-was-written {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES ('{007,1e2,+5,.5,1.50,-0,0x10}');
+    SELECT a[1] || '|' || a[2] || '|' || a[3] || '|' || a[4] || '|' || a[5] || '|' || a[6] || '|' || a[7] FROM t;
+}
+expect {
+    007|1e2|+5|.5|1.50|-0|0x10
+}
+
+test an-element-of-an-int-array-is-read-as-an-integer {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{007,+5,-0}');
+    SELECT a[1] + 0, a[2] + 0, a[3] + 0 FROM t;
+}
+expect {
+    7|5|0
+}

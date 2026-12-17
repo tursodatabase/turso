@@ -68,8 +68,8 @@ pub(crate) fn resolve_builtin_function_name(
     name: &str,
     arg_count: usize,
 ) -> crate::Result<Option<Func>> {
-    let normalized_name = crate::util::normalize_ident(name);
-    match normalized_name.as_str() {
+    let normalized_name = crate::util::fold_ascii_case(name);
+    match normalized_name.as_ref() {
         "avg" => {
             if arg_count != 1 {
                 crate::bail_parse_error!("wrong number of arguments to function {}()", name)
@@ -527,7 +527,7 @@ pub fn call_builtin_scalar(
              the disk-only sequence design"
                 .to_string(),
         )),
-        ScalarFunc::CurrVal => {
+        ScalarFunc::CurrVal | ScalarFunc::CurrValOfComputedName => {
             let seq_name = match args[0].get_value() {
                 Value::Text(t) => t.as_str().to_string(),
                 _ => {
@@ -536,6 +536,9 @@ pub fn call_builtin_scalar(
                     ));
                 }
             };
+            if matches!(func, ScalarFunc::CurrValOfComputedName) {
+                connection.check_usage_of_sequence_name(&seq_name)?;
+            }
             let (namespace, sequence) = connection.find_sequence(&seq_name)?;
             roles::check_sequence_read(connection, namespace, &sequence.name)?;
             match connection.get_sequence_currval(
@@ -576,7 +579,7 @@ pub fn call_builtin_scalar(
             }
             let (_, seq) = connection.find_sequence(&seq_name)?;
             if value < seq.min_value || value > seq.max_value {
-                return Err(LimboError::ParseError(format!(
+                return Err(LimboError::NumberOutOfRange(format!(
                     "setval: value {} is out of bounds for sequence \"{}\" ({}..{})",
                     value, seq.name, seq.min_value, seq.max_value
                 )));
@@ -767,7 +770,7 @@ pub fn call_builtin_scalar(
 
                 let mut json = json::jsonb::Jsonb::make_empty_array(table.columns().len() * 10)?;
                 for column in table.columns() {
-                    let name = column.name.as_ref().expect("column should have a name");
+                    let name = column.name.as_str();
                     let name_json = json::convert_ref_dbtype_to_jsonb(
                         ValueRef::Text(TextRef::new(name, TextSubtype::Text)),
                         json::Conv::ToString,
@@ -953,7 +956,10 @@ pub fn call_builtin_scalar(
                 connection
                     .mv_store_for_db(namespace.database_id)
                     .and_then(|mv_store| {
-                        mv_store.sequence_watermark(&mangle_name(namespace.id, &sequence.name))
+                        mv_store.sequence_watermark(
+                            connection.ident_rules(),
+                            &mangle_name(namespace.id, &sequence.name),
+                        )
                     });
             Ok(match watermark {
                 Some(watermark) => Value::from_i64(watermark),
@@ -1091,10 +1097,7 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::ArrayPosition => {
             check_arg_count(args, 2)?;
-            Ok(exec_array_position(
-                args[0].get_value(),
-                args[1].get_value(),
-            ))
+            exec_array_position(args[0].get_value(), args[1].get_value())
         }
         ScalarFunc::ArrayLength => {
             let dim = if args.len() >= 2 {
@@ -1110,10 +1113,8 @@ pub fn call_builtin_scalar(
             )
         }
         ScalarFunc::Cardinality => {
-            check_arg_count(args, 2)?;
-            let dimensions = args[1].get_value().as_int().unwrap_or(1);
-            Ok(compute_cardinality(args[0].get_value(), dimensions)
-                .map_or(Value::Null, Value::from_i64))
+            check_arg_count(args, 1)?;
+            Ok(compute_cardinality(args[0].get_value()).map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
             check_arg_count(args, 2)?;
@@ -1125,12 +1126,11 @@ pub fn call_builtin_scalar(
             Ok(bound.map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArraySlice => {
-            check_arg_count(args, 3)?;
-            exec_array_slice(
-                args[0].get_value(),
-                args[1].get_value(),
-                args[2].get_value(),
-            )
+            let bounds: Vec<(&Value, &Value)> = args[1..]
+                .chunks_exact(2)
+                .map(|bound| (bound[0].get_value(), bound[1].get_value()))
+                .collect();
+            exec_array_slice(args[0].get_value(), &bounds)
         }
         ScalarFunc::StringToArray => {
             let null_str = if args.len() >= 3 {

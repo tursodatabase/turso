@@ -272,6 +272,16 @@ impl sqlite3 {
     }
 }
 
+/// The strings of one result column that the statement owns.
+struct ColumnStrings {
+    /// For sqlite3_column_name.
+    name: Option<CString>,
+    /// For sqlite3_column_decltype.
+    decltype: Option<CString>,
+    /// For sqlite3_column_table_name.
+    table_name: Option<CString>,
+}
+
 pub struct sqlite3_stmt {
     pub(crate) db: Arc<sqlite3>,
     pub(crate) stmt: turso_core::Statement,
@@ -281,6 +291,11 @@ pub struct sqlite3_stmt {
     /// Parameter names handed out by sqlite3_bind_parameter_name, which
     /// must stay valid until finalize.
     pub(crate) param_name_cache: Vec<(ffi::c_int, CString)>,
+    /// The strings of each result column, like `Vdbe.aColName` in SQLite.
+    /// They are made when the statement is prepared, and made again only
+    /// when a step prepares the statement again. A pointer to one of them
+    /// is thus valid until that step or until finalize.
+    column_strings: Vec<ColumnStrings>,
     pub(crate) destructors: Vec<(
         usize,
         Option<unsafe extern "C" fn(*mut ffi::c_void)>,
@@ -310,11 +325,13 @@ impl sqlite3_stmt {
     pub fn new(db: Arc<sqlite3>, stmt: turso_core::Statement) -> Self {
         let n_cols = stmt.num_columns();
         let sql = CString::new(stmt.get_sql()).unwrap_or_default();
+        let column_strings = column_strings(&stmt);
         Self {
             db,
             stmt,
             sql,
             param_name_cache: Vec::new(),
+            column_strings,
             destructors: Vec::new(),
             next: std::ptr::null_mut(),
             text_cache: vec![vec![]; n_cols],
@@ -333,6 +350,41 @@ impl sqlite3_stmt {
             *v = None;
         }
     }
+
+    /// Makes the data that depends on the result columns again. A step that
+    /// prepared the statement again calls this, because the new program can
+    /// have other columns, for example for `SELECT *` after ALTER TABLE.
+    fn result_columns_changed(&mut self) {
+        let n_cols = self.stmt.num_columns();
+        self.column_strings = column_strings(&self.stmt);
+        self.text_cache.resize(n_cols, vec![]);
+        self.value_cache.resize_with(n_cols, || None);
+    }
+}
+
+/// Returns the strings of all result columns of `stmt`.
+fn column_strings(stmt: &turso_core::Statement) -> Vec<ColumnStrings> {
+    (0..stmt.num_columns())
+        .map(|idx| ColumnStrings {
+            name: column_c_string(&stmt.get_column_name(idx)),
+            decltype: stmt
+                .get_column_decltype(idx)
+                .and_then(|t| CString::new(t).ok()),
+            table_name: stmt
+                .get_column_table_name(idx)
+                .and_then(|name| column_c_string(&name)),
+        })
+        .collect()
+}
+
+/// Returns a NUL-terminated copy of a column string, or None when the text
+/// is empty. The copy stops at a NUL in the text, as a C caller reads it.
+fn column_c_string(text: &str) -> Option<CString> {
+    let text = text.split('\0').next().unwrap_or_default();
+    if text.is_empty() {
+        return None;
+    }
+    Some(CString::new(text).expect("the text has no NUL"))
 }
 
 // ===== Custom SQL function registration infrastructure =====
@@ -1222,7 +1274,6 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> ffi::c_int
 #[no_mangle]
 pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> ffi::c_int {
     let stmt = &mut *stmt;
-    let db = &stmt.db;
     // Do not hold the handle lock across the step. A user-defined function
     // invoked mid-step may re-enter the C API on the same handle (SQLite
     // allows e.g. a nested prepare/step from inside a scalar callback), and
@@ -1230,13 +1281,23 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> ffi::c_int {
     // Nothing here needs the lock while stepping: core's Connection is
     // internally synchronized, and the statement itself was never protected
     // by the handle lock to begin with.
-    let res = stmt.stmt.run_one_step_blocking(|| Ok(()), || Ok(()));
+    let reprepare_count = stmt.stmt.reprepare_count();
+    // Keep only whether there is a row, so that the borrow of the statement ends.
+    let res = stmt
+        .stmt
+        .run_one_step_blocking(|| Ok(()), || Ok(()))
+        .map(|row| row.is_some());
+    // A step that fails can also have prepared the statement again.
+    if stmt.stmt.reprepare_count() != reprepare_count {
+        stmt.result_columns_changed();
+    }
+    let db = &stmt.db;
     let rc = match res {
-        Ok(Some(_)) => {
+        Ok(true) => {
             stmt.clear_text_cache();
             SQLITE_ROW
         }
-        Ok(None) => {
+        Ok(false) => {
             stmt.clear_text_cache();
             SQLITE_DONE
         }
@@ -1852,7 +1913,7 @@ pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const ffi::c_c
 }
 
 /// Returns the SQL text with bound parameters expanded into literals,
-/// rendered by Statement::expanded_sql in turso_core. The returned buffer is
+/// rendered by turso_sqlite::expanded_sql. The returned buffer is
 /// allocated with sqlite3_malloc and must be released by the caller with
 /// sqlite3_free.
 #[no_mangle]
@@ -1864,7 +1925,7 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut f
     // SAFETY: stmt checked non-null just above; caller guarantees it points
     // to a live sqlite3_stmt for the duration of the call.
     let stmt: &sqlite3_stmt = unsafe { &*stmt };
-    let expanded = stmt.stmt.expanded_sql();
+    let expanded = turso_sqlite::expanded_sql(&stmt.stmt);
     let n = expanded.len();
     let buf = unsafe { libc::malloc(n + 1) } as *mut ffi::c_char;
     if buf.is_null() {
@@ -2202,12 +2263,7 @@ pub unsafe extern "C" fn sqlite3_column_decltype(
         return std::ptr::null();
     };
 
-    if let Some(val) = stmt.stmt.get_column_decltype(idx) {
-        let c_string = CString::new(val).expect("CString::new failed");
-        c_string.into_raw()
-    } else {
-        std::ptr::null()
-    }
+    c_str_ptr(&stmt.column_strings[idx].decltype)
 }
 
 #[no_mangle]
@@ -2219,16 +2275,7 @@ pub unsafe extern "C" fn sqlite3_column_name(
     let Some(idx) = result_column_index(stmt, idx) else {
         return std::ptr::null();
     };
-
-    let binding = stmt.stmt.get_column_name(idx).into_owned();
-    let val = binding.as_str();
-
-    if val.is_empty() {
-        return std::ptr::null();
-    }
-
-    let c_string = CString::new(val).expect("CString::new failed");
-    c_string.into_raw()
+    c_str_ptr(&stmt.column_strings[idx].name)
 }
 
 #[no_mangle]
@@ -2240,20 +2287,12 @@ pub unsafe extern "C" fn sqlite3_column_table_name(
     let Some(idx) = result_column_index(stmt, idx) else {
         return std::ptr::null();
     };
+    c_str_ptr(&stmt.column_strings[idx].table_name)
+}
 
-    let binding = stmt
-        .stmt
-        .get_column_table_name(idx)
-        .map(|cow| cow.into_owned())
-        .unwrap_or_default();
-    let val = binding.as_str();
-
-    if val.is_empty() {
-        return std::ptr::null();
-    }
-
-    let c_string = CString::new(val).expect("CString::new failed");
-    c_string.into_raw()
+/// Returns the pointer to a string that the statement owns, or NULL.
+fn c_str_ptr(string: &Option<CString>) -> *const ffi::c_char {
+    string.as_ref().map_or(std::ptr::null(), |s| s.as_ptr())
 }
 
 /// Converts a C column index to `usize`, or returns None when it is outside
@@ -3756,7 +3795,7 @@ fn limbo_err_code(err: &LimboError) -> i32 {
         LimboError::ForeignKeyConstraint(_) | LimboError::Raise(..) => SQLITE_CONSTRAINT,
         err if err.is_constraint_failure() => SQLITE_CONSTRAINT,
         LimboError::DatatypeMismatch => SQLITE_MISMATCH,
-        LimboError::DatabaseFull | LimboError::SequenceExhausted { .. } => SQLITE_FULL,
+        LimboError::DatabaseFull | LimboError::SequenceExhausted(_) => SQLITE_FULL,
         LimboError::TableLocked => SQLITE_LOCKED,
         LimboError::ReadOnly => SQLITE_READONLY,
         LimboError::Busy => SQLITE_BUSY,

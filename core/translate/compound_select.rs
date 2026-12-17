@@ -229,6 +229,7 @@ fn finish_compound_select(
         ..
     } = *emission;
     let Plan::CompoundSelect {
+        left,
         right_most,
         limit,
         offset,
@@ -245,6 +246,14 @@ fn finish_compound_select(
     // so `column_count`/column metadata reflect the compound query, and so that the
     // ORDER BY emitter below sees the correct columns.
     program.result_columns = leftmost_result_columns;
+    if matches!(real_query_destination, QueryDestination::ResultRows) {
+        program.result_column_branches = left
+            .iter()
+            .map(|(branch, _)| branch)
+            .chain(std::iter::once(&**right_most))
+            .map(|branch| branch.result_columns.clone())
+            .collect();
+    }
 
     // When ORDER BY is present, sort the collected results and emit to the real destination.
     if let (Some(order_by), Some(collection_cursor_id), Some(collection_idx)) =
@@ -688,7 +697,7 @@ fn create_dedupe_index(
 
     let dedupe_index = Arc::new(Index {
         columns: dedupe_columns,
-        name: Ident::new("compound_dedupe".to_string()),
+        name: Ident::internal("compound_dedupe".to_string()),
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),
@@ -875,7 +884,7 @@ fn create_collection_index(
 
     let index = Arc::new(Index {
         columns,
-        name: Ident::new("compound_collection".to_string()),
+        name: Ident::internal("compound_collection".to_string()),
         root_page: 0,
         ephemeral: true,
         table_name: String::new(),
@@ -917,7 +926,7 @@ fn compound_collations(
 /// Emits bytecode for sorting compound select results and outputting them.
 /// Reads from the collection index, inserts into a Sorter with ORDER BY keys,
 /// then reads sorted rows and emits to the real destination with LIMIT/OFFSET.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_compound_order_by(
     program: &mut ProgramBuilder,
     order_by: &[CompoundOrderByKey],

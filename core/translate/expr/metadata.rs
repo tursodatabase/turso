@@ -44,10 +44,7 @@ pub(super) fn translate_between_expr(
         build_between_terms(*lhs.clone(), *not, *start.clone(), *end.clone());
     expr_vector_size(between_expr)?;
     let lhs_arity = expr_vector_size(lhs)?;
-    if lhs_arity > 1
-        && !expr_contains_subquery(lhs)
-        && !expr_contains_nondeterministic_scalar_function(lhs, resolver)?
-    {
+    if lhs_arity > 1 && !expr_contains_subquery(lhs) && !expr_is_nondeterministic(lhs, resolver)? {
         let expr = ast::Expr::Binary(Box::new(lower_expr), combine_op, Box::new(upper_expr));
         match emit_mode {
             BinaryEmitMode::Value => {
@@ -315,27 +312,6 @@ macro_rules! expect_arguments_max {
         };
 
         args
-    }};
-}
-
-/// Translate a function that is desugared into a dedicated variadic-argument instruction.
-/// Evaluates all args into consecutive registers, then emits the instruction.
-/// The instruction must have fields `start_reg`, `count`, and `dest`.
-///
-/// Used by: Array (MakeArray), struct_pack (also MakeArray).
-macro_rules! translate_variadic_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     $Insn:ident) => {{
-        let start_reg = $program.alloc_registers($args.len());
-        for (i, arg) in $args.iter().enumerate() {
-            translate_expr($program, $referenced_tables, arg, start_reg + i, $resolver)?;
-        }
-        $program.emit_insn(Insn::$Insn {
-            start_reg,
-            count: $args.len(),
-            dest: $dest,
-        });
-        Ok($dest)
     }};
 }
 

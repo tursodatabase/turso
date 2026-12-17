@@ -8,15 +8,15 @@ use super::{
 };
 use crate::ast::{self, Expr, Over, TableInternalId};
 use crate::dialect::ClauseKind;
+use crate::translate::bind::BindContext;
 use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
     expand::CteScope,
     expr::{
-        build_between_terms, expr_contains_function_that_changes_within_statement,
-        expr_contains_nondeterministic_scalar_function, expr_contains_subquery, expr_vector_size,
-        find_result_column_by_alias, BindScope, WalkControl,
+        build_between_terms, expr_contains_subquery, expr_is_nondeterministic, expr_is_volatile,
+        expr_vector_size, find_result_column_by_alias, BindScope, WalkControl,
     },
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
@@ -35,7 +35,6 @@ use crate::{
     function::{AccumulatorFunc, AggFunc, WindowFunc},
     sync::Arc,
     translate::expr::{bind_and_rewrite_expr, bind_names_and_subqueries},
-    vdbe::builder::ProgramBuilder,
 };
 
 /// Valid ways to refer to the rowid of a btree table.
@@ -73,7 +72,7 @@ pub(crate) fn add_aggregate(
         } => (name, &[][..], None, filter_over, &[][..], &[][..]),
         _ => unreachable!("an aggregate call is a function call"),
     };
-    let filter_expr = filter_over.filter_clause.as_deref().cloned();
+    let filter_expr = filter_over.filter_clause.clone();
     if !within_group.is_empty() {
         let ordered_set = build_ordered_set_aggregate(
             name,
@@ -192,9 +191,14 @@ pub(crate) fn link_window_function(
         // named window is a candidate here, and a missing base is an error
         // — unlike WINDOW-clause chaining, which only sees earlier defs.
         let over_effective: std::borrow::Cow<'_, ast::Over> = match over_clause {
-            ast::Over::Window(window) if window.base.is_some() => std::borrow::Cow::Owned(
-                ast::Over::Window(chain_inline_window_base(window, named_windows, windows)?),
-            ),
+            ast::Over::Window(window) if window.base.is_some() => {
+                std::borrow::Cow::Owned(ast::Over::Window(chain_inline_window_base(
+                    resolver.schema().ident_rules(),
+                    window,
+                    named_windows,
+                    windows,
+                )?))
+            }
             _ => std::borrow::Cow::Borrowed(over_clause),
         };
         let over_clause: &ast::Over = &over_effective;
@@ -223,7 +227,8 @@ pub(crate) fn link_window_function(
                     // Named windows store their FRAME clause on the
                     // `NamedWindowDef`. Look it up and validate the
                     // clause as this function's user_frame.
-                    let window_name = normalize_ident(name.as_str());
+                    let window_name =
+                        normalize_ident(resolver.schema().ident_rules(), name.as_str());
                     let def = named_windows
                         .iter()
                         .rfind(|d| d.name == window_name)
@@ -252,11 +257,17 @@ pub(crate) fn link_window_function(
             }
         };
         let effective_frame = resolve_effective_frame(&func, user_frame)?;
-        let window = resolve_window(windows, named_windows, over_clause, effective_frame)?;
+        let window = resolve_window(
+            resolver.schema().ident_rules(),
+            windows,
+            named_windows,
+            over_clause,
+            effective_frame,
+        )?;
         // Two equivalent window expressions can share one `WindowFunction`
         // entry unless they contain nondeterministic calls like `random()`,
         // which SQLite evaluates separately at each SQL occurrence.
-        let deduplicate = !expr_contains_nondeterministic_scalar_function(expr, resolver)?;
+        let deduplicate = !expr_is_nondeterministic(expr, resolver)?;
         if deduplicate
             && window
                 .functions
@@ -366,12 +377,13 @@ fn resolve_effective_frame(
 /// The result inherits the base's PARTITION BY (and its ORDER BY when the
 /// spec has none), keeps its own frame clause, and drops the base ref.
 fn chain_inline_window_base(
+    rules: &dyn crate::schema::ident::IdentRules,
     window: &ast::Window,
     named_windows: &[crate::translate::plan::NamedWindowDef],
     windows: &[Window],
 ) -> Result<ast::Window> {
     let base = window.base.as_ref().expect("caller checked base.is_some()");
-    let base_name = normalize_ident(base.as_str());
+    let base_name = normalize_ident(rules, base.as_str());
     let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
         crate::bail_parse_error!("no such window: {}", base_name);
     };
@@ -416,6 +428,7 @@ fn chain_inline_window_base(
 }
 
 fn resolve_window<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
     windows: &'a mut Vec<Window>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
     over_clause: &Over,
@@ -430,7 +443,7 @@ fn resolve_window<'a>(
             Ok(windows.last_mut().expect("just pushed, so must exist"))
         }
         Over::Name(name) => {
-            let window_name = normalize_ident(name.as_str());
+            let window_name = normalize_ident(rules, name.as_str());
             // Reuse an existing resolved entry with the same name AND
             // frame so functions sharing one coerced frame fold into one
             // ephemeral-table pass. SQLite uses the most recent
@@ -477,7 +490,7 @@ fn add_aggregate_if_not_exists(
     args: &[Box<Expr>],
     distinctness: Distinctness,
     func: AggFunc,
-    filter_expr: Option<ast::Expr>,
+    filter_expr: Option<Box<ast::Expr>>,
 ) -> Result<()> {
     if distinctness.is_distinct() && args.len() != 1 {
         crate::bail_parse_error!("DISTINCT aggregate functions must have exactly one argument");
@@ -486,6 +499,12 @@ fn add_aggregate_if_not_exists(
         .iter()
         .all(|a| !exprs_are_equivalent(&a.original_expr, expr))
     {
+        // Most queries have one aggregate, and an Aggregate is large. The
+        // first push to a Vec makes room for 4 entries, so the first
+        // aggregate gets room for itself only, as in SQLite's AggInfo.
+        if aggs.capacity() == 0 {
+            aggs.reserve_exact(1);
+        }
         aggs.push(Aggregate::new(func, args, expr, distinctness, filter_expr));
     }
     Ok(())
@@ -521,7 +540,7 @@ fn build_ordered_set_aggregate(
     within_group: &[ast::SortedColumn],
     filter_over: &ast::FunctionTail,
 ) -> Result<OrderedSetAggregate> {
-    let Some(func) = ordered_set_agg_func(&normalize_ident(name.as_str())) else {
+    let Some(func) = ordered_set_agg_func(&crate::util::fold_ascii_case(name.as_str())) else {
         crate::bail_parse_error!(
             "WITHIN GROUP is not supported for function {}()",
             name.as_str()
@@ -574,13 +593,13 @@ fn build_ordered_set_aggregate(
 }
 
 #[turso_macros::trace_stack]
-pub fn parse_where(
+pub(super) fn parse_where(
     where_clause: Option<Box<Expr>>,
     table_references: &mut TableReferences,
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &crate::sync::Arc<crate::Connection>,
 ) -> Result<()> {
     if let Some(mut where_expr) = where_clause {
@@ -599,7 +618,7 @@ pub fn parse_where(
             Some(table_references),
             scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
         break_predicate_at_and_boundaries(*where_expr, out_where_clause);
@@ -615,13 +634,13 @@ pub fn parse_where(
 ///
 /// Like SQLite, a term of an outer join, or of any join in a FROM clause that
 /// has a RIGHT or FULL join, cannot name a table to the right of its join.
-pub(crate) fn bind_join_conditions(
+pub(super) fn bind_join_conditions(
     where_terms: &mut [WhereTerm],
     table_references: &mut TableReferences,
     aliases: &[ResultSetColumn],
     scope: &BindScope,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
@@ -681,7 +700,7 @@ pub(crate) fn bind_join_conditions(
             Some(table_references),
             &term_scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
         if join.is_outer() || has_right_or_full_join {
@@ -763,18 +782,8 @@ fn between_lhs_can_be_copied(
     };
     // The binder checks calls in SQLite's error order, including calls with the wrong arity.
     // A call that does not resolve here counts as one that can differ.
-    let is_stable = |expr: &Expr| {
-        matches!(
-            expr_contains_function_that_changes_within_statement(expr, resolver),
-            Ok(false)
-        )
-    };
-    if literal_bounds
-        && !matches!(
-            expr_contains_nondeterministic_scalar_function(lhs, resolver),
-            Ok(false)
-        )
-    {
+    let is_stable = |expr: &Expr| matches!(expr_is_volatile(expr, resolver), Ok(false));
+    if literal_bounds && !matches!(expr_is_nondeterministic(lhs, resolver), Ok(false)) {
         return Ok(false);
     }
     if !is_stable(lhs) {
@@ -791,6 +800,7 @@ fn between_lhs_can_be_copied(
     if !scopes.clone().any(|scope| !scope.aliases.is_empty()) {
         return Ok(true);
     }
+    let rules = resolver.schema().ident_rules();
     // A subquery that is written in the left side needs a query to hold it, and the bind
     // below has none. A name in the subquery can still be an alias of an enclosing
     // query, and the alias can hold a call that gives another value each time.
@@ -798,11 +808,10 @@ fn between_lhs_can_be_copied(
         let mut names_alias_with_call = false;
         walk_expr_with_subqueries(lhs, &mut |expr| {
             if let Expr::Id(id) = expr {
-                let name = normalize_ident(id.as_str());
                 names_alias_with_call |= scopes.clone().any(|scope| {
-                    find_result_column_by_alias(scope.aliases, &name).is_some_and(|column| {
-                        expr_contains_subquery(&column.expr) || !is_stable(&column.expr)
-                    })
+                    find_result_column_by_alias(rules, scope.aliases, id.as_str()).is_some_and(
+                        |column| expr_contains_subquery(&column.expr) || !is_stable(&column.expr),
+                    )
                 });
             }
             Ok(if names_alias_with_call {
@@ -816,10 +825,9 @@ fn between_lhs_can_be_copied(
     let mut has_alias = false;
     walk_expr(lhs, &mut |expr| {
         if let Expr::Id(id) = expr {
-            let name = normalize_ident(id.as_str());
-            has_alias |= scopes
-                .clone()
-                .any(|scope| find_result_column_by_alias(scope.aliases, &name).is_some());
+            has_alias |= scopes.clone().any(|scope| {
+                find_result_column_by_alias(rules, scope.aliases, id.as_str()).is_some()
+            });
         }
         Ok(if has_alias {
             WalkControl::SkipChildren
@@ -873,9 +881,9 @@ fn subqueries_read_only_plain_tables(
         /// Looks the name up as `parse_table` does: a CTE first, then a table.
         fn reads_plain_table(&self, name: &ast::QualifiedName) -> bool {
             let reads_cte = name.namespace.is_none()
-                && self
-                    .ctes
-                    .is_some_and(|ctes| ctes.defines(&normalize_ident(name.name.as_str())));
+                && self.ctes.is_some_and(|ctes| {
+                    ctes.defines(&self.resolver.schema().ident_rules().key(name.name.as_str()))
+                });
             if reads_cte {
                 return false;
             }
@@ -968,8 +976,7 @@ pub fn determine_where_to_eval_term(
     // SQLite we run it once per row of the outermost loop instead of once before the loops.
     // A call with the wrong number of arguments fails to resolve here. Callers drop a term whose
     // placement fails, so leave that error to the normal translation of the term instead.
-    let changes_per_call =
-        expr_contains_function_that_changes_within_statement(&term.expr, resolver).unwrap_or(false);
+    let changes_per_call = expr_is_volatile(&term.expr, resolver).unwrap_or(false);
     if changes_per_call && !join_order.is_empty() {
         eval_at = eval_at.max(EvalAt::Loop(0));
     }
@@ -1311,13 +1318,13 @@ fn loop_index_for_table_row(
 
 /// Binds the table-function arguments and adds them to `out_where_clause`.
 /// `scope` is the scope of a WHERE term of the query.
-pub(crate) fn append_vtab_predicates_to_where_clause(
+pub(super) fn append_vtab_predicates_to_where_clause(
     vtab_predicates: &mut Vec<Expr>,
     table_references: &mut TableReferences,
     scope: &BindScope,
     out_where_clause: &mut Vec<WhereTerm>,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_earlier_tables = resolver
@@ -1346,7 +1353,7 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
             Some(table_references),
             &argument_scope,
             resolver,
-            program,
+            binder,
             connection,
         )?;
 
@@ -1407,10 +1414,31 @@ pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
     predicate: Expr,
     out_predicates: &mut Vec<T>,
 ) {
+    // A part can be large, for example a WhereTerm is 160 bytes, and the
+    // first push to a Vec makes room for 4 parts, also for one part. Thus a
+    // split into an empty list first makes room for its parts only.
+    if out_predicates.capacity() == 0 {
+        out_predicates.reserve_exact(count_and_parts(&predicate));
+    }
+    push_and_parts(predicate, out_predicates);
+}
+
+/// The number of parts that [push_and_parts] makes of `predicate`.
+fn count_and_parts(predicate: &Expr) -> usize {
     match predicate {
         Expr::Binary(left, ast::Operator::And, right) => {
-            break_predicate_at_and_boundaries(*left, out_predicates);
-            break_predicate_at_and_boundaries(*right, out_predicates);
+            count_and_parts(left) + count_and_parts(right)
+        }
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => count_and_parts(&exprs[0]),
+        _ => 1,
+    }
+}
+
+fn push_and_parts<T: From<Expr>>(predicate: Expr, out_predicates: &mut Vec<T>) {
+    match predicate {
+        Expr::Binary(left, ast::Operator::And, right) => {
+            push_and_parts(*left, out_predicates);
+            push_and_parts(*right, out_predicates);
         }
         // Unwrap single-element parenthesized expressions recursively: ((expr)) -> expr.
         // This is semantically equivalent since single-element Parenthesized is purely
@@ -1418,7 +1446,7 @@ pub fn break_predicate_at_and_boundaries<T: From<Expr>>(
         // left as-is.
         Expr::Parenthesized(mut exprs) if exprs.len() == 1 => {
             let inner = exprs.pop().expect("one expression in the parentheses");
-            break_predicate_at_and_boundaries(*inner, out_predicates);
+            push_and_parts(*inner, out_predicates);
         }
         predicate => {
             out_predicates.push(predicate.into());
@@ -1452,11 +1480,11 @@ where
 
 #[allow(clippy::type_complexity)]
 #[turso_macros::trace_stack]
-pub fn parse_limit(
+pub(super) fn parse_limit(
     mut limit: Limit,
     scope: &BindScope,
     resolver: &Resolver,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
     // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
@@ -1466,8 +1494,11 @@ pub fn parse_limit(
         query: scope.query,
         ..scope.root()
     };
+    // FIXME(pg-catalog): PostgreSQL converts LIMIT and OFFSET to int8
+    // (transformLimitClause). A typed LIMIT keeps the type of its expression
+    // here. The counter holds a 64-bit integer, so the value is the same.
     for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
-        bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
+        bind_names_and_subqueries(expr, None, &scope, resolver, binder, connection)?;
     }
     Ok((Some(limit.expr), limit.offset))
 }

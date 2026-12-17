@@ -1,6 +1,7 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::schema::BTreeCharacteristics;
+use crate::translate::plan::{result_column_name_from_subquery, NonFromClauseSubquery};
 use crate::vdbe::builder::CursorType;
 
 /// Emit literal values - shared between regular and RETURNING expression evaluation
@@ -118,13 +119,16 @@ pub fn emit_function_call(
 }
 
 /// Process a RETURNING clause, converting ResultColumn expressions into ResultSetColumn structures
-/// with proper column binding and alias handling.
+/// with proper column binding and alias handling. `subqueries` holds the
+/// planned subqueries of the clause.
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
+    subqueries: &[NonFromClauseSubquery],
+    resolver: &Resolver,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
-    // plan_subqueries_from_returning bound the names, so they are not bound
+    // bind_returning bound the names, so they are not bound
     // here again.
     crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
         |rc| match rc {
@@ -155,7 +159,13 @@ pub fn process_returning_clause(
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }
-                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
+                    Some(ast::As::ReplacedColumnName(_)) => (None, None),
+                    // A dialect can name a column without a name after a
+                    // scalar subquery in it.
+                    None => (
+                        result_column_name_from_subquery(expr, subqueries, resolver),
+                        None,
+                    ),
                 };
 
                 result_columns.push(ResultSetColumn {
@@ -164,7 +174,8 @@ pub fn process_returning_clause(
                     implicit_column_name,
                     written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
+                    name_source: NameSource::of(expr, Some(&*table_references)),
                 });
             }
             ast::ResultColumn::Star => {
@@ -186,16 +197,17 @@ pub fn process_returning_clause(
 
                     result_columns.push(ResultSetColumn {
                         expr: column_expr,
-                        alias: column.name.clone(),
+                        alias: Some(column.name.clone()),
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
-                        values_condition_type: None,
+                        values_type: None,
+                        name_source: NameSource::Expression,
                     });
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                unreachable!("plan_subqueries_from_returning refuses TABLE.* in RETURNING")
+                unreachable!("bind_returning refuses TABLE.* in RETURNING")
             }
         }
     }
@@ -226,12 +238,17 @@ impl ReturningBufferCtx {
     ) -> Result<Self> {
         let columns = result_columns
             .iter()
-            .map(|column| {
-                let name = column.name(table_references).map(String::from);
+            .enumerate()
+            .map(|(index, column)| {
+                let name = column.name(table_references).map_or_else(
+                    || crate::translate::plan::default_column_name(index),
+                    String::from,
+                );
                 Column::new_default_text(name, String::new(), None)
             })
             .try_collect()?;
         let buffer_table = Arc::new(BTreeTable::new(
+            program.ident_rules(),
             0,
             table_name.to_string(),
             crate::alloc::vec![],
@@ -296,7 +313,7 @@ pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &Retur
 /// When `returning_buffer` is `Some`, the results are buffered into an ephemeral table
 /// instead of being yielded immediately. A subsequent call to `emit_returning_scan_back`
 /// will drain the buffer and yield the rows to the caller.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_returning_results<'a>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -333,15 +350,6 @@ pub(crate) fn emit_returning_results<'a>(
                 NoConstantOptReason::RegisterReuse,
             )?;
         }
-
-        // Decode array columns in RETURNING results (record blob -> JSON text).
-        crate::translate::result_row::emit_array_decode_for_results(
-            program,
-            result_columns,
-            table_references,
-            result_start_reg,
-            resolver,
-        )?;
 
         if let Some(buf) = returning_buffer {
             // Buffer into ephemeral table instead of yielding directly.

@@ -2,8 +2,9 @@
 
 use crate::alloc::*;
 use crate::ast::ResolveType;
+use crate::schema::ident::{same, IdentRules};
 use crate::schema::Index;
-use crate::util::normalize_ident;
+use crate::util::{normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX};
 use crate::{turso_assert, turso_debug_assert};
 
 /// The indexes of one namespace, by table, and the table of each index by
@@ -19,8 +20,8 @@ use crate::{turso_assert, turso_debug_assert};
 /// change must not change its name, because the name is a key.
 #[derive(Debug, Default)]
 pub struct NamespaceIndexes {
-    /// Table lookup name to the indexes of the table. The newest index is
-    /// first, except that REPLACE indexes are after all other indexes.
+    /// Table lookup name to the indexes of the table, in the order of their
+    /// `IndexGroup`. In each group, the newest index is first.
     by_table: HashMap<String, VecDeque<Arc<Index>>>,
     /// Normalized index name to the key of the index in `by_table`.
     table_by_index_name: HashMap<String, String>,
@@ -43,14 +44,13 @@ impl NamespaceIndexes {
     }
 
     /// The index named `name`, in any case of ASCII letters.
-    pub fn by_name(&self, name: &str) -> Option<&Arc<Index>> {
-        let name = normalize_ident(name);
+    pub fn by_name(&self, rules: &dyn IdentRules, name: &str) -> Option<&Arc<Index>> {
+        let name = normalize_ident(rules, name);
         let table_name = self.table_by_index_name.get(&name)?;
-        let index = self.by_table.get(table_name).and_then(|indexes| {
-            indexes
-                .iter()
-                .find(|index| index.name.eq_ignore_ascii_case(&name))
-        });
+        let index = self
+            .by_table
+            .get(table_name)
+            .and_then(|indexes| indexes.iter().find(|index| same(rules, &index.name, &name)));
         turso_assert!(
             index.is_some(),
             "the index name map names a table that does not have the index",
@@ -65,7 +65,7 @@ impl NamespaceIndexes {
     pub fn insert(&mut self, table_name: String, index: Arc<Index>) {
         let previous = self
             .table_by_index_name
-            .insert(normalize_ident(index.name.as_str()), table_name.clone());
+            .insert(index.name.key(), table_name.clone());
         turso_assert!(
             previous.is_none(),
             "two indexes of one namespace have the same name",
@@ -73,41 +73,31 @@ impl NamespaceIndexes {
         );
         // SQLite keeps the indexes of a table in a linked list, with the
         // newest index at the head. The order decides which index an ON
-        // CONFLICT DO UPDATE clause meets first. REPLACE indexes go after all
-        // other indexes, so that each resolution that does not change rows
-        // happens before each one that does, and a failure does not leave a
-        // half-done change.
+        // CONFLICT DO UPDATE clause meets first, and which index a unique
+        // violation names. The new index goes first in its group, before
+        // the indexes of the groups after it.
         let indexes = self.by_table.entry(table_name).or_default();
-        if index.on_conflict == Some(ResolveType::Replace) {
-            // REPLACE indexes sort newest-first among themselves.
-            let first_replace = indexes
-                .iter()
-                .position(|idx| idx.on_conflict == Some(ResolveType::Replace));
-            let pos = first_replace.unwrap_or(indexes.len());
-            indexes.insert(pos, index);
-        } else {
-            indexes.push_front(index);
-        }
+        let group = IndexGroup::of(&index);
+        let position = indexes
+            .iter()
+            .position(|other| IndexGroup::of(other) >= group)
+            .unwrap_or(indexes.len());
+        indexes.insert(position, index);
         turso_debug_assert!(
             indexes
                 .iter()
-                .position(|idx| idx.on_conflict == Some(ResolveType::Replace))
-                .is_none_or(|first_replace| {
-                    indexes
-                        .iter()
-                        .skip(first_replace)
-                        .all(|idx| idx.on_conflict == Some(ResolveType::Replace))
-                }),
-            "REPLACE indexes must form a contiguous suffix"
+                .map(|index| IndexGroup::of(index))
+                .is_sorted(),
+            "the indexes of a table are not in the order of their groups"
         );
     }
 
     /// Removes the index named `index_name` from the indexes of the table
     /// with lookup name `table_name`. The table has the index.
-    pub fn remove(&mut self, table_name: &str, index_name: &str) {
+    pub fn remove(&mut self, rules: &dyn IdentRules, table_name: &str, index_name: &str) {
         let removed = self
             .table_by_index_name
-            .remove(&normalize_ident(index_name));
+            .remove(&normalize_ident(rules, index_name));
         turso_assert!(
             removed.as_deref() == Some(table_name),
             "the index to remove is not an index of its table",
@@ -116,7 +106,7 @@ impl NamespaceIndexes {
         self.by_table
             .get_mut(table_name)
             .expect("Must have the index")
-            .retain(|other| !other.name.eq_ignore_ascii_case(index_name));
+            .retain(|other| !same(rules, &other.name, index_name));
     }
 
     /// Takes every index of the table with lookup name `table_name` out of
@@ -124,8 +114,7 @@ impl NamespaceIndexes {
     pub fn take_table(&mut self, table_name: &str) -> Option<VecDeque<Arc<Index>>> {
         let indexes = self.by_table.remove(table_name)?;
         for index in &indexes {
-            self.table_by_index_name
-                .remove(&normalize_ident(index.name.as_str()));
+            self.table_by_index_name.remove(&index.name.key());
         }
         self.debug_assert_maps_agree();
         Some(indexes)
@@ -154,8 +143,7 @@ impl NamespaceIndexes {
             for (table_name, indexes) in &self.by_table {
                 for index in indexes {
                     assert_eq!(
-                        self.table_by_index_name
-                            .get(&normalize_ident(index.name.as_str())),
+                        self.table_by_index_name.get(&index.name.key()),
                         Some(table_name),
                         "the index name map does not name the table of index {}",
                         index.name.as_str()
@@ -185,5 +173,42 @@ impl TryClone for NamespaceIndexes {
             by_table,
             table_by_index_name: self.table_by_index_name.try_clone()?,
         })
+    }
+}
+
+/// The groups of the indexes of a table. `NamespaceIndexes` keeps the groups
+/// in the order of this type.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum IndexGroup {
+    /// The indexes that CREATE INDEX made.
+    CreateIndex,
+    /// The indexes that PRIMARY KEY and UNIQUE constraints made, except
+    /// the REPLACE indexes. SQLite makes them when it reads the CREATE TABLE
+    /// row, before the CREATE INDEX rows, so they are after the CREATE INDEX
+    /// indexes. An index that ALTER TABLE ... ADD UNIQUE makes later is also
+    /// after the CREATE INDEX indexes, so that a load of the schema does not
+    /// change the order.
+    Automatic,
+    /// The indexes with ON CONFLICT REPLACE. They are after all other
+    /// indexes, so that each resolution that does not change rows happens
+    /// before each resolution that does. Then a failure does not leave a
+    /// half-done change.
+    Replace,
+}
+
+impl IndexGroup {
+    fn of(index: &Index) -> Self {
+        if index.on_conflict == Some(ResolveType::Replace) {
+            Self::Replace
+        } else if index
+            .name
+            .as_str()
+            .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX)
+        {
+            // CREATE INDEX refuses a name with this prefix.
+            Self::Automatic
+        } else {
+            Self::CreateIndex
+        }
     }
 }

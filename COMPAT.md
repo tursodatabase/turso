@@ -907,7 +907,7 @@ Modifiers:
 | DropTrigger    | ✅ Yes     |         |
 | EndCoroutine   | ✅ Yes    |         |
 | Eq             | ✅ Yes    |         |
-| Expire         | ❌ No     |         |
+| Expire         | ✅ Yes    |         |
 | Explain        | ❌ No     |         |
 | FkCheck        | ✅ Yes    |         |
 | FkCounter      | ✅ Yes    |         |

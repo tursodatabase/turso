@@ -9,12 +9,14 @@ mod identifier_list;
 mod names;
 mod policy_condition;
 pub mod prepared;
+pub mod role_keyword;
 pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;
 
 pub mod sqlstate;
+pub mod table_functions;
 pub mod translator;
 mod type_name;
 
@@ -166,46 +168,45 @@ pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
 }
 
-/// Parses a stored table definition without truncating engine relation names.
+/// Parses a CREATE TABLE or ALTER TABLE statement, but does not truncate the
+/// engine names of its relations. The statement is the stored text of a table,
+/// or a statement with foreign keys that name their tables by engine name.
 pub fn parse_stored_table(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
     for raw in &mut parsed.protobuf.stmts {
-        if let Some(node) = raw.stmt.as_mut() {
-            restore_stored_relation_names(sql, node)?;
+        let Some(node) = raw.stmt.as_mut() else {
+            continue;
+        };
+        if let Some(NodeEnum::CreateStmt(create)) = &mut node.node {
+            if let Some(relation) = create.relation.as_mut() {
+                restore_engine_name(sql, relation)?;
+            }
         }
+        // A session writes an engine name at each table that
+        // `foreign_key_tables` finds. The same walk finds the names here.
+        visit_foreign_key_tables(node, &mut |table| restore_engine_name(sql, table))?;
     }
     Ok(parsed)
 }
 
-fn restore_stored_relation_names(
+/// Puts back the engine name of `relation` from `sql` if pg_query truncated
+/// it.
+fn restore_engine_name(
     sql: &str,
-    node: &mut pg_query::protobuf::Node,
+    relation: &mut pg_query::protobuf::RangeVar,
 ) -> Result<(), ParseError> {
-    let (relation, children) = match &mut node.node {
-        Some(NodeEnum::CreateStmt(create)) => {
-            (create.relation.as_mut(), &mut create.table_elts[..])
-        }
-        Some(NodeEnum::ColumnDef(column)) => (None, &mut column.constraints[..]),
-        Some(NodeEnum::Constraint(constraint)) => (constraint.pktable.as_mut(), &mut [][..]),
-        _ => return Ok(()),
-    };
-    if let Some(relation) = relation {
-        // Namespace prefixes are added after PostgreSQL has checked the user
-        // name. Applying its identifier limit again can sever table/index and
-        // foreign-key references when loading a schema.
-        if relation.schemaname.is_empty()
-            && names::is_mangled_name(&relation.relname)
-            && relation.location >= 0
-        {
-            let start = relation.location as usize;
-            let end = qualified_name_end(sql, start)?;
-            relation.relname = turso_ast::Name::from_string(&sql[start..end])
-                .as_str()
-                .to_string();
-        }
-    }
-    for child in children {
-        restore_stored_relation_names(sql, child)?;
+    // Namespace prefixes are added after PostgreSQL has checked the user
+    // name. Applying its identifier limit again can sever table/index and
+    // foreign-key references when loading a schema.
+    if relation.schemaname.is_empty()
+        && names::is_mangled_name(&relation.relname)
+        && relation.location >= 0
+    {
+        let start = relation.location as usize;
+        let end = qualified_name_end(sql, start)?;
+        relation.relname = turso_ast::Name::from_string(&sql[start..end])
+            .as_str()
+            .to_string();
     }
     Ok(())
 }
@@ -313,6 +314,17 @@ pub fn quote_identifier(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+/// The name of a sequence, as its `parts` (`[name]` or `[schema, name]`),
+/// written so that `regclass` reads it back: each part is quoted where it
+/// needs quotes. A dot inside a part stays inside it.
+pub fn sequence_name_text(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| quote_identifier(part))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// `sql` with `schema` in front of the name that starts at byte
 /// offset `location`.
 pub fn qualify_name_at(sql: &str, location: usize, schema: &str) -> String {
@@ -329,8 +341,17 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
     sql
 }
 
+/// Returns `sql` with `CONSTRAINT name` before a constraint that the CREATE
+/// TABLE or ALTER TABLE ADD CONSTRAINT statement `sql` adds without a name. The
+/// constraint starts at the byte offset `location`.
+pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
+    let mut sql = sql.to_string();
+    sql.insert_str(location, &format!("CONSTRAINT {} ", quote_identifier(name)));
+    sql
+}
+
 /// `sql`, a CREATE TABLE statement, with its serial or identity column
-/// `column` written out with its sequence `sequence`, the name the stored
+/// `column` written out with its sequence `sequence`, the parts of the name the stored
 /// text gives it. A serial column becomes what `serial` stands for: the
 /// integer type, NOT NULL and a DEFAULT of `nextval` of `sequence`. An
 /// identity column keeps its kind and gets a `SEQUENCE NAME` option. A table
@@ -339,7 +360,7 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
 pub fn write_out_serial_column(
     sql: &str,
     column: &str,
-    sequence: &str,
+    sequence: &[&str],
 ) -> Result<String, ParseError> {
     use pg_query::protobuf::node::Node;
     use pg_query::NodeRef;
@@ -376,12 +397,7 @@ pub fn write_out_serial_column(
         };
         let start = identity.location as usize;
         let end = identity_constraint_end(sql, start)?;
-        let name = match sequence.split_once('.') {
-            Some((schema, name)) => {
-                format!("{}.{}", quote_identifier(schema), quote_identifier(name))
-            }
-            None => quote_identifier(sequence),
-        };
+        let name = sequence_name_text(sequence);
         return Ok(format!(
             "{}GENERATED {kind} AS IDENTITY (SEQUENCE NAME {name}){}",
             &sql[..start],
@@ -408,7 +424,7 @@ pub fn write_out_serial_column(
     };
     let location = type_name.location as usize;
     let end = qualified_name_end(sql, location)?;
-    let sequence = sequence.replace('\'', "''");
+    let sequence = sequence_name_text(sequence).replace('\'', "''");
     Ok(format!(
         "{}{integer_type} NOT NULL DEFAULT nextval('{sequence}'){}",
         &sql[..location],
@@ -449,12 +465,81 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
     ))
 }
 
+/// What a statement creates or alters. PostgreSQL checks that the current
+/// role may do that before it resolves the other names of the statement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StatementTarget {
+    /// The schema, if the statement names one, that CREATE TABLE or CREATE
+    /// DOMAIN creates in.
+    CreatedIn(Option<String>),
+    /// The schema, if the statement names one, that CREATE FUNCTION creates
+    /// in.
+    FunctionCreatedIn(Option<String>),
+    /// The schema, if the statement names one, and the name of the table of
+    /// ALTER TABLE, CREATE INDEX or CREATE POLICY.
+    Table(Option<String>, String),
+}
+
+/// What the statement creates or alters, when PostgreSQL checks the current
+/// role for it before it resolves the types, tables and functions that the
+/// statement names. None for other statements. None for CREATE TABLE IF NOT
+/// EXISTS, which core checks for
+/// [`translator::create_table_if_not_exists_name`], and for CREATE TEMPORARY
+/// TABLE, which the translation refuses.
+pub fn statement_target(parse_result: &ParseResult) -> Option<StatementTarget> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::{ObjectType, RangeVar};
+    use pg_query::NodeRef;
+
+    let schema_of = |relation: &RangeVar| {
+        (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone())
+    };
+    let table = |relation: &Option<RangeVar>| {
+        let relation = relation.as_ref()?;
+        Some(StatementTarget::Table(
+            schema_of(relation),
+            relation.relname.clone(),
+        ))
+    };
+    // The schema of a name that is written as `schema.name`.
+    let schema_of_name = |name: &[pg_query::protobuf::Node]| match name {
+        [schema, _] => match &schema.node {
+            Some(Node::String(schema)) => Some(schema.sval.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let nodes = parse_result.protobuf.nodes();
+    match &nodes.first()?.0 {
+        NodeRef::CreateStmt(create) => {
+            let relation = create.relation.as_ref()?;
+            if create.if_not_exists || relation.relpersistence == "t" {
+                return None;
+            }
+            Some(StatementTarget::CreatedIn(schema_of(relation)))
+        }
+        NodeRef::CreateDomainStmt(domain) => Some(StatementTarget::CreatedIn(schema_of_name(
+            &domain.domainname,
+        ))),
+        NodeRef::CreateFunctionStmt(function) => Some(StatementTarget::FunctionCreatedIn(
+            schema_of_name(&function.funcname),
+        )),
+        // The translation refuses ALTER TABLE IF EXISTS.
+        NodeRef::AlterTableStmt(alter)
+            if alter.objtype == ObjectType::ObjectTable as i32 && !alter.missing_ok =>
+        {
+            table(&alter.relation)
+        }
+        NodeRef::IndexStmt(index) => table(&index.relation),
+        NodeRef::CreatePolicyStmt(policy) => table(&policy.table),
+        _ => None,
+    }
+}
+
 /// The schema, if the statement names one, and name of the table being
-/// altered, when the statement is `ALTER TABLE t ADD COLUMN`. Returns None
-/// for all other statements.
-pub fn alter_table_add_column_table(
-    parse_result: &ParseResult,
-) -> Option<(Option<String>, String)> {
+/// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
+/// t ADD CONSTRAINT`. Returns None for all other statements.
+pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::AlterTableType;
     use pg_query::NodeRef;
@@ -468,7 +553,10 @@ pub fn alter_table_add_column_table(
     let Some(Node::AlterTableCmd(cmd)) = &cmd.node else {
         return None;
     };
-    if AlterTableType::try_from(cmd.subtype).ok()? != AlterTableType::AtAddColumn {
+    if !matches!(
+        AlterTableType::try_from(cmd.subtype).ok()?,
+        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint
+    ) {
         return None;
     }
     Some((
@@ -496,6 +584,41 @@ pub fn positional_insert_table(parse_result: &ParseResult) -> Option<(Option<Str
     ))
 }
 
+/// The relations that the FROM list of an UPDATE, or the USING list of a
+/// DELETE, joins with the target: the schema each name has, if any, and the
+/// name itself, in the order they are written. It leaves out a relation that
+/// only a subquery or a CTE names.
+pub fn write_from_relations(parse_result: &ParseResult) -> Vec<(Option<String>, String)> {
+    use pg_query::NodeRef;
+
+    fn add(node: &pg_query::protobuf::Node, relations: &mut Vec<(Option<String>, String)>) {
+        match node.node.as_ref() {
+            Some(NodeEnum::RangeVar(relation)) => relations.push((
+                (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
+                relation.relname.clone(),
+            )),
+            Some(NodeEnum::JoinExpr(join)) => {
+                for side in [&join.larg, &join.rarg].into_iter().flatten() {
+                    add(side, relations);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut relations = Vec::new();
+    let nodes = parse_result.protobuf.nodes();
+    let list = match nodes.first() {
+        Some((NodeRef::UpdateStmt(update), ..)) => &update.from_clause,
+        Some((NodeRef::DeleteStmt(delete), ..)) => &delete.using_clause,
+        _ => return relations,
+    };
+    for node in list {
+        add(node, &mut relations);
+    }
+    relations
+}
+
 /// A table that a foreign key of a CREATE TABLE or ALTER TABLE statement
 /// refers to: the byte offset of its name in the statement, the schema the
 /// name has, if any, and the name itself, as PostgreSQL reads them.
@@ -507,41 +630,55 @@ pub struct ForeignKeyTable {
 }
 
 /// The tables that the foreign keys of a CREATE TABLE or ALTER TABLE
-/// statement refer to, in the order they are written.
-pub fn foreign_key_tables(parse_result: &ParseResult) -> Vec<ForeignKeyTable> {
+/// statement refer to, in the order they are written. This function does not
+/// change `parse_result`. It takes it as mutable only because it shares its
+/// walk with `parse_stored_table`, which changes names.
+pub fn foreign_key_tables(parse_result: &mut ParseResult) -> Vec<ForeignKeyTable> {
     let mut tables = Vec::new();
-    for stmt in &parse_result.protobuf.stmts {
-        if let Some(node) = &stmt.stmt {
-            collect_foreign_key_tables(node, &mut tables);
+    for stmt in &mut parse_result.protobuf.stmts {
+        if let Some(node) = stmt.stmt.as_mut() {
+            let Ok(()) = visit_foreign_key_tables(node, &mut |table| {
+                tables.push(ForeignKeyTable {
+                    location: table.location as usize,
+                    schema: (!table.schemaname.is_empty()).then(|| table.schemaname.clone()),
+                    name: table.relname.clone(),
+                });
+                Ok::<(), std::convert::Infallible>(())
+            });
         }
     }
     tables.sort_by_key(|table| table.location);
     tables
 }
 
-fn collect_foreign_key_tables(node: &pg_query::protobuf::Node, tables: &mut Vec<ForeignKeyTable>) {
-    let children: &[pg_query::protobuf::Node] = match &node.node {
-        Some(NodeEnum::CreateStmt(create)) => &create.table_elts,
-        Some(NodeEnum::AlterTableStmt(alter)) => &alter.cmds,
-        Some(NodeEnum::AlterTableCmd(cmd)) => {
-            cmd.def.as_deref().map(std::slice::from_ref).unwrap_or(&[])
-        }
-        Some(NodeEnum::ColumnDef(column)) => &column.constraints,
+/// Calls `visit` for the table of each foreign key in `node`. This function is
+/// the only list of the nodes that can hold a foreign key. `foreign_key_tables`
+/// and `parse_stored_table` must find the same tables, else a long parent name
+/// stays truncated and a foreign key can refer to the wrong table.
+fn visit_foreign_key_tables<E>(
+    node: &mut pg_query::protobuf::Node,
+    visit: &mut impl FnMut(&mut pg_query::protobuf::RangeVar) -> Result<(), E>,
+) -> Result<(), E> {
+    let children: &mut [pg_query::protobuf::Node] = match &mut node.node {
+        Some(NodeEnum::CreateStmt(create)) => &mut create.table_elts,
+        Some(NodeEnum::AlterTableStmt(alter)) => &mut alter.cmds,
+        Some(NodeEnum::AlterTableCmd(cmd)) => cmd
+            .def
+            .as_deref_mut()
+            .map_or(&mut [][..], std::slice::from_mut),
+        Some(NodeEnum::ColumnDef(column)) => &mut column.constraints,
         Some(NodeEnum::Constraint(constraint)) => {
-            if let Some(pktable) = &constraint.pktable {
-                tables.push(ForeignKeyTable {
-                    location: pktable.location as usize,
-                    schema: (!pktable.schemaname.is_empty()).then(|| pktable.schemaname.clone()),
-                    name: pktable.relname.clone(),
-                });
+            if let Some(table) = constraint.pktable.as_mut() {
+                visit(table)?;
             }
-            &[]
+            &mut []
         }
-        _ => &[],
+        _ => &mut [],
     };
     for child in children {
-        collect_foreign_key_tables(child, tables);
+        visit_foreign_key_tables(child, visit)?;
     }
+    Ok(())
 }
 
 /// The reg type that a string constant is cast to.
@@ -583,15 +720,57 @@ pub fn reg_constants_to_resolve(parse_result: &ParseResult) -> Vec<RegConstant> 
             collect_stored_expressions(node, &mut stored);
         }
     }
-    let mut constants: Vec<RegConstant> = stored
-        .expressions
-        .iter()
-        .flat_map(|expression| expression.nodes())
-        .filter_map(|(node, ..)| reg_constant(node))
+    let nodes = || {
+        stored
+            .expressions
+            .iter()
+            .flat_map(|expression| expression.nodes())
+            .map(|(node, ..)| node)
+    };
+    let sequence_names: Vec<usize> = nodes().filter_map(sequence_name_location).collect();
+    let mut constants: Vec<RegConstant> = nodes()
+        .filter_map(reg_constant)
+        .filter(|constant| !sequence_names.contains(&constant.location))
         .chain(stored.defaults)
         .collect();
     constants.sort_by_key(|constant| constant.location);
     constants
+}
+
+/// Whether the engine runs the function `name` with `argument_count`
+/// arguments as one of its sequence functions, which take the name of the
+/// sequence as text where `pg_proc` has a regclass parameter.
+pub(crate) fn takes_sequence_name(name: &str, argument_count: usize) -> bool {
+    const SEQUENCE_SOURCES: [&str; 4] = ["nextval_oid", "currval_oid", "setval_oid", "setval3_oid"];
+    turso_pg_catalog::PG_PROC.iter().any(|row| {
+        row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE
+            && usize::try_from(row.pronargs) == Ok(argument_count)
+            && row.proname.eq_ignore_ascii_case(name)
+            && SEQUENCE_SOURCES.contains(&row.prosrc)
+    })
+}
+
+/// The location of the string constant that a call of a sequence function
+/// casts to regclass, which the call reads as the name of the sequence.
+fn sequence_name_location(node: pg_query::NodeRef) -> Option<usize> {
+    let pg_query::NodeRef::FuncCall(call) = node else {
+        return None;
+    };
+    let name = call.funcname.last()?;
+    let Some(NodeEnum::String(name)) = &name.node else {
+        return None;
+    };
+    if !takes_sequence_name(&name.sval, call.args.len()) {
+        return None;
+    }
+    let Some(NodeEnum::TypeCast(cast)) = call.args.first()?.node.as_ref() else {
+        return None;
+    };
+    let constant = string_constant(
+        cast.arg.as_ref()?.node.as_ref()?,
+        reg_kind(cast.type_name.as_ref()?)?,
+    )?;
+    Some(constant.location)
 }
 
 /// What a statement stores: the expressions it keeps, and the string
@@ -612,10 +791,18 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         }
     };
     match node {
-        NodeEnum::ViewStmt(_)
-        | NodeEnum::IndexStmt(_)
-        | NodeEnum::CreatePolicyStmt(_)
-        | NodeEnum::AlterPolicyStmt(_) => stored.expressions.push(node),
+        NodeEnum::ViewStmt(_) | NodeEnum::IndexStmt(_) => stored.expressions.push(node),
+        // The walk of pg_query does not go into the conditions of a policy.
+        NodeEnum::CreatePolicyStmt(policy) => {
+            stored
+                .expressions
+                .extend(policy_conditions(&policy.qual, &policy.with_check));
+        }
+        NodeEnum::AlterPolicyStmt(policy) => {
+            stored
+                .expressions
+                .extend(policy_conditions(&policy.qual, &policy.with_check));
+        }
         NodeEnum::CreateTableAsStmt(create) => {
             if create.objtype == pg_query::protobuf::ObjectType::ObjectMatview as i32 {
                 stored.expressions.push(node);
@@ -643,6 +830,16 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         }
         _ => {}
     }
+}
+
+/// The USING and WITH CHECK conditions of a policy, where it has them.
+fn policy_conditions<'a>(
+    qual: &'a Option<Box<pg_query::protobuf::Node>>,
+    with_check: &'a Option<Box<pg_query::protobuf::Node>>,
+) -> impl Iterator<Item = &'a NodeEnum> {
+    [qual, with_check]
+        .into_iter()
+        .filter_map(|condition| condition.as_deref()?.node.as_ref())
 }
 
 /// The string constants that `constraints` give as the default of a column or
@@ -934,6 +1131,57 @@ mod tests {
     }
 
     #[test]
+    fn statement_target_is_what_the_statement_creates_or_alters() {
+        let target = |sql: &str| statement_target(&parse(sql).unwrap());
+        let table = |schema: Option<&str>, name: &str| {
+            Some(StatementTarget::Table(
+                schema.map(str::to_string),
+                name.to_string(),
+            ))
+        };
+        let app = || Some("app".to_string());
+        assert_eq!(
+            target("CREATE TABLE t (x int)"),
+            Some(StatementTarget::CreatedIn(None))
+        );
+        assert_eq!(
+            target("CREATE TABLE app.t (x int)"),
+            Some(StatementTarget::CreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE DOMAIN app.d AS int"),
+            Some(StatementTarget::CreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            Some(StatementTarget::FunctionCreatedIn(app()))
+        );
+        assert_eq!(
+            target("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            Some(StatementTarget::FunctionCreatedIn(None))
+        );
+        assert_eq!(
+            target("ALTER TABLE app.t ADD COLUMN y int"),
+            table(Some("app"), "t")
+        );
+        assert_eq!(target("CREATE INDEX i ON t (x)"), table(None, "t"));
+        assert_eq!(
+            target("CREATE POLICY p ON app.t USING (true)"),
+            table(Some("app"), "t")
+        );
+        // Core checks CREATE TABLE IF NOT EXISTS, and the translation refuses
+        // the other two.
+        assert_eq!(target("CREATE TABLE IF NOT EXISTS t (x int)"), None);
+        assert_eq!(target("CREATE TEMPORARY TABLE t (x int)"), None);
+        assert_eq!(target("ALTER TABLE IF EXISTS t ADD COLUMN y int"), None);
+        // PostgreSQL resolves the names of these before it checks the role.
+        assert_eq!(target("CREATE TABLE t AS SELECT 1 AS x"), None);
+        assert_eq!(target("CREATE SEQUENCE s"), None);
+        assert_eq!(target("ALTER SEQUENCE s OWNED BY t.x"), None);
+        assert_eq!(target("SELECT 1"), None);
+    }
+
+    #[test]
     fn reg_constants_to_resolve_are_found_in_the_statements_that_store_them() {
         let constants = |sql: &str| {
             reg_constants_to_resolve(&parse(sql).unwrap())
@@ -953,6 +1201,19 @@ mod tests {
         assert_eq!(
             constants(check),
             [(check.find("'t'").unwrap(), "t".to_string())]
+        );
+        let policy = "CREATE POLICY p ON r USING ('t'::regclass IS NOT NULL) WITH CHECK ('u'::regtype IS NOT NULL)";
+        assert_eq!(
+            constants(policy),
+            [
+                (policy.find("'t'").unwrap(), "t".to_string()),
+                (policy.find("'u'").unwrap(), "u".to_string()),
+            ]
+        );
+        let alter = "ALTER POLICY p ON r USING ('t'::regclass IS NOT NULL)";
+        assert_eq!(
+            constants(alter),
+            [(alter.find("'t'").unwrap(), "t".to_string())]
         );
         let domain = "CREATE DOMAIN d AS regclass DEFAULT 't' CHECK (value <> 'u'::regclass)";
         assert_eq!(
@@ -974,6 +1235,14 @@ mod tests {
                 .map(|constant| constant.kind)
                 .collect::<Vec<_>>(),
             [RegKind::Type, RegKind::Class]
+        );
+        let sequence = "CREATE TABLE r (c bigint DEFAULT nextval('s'::regclass), d regclass DEFAULT 't', e bigint DEFAULT setval('s'::regclass, 1) + abs('u'::regclass::oid))";
+        assert_eq!(
+            constants(sequence),
+            [
+                (sequence.find("'t'").unwrap(), "t".to_string()),
+                (sequence.find("'u'").unwrap(), "u".to_string()),
+            ]
         );
         assert!(constants("SELECT 't'::regclass").is_empty());
         assert!(constants("CREATE TABLE s AS SELECT 't'::regclass").is_empty());
@@ -1013,8 +1282,8 @@ mod tests {
     #[test]
     fn foreign_key_tables_are_found_with_their_schema_and_location() {
         let sql = "CREATE TABLE t (a int REFERENCES app.p (id), b int, FOREIGN KEY (b) REFERENCES \"Q\"(id), c int REFERENCES other . r)";
-        let parse_result = parse(sql).unwrap();
-        let tables = foreign_key_tables(&parse_result);
+        let mut parse_result = parse(sql).unwrap();
+        let tables = foreign_key_tables(&mut parse_result);
         assert_eq!(
             tables,
             [
@@ -1045,13 +1314,30 @@ mod tests {
         );
         assert!(
             foreign_key_tables(
-                &parse("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES app.p (id)")
+                &mut parse("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES app.p (id)")
                     .unwrap()
             )
             .len()
                 == 1
         );
-        assert!(foreign_key_tables(&parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+        assert!(foreign_key_tables(&mut parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn parse_stored_table_keeps_long_foreign_key_tables_of_alter_table() {
+        // The engine name of a table has its namespace in front of the name. So
+        // the engine name can have more than the 63 bytes that PostgreSQL
+        // allows in a name.
+        let name = format!("__turso_ns1_{}", "p".repeat(60));
+        for sql in [
+            format!("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES {name} (id)"),
+            format!("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES \"{name}\""),
+            format!("ALTER TABLE t ADD COLUMN a int REFERENCES {name}"),
+        ] {
+            let tables = foreign_key_tables(&mut parse_stored_table(&sql).unwrap());
+            let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
+            assert_eq!(names, [name.as_str()], "{sql}");
+        }
     }
 
     #[test]

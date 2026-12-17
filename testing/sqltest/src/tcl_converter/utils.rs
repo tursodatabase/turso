@@ -17,7 +17,7 @@ pub fn braced<'a>() -> text_parser!('a, String) {
 }
 
 /// Word argument (unbraced, no whitespace)
-pub fn word<'a>() -> impl Parser<'a, &'a str, String, extra::Err<Rich<'a, char>>> {
+fn word<'a>() -> impl Parser<'a, &'a str, String, extra::Err<Rich<'a, char>>> {
     none_of(" \t\n{}")
         .repeated()
         .at_least(1)
@@ -133,7 +133,7 @@ pub fn check_has_ddl(sql: &str) -> bool {
 }
 
 /// Skip over balanced braces without collecting content (for skipping blocks)
-pub fn skip_balanced_braces<'a>() -> text_parser!('a, ()) {
+fn skip_balanced_braces<'a>() -> text_parser!('a, ()) {
     recursive(|skip| {
         choice((skip, none_of("{}").ignored()))
             .repeated()

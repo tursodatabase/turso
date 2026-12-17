@@ -18,7 +18,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 const EXCLUSIVE_OPERATION: usize = usize::MAX;
 
-pub(crate) struct ConnectionOperationGate {
+struct ConnectionOperationGate {
     state: AtomicUsize,
 }
 
@@ -65,7 +65,7 @@ pub struct Connection {
     /// By default, the value is [DropBehavior::Ignore] which effectively does nothing.
     pub(crate) dangling_tx: AtomicDropBehavior,
     pub(crate) extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
-    pub(crate) operation_gate: Arc<ConnectionOperationGate>,
+    operation_gate: Arc<ConnectionOperationGate>,
 }
 
 assert_send_sync!(Connection);

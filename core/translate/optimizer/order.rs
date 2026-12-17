@@ -238,7 +238,6 @@ pub fn compute_order_target(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_groups_equal_keys(
     plan: &JoinN,
     access_methods_arena: &[AccessMethod],
@@ -872,7 +871,7 @@ impl OrderConsumption {
 /// fixed-column and hidden-rowid-suffix rules. Index columns that an equality
 /// in the seek key fixes are skipped. `constraints` are all the WHERE terms of
 /// the table, see [column_fixed_by_equality].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn btree_access_order_consumed(
     table_ref: &JoinedTable,
     iter_dir: IterationDirection,
@@ -1037,7 +1036,7 @@ fn temporary_index_order_consumed(
 }
 
 /// Return how many order terms these index columns supply.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn index_columns_order_consumed<'a>(
     table_ref: &JoinedTable,
     iter_dir: IterationDirection,
@@ -1083,9 +1082,26 @@ fn index_columns_order_consumed<'a>(
         if target_col.table_id != table_ref.internal_id {
             break;
         }
-        let eq_prefix_usable = constraint_refs
-            .iter()
-            .any(|constraint| constraint.index_col_pos == idx_pos && constraint.eq.is_some());
+        // An IN column does not hold one value. The search reads the IN
+        // values in ascending order, so when the scan goes forwards on an ASC
+        // index column, the column gives an order like a column without a
+        // constraint.
+        // FIXME: SQLite also reads the IN values from the last to the first,
+        // for a backward scan or a DESC index column. The loop code cannot do
+        // that yet, so then the column gives no order.
+        if constraint_refs.iter().any(|constraint| {
+            constraint.index_col_pos == idx_pos
+                && constraint.is_in_key()
+                && (iter_dir == IterationDirection::Backwards
+                    || constraint.sort_order == SortOrder::Desc)
+        }) {
+            break;
+        }
+        let eq_prefix_usable = constraint_refs.iter().any(|constraint| {
+            constraint.index_col_pos == idx_pos
+                && constraint.eq.is_some()
+                && !constraint.is_in_key()
+        });
         if eq_prefix_usable {
             if constraint_refs.iter().any(|constraint| {
                 constraint.index_col_pos == idx_pos
@@ -1264,7 +1280,7 @@ fn column_fixed_by_equality(
                 Some(ast::Operator::Equals | ast::Operator::Is)
             )
             && constraint.lhs_mask.is_empty()
-            && !constraint.constraining_expr_changes_within_statement
+            && !constraint.constraining_expr_is_volatile
             && constraint.collation.as_ref() == Some(collation)
             && constraint.satisfies_index_affinity(column_affinity)
     })

@@ -10,30 +10,31 @@ use crate::column::Field;
 pub(crate) struct TableSql {
     /// The `CREATE TABLE` statement.
     pub(crate) create_sql: String,
-    /// One `CREATE INDEX` statement for each index of the catalog, except
-    /// the unique index on the rowid column, in the order of the file.
+    /// One `CREATE INDEX` statement for each index of the catalog, in the
+    /// order of the file. The unique index on `oid` has no statement: it
+    /// is the PRIMARY KEY of the table.
     pub(crate) index_sql: Vec<String>,
 }
 
 impl TableSql {
-    /// The SQL of `catalog`, whose columns are `fields`. `rowid_column` is
-    /// the column that is the `INTEGER PRIMARY KEY`, if there is one.
+    /// The SQL of `catalog`, whose columns are `fields`. `oid_is_key` says
+    /// that a unique index is on `oid` alone: `oid` is then the PRIMARY KEY
+    /// of the table. Its type can be the rowid of a table, so the oid of a
+    /// row is its rowid.
     pub(crate) fn of_catalog(
         catalog: &Catalog,
         fields: &[Field],
-        rowid_column: Option<&str>,
+        oid_is_key: bool,
     ) -> Result<Self, String> {
         let mut columns = Vec::with_capacity(fields.len());
         for field in fields {
             let column_type = column_type(field.bki_type).ok_or_else(|| {
                 format!(
-                    "column {} has type {}, which has no SQLite column type",
+                    "column {} has type {}, which has no column type",
                     field.name, field.bki_type
                 )
             })?;
-            columns.push(if Some(field.name) == rowid_column {
-                // A NULL in an INTEGER PRIMARY KEY gives a new rowid, so
-                // NOT NULL does not apply.
+            columns.push(if oid_is_key && field.name == "oid" {
                 format!("{} {column_type} PRIMARY KEY", field.name)
             } else if field.nullable {
                 format!("{} {column_type}", field.name)
@@ -41,12 +42,18 @@ impl TableSql {
                 format!("{} {column_type} NOT NULL", field.name)
             });
         }
-        let create_sql = format!("CREATE TABLE {}({})", catalog.name, columns.join(", "));
+        // The table is STRICT, so that each column has the type that it
+        // names and holds the values that the type stores.
+        let create_sql = format!(
+            "CREATE TABLE {}({}) STRICT",
+            catalog.name,
+            columns.join(", ")
+        );
 
         let mut index_sql = Vec::with_capacity(catalog.indexes.len());
         for index in &catalog.indexes {
-            if index.unique && rowid_column.is_some_and(|rowid| index.columns == [rowid]) {
-                // The rowid is unique, and the table is in rowid order.
+            // The PRIMARY KEY is the index on `oid`.
+            if oid_is_key && index.unique && index.columns == ["oid"] {
                 continue;
             }
             for column in &index.columns {
@@ -72,21 +79,46 @@ impl TableSql {
     }
 }
 
-/// The SQLite column type of a bki type. These are the types that the
-/// PostgreSQL frontend gives its catalog tables. An array is TEXT, because
-/// SQLite has no array type and core decodes arrays only in STRICT tables,
-/// which a built-in catalog cannot be.
-pub(crate) fn column_type(bki_type: &str) -> Option<&'static str> {
+/// The column type of a bki type: a type of PostgreSQL that the frontend
+/// registers. A bki type that the frontend does not register has the
+/// registered type that stores its values as the built-in rows write them.
+///
+/// An array has the column type of its element and `[]`.
+fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
-        "oid" | "regproc" | "xid" | "int2" | "int4" | "int8" => "INTEGER",
-        "bool" => "BOOLEAN",
-        "float4" => "REAL",
-        "char" | "name" | "text" | "pg_node_tree" => "TEXT",
-        "oidvector" | "int2vector" | "_oid" | "_int2" | "_float4" | "_char" | "_text"
-        | "_aclitem" => "TEXT",
-        "timestamptz" | "pg_lsn" | "anyarray" | "_pg_statistic" | "pg_ndistinct"
-        | "pg_dependencies" | "pg_mcv_list" => "TEXT",
-        "bytea" => "BLOB",
+        "oid" => "oid",
+        // FIXME(registered-types): The frontend does not register
+        // `regproc`, the oid of a function, which `int4` stores up to
+        // 2^31 - 1. It gets its name here when the frontend has it.
+        "regproc" => "int4",
+        "bool" => "bool",
+        // Without the quotes, `char` is the type `character(1)`.
+        "char" => "\"char\"",
+        "name" => "name",
+        "text" => "text",
+        "int2" => "int2",
+        "int4" => "int4",
+        "int8" => "int8",
+        "float4" => "float4",
+        "int2vector" => "int2vector",
+        "oidvector" => "oidvector",
+        "timestamptz" => "timestamptz",
+        "bytea" => "bytea",
+        // FIXME(registered-types): The frontend does not register `xid`,
+        // the number of a transaction, which `int4` stores up to 2^31 - 1.
+        // It gets its name here when the frontend has it.
+        "xid" => "int4",
+        "_oid" => "oid[]",
+        "_int2" => "int2[]",
+        "_float4" => "float4[]",
+        "_char" => "\"char\"[]",
+        "_text" => "text[]",
+        // FIXME(registered-types): The frontend does not register these
+        // types, and no array of them. A column of `text` holds the text
+        // that PostgreSQL prints for a value. Each one gets its name here
+        // when the frontend has it.
+        "pg_node_tree" | "_aclitem" | "pg_lsn" | "anyarray" | "_pg_statistic" | "pg_ndistinct"
+        | "pg_dependencies" | "pg_mcv_list" => "text",
         _ => return None,
     })
 }
@@ -114,20 +146,25 @@ declare unique index pg_cast_source_target_index 2661 on pg_cast using btree(cas
 declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
 ";
 
-    fn table_sql(bki: &str, rowid_column: Option<&str>) -> Result<TableSql, String> {
+    fn table_sql(bki: &str) -> Result<TableSql, String> {
         let catalogs = parse(bki).unwrap();
         let fields = Field::of_catalog(&catalogs[0]).unwrap();
-        TableSql::of_catalog(&catalogs[0], &fields, rowid_column)
+        TableSql::of_catalog(
+            &catalogs[0],
+            &fields,
+            catalogs[0].has_unique_index_on("oid"),
+        )
     }
 
+    /// The unique index on `oid` is the PRIMARY KEY, and has no statement.
     #[test]
-    fn the_oid_is_the_integer_primary_key_and_its_index_is_left_out() {
-        let sql = table_sql(PG_CAST, Some("oid")).unwrap();
+    fn the_oid_is_the_primary_key() {
+        let sql = table_sql(PG_CAST).unwrap();
         assert_eq!(
             sql.create_sql,
-            "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
-             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, castcontext TEXT NOT NULL, \
-             castmethod TEXT NOT NULL)"
+            "CREATE TABLE pg_cast(oid oid PRIMARY KEY, castsource oid NOT NULL, \
+             casttarget oid NOT NULL, castfunc oid NOT NULL, castcontext \"char\" NOT NULL, \
+             castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
             sql.index_sql,
@@ -139,30 +176,17 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
     }
 
     #[test]
-    fn without_a_rowid_column_each_index_is_kept() {
-        let sql = table_sql(PG_CAST, None).unwrap();
-        assert!(sql.create_sql.starts_with(
-            "CREATE TABLE pg_cast(oid INTEGER NOT NULL, castsource INTEGER NOT NULL,"
-        ));
-        assert_eq!(
-            sql.index_sql[0],
-            "CREATE UNIQUE INDEX pg_cast_oid_index ON pg_cast(oid)"
-        );
-        assert_eq!(sql.index_sql.len(), 3);
-    }
-
-    #[test]
     fn a_column_that_can_be_null_has_no_not_null() {
         let bki = "create pg_proc 1255 bootstrap rowtype_oid 81\n (\n oid = oid ,\n \
                    proname = name ,\n procost = float4 ,\n prosecdef = bool ,\n \
                    proargtypes = oidvector FORCE NOT NULL ,\n proargnames = _text ,\n \
                    proargdefaults = pg_node_tree FORCE NULL ,\n probin = text\n )\n";
-        let sql = table_sql(bki, None).unwrap();
+        let sql = table_sql(bki).unwrap();
         assert_eq!(
             sql.create_sql,
-            "CREATE TABLE pg_proc(oid INTEGER NOT NULL, proname TEXT NOT NULL, \
-             procost REAL NOT NULL, prosecdef BOOLEAN NOT NULL, proargtypes TEXT NOT NULL, \
-             proargnames TEXT, proargdefaults TEXT, probin TEXT)"
+            "CREATE TABLE pg_proc(oid oid NOT NULL, proname name NOT NULL, \
+             procost float4 NOT NULL, prosecdef bool NOT NULL, proargtypes oidvector NOT NULL, \
+             proargnames text[], proargdefaults text, probin text) STRICT"
         );
         assert!(sql.index_sql.is_empty());
     }
@@ -171,52 +195,56 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
     fn an_index_on_a_column_that_does_not_exist_stops_the_generation() {
         let bki = "create pg_am 2601\n (\n oid = oid\n )\n\
                    declare index pg_am_name_index 2651 on pg_am using btree(amname name_ops)\n";
-        let error = table_sql(bki, None).err().unwrap();
+        let error = table_sql(bki).err().unwrap();
         assert_eq!(
             error,
             "index pg_am_name_index is on amname, which is not a column"
         );
     }
 
-    /// Each bki type that the generator gives a Rust type also has a SQLite
-    /// column type.
+    /// Each bki type that the generator gives a Rust type also has a column
+    /// type.
     #[test]
     fn each_known_type_has_a_column_type() {
         let types = [
-            ("oid", "INTEGER"),
-            ("regproc", "INTEGER"),
-            ("xid", "INTEGER"),
-            ("int2", "INTEGER"),
-            ("int4", "INTEGER"),
-            ("int8", "INTEGER"),
-            ("bool", "BOOLEAN"),
-            ("float4", "REAL"),
-            ("char", "TEXT"),
-            ("name", "TEXT"),
-            ("text", "TEXT"),
-            ("pg_node_tree", "TEXT"),
-            ("oidvector", "TEXT"),
-            ("int2vector", "TEXT"),
-            ("_oid", "TEXT"),
-            ("_int2", "TEXT"),
-            ("_float4", "TEXT"),
-            ("_char", "TEXT"),
-            ("_text", "TEXT"),
-            ("_aclitem", "TEXT"),
-            ("timestamptz", "TEXT"),
-            ("pg_lsn", "TEXT"),
-            ("anyarray", "TEXT"),
-            ("_pg_statistic", "TEXT"),
-            ("pg_ndistinct", "TEXT"),
-            ("pg_dependencies", "TEXT"),
-            ("pg_mcv_list", "TEXT"),
-            ("bytea", "BLOB"),
+            ("oid", "oid"),
+            ("regproc", "int4"),
+            ("xid", "int4"),
+            ("int2", "int2"),
+            ("int4", "int4"),
+            ("int8", "int8"),
+            ("bool", "bool"),
+            ("float4", "float4"),
+            ("char", "\"char\""),
+            ("name", "name"),
+            ("text", "text"),
+            ("pg_node_tree", "text"),
+            ("oidvector", "oidvector"),
+            ("int2vector", "int2vector"),
+            ("_oid", "oid[]"),
+            ("_int2", "int2[]"),
+            ("_float4", "float4[]"),
+            ("_char", "\"char\"[]"),
+            ("_text", "text[]"),
+            ("_aclitem", "text"),
+            ("timestamptz", "timestamptz"),
+            ("pg_lsn", "text"),
+            ("anyarray", "text"),
+            ("_pg_statistic", "text"),
+            ("pg_ndistinct", "text"),
+            ("pg_dependencies", "text"),
+            ("pg_mcv_list", "text"),
+            ("bytea", "bytea"),
         ];
         for (bki_type, expected) in types {
             assert!(ColumnKind::of(bki_type).is_some(), "{bki_type}");
             assert_eq!(column_type(bki_type), Some(expected), "{bki_type}");
         }
         assert_eq!(column_type("float8"), None);
+        // No column has a type of SQLite.
+        for (_, column_type) in types {
+            assert_ne!(column_type, column_type.to_uppercase(), "{column_type}");
+        }
 
         // The file of PostgreSQL has no other type.
         let catalogs = parse(include_str!("../../upstream/postgres.bki")).unwrap();

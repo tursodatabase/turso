@@ -1,4 +1,5 @@
 pub mod checkpoint;
+pub mod indexed_insert;
 pub mod insert;
 pub mod mixed;
 pub mod read;

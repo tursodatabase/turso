@@ -1,0 +1,57 @@
+@database :memory:
+
+# SQLite computes the generated columns of a new row for the BEFORE triggers
+# and checks the types of the row before it fires them. So on a STRICT table,
+# a generated value of a wrong type fails before a trigger runs.
+test insert-checks-stored-column-type-before-trigger {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INT, g INT AS (CASE WHEN b > 5 THEN 'x' ELSE b END) STORED) STRICT;
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'trigger ran'); END;
+    INSERT INTO t(a, b) VALUES (1, 10);
+}
+expect error {
+    cannot store TEXT value in INT column t.g
+}
+
+@skip-if sqlite "SQLite only enforces STRICT declared types of virtual generated columns from 3.51; the CI runner binary is older"
+test insert-checks-virtual-column-type-before-trigger {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INT, g INT AS (CASE WHEN b > 5 THEN 'x' ELSE b END) VIRTUAL) STRICT;
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'trigger ran'); END;
+    INSERT INTO t(a, b) VALUES (1, 10);
+}
+expect error {
+    cannot store TEXT value in INT column t.g
+}
+
+test update-checks-stored-column-type-before-trigger {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INT, g INT AS (CASE WHEN b > 5 THEN 'x' ELSE b END) STORED) STRICT;
+    INSERT INTO t(a, b) VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT RAISE(ABORT, 'trigger ran'); END;
+    UPDATE t SET b = 10;
+}
+expect error {
+    cannot store TEXT value in INT column t.g
+}
+
+# The trigger would delete the row, and the UPDATE would then write nothing.
+test update-checks-stored-column-type-before-trigger-deletes-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INT, g INT AS (CASE WHEN b > 5 THEN 'x' ELSE b END) STORED) STRICT;
+    INSERT INTO t(a, b) VALUES (1, 1);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN DELETE FROM t WHERE a = new.a; END;
+    UPDATE t SET b = 10;
+}
+expect error {
+    cannot store TEXT value in INT column t.g
+}
+
+# The type check converts a generated value that it accepts, so the trigger
+# reads the value of the column type.
+test before-trigger-reads-generated-value-of-column-type {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b INT, g INT AS (CASE WHEN b > 5 THEN '7' ELSE b END) STORED) STRICT;
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr BEFORE INSERT ON t BEGIN INSERT INTO log VALUES (typeof(new.g)); END;
+    INSERT INTO t(a, b) VALUES (1, 10);
+    SELECT v FROM log;
+}
+expect {
+    integer
+}

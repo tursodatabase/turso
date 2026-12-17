@@ -12,8 +12,9 @@
 //! namespace has an id, and the schema of its database keeps its
 //! objects apart from the objects of the other namespaces by that id. On
 //! disk, an object of a namespace is stored under a name that starts
-//! with `__turso_ns<id>_`, and the namespace exists while its row in
-//! `__turso_internal_namespaces` exists, so creating and dropping one is
+//! with `__turso_ns<id>_`, and the namespace exists while its row exists
+//! in the table that the catalog of the dialect stores namespaces in, such
+//! as `pg_namespace`, so creating and dropping one is
 //! DDL of its database: it is part of the transaction, other
 //! connections see it when the schema changes, and the schema has the
 //! namespaces whenever it is loaded. Only the schema loader and the code
@@ -282,6 +283,26 @@ impl Qualifiers {
             .map(|namespace| namespace.database_id())
     }
 
+    /// The targets of [`Self::search_order`]. Without a search path, this
+    /// does not copy the names of the databases, which the order of each
+    /// compiled statement does not need.
+    pub fn search_order_targets(&self, search_path: Option<&[String]>) -> Vec<NamespaceRef> {
+        if search_path.is_some() {
+            return self
+                .search_order(search_path)
+                .into_iter()
+                .map(|namespace| namespace.target)
+                .collect();
+        }
+        let mut order = vec![NamespaceRef::root_of(MAIN_DB_ID)];
+        order.extend(
+            self.attached_databases()
+                .into_iter()
+                .map(|namespace| namespace.target),
+        );
+        order
+    }
+
     /// The namespaces that a name without a namespace is looked up in, in
     /// order. The first one is where CREATE puts an object whose name has
     /// no namespace. Temp is not in the list: it comes before the list when
@@ -366,6 +387,20 @@ mod tests {
             names_of(&namespaces.search_order(None)),
             vec!["main", "app", "other"]
         );
+    }
+
+    #[test]
+    fn the_search_order_targets_are_the_targets_of_the_search_order() {
+        let namespaces = namespaces_with_app_and_other();
+        let search_path = names(&["missing", "other", "main", "app", "other", "temp"]);
+        for search_path in [None, Some(search_path.as_slice())] {
+            let targets: Vec<_> = namespaces
+                .search_order(search_path)
+                .into_iter()
+                .map(|namespace| namespace.target)
+                .collect();
+            assert_eq!(namespaces.search_order_targets(search_path), targets);
+        }
     }
 
     #[test]

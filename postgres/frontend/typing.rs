@@ -1,5 +1,6 @@
 //! The type of an expression, by the rules of SQLite.
 
+use crate::resolve::{resolve_call_result, ArgType, CallResult, PgCatalog};
 use turso_core::ast;
 use turso_core::dialect::{
     array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
@@ -9,11 +10,14 @@ use turso_core::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, Wi
 use turso_core::schema::{Schema, TypeDef};
 use turso_core::sync::Arc;
 use turso_core::{Numeric, Value};
+use turso_pg_parser::role_keyword::RoleKeyword;
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
+        ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),
+        ast::Expr::TypedCall { result, .. } => registered_type_of(*result, typer),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -57,7 +61,12 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
                 .chain(else_expr.as_deref()),
             typer,
         ),
-        ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, typer),
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            within_group,
+            ..
+        } => function_type(name, args, within_group, typer),
         ast::Expr::AggregateOfEnclosingQuery { call, .. } => typer.type_of(call),
         ast::Expr::SubqueryResult {
             subquery_id,
@@ -104,6 +113,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         } => function_type(
             &ast::Name::exact(String::from("regexp")),
             &[rhs.clone(), lhs.clone()],
+            &[],
             typer,
         ),
         // MATCH is only allowed as an FTS index query, which gives no value.
@@ -117,6 +127,9 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::Raise(..) => ExprType::Null,
         // Expressions whose value is never a custom-type value. SQLite's affinity
         // gives their built-in type.
+        ast::Expr::FunctionCallStar { name, .. } if name.as_str().eq_ignore_ascii_case("count") => {
+            pg_proc_type(name.as_str(), &[], typer).unwrap_or_else(|| typer.affinity_type(expr))
+        }
         ast::Expr::FunctionCallStar { .. }
         // `CAST(x AS)`, a SQLite cast with no type name.
         | ast::Expr::Cast {
@@ -159,8 +172,26 @@ fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
         },
         ast::Literal::CurrentDate => registered(typer, "date"),
         ast::Literal::CurrentTimestamp => registered(typer, "timestamptz"),
+        // FIXME(pg-aggregate-argument-cast): PostgreSQL gives a role keyword
+        // the type name (transformSQLValueFunction in parse_expr.c). tursopg
+        // gives it text, the type that the functions that ran these keywords
+        // returned, because a call that casts an argument of type name to
+        // text fails inside an aggregate, such as sum(length(n)) for a name
+        // column. The type name replaces text when that call works.
+        ast::Literal::Keyword(word) if RoleKeyword::from_word(word).is_some() => {
+            ExprType::Builtin(BuiltinType::Text)
+        }
         ast::Literal::CurrentTime | ast::Literal::Keyword(_) => ExprType::Unknown,
     }
+}
+
+/// The engine's type for pg_type oid `ty`, looked up by its typname.
+// FIXME(pg-catalog): exists only because the hand-written type_of still runs on
+// typed nodes and the schema registers types by name. Remove it with type_of
+// once the typer types every node.
+fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
+    let row = turso_pg_catalog::PgType::by_oid(ty.0).expect("the typer gives only pg_type oids");
+    registered(typer, row.typname)
 }
 
 fn registered(typer: &ExprTyper, name: &str) -> ExprType {
@@ -254,7 +285,87 @@ fn custom_operator_type(
     }
 }
 
-fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -> ExprType {
+fn function_type(
+    name: &ast::Name,
+    args: &[Box<ast::Expr>],
+    within_group: &[ast::SortedColumn],
+    typer: &ExprTyper,
+) -> ExprType {
+    let ty = declared_function_type(name, args, typer);
+    if !matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
+        return ty;
+    }
+    let arguments: Vec<&ast::Expr> = args
+        .iter()
+        .map(|arg| arg.as_ref())
+        .chain(within_group.iter().map(|sorted| sorted.expr.as_ref()))
+        .collect();
+    pg_proc_type(name.as_str(), &arguments, typer).unwrap_or(ty)
+}
+
+/// The type that the row of `pg_proc` for the call gives the result, when the
+/// type of every argument is known. The arguments of an ordered-set aggregate
+/// are its arguments and then the sorted expressions, as in `pg_proc`.
+///
+/// FIXME(pg-numeric-wire): the engine's functions return an integer or a real
+/// where pg_proc says numeric, and the server describes numeric as float8.
+///
+/// FIXME(pg-catalog): `declared_function_type` hand-codes the result types of
+/// functions. It is asked first, and this answers for every call that it
+/// leaves untyped. A rule of `declared_function_type` goes away when this
+/// gives the same type.
+fn pg_proc_type(name: &str, args: &[&ast::Expr], typer: &ExprTyper) -> Option<ExprType> {
+    let types = args
+        .iter()
+        .map(|arg| pg_proc_argument_type(arg, typer))
+        .collect::<Option<Vec<_>>>()?;
+    match resolve_call_result(
+        &PgCatalog,
+        crate::resolve::FunctionName::built_in(name.to_ascii_lowercase().as_str()),
+        &types,
+    )? {
+        CallResult::Argument(index) => Some(argument_without_domain(args[index], typer)),
+        CallResult::Type(result) => {
+            let row = turso_pg_catalog::PgType::by_oid(u32::try_from(result).ok()?)?;
+            typer.registered_type(row.typname)
+        }
+    }
+}
+
+/// The type of `arg`, as its base type when it is a domain: PostgreSQL
+/// resolves a domain argument as its base type.
+fn argument_without_domain(arg: &ast::Expr, typer: &ExprTyper) -> ExprType {
+    let ty = typer.type_of(arg);
+    if typer.in_statement() {
+        without_domain(ty, typer.schema())
+    } else {
+        ty
+    }
+}
+
+fn pg_proc_argument_type(arg: &ast::Expr, typer: &ExprTyper) -> Option<ArgType> {
+    match argument_without_domain(arg, typer) {
+        ExprType::Untyped | ExprType::Null => Some(ArgType::Unknown),
+        ExprType::Custom { type_def, .. } => {
+            crate::catalog::registered_type_oid(type_def.stored_name()).map(ArgType::Known)
+        }
+        ExprType::Array { element, .. } => match element.as_ref() {
+            ExprType::Custom { type_def, .. } => {
+                let element = crate::catalog::registered_type_oid(type_def.stored_name())?;
+                let array = crate::pg_type::built_in_type(element)?.array_oid;
+                (array != 0).then_some(ArgType::Known(array))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn declared_function_type(
+    name: &ast::Name,
+    args: &[Box<ast::Expr>],
+    typer: &ExprTyper,
+) -> ExprType {
     let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };
@@ -352,14 +463,18 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
             _ => any,
         },
         ResultType::ElementOfTheFirstArgument => match first_argument() {
-            Some(ExprType::Array {
-                element,
-                dimensions,
-            }) => ExprType::array(*element, dimensions - 1),
+            Some(ExprType::Array { element, .. }) => *element,
+            Some(element) if args.first().is_some_and(|arg| is_subscript(arg)) => element,
             _ => any,
         },
         ResultType::Unknown => any,
     }
+}
+
+/// Whether `expr` is a subscript of an array. An array type does not tell its dimensions in
+/// PostgreSQL, so a second subscript of a value whose type has one dimension reads the element.
+fn is_subscript(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("array_element"))
 }
 
 /// The type of a call to a function that declares the type it returns.

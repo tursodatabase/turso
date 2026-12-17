@@ -105,9 +105,17 @@ impl ConcurrentGuard {
     /// the guard releases it. This does not wait, because the holder can need something
     /// that the dropping thread holds, for example the Python GIL.
     pub fn drop_statement(&self, statement: turso_core::Statement) {
+        // If the guard is free, drop the statement while the token holds the guard.
+        // The common case thus does not push to `deferred_drops`, which allocated the
+        // list again after each release of the guard had taken it.
+        if let Ok(token) = self.try_use() {
+            drop(statement);
+            drop(token);
+            return;
+        }
         self.deferred_drops.lock().unwrap().push(statement);
-        // If the guard is free, its token drops the statement. If another call holds
-        // the guard, that call sees the statement when it releases the guard.
+        // If the guard is free now, its token drops the statement. If another call
+        // holds the guard, that call sees the statement when it releases the guard.
         let _ = self.try_use();
     }
 }

@@ -2,9 +2,12 @@
 //! bigint, such as `int4pl` for `integer + integer` and `int48mul` for
 //! `integer * bigint`.
 
-use super::operator_function::{evaluate, operator_arity, register_functions, Step};
+use super::operator_function::{
+    evaluate, operator_arity, register_functions, register_functions_by_oid, Step,
+};
 use super::IntegerType;
 use crate::error::sqlstate_error;
+use crate::operators::integer_type;
 use std::sync::Arc;
 use turso_core::{LimboError, Numeric, OpenOptions, Result, Value};
 use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
@@ -102,6 +105,35 @@ impl IntegerOperator {
             _ => self.right.digits().to_string(),
         };
         format!("int{types}{}", self.kind.suffix())
+    }
+
+    /// The implemented operators that have a pg_operator row, with the oid of
+    /// the row's function (oprcode).
+    fn by_function_oid() -> impl Iterator<Item = (u32, IntegerOperator)> {
+        turso_pg_catalog::PG_OPERATOR.iter().filter_map(|row| {
+            let left = match row.oprleft {
+                0 => None,
+                oid => Some(integer_type(i64::from(oid))?),
+            };
+            let right = integer_type(i64::from(row.oprright))?;
+            let operator = IntegerOperator::find(row.oprname, left, right)?;
+            Some((row.oprcode, operator))
+        })
+    }
+
+    fn step(self) -> Step<Option<i64>> {
+        Arc::new(move |args| {
+            evaluate(
+                &self.function_name(),
+                args,
+                "an integer",
+                |value| match value {
+                    Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
+                    _ => None,
+                },
+                |left, right| self.run(left, right),
+            )
+        })
     }
 
     pub(crate) fn result(&self) -> IntegerType {
@@ -212,25 +244,27 @@ impl Kind {
     }
 }
 
-/// FIXME(pg-catalog): The functions are registered in the engine by name only. They are not rows of pg_proc with PostgreSQL's oids, argument types and return types, so `oprcode` of their pg_operator rows is 0 and a direct call such as `int4pl(1, 2)` returns an untyped integer. pg_proc rows under PostgreSQL's oids replace this.
+/// FIXME(pg-catalog): The functions are registered in the engine by name, and the functions with a pg_operator row also by the oid of that row's function. tursopg has no pg_proc rows for them, so `oprcode` of their pg_operator rows is 0, and a direct call such as `int4pl(1, 2)` runs the function registered by name and returns an untyped integer. pg_proc rows under PostgreSQL's oids replace this.
 pub(crate) fn register_integer_operator_functions(options: OpenOptions) -> OpenOptions {
-    register_functions(
+    let options = register_functions(
         options,
         IntegerOperator::all().into_iter().map(|operator| {
-            let name = operator.function_name();
-            let step: Step<Option<i64>> = Arc::new(move |args| {
-                evaluate(
-                    &operator.function_name(),
-                    args,
-                    "an integer",
-                    |value| match value {
-                        Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
-                        _ => None,
-                    },
-                    |left, right| operator.run(left, right),
-                )
-            });
-            (name, operator_arity(operator.left.is_some()), step)
+            (
+                operator.function_name(),
+                operator_arity(operator.left.is_some()),
+                operator.step(),
+            )
+        }),
+    );
+    register_functions_by_oid(
+        options,
+        IntegerOperator::by_function_oid().map(|(oid, operator)| {
+            (
+                oid,
+                operator.function_name(),
+                operator_arity(operator.left.is_some()),
+                operator.step(),
+            )
         }),
     )
 }
@@ -245,6 +279,19 @@ mod tests {
             .unwrap()
             .run(Some(left.1), right.1)
             .map_err(|error| error.to_string())
+    }
+
+    /// Each implemented operator with a pg_operator row is registered under
+    /// the oid of its function, whose proname is the operator's function name.
+    #[test]
+    fn operators_run_by_the_oid_of_their_function() {
+        let mut implemented = 0;
+        for (oid, operator) in IntegerOperator::by_function_oid() {
+            implemented += 1;
+            let proc = turso_pg_catalog::PgProc::by_oid(oid).unwrap();
+            assert_eq!(operator.function_name(), proc.proname, "{operator:?}");
+        }
+        assert!(implemented >= 40, "{implemented}");
     }
 
     #[test]

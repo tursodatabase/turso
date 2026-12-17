@@ -273,7 +273,6 @@ pub(super) fn emit_project(
     node.emitted(output)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_project_rows(
     program: &mut ProgramBuilder,
     input: &EphemeralDelta,

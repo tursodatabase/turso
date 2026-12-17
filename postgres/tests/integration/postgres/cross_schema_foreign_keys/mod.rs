@@ -1,10 +1,11 @@
 //! Foreign keys between tables of different schemas of one database, for
 //! example from `public.profiles` to `auth.users`.
 //!
-//! A PostgreSQL session of tursopg does not check foreign keys yet. That is
-//! gap D-01 in `conformance/pg-sqltests/gaps/errors.sqltest`. Gap E-38 in
-//! `ddl-catalog.sqltest` is the same gap for a foreign key between schemas.
-//! Each test here turns the checks on with `connect_with_foreign_keys`.
+//! The tests here need what a `.sqltest` file cannot do: a statement after a
+//! failed statement, a database reopen, two connections, MVCC, bound
+//! parameters, or COPY from a file. The other tests are in
+//! `postgres/conformance/pg-sqltests/foreign-keys-cross-schema/` and
+//! `postgres/conformance/pg-sqltests/gaps/foreign-keys-cross-schema.sqltest`.
 //!
 //! Each test has three parts. `GIVEN` is the state before the statement under
 //! test, `WHEN` is that statement, and `THEN` is its result.
@@ -17,17 +18,13 @@
 //! `tursopg_returns_wrong_result` from the name. See
 //! postgres/CONTRIBUTING.md.
 //!
-//! For some foreign key errors, tursopg gives the PostgreSQL SQLSTATE with
-//! the message of SQLite. That is not a gap, because the SQLSTATE decides.
-//! Four tests in `child_writes.rs` and `parent_writes.rs` assert the message
-//! of tursopg, with the PostgreSQL message in a comment above them. When
-//! tursopg gives the PostgreSQL message, these tests fail: change their
-//! asserts. The other tests assert only the SQLSTATE of such an error.
+//! A violation of a deferred foreign key that COMMIT finds still has the
+//! message of SQLite and no DETAIL. That is not a gap, because the SQLSTATE
+//! decides, so a test of such an error asserts only its SQLSTATE.
 //!
 //! Run the tests with
 //! `cargo test -p turso_pg_tests --test integration_tests cross_schema_foreign_keys::`.
 
-mod catalog;
 mod child_writes;
 mod connections;
 mod declarations;
@@ -42,11 +39,11 @@ use crate::common::TempDatabase;
 use turso_core::Value;
 use turso_pg::Connection;
 
-/// A connection that checks foreign keys, to a database where
-/// `public.profiles (user_id)` references `auth.users (id)`. The database has
-/// users 1 and 2, and profile 10 of user 1.
+/// A connection to a database where `public.profiles (user_id)` references
+/// `auth.users (id)`. The database has users 1 and 2, and profile 10 of
+/// user 1.
 fn connect_to_users_and_profiles(db: &TempDatabase) -> Connection {
-    let conn = connect_with_foreign_keys(db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY, email text);
@@ -58,17 +55,18 @@ fn connect_to_users_and_profiles(db: &TempDatabase) -> Connection {
     conn
 }
 
-/// A connection that checks foreign keys. Remove the call that turns the
-/// checks on when the PostgreSQL frontend checks foreign keys by default.
-fn connect_with_foreign_keys(db: &TempDatabase) -> Connection {
+/// Puts the database in the MVCC journal mode.
+pub(super) fn switch_to_mvcc_journal_mode(db: &TempDatabase) {
     let conn = db.connect_postgres();
-    conn.inner().set_foreign_keys_enabled(true);
-    conn
+    conn.inner()
+        .pragma_update("journal_mode", "'mvcc'")
+        .unwrap();
+    assert!(db.db.mvcc_enabled(), "the journal mode is not MVCC");
 }
 
 /// The rows that `sql` returns, as text: the rows are joined by ` ; ` and the
 /// cells of a row by `|`. NULL is `NULL`.
-fn rows(conn: &Connection, sql: &str) -> String {
+pub(super) fn rows(conn: &Connection, sql: &str) -> String {
     let rows = conn.prepare(sql).unwrap().run_collect_rows().unwrap();
     rows.iter()
         .map(|row| {

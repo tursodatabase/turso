@@ -79,12 +79,12 @@ pub fn insn_to_row(
     let get_table_or_index_name = |cursor_id: usize| -> String {
         let cursor_type = &program.cursor_ref[cursor_id].1;
         let name = match cursor_type {
-            CursorType::BTreeTable(table) => table.name.to_ascii_lowercase(),
+            CursorType::BTreeTable(table) => table.name.key(),
             CursorType::BTreeIndex(index) => index.name.as_str().to_string(),
             CursorType::IndexMethod(descriptor) => descriptor.definition().index_name.to_string(),
             CursorType::Pseudo(_) => "pseudo".to_string(),
             CursorType::VirtualTable(virtual_table) => virtual_table.name.clone(),
-            CursorType::MaterializedView(table, _) => table.name.to_ascii_lowercase(),
+            CursorType::MaterializedView(table, _) => table.name.key(),
             CursorType::ViewDelta { view_name, .. } => view_name.clone(),
             CursorType::Sorter => "sorter".to_string(),
         };
@@ -641,24 +641,24 @@ pub fn insn_to_row(
                 let column_name: Option<&String> = match cursor_type {
                     CursorType::BTreeTable(table) => table
                         .column_at_physical_offset(*column)
-                        .and_then(|v| v.name.as_ref()),
+                        .map(|v| &v.name),
                     CursorType::BTreeIndex(index) => {
                         let name = index.columns.get(*column).map(|c| &c.name);
                         name
                     }
                     CursorType::MaterializedView(table, _) => {
-                        let name = table.columns().get(*column).and_then(|v| v.name.as_ref());
+                        let name = table.columns().get(*column).map(|v| &v.name);
                         name
                     }
                     CursorType::ViewDelta { table, .. } => {
                         // The trailing weight column has no schema entry.
-                        table.columns().get(*column).and_then(|v| v.name.as_ref())
+                        table.columns().get(*column).map(|v| &v.name)
                     }
                     CursorType::Pseudo(_) => None,
                     CursorType::Sorter => None,
                     CursorType::IndexMethod(..) => None,
                     CursorType::VirtualTable(v) => {
-                        let name = v.columns.get(*column).and_then(|c| c.name.as_ref());
+                        let name = v.columns.get(*column).map(|c| &c.name);
                         name
                     }
                 };
@@ -689,7 +689,7 @@ pub fn insn_to_row(
                     let name: Option<&String> = match cursor_type {
                         CursorType::BTreeTable(table) => table
                             .column_at_physical_offset(column)
-                            .and_then(|v| v.name.as_ref()),
+                            .map(|v| &v.name),
                         CursorType::BTreeIndex(index) => index.columns.get(column).map(|c| &c.name),
                         _ => {
                             None
@@ -812,6 +812,7 @@ pub fn insn_to_row(
                 array_reg,
                 index_reg,
                 dest,
+                inner: _,
                 subscript,
             } => (
                 "ArrayElement",
@@ -831,8 +832,8 @@ pub fn insn_to_row(
                 0,
                 String::new(),
             ),
-            Insn::ArrayLowerBound { reg, dest } => (
-                "ArrayLowerBound",
+            Insn::ArrayLeafCount { reg, dest } => (
+                "ArrayLeafCount",
                 *reg as i64,
                 *dest as i64,
                 0,
@@ -840,10 +841,23 @@ pub fn insn_to_row(
                 0,
                 String::new(),
             ),
-            Insn::ArraySetLowerBound { reg, bound_reg } => (
-                "ArraySetLowerBound",
+            Insn::ArrayLeaf {
+                reg,
+                index_reg,
+                dest,
+            } => (
+                "ArrayLeaf",
                 *reg as i64,
-                *bound_reg as i64,
+                *index_reg as i64,
+                *dest as i64,
+                Value::build_text(""),
+                0,
+                String::new(),
+            ),
+            Insn::ArraySetLeaves { reg, leaves_reg } => (
+                "ArraySetLeaves",
+                *reg as i64,
+                *leaves_reg as i64,
                 0,
                 Value::build_text(""),
                 0,
@@ -852,6 +866,7 @@ pub fn insn_to_row(
             Insn::MakeArray {
                 start_reg,
                 count,
+                elements_are_arrays,
                 dest,
             } => (
                 "MakeArray",
@@ -859,7 +874,7 @@ pub fn insn_to_row(
                 *count as i64,
                 *dest as i64,
                 Value::build_text(""),
-                0,
+                *elements_are_arrays as i64,
                 String::new(),
             ),
             Insn::StructField {
@@ -957,13 +972,18 @@ pub fn insn_to_row(
                 0,
                 format!("r[{dest}]=byte length of blob(cur={cursor} col={column})"),
             ),
-            Insn::ArrayConcat { lhs, rhs, dest } => (
+            Insn::ArrayConcat {
+                lhs,
+                rhs,
+                dest,
+                mode,
+            } => (
                 "ArrayConcat",
                 *lhs as i64,
                 *rhs as i64,
                 *dest as i64,
                 Value::build_text(""),
-                0,
+                *mode as i64,
                 String::new(),
             ),
             Insn::ArraySetElement {
@@ -1075,6 +1095,24 @@ pub fn insn_to_row(
                 0,
                 "".to_string(),
             ),
+            Insn::CheckPermissions { relation } => (
+                "CheckPermissions",
+                0,
+                0,
+                0,
+                Value::build_text(relation.object.to_string()),
+                0,
+                format!("needs {:?}", relation.required),
+            ),
+            Insn::NotSupported { message } => (
+                "NotSupported",
+                0,
+                0,
+                0,
+                Value::build_text(message.clone()),
+                0,
+                "".to_string(),
+            ),
             Insn::Transaction { db, tx_mode, schema_cookie} => (
                 "Transaction",
                 *db as i64,
@@ -1152,6 +1190,15 @@ pub fn insn_to_row(
             }
             Insn::ResetCount => (
                 "ResetCount",
+                0,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                "".to_string(),
+            ),
+            Insn::Expire => (
+                "Expire",
                 0,
                 0,
                 0,
@@ -1968,9 +2015,9 @@ pub fn insn_to_row(
                 data.db as i64,
                 0,
                 0,
-                Value::build_text(data.name.clone()),
+                Value::build_text(data.sequence.name.clone()),
                 0,
-                format!("ADD SEQUENCE {}", data.name),
+                format!("ADD SEQUENCE {}", data.sequence.name),
             ),
             Insn::DropSequence {
                 db,
@@ -1987,16 +2034,16 @@ pub fn insn_to_row(
             ),
             Insn::AddNamespace {
                 db,
-                namespace,
+                namespace_reg,
                 name,
             } => (
                 "AddNamespace",
                 *db as i64,
-                i64::from(namespace.as_u32()),
+                *namespace_reg as i64,
                 0,
                 Value::build_text(name.clone()),
                 0,
-                format!("CREATE SCHEMA {name} id={}", namespace.as_u32()),
+                format!("CREATE SCHEMA {name} id=r[{namespace_reg}]"),
             ),
             Insn::DropNamespace { db, namespace } => (
                 "DropNamespace",
@@ -2072,6 +2119,7 @@ pub fn insn_to_row(
                 db,
                 path_kind_reg,
                 saved_outer_reg,
+                ..
             } => (
                 "SequenceBeginInnerTx",
                 *db as i64,
@@ -2088,6 +2136,7 @@ pub fn insn_to_row(
                 path_kind_reg,
                 saved_outer_reg,
                 status_reg,
+                ..
             } => (
                 "SequenceCommitInnerTx",
                 *db as i64,
@@ -2268,6 +2317,15 @@ pub fn insn_to_row(
                 Value::build_text(""),
                 0,
                 format!("r[{}]=caller_parameter({})", *dest, *index),
+            ),
+            Insn::SetParam { index, src } => (
+                "SetParam",
+                usize::from(*index) as i64,
+                *src as i64,
+                0,
+                Value::build_text(""),
+                0,
+                format!("caller_parameter({})=r[{}]", *index, *src),
             ),
             Insn::ZeroOrNull { rg1, rg2, dest } => (
                 "ZeroOrNull",
@@ -2617,6 +2675,15 @@ pub fn insn_to_row(
                 0,
                 format!("add_column({}, {:?})", data.table, data.column),
             ),
+            Insn::AddConstraint { data } => (
+                "AddConstraint",
+                0,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                format!("add_constraint({})", data.table),
+            ),
             Insn::AlterColumn { data } => (
                 "AlterColumn",
                 0,
@@ -2693,9 +2760,9 @@ pub fn insn_to_row(
             0,
             String::new(),
         ),
-        Insn::FkCounter{increment_value, deferred, .. } => (
+        Insn::FkCounter{count, deferred } => (
         "FkCounter",
-            *increment_value as i64,
+            count.delta() as i64,
             *deferred as i64,
             0,
             Value::build_text(""),
@@ -2714,6 +2781,15 @@ pub fn insn_to_row(
         Insn::FkCheck{ deferred } => (
         "FkCheck",
             *deferred as i64,
+            0,
+            0,
+            Value::build_text(""),
+            0,
+            String::new(),
+        ),
+        Insn::FkRestrict { .. } => (
+            "FkRestrict",
+            0,
             0,
             0,
             Value::build_text(""),

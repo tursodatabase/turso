@@ -1549,7 +1549,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@tursodatabase/database-common@npm:^0.9.0-pre.8, @tursodatabase/database-common@workspace:packages/common":
+"@tursodatabase/database-common@npm:^0.9.0-pre.10, @tursodatabase/database-common@workspace:packages/common":
   version: 0.0.0-use.local
   resolution: "@tursodatabase/database-common@workspace:packages/common"
   dependencies:
@@ -1558,7 +1558,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@tursodatabase/database-wasm-common@npm:^0.9.0-pre.8, @tursodatabase/database-wasm-common@workspace:packages/wasm-common":
+"@tursodatabase/database-wasm-common@npm:^0.9.0-pre.10, @tursodatabase/database-wasm-common@workspace:packages/wasm-common":
   version: 0.0.0-use.local
   resolution: "@tursodatabase/database-wasm-common@workspace:packages/wasm-common"
   dependencies:
@@ -1574,8 +1574,8 @@ __metadata:
   resolution: "@tursodatabase/database-wasm@workspace:packages/wasm"
   dependencies:
     "@napi-rs/cli": "npm:^3.1.5"
-    "@tursodatabase/database-common": "npm:^0.9.0-pre.8"
-    "@tursodatabase/database-wasm-common": "npm:^0.9.0-pre.8"
+    "@tursodatabase/database-common": "npm:^0.9.0-pre.10"
+    "@tursodatabase/database-wasm-common": "npm:^0.9.0-pre.10"
     "@vitest/browser-playwright": "npm:^4.1.12"
     playwright: "npm:^1.55.0"
     typescript: "npm:^5.9.2"
@@ -1589,7 +1589,7 @@ __metadata:
   resolution: "@tursodatabase/database@workspace:packages/native"
   dependencies:
     "@napi-rs/cli": "npm:^3.1.5"
-    "@tursodatabase/database-common": "npm:^0.9.0-pre.8"
+    "@tursodatabase/database-common": "npm:^0.9.0-pre.10"
     "@types/node": "npm:^24.3.1"
     better-sqlite3: "npm:12.9.0"
     drizzle-kit: "npm:^0.31.4"
@@ -1606,11 +1606,11 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@tursodatabase/sync-common@npm:^0.9.0-pre.8, @tursodatabase/sync-common@workspace:sync/packages/common":
+"@tursodatabase/sync-common@npm:^0.9.0-pre.10, @tursodatabase/sync-common@workspace:sync/packages/common":
   version: 0.0.0-use.local
   resolution: "@tursodatabase/sync-common@workspace:sync/packages/common"
   dependencies:
-    "@tursodatabase/database-common": "npm:^0.9.0-pre.8"
+    "@tursodatabase/database-common": "npm:^0.9.0-pre.10"
     "@tursodatabase/serverless": "npm:^1.4.1"
     "@types/node": "npm:^24.12.2"
     typescript: "npm:^5.9.2"
@@ -1622,9 +1622,9 @@ __metadata:
   resolution: "@tursodatabase/sync-wasm@workspace:sync/packages/wasm"
   dependencies:
     "@napi-rs/cli": "npm:^3.1.5"
-    "@tursodatabase/database-common": "npm:^0.9.0-pre.8"
-    "@tursodatabase/database-wasm-common": "npm:^0.9.0-pre.8"
-    "@tursodatabase/sync-common": "npm:^0.9.0-pre.8"
+    "@tursodatabase/database-common": "npm:^0.9.0-pre.10"
+    "@tursodatabase/database-wasm-common": "npm:^0.9.0-pre.10"
+    "@tursodatabase/sync-common": "npm:^0.9.0-pre.10"
     "@vitest/browser-playwright": "npm:^4.1.12"
     playwright: "npm:^1.57.0"
     typescript: "npm:^5.9.2"
@@ -1638,8 +1638,8 @@ __metadata:
   resolution: "@tursodatabase/sync@workspace:sync/packages/native"
   dependencies:
     "@napi-rs/cli": "npm:^3.1.5"
-    "@tursodatabase/database-common": "npm:^0.9.0-pre.8"
-    "@tursodatabase/sync-common": "npm:^0.9.0-pre.8"
+    "@tursodatabase/database-common": "npm:^0.9.0-pre.10"
+    "@tursodatabase/sync-common": "npm:^0.9.0-pre.10"
     "@types/node": "npm:^24.12.2"
     typescript: "npm:^5.9.2"
     vitest: "npm:^4.1.12"
@@ -3599,8 +3599,8 @@ __metadata:
   linkType: hard
 
 "ws@npm:^8.19.0":
-  version: 8.21.3
-  resolution: "ws@npm:8.21.3"
+  version: 8.23.1
+  resolution: "ws@npm:8.23.1"
   peerDependencies:
     bufferutil: ^4.0.1
     utf-8-validate: ">=5.0.2"
@@ -3609,7 +3609,7 @@ __metadata:
       optional: true
     utf-8-validate:
       optional: true
-  checksum: 10c0/7b28dc2863ea0e2cece68d142a3eee90361021b73f750431e6d8076bb7dede5fdfdb75b3d29534b62f411261147b76b1bc80fb5cc63ab0aabd467280e85b22e0
+  checksum: 10c0/32af99bf5f81d55a76446de997d4335e4a2597f2d70ed6e1955fad2df397f48ed076ccc26595980890b71da68e72bfa87f7a99f7a8d2e8f65f2a998ea32b8c68
   languageName: node
   linkType: hard
 

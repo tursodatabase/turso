@@ -16,6 +16,7 @@ use crate::{
         main_loop::{init_distinct, CloseLoop, InitLoop, LoopBodyEmitter, OpenLoop},
         optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
         order_by::EmitOrderBy,
+        plan::NameSource,
         plan::{
             BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
             IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
@@ -513,8 +514,13 @@ pub(crate) fn emit_materialized_build_inputs(
             let prefix_has_other_tables = included_tables
                 .iter()
                 .any(|table_idx| table_idx != hash_join_op.build_table_idx);
-            let build_read_is_in_seek =
-                matches!(build_table.op, Operation::Search(Search::InSeek { .. }));
+            let build_read_is_in_seek = match &build_table.op {
+                Operation::Search(Search::InSeek { .. }) => true,
+                Operation::Search(Search::Seek { seek_def, .. }) => {
+                    seek_def.in_key_component().is_some()
+                }
+                _ => false,
+            };
 
             if build_table_was_prior_probe
                 || prefix_has_other_tables
@@ -568,6 +574,7 @@ pub(crate) fn emit_materialized_build_inputs(
             } => build_materialized_input_columns(*num_keys, payload_columns)?,
         };
         let ephemeral_table = Arc::new(BTreeTable::new(
+            resolver.schema().ident_rules(),
             0,
             format!("hash_build_input_{internal_id}"),
             crate::alloc::vec![],
@@ -911,9 +918,9 @@ fn build_materialized_input_columns(
     payload_columns: &[MaterializedColumnRef],
 ) -> Result<crate::alloc::Vec<Column>> {
     Ok((0..num_keys)
-        .map(|i| Column::new_default_text(Some(format!("key_{i}")), "BLOB".to_string(), None))
+        .map(|i| Column::new_default_text(format!("key_{i}"), "BLOB".to_string(), None))
         .chain(payload_columns.iter().enumerate().map(|(i, payload)| {
-            let name = Some(format!("payload_{i}"));
+            let name = format!("payload_{i}");
             match payload {
                 MaterializedColumnRef::RowId { .. } => {
                     Column::new_default_integer(name, "INTEGER".to_string(), None)
@@ -933,7 +940,7 @@ fn build_materialized_input_columns(
 /// The join order is the original prefix up to (but excluding) the probe table, plus
 /// the build table itself. This filters build rows using only prior join constraints
 /// and then prunes any tables already captured by earlier key+payload materializations.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_materialized_build_input_plan(
     plan: &SelectPlan,
     build_table_idx: usize,
@@ -1121,7 +1128,8 @@ fn build_materialized_build_input_plan(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
+            name_source: NameSource::Expression,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
             turso_assert!(
@@ -1136,7 +1144,8 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
             for payload in payload_columns.iter() {
@@ -1162,7 +1171,8 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
             result_columns
@@ -1210,6 +1220,7 @@ fn build_materialized_build_input_plan(
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;

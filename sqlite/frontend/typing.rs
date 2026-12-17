@@ -43,6 +43,9 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             typer,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, typer),
+        ast::Expr::TypedConst { .. } | ast::Expr::TypedCall { .. } => {
+            unreachable!("SQLite does not construct typed nodes")
+        }
         ast::Expr::AggregateOfEnclosingQuery { call, .. } => typer.type_of(call),
         ast::Expr::SubqueryResult {
             subquery_id,

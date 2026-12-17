@@ -1,5 +1,6 @@
 use super::*;
 use crate::dialect::CastDecision;
+use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::types::StrictType;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
@@ -32,6 +33,11 @@ pub enum NoConstantOptReason {
     /// Each value reuses the same register, so hoisting would collapse
     /// all values into the last one.
     InListEphemeral,
+    /// A BEFORE trigger of the statement assigns to the column, so it writes
+    /// the register of the column for each row. A constant that the statement
+    /// loads into that register one time keeps the value that the trigger set
+    /// for an earlier row.
+    TriggerAssignment,
 }
 
 /// Controls how binary expressions are emitted.
@@ -91,8 +97,8 @@ pub fn resolve_expr(
     // As in SQLite, a constant that calls a function is not reused: the
     // translation of some functions depends on where they are called, such as
     // `union_value()` on the column it writes.
-    let reusable =
-        expr.is_constant(resolver) && !walk::expr_contains_function(expr, resolver, |_| true)?;
+    let reusable = expr.is_constant(resolver)
+        && !walk::expr_contains_function(expr, &resolver.catalog, |_| true)?;
     if reusable {
         if let Some(reg) = program.reusable_constant_register(expr) {
             return Ok(reg);
@@ -158,7 +164,9 @@ pub fn translate_expr(
         target_register,
         resolver,
     )? {
-        translate_expr_by_kind(program, referenced_tables, expr, target_register, resolver)?;
+        program.compile_nested_expr(|program| {
+            translate_expr_by_kind(program, referenced_tables, expr, target_register, resolver)
+        })?;
     }
 
     if let Some(span) = constant_span {
@@ -262,7 +270,31 @@ fn translate_expr_by_kind(
         ast::Expr::Like { .. } => {
             translate_like_expr(program, referenced_tables, expr, target_register, resolver)
         }
-        ast::Expr::Literal(lit) => emit_literal(program, lit, target_register),
+        // The dialect gives the value of its keyword when the statement runs,
+        // because the value can be different in the next run of a prepared
+        // statement.
+        ast::Expr::Literal(ast::Literal::Keyword(word))
+            if resolver.catalog.dialect.is_value_keyword(word) =>
+        {
+            emit_function_call(
+                program,
+                FuncCtx::new(Func::Dialect(word.clone()), 0),
+                &[],
+                target_register,
+            )?;
+            Ok(target_register)
+        }
+        ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
+            emit_literal(program, lit, target_register)
+        }
+        ast::Expr::TypedCall { function, args, .. } => translate_typed_call(
+            program,
+            referenced_tables,
+            *function,
+            args,
+            target_register,
+            resolver,
+        ),
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
         }
@@ -904,7 +936,6 @@ fn translate_cast_expr(
                 emit_array_leaf_loop(
                     program,
                     target_register,
-                    tn.array_dimensions,
                     ArrayInput::Text(&crate::vdbe::insn::ArrayEncodeTarget::Cast),
                     |program, leaf_reg| {
                         emit_custom_type_cast(program, resolved, &element_type, leaf_reg, resolver)
@@ -922,8 +953,10 @@ fn translate_cast_expr(
                     Some(resolved) => resolved.primitive,
                     None => cast_type_name.clone(),
                 };
+            // emit_array_encode_as() reads the type of the elements from a
+            // column. No code reads the name of this column.
             let mut column = Column::new(
-                None,
+                "cast".to_string(),
                 element_type_name,
                 None,
                 None,
@@ -986,15 +1019,9 @@ fn emit_output_before_cast(
     if dimensions == 0 {
         return emit_output_for_other_type(program, type_def, &target, reg, resolver);
     }
-    emit_array_leaf_loop(
-        program,
-        reg,
-        dimensions,
-        ArrayInput::Blob,
-        |program, leaf_reg| {
-            emit_output_for_other_type(program, type_def, &target, leaf_reg, resolver)
-        },
-    )
+    emit_array_leaf_loop(program, reg, ArrayInput::Blob, |program, leaf_reg| {
+        emit_output_for_other_type(program, type_def, &target, leaf_reg, resolver)
+    })
 }
 
 /// Whether `expr` is a call that reads an element of an array, written without parentheses.
@@ -1003,6 +1030,77 @@ fn is_array_element_call(expr: &ast::Expr) -> bool {
         expr,
         ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("array_element")
     )
+}
+
+/// `array[i]`. A chain `array[i][j]` is one subscript of an array of more dimensions, so every
+/// call but the outermost gives the inner array. `inner` says that the call is not the outermost.
+fn translate_array_element(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    args: &[Box<ast::Expr>],
+    dest: usize,
+    inner: bool,
+) -> Result<usize> {
+    let subscript = subscript_of_type(referenced_tables, resolver, &args[0]);
+    let array_reg = program.alloc_register();
+    match args[0].as_ref() {
+        ast::Expr::FunctionCall { args: chained, .. } if is_array_element_call(&args[0]) => {
+            translate_array_element(
+                program,
+                referenced_tables,
+                resolver,
+                chained,
+                array_reg,
+                true,
+            )?;
+        }
+        array => {
+            translate_expr(program, referenced_tables, array, array_reg, resolver)?;
+        }
+    }
+    let index_reg = program.alloc_register();
+    translate_expr(program, referenced_tables, &args[1], index_reg, resolver)?;
+    program.emit_insn(Insn::ArrayElement {
+        array_reg,
+        index_reg,
+        dest,
+        inner,
+        subscript,
+    });
+    Ok(dest)
+}
+
+/// Whether the operands of `ARRAY[args]` are arrays.
+fn array_constructor_of_arrays(
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    args: &[Box<ast::Expr>],
+) -> bool {
+    let env = TypeEnv::new(referenced_tables, resolver);
+    args.iter()
+        .any(|arg| super::expr_type::type_of(arg, &env).is_array())
+}
+
+fn translate_make_array(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+    args: &[&ast::Expr],
+    dest: usize,
+    elements_are_arrays: bool,
+) -> Result<usize> {
+    let start_reg = program.alloc_registers(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
+    }
+    program.emit_insn(Insn::MakeArray {
+        start_reg,
+        count: args.len(),
+        elements_are_arrays,
+        dest,
+    });
+    Ok(dest)
 }
 
 /// The subscripts of the type of `expr`, when it has a registered type that has them.
@@ -1034,7 +1132,8 @@ pub(crate) fn apply_dialect_cast(
     let Some(type_name) = type_name else {
         return Ok(CastDecision::EngineRules);
     };
-    use super::expr_type::{cast_source_of, type_ref_of_name, written_type_params};
+
+    use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
     let source = || {
         cast_source_of(
             operand,
@@ -1042,15 +1141,19 @@ pub(crate) fn apply_dialect_cast(
             resolver.schema(),
         )
     };
-    let target = type_ref_of_name(
-        &crate::util::dequote(&type_name.name),
-        type_name.array_dimensions,
-        written_type_params(type_name)
-            .into_iter()
-            .map(|param| *param)
-            .collect(),
+    let target = cast_target_of(
+        type_ref_of_name(
+            &crate::util::dequote(&type_name.name),
+            type_name.array_dimensions,
+            written_type_params(type_name)
+                .into_iter()
+                .map(|param| *param)
+                .collect(),
+            resolver.schema(),
+        ),
         resolver.schema(),
-    );
+    )?;
+
     resolver
         .catalog
         .dialect
@@ -1190,24 +1293,37 @@ fn translate_function_call_expr(
 ) -> Result<usize> {
     let ast::Expr::FunctionCall {
         name,
-        distinctness: _,
+        distinctness,
         args,
         filter_over,
-        order_by: _,
-        within_group: _,
+        order_by,
+        within_group,
         schema_expr,
     } = expr
     else {
         unreachable!("translate_function_call_expr expects Expr::FunctionCall");
     };
     let args_count = args.len();
-    let func_type = resolver.resolve_function(name.as_str(), args_count)?;
-
-    if func_type.is_none() {
-        crate::bail_parse_error!("no such function: {}", name.as_str());
+    // Binding inlines the calls it sees. An expression that is compiled
+    // without binding, like a column default, gets here.
+    if let Some(inlined) = resolver.catalog.inline_function_call(
+        name.as_str(),
+        args,
+        AggregateClauses::new(distinctness, order_by, within_group, filter_over),
+        program.depth_of_compiled_expr(),
+        WrittenCall::InDefinition,
+    )? {
+        return translate_expr(
+            program,
+            referenced_tables,
+            &inlined,
+            target_register,
+            resolver,
+        );
     }
-
-    let func = func_type.unwrap();
+    let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
+        crate::bail_parse_error!("no such function: {}", name.as_str());
+    };
     let collation = if func.needs_collation() {
         first_collation(
             args.iter()
@@ -1217,7 +1333,9 @@ fn translate_function_call_expr(
         CollationSeq::BINARY
     };
     let func_ctx = FuncCtx {
-        pure_call: schema_expr.0,
+        pure_call: schema_expr
+            .0
+            .filter(|kind| *kind != ast::SchemaExprKind::ColumnDefault),
         func,
         arg_count: crate::vdbe::insn::to_u32(args_count),
         collation,
@@ -1357,21 +1475,26 @@ fn translate_function_call_expr(
                 // Arity and custom-types checks are done at bind time
                 // in validate_custom_type_function_call.
                 ScalarFunc::Array => {
-                    translate_variadic_insn!(
+                    let elements_are_arrays =
+                        array_constructor_of_arrays(referenced_tables, resolver, args);
+                    let values: Vec<&ast::Expr> = args.iter().map(|arg| arg.as_ref()).collect();
+                    translate_make_array(
                         program,
                         referenced_tables,
                         resolver,
-                        args,
+                        &values,
                         target_register,
-                        MakeArray
+                        elements_are_arrays,
                     )
                 }
-                ScalarFunc::ArrayElement => {
-                    let subscript = subscript_of_type(referenced_tables, resolver, &args[0]);
-                    translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
-                                [array_reg <- 0, index_reg <- 1],
-                                Insn::ArrayElement { array_reg, index_reg, dest: target_register, subscript })
-                }
+                ScalarFunc::ArrayElement => translate_array_element(
+                    program,
+                    referenced_tables,
+                    resolver,
+                    args,
+                    target_register,
+                    false,
+                ),
                 ScalarFunc::ArraySetElement => {
                     translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
                                 [array_reg <- 0, index_reg <- 1, value_reg <- 2],
@@ -1918,27 +2041,8 @@ fn translate_function_call_expr(
                 | ScalarFunc::StringToArray
                 | ScalarFunc::ArrayToString
                 | ScalarFunc::ArrayOverlap
-                | ScalarFunc::ArrayContainsAll => translate_call(program),
-                ScalarFunc::Cardinality => {
-                    let env = TypeEnv::new(referenced_tables, resolver);
-                    let dimensions = type_of(&args[0], &env).array_dimensions().max(1);
-                    let start_reg = program.alloc_registers(2);
-                    translate_expr(program, referenced_tables, &args[0], start_reg, resolver)?;
-                    program.emit_insn(Insn::Integer {
-                        value: i64::from(dimensions),
-                        dest: start_reg + 1,
-                    });
-                    emit_function_call(
-                        program,
-                        FuncCtx {
-                            arg_count: 2,
-                            ..func_ctx
-                        },
-                        &[start_reg, start_reg + 1],
-                        target_register,
-                    )?;
-                    Ok(target_register)
-                }
+                | ScalarFunc::ArrayContainsAll
+                | ScalarFunc::Cardinality => translate_call(program),
                 ScalarFunc::Record => {
                     // A record is stored as an array of the values of its
                     // fields. The names of the fields are in its type.
@@ -1951,24 +2055,30 @@ fn translate_function_call_expr(
                             "record() takes a name and a value for each field"
                         );
                     }
-                    let values: Vec<&Box<ast::Expr>> = args.iter().skip(1).step_by(2).collect();
-                    translate_variadic_insn!(
+                    let values: Vec<&ast::Expr> = args
+                        .iter()
+                        .skip(1)
+                        .step_by(2)
+                        .map(|arg| arg.as_ref())
+                        .collect();
+                    translate_make_array(
                         program,
                         referenced_tables,
                         resolver,
-                        values,
+                        &values,
                         target_register,
-                        MakeArray
+                        false,
                     )
                 }
                 ScalarFunc::StructPack => {
-                    translate_variadic_insn!(
+                    let values: Vec<&ast::Expr> = args.iter().map(|arg| arg.as_ref()).collect();
+                    translate_make_array(
                         program,
                         referenced_tables,
                         resolver,
-                        args,
+                        &values,
                         target_register,
-                        MakeArray
+                        false,
                     )
                 }
                 ScalarFunc::UnionValueFunc => {
@@ -1977,7 +2087,7 @@ fn translate_function_call_expr(
                     // union_value('tag', val): resolve the tag against the
                     // target column's union type. The target is set by
                     // INSERT/UPDATE/UPSERT before translating the value.
-                    let Some(ref union_td) = program.target_union_type else {
+                    let Some(union_td) = program.target_union_type().cloned() else {
                         return Err(crate::LimboError::ParseError(
                                     "union_value() can only be used in INSERT/UPDATE targeting a union-typed column".to_string()
                                 ));
@@ -1989,21 +2099,23 @@ fn translate_function_call_expr(
                             union_td.display_name()
                         )));
                     };
-                    // If the variant's type is itself a union, set
-                    // target_union_type so nested union_value() resolves
-                    // against the inner union type, not the outer one.
-                    let inner_union_td = resolver
-                        .schema()
-                        .get_type_def_unchecked(&variant.type_name)
-                        .filter(|td| td.is_union())
-                        .cloned();
-                    let prev = program.target_union_type.take();
-                    program.target_union_type = inner_union_td;
+                    // If the variant's type is itself a union, a nested
+                    // union_value() resolves against the inner union type,
+                    // not the outer one.
                     let value_reg = program.alloc_register();
-                    let result =
-                        translate_expr(program, referenced_tables, &args[1], value_reg, resolver);
-                    program.target_union_type = prev;
-                    result?;
+                    program.with_target_union_type(
+                        resolver.schema(),
+                        &variant.type_name,
+                        |program| {
+                            translate_expr(
+                                program,
+                                referenced_tables,
+                                &args[1],
+                                value_reg,
+                                resolver,
+                            )
+                        },
+                    )?;
                     program.emit_insn(Insn::UnionPack {
                         tag_index,
                         value_reg,
@@ -2065,15 +2177,24 @@ fn translate_function_call_expr(
                     target_register,
                     func_ctx,
                 ),
-                ScalarFunc::CurrVal => {
+                ScalarFunc::CurrVal | ScalarFunc::CurrValOfComputedName => {
                     let runtime_args = qualify_sequence_argument(args, resolver);
+                    // The statement computes a name that is not a string
+                    // literal when it runs, and looks it up then.
+                    let func = match args.first().map(AsRef::as_ref) {
+                        Some(ast::Expr::Literal(ast::Literal::String(_))) => ScalarFunc::CurrVal,
+                        _ => ScalarFunc::CurrValOfComputedName,
+                    };
                     translate_function(
                         program,
                         runtime_args.as_deref().unwrap_or(args),
                         referenced_tables,
                         resolver,
                         target_register,
-                        func_ctx,
+                        FuncCtx {
+                            func: Func::Scalar(func),
+                            ..func_ctx
+                        },
                     )
                 }
             }
@@ -2192,11 +2313,7 @@ fn translate_function_call_star_expr(
                     // Add column name as a string literal
                     // Note: ast::Literal::String values must be wrapped in single quotes
                     // because sanitize_string() strips the first and last character
-                    let col_name = col
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("column{}", col_idx + 1));
-                    let quoted_col_name = format!("'{col_name}'");
+                    let quoted_col_name = format!("'{}'", col.name);
                     args.push(Box::new(ast::Expr::Literal(ast::Literal::String(
                         quoted_col_name,
                     ))));
@@ -3092,8 +3209,7 @@ fn translate_unary_expr(
             translate_expr(program, referenced_tables, expr, target_register, resolver)
         }
         (UnaryOperator::Negative, ast::Expr::Literal(ast::Literal::Numeric(numeric_value))) => {
-            let numeric_value = "-".to_owned() + numeric_value;
-            match parse_numeric_literal(&numeric_value)? {
+            match parse_negated_numeric_literal(numeric_value)? {
                 Value::Numeric(Numeric::Integer(int_value)) => {
                     program.emit_insn(Insn::Integer {
                         value: int_value,
@@ -3197,8 +3313,9 @@ fn translate_parameter_expr(
         }
         ast::ParameterKind::Anonymous
         | ast::ParameterKind::Numbered
+        | ast::ParameterKind::Declared(_)
         | ast::ParameterKind::Named(_) => {
-            let index = program.register_parameter(parameter);
+            let index = program.parameters.register_parameter(parameter);
             program.emit_insn(Insn::Variable {
                 index,
                 dest: target_register,
@@ -3338,5 +3455,49 @@ fn translate_merged_column(
         }
     }
     program.preassign_label_to_next_insn(end_label);
+    Ok(target_register)
+}
+
+/// Emits a typed call. The function is found by its id, not its name, so a
+/// built-in function with the same name can't run.
+fn translate_typed_call(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    function: ast::FunctionId,
+    args: &[Box<ast::Expr>],
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    // The typer types all nodes of an expression or none. An untyped argument
+    // means a rewrite broke that. A register holds a value that a statement
+    // assigns to a column. Its type is the dialect type of the expression that
+    // computed the value (dialect_assignment_cast).
+    turso_assert!(
+        args.iter().all(|arg| matches!(
+            arg.as_ref(),
+            ast::Expr::TypedConst { .. }
+                | ast::Expr::TypedCall { .. }
+                | ast::Expr::Column { .. }
+                | ast::Expr::Register { .. }
+        )),
+        "a typed call has an untyped argument"
+    );
+    let func = resolver.resolve_function_id(function, args.len())?;
+    let start = program.alloc_registers(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        translate_expr(program, referenced_tables, arg, start + i, resolver)?;
+    }
+    let func_ctx = FuncCtx {
+        pure_call: None,
+        func,
+        arg_count: crate::vdbe::insn::to_u32(args.len()),
+        // FIXME(pg-collation): BINARY works only because typed calls are
+        // integer functions. PostgreSQL passes the input collation
+        // (FuncExpr.inputcollid). Typed calls must carry it before text
+        // functions are typed.
+        collation: CollationSeq::BINARY,
+    };
+    let arg_registers: Vec<usize> = (start..start + args.len()).collect();
+    emit_function_call(program, func_ctx, &arg_registers, target_register)?;
     Ok(target_register)
 }

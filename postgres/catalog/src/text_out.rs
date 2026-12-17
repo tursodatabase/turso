@@ -25,7 +25,7 @@ pub(crate) fn push_vector<T: Display>(elements: &[T], out: &mut String) {
 /// when it has a double quote, a backslash, a brace, a comma or white
 /// space in it. In quotes, a backslash comes before each double quote and
 /// backslash.
-pub(crate) fn push_array<T: Display>(elements: &[T], out: &mut String) {
+pub fn push_array<T: Display>(elements: &[T], out: &mut String) {
     out.push('{');
     let mut text = String::new();
     for (position, element) in elements.iter().enumerate() {

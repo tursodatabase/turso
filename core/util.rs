@@ -120,10 +120,20 @@ const QUOTE_PAIRS: &[(char, char)] = &[
     ('\'', '\''), // string sometimes used as identifier quoting
 ];
 
-pub fn normalize_ident(identifier: &str) -> String {
-    // quotes normalization already happened in the parser layer (see Name ast node implementation)
-    // so, we only need to apply SQLite's ASCII-only identifier case folding.
-    identifier.to_ascii_lowercase()
+pub fn normalize_ident(rules: &dyn crate::schema::ident::IdentRules, identifier: &str) -> String {
+    rules.key(identifier).into_owned()
+}
+
+/// The name of a function, module, collation or pragma without the case of
+/// its ASCII letters. These names are not names of schema objects, so the
+/// rules of the dialect do not apply to them. A name without an uppercase
+/// ASCII letter is returned as it is, without a copy.
+pub fn fold_ascii_case(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
 }
 
 /// Escape a SQL string literal payload for safe interpolation inside single quotes.
@@ -216,7 +226,7 @@ pub fn table_name_for_error(name: &crate::ast::QualifiedName) -> String {
 /// Quote a SQL identifier with double quotes when necessary.
 /// Always safe to call — returns the bare name when no quoting is needed.
 pub fn quote_identifier(name: &str) -> String {
-    ast::Name::exact(name.to_string()).as_ident()
+    ast::Name::exact_str(name).as_ident()
 }
 
 pub const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
@@ -741,6 +751,38 @@ fn exprs_match(
             exprs_match(expr1, expr2, operands_can_swap, self_table)
         }
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
+        (
+            Expr::TypedConst {
+                value: value1,
+                ty: ty1,
+            },
+            Expr::TypedConst {
+                value: value2,
+                ty: ty2,
+            },
+        ) => ty1 == ty2 && check_literal_equivalency(value1, value2),
+        (
+            Expr::TypedCall {
+                function: function1,
+                args: args1,
+                result: result1,
+                comparison: _comparison1,
+            },
+            Expr::TypedCall {
+                function: function2,
+                args: args2,
+                result: result2,
+                comparison: _comparison2,
+            },
+        ) => {
+            function1 == function2
+                && result1 == result2
+                && args1.len() == args2.len()
+                && args1
+                    .iter()
+                    .zip(args2)
+                    .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
+        }
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
             op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table)
@@ -957,20 +999,6 @@ pub(crate) fn type_from_name(type_name: &str) -> (Type, bool) {
     }
 
     (Type::Numeric, false)
-}
-
-/// Older Turso versions kept the quotes of `"INTEGER"`, `'INTEGER'` and
-/// `` `INTEGER` `` when deciding whether an INTEGER PRIMARY KEY column is a
-/// rowid alias, and only removed the brackets of `[INTEGER]`. Existing
-/// databases depend on that, because a column that is not a rowid alias is
-/// stored in the record and has an automatic index.
-///
-/// An array type such as `INTEGER[]` is never a rowid alias, even though its
-/// element type name is `INTEGER`.
-pub(crate) fn is_rowid_alias_type(written_type: &ast::Type) -> bool {
-    !written_type.is_array()
-        && (written_type.name.eq_ignore_ascii_case("INTEGER")
-            || written_type.name.eq_ignore_ascii_case("[INTEGER]"))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -1428,7 +1456,15 @@ pub fn cast_real_to_integer(float: f64) -> std::result::Result<i64, ()> {
     Ok(int_val)
 }
 
-// we don't need to verify the numeric literal here, as it is already verified by the parser
+/// The value of the negation of a numeric literal, whose text may already carry a sign.
+pub fn parse_negated_numeric_literal(text: &str) -> Result<Value> {
+    match text.strip_prefix('-') {
+        Some(unsigned) => parse_numeric_literal(unsigned),
+        None => parse_numeric_literal(&format!("-{text}")),
+    }
+}
+
+/// The value of a decimal or hex numeric literal. Text that is neither is an error.
 pub fn parse_numeric_literal(text: &str) -> Result<Value> {
     if let Some(value) = parse_short_decimal_integer(text) {
         return Ok(Value::from_i64(value));
@@ -1460,9 +1496,11 @@ pub fn parse_numeric_literal(text: &str) -> Result<Value> {
     }
 
     let Some(StrToF64::Fractional(float) | StrToF64::Decimal(float)) =
-        crate::numeric::str_to_f64(text)
+        crate::numeric::str_to_f64(&text)
     else {
-        unreachable!();
+        return Err(LimboError::ParseError(format!(
+            "malformed numeric literal: {text}"
+        )));
     };
     Ok(Value::Numeric(crate::numeric::Numeric::Float(float)))
 }
@@ -1524,11 +1562,11 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
             return Ok(x != 0);
         }
     } else if let Expr::Name(name) = expr {
-        let ident = normalize_ident(name.as_str());
-        if TRUE_VALUES.contains(&ident.as_str()) {
+        let ident = fold_ascii_case(name.as_str());
+        if TRUE_VALUES.contains(&ident.as_ref()) {
             return Ok(true);
         }
-        if FALSE_VALUES.contains(&ident.as_str()) {
+        if FALSE_VALUES.contains(&ident.as_ref()) {
             return Ok(false);
         }
     }
@@ -1541,11 +1579,14 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
 /// Extract column name from an expression (e.g., for SELECT clauses).
 /// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
 /// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
-pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+pub fn extract_column_name_from_expr(
+    rules: &dyn crate::schema::ident::IdentRules,
+    expr: &ast::Expr,
+) -> Option<String> {
     let name = crate::translate::expr::column_reference_name(expr)?;
     match crate::translate::expr::skip_parens_and_collate(expr) {
         ast::Expr::Id(_) => Some(name.as_str().to_string()),
-        _ => Some(normalize_ident(name.as_str())),
+        _ => Some(normalize_ident(rules, name.as_str())),
     }
 }
 
@@ -1636,9 +1677,25 @@ pub enum SchemaExprOwner<'a> {
     Trigger(&'a Trigger),
 }
 
+impl<'a> SchemaExprOwner<'a> {
+    /// The name of the table or view that the expression belongs to,
+    /// directly or through one of its indexes, triggers or policies.
+    pub(crate) fn relation_name(&self) -> &'a str {
+        match *self {
+            Self::ColumnDefault { table, .. }
+            | Self::GeneratedColumn { table, .. }
+            | Self::CheckConstraint { table, .. }
+            | Self::Policy { table, .. } => table.name(),
+            Self::Index(index) => &index.table_name,
+            Self::View(name) | Self::MaterializedView(name) => name,
+            Self::Trigger(trigger) => &trigger.table_name,
+        }
+    }
+}
+
 impl std::fmt::Display for SchemaExprOwner<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let column_name = |column: &Column| column.name.as_deref().unwrap_or("?").to_string();
+        let column_name = |column: &Column| column.name.clone();
         match self {
             Self::ColumnDefault { table, column } => write!(
                 f,
@@ -1859,12 +1916,237 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
         | ast::Stmt::CreateSchema { .. }
         | ast::Stmt::CreateRole { .. }
         | ast::Stmt::DropRole { .. }
+        | ast::Stmt::CreateFunction { .. }
+        | ast::Stmt::DropFunction { .. }
         | ast::Stmt::Grant(_)
         | ast::Stmt::CreatePolicy(_)
         | ast::Stmt::DropPolicy { .. }
         | ast::Stmt::DropSchema { .. } => {}
     }
     Ok(())
+}
+
+pub(crate) use visit_mut::{visit_expr_with_subqueries_mut, visit_stmt_mut};
+
+/// The mutable walk over a statement: [visit_stmt_mut] and
+/// [visit_expr_with_subqueries_mut] give each expression to a closure, which
+/// can change it.
+mod visit_mut {
+    use super::{
+        ast, rewrite_from_clause_expressions, rewrite_select_expressions, walk_expr_mut, Result,
+        WalkControl,
+    };
+
+    /// The mutable form of [visit_stmt](super::visit_stmt): gives each
+    /// expression of a statement to `visitor`, so that `visitor` can change it.
+    /// It visits the expressions that [visit_stmt](super::visit_stmt) visits,
+    /// also in the WITH and RETURNING clauses and in all subqueries, except
+    /// the conflict targets of an UPSERT: the expressions between the
+    /// parentheses of `ON CONFLICT (...)`. A conflict target names a column
+    /// of the table that the INSERT writes, and it must match an index of that
+    /// table, so a rewrite does not change it. `visitor` gets an expression
+    /// before the expressions in it. In a SELECT, the order is the order of
+    /// [rewrite_select_expressions].
+    pub(crate) fn visit_stmt_mut<V>(stmt: &mut ast::Stmt, visitor: &mut V) -> Result<()>
+    where
+        V: FnMut(&mut ast::Expr) -> Result<()>,
+    {
+        match stmt {
+            ast::Stmt::Select(select) => visit_select_mut(select, visitor)?,
+            ast::Stmt::Insert {
+                with,
+                body,
+                returning,
+                ..
+            } => {
+                visit_with_mut(with.as_mut(), visitor)?;
+                if let ast::InsertBody::Select(select, upsert) = body {
+                    visit_select_mut(select, visitor)?;
+                    visit_upsert_mut(upsert.as_deref_mut(), visitor)?;
+                }
+                visit_result_columns_mut(returning, visitor)?;
+            }
+            ast::Stmt::Update(update) => {
+                visit_with_mut(update.with.as_mut(), visitor)?;
+                for set in &mut update.sets {
+                    visit_expr_with_subqueries_mut(&mut set.expr, visitor)?;
+                }
+                if let Some(from_clause) = &mut update.from {
+                    rewrite_from_clause_expressions(from_clause, &mut |expr: &mut ast::Expr| {
+                        visit_expr_and_subquery_mut(expr, visitor)
+                    })?;
+                }
+                if let Some(where_clause) = &mut update.where_clause {
+                    visit_expr_with_subqueries_mut(where_clause, visitor)?;
+                }
+                visit_result_columns_mut(&mut update.returning, visitor)?;
+            }
+            ast::Stmt::Delete {
+                with,
+                where_clause,
+                returning,
+                ..
+            } => {
+                visit_with_mut(with.as_mut(), visitor)?;
+                if let Some(where_clause) = where_clause {
+                    visit_expr_with_subqueries_mut(where_clause, visitor)?;
+                }
+                visit_result_columns_mut(returning, visitor)?;
+            }
+            ast::Stmt::Attach { expr, db_name, key } => {
+                visit_expr_with_subqueries_mut(expr, visitor)?;
+                visit_expr_with_subqueries_mut(db_name, visitor)?;
+                if let Some(key) = key {
+                    visit_expr_with_subqueries_mut(key, visitor)?;
+                }
+            }
+            ast::Stmt::Detach { name } => visit_expr_with_subqueries_mut(name, visitor)?,
+            ast::Stmt::Vacuum { into, .. } => {
+                if let Some(into) = into {
+                    visit_expr_with_subqueries_mut(into, visitor)?;
+                }
+            }
+            ast::Stmt::Pragma { body, .. } => {
+                if let Some(ast::PragmaBody::Equals(value) | ast::PragmaBody::Call(value)) = body {
+                    visit_expr_with_subqueries_mut(value, visitor)?;
+                }
+            }
+            ast::Stmt::CreateTable {
+                body: ast::CreateTableBody::AsSelect(select),
+                ..
+            } => visit_select_mut(select, visitor)?,
+            ast::Stmt::AlterTable(_)
+            | ast::Stmt::AlterType { .. }
+            | ast::Stmt::Analyze { .. }
+            | ast::Stmt::Begin { .. }
+            | ast::Stmt::Commit { .. }
+            | ast::Stmt::CreateIndex { .. }
+            | ast::Stmt::CreateTable { .. }
+            | ast::Stmt::CreateTrigger { .. }
+            | ast::Stmt::CreateView { .. }
+            | ast::Stmt::CreateMaterializedView { .. }
+            | ast::Stmt::CreateVirtualTable(_)
+            | ast::Stmt::CreateType { .. }
+            | ast::Stmt::CreateDomain { .. }
+            | ast::Stmt::DropIndex { .. }
+            | ast::Stmt::DropTable { .. }
+            | ast::Stmt::DropTrigger { .. }
+            | ast::Stmt::DropView { .. }
+            | ast::Stmt::DropType { .. }
+            | ast::Stmt::DropDomain { .. }
+            | ast::Stmt::Reindex { .. }
+            | ast::Stmt::Release { .. }
+            | ast::Stmt::Rollback { .. }
+            | ast::Stmt::Savepoint { .. }
+            | ast::Stmt::Optimize { .. }
+            | ast::Stmt::CreateSequence { .. }
+            | ast::Stmt::DropSequence { .. }
+            | ast::Stmt::AlterSequenceOwnedBy { .. }
+            | ast::Stmt::CreateSchema { .. }
+            | ast::Stmt::CreateRole { .. }
+            | ast::Stmt::DropRole { .. }
+            | ast::Stmt::CreateFunction { .. }
+            | ast::Stmt::DropFunction { .. }
+            | ast::Stmt::Grant(_)
+            | ast::Stmt::CreatePolicy(_)
+            | ast::Stmt::DropPolicy { .. }
+            | ast::Stmt::DropSchema { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn visit_with_mut<V>(with: Option<&mut ast::With>, visitor: &mut V) -> Result<()>
+    where
+        V: FnMut(&mut ast::Expr) -> Result<()>,
+    {
+        for cte in with.into_iter().flat_map(|with| &mut with.ctes) {
+            visit_select_mut(&mut cte.select, visitor)?;
+        }
+        Ok(())
+    }
+
+    /// Visits the expressions of each UPSERT clause, except its conflict
+    /// targets (see [visit_stmt_mut]).
+    fn visit_upsert_mut<V>(mut upsert: Option<&mut ast::Upsert>, visitor: &mut V) -> Result<()>
+    where
+        V: FnMut(&mut ast::Expr) -> Result<()>,
+    {
+        while let Some(clause) = upsert {
+            if let Some(index) = &mut clause.index {
+                if let Some(where_clause) = &mut index.where_clause {
+                    visit_expr_with_subqueries_mut(where_clause, visitor)?;
+                }
+            }
+            if let ast::UpsertDo::Set { sets, where_clause } = &mut clause.do_clause {
+                for set in sets {
+                    visit_expr_with_subqueries_mut(&mut set.expr, visitor)?;
+                }
+                if let Some(where_clause) = where_clause {
+                    visit_expr_with_subqueries_mut(where_clause, visitor)?;
+                }
+            }
+            upsert = clause.next.as_deref_mut();
+        }
+        Ok(())
+    }
+
+    fn visit_result_columns_mut<V>(columns: &mut [ast::ResultColumn], visitor: &mut V) -> Result<()>
+    where
+        V: FnMut(&mut ast::Expr) -> Result<()>,
+    {
+        for column in columns {
+            if let ast::ResultColumn::Expr(expr, _) = column {
+                visit_expr_with_subqueries_mut(expr, visitor)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The mutable form of [visit_select](super::visit_select), in the order of
+    /// [rewrite_select_expressions].
+    fn visit_select_mut<V>(select: &mut ast::Select, visitor: &mut V) -> Result<()>
+    where
+        V: FnMut(&mut ast::Expr) -> Result<()>,
+    {
+        rewrite_select_expressions(select, &mut |expr: &mut ast::Expr| {
+            visit_expr_and_subquery_mut(expr, visitor)
+        })
+    }
+
+    /// The mutable form of
+    /// [visit_expr_with_subqueries](super::visit_expr_with_subqueries): gives
+    /// `expr`, each expression in it and the expressions of its subqueries to
+    /// `visitor`.
+    pub(crate) fn visit_expr_with_subqueries_mut<V>(
+        expr: &mut ast::Expr,
+        visitor: &mut V,
+    ) -> Result<()>
+    where
+        V: FnMut(&mut ast::Expr) -> Result<()>,
+    {
+        walk_expr_mut(expr, &mut |expr: &mut ast::Expr| -> Result<WalkControl> {
+            visit_expr_and_subquery_mut(expr, visitor)?;
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(())
+    }
+
+    /// Gives `expr` to `visitor`, and then the expressions of the subquery that
+    /// `expr` holds, if it holds one. The walk over the expression visits the
+    /// other expressions in `expr`.
+    fn visit_expr_and_subquery_mut<V>(expr: &mut ast::Expr, visitor: &mut V) -> Result<()>
+    where
+        V: FnMut(&mut ast::Expr) -> Result<()>,
+    {
+        visitor(expr)?;
+        if let ast::Expr::Subquery(select)
+        | ast::Expr::Exists(select)
+        | ast::Expr::InSelect { rhs: select, .. } = expr
+        {
+            visit_select_mut(select, visitor)?;
+        }
+        Ok(())
+    }
 }
 
 /// Walk a trigger: its WHEN clause and its commands, and its own table first
@@ -2183,10 +2465,7 @@ pub fn visit_expr_with_subqueries<V: AstVisitor>(expr: &ast::Expr, visitor: &mut
 
 /// Rewrite all expressions in a SELECT tree, including CTEs, compounds, ORDER BY,
 /// LIMIT/OFFSET, FROM/JOIN subqueries, and window clauses.
-pub(crate) fn rewrite_select_expressions<F>(
-    select: &mut ast::Select,
-    rewrite_expr: &mut F,
-) -> Result<()>
+pub fn rewrite_select_expressions<F>(select: &mut ast::Select, rewrite_expr: &mut F) -> Result<()>
 where
     F: FnMut(&mut ast::Expr) -> Result<()>,
 {
@@ -2496,10 +2775,10 @@ fn reject_cross_db_qualified_name(
         return Ok(());
     }
     if let Some(table_db_name) = &qualified_name.namespace {
-        let is_cross_db = resolver
-            .catalog
-            .namespace_database_id(&normalize_ident(table_db_name.as_str()))
-            != Some(view_database_id);
+        let is_cross_db = resolver.catalog.namespace_database_id(&normalize_ident(
+            resolver.schema().ident_rules(),
+            table_db_name.as_str(),
+        )) != Some(view_database_id);
         if is_cross_db {
             return Err(crate::LimboError::ParseError(format!(
                 "view cannot reference table in attached database: {qualified_name}"
@@ -2509,9 +2788,9 @@ fn reject_cross_db_qualified_name(
     Ok(())
 }
 
-/// Returns true if the expression tree references a column whose normalized
-/// name equals `col_name_normalized`.
-pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str) -> bool {
+/// Returns true if the expression tree references a column whose name equals
+/// `col_name` without the case of its ASCII letters.
+pub(crate) fn check_expr_references_column(expr: &ast::Expr, col_name: &str) -> bool {
     let mut found = false;
     // The closure is infallible, so walk_expr cannot fail.
     let _ = walk_expr(expr, &mut |e| {
@@ -2520,13 +2799,13 @@ pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str)
         }
         match e {
             ast::Expr::Id(name) | ast::Expr::Name(name) => {
-                if name.as_str().eq_ignore_ascii_case(col_name_normalized) {
+                if name.as_str().eq_ignore_ascii_case(col_name) {
                     found = true;
                     return Ok(WalkControl::SkipChildren);
                 }
             }
             ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-                if col.as_str().eq_ignore_ascii_case(col_name_normalized) {
+                if col.as_str().eq_ignore_ascii_case(col_name) {
                     found = true;
                     return Ok(WalkControl::SkipChildren);
                 }
@@ -2536,6 +2815,31 @@ pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str)
         Ok(WalkControl::Continue)
     });
     found
+}
+
+/// The expression of `SELECT <expr>` without FROM or any other clause.
+pub(crate) fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
+    if select.with.is_some()
+        || !select.body.compounds.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+    {
+        return None;
+    }
+    match &select.body.select {
+        ast::OneSelect::Select {
+            distinctness: None,
+            columns,
+            from: None,
+            where_clause: None,
+            group_by: None,
+            window_clause,
+        } if window_clause.is_empty() => match columns.as_slice() {
+            [ast::ResultColumn::Expr(expr, _)] => Some(expr),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2548,11 +2852,23 @@ pub mod tests {
 
     #[test]
     fn test_normalize_ident() {
-        assert_eq!(normalize_ident("foo"), "foo");
-        assert_eq!(normalize_ident("FOO"), "foo");
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "foo"),
+            "foo"
+        );
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "FOO"),
+            "foo"
+        );
         // SQLite folds only ASCII; non-ASCII bytes pass through untouched.
-        assert_eq!(normalize_ident("ὈΔΥΣΣΕΎΣ"), "ὈΔΥΣΣΕΎΣ");
-        assert_eq!(normalize_ident("Foo_ΔΥΣ"), "foo_ΔΥΣ");
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "ὈΔΥΣΣΕΎΣ"),
+            "ὈΔΥΣΣΕΎΣ"
+        );
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "Foo_ΔΥΣ"),
+            "foo_ΔΥΣ"
+        );
     }
 
     #[test]
@@ -3748,6 +4064,25 @@ pub mod tests {
     }
 
     #[test]
+    fn test_parse_numeric_literal_malformed_is_an_error() {
+        for text in ["0o17", "0b101", "0x", "abc", "1e", "--1"] {
+            assert!(parse_numeric_literal(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_parse_negated_numeric_literal_of_a_signed_text() {
+        assert_eq!(
+            parse_negated_numeric_literal("-1").unwrap(),
+            Value::from_i64(1)
+        );
+        assert_eq!(
+            parse_negated_numeric_literal("1").unwrap(),
+            Value::from_i64(-1)
+        );
+    }
+
+    #[test]
     fn test_parse_numeric_literal_integer() {
         assert_eq!(parse_numeric_literal("123").unwrap(), Value::from_i64(123));
         assert_eq!(parse_numeric_literal("0").unwrap(), Value::from_i64(0));
@@ -3990,5 +4325,129 @@ pub mod tests {
 
         let named = Expr::Parameter(Parameter::named(":x", 1.try_into().unwrap()));
         assert!(try_capture_parameters(&named, &query).is_none());
+    }
+
+    /// `SELECT expr`.
+    fn select_of(expr: Expr) -> ast::Select {
+        ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ast::ResultColumn::Expr(Box::new(expr), None)],
+                    from: None,
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: vec![],
+                },
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        }
+    }
+
+    fn id(name: &str) -> Expr {
+        Expr::Id(Name::exact(name.to_string()))
+    }
+
+    /// The names of the identifiers that `visit_stmt_mut` visits in `stmt`, in
+    /// the order of the visits. The function checks that `visit_stmt` then
+    /// finds no identifier: the visit got to each one.
+    fn identifiers_visited_mut(mut stmt: ast::Stmt) -> Vec<String> {
+        let visited = replace_identifiers(&mut stmt);
+        walk_stmt_expressions(&stmt, &mut |expr: &Expr| {
+            assert!(!matches!(expr, Expr::Id(_)), "{expr:?} was not visited");
+            Ok(WalkControl::Continue)
+        })
+        .unwrap();
+        visited
+    }
+
+    /// Replaces each identifier that `visit_stmt_mut` visits in `stmt` with
+    /// NULL. Returns the names of the identifiers, in the order of the visits.
+    fn replace_identifiers(stmt: &mut ast::Stmt) -> Vec<String> {
+        let mut visited = Vec::new();
+        visit_stmt_mut(stmt, &mut |expr: &mut Expr| {
+            if let Expr::Id(name) = expr {
+                visited.push(name.as_str().to_string());
+                *expr = Expr::Literal(Literal::Null);
+            }
+            Ok(())
+        })
+        .unwrap();
+        visited
+    }
+
+    #[test]
+    fn visit_stmt_mut_visits_with_subqueries_and_returning() {
+        // WITH c AS (SELECT a) DELETE FROM t WHERE EXISTS (SELECT b) RETURNING c
+        let delete = ast::Stmt::Delete {
+            with: Some(ast::With {
+                recursive: false,
+                ctes: vec![ast::CommonTableExpr {
+                    tbl_name: Name::exact("c".to_string()),
+                    columns: vec![],
+                    materialized: ast::Materialized::Any,
+                    select: select_of(id("a")),
+                }],
+            }),
+            tbl_name: ast::QualifiedName::single(Name::exact("t".to_string())),
+            indexed: None,
+            where_clause: Some(Box::new(Expr::Exists(Box::new(select_of(id("b")))))),
+            returning: vec![ast::ResultColumn::Expr(Box::new(id("c")), None)],
+            truncate: false,
+        };
+        assert_eq!(identifiers_visited_mut(delete), ["a", "b", "c"]);
+    }
+
+    /// INSERT INTO t SELECT a ON CONFLICT (b) WHERE c DO UPDATE SET x = d WHERE e
+    /// RETURNING f
+    fn upsert_insert() -> ast::Stmt {
+        ast::Stmt::Insert {
+            with: None,
+            or_conflict: None,
+            tbl_name: ast::QualifiedName::single(Name::exact("t".to_string())),
+            columns: vec![],
+            body: ast::InsertBody::Select(
+                select_of(id("a")),
+                Some(Box::new(ast::Upsert {
+                    index: Some(ast::UpsertIndex {
+                        targets: vec![ast::SortedColumn {
+                            expr: Box::new(id("b")),
+                            order: None,
+                            nulls: None,
+                        }],
+                        where_clause: Some(Box::new(id("c"))),
+                    }),
+                    do_clause: ast::UpsertDo::Set {
+                        sets: vec![ast::Set {
+                            col_names: vec![Name::exact("x".to_string())],
+                            expr: Box::new(id("d")),
+                        }],
+                        where_clause: Some(Box::new(id("e"))),
+                    },
+                    next: None,
+                })),
+            ),
+            returning: vec![ast::ResultColumn::Expr(Box::new(id("f")), None)],
+            overriding_system_value: false,
+            default_columns: vec![],
+        }
+    }
+
+    #[test]
+    fn visit_stmt_mut_visits_upsert_except_its_conflict_targets() {
+        let mut insert = upsert_insert();
+        assert_eq!(replace_identifiers(&mut insert), ["a", "c", "d", "e", "f"]);
+        let ast::Stmt::Insert {
+            body: ast::InsertBody::Select(_, Some(upsert)),
+            ..
+        } = &insert
+        else {
+            panic!("the statement is an UPSERT");
+        };
+        let target = &upsert.index.as_ref().unwrap().targets[0].expr;
+        assert!(matches!(target.as_ref(), Expr::Id(name) if name.as_str() == "b"));
     }
 }

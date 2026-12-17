@@ -61,7 +61,7 @@ impl IntegerType {
         }
     }
 
-    fn out_of_range(self) -> turso_core::LimboError {
+    pub(super) fn out_of_range(self) -> turso_core::LimboError {
         sqlstate_error(
             SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             format!("{} out of range", self.sql_name()),
@@ -268,10 +268,6 @@ impl Type for IntegerType {
 
     fn range_offsets(&self) -> RangeOffsets {
         RangeOffsets::Integer
-    }
-
-    fn can_be_rowid_alias(&self) -> bool {
-        true
     }
 
     /// FIXME(pg-catalog): The operators that a pg_operator row takes with exactly the types of the operands run the function of the row (see `IntegerOperator`). These signatures run SQLite's operator for every other pair, such as `smallint % integer` and `integer + numeric`, where PostgreSQL casts an operand first. The implicit casts of pg_cast replace this.

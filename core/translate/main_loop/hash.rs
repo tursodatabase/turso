@@ -60,7 +60,7 @@ pub(super) enum HashBuildPlan<'a, 'plan> {
 }
 
 impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     /// Capture the immutable inputs needed to decide whether to reuse or build.
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
@@ -566,7 +566,7 @@ pub(super) struct HashProbeSetupEmitter<'a, 'plan> {
 }
 
 impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
         t_ctx: &'a mut TranslateCtx<'plan>,
@@ -1255,12 +1255,11 @@ impl GraceHashLoop {
             target_pc: grace_advance,
         });
 
-        // Re-position probe cursor via SeekRowid
-        program.emit_insn(Insn::SeekRowid {
-            cursor_id: probe_cursor_id,
-            src_reg: probe_rowid_reg,
-            target_pc: grace_probe_top,
-        });
+        // FULL OUTER emits a probe row that has no match, so the probe cursor
+        // must be on that row before the miss path runs.
+        if is_full_outer {
+            emit_grace_probe_seek(program, probe_cursor_id, probe_rowid_reg, grace_probe_top);
+        }
 
         // For FULL OUTER, HashProbe miss needs to go to the outer-check path
         // (emit unmatched probe row with NULL build columns).
@@ -1283,6 +1282,13 @@ impl GraceHashLoop {
             num_payload: to_u32(num_payload),
             probe_rowid_reg: None, // grace-only: HashGraceLoadPartition already loaded this partition
         });
+
+        // Other join types read the probe row only when it matches, so a probe
+        // row without a match is not read again from the probe table. The
+        // HashNext loop below keeps the cursor on this row for its next matches.
+        if !is_full_outer {
+            emit_grace_probe_seek(program, probe_cursor_id, probe_rowid_reg, grace_probe_top);
+        }
 
         // Jump INTO the shared inner body (conditions, result columns, aggregation).
         // The IfPos dispatch before the main loop's HashNext will route back here.
@@ -1445,4 +1451,19 @@ impl GraceHashLoop {
         program.preassign_label_to_next_insn(grace_done);
         Ok(())
     }
+}
+
+/// Put the probe cursor back on the buffered probe row that the grace loop
+/// is processing.
+fn emit_grace_probe_seek(
+    program: &mut ProgramBuilder,
+    probe_cursor_id: CursorID,
+    probe_rowid_reg: usize,
+    grace_probe_top: BranchOffset,
+) {
+    program.emit_insn(Insn::SeekRowid {
+        cursor_id: probe_cursor_id,
+        src_reg: probe_rowid_reg,
+        target_pc: grace_probe_top,
+    });
 }

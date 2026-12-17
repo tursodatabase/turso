@@ -105,7 +105,8 @@ impl Vector {
         let Ok(array) = ArrayValue::decode(blob) else {
             return false;
         };
-        (array.lower_bound == LOWER_BOUND || array.elements.is_empty())
+        array.dimensions == 1
+            && (array.lower_bound == LOWER_BOUND || array.elements.is_empty())
             && array.elements.iter().all(|element| match element {
                 Value::Numeric(Numeric::Integer(number)) => {
                     self.element(i128::from(*number)) == Some(*number)
@@ -117,6 +118,7 @@ impl Vector {
 
 fn encode(elements: Vec<Value>) -> Result<Value> {
     ArrayValue {
+        dimensions: 1,
         lower_bound: LOWER_BOUND,
         elements,
     }

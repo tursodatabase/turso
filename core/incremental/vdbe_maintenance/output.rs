@@ -3,7 +3,8 @@ use super::stream::{open_ephemeral_delta, ArrangementHandle, DeltaIdentity, Ephe
 use crate::incremental::dag;
 use crate::schema::BTreeTable;
 use crate::sync::Arc;
-use crate::vdbe::builder::ProgramBuilder;
+use crate::vdbe::builder::{CursorType, ProgramBuilder};
+use crate::vdbe::insn::Insn;
 use crate::{LimboError, Result};
 
 /// The complete physical output contract of one DAG node.
@@ -105,6 +106,38 @@ impl DeltaSource {
                 .map(Option::is_some)
                 .collect::<Vec<_>>()
                 .into(),
+        }
+    }
+
+    /// Returns a read cursor on the delta. On the delta of a base table, it
+    /// opens a cursor on the rows that the transaction changes. An ephemeral
+    /// delta is open already, so its cursor is the cursor of the stream.
+    pub(super) fn read_cursor(&self, program: &mut ProgramBuilder, view_name: &str) -> usize {
+        match self {
+            Self::BaseTable { table, .. } => {
+                let cursor_id = program.alloc_cursor_id(CursorType::ViewDelta {
+                    view_name: view_name.to_string(),
+                    table: table.clone(),
+                });
+                program.emit_insn(Insn::OpenRead {
+                    cursor_id,
+                    root_page: 0,
+                    db: 0,
+                });
+                cursor_id
+            }
+            Self::Ephemeral(channel) => channel.cursor_id,
+        }
+    }
+
+    /// The column of a read cursor on the delta that holds the signed weight
+    /// of a row.
+    pub(super) fn weight_column(&self) -> usize {
+        match self {
+            // A transaction-delta cursor keeps the weight after the columns of
+            // the table.
+            Self::BaseTable { table, .. } => table.columns().len(),
+            Self::Ephemeral(channel) => channel.weight_column,
         }
     }
 }
