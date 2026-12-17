@@ -1130,6 +1130,24 @@ expect {
     a
 }
 
+# An ON DELETE CASCADE action compares the child key with the collation of the
+# parent key column, BINARY when the column declares none, as SQLite's
+# fkActionTrigger does. The NOCASE collation of the child column does not
+# apply, so deleting 'abc' keeps the child row of 'ABC'.
+@cross-check-integrity
+test fk-on-delete-cascade-uses-default-collation-of-parent {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(k TEXT PRIMARY KEY);
+    CREATE TABLE c(k TEXT COLLATE NOCASE REFERENCES p ON DELETE CASCADE);
+    INSERT INTO p VALUES ('abc'), ('ABC');
+    INSERT INTO c VALUES ('ABC');
+    DELETE FROM p WHERE k = 'abc';
+    SELECT k FROM c;
+}
+expect {
+    ABC
+}
+
 @cross-check-integrity
 test fk-self-unique-mismatch {
     PRAGMA foreign_keys=ON;
@@ -3108,7 +3126,7 @@ expect error {
 }
 
 # Cascade fires a trigger that issues an UPDATE that fires another cascade.
-# Exercises the interaction between fkeys.rs (cascade emission) and trigger_exec.rs.
+# Exercises the interaction between fkeys.rs (cascade emission) and trigger_exec/mod.rs.
 @cross-check-integrity
 test fk-cascade-trigger-cascade {
     PRAGMA foreign_keys=ON;
@@ -3490,6 +3508,23 @@ test fk-noaction-delete-cascade-update {
 }
 expect {
     10|100
+}
+
+# One child row has an ON DELETE CASCADE key and an immediate NO ACTION key
+# to the same parent row. The cascade deletes the child row, so at the end of
+# the statement no row references the deleted parent (#9290).
+@cross-check-integrity
+test fk-cascade-and-noaction-keys-on-same-child-row {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+    CREATE TABLE c(pid REFERENCES p(id) ON DELETE CASCADE, pname REFERENCES p(name));
+    INSERT INTO p VALUES(1,'a');
+    INSERT INTO c VALUES(1,'a');
+    DELETE FROM p WHERE id=1;
+    SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c);
+}
+expect {
+    0|0
 }
 
 # INSERT OR REPLACE with ON DELETE CASCADE
@@ -7699,4 +7734,68 @@ test fk-self-reference-update-or-replace-deletes-row-missing-its-parent {
 }
 expect error {
     FOREIGN KEY constraint failed
+}
+
+# The DELETE that the ON DELETE CASCADE action runs on c can find the rows
+# through the index c_pid alone, because c_pid holds pid and the rowid. That
+# DELETE collects the rowids first, and only then opens c and the other index
+# c_v for writing. Both indexes must lose the entries of the deleted rows.
+@cross-check-integrity
+test fk-cascade-delete-through-covering-index-updates-other-index {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE CASCADE, v TEXT);
+    CREATE INDEX c_pid ON c(pid);
+    CREATE INDEX c_v ON c(v);
+    INSERT INTO p VALUES (1), (2), (3);
+    INSERT INTO c VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 1, 'c'), (4, 3, 'd'), (5, 2, 'e');
+    DELETE FROM p WHERE id < 3;
+    SELECT id, pid, v FROM c;
+    SELECT v FROM c INDEXED BY c_v WHERE v > '';
+    SELECT id FROM c INDEXED BY c_pid WHERE pid > 0;
+    PRAGMA integrity_check;
+}
+expect {
+    4|3|d
+    d
+    4
+    ok
+}
+
+# ADD COLUMN numbers the keys as a reopen does: the key of the new column
+# comes after the keys of the earlier columns and before the FOREIGN KEY
+# table constraint, so PRAGMA foreign_key_list gives it id 1.
+@cross-check-integrity
+test fk-add-column-references-keeps-declaration-order {
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE r (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (a REFERENCES p, b, FOREIGN KEY (b) REFERENCES q);
+    ALTER TABLE c ADD COLUMN d REFERENCES r;
+    SELECT id, "table", "from" FROM pragma_foreign_key_list('c');
+}
+expect {
+    0|q|b
+    1|r|d
+    2|p|a
+}
+
+# The FOREIGN KEY table constraint on y is declared after the REFERENCES
+# clause of x, so its ON DELETE action runs first, as in SQLite: the key
+# declared last runs first.
+@cross-check-integrity
+test fk-table-constraint-action-runs-before-column-reference {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE log(s);
+    CREATE TABLE c(x REFERENCES p ON DELETE SET NULL, y, FOREIGN KEY(y) REFERENCES p ON DELETE SET NULL);
+    CREATE TRIGGER tr AFTER UPDATE ON c BEGIN INSERT INTO log VALUES (quote(new.x)||','||quote(new.y)); END;
+    INSERT INTO p VALUES(1);
+    INSERT INTO c VALUES(1,1);
+    DELETE FROM p;
+    SELECT s FROM log;
+}
+expect {
+    1,NULL
+    NULL,NULL
 }

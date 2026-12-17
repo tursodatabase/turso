@@ -16,6 +16,7 @@ pub use pg_query::ParseResult;
 use thiserror::Error;
 
 pub mod sqlstate;
+pub mod table_functions;
 pub mod translator;
 mod type_name;
 
@@ -340,9 +341,9 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
     sql
 }
 
-/// Returns `sql` with `CONSTRAINT name` before the constraint that the ALTER
-/// TABLE ADD CONSTRAINT statement `sql` adds without a name. The constraint
-/// starts at the byte offset `location`.
+/// Returns `sql` with `CONSTRAINT name` before a constraint that the CREATE
+/// TABLE or ALTER TABLE ADD CONSTRAINT statement `sql` adds without a name. The
+/// constraint starts at the byte offset `location`.
 pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
     let mut sql = sql.to_string();
     sql.insert_str(location, &format!("CONSTRAINT {} ", quote_identifier(name)));

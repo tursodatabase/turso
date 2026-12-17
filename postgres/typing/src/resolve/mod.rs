@@ -7,6 +7,7 @@ mod coerce;
 mod error;
 mod function;
 
+pub use candidates::FunctionName;
 use catalog::ANYOID;
 pub use catalog::{
     get_element_type, CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow, ANYARRAYOID,
@@ -78,7 +79,6 @@ pub enum Reason {
     /// A parameter or the result is of a polymorphic type, such as `anyelement`.
     Polymorphic,
     Defaults,
-    Domain,
     Composite,
     Array,
     /// The call is a cast written as a function call, such as `text(x)`.
@@ -97,17 +97,77 @@ pub enum Reason {
 /// picks, or the argument that decides it.
 pub fn resolve_call_result(
     catalog: &dyn Catalog,
-    name: &str,
+    name: FunctionName<'_>,
     arguments: &[ArgType],
 ) -> Option<CallResult> {
     function::call_result(catalog, name, arguments)
 }
 
 /// Chooses the function that PostgreSQL runs for `name(arguments)`.
-pub fn resolve_function(catalog: &dyn Catalog, name: &str, arguments: &[ArgType]) -> Resolution {
+pub fn resolve_function(
+    catalog: &dyn Catalog,
+    name: FunctionName<'_>,
+    arguments: &[ArgType],
+) -> Resolution {
     match function::parse_func_or_column(catalog, name, arguments) {
         Ok(Ok(call)) => Resolution::Resolved(call),
         Ok(Err(error)) => Resolution::Error(error),
         Err(reason) => Resolution::Unsupported(reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Builtins, Coercion};
+
+    #[test]
+    fn abs_of_a_domain_uses_the_integer_overload() {
+        let domain = Builtins.pg_type_oid("cardinal_number").unwrap();
+        let int4 = Builtins.pg_type_oid("int4").unwrap();
+        let call = resolve_function(
+            &Builtins,
+            FunctionName::built_in("abs"),
+            &[ArgType::Known(domain)],
+        );
+        let Resolution::Resolved(call) = call else {
+            panic!("{call:?}")
+        };
+        assert_eq!(call.parameter_types, [int4]);
+        assert_eq!(call.coercions, [ArgCoercion::Relabel]);
+        assert_eq!(call.result_type, int4);
+    }
+
+    #[test]
+    fn array_coercion_follows_the_direction_of_the_element_cast() {
+        let integers = Builtins.pg_type_oid("_int4").unwrap();
+        let bigints = Builtins.pg_type_oid("_int8").unwrap();
+        assert_eq!(
+            can_coerce_type(&Builtins, &[integers], &[bigints], Coercion::Implicit),
+            Ok(true)
+        );
+        assert_eq!(
+            can_coerce_type(&Builtins, &[bigints], &[integers], Coercion::Implicit),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_row_matches_record_but_not_an_unrelated_row_type() {
+        let class = Builtins.pg_type_oid("pg_class").unwrap();
+        let other = Builtins.pg_type_oid("pg_type").unwrap();
+        assert_eq!(
+            can_coerce_type(
+                &Builtins,
+                &[class],
+                &[catalog::RECORDOID],
+                Coercion::Implicit
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            can_coerce_type(&Builtins, &[class], &[other], Coercion::Implicit),
+            Ok(false)
+        );
     }
 }

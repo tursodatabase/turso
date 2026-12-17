@@ -33,7 +33,8 @@ use crate::catalog::{pg_role_by_name, PgRole, PG_DATABASE_OWNER_NAME};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::functions::role_name_in;
-use crate::roles::{schema_roles, RoleCatalog};
+use crate::roles::predefined::{gives_privileges, predefined_role_oid};
+use crate::roles::{schema_roles, stored_role_id, RoleCatalog};
 use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
 
@@ -182,7 +183,7 @@ impl Memberships {
 
 fn membership_from_row(row: &[Value]) -> turso_core::Result<Membership> {
     let role_id = |value: &Value| match value {
-        Value::Numeric(Numeric::Integer(id)) if *id >= 0 => Some(RoleId::from_stored(*id)),
+        Value::Numeric(Numeric::Integer(id)) => stored_role_id(*id),
         _ => None,
     };
     let flag = |value: &Value| match value {
@@ -227,7 +228,9 @@ struct NamedRole {
 /// exist, be one that can have members, and the current role must be a
 /// superuser. Granting a role that the grantee already has, or revoking one
 /// it does not have, does nothing. A grant that would make a role a member
-/// of itself, directly or through other roles, fails.
+/// of itself, directly or through other roles, fails. Of the predefined
+/// roles, only those whose privileges tursopg gives can be granted, see
+/// [`crate::roles::predefined`].
 pub(crate) fn translate_grant_role(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -271,6 +274,16 @@ pub(crate) fn translate_grant_role(
         let Some(role_id) = role.id else {
             continue;
         };
+        if !revoke && predefined_role_oid(role_id).is_some() && !gives_privileges(role_id) {
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "GRANT of predefined role \"{}\" is not supported",
+                    role.name
+                ),
+                None,
+            ));
+        }
         for grantee in &grantees {
             if revoke {
                 let Some(member_id) = grantee.id else {

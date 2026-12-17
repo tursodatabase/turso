@@ -17,7 +17,7 @@ use turso_core::dialect::{
     OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
 };
 use turso_core::schema::{
-    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef,
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef,
 };
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::{
@@ -53,6 +53,14 @@ impl Dialect for SqliteDialect {
         None
     }
 
+    fn foreign_key_comparison_lookup(&self) -> turso_core::dialect::ForeignKeyComparisonLookup {
+        |_, _| turso_core::dialect::ForeignKeyComparison::StoredValues
+    }
+
+    fn unchanged_child_key_check(&self) -> turso_core::dialect::UnchangedChildKeyCheck {
+        turso_core::dialect::UnchangedChildKeyCheck::Always
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -72,9 +80,10 @@ impl Dialect for SqliteDialect {
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+    ) -> turso_core::Result<turso_core::SqlFunctionLookup> {
         // SQLite has no functions that users define in SQL.
-        Ok(None)
+        Ok(turso_core::SqlFunctionLookup::None)
     }
 
     fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
@@ -93,6 +102,10 @@ impl Dialect for SqliteDialect {
 
     fn name(&self) -> &'static str {
         "sqlite"
+    }
+
+    fn enforces_foreign_keys_by_default(&self) -> bool {
+        false
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -215,6 +228,14 @@ impl Dialect for SqliteDialect {
         true
     }
 
+    fn result_column_name_from_subquery(
+        &self,
+        _expr: &ast::Expr,
+        _first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        None
+    }
+
     fn binds_names_at_create(&self) -> bool {
         false
     }
@@ -289,7 +310,7 @@ impl Dialect for SqliteDialect {
         Vec::new()
     }
 
-    fn role_has_privilege(
+    fn role_has_relation_privilege(
         &self,
         _schema: &Schema,
         _namespace: NamespaceId,
@@ -298,6 +319,29 @@ impl Dialect for SqliteDialect {
         _privilege: Privilege,
     ) -> bool {
         true
+    }
+
+    fn role_has_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _column: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
+    }
+
+    fn role_has_any_column_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _name: &str,
+        _role: RoleId,
+        _privilege: Privilege,
+    ) -> bool {
+        false
     }
 
     fn table_rls_enabled(&self, _schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {
@@ -323,6 +367,10 @@ impl Dialect for SqliteDialect {
 
     fn checks_restrict_before_actions(&self) -> bool {
         false
+    }
+
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        true
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -508,6 +556,13 @@ impl DialectTyping for SqliteDialect {
         None
     }
 
+    /// Only the exact name INTEGER: existing databases depend on it.
+    fn can_be_rowid_alias(&self, ty: &ast::Type) -> bool {
+        !ty.is_array()
+            && (ty.name.eq_ignore_ascii_case("INTEGER")
+                || ty.name.eq_ignore_ascii_case("[INTEGER]"))
+    }
+
     fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
         unreachable!("SqliteDialect assigns no dialect types")
     }
@@ -560,6 +615,7 @@ impl DialectChecks for SqliteDialect {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }
@@ -597,6 +653,37 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_truncate(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+        _dependents: &[Dependent],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _index: &Index,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _column_index: usize,
+    ) -> Result<()> {
         Ok(())
     }
 }

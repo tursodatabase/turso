@@ -326,9 +326,7 @@ pub(crate) fn modifier_coercion_function(ty: CastType) -> Option<&'static crate:
     let row = CASTS
         .iter()
         .find(|cast| cast.source == ty && cast.target == ty && cast.function != 0)?;
-    crate::procs::PROCS
-        .iter()
-        .find(|proc| proc.oid == row.function)
+    crate::procs::proc_with_oid(row.function)
 }
 
 /// Whether the implicit cast of a value of the type `oid` to text has a

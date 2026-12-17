@@ -217,7 +217,7 @@ impl TextCollation {
 
     /// The collation named in a COLLATE clause.
     pub fn new(collation: &str) -> crate::Result<Self> {
-        match crate::util::fold_ascii_case(collation).as_str() {
+        match crate::util::fold_ascii_case(collation).as_ref() {
             "binary" => return Ok(Self::Binary),
             "nocase" => return Ok(Self::NoCase),
             "rtrim" => return Ok(Self::Rtrim),
@@ -2217,7 +2217,7 @@ mod tests {
     ) -> TableReferences {
         let mut table_references = TableReferences::new_empty();
         let columns = vec![Column::new(
-            Some("foo".to_string()),
+            "foo".to_string(),
             "text".to_string(),
             None,
             None,
@@ -2254,6 +2254,7 @@ mod tests {
             table,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         });
 
@@ -2267,7 +2268,7 @@ mod tests {
         let mut table_references = TableReferences::new_empty();
         // Left table t1(id=1)
         let columns = vec![Column::new(
-            Some("a".to_string()),
+            "a".to_string(),
             "text".to_string(),
             None,
             None,
@@ -2291,6 +2292,7 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
                 crate::schema::ident::SqliteIdentRules::get(),
                 0,
@@ -2307,7 +2309,7 @@ mod tests {
         });
         // Right table t2(id=2)
         let columns = vec![Column::new(
-            Some("b".to_string()),
+            "b".to_string(),
             "text".to_string(),
             None,
             None,
@@ -2331,6 +2333,7 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
                 crate::schema::ident::SqliteIdentRules::get(),
                 0,
@@ -2354,7 +2357,7 @@ mod tests {
         use crate::ast::SortOrder;
         let mut table_references = TableReferences::new_empty();
         let columns = vec![Column::new(
-            Some("id".to_string()),
+            "id".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -2381,6 +2384,7 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
                 crate::schema::ident::SqliteIdentRules::get(),

@@ -1,17 +1,17 @@
-//! Checks that PostgreSQL can compare the type of each column of a foreign
-//! key with the type of the column that it references. PostgreSQL makes
-//! this check when it adds the key (ATAddForeignKeyConstraint in
-//! tablecmds.c).
+//! How PostgreSQL compares the type of each column of a foreign key with the
+//! type of the column that it references. PostgreSQL decides this when it
+//! adds the key (ATAddForeignKeyConstraint in tablecmds.c), and refuses the
+//! key when it cannot compare the two types.
 
 use crate::cast_planning::type_in_message;
 use crate::catalog::element_type_oid;
 use crate::error::{default_fk_constraint_name, sqlstate_error};
 use crate::operator_classes::default_btree_class;
 use crate::resolve::{can_coerce_type, PgCatalog, ANYARRAYOID, ANYENUMOID};
-use turso_core::dialect::{column_type_refs, TypeRef};
+use turso_core::dialect::{column_type_refs, ForeignKeyComparison, KeyColumnTypes, TypeRef};
 use turso_core::schema::{BTreeTable, ForeignKey, Schema};
 use turso_core::Result;
-use turso_pg_catalog::PG_AMOP;
+use turso_pg_catalog::{PgType, PG_AMOP};
 use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
 use turso_pg_typing::Coercion;
 
@@ -60,7 +60,8 @@ pub(crate) fn check_foreign_key_column_types(
         ) else {
             continue;
         };
-        if can_be_compared(&referencing_key, &referenced_key) {
+
+        if key_comparison(&referencing_key, &referenced_key).is_some() {
             continue;
         }
         let table = turso_core::namespace::demangle_name(true, child.name.as_str()).1;
@@ -73,8 +74,8 @@ pub(crate) fn check_foreign_key_column_types(
             format!("foreign key constraint \"{constraint}\" cannot be implemented"),
             Some(format!(
                 "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
-                referencing.name.as_deref().expect("table columns have names"),
-                referenced.name.as_deref().expect("table columns have names"),
+                referencing.name,
+                referenced.name,
                 type_in_message(&referencing_type),
                 type_in_message(&referenced_type),
             )),
@@ -83,14 +84,39 @@ pub(crate) fn check_foreign_key_column_types(
     Ok(())
 }
 
-/// Whether PostgreSQL can compare the values of the referencing column with
-/// the values of the referenced column. PostgreSQL takes the operator class
-/// of the unique index of the referenced column (pg_opclass) and accepts the
-/// pair in two cases:
+/// How tursopg compares a value of a child key column whose types are
+/// `child` with a value of the parent key column whose types are `parent`,
+/// as PostgreSQL compares them (see [key_comparison]). A key that an older
+/// version of tursopg stored can have types that PostgreSQL does not compare,
+/// because tursopg did not check them then. Such a key compares its stored
+/// values, as it did then.
+pub(crate) fn foreign_key_comparison(
+    child: &KeyColumnTypes,
+    parent: &KeyColumnTypes,
+) -> ForeignKeyComparison {
+    let (Some(referencing), Some(referenced)) = (
+        KeyType::of(&child.declared, &child.without_domains),
+        KeyType::of(&parent.declared, &parent.without_domains),
+    ) else {
+        return ForeignKeyComparison::StoredValues;
+    };
+
+    key_comparison(&referencing, &referenced).unwrap_or(ForeignKeyComparison::StoredValues)
+}
+
+/// How PostgreSQL compares the values of the referencing column with the
+/// values of the referenced column, or None when it refuses the pair.
+/// PostgreSQL takes the operator class of the unique index of the referenced
+/// column (pg_opclass) and accepts the pair in two cases:
 /// - The family of the class has `=` with the input type of the class on
 ///   the left and the base type of the referencing column on the right, and
-///   `=` with that base type on both sides (pg_amop).
-/// - Both columns cast implicitly to the input type of the class.
+///   `=` with that base type on both sides (pg_amop). PostgreSQL compares the
+///   two values with that operator.
+/// - Both columns cast implicitly to the input type of the class. PostgreSQL
+///   casts the referencing value to that type, and compares with the `=` of
+///   the class. A cast that changes no value, to the input type of the class
+///   of the referencing type itself, compares the stored values: varchar
+///   with text.
 ///
 /// FIXME(pg-opclass): This code assumes that the index of the referenced
 /// column has the default btree operator class of the column type. An index
@@ -106,26 +132,65 @@ pub(crate) fn check_foreign_key_column_types(
 ///
 /// Columns that store a type oid, and `PgCatalog` rows with typtype,
 /// typbasetype and typelem for every type, replace this.
-fn can_be_compared(referencing: &KeyType, referenced: &KeyType) -> bool {
+///
+/// FIXME(pg-catalog): The cross-type `=` of the families of the catalog
+/// compares two values that tursopg stores alike: the integers, float4 with
+/// float8, name with text, and timestamp with timestamptz. Only date with
+/// timestamp or timestamptz is stored differently, and converts (see
+/// `foreign_key_conversion`). Index searches that compare two types through
+/// the support functions of pg_amproc replace this.
+fn key_comparison(referencing: &KeyType, referenced: &KeyType) -> Option<ForeignKeyComparison> {
     if referenced.is_array || referencing.is_array {
         // The default btree class of every array type is array_ops. Its family
         // has `=` only with anyarray on both sides, and two columns cast to
         // anyarray only when they have the same base type
         // (check_generic_type_consistency). So PostgreSQL compares an array
         // only with an array of the same element type, domain included.
-        return referenced.is_array == referencing.is_array && referenced.base == referencing.base;
+        return (referenced.is_array == referencing.is_array
+            && referenced.base == referencing.base)
+            .then_some(ForeignKeyComparison::StoredValues);
     }
     // A unique key of a type with no default btree class, such as json, can
     // exist in a table that an older version of tursopg stored. Nothing tells
     // how PostgreSQL compares it, so tursopg accepts the pair, as it did
     // before this check.
     let Some(class) = default_btree_class(referenced.base, referenced.base_is_enum) else {
-        return true;
+        return Some(ForeignKeyComparison::StoredValues);
     };
     let (family, input) = (class.opcfamily, i64::from(class.opcintype));
-    (has_equality(family, input, referencing.base)
-        && has_equality(family, referencing.base, referencing.base))
-        || casts_implicitly(referenced, referencing, input)
+
+    if has_equality(family, input, referencing.base)
+        && has_equality(family, referencing.base, referencing.base)
+    {
+        return Some(
+            match crate::pg_type::foreign_key_conversion(referencing.base, referenced.base) {
+                Some(conversion) => ForeignKeyComparison::Converted(conversion),
+                None => ForeignKeyComparison::StoredValues,
+            },
+        );
+    }
+
+    if !casts_implicitly(referenced, referencing, input) {
+        return None;
+    }
+
+    let referencing_class = default_btree_class(referencing.base, referencing.base_is_enum);
+
+    if referencing_class.is_some_and(|referencing_class| referencing_class.oid == class.oid) {
+        return Some(ForeignKeyComparison::StoredValues);
+    }
+
+    // anyenum and anyarray cast only a value of the same type, whose class
+    // is the class of the referenced column.
+    turso_core::turso_assert!(
+        input != ANYENUMOID && input != ANYARRAYOID,
+        "a value cast to a pseudo-type has the class of the referenced column"
+    );
+    let to = PgType::by_oid(class.opcintype)
+        .expect("the input type of an operator class has a pg_type row")
+        .typname;
+
+    Some(ForeignKeyComparison::CastChild { to })
 }
 
 /// The type of a key column, as the rules of PostgreSQL read it. For an

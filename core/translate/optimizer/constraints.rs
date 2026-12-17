@@ -13,12 +13,12 @@ use crate::{
     translate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
-            as_binary_components, bound_to_table, expr_is_volatile, get_expr_affinity,
-            truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
+            as_binary_components, bound_to_table, do_comparison_affinity, expr_is_volatile,
+            get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
-            is_non_null_literal, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
+            is_non_null_literal, InSeekSource, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
             NonFromClauseSubquery, Plan, QueryDestination, SubqueryState, TableReferences,
             WhereTerm, WhereTermOrigin,
         },
@@ -67,12 +67,14 @@ pub struct Constraint {
     /// None for expression-index constraints.
     pub table_col_pos: Option<usize>,
     /// The expression constrained by this constraint, if it is not a simple column reference.
-    pub expr: Option<ast::Expr>,
+    /// Boxed, because few constraints have it and the planner makes a
+    /// constraint for each side of each WHERE term that a table can use.
+    pub expr: Option<Box<ast::Expr>>,
     /// For multi-index scan branches: the constraining expression and its affinity.
     /// When set, `get_constraining_expr` uses this instead of looking up in where_clause.
     /// This is needed because multi-index branches come from sub-expressions of an OR/AND,
-    /// not directly from a top-level WHERE term.
-    pub constraining_expr: Option<(ast::Operator, ast::Expr, Affinity)>,
+    /// not directly from a top-level WHERE term. Boxed for the same reason as `expr`.
+    pub(super) constraining_expr: Option<Box<(ast::Operator, ast::Expr, Affinity)>>,
     /// A bitmask representing the set of tables that appear on the *constraining* side
     /// of the comparison expression. For example, in SELECT * FROM t1,t2,t3 WHERE t1.x = t2.x + t3.x,
     /// the lhs_mask contains t2 and t3. Thus, this constraint can only be used if t2 and t3
@@ -130,8 +132,17 @@ pub struct Constraint {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConstraintOperator {
     AstNativeOperator(ast::Operator),
-    Like { not: bool },
-    In { not: bool, estimated_values: f64 },
+    Like {
+        not: bool,
+    },
+    /// `value_selectivity` is the selectivity of `=` with one value on the
+    /// column, as for an `=` constraint. A seek with the IN column in its key
+    /// reads the rows of one key for each IN value.
+    In {
+        not: bool,
+        estimated_values: f64,
+        value_selectivity: f64,
+    },
 }
 
 impl ConstraintOperator {
@@ -165,7 +176,7 @@ impl Constraint {
     ) -> (ast::Operator, ast::Expr, Affinity) {
         // For multi-index branches, use the pre-computed constraining expression
         if let Some(constraining) = &self.constraining_expr {
-            return constraining.clone();
+            return constraining.as_ref().clone();
         }
 
         let (idx, side) = self.where_clause_pos;
@@ -234,6 +245,22 @@ impl Constraint {
             Some(comparison_aff) => idx_aff.index_affinity_ok(comparison_aff),
             None => true,
         }
+    }
+
+    /// Whether this is `x IN (value, ...)` on a column of the table, which an
+    /// index search can use as one key column: it seeks once for each value.
+    /// The values must not read a table of the query, because the search reads
+    /// them into a temporary index before its loop starts.
+    fn is_in_list_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
+        matches!(self.operator, ConstraintOperator::In { not: false, .. })
+            && !self.is_rowid
+            && self.table_col_pos.is_some()
+            && self.lhs_mask.is_empty()
+            && !self.constraining_expr_is_volatile
+            && matches!(
+                where_clause[self.where_clause_pos.0].expr,
+                ast::Expr::InList { .. }
+            )
     }
 
     /// Whether this constraint can drive an index seek on its target column.
@@ -324,6 +351,22 @@ pub struct TableConstraints {
     pub candidates: Vec<ConstraintUseCandidate>,
     /// Conditions that a temporary index may use for a lookup.
     pub temporary_index_terms: SmallVec<[ConstraintRef; 4]>,
+}
+
+impl TableConstraints {
+    /// Remove the index key references of IN constraints, for a read whose
+    /// loop code cannot seek once for each IN value.
+    pub fn remove_in_seek_keys(&mut self) {
+        let constraints = &self.constraints;
+        for candidate in self.candidates.iter_mut() {
+            candidate.refs.retain(|cref| {
+                !matches!(
+                    constraints[cref.constraint_vec_pos].operator,
+                    ConstraintOperator::In { .. }
+                )
+            });
+        }
+    }
 }
 
 /// Build the search terms for an automatic index.
@@ -478,6 +521,7 @@ fn estimate_selectivity(
         ConstraintOperator::In {
             not,
             estimated_values,
+            ..
         } => estimate_in_selectivity(estimated_values, row_count as f64, not),
         _ => params.sel_other,
     }
@@ -752,24 +796,27 @@ pub fn constraints_from_where_clause(
     // A term's collation is the same for every table it constrains, and
     // deciding it means working out the types of its operands, so each term's
     // collation is decided at most once, the first time a table needs it.
-    let mut term_collations: Vec<Option<CollationSeq>> = vec![None; where_clause.len()];
-    table_references
-        .joined_tables()
-        .iter()
-        .map(|table_reference| {
-            table_constraints_from_where_clause(
-                table_reference,
-                where_clause,
-                &mut term_collations,
-                table_references,
-                available_indexes,
-                subqueries,
-                schema,
-                params,
-                resolver,
-            )
-        })
-        .collect()
+    // Most WHERE clauses have a few terms, so the slots of 4 terms are inline.
+    let mut term_collations: SmallVec<[Option<CollationSeq>; 4]> =
+        smallvec::smallvec![None; where_clause.len()];
+    // A collect into a `Result` does not know the number of tables, so its
+    // list starts with room for 4 entries of 160 bytes, also for one table.
+    let joined_tables = table_references.joined_tables();
+    let mut constraints = Vec::with_capacity(joined_tables.len());
+    for table_reference in joined_tables {
+        constraints.push(table_constraints_from_where_clause(
+            table_reference,
+            where_clause,
+            &mut term_collations,
+            table_references,
+            available_indexes,
+            subqueries,
+            schema,
+            params,
+            resolver,
+        )?);
+    }
+    Ok(constraints)
 }
 
 /// Collect the [Constraint]s that `where_clause` puts on one table, and the
@@ -795,31 +842,36 @@ pub fn table_constraints_from_where_clause(
         .iter()
         .position(|c| c.is_rowid_alias());
 
+    // Room for a candidate for each index and for the rowid candidate below:
+    // a collect of a filter would make room for 4 candidates, also for a
+    // table without an index.
+    let indexes = available_indexes.indexes_for_table(table_reference.internal_id);
+    let mut candidates = Vec::with_capacity(indexes.map_or(0, |indexes| indexes.len()) + 1);
+    if let Some(indexes) = indexes {
+        candidates.extend(
+            indexes
+                .iter()
+                // Skip IndexMethod-based indexes (FTS, vector, etc.) - they use
+                // pattern matching rather than btree index scans
+                .filter(|index| index.index_method.is_none())
+                // A partial index can omit rows that a later RIGHT JOIN
+                // or FULL JOIN must keep.
+                .filter(|index| {
+                    index.where_clause.is_none()
+                        || !table_references
+                            .is_left_of_right_or_full_join(table_reference.internal_id)
+                })
+                .map(|index| ConstraintUseCandidate {
+                    index: Some(index.clone()),
+                    refs: Vec::new(),
+                }),
+        );
+    }
     let mut cs = TableConstraints {
         table_id: table_reference.internal_id,
         constraints: Vec::new(),
         temporary_index_terms: SmallVec::new(),
-        candidates: available_indexes
-            .indexes_for_table(table_reference.internal_id)
-            .map_or(Vec::new(), |indexes| {
-                indexes
-                    .iter()
-                    // Skip IndexMethod-based indexes (FTS, vector, etc.) - they use
-                    // pattern matching rather than btree index scans
-                    .filter(|index| index.index_method.is_none())
-                    // A partial index can omit rows that a later RIGHT JOIN
-                    // or FULL JOIN must keep.
-                    .filter(|index| {
-                        index.where_clause.is_none()
-                            || !table_references
-                                .is_left_of_right_or_full_join(table_reference.internal_id)
-                    })
-                    .map(|index| ConstraintUseCandidate {
-                        index: Some(index.clone()),
-                        refs: Vec::new(),
-                    })
-                    .collect()
-            }),
+        candidates,
     };
     // Add a candidate for the rowid index, which is always available when the table has a rowid alias.
     cs.candidates.push(ConstraintUseCandidate {
@@ -960,7 +1012,7 @@ pub fn table_constraints_from_where_clause(
                         subqueries,
                     ) =>
                     {
-                        (None, Some(constrained.clone()), false, None, None)
+                        (None, Some(Box::new(constrained.clone())), false, None, None)
                     }
                     _ => continue,
                 };
@@ -1051,18 +1103,27 @@ pub fn table_constraints_from_where_clause(
                     lhs,
                     &ExprContext::new(Some(table_references), resolver),
                 ));
+                let value_selectivity = in_value_selectivity(
+                    schema,
+                    table_reference,
+                    table_col_pos.and_then(index_for_column),
+                    table_col_pos,
+                    is_rowid,
+                    params,
+                );
                 cs.constraints.push(Constraint {
                     where_clause_pos: (i, BinaryExprSide::Rhs),
                     operator: ConstraintOperator::In {
                         not: *not,
                         estimated_values,
+                        value_selectivity,
                     },
                     table_col_pos,
                     expr: None,
                     constraining_expr: None,
                     lhs_mask: rhs_mask,
                     selectivity,
-                    usable: false, // IN uses a separate seek path, not the range-seek model
+                    usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
                     outer_join_compatible: can_use_before_null_extension(false),
                     is_rowid,
                     comparison_affinity: cmp_aff,
@@ -1130,11 +1191,20 @@ pub fn table_constraints_from_where_clause(
                 if let Some((table_col_pos, is_rowid)) =
                     in_operand_column(lhs_expr, table_reference.internal_id, rowid_alias_column)
                 {
+                    let value_selectivity = in_value_selectivity(
+                        schema,
+                        table_reference,
+                        table_col_pos.and_then(index_for_column),
+                        table_col_pos,
+                        is_rowid,
+                        params,
+                    );
                     cs.constraints.push(Constraint {
                         where_clause_pos: (i, BinaryExprSide::Rhs),
                         operator: ConstraintOperator::In {
                             not: *not_in,
                             estimated_values,
+                            value_selectivity,
                         },
                         table_col_pos,
                         expr: None,
@@ -1163,13 +1233,16 @@ pub fn table_constraints_from_where_clause(
 
     // For each constraint we found, add a reference to it for each index that may be able to use it.
     for (i, constraint) in cs.constraints.iter_mut().enumerate() {
+        let is_in_key = constraint.is_in_list_seek_key(where_clause);
         // Skip constraints that don't participate in range-seek matching (IN, collation mismatches)
-        if !constraint.usable || !constraint.outer_join_compatible {
+        if !(constraint.usable || is_in_key) || !constraint.outer_join_compatible {
             continue;
         }
 
-        if constraint.is_rowid
-            || rowid_alias_column.is_some_and(|p| constraint.table_col_pos == Some(p))
+        // An IN on the rowid uses [crate::translate::plan::Search::InSeek].
+        if !is_in_key
+            && (constraint.is_rowid
+                || rowid_alias_column.is_some_and(|p| constraint.table_col_pos == Some(p)))
         {
             let rowid_candidate = cs
                 .candidates
@@ -1202,6 +1275,11 @@ pub fn table_constraints_from_where_clause(
                     .as_ref()
                     .and_then(|e| index_expression_position(index, e, table_reference)),
             } {
+                // FIXME: An IN on the first index column still uses
+                // [crate::translate::plan::Search::InSeek].
+                if is_in_key && (position_in_index == 0 || index.ephemeral) {
+                    continue;
+                }
                 // An index seek compares keys with the index column's
                 // collation, so the index serves the term only when that
                 // is the collation the term compares with.
@@ -1344,6 +1422,10 @@ pub struct EqConstraintRef {
     /// matches NULL keys, and an index (even a UNIQUE one) can store many NULL
     /// keys, so an `IS` equality does not pin the column to at most one row.
     pub null_matching: bool,
+    /// For `x IN (...)`: the estimated number of IN values. The search seeks
+    /// once for each value, so the column holds more than one value in the
+    /// rows that it returns. None for `=` and `IS`.
+    pub in_values: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1372,6 +1454,10 @@ pub struct SeekRangeConstraint {
     pub eq: Option<(ast::Operator, ast::Expr, Affinity)>,
     pub lower_bound: Option<(ast::Operator, ast::Expr, Affinity)>,
     pub upper_bound: Option<(ast::Operator, ast::Expr, Affinity)>,
+    /// For `x IN (...)`: the values of the IN. The search reads them in a loop
+    /// and seeks once for each value. Then `eq` holds `x = x`, and the key
+    /// gets the IN value, not the expression in `eq`.
+    pub in_values: Option<InSeekSource>,
 }
 
 impl SeekRangeConstraint {
@@ -1386,6 +1472,7 @@ impl SeekRangeConstraint {
             eq: Some(eq),
             lower_bound: None,
             upper_bound: None,
+            in_values: None,
         }
     }
     pub fn new_range(
@@ -1401,6 +1488,7 @@ impl SeekRangeConstraint {
             eq: None,
             lower_bound,
             upper_bound,
+            in_values: None,
         }
     }
 }
@@ -1414,6 +1502,36 @@ impl RangeConstraintRef {
         referenced_tables: Option<&TableReferences>,
         resolver: Option<&Resolver>,
     ) -> SeekRangeConstraint {
+        if let Some(EqConstraintRef {
+            constraint_pos,
+            in_values: Some(_),
+            ..
+        }) = self.eq
+        {
+            let constraint = &constraints[constraint_pos];
+            let ast::Expr::InList { lhs, rhs, not: _ } =
+                &where_clause[constraint.where_clause_pos.0].expr
+            else {
+                unreachable!("an IN seek key must come from an IN list");
+            };
+            // The values get the affinity that the IN compares with, as in
+            // [crate::translate::plan::Search::InSeek].
+            let affinity = do_comparison_affinity(
+                constraint.comparison_affinity.unwrap_or(Affinity::Blob),
+                Affinity::None,
+            );
+            return SeekRangeConstraint {
+                in_values: Some(InSeekSource::LiteralList {
+                    values: rhs.iter().map(|value| *value.clone()).collect(),
+                    affinity,
+                }),
+                ..SeekRangeConstraint::new_eq(
+                    self.sort_order,
+                    self.nulls_order,
+                    (ast::Operator::Equals, lhs.as_ref().clone(), affinity),
+                )
+            };
+        }
         if let Some(ref eq) = self.eq {
             return SeekRangeConstraint::new_eq(
                 self.sort_order,
@@ -1435,6 +1553,12 @@ impl RangeConstraintRef {
                 constraints[x].get_constraining_expr(where_clause, referenced_tables, resolver)
             }),
         )
+    }
+
+    /// Whether this key column is an IN: the search seeks once for each IN
+    /// value, so the column holds more than one value.
+    pub fn is_in_key(&self) -> bool {
+        self.eq.as_ref().is_some_and(|eq| eq.in_values.is_some())
     }
 }
 
@@ -1534,6 +1658,12 @@ pub fn fill_usable_constraints_for_lhs_mask(
             // can participate in the seek key.
             break;
         }
+        if usable.last().is_some_and(RangeConstraintRef::is_in_key) {
+            // FIXME: SQLite also uses the key columns after an IN column. The
+            // seek key stops at the IN column until the loop code supports
+            // more than one IN column and a range after an IN column.
+            break;
+        }
         let operator = constraints[cref.constraint_vec_pos].operator;
         let table_col_pos = constraints[cref.constraint_vec_pos].table_col_pos;
         if is_equality_operator(operator)
@@ -1554,9 +1684,30 @@ pub fn fill_usable_constraints_for_lhs_mask(
                 eq: Some(EqConstraintRef {
                     constraint_pos: cref.constraint_vec_pos,
                     null_matching: constraints[cref.constraint_vec_pos].null_matching,
+                    in_values: None,
                 }),
                 lower_bound: None,
                 upper_bound: None,
+            },
+            None => match operator {
+                ConstraintOperator::In {
+                    not: false,
+                    estimated_values,
+                    ..
+                } => RangeConstraintRef {
+                    table_col_pos,
+                    index_col_pos: cref.index_col_pos,
+                    sort_order: cref.sort_order,
+                    nulls_order: cref.nulls_order,
+                    eq: Some(EqConstraintRef {
+                        constraint_pos: cref.constraint_vec_pos,
+                        null_matching: false,
+                        in_values: Some(estimated_values),
+                    }),
+                    lower_bound: None,
+                    upper_bound: None,
+                },
+                _ => continue,
             },
             Some(ast::Operator::Greater) | Some(ast::Operator::GreaterEquals) => {
                 RangeConstraintRef {
@@ -2063,6 +2214,14 @@ fn estimate_bound_expr_selectivity(
                 ConstraintOperator::In {
                     not: *not,
                     estimated_values: rhs.len() as f64,
+                    value_selectivity: in_value_selectivity(
+                        schema,
+                        table_reference,
+                        index,
+                        col_pos,
+                        is_rowid,
+                        params,
+                    ),
                 },
                 false,
                 index,
@@ -2094,6 +2253,30 @@ fn estimate_bound_expr_selectivity(
         }
         _ => params.sel_other,
     }
+}
+
+/// The selectivity of `=` with one value on the column at `table_col_pos`, or
+/// on the rowid when `is_rowid` is true. `index` is the index whose stats give
+/// the estimate, as for an `=` constraint.
+fn in_value_selectivity(
+    schema: &Schema,
+    table_reference: &JoinedTable,
+    index: Option<&Index>,
+    table_col_pos: Option<usize>,
+    is_rowid: bool,
+    params: &CostModelParams,
+) -> f64 {
+    let column = table_col_pos.map(|pos| &table_reference.table.columns()[pos]);
+    estimate_constraint_selectivity(
+        schema,
+        table_reference,
+        column,
+        ConstraintOperator::from(ast::Operator::Equals),
+        false,
+        index,
+        params,
+        is_rowid,
+    )
 }
 
 pub fn convert_to_vtab_constraint(
@@ -2333,7 +2516,7 @@ impl AccessMethodSearch<'_, '_> {
         // Store the pre-computed constraining expression for multi-index branches
         let stored_constraining_expr = operator
             .as_ast_operator()
-            .map(|ast_op| (ast_op, constraining_expr.clone(), affinity));
+            .map(|ast_op| Box::new((ast_op, constraining_expr.clone(), affinity)));
 
         let constraint = Constraint {
             where_clause_pos: (where_term_idx, side),
@@ -2585,6 +2768,7 @@ fn single_constraint_ref(
         eq: (operator == Some(ast::Operator::Equals)).then_some(EqConstraintRef {
             constraint_pos: 0,
             null_matching: false,
+            in_values: None,
         }),
         lower_bound: match operator {
             Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),

@@ -454,6 +454,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The visibility step compares the pull request with its base, the
+          # first parent of the merge commit.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -477,6 +481,38 @@ jobs:
           npm install --global @ast-grep/cli@0.51.3
           scripts/lint/gen-funnel-rules.sh --check
           scripts/lint/run.sh
+      # A build of the visibility tool needs the rustc-dev component, a
+      # download of 115 MB that uses 561 MB of disk. Thus the cache keeps the
+      # built tool. The key changes when the tool or the toolchain changes. A
+      # pull request can read the caches of main, but not the caches of other
+      # pull requests. Thus a push to main also builds the tool when the cache
+      # does not have it.
+      - name: Restore the visibility tool
+        id: visibility-tool
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/turso-visibility
+          key: visibility-tool-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'tools/visibility/**') }}
+      - name: Build and check the visibility tool
+        # tools/visibility is not in the workspace, so the steps above do not
+        # check it. The cache keeps the tool only when the job succeeds, so a
+        # tool from the cache passed these checks.
+        if: steps.visibility-tool.outputs.cache-hit != 'true'
+        run: |
+          rustup component add rustc-dev
+          target_dir="$(scripts/cargo-target-dir)"
+          manifest=tools/visibility/Cargo.toml
+          cargo fmt --check --manifest-path "$manifest"
+          RUSTC_BOOTSTRAP=1 cargo clippy --locked --manifest-path "$manifest" --target-dir "$target_dir" --all-targets -- --deny=warnings
+          RUSTC_BOOTSTRAP=1 cargo test --locked --manifest-path "$manifest" --target-dir "$target_dir"
+          RUSTC_BOOTSTRAP=1 cargo build --locked --manifest-path "$manifest" --target-dir "$target_dir"
+          mkdir -p ~/.cache/turso-visibility
+          cp "$target_dir/debug/turso-visibility" ~/.cache/turso-visibility/
+      - name: Visibility of changed items
+        # Only a pull request has a base to compare with.
+        if: github.event_name == 'pull_request'
+        run: |
+          TURSO_VISIBILITY_BIN="$HOME/.cache/turso-visibility/turso-visibility" scripts/lint/visibility.sh --base HEAD^1
 
   simulator:
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -648,15 +684,17 @@ jobs:
     name: differential-fuzzer (${{ matrix.profile }}${{ matrix.flags != '' && format(', {0}', matrix.flags) || '' }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
-    # Foreign key mode entries block pull requests: their fixed seeds pass,
-    # and the foreign-keys profile also requires every foreign key shape
+    # Pull requests block on every entry: their fixed seeds pass, and the
+    # foreign-keys profile also requires every foreign key shape
     # (--require-fk-shapes), so a generator change that stops covering one
-    # fails too. On pushes to main and manual runs (random seeds), the
-    # entries do not block and file no issue, because random seeds can still
-    # reach open foreign key bugs. The generator avoids known engine gaps
-    # (sql_gen KnownGap). The differential-fuzzer-known-gaps job reports
-    # which of them still reproduce.
-    continue-on-error: ${{ matrix.foreign_key_mode && github.event_name != 'pull_request' }}
+    # fails too. On pushes to main and manual runs, random seeds often reach
+    # open bugs, so no entry blocks. An entry without foreign key mode files
+    # an issue for a failure on main. A foreign key mode entry files none,
+    # because random seeds can still reach open foreign key bugs. The
+    # generator avoids known engine gaps (sql_gen KnownGap). The
+    # differential-fuzzer-known-gaps job reports which of them still
+    # reproduce.
+    continue-on-error: ${{ github.event_name != 'pull_request' }}
     permissions:
       contents: read
       issues: write
@@ -916,10 +954,13 @@ jobs:
   # that need MVCC run in a second pass with --mvcc. The job only reports;
   # it never fails. A PostgreSQL run takes about a minute, so a gap that
   # does not reproduce costs several minutes. The whole PostgreSQL check
-  # takes more than half an hour, so it runs only outside pull requests.
+  # takes about 60 to 90 minutes, so it runs only outside pull requests.
+  # A job that reaches its timeout is cancelled, and continue-on-error does
+  # not stop a cancelled job from cancelling the workflow run, so the
+  # timeout is well above the slowest run.
   differential-fuzzer-known-gaps:
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 90
+    timeout-minutes: 120
     continue-on-error: true
     env:
       DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS: 180

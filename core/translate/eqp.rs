@@ -939,7 +939,7 @@ pub fn program_plan_json(program: &Program) -> String {
         .enumerate()
         .map(|(i, col)| match col.name(&program.table_references) {
             Some(name) => name.to_string(),
-            None => format!("column{}", i + 1),
+            None => crate::translate::plan::default_column_name(i),
         })
         .collect();
     top.str_array("result_columns", &column_names);

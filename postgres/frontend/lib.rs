@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod acl;
+mod attrdefs;
 mod auth_members;
 mod cast_planning;
 mod casts;
@@ -37,6 +38,7 @@ mod schema_init;
 mod schema_state;
 mod sequence_rows;
 mod session;
+mod set_returning;
 mod settings;
 mod sql_functions;
 mod statement;

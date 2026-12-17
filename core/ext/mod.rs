@@ -164,7 +164,7 @@ unsafe fn add_scalar_function(
     }
     let c_str = unsafe { CStr::from_ptr(name) };
     let name_str = match c_str.to_str() {
-        Ok(s) => crate::util::fold_ascii_case(s),
+        Ok(s) => crate::util::fold_ascii_case(s).into_owned(),
         Err(_) => return ResultCode::InvalidArgs,
     };
     let function = match ExternalFunc::new_scalar(
@@ -199,7 +199,7 @@ pub(crate) unsafe extern "C" fn unregister_function(
     }
     let c_str = unsafe { CStr::from_ptr(name) };
     let name_str = match c_str.to_str() {
-        Ok(s) => crate::util::fold_ascii_case(s),
+        Ok(s) => crate::util::fold_ascii_case(s).into_owned(),
         Err(_) => return ResultCode::InvalidArgs,
     };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
@@ -234,7 +234,7 @@ pub(crate) unsafe extern "C" fn register_aggregate_function(
     }
     let c_str = unsafe { CStr::from_ptr(name) };
     let name_str = match c_str.to_str() {
-        Ok(s) => crate::util::fold_ascii_case(s),
+        Ok(s) => crate::util::fold_ascii_case(s).into_owned(),
         Err(_) => return ResultCode::InvalidArgs,
     };
     let function = match ExternalFunc::new_aggregate(

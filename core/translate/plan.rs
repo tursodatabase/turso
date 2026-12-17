@@ -3,6 +3,7 @@ use crate::ast::{
 };
 use crate::namespace::NamespaceRef;
 use crate::schema::ident::{IdentRules, SqliteIdentRules};
+use crate::security::permission::{ColumnUse, RecordedPermissions};
 use crate::{
     alloc::{self, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt},
     function::{AccumulatorFunc, AggFunc},
@@ -143,8 +144,11 @@ pub struct ResultSetColumn {
     pub contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
     /// for conditions, a registered type or an array. `expr` is only a
-    /// placeholder in a VALUES list.
-    pub(crate) values_type: Option<ExprType>,
+    /// placeholder in a VALUES list. It is boxed because few columns have
+    /// it, and a prepared program keeps its result columns.
+    pub(crate) values_type: Option<Box<ExprType>>,
+    /// What names the column when it has no alias. See [NameSource].
+    pub(crate) name_source: NameSource,
 }
 
 impl ResultSetColumn {
@@ -192,55 +196,49 @@ impl ResultSetColumn {
         expr: &'a ast::Expr,
         tables: &'a TableReferences,
     ) -> Option<&'a str> {
-        match expr {
-            ast::Expr::Column {
-                table,
-                column,
-                database: _database,
-                is_rowid_alias: _is_rowid_alias,
-            } => {
+        match (&self.name_source, expr) {
+            (NameSource::Text, _) => self.implicit_column_name.as_deref(),
+            (NameSource::Column { .. }, ast::Expr::Column { .. } | ast::Expr::RowId { .. }) => {
+                self.name_source.column().map(|(_, name)| name)
+            }
+            (
+                _,
+                ast::Expr::Column {
+                    table,
+                    column,
+                    database: _database,
+                    is_rowid_alias: _is_rowid_alias,
+                },
+            ) => {
                 if let Some(joined_table_ref) = tables.find_joined_table_by_internal_id(*table) {
                     if let Operation::IndexMethodQuery(module) = &joined_table_ref.op {
                         if module.covered_columns.contains_key(column) {
                             return None;
                         }
                     }
-                    // Fall back to `implicit_column_name` when an expression
-                    // (such as an inner window function or aggregate) was
-                    // pushed into an unnamed internal subquery column.
-                    joined_table_ref
-                        .table
-                        .get_column_at(*column)
-                        .unwrap()
-                        .name
-                        .as_deref()
-                        .or(self.implicit_column_name.as_deref())
+                    Some(
+                        joined_table_ref
+                            .table
+                            .get_column_at(*column)
+                            .unwrap()
+                            .name
+                            .as_str(),
+                    )
                 } else {
                     // Column references an outer query table (correlated subquery).
                     let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
-                    table_ref
-                        .get_column_at(*column)?
-                        .name
-                        .as_deref()
-                        .or(self.implicit_column_name.as_deref())
+                    Some(table_ref.get_column_at(*column)?.name.as_str())
                 }
             }
-            ast::Expr::RowId {
-                table,
-                database: _database,
-            } => {
-                // If there is a rowid alias column, use its name
+            (
+                _,
+                ast::Expr::RowId {
+                    table,
+                    database: _database,
+                },
+            ) => {
                 let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
-                if let Table::BTree(table) = &table_ref {
-                    if let Some(rowid_alias_column) = table.get_rowid_alias_column() {
-                        if let Some(name) = &rowid_alias_column.1.name {
-                            return Some(name);
-                        }
-                    }
-                }
-
-                // If there is no rowid alias, use "rowid".
-                Some("rowid")
+                column_name_of(table_ref, None)
             }
             _ => self.implicit_column_name.as_deref(),
         }
@@ -251,6 +249,73 @@ impl ResultSetColumn {
     pub fn declared_type(&self, tables: &TableReferences, resolver: &Resolver) -> &'static str {
         get_expr_affinity(&self.expr, &ExprContext::new(Some(tables), resolver)).short_type_name()
     }
+}
+
+/// What names a result column that has no alias. The planner records it when
+/// it binds the column, as SQLite names the result columns before it rewrites
+/// them. A rewrite, such as the window rewrite or the unnesting of a
+/// subquery, can later replace the expression with a column of a subquery,
+/// but the name stays.
+#[derive(Debug, Clone)]
+pub(crate) enum NameSource {
+    /// The expression as it is when the name is asked for. The columns that
+    /// the planner makes have this source.
+    Expression,
+    /// `implicit_column_name`: the bound expression is not a column
+    /// reference.
+    Text,
+    /// The column that the bound expression reads: column `column` of
+    /// `table`, or its rowid when `column` is None.
+    Column { table: Table, column: Option<usize> },
+}
+
+impl NameSource {
+    /// The source of the name of a result column with the bound expression
+    /// `expr`. A column reference records the column of `tables` that it
+    /// reads. Without `tables`, a column reference is named by its expression.
+    pub(super) fn of(expr: &ast::Expr, tables: Option<&TableReferences>) -> Self {
+        let (table, column) = match skip_parens_and_collate(expr) {
+            ast::Expr::Column {
+                database: _database,
+                table,
+                column,
+                is_rowid_alias: _is_rowid_alias,
+            } => (*table, Some(*column)),
+            ast::Expr::RowId {
+                database: _database,
+                table,
+            } => (*table, None),
+            _ => return Self::Text,
+        };
+        match tables.and_then(|tables| tables.find_table_by_internal_id(table)) {
+            Some((_, table)) => Self::Column {
+                table: table.clone(),
+                column,
+            },
+            None => Self::Expression,
+        }
+    }
+
+    /// For a `Column` source, its table and the name of its column.
+    pub(crate) fn column(&self) -> Option<(&Table, &str)> {
+        let Self::Column { table, column } = self else {
+            return None;
+        };
+        Some((table, column_name_of(table, *column)?))
+    }
+}
+
+/// The name of column `column` of `table`, or of its rowid when `column` is
+/// None: the name of the rowid alias column, else `rowid`.
+fn column_name_of(table: &Table, column: Option<usize>) -> Option<&str> {
+    let Some(column) = column else {
+        let rowid_alias = match table {
+            Table::BTree(table) => table.get_rowid_alias_column(),
+            _ => None,
+        };
+        return Some(rowid_alias.map_or("rowid", |(_, column)| column.name.as_str()));
+    };
+    Some(table.get_column_at(column)?.name.as_str())
 }
 
 #[derive(Debug, Clone)]
@@ -1185,8 +1250,9 @@ pub struct SelectPlan {
     /// where clause split into a vec at 'AND' boundaries. all join conditions also get shoved in here,
     /// and we keep track of which join they came from (mainly for OUTER JOIN processing)
     pub where_clause: Vec<WhereTerm>,
-    /// group by clause
-    pub group_by: Option<GroupBy>,
+    /// The GROUP BY clause. It is boxed because most queries have none, and
+    /// inline it makes each plan 120 bytes larger.
+    pub(crate) group_by: Option<Box<GroupBy>>,
     /// order by clause
     pub order_by: Vec<(Box<ast::Expr>, SortOrder, Option<ast::NullsOrder>)>,
     /// all the aggregates collected from the result columns, order by, and (TODO) having clauses
@@ -1230,6 +1296,8 @@ pub struct SelectPlan {
     /// The error that coding this query reports, which binding held (see
     /// [crate::translate::expr::QueryBindContext::codegen_error]).
     pub(crate) codegen_error: Option<crate::LimboError>,
+    /// Clauses that still have their bound expressions until planning consumes them.
+    pub(super) bound_clauses: Option<Box<super::select::BoundSelectClauses>>,
 }
 
 impl SelectPlan {
@@ -1394,8 +1462,12 @@ pub struct DeletePlan {
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this DELETE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
-    /// True if foreign key constraints are on and the target table is the child or the
-    /// parent of a foreign key (sqlite3FkRequired in SQLite).
+    /// True if foreign key constraints are on and the target table is the child
+    /// or the parent of a foreign key (sqlite3FkRequired in SQLite). False for
+    /// a TRUNCATE when the dialect runs no foreign key actions on table removal
+    /// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+    /// DELETE emitter emits foreign key instructions for the deleted rows only
+    /// when this is true.
     pub checks_fks: bool,
 }
 
@@ -1925,6 +1997,13 @@ pub struct JoinedTable {
     /// condition, so no expression of the query sees a row it fails.
     /// Boxed because only tables with row-level security have this condition.
     pub row_filter: Option<Box<ast::Expr>>,
+    /// The record of the privileges that the statement needs on the table,
+    /// for a table that the statement reads with privileges. A read of a
+    /// column by an expression of the statement adds the column to the
+    /// record, see [`TableReferences::mark_column_used`]. None for the table
+    /// that a statement writes: the statement gives the record the columns
+    /// that it reads from that table after it is planned.
+    pub(crate) permissions: Option<RecordedPermissions>,
 }
 
 /// Cost and row estimates for one table in a selected join plan.
@@ -1984,6 +2063,9 @@ pub struct OuterQueryReference {
     /// bound with, but it is not bound again, so these depths are not read.
     /// Code after binding finds a table by its `internal_id`.
     pub scope_depth: usize,
+    /// The record of the privileges that the statement needs on the table,
+    /// as [`JoinedTable::permissions`] has it.
+    pub(super) permissions: Option<RecordedPermissions>,
 }
 
 impl OuterQueryReference {
@@ -2431,17 +2513,49 @@ impl TableReferences {
     }
 
     /// Marks a column as used; used means that the column is referenced in the query.
+    ///
+    /// This is how an expression of the statement reads a column, so the
+    /// statement then needs SELECT on the column, as PostgreSQL's
+    /// `markVarForSelectPriv` records. Code that reads a column for the
+    /// engine, as a row filter of row-level security does, marks the column
+    /// on the table itself.
     pub fn mark_column_used(&mut self, internal_id: TableInternalId, column_index: usize) {
         if let Some(joined_table) = self.find_joined_table_by_internal_id_mut(internal_id) {
             joined_table.mark_column_used(column_index);
+            select_column(
+                joined_table.permissions.as_ref(),
+                &joined_table.table,
+                Some(column_index),
+            );
         } else if let Some(outer_query_ref) =
             self.find_outer_query_ref_by_internal_id_mut(internal_id)
         {
             outer_query_ref
                 .mark_column_used(column_index)
                 .expect("TODO: alloc error");
+            select_column(
+                outer_query_ref.permissions.as_ref(),
+                &outer_query_ref.table,
+                Some(column_index),
+            );
         } else {
             panic!("table with internal id {internal_id} not found in table references");
+        }
+    }
+
+    /// Records that an expression of the statement reads the rowid of a
+    /// table by name. No privilege on a column lets a role read the rowid,
+    /// so the statement then needs SELECT on the table.
+    pub(super) fn select_rowid(&self, internal_id: TableInternalId) {
+        if let Some(joined_table) = self.find_joined_table_by_internal_id(internal_id) {
+            select_column(joined_table.permissions.as_ref(), &joined_table.table, None);
+        } else if let Some(outer_query_ref) = self.find_outer_query_ref_by_internal_id(internal_id)
+        {
+            select_column(
+                outer_query_ref.permissions.as_ref(),
+                &outer_query_ref.table,
+                None,
+            );
         }
     }
 
@@ -2499,6 +2613,16 @@ impl TableReferences {
             join_condition_hidden_tables,
         );
     }
+}
+
+/// Records in `permissions` that the statement reads the column at `column`
+/// of `table`, or its rowid when `column` is None.
+fn select_column(permissions: Option<&RecordedPermissions>, table: &Table, column: Option<usize>) {
+    let Some(permissions) = permissions else {
+        return;
+    };
+    let name = column.map(|column| table.columns()[column].name.as_str());
+    permissions.use_column(ColumnUse::Select, name);
 }
 
 fn any_right_or_full_join(tables: &[JoinedTable]) -> bool {
@@ -3250,7 +3374,9 @@ impl Operation {
                         && seek_def.prefix[0].eq.is_some()
                         && matches!(seek_def.start.last_component, SeekKeyComponent::None);
                 };
-                if !idx.unique {
+                // An IN column seeks once for each IN value, so the search
+                // can touch more than one row.
+                if !idx.unique || seek_def.in_key_component().is_some() {
                     return false;
                 }
                 // All index columns must have equality constraints.
@@ -3322,7 +3448,8 @@ pub(super) fn query_output_columns(
                         }
                     }
                     .map(String::from)
-                });
+                })
+                .unwrap_or_else(|| default_column_name(column_index));
             let affinity = compound_arms
                 .as_ref()
                 .map(|arms| compound_column_affinity(arms, column_index, resolver))
@@ -3387,18 +3514,16 @@ fn subquery_output_columns(
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
     make_column_names_unique(
         resolver.schema().ident_rules(),
-        columns.iter_mut().filter_map(|column| column.name.as_mut()),
+        columns.iter_mut().map(|column| &mut column.name),
     );
     let renamed_columns = names_in_query
         .into_iter()
         .zip(&columns)
         .enumerate()
         .filter(|(_, (name_in_query, column))| *name_in_query != column.name)
-        .filter_map(|(index, (name_in_query, _))| {
-            Some(RenamedColumn {
-                index,
-                name_in_query: name_in_query?,
-            })
+        .map(|(index, (name_in_query, _))| RenamedColumn {
+            index,
+            name_in_query,
         })
         .try_collect::<alloc::Vec<_>>()?;
     Ok((columns, column_types, renamed_columns))
@@ -3413,7 +3538,7 @@ fn output_column_names_in_query(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     columns: &[Column],
-) -> Vec<Option<String>> {
+) -> Vec<String> {
     let (result_columns, table_references) = naming_select(plan);
     columns
         .iter()
@@ -3435,12 +3560,38 @@ fn output_column_names_in_query(
                 return column.name.clone();
             };
             if source.columns()[*source_index].name == column.name {
-                source.column_name_in_query(*source_index).map(String::from)
+                source.column_name_in_query(*source_index).to_string()
             } else {
                 column.name.clone()
             }
         })
         .collect()
+}
+
+/// The name that the dialect gives a result column without a name after a
+/// scalar subquery in `expr`, the bound expression of the column. `subqueries`
+/// holds the subqueries that binding `expr` added, with their plans.
+pub(super) fn result_column_name_from_subquery(
+    expr: &ast::Expr,
+    subqueries: &[NonFromClauseSubquery],
+    resolver: &Resolver,
+) -> Option<String> {
+    resolver
+        .catalog
+        .dialect
+        .result_column_name_from_subquery(expr, &|subquery_id| {
+            let subquery = subqueries
+                .iter()
+                .find(|subquery| subquery.internal_id == subquery_id)?;
+            let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
+                return None;
+            };
+            let (result_columns, tables) = naming_select(plan);
+            result_columns
+                .first()?
+                .subquery_column_name(tables)
+                .map(str::to_string)
+        })
 }
 
 /// The result columns that give the output columns of `plan` their names,
@@ -3489,6 +3640,13 @@ pub(crate) fn make_column_names_unique<'a>(
 fn strip_numbered_suffix(name: &str) -> &str {
     let without_digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
     without_digits.strip_suffix(':').unwrap_or(name)
+}
+
+/// The name that SQLite gives a result column that has no name: `column` and
+/// the position of the column, counted from 1. sqlite3ColumnsFromExprList()
+/// and sqlite3GenerateColumnNames() name such a column this way.
+pub(super) fn default_column_name(index: usize) -> String {
+    format!("column{}", index + 1)
 }
 
 impl JoinedTable {
@@ -3553,6 +3711,7 @@ impl JoinedTable {
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         })
     }
 
@@ -3628,6 +3787,7 @@ impl JoinedTable {
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         }
     }
 
@@ -3673,6 +3833,7 @@ impl JoinedTable {
             indexed: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
         })
     }
 
@@ -4180,6 +4341,23 @@ impl SeekDef {
         }
     }
 
+    /// Whether the key component at `pos` is an IN column: the search reads
+    /// the IN values in a loop and seeks once for each value.
+    pub fn is_in_key_component(&self, pos: usize) -> bool {
+        self.prefix
+            .get(pos)
+            .is_some_and(|component| component.in_values.is_some())
+    }
+
+    /// The position and the values of the IN column of the key, if the key
+    /// has one.
+    pub fn in_key_component(&self) -> Option<(usize, &InSeekSource)> {
+        self.prefix
+            .iter()
+            .enumerate()
+            .find_map(|(pos, component)| Some((pos, component.in_values.as_ref()?)))
+    }
+
     /// Whether the key component at `pos` came from a NULL-matching equality
     /// (`x IS <expr>`) rather than `x = <expr>`.
     ///
@@ -4305,7 +4483,10 @@ pub enum Search {
     /// A search on a table btree (via `rowid`) or a secondary index search. Uses bytecode instructions like SeekGE, SeekGT etc.
     Seek {
         index: Option<Arc<Index>>,
-        seek_def: SeekDef,
+        /// Boxed, because a seek definition is large and most tables are
+        /// scanned or found by rowid. Inline, it made the operation of each
+        /// table of a plan more than twice as large.
+        seek_def: Box<SeekDef>,
     },
     /// An IN-driven index seek. Iterates an ephemeral B-tree of IN values and
     /// for each value seeks into the real index (or table, if seek by rowid).
@@ -4348,7 +4529,9 @@ pub struct Aggregate {
     pub args: Vec<ast::Expr>,
     pub original_expr: ast::Expr,
     pub distinctness: Distinctness,
-    pub filter_expr: Option<ast::Expr>,
+    /// The FILTER clause. Few aggregates have one, so the expression is
+    /// boxed: inline, it makes each aggregate 120 bytes larger.
+    pub(crate) filter_expr: Option<Box<ast::Expr>>,
     /// For `percentile_cont`/`percentile_disc`: register holding the fraction
     /// after it has been evaluated and range-checked once per invocation,
     /// before the aggregate row loop. Populated by `InitLoop::emit`.
@@ -4361,7 +4544,7 @@ impl Aggregate {
         args: &[Box<Expr>],
         expr: &Expr,
         distinctness: Distinctness,
-        filter_expr: Option<ast::Expr>,
+        filter_expr: Option<Box<ast::Expr>>,
     ) -> Self {
         Aggregate {
             order_cursor: None,
@@ -4402,7 +4585,7 @@ impl Aggregate {
     pub fn input_exprs(&self) -> impl Iterator<Item = &ast::Expr> {
         self.args
             .iter()
-            .chain(self.filter_expr.iter())
+            .chain(self.filter_expr.as_deref())
             .chain(self.order_by().iter().map(|term| term.expr.as_ref()))
     }
 

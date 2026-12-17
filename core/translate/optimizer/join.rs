@@ -485,10 +485,12 @@ struct WhereTermInfo {
 /// What the join order search reads about the `WHERE` terms. The search does
 /// not change the terms, so this is built once for each search.
 struct WhereTermsInfo {
-    /// One entry for each `WHERE` term, in the same order.
-    terms: Vec<WhereTermInfo>,
+    /// One entry for each `WHERE` term, in the same order. Most searches have
+    /// one term, so the list keeps the entry of one term inline.
+    terms: SmallVec<[WhereTermInfo; 1]>,
     /// For each table, the union of the table masks of the terms that read it.
-    table_connections: Vec<TableMask>,
+    /// Most searches have one table, so the list keeps one entry inline.
+    table_connections: SmallVec<[TableMask; 1]>,
     /// The unconsumed terms that do more work than one simple condition.
     terms_with_extra_work: Vec<ExtraWorkTerm>,
 }
@@ -1444,7 +1446,9 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
 
     // The search does not change the WHERE terms, so the multi-index planning
     // work that depends only on a table and the terms is done once per table.
-    let multi_index_work: Vec<MultiIndexTableWork> = joined_tables
+    // Most searches have one table, so this list and the list of table row
+    // estimates keep the entry of one table inline.
+    let multi_index_work: SmallVec<[MultiIndexTableWork; 1]> = joined_tables
         .iter()
         .map(|_| MultiIndexTableWork::default())
         .collect();
@@ -1460,7 +1464,7 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
         resolver,
         num_tables,
     )?;
-    let table_rows: Vec<TableRows> = base_table_rows
+    let table_rows: SmallVec<[TableRows; 1]> = base_table_rows
         .iter()
         .map(|rows| TableRows::new(*rows, params))
         .collect();
@@ -1485,13 +1489,21 @@ pub(crate) fn compute_best_join_order_with_context<'a>(
     // a few searches of 6 tables. Reserve them at once: each time the arena
     // doubles, all of its access methods are copied. The reserved memory that
     // the search does not use is never written.
-    access_methods_arena.reserve(4 << num_tables);
+    //
+    // The search of one table keeps only the naive plan, which adds one
+    // access method. `reserve` would make room for at least 4.
+    if num_tables == 1 {
+        access_methods_arena.reserve_exact(1);
+    } else {
+        access_methods_arena.reserve(4 << num_tables);
+    }
 
     // The member of each table in a join order does not depend on where the
     // table is in the order. The search builds many join orders, so it copies
     // the members from here, and does not read them from the joined tables
     // each time. In this order, they are also the naive left-to-right plan.
-    let members: Vec<JoinOrderMember> = joined_tables
+    // Most queries join few tables, so the list keeps them inline.
+    let members: SmallVec<[JoinOrderMember; JOIN_TABLES_INLINE]> = joined_tables
         .iter()
         .enumerate()
         .map(|(i, t)| JoinOrderMember {
@@ -2043,8 +2055,12 @@ fn compute_greedy_join_order(
 }
 
 /// For each table, the union of the table masks of the WHERE terms that read it.
-fn table_connections(num_tables: usize, where_terms: &[WhereTermInfo]) -> Result<Vec<TableMask>> {
-    let mut connections = vec![TableMask::default(); num_tables];
+fn table_connections(
+    num_tables: usize,
+    where_terms: &[WhereTermInfo],
+) -> Result<SmallVec<[TableMask; 1]>> {
+    let mut connections: SmallVec<[TableMask; 1]> =
+        smallvec::smallvec![TableMask::default(); num_tables];
     for term in where_terms {
         for table in term.table_mask.iter() {
             if let Some(connected) = connections.get_mut(table) {
@@ -2444,31 +2460,32 @@ fn build_where_term_info(
     table_references: &TableReferences,
     subqueries: &[NonFromClauseSubquery],
     resolver: &Resolver,
-) -> Result<Vec<WhereTermInfo>> {
-    where_clause
-        .iter()
-        .map(|term| {
-            let equal_tables = if term.consumed {
-                None
-            } else {
-                tables_in_hashable_equal_test(&term.expr, table_references, subqueries, resolver)?
-            };
-            Ok(WhereTermInfo {
-                table_mask: table_mask_from_expr(&term.expr, table_references, subqueries)?,
-                // FIXME: The row cost also includes one simple condition. Give row work
-                // and condition work separate costs so this does not need to subtract one.
-                extra_steps: where_expr_steps(&term.expr).saturating_sub(1),
-                equal_tables: equal_tables.map(|(left, right)| {
-                    (
-                        left,
-                        right,
-                        term.origin.join_origin().and_then(JoinOrigin::outer_table),
-                    )
-                }),
-                reads_an_outer_query: Cell::new(None),
-            })
-        })
-        .collect()
+) -> Result<SmallVec<[WhereTermInfo; 1]>> {
+    // A collect into a `Result` does not know the number of terms, so its
+    // list starts with room for 4 entries, also for one term.
+    let mut terms = SmallVec::with_capacity(where_clause.len());
+    for term in where_clause {
+        let equal_tables = if term.consumed {
+            None
+        } else {
+            tables_in_hashable_equal_test(&term.expr, table_references, subqueries, resolver)?
+        };
+        terms.push(WhereTermInfo {
+            table_mask: table_mask_from_expr(&term.expr, table_references, subqueries)?,
+            // FIXME: The row cost also includes one simple condition. Give row work
+            // and condition work separate costs so this does not need to subtract one.
+            extra_steps: where_expr_steps(&term.expr).saturating_sub(1),
+            equal_tables: equal_tables.map(|(left, right)| {
+                (
+                    left,
+                    right,
+                    term.origin.join_origin().and_then(JoinOrigin::outer_table),
+                )
+            }),
+            reads_an_outer_query: Cell::new(None),
+        });
+    }
+    Ok(terms)
 }
 
 /// The terms that [ready_where_work] gives when the table `rhs_table_number`
@@ -4188,6 +4205,7 @@ mod tests {
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "t1", VecDeque::from([index]));
@@ -4293,6 +4311,7 @@ mod tests {
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "t1", VecDeque::from([index]));
@@ -4415,6 +4434,7 @@ mod tests {
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         });
         available_indexes.insert_for_table_name(&joined_tables, "t1", VecDeque::from([index]));
@@ -4517,7 +4537,7 @@ mod tests {
 
     fn _create_column(c: &TestColumn) -> Column {
         Column::new(
-            Some(c.name.clone()),
+            c.name.clone(),
             c.ty.to_string(),
             None,
             None,
@@ -4623,6 +4643,7 @@ mod tests {
             namespace: NamespaceRef::root_of(MAIN_DB_ID),
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         }
     }

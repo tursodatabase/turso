@@ -29,7 +29,7 @@ use crate::ast::{ResolveType, TriggerEvent};
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::Resolver;
 use crate::translate::plan::{ColumnMask, DeletePlan, DmlSafetyReason, UpdatePlan};
-use crate::translate::trigger_exec::has_triggers_including_temp;
+use crate::translate::trigger_exec::{has_triggers_including_temp, UpdatedColumns};
 use crate::vdbe::builder::ProgramBuilder;
 use crate::{sync::Arc, Connection, Result};
 
@@ -259,20 +259,15 @@ pub(crate) fn set_update_stmt_journal_flags(
         .iter()
         .map(|set_clause| set_clause.column_index)
         .try_collect()?;
-    let updated_col_names: Vec<_> = plan
-        .set_clauses
-        .iter()
-        .flat_map(|set_clause| set_clause.column_names.iter().cloned())
-        .try_collect()?;
     let has_triggers = has_triggers_including_temp(
         resolver,
         namespace,
         TriggerEvent::Update,
-        Some(&updated_col_names),
+        Some(UpdatedColumns::SetClauses(&plan.set_clauses)),
         &btree_table,
         connection,
     );
-    let has_fks = table_has_fks(connection, resolver, namespace, &btree_table.name.key());
+    let has_fks = table_has_fks(connection, resolver, namespace, btree_table.name.as_str());
 
     let or_conflict = plan.or_conflict.unwrap_or(ResolveType::Abort);
     let has_statement_conflict = plan.or_conflict.is_some();
@@ -372,11 +367,10 @@ pub(crate) fn update_checks_fks(
 }
 
 /// Set multi_write / may_abort for DELETE statements.
-pub(crate) fn set_delete_stmt_journal_flags(
+pub(super) fn set_delete_stmt_journal_flags(
     program: &mut ProgramBuilder,
     plan: &DeletePlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
 ) -> Result<()> {
     let Some(target_table) = plan.table_references.joined_tables().first() else {
         crate::bail_parse_error!("DELETE should have one target table");
@@ -385,12 +379,7 @@ pub(crate) fn set_delete_stmt_journal_flags(
         return Ok(()); // Virtual table — keep conservative defaults.
     };
     let has_triggers = plan.safety.reasons.contains(&DmlSafetyReason::Trigger);
-    let has_fks = table_has_fks(
-        connection,
-        resolver,
-        target_table.namespace,
-        &btree_table.name.key(),
-    );
+    let has_fks = plan.checks_fks;
 
     // After rowset rewriting (for triggers/safety), the target table op is reset to a
     // Scan, so affects_max_1_row correctly returns false — no false optimization.

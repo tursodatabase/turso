@@ -21,8 +21,8 @@ use crate::translate::expr::{
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
 use crate::translate::plan::{
-    Aggregate, Distinctness, JoinOrderMember, JoinedTable, QueryDestination, ResultSetColumn,
-    RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
+    Aggregate, Distinctness, JoinOrderMember, JoinedTable, NameSource, QueryDestination,
+    ResultSetColumn, RewrittenWindowCall, SelectPlan, TableReferences, Window, WindowFunction,
 };
 use crate::translate::result_row::emit_select_result;
 use crate::translate::select::first_aggregate_without_over_clause;
@@ -100,14 +100,20 @@ struct WindowSubqueryContext<'a> {
 /// );
 /// ```
 #[turso_macros::trace_stack]
-pub fn plan_windows(
+pub(super) fn plan_windows(
     program: &mut ProgramBuilder,
     plan: &mut SelectPlan,
     resolver: &Resolver,
     windows: &mut Vec<Window>,
+    remaining_query_depth: usize,
 ) -> crate::Result<()> {
     // Remove named windows that are not referenced by any function, as they can be ignored.
     windows.retain(|w| !w.functions.is_empty());
+
+    // Each window that survives the rewrite adds one nested SELECT.
+    if windows.len() > remaining_query_depth {
+        return Err(super::emitter::query_nested_too_deeply_error());
+    }
 
     if !windows.is_empty() {
         // Sanity check: this should never happen because the syntax disallows combining VALUES with windows
@@ -148,8 +154,6 @@ fn prepare_window_subquery(
         processed_window_count,
     )?;
 
-    // Each window adds one level of subquery, so it counts as a nested query.
-    let nested_query = resolver.enter_nested_query()?;
     prepare_window_subquery(
         program,
         &mut inner_plan,
@@ -157,7 +161,6 @@ fn prepare_window_subquery(
         windows,
         processed_window_count + 1,
     )?;
-    drop(nested_query);
 
     add_window_subquery(
         outer_plan,
@@ -272,6 +275,7 @@ fn split_window_layer(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
@@ -306,6 +310,7 @@ fn split_window_layer(
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     });
     move_subqueries_read_by_inner_plan(outer_plan, &mut inner_plan)?;
     Ok((Box::new(current_window), inner_plan, subquery_id))
@@ -482,7 +487,22 @@ fn rewrite_terminal_expr(
                             crate::bail_parse_error!("misuse of aggregate: {}()", name);
                         }
                     }
-                    rewrite_expr_as_subquery_column(expr, ctx, false);
+                    // The whole expression moves into the source subquery. If an
+                    // aggregate of this query appears in it, e.g. as the left operand
+                    // of `max(x) IN (SELECT ...)`, the new column must be evaluated
+                    // after aggregation there, like any other aggregate expression.
+                    let mut contains_aggregates = false;
+                    walk_expr(expr, &mut |e: &Expr| -> crate::Result<WalkControl> {
+                        if aggregates
+                            .iter()
+                            .any(|a| exprs_are_equivalent(&a.original_expr, e))
+                        {
+                            contains_aggregates = true;
+                            return Ok(WalkControl::SkipChildren);
+                        }
+                        Ok(WalkControl::Continue)
+                    })?;
+                    rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);
                     return Ok(WalkControl::SkipChildren);
                 }
                 _ => {}
@@ -686,6 +706,12 @@ fn push_new_subquery_column(
     };
     let subquery_expr = mem::replace(expr, subquery_ref);
     ctx.subquery_result_columns.push(ResultSetColumn {
+        // The planner makes this column. A column reference in it is named by
+        // the column that it reads at the time. Another expression gets
+        // NameSource::Text and so has no name: it keeps no name when a later
+        // layer of the rewrite replaces it with a column of its own subquery.
+        // NameSource::Expression would name it after that column.
+        name_source: NameSource::of(&subquery_expr, None),
         expr: subquery_expr,
         alias: None,
         implicit_column_name: None,

@@ -372,3 +372,10 @@ expect {
 expect @tursopg error {
     no such function: masklen
 }
+
+test inetpl-with-a-bigint-offset {
+    SELECT pg_catalog.inetpl('10.0.0.1'::inet, 1::bigint);
+}
+expect {
+    10.0.0.2
+}

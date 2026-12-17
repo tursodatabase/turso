@@ -1628,7 +1628,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    DROP ... CASCADE is not supported when a foreign key of a table that is not dropped references a dropped table
+    DROP ... CASCADE is not supported when an object that is not a view depends on what it drops: constraint dc_fk_child_pid_fkey on table dc_fk_child depends on table dc_fk_parent
 }
 
 test drop-table-cascade-of-a-table-and-the-table-whose-foreign-key-references-it {
@@ -1782,4 +1782,21 @@ test omitted-nullable-uuid-column-stays-null {
 }
 expect {
     1|t
+}
+
+# PostgreSQL drops the UNIQUE constraint with its column. tursopg refuses,
+# as SQLite does. The differential fuzzer's KnownGap
+# TursopgRefusesDropConstrainedColumn avoids this.
+@compat-gap "syntax:alter-table"
+test drop-column-drops-its-unique-constraint {
+    CREATE TABLE t (a int, b int UNIQUE);
+    ALTER TABLE t DROP COLUMN b;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'u';
+}
+expect {
+    0
+}
+@sqlstate 42601
+expect @tursopg error {
+    cannot drop column "b": UNIQUE
 }

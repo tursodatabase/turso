@@ -23,7 +23,7 @@ use crate::schema::{
 };
 use crate::sync::Arc;
 use crate::translate::expression_index::selected_expression_index;
-use crate::translate::plan::{ColumnMask, Operation, ResultSetColumn, Search};
+use crate::translate::plan::{ColumnMask, NameSource, Operation, ResultSetColumn, Search};
 use crate::translate::planner::parse_row_id;
 use crate::util::{
     exprs_are_equivalent, normalize_ident, parse_negated_numeric_literal, parse_numeric_literal,
@@ -103,7 +103,8 @@ pub(crate) use affinity::{
 };
 pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
-pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
+pub(super) use binding::bind_names_and_subqueries;
+pub use binding::{bind_and_rewrite_expr, BindScope};
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
@@ -114,6 +115,7 @@ pub(crate) use custom_type_operators::{
     emit_operator_call_on_registers, in_subquery_operator_casts, read_literal_operands,
 };
 pub(crate) use custom_types::read_untyped_operand_as;
+pub(super) use custom_types::Coerce;
 pub(crate) use custom_types::{
     emit_coerce_rowid, emit_constraint_values_output, emit_conversion_with_params,
     emit_dml_expr_index_value, emit_dml_partial_index_where, emit_encode_for_comparison,

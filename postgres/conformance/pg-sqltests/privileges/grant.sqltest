@@ -540,17 +540,6 @@ expect error {
     invalid privilege type USAGE for table
 }
 
-@skip-if postgres "PostgreSQL supports column privileges"
-test grant-of-column-privileges-is-not-supported {
-    CREATE ROLE gs_acl_columns;
-    CREATE TABLE gs_acl_columns_docs (id INT, body TEXT);
-    GRANT UPDATE (body) ON gs_acl_columns_docs TO gs_acl_columns;
-}
-@sqlstate 0A000
-expect error {
-    GRANT of column privileges is not supported
-}
-
 @skip-if postgres "PostgreSQL supports WITH GRANT OPTION"
 test grant-with-grant-option-is-not-supported {
     CREATE ROLE gx_grant_option;

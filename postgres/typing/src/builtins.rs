@@ -186,6 +186,7 @@ impl ResolverCatalog for Builtins {
     fn pg_type(&self, oid: i64) -> Option<TypeRow> {
         let ty = PgType::by_oid(u32::try_from(oid).ok()?)?;
         Some(TypeRow {
+            base: i64::from(ty.typbasetype),
             category: ty.typcategory,
             is_preferred: ty.typispreferred,
             kind: match ty.typtype {
@@ -223,6 +224,7 @@ impl ResolverCatalog for Builtins {
                     .iter()
                     .map(|proc| ProcRow {
                         oid: i64::from(proc.row.oid),
+                        namespace: i64::from(proc.row.pronamespace),
                         kind: proc.row.prokind,
                         arg_types: &proc.arg_types,
                         result: i64::from(proc.row.prorettype),

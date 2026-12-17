@@ -34,6 +34,7 @@ use crate::schema::{
     BTreeTable, CheckConstraint, Column, ColumnLayout, ForeignKey, Index, IndexColumn, Schema,
     Table,
 };
+use crate::security::permission::RequiredPermissions;
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
@@ -55,6 +56,7 @@ use crate::{
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -159,8 +161,11 @@ pub struct Resolver<'a> {
     /// internal ID.
     pub(crate) in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
     /// Context and metadata for resolving Expr::Column values that use
-    /// [TableInternalId::SELF_TABLE] as a placeholder.
-    self_table_scope: RefCell<Option<SelfTableScope>>,
+    /// [TableInternalId::SELF_TABLE] as a placeholder. It is boxed because
+    /// few expressions set it, for example the keys of expression indexes
+    /// and generated columns, and inline it makes each resolver 120 bytes
+    /// larger.
+    self_table_scope: RefCell<Option<Box<SelfTableScope>>>,
     /// Controls whether unresolved double-quoted identifiers fall back to string
     /// literals (SQLite's DQS misfeature) in DML statements.
     pub dqs_dml: DoubleQuotedDml,
@@ -176,13 +181,16 @@ pub struct Resolver<'a> {
     /// shared state, a self-referential `ON DELETE CASCADE` could fail to see
     /// that its own action program is already being built.
     pub(super) fk_action_compile_stack: FkActionCompileStack,
-    /// Number of queries that the planner plans one inside the other: subqueries,
-    /// the bodies of CTEs and views, and the subquery of each window. Forks
-    /// share it, because they plan parts of the same statement.
+    /// Number of active SELECT scopes, including the outermost query.
+    /// Forks share it because they bind parts of the same statement.
     query_nesting_depth: Rc<Cell<usize>>,
     /// The statement is compiled for a role that is not a superuser, which may
     /// not use a sequence or a PRAGMA anywhere, including inside a view.
     pub(crate) role_is_not_superuser: bool,
+    /// The privileges on relations that the statement needs, which it checks
+    /// when it starts to run. Forks share them, because they compile parts
+    /// of the same statement.
+    pub(crate) required_permissions: RequiredPermissions,
     /// The role whose access row-level security limits in the statement being
     /// compiled. Every caller of [`Resolver::new`] says which role it is, so
     /// that compiling a statement as the superuser is a visible choice: the
@@ -439,6 +447,7 @@ impl<'a> Resolver<'a> {
             fk_action_compile_stack: FkActionCompileStack::default(),
             query_nesting_depth: Rc::default(),
             role_is_not_superuser: false,
+            required_permissions: RequiredPermissions::default(),
             row_security_role,
             origin,
         }
@@ -492,6 +501,7 @@ impl<'a> Resolver<'a> {
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
+            required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
         }
@@ -515,6 +525,7 @@ impl<'a> Resolver<'a> {
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
+            required_permissions: self.required_permissions.clone(),
             row_security_role: self.row_security_role,
             origin: self.origin,
         }
@@ -529,19 +540,23 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Counts one more level of nested query until the returned guard is
-    /// dropped. The planner and the code generator recurse one time for each
-    /// level, so the depth is bounded by [ast::MAX_QUERY_DEPTH], as in
-    /// the parser.
-    pub(crate) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
+    /// Counts a SELECT until the binder leaves its scope.
+    pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
         let depth = self.query_nesting_depth.get();
-        if depth > ast::MAX_QUERY_DEPTH {
+        if self.remaining_query_depth() == 0 {
             return Err(query_nested_too_deeply_error());
         }
         self.query_nesting_depth.set(depth + 1);
+        self.required_permissions.enter_query();
         Ok(NestedQueryGuard {
             depth: &self.query_nesting_depth,
+            required_permissions: &self.required_permissions,
         })
+    }
+
+    /// The outermost SELECT opens a scope but does not count as nesting.
+    pub(super) fn remaining_query_depth(&self) -> usize {
+        ast::MAX_QUERY_DEPTH + 1 - self.query_nesting_depth.get()
     }
 
     pub fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
@@ -562,7 +577,7 @@ impl<'a> Resolver<'a> {
 
     /// Runs `f` with `SELF_TABLE` column references referring to `ctx`.
     pub(crate) fn with_self_table<T>(&self, ctx: &SelfTableContext, f: impl FnOnce() -> T) -> T {
-        let scope = SelfTableScope::new(ctx.clone());
+        let scope = Box::new(SelfTableScope::new(ctx.clone()));
         let prev = self.self_table_scope.borrow_mut().replace(scope);
         let result = f();
         *self.self_table_scope.borrow_mut() = prev;
@@ -906,20 +921,22 @@ impl<'a> Resolver<'a> {
 }
 
 /// Decrements the depth that [Resolver::enter_nested_query] counted, when the
-/// planner leaves the nested query.
-pub(crate) struct NestedQueryGuard<'r> {
+/// binder leaves the nested query.
+pub(super) struct NestedQueryGuard<'r> {
     depth: &'r Cell<usize>,
+    required_permissions: &'r RequiredPermissions,
 }
 
 impl Drop for NestedQueryGuard<'_> {
     fn drop(&mut self) {
         self.depth.set(self.depth.get() - 1);
+        self.required_permissions.leave_query();
     }
 }
 
 #[cold]
 #[inline(never)]
-fn query_nested_too_deeply_error() -> LimboError {
+pub(super) fn query_nested_too_deeply_error() -> LimboError {
     LimboError::ParseError(ast::query_nested_too_deeply_message())
 }
 
@@ -1076,7 +1093,10 @@ pub struct HashCtx {
 /// generation process.
 pub struct TranslateCtx<'a> {
     // A typical query plan is a nested loop. Each loop has its own LoopLabels (see the definition of LoopLabels for more details)
-    pub labels_main_loop: Vec<LoopLabels>,
+    // The lists with an entry for each table of the loop keep one entry
+    // inline, because most statements read one table: then these lists
+    // allocate nothing.
+    pub(super) labels_main_loop: SmallVec<[LoopLabels; 1]>,
     // label for the instruction that jumps to the next phase of the query after the main loop
     // we don't know ahead of time what that is (GROUP BY, ORDER BY, etc.)
     pub label_main_loop_end: Option<BranchOffset>,
@@ -1098,19 +1118,20 @@ pub struct TranslateCtx<'a> {
     pub reg_offset: Option<usize>,
     // The register holding the limit+offset value, if any.
     pub reg_limit_offset_sum: Option<usize>,
-    // metadata for the group by operator
-    pub meta_group_by: Option<GroupByMetadata>,
+    // metadata for the group by operator. It is boxed because most queries
+    // have no GROUP BY, and inline it makes each context 168 bytes larger.
+    pub(super) meta_group_by: Option<Box<GroupByMetadata>>,
     // metadata for the order by operator
     pub meta_sort: Option<SortMetadata>,
     /// Match state for each JOIN that keeps unmatched left rows.
     ///
     /// Left-row and right-row match state are separate because a FULL JOIN needs both.
     /// This matches SQLite's `WhereLevel.iLeftJoin` and `WhereLevel.pRJ` fields.
-    pub meta_left_joins: Vec<Option<LeftJoinMetadata>>,
+    pub(super) meta_left_joins: SmallVec<[Option<LeftJoinMetadata>; 1]>,
     /// Match state for each JOIN that keeps unmatched right rows.
-    pub meta_right_joins: Vec<Option<RightJoinMetadata>>,
+    pub(super) meta_right_joins: SmallVec<[Option<RightJoinMetadata>; 1]>,
     /// mapping between table loop index and associated metadata (for semi/anti joins)
-    pub meta_semi_anti_joins: Vec<Option<SemiAntiJoinMetadata>>,
+    pub(super) meta_semi_anti_joins: SmallVec<[Option<SemiAntiJoinMetadata>; 1]>,
     pub resolver: Resolver<'a>,
     /// Hash table contexts for hash joins, keyed by build table index.
     pub hash_table_contexts: HashMap<usize, HashCtx>,
@@ -1141,7 +1162,7 @@ pub struct TranslateCtx<'a> {
     /// and each `TranslateCtx` that a statement makes would hold its 392 bytes.
     pub meta_window: Option<Box<WindowMetadata<'a>>>,
     /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
-    pub meta_in_seeks: Vec<Option<InSeekMetadata>>,
+    pub(super) meta_in_seeks: SmallVec<[Option<InSeekMetadata>; 1]>,
     pub unsafe_testing: bool,
 }
 
@@ -1281,7 +1302,7 @@ fn emit_boxed_select(
 
 /// Returns the single-column schema used by rowid-only hash build inputs.
 fn build_rowid_column() -> Column {
-    Column::new_default_integer(Some("build_rowid".to_string()), "INTEGER".to_string(), None)
+    Column::new_default_integer("build_rowid".to_string(), "INTEGER".to_string(), None)
 }
 
 pub fn prepare_cdc_if_necessary(
@@ -2187,7 +2208,7 @@ pub(crate) fn emit_columns_and_dependencies(
 pub(crate) fn emit_index_column_value_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    table_references: &mut TableReferences,
+    table_references: &TableReferences,
     table_cursor_id: usize,
     table_internal_id: TableInternalId,
     index: &Index,
@@ -2243,7 +2264,7 @@ pub(crate) fn emit_index_column_value_old_image(
 pub(crate) fn emit_partial_index_where_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
-    table_references: &mut TableReferences,
+    table_references: &TableReferences,
     table_cursor_id: usize,
     table_internal_id: TableInternalId,
     index: &Index,
@@ -2469,10 +2490,7 @@ pub(crate) fn with_columns_in_registers<'a>(
     let mut column_mappings = Vec::new();
     for (idx, (column, stored_reg)) in stored_columns.enumerate() {
         turso_assert!(column.name == target.columns()[idx].name);
-        let Some(col_name) = column.name.as_deref() else {
-            continue;
-        };
-        stored_column_mappings.push((col_name, stored_reg));
+        stored_column_mappings.push((column.name.as_str(), stored_reg));
         column_mappings.push((idx, column.is_rowid_alias(), stored_reg));
     }
     let initial_cache_size = resolver.expr_to_reg_cache.len();

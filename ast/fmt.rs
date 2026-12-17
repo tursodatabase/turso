@@ -15,10 +15,9 @@ pub trait ToSqlContext {
         None
     }
 
-    /// Given a table id and a column index, get the column name
-    /// First Option indicates whether the column exists
-    /// Second Option indicates whether the column has a name
-    fn get_column_name(&self, _table_id: TableInternalId, _col_idx: usize) -> Option<Option<&str>> {
+    /// Given a table id and a column index, get the column name.
+    /// None when the column does not exist.
+    fn get_column_name(&self, _table_id: TableInternalId, _col_idx: usize) -> Option<&str> {
         None
     }
 
@@ -35,10 +34,7 @@ pub trait ToSqlContext {
 
         let column_name = self
             .get_column_name(table_id, col_idx)
-            .map(|opt| {
-                opt.map(|s| s.to_owned())
-                    .unwrap_or_else(|| format!("c{col_idx}"))
-            })
+            .map(|s| s.to_owned())
             .unwrap_or_else(|| format!("c{col_idx}"));
 
         (table_name, column_name)
@@ -1822,6 +1818,19 @@ impl WriteSql for Privilege {
             Self::Create => s.keyword("CREATE"),
             Self::All => s.keyword("ALL"),
         }
+    }
+}
+
+impl_display_for_write_sql!(AccessPrivilege);
+impl WriteSql for AccessPrivilege {
+    fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
+        self.privilege.write_sql(s, context)?;
+        if self.columns.is_empty() {
+            return Ok(());
+        }
+        s.punct("(")?;
+        s.comma(&self.columns, context)?;
+        s.punct(")")
     }
 }
 

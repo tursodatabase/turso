@@ -2185,6 +2185,34 @@ fn mvcc_reset_after_vacuum_clears_checkpointed_empty_version_buckets() {
     }
 }
 
+/// Each statement opens its index cursors with a new IndexInfo. The keys of an index share
+/// one IndexInfo, so that the index does not keep a copy for each statement that wrote to it.
+#[test]
+fn mvcc_index_keys_of_many_statements_share_one_index_info() {
+    let db = MvccTestDb::new();
+    db.conn
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    db.conn.execute("CREATE INDEX idx_t_v ON t(v)").unwrap();
+    for i in 0..4 {
+        db.conn
+            .execute(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .unwrap();
+    }
+
+    let indexes = db.mvcc_store.index_rows.iter().collect::<Vec<_>>();
+    assert_eq!(indexes.len(), 1, "only idx_t_v has keys");
+    let keys = indexes[0].value();
+    assert_eq!(keys.len(), 4);
+    let first = keys.front().unwrap();
+    for key in keys.iter() {
+        assert!(
+            Arc::ptr_eq(&key.key().metadata, &first.key().metadata),
+            "the keys of the index must share one IndexInfo"
+        );
+    }
+}
+
 /// Reads the schema from the B-tree image, as VACUUM does after it rewrote it,
 /// instead of from the MVCC store.
 fn reparse_physical_schema(conn: &Arc<Connection>) -> Arc<Schema> {
