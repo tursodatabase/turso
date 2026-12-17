@@ -1189,9 +1189,18 @@ fn bind_window_call(
     let query = scope
         .query
         .expect("a clause that allows window functions belongs to a query");
-    let (parts, over) = function_call_parts(expr);
-    bind_list(binding, parts.arguments, &components_scope, resolver)?;
-    bind_list(binding, parts.order_by, &components_scope, resolver)?;
+    // The parts are taken apart at once, so the borrow of `expr` ends when
+    // each list is bound.
+    let (
+        CallParts {
+            arguments,
+            order_by,
+            filter,
+        },
+        over,
+    ) = function_call_parts(expr);
+    bind_list(binding, arguments, &components_scope, resolver)?;
+    bind_list(binding, order_by, &components_scope, resolver)?;
     let mut frame = None;
     if binding.error.is_none() {
         let named_window = match over.as_deref() {
@@ -1218,12 +1227,7 @@ fn bind_window_call(
             frame = window.frame_clause.as_mut();
         }
     }
-    bind_list(
-        binding,
-        parts.filter.into_iter(),
-        &components_scope,
-        resolver,
-    )?;
+    bind_list(binding, filter.into_iter(), &components_scope, resolver)?;
     if let Some(frame) = frame {
         for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
             if let ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) = bound {
@@ -1324,15 +1328,19 @@ fn bind_aggregate_call(
     let subqueries_before = scope
         .query
         .map_or(0, |query| query.subqueries.borrow().len());
-    let (parts, _) = function_call_parts(expr);
-    bind_list(binding, parts.arguments, &arguments_scope, resolver)?;
-    bind_list(binding, parts.order_by, &arguments_scope, resolver)?;
-    bind_list(
-        binding,
-        parts.filter.into_iter(),
-        &arguments_scope,
-        resolver,
-    )?;
+    // The parts are taken apart at once, so the borrow of `expr` ends when
+    // each list is bound.
+    let (
+        CallParts {
+            arguments,
+            order_by,
+            filter,
+        },
+        _,
+    ) = function_call_parts(expr);
+    bind_list(binding, arguments, &arguments_scope, resolver)?;
+    bind_list(binding, order_by, &arguments_scope, resolver)?;
+    bind_list(binding, filter.into_iter(), &arguments_scope, resolver)?;
     if binding.error.is_some() {
         return Ok(());
     }
@@ -2300,7 +2308,9 @@ pub(crate) fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> b
 /// The expressions of a function call, which [bind_call] binds in the order
 /// of SQLite's resolveExprStep.
 struct CallParts<'e> {
-    arguments: Vec<&'e mut Expr>,
+    /// The arguments. Most calls have one or two, which the list keeps
+    /// inline. It takes 24 bytes, as a Vec does.
+    arguments: smallvec::SmallVec<[&'e mut Expr; 2]>,
     /// The ORDER BY and WITHIN GROUP expressions.
     order_by: Vec<&'e mut Expr>,
     /// The FILTER expression, if any.
