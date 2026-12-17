@@ -39,13 +39,13 @@ use turso_core::{
 };
 
 use turso_core::MAIN_DB_ID;
-use turso_pg_catalog::{CatalogTable, PgRewrite};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_DUPLICATE_TABLE, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_GRANT_OPERATION,
-    SQLSTATE_READ_ONLY_SQL_TRANSACTION, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_DUPLICATE_OBJECT, ERRCODE_DUPLICATE_TABLE, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_GRANT_OPERATION,
+    ERRCODE_READ_ONLY_SQL_TRANSACTION, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE,
 };
+use turso_pg_catalog::{CatalogTable, PgRewrite};
 
 use turso_pg_parser::translator::PG_CLASS_OID;
 
@@ -144,7 +144,7 @@ pub(crate) fn refuse_relations_without_class_table(schema: &Schema) -> turso_cor
         && !schema.user_relations().is_empty()
     {
         return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             "the database has relations but no relation catalog, as an earlier version of tursopg \
              made it; this version does not open it",
             None,
@@ -1428,7 +1428,7 @@ fn refuse_constraint_name_of_table(
         .is_some_and(|tables| table_oid.is_some_and(|oid| tables.contains(&oid)));
     if of_table {
         return Err(sqlstate_error(
-            SQLSTATE_DUPLICATE_OBJECT,
+            ERRCODE_DUPLICATE_OBJECT,
             format!(
                 "constraint \"{name}\" for relation \"{}\" already exists",
                 table.name.as_str()
@@ -1479,7 +1479,7 @@ fn refuse_changed_view_width(
             // a view. Store a resolved view query to allow this ALTER without
             // changing the view's output columns.
             return Err(sqlstate_error_with_hint(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 format!(
                     "cannot alter table \"{name}\" because it would change the number of columns returned by view \"{}\"",
                     view.name
@@ -1824,7 +1824,7 @@ fn constraint_index_name(
     let name = match written {
         Some(name) if is_taken(&name) => {
             return Err(sqlstate_error(
-                SQLSTATE_DUPLICATE_TABLE,
+                ERRCODE_DUPLICATE_TABLE,
                 format!("relation \"{name}\" already exists"),
                 None,
             ));
@@ -1838,7 +1838,7 @@ fn constraint_index_name(
     };
     if is_check(&name) || is_foreign_key(&name) {
         return Err(sqlstate_error(
-            SQLSTATE_DUPLICATE_OBJECT,
+            ERRCODE_DUPLICATE_OBJECT,
             format!("constraint \"{name}\" for relation \"{table_name}\" already exists"),
             None,
         ));
@@ -2101,7 +2101,7 @@ impl<'a> ClassRowWriter<'a> {
                 .is_some_and(|catalog| catalog.name_is_taken(new.namespace, new.name))
         {
             return Err(sqlstate_error(
-                SQLSTATE_DUPLICATE_TABLE,
+                ERRCODE_DUPLICATE_TABLE,
                 format!("relation \"{}\" already exists", new.name),
                 None,
             ));
@@ -2221,7 +2221,7 @@ impl<'a> ClassRowWriter<'a> {
                 .is_some_and(|catalog| catalog.name_is_taken(namespace, new_name))
             {
                 return Err(sqlstate_error(
-                    SQLSTATE_DUPLICATE_TABLE,
+                    ERRCODE_DUPLICATE_TABLE,
                     format!("relation \"{new_name}\" already exists"),
                     None,
                 ));
@@ -2292,7 +2292,7 @@ pub(crate) fn translate_access_statement(
             } => Ok(()),
             AccessStatement::Grant { relations: [], .. } => Ok(()),
             _ => Err(sqlstate_error(
-                SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                ERRCODE_READ_ONLY_SQL_TRANSACTION,
                 "the database has no relation catalog",
                 None,
             )),
@@ -2361,7 +2361,7 @@ pub(crate) fn translate_access_statement(
             }
             if class.relownedby.is_some() {
                 return Err(sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!("cannot change owner of sequence \"{name}\""),
                     None,
                 ));
@@ -2461,7 +2461,7 @@ pub(crate) fn translate_access_statement(
                     && relation_privileges.contains(&ast::Privilege::Usage)
                 {
                     return Err(sqlstate_error(
-                        SQLSTATE_INVALID_GRANT_OPERATION,
+                        ERRCODE_INVALID_GRANT_OPERATION,
                         "invalid privilege type USAGE for table",
                         None,
                     ));
@@ -2537,7 +2537,7 @@ pub(crate) fn translate_access_statement(
                                 continue;
                             }
                             return Err(sqlstate_error(
-                                SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                                ERRCODE_INSUFFICIENT_PRIVILEGE,
                                 format!(
                                     "permission denied for column \"{column}\" of relation \"{}\"",
                                     class.relname
@@ -2587,7 +2587,7 @@ pub(crate) fn translate_access_statement(
             let policy_name = policy.policy_name.as_str();
             if class.relpolicies.oid_of(policy_name).is_some() {
                 return Err(sqlstate_error(
-                    SQLSTATE_DUPLICATE_OBJECT,
+                    ERRCODE_DUPLICATE_OBJECT,
                     format!("policy \"{policy_name}\" for table \"{name}\" already exists"),
                     None,
                 ));
@@ -2636,7 +2636,7 @@ pub(crate) fn translate_access_statement(
                     return Ok(());
                 }
                 return Err(sqlstate_error(
-                    SQLSTATE_UNDEFINED_OBJECT,
+                    ERRCODE_UNDEFINED_OBJECT,
                     format!("policy \"{policy_name}\" for table \"{name}\" does not exist"),
                     None,
                 ));
@@ -2692,7 +2692,7 @@ fn resolve_column_grants(
             let named = Privileges::named_of(Privileges::COLUMN, &[grant.privilege]);
             if named.is_empty() {
                 return Err(sqlstate_error(
-                    SQLSTATE_INVALID_GRANT_OPERATION,
+                    ERRCODE_INVALID_GRANT_OPERATION,
                     format!("invalid privilege type {} for column", grant.privilege),
                     None,
                 ));
@@ -2707,7 +2707,7 @@ fn resolve_column_grants(
                         .map(|(_, column)| column.name.clone())
                         .ok_or_else(|| {
                             sqlstate_error(
-                                SQLSTATE_UNDEFINED_COLUMN,
+                                ERRCODE_UNDEFINED_COLUMN,
                                 format!(
                                     "column \"{column}\" of relation \"{}\" does not exist",
                                     class.relname
@@ -2731,7 +2731,7 @@ fn sequence_owner(
 ) -> turso_core::Result<SequenceOwner> {
     let undefined_table = || {
         sqlstate_error(
-            SQLSTATE_UNDEFINED_TABLE,
+            ERRCODE_UNDEFINED_TABLE,
             format!("relation \"{}\" does not exist", owner.table),
             None,
         )
@@ -2746,7 +2746,7 @@ fn sequence_owner(
         .ok_or_else(undefined_table)?;
     let (position, column) = table.get_column(&owner.column).ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_UNDEFINED_COLUMN,
+            ERRCODE_UNDEFINED_COLUMN,
             format!(
                 "column \"{}\" of relation \"{}\" does not exist",
                 owner.column, owner.table
@@ -2802,7 +2802,7 @@ fn user_relation_class<'a>(
 /// PostgreSQL's error for a statement that changes system catalog `name`.
 fn system_catalog_permission_denied(name: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        ERRCODE_INSUFFICIENT_PRIVILEGE,
         format!("permission denied: \"{name}\" is a system catalog"),
         None,
     )

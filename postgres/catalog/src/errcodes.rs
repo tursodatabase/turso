@@ -13,6 +13,12 @@ pub const ERRCODE_PROTOCOL_VIOLATION: &str = "08P01";
 // Class 0A - Feature Not Supported
 pub const ERRCODE_FEATURE_NOT_SUPPORTED: &str = "0A000";
 
+// Class 0L - Invalid Grantor
+pub const ERRCODE_INVALID_GRANT_OPERATION: &str = "0LP01";
+
+// Class 21 - Cardinality Violation
+pub const ERRCODE_CARDINALITY_VIOLATION: &str = "21000";
+
 // Class 22 - Data Exception
 pub const ERRCODE_DATA_EXCEPTION: &str = "22000";
 pub const ERRCODE_ARRAY_ELEMENT_ERROR: &str = "2202E";
@@ -30,33 +36,92 @@ pub const ERRCODE_INVALID_ESCAPE_SEQUENCE: &str = "22025";
 pub const ERRCODE_INVALID_PARAMETER_VALUE: &str = "22023";
 pub const ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE: &str = "22013";
 pub const ERRCODE_INVALID_REGULAR_EXPRESSION: &str = "2201B";
+pub const ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE: &str = "2201W";
+pub const ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE: &str = "2201X";
 pub const ERRCODE_INVALID_TIME_ZONE_DISPLACEMENT_VALUE: &str = "22009";
 pub const ERRCODE_INVALID_USE_OF_ESCAPE_CHARACTER: &str = "2200C";
 pub const ERRCODE_NULL_VALUE_NOT_ALLOWED: &str = "22004";
 pub const ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE: &str = "22003";
+pub const ERRCODE_SEQUENCE_GENERATOR_LIMIT_EXCEEDED: &str = "2200H";
 pub const ERRCODE_STRING_DATA_LENGTH_MISMATCH: &str = "22026";
 pub const ERRCODE_STRING_DATA_RIGHT_TRUNCATION: &str = "22001";
 pub const ERRCODE_SUBSTRING_ERROR: &str = "22011";
 pub const ERRCODE_INVALID_TEXT_REPRESENTATION: &str = "22P02";
 pub const ERRCODE_INVALID_BINARY_REPRESENTATION: &str = "22P03";
+pub const ERRCODE_BAD_COPY_FILE_FORMAT: &str = "22P04";
 pub const ERRCODE_UNTRANSLATABLE_CHARACTER: &str = "22P05";
 pub const ERRCODE_DUPLICATE_JSON_OBJECT_KEY_VALUE: &str = "22030";
 
 // Class 23 - Integrity Constraint Violation
+pub const ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION: &str = "23000";
+pub const ERRCODE_RESTRICT_VIOLATION: &str = "23001";
 pub const ERRCODE_NOT_NULL_VIOLATION: &str = "23502";
+pub const ERRCODE_FOREIGN_KEY_VIOLATION: &str = "23503";
+pub const ERRCODE_UNIQUE_VIOLATION: &str = "23505";
+pub const ERRCODE_CHECK_VIOLATION: &str = "23514";
+
+// Class 25 - Invalid Transaction State
+pub const ERRCODE_INVALID_TRANSACTION_STATE: &str = "25000";
+pub const ERRCODE_ACTIVE_SQL_TRANSACTION: &str = "25001";
+pub const ERRCODE_READ_ONLY_SQL_TRANSACTION: &str = "25006";
+pub const ERRCODE_NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
+pub const ERRCODE_IN_FAILED_SQL_TRANSACTION: &str = "25P02";
+
+// Class 26 - Invalid SQL Statement Name
+pub const ERRCODE_INVALID_SQL_STATEMENT_NAME: &str = "26000";
+
+// Class 2B - Dependent Privilege Descriptors Still Exist
+pub const ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST: &str = "2BP01";
+
+// Class 3B - Savepoint Exception
+pub const ERRCODE_S_E_INVALID_SPECIFICATION: &str = "3B001";
+
+// Class 3F - Invalid Schema Name
+pub const ERRCODE_INVALID_SCHEMA_NAME: &str = "3F000";
+
+// Class 40 - Transaction Rollback
+pub const ERRCODE_T_R_SERIALIZATION_FAILURE: &str = "40001";
 
 // Class 42 - Syntax Error or Access Rule Violation
+pub const ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION: &str = "42000";
 pub const ERRCODE_SYNTAX_ERROR: &str = "42601";
+pub const ERRCODE_INSUFFICIENT_PRIVILEGE: &str = "42501";
+pub const ERRCODE_CANNOT_COERCE: &str = "42846";
+pub const ERRCODE_GROUPING_ERROR: &str = "42803";
+pub const ERRCODE_WINDOWING_ERROR: &str = "42P20";
+pub const ERRCODE_INVALID_RECURSION: &str = "42P19";
+pub const ERRCODE_INVALID_FOREIGN_KEY: &str = "42830";
 pub const ERRCODE_INVALID_NAME: &str = "42602";
 pub const ERRCODE_NAME_TOO_LONG: &str = "42622";
+pub const ERRCODE_RESERVED_NAME: &str = "42939";
 pub const ERRCODE_DATATYPE_MISMATCH: &str = "42804";
+pub const ERRCODE_INDETERMINATE_DATATYPE: &str = "42P18";
 pub const ERRCODE_INDETERMINATE_COLLATION: &str = "42P22";
+pub const ERRCODE_WRONG_OBJECT_TYPE: &str = "42809";
+pub const ERRCODE_GENERATED_ALWAYS: &str = "428C9";
+pub const ERRCODE_UNDEFINED_COLUMN: &str = "42703";
 pub const ERRCODE_UNDEFINED_FUNCTION: &str = "42883";
 pub const ERRCODE_UNDEFINED_SCHEMA: &str = "3F000";
 pub const ERRCODE_UNDEFINED_TABLE: &str = "42P01";
+pub const ERRCODE_UNDEFINED_PARAMETER: &str = "42P02";
 pub const ERRCODE_UNDEFINED_OBJECT: &str = "42704";
+pub const ERRCODE_DUPLICATE_COLUMN: &str = "42701";
+pub const ERRCODE_DUPLICATE_FUNCTION: &str = "42723";
+pub const ERRCODE_DUPLICATE_PSTATEMENT: &str = "42P05";
+pub const ERRCODE_DUPLICATE_SCHEMA: &str = "42P06";
+pub const ERRCODE_DUPLICATE_TABLE: &str = "42P07";
 pub const ERRCODE_DUPLICATE_OBJECT: &str = "42710";
+pub const ERRCODE_AMBIGUOUS_COLUMN: &str = "42702";
 pub const ERRCODE_AMBIGUOUS_FUNCTION: &str = "42725";
+pub const ERRCODE_INVALID_COLUMN_REFERENCE: &str = "42P10";
+pub const ERRCODE_INVALID_FUNCTION_DEFINITION: &str = "42P13";
+pub const ERRCODE_INVALID_SCHEMA_DEFINITION: &str = "42P15";
+pub const ERRCODE_INVALID_TABLE_DEFINITION: &str = "42P16";
+pub const ERRCODE_INVALID_OBJECT_DEFINITION: &str = "42P17";
+
+// Class 53 - Insufficient Resources
+pub const ERRCODE_DISK_FULL: &str = "53100";
+pub const ERRCODE_OUT_OF_MEMORY: &str = "53200";
 
 // Class 54 - Program Limit Exceeded
 pub const ERRCODE_PROGRAM_LIMIT_EXCEEDED: &str = "54000";
@@ -65,9 +130,23 @@ pub const ERRCODE_TOO_MANY_ARGUMENTS: &str = "54023";
 
 // Class 55 - Object Not In Prerequisite State
 pub const ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE: &str = "55000";
+pub const ERRCODE_OBJECT_IN_USE: &str = "55006";
+pub const ERRCODE_LOCK_NOT_AVAILABLE: &str = "55P03";
+
+// Class 57 - Operator Intervention
+pub const ERRCODE_QUERY_CANCELED: &str = "57014";
+
+// Class 58 - System Error (errors external to PostgreSQL itself)
+pub const ERRCODE_IO_ERROR: &str = "58030";
+pub const ERRCODE_UNDEFINED_FILE: &str = "58P01";
 
 // Class F0 - Configuration File Error
 pub const ERRCODE_CONFIG_FILE_ERROR: &str = "F0000";
 
+// Class P0 - PL/pgSQL Error
+pub const ERRCODE_RAISE_EXCEPTION: &str = "P0001";
+pub const ERRCODE_ASSERT_FAILURE: &str = "P0004";
+
 // Class XX - Internal Error
 pub const ERRCODE_INTERNAL_ERROR: &str = "XX000";
+pub const ERRCODE_DATA_CORRUPTED: &str = "XX001";

@@ -17,7 +17,7 @@ use turso_core::{
     MAIN_DB_ID, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
 };
 
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
+use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog_table::Catalog;
 use crate::error::sqlstate_error;
@@ -98,7 +98,7 @@ impl CatalogWriter {
     ) -> Result<Self> {
         Self::open(program, schema, catalog)?.ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                ERRCODE_READ_ONLY_SQL_TRANSACTION,
                 format!("the database has no {} table", catalog.name()),
                 None,
             )

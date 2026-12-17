@@ -35,17 +35,17 @@ use turso_core::{
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
+use turso_pg_catalog::errcodes::{
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_FOREIGN_KEY, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE,
+};
 use turso_pg_catalog::{
     CatalogTable, PgAttrdef, PgConstraint, PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs,
     PgNamespace, PgPolicy, PgSequence,
 };
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
-};
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
 
@@ -208,7 +208,7 @@ impl Dialect for PostgresDialect {
             )?;
             if !table.has_rowid {
                 return Err(sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     format!(
                         "PostgreSQL does not support WITHOUT ROWID table '{}'",
                         table.name.key()
@@ -238,7 +238,7 @@ impl Dialect for PostgresDialect {
                 Ok(table)
             }
             _ => Err(sqlstate_error(
-                SQLSTATE_INTERNAL_ERROR,
+                ERRCODE_INTERNAL_ERROR,
                 "expected CREATE TABLE statement",
                 None,
             )),
@@ -261,7 +261,7 @@ impl Dialect for PostgresDialect {
         match stmt {
             stmt @ turso_core::ast::Stmt::CreateTable { .. } => Ok(stmt),
             _ => Err(sqlstate_error(
-                SQLSTATE_INTERNAL_ERROR,
+                ERRCODE_INTERNAL_ERROR,
                 "expected CREATE TABLE statement",
                 None,
             )),
@@ -990,7 +990,7 @@ impl<C: turso_pg_typing::Catalog> DialectTyping for PostgresTyping<C> {
 impl DialectChecks for PostgresDialect {
     fn validate_attach(&self) -> Result<()> {
         Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             "ATTACH and DETACH are not supported by the PostgreSQL frontend",
             None,
         ))
@@ -1012,7 +1012,7 @@ impl DialectChecks for PostgresDialect {
             return Ok(());
         }
         Err(sqlstate_error(
-            turso_pg_parser::sqlstate::SQLSTATE_INVALID_TABLE_DEFINITION,
+            turso_pg_catalog::errcodes::ERRCODE_INVALID_TABLE_DEFINITION,
             format!(
                 "column \"{column}\" has pseudo-type {}{}",
                 type_def.display_name(),
@@ -1027,7 +1027,7 @@ impl DialectChecks for PostgresDialect {
             return Ok(());
         }
         Err(sqlstate_error(
-            turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH,
+            turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH,
             format!(
                 "\"{}\" is not a valid base type for a domain",
                 type_def.display_name()
@@ -1037,7 +1037,7 @@ impl DialectChecks for PostgresDialect {
     }
 
     fn check_ctas_column_type(&self, column: &str, type_name: Option<&str>) -> Result<()> {
-        let sqlstate = turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED;
+        let sqlstate = turso_pg_catalog::errcodes::ERRCODE_FEATURE_NOT_SUPPORTED;
         Err(match type_name {
             Some(type_name) => crate::error::sqlstate_error_with_hint(
                 sqlstate,
@@ -1059,7 +1059,7 @@ impl DialectChecks for PostgresDialect {
     // FIXME(registered-types): PostgreSQL reads the literal as the type. Here the statement is not analyzed before this expression is compiled, so nothing read it, and it is refused. A typed expression tree that every context analyzes once reads it.
     fn check_string_literal_comparison(&self, type_name: &str) -> Result<()> {
         Err(crate::error::sqlstate_error_with_hint(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "a string literal compared with a value of type {type_name} is not supported here"
             ),
@@ -1086,7 +1086,7 @@ impl DialectChecks for PostgresDialect {
         };
         Err(match problem {
             ForeignKeyTargetProblem::MissingRelation { relation } => sqlstate_error(
-                SQLSTATE_UNDEFINED_TABLE,
+                ERRCODE_UNDEFINED_TABLE,
                 format!("relation \"{relation}\" does not exist"),
                 None,
             ),
@@ -1104,41 +1104,41 @@ impl DialectChecks for PostgresDialect {
                 if is_catalog_relation_name(table) && !is_catalog_view_name(table) =>
             {
                 sqlstate_error(
-                    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+                    ERRCODE_INSUFFICIENT_PRIVILEGE,
                     format!("permission denied: \"{table}\" is a system catalog"),
                     None,
                 )
             }
             ForeignKeyTargetProblem::ViewOrSequence { relation }
             | ForeignKeyTargetProblem::VirtualTable { table: relation } => sqlstate_error(
-                SQLSTATE_WRONG_OBJECT_TYPE,
+                ERRCODE_WRONG_OBJECT_TYPE,
                 format!("referenced relation \"{relation}\" is not a table"),
                 None,
             ),
             // PostgreSQL fails to open an index as a table before it checks
             // the relation kind.
             ForeignKeyTargetProblem::Index { index } => sqlstate_error(
-                SQLSTATE_WRONG_OBJECT_TYPE,
+                ERRCODE_WRONG_OBJECT_TYPE,
                 format!("cannot open relation \"{index}\""),
                 Some("This operation is not supported for indexes.".to_owned()),
             ),
             ForeignKeyTargetProblem::NoPrimaryKey { table } => sqlstate_error(
-                SQLSTATE_UNDEFINED_OBJECT,
+                ERRCODE_UNDEFINED_OBJECT,
                 format!("there is no primary key for referenced table \"{table}\""),
                 None,
             ),
             ForeignKeyTargetProblem::MissingColumn { column } => sqlstate_error(
-                SQLSTATE_UNDEFINED_COLUMN,
+                ERRCODE_UNDEFINED_COLUMN,
                 format!("column \"{column}\" referenced in foreign key constraint does not exist"),
                 None,
             ),
             ForeignKeyTargetProblem::RepeatedColumn => sqlstate_error(
-                SQLSTATE_INVALID_FOREIGN_KEY,
+                ERRCODE_INVALID_FOREIGN_KEY,
                 "foreign key referenced-columns list must not contain duplicates",
                 None,
             ),
             ForeignKeyTargetProblem::ColumnCountMismatch => sqlstate_error(
-                SQLSTATE_INVALID_FOREIGN_KEY,
+                ERRCODE_INVALID_FOREIGN_KEY,
                 "number of referencing and referenced columns for foreign key disagree",
                 None,
             ),
@@ -1146,7 +1146,7 @@ impl DialectChecks for PostgresDialect {
                 "a foreign key that references the columns of a unique constraint of table \"{table}\" in another order than the constraint"
             )),
             ForeignKeyTargetProblem::NoMatchingUniqueKey { table } => sqlstate_error(
-                SQLSTATE_INVALID_FOREIGN_KEY,
+                ERRCODE_INVALID_FOREIGN_KEY,
                 format!(
                     "there is no unique constraint matching given keys for referenced table \"{table}\""
                 ),
@@ -1204,7 +1204,7 @@ impl DialectChecks for PostgresDialect {
             turso_core::dialect::TypeIdentity::Name(name) => name,
         };
         Err(sqlstate_error(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("data type {shown} has no default operator class for access method \"btree\""),
             None,
         ))
@@ -1236,7 +1236,7 @@ impl DialectChecks for PostgresDialect {
         let target = declared_relation_name(schema, namespace, table);
 
         Err(LimboError::Dialect(Box::new(DialectError {
-            code: SQLSTATE_FEATURE_NOT_SUPPORTED,
+            code: ERRCODE_FEATURE_NOT_SUPPORTED,
             message: "cannot truncate a table referenced in a foreign key constraint".into(),
             detail: Some(format!("Table \"{child}\" references \"{target}\".")),
             hint: Some(format!(
@@ -1302,7 +1302,7 @@ impl DialectChecks for PostgresDialect {
         }
 
         Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             "DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported",
             Some(
                 foreign_key_detail_lines(
@@ -1356,7 +1356,7 @@ impl DialectChecks for PostgresDialect {
 
         if others.is_empty() {
             return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "DROP COLUMN of a column on both sides of a foreign key of a table on itself is not supported",
                 Some(
                     foreign_key_detail_lines(
@@ -1645,7 +1645,7 @@ pub(crate) fn regclass_oid(
         None => name.to_string(),
     };
     Err(sqlstate_error(
-        SQLSTATE_UNDEFINED_TABLE,
+        ERRCODE_UNDEFINED_TABLE,
         format!("relation \"{written}\" does not exist"),
         None,
     ))
@@ -6860,7 +6860,7 @@ mod tests {
                     .expect_err("PostgreSQL must reject ATTACH");
                 assert_eq!(
                     crate::error::sqlstate(&error),
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    ERRCODE_FEATURE_NOT_SUPPORTED,
                     "{error}"
                 );
                 assert!(!path.exists());
@@ -6872,7 +6872,7 @@ mod tests {
             };
             assert_eq!(
                 crate::error::sqlstate(&error),
-                SQLSTATE_FEATURE_NOT_SUPPORTED
+                ERRCODE_FEATURE_NOT_SUPPORTED
             );
             assert!(!path.exists());
         }

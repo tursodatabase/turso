@@ -16,8 +16,8 @@ use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
 use turso_core::{Connection, DialectError, LimboError, Register, Result, Value};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
+use turso_pg_catalog::errcodes::{
+    ERRCODE_CANNOT_COERCE, ERRCODE_DATATYPE_MISMATCH, ERRCODE_FEATURE_NOT_SUPPORTED,
 };
 
 /// Decides a CAST of `operand` to `target` as PostgreSQL does when `CASTS`
@@ -43,7 +43,7 @@ pub(crate) fn apply_cast(
         && !is_int4_literal(operand)
     {
         return Err(sqlstate_error_with_hint(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             "cannot cast an integer of unknown type to bytea",
             "Cast the integer to smallint, integer or bigint first.",
         ));
@@ -169,12 +169,12 @@ fn check_enum_cast(
 fn cannot_cast(source: String, target: String, context: CastContext) -> LimboError {
     match context {
         CastContext::Assignment => sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("a value of type {source} cannot be assigned to type {target}"),
             None,
         ),
         _ => sqlstate_error(
-            SQLSTATE_CANNOT_COERCE,
+            ERRCODE_CANNOT_COERCE,
             format!("cannot cast type {source} to {target}"),
             None,
         ),
@@ -249,7 +249,7 @@ pub(crate) fn check_column_default(
 /// The error for a DEFAULT whose type cannot be assigned to the column.
 fn default_type_mismatch(column_name: &str, column_type: &str, default_type: &str) -> LimboError {
     LimboError::Dialect(Box::new(DialectError {
-        code: SQLSTATE_DATATYPE_MISMATCH,
+        code: ERRCODE_DATATYPE_MISMATCH,
         message: format!(
             "column \"{column_name}\" is of type {column_type} but default expression is of type {default_type}"
         ),
@@ -299,7 +299,7 @@ pub(crate) fn check_condition_type(
     // PostgreSQL names the domain, not the type under it.
     let source_type = domain().unwrap_or(source_type);
     Err(sqlstate_error(
-        SQLSTATE_DATATYPE_MISMATCH,
+        ERRCODE_DATATYPE_MISMATCH,
         format!("argument of {construct} must be type boolean, not type {source_type}"),
         None,
     ))
@@ -340,7 +340,7 @@ fn check_condition_constant(construct: &str, quoted: &str) -> Result<()> {
     read(None, &text)?;
     // FIXME(pg-catalog): PostgreSQL gives the type boolean to a string constant that is a condition, or an argument of NOT, AND or OR, so `CHECK ('t')` is true. The engine reads the constant as text, and for the engine the text 't' is false. An expression tree that carries PostgreSQL types gives the constant its type and removes this error.
     Err(sqlstate_error_with_hint(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("a string constant as an argument of {construct} is not supported"),
         "Use true or false instead.",
     ))
@@ -383,7 +383,7 @@ fn table_cast(
         }
         CastRule::Engine if is_numeric(source()) && is_engine_named(target, target_place) => {
             return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                ERRCODE_FEATURE_NOT_SUPPORTED,
                 "a cast from numeric to this type is not supported".to_string(),
                 None,
             ))
@@ -425,7 +425,7 @@ fn array_to_vector_error(source: &TypeRef, target: CastType) -> LimboError {
     let element = crate::catalog::pg_type_oid(source.name())
         .map_or_else(|| source.name().to_string(), |oid| format_type(oid, None));
     sqlstate_error(
-        SQLSTATE_CANNOT_COERCE,
+        ERRCODE_CANNOT_COERCE,
         format!("cannot cast type {element}[] to {}", target.name()),
         None,
     )
@@ -633,7 +633,7 @@ fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
         return Ok(CastRule::Engine);
     }
     Err(sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        ERRCODE_FEATURE_NOT_SUPPORTED,
         format!("casts of type {name} are not supported"),
         None,
     ))

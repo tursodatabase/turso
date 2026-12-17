@@ -9,7 +9,7 @@ use crate::resolve::{resolve_function, ArgCoercion, ArgType, PgCatalog, Resoluti
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, FunctionChoice, OperandType};
 use turso_core::{LimboError, Result};
-use turso_pg_parser::sqlstate::SQLSTATE_INDETERMINATE_DATATYPE;
+use turso_pg_catalog::errcodes::ERRCODE_INDETERMINATE_DATATYPE;
 
 /// Chooses the `pg_proc` row of the call, as PostgreSQL does, when the
 /// frontend runs the function under the `prosrc` of its rows. The call then
@@ -103,7 +103,7 @@ pub(crate) fn argument_type(
         },
         OperandType::Unnamed => {
             return Err(sqlstate_error(
-                SQLSTATE_INDETERMINATE_DATATYPE,
+                ERRCODE_INDETERMINATE_DATATYPE,
                 format!(
                     "could not determine data type of argument {} of {name}()",
                     index + 1

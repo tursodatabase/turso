@@ -11,8 +11,8 @@ use crate::resolve::{can_coerce_type, PgCatalog, ANYARRAYOID, ANYENUMOID};
 use turso_core::dialect::{column_type_refs, ForeignKeyComparison, KeyColumnTypes, TypeRef};
 use turso_core::schema::{BTreeTable, ForeignKey, Schema};
 use turso_core::Result;
+use turso_pg_catalog::errcodes::ERRCODE_DATATYPE_MISMATCH;
 use turso_pg_catalog::{PgType, PG_AMOP};
-use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
 use turso_pg_typing::Coercion;
 
 /// Fails as PostgreSQL does when a column of the foreign key `fk` of the
@@ -70,7 +70,7 @@ pub(crate) fn check_foreign_key_column_types(
             .clone()
             .unwrap_or_else(|| default_fk_constraint_name(table, &fk.child_columns));
         return Err(sqlstate_error(
-            SQLSTATE_DATATYPE_MISMATCH,
+            ERRCODE_DATATYPE_MISMATCH,
             format!("foreign key constraint \"{constraint}\" cannot be implemented"),
             Some(format!(
                 "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",

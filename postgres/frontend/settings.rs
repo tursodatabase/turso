@@ -577,7 +577,7 @@ impl FixedParameter {
             Ok(())
         } else {
             Err(crate::error::sqlstate_error(
-                turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+                turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
                 format!(
                     "invalid value for parameter \"{}\": \"{value}\"; supported value is \"{}\"",
                     self.name, self.value
@@ -594,7 +594,7 @@ impl FixedParameter {
 fn read_bool_setting(name: &str, value: &str) -> turso_core::Result<bool> {
     parse_bool(value).ok_or_else(|| {
         crate::error::sqlstate_error(
-            turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+            turso_pg_catalog::errcodes::ERRCODE_INVALID_PARAMETER_VALUE,
             format!("parameter \"{name}\" requires a Boolean value"),
             None,
         )

@@ -24,17 +24,17 @@ use turso_core::{
     Connection, Decimal, ExternalFunc, IOResult, LimboError, Numeric, OpenOptions, Register,
     Result, Value, WallClockInstant,
 };
+use turso_pg_catalog::errcodes::{
+    ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INTERNAL_ERROR,
+    ERRCODE_INVALID_ESCAPE_SEQUENCE, ERRCODE_INVALID_PARAMETER_VALUE,
+    ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
+    ERRCODE_INVALID_TEXT_REPRESENTATION, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+    ERRCODE_STATEMENT_TOO_COMPLEX, ERRCODE_UNDEFINED_FUNCTION, ERRCODE_UNDEFINED_OBJECT,
+    ERRCODE_UNTRANSLATABLE_CHARACTER,
+};
 pub(crate) use turso_pg_catalog::{float4_text, float8_text, float_numeric_text};
 use turso_pg_parser::datetime_unit::DatetimeUnit;
 use turso_pg_parser::role_keyword::RoleKeyword;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE, SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE,
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-    SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNTRANSLATABLE_CHARACTER,
-};
 
 /// Registers one native scalar function per name. Each body is a Rust
 /// expression that can use `?`. The planner reads the SQL return type from the
@@ -269,7 +269,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             exec_pg_input_is_valid(connection, args[0].get_value(), args[1].get_value())?
         },
         "int8_out_of_range"(FunctionArity::Exact(0), false) => Err::<i64, _>(sqlstate_error(
-            SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+            ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
             "bigint out of range", None,
         ))?,
         "pg_cast"(FunctionArity::OneOf(&[3, 5]), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
@@ -618,7 +618,7 @@ fn role_oid_of_argument(conn: &Connection, value: &Value) -> Result<i64> {
     }
     role_oid_by_name(&connection_roles(conn), name.as_str()).ok_or_else(|| {
         sqlstate_error(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("role \"{}\" does not exist", name.as_str()),
             None,
         )
@@ -636,7 +636,7 @@ fn exec_current_schemas(conn: &Connection, argument: &Value) -> Result<Option<St
         Value::Null => return Ok(None),
         Value::Text(text) => parse_pg_bool(text.as_str()).ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type boolean: \"{}\"",
                     text.as_str()
@@ -710,7 +710,7 @@ fn exec_acl_default(conn: &Connection, args: &[Register]) -> Result<Option<Strin
         // PostgreSQL raises this error with elog(), which gives SQLSTATE XX000.
         .map_err(|_| {
             sqlstate_error(
-                SQLSTATE_INTERNAL_ERROR,
+                ERRCODE_INTERNAL_ERROR,
                 format!("unrecognized object type abbreviation: {kind_code}"),
                 None,
             )
@@ -881,7 +881,7 @@ fn exec_current_setting(conn: &Connection, args: &[Register]) -> Result<Option<S
         None => false,
         Some(Value::Text(text)) => parse_pg_bool(text.as_str()).ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type boolean: \"{}\"",
                     text.as_str()
@@ -913,7 +913,7 @@ fn exec_current_setting(conn: &Connection, args: &[Register]) -> Result<Option<S
 
 fn unrecognized_parameter(name: &str) -> LimboError {
     sqlstate_error(
-        SQLSTATE_UNDEFINED_OBJECT,
+        ERRCODE_UNDEFINED_OBJECT,
         format!("unrecognized configuration parameter \"{name}\""),
         None,
     )
@@ -936,7 +936,7 @@ fn exec_pg_limit_value(args: &[Register]) -> Result<Option<i64>> {
             let rounded = f64::from(*value).round();
             if !(i64::MIN as f64..i64::MAX as f64).contains(&rounded) {
                 return Err(sqlstate_error(
-                    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                     "bigint out of range",
                     None,
                 ));
@@ -945,7 +945,7 @@ fn exec_pg_limit_value(args: &[Register]) -> Result<Option<i64>> {
         }
         Value::Text(text) => text.as_str().trim().parse().map_err(|_| {
             sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type bigint: \"{}\"",
                     text.as_str()
@@ -958,9 +958,9 @@ fn exec_pg_limit_value(args: &[Register]) -> Result<Option<i64>> {
     if value < 0 {
         let clause = text_arg(args, 1);
         let sqlstate = if clause == "OFFSET" {
-            SQLSTATE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE
+            ERRCODE_INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE
         } else {
-            SQLSTATE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE
+            ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE
         };
         return Err(sqlstate_error(
             sqlstate,
@@ -993,7 +993,7 @@ pub(crate) fn role_name_in(roles: &RoleCatalog, role: RoleId) -> Result<String> 
     match crate::catalog::postgres_roles(roles).find(|found| found.id == role) {
         Some(role) => Ok(role.name),
         None => Err(sqlstate_error(
-            SQLSTATE_UNDEFINED_OBJECT,
+            ERRCODE_UNDEFINED_OBJECT,
             format!("invalid role OID: {}", role_oid(role)),
             None,
         )),
@@ -1114,14 +1114,14 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<Vec<Value>>) -> Resul
         b'{' => {}
         b'[' => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot deconstruct an array as an object",
                 None,
             ))
         }
         _ => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot deconstruct a scalar",
                 None,
             ))
@@ -1174,14 +1174,14 @@ fn exec_jsonb_delete(json: &Register, name: &Register) -> Result<Option<Jsonb>> 
     match (&mut document, deletion) {
         (JsonNode::Null | JsonNode::Bool(_) | JsonNode::Number(_) | JsonNode::String(_), _) => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot delete from scalar",
                 None,
             ));
         }
         (JsonNode::Object(_), JsonDeletion::Index(_)) => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
+                ERRCODE_INVALID_PARAMETER_VALUE,
                 "cannot delete from object using integer index",
                 None,
             ));
@@ -1236,7 +1236,7 @@ fn json_deletion(name: &Value) -> Result<Option<JsonDeletion>> {
                     // dimension.
                     Value::Blob(_) => {
                         return Err(sqlstate_error(
-                            SQLSTATE_ARRAY_SUBSCRIPT_ERROR,
+                            ERRCODE_ARRAY_SUBSCRIPT_ERROR,
                             "wrong number of array subscripts",
                             None,
                         ));
@@ -1370,7 +1370,7 @@ fn json_value_text(value: &str) -> Result<Option<String>> {
             .map(Some)
             .map_err(|_| {
                 sqlstate_error(
-                    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                     "value overflows numeric format",
                     None,
                 )
@@ -1728,7 +1728,7 @@ fn read_json_document(json: &str) -> Result<JsonNode> {
             b'{' | b'[' => {
                 if open.len() == MAX_JSON_DEPTH {
                     return Err(sqlstate_error(
-                        SQLSTATE_STATEMENT_TOO_COMPLEX,
+                        ERRCODE_STATEMENT_TOO_COMPLEX,
                         "stack depth limit exceeded",
                         None,
                     ));
@@ -1784,7 +1784,7 @@ fn read_json_document(json: &str) -> Result<JsonNode> {
                 // stores its numbers as numeric, so PostgreSQL fails then too.
                 let number = json[start..pos].parse::<Decimal>().map_err(|_| {
                     sqlstate_error(
-                        SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+                        ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
                         "value overflows numeric format",
                         None,
                     )
@@ -1915,7 +1915,7 @@ fn pretty_argument(pretty: Option<&Value>) -> Result<Option<bool>> {
         Some(Value::Null) => return Ok(None),
         Some(Value::Text(text)) => parse_pg_bool(text.as_str()).ok_or_else(|| {
             sqlstate_error(
-                SQLSTATE_INVALID_TEXT_REPRESENTATION,
+                ERRCODE_INVALID_TEXT_REPRESENTATION,
                 format!(
                     "invalid input syntax for type boolean: \"{}\"",
                     text.as_str()
@@ -2417,7 +2417,7 @@ const MAX_JSON_DEPTH: usize = 1000;
 
 pub(crate) fn invalid_json() -> LimboError {
     sqlstate_error(
-        SQLSTATE_INVALID_TEXT_REPRESENTATION,
+        ERRCODE_INVALID_TEXT_REPRESENTATION,
         "invalid input syntax for type json",
         None,
     )
@@ -2425,7 +2425,7 @@ pub(crate) fn invalid_json() -> LimboError {
 
 pub(crate) fn unsupported_unicode_escape() -> LimboError {
     sqlstate_error(
-        SQLSTATE_UNTRANSLATABLE_CHARACTER,
+        ERRCODE_UNTRANSLATABLE_CHARACTER,
         "unsupported Unicode escape sequence",
         None,
     )
@@ -2443,7 +2443,7 @@ fn copy_without_null_fields(
     skip_json_whitespace(bytes, pos);
     if matches!(bytes[*pos], b'{' | b'[') && depth == MAX_JSON_DEPTH {
         return Err(sqlstate_error(
-            SQLSTATE_STATEMENT_TOO_COMPLEX,
+            ERRCODE_STATEMENT_TOO_COMPLEX,
             "stack depth limit exceeded",
             None,
         ));
@@ -2624,7 +2624,7 @@ pub(crate) fn like_matches(
     let next_char = |t: usize| t + char_len(text, t);
     let trailing_escape = || {
         sqlstate_error(
-            SQLSTATE_INVALID_ESCAPE_SEQUENCE,
+            ERRCODE_INVALID_ESCAPE_SEQUENCE,
             "LIKE pattern must not end with escape character",
             None,
         )
@@ -2731,7 +2731,7 @@ fn exec_like_escape(args: &[Register]) -> Result<Option<String>> {
         }
         _ => {
             return Err(sqlstate_error(
-                SQLSTATE_INVALID_ESCAPE_SEQUENCE,
+                ERRCODE_INVALID_ESCAPE_SEQUENCE,
                 "invalid escape string: Escape string must be empty or one character.",
                 None,
             ));
@@ -2898,7 +2898,7 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
 /// function of this name accepts.
 pub(crate) fn undefined_function(name: &str, arg_types: &[&str]) -> LimboError {
     sqlstate_error_with_hint(
-        SQLSTATE_UNDEFINED_FUNCTION,
+        ERRCODE_UNDEFINED_FUNCTION,
         format!("function {name}({}) does not exist", arg_types.join(", ")),
         "No function matches the given name and argument types. You might need to add explicit type casts.",
     )
@@ -2916,7 +2916,7 @@ pub(crate) fn undefined_operator_of(op: &str, operand_types: &[&str]) -> LimboEr
         _ => unreachable!("an operator has one or two operands"),
     };
     sqlstate_error(
-        SQLSTATE_UNDEFINED_FUNCTION,
+        ERRCODE_UNDEFINED_FUNCTION,
         format!("operator does not exist: {signature}"),
         None,
     )
@@ -2955,7 +2955,7 @@ pub(crate) fn validate_pg_input(
     };
     let not_supported = || {
         sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ERRCODE_FEATURE_NOT_SUPPORTED,
             format!(
                 "checking the input of type {element_name}{} is not supported",
                 "[]".repeat(ty.array_dimensions as usize)
@@ -3004,7 +3004,7 @@ fn input_error_of(read: Result<Value>) -> Option<InputError> {
         Err(LimboError::Dialect(error)) => Some((error.message, error.code.to_string())),
         Err(other) => Some((
             other.to_string(),
-            SQLSTATE_INVALID_TEXT_REPRESENTATION.to_string(),
+            ERRCODE_INVALID_TEXT_REPRESENTATION.to_string(),
         )),
     }
 }
