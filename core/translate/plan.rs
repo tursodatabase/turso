@@ -740,6 +740,12 @@ impl Plan {
     ///
     /// Panics if called on a DELETE or UPDATE plan, which have no result
     /// columns.
+    #[turso_macros::spec(requires: match self {
+        Plan::CompoundSelect { left, right_most, .. } => left
+            .iter()
+            .all(|(plan, _)| plan.result_columns.len() == right_most.result_columns.len()),
+        _ => true,
+    })]
     pub fn select_result_columns(&self) -> &[ResultSetColumn] {
         match self {
             Plan::Select(select_plan) => &select_plan.result_columns,
@@ -5025,6 +5031,10 @@ impl NonFromClauseSubquery {
     /// the right-most loop that makes those tables available. For hash joins, this
     /// may map a build-table reference to the probe loop where its rows are produced.
     /// The optimizer can choose a later loop when that loop needs fewer calls.
+    #[turso_macros::spec(ensures: |out| match out {
+        Ok(EvalAt::Loop(i)) => *i < join_order.len(),
+        _ => true,
+    })]
     pub fn get_eval_at(
         &self,
         join_order: &[JoinOrderMember],

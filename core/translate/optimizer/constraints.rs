@@ -784,6 +784,14 @@ fn equal_column_root(parents: &mut [usize], column: usize) -> usize {
 ///
 /// This method do not perform much filtering of constraints and delegate this tasks to the consumers of the method
 /// Consumers must inspect [TableConstraints] and its candidates and pick best constraints for optimized access
+#[turso_macros::spec(ensures: |out| match out {
+    Ok(tables) => tables.iter().flat_map(|t| &t.candidates).all(|c| {
+        c.refs.is_sorted_by_key(|r| r.index_col_pos)
+            && (c.index.is_some()
+                || c.refs.iter().all(|r| r.index_col_pos == 0 && r.sort_order == SortOrder::Asc))
+    }),
+    Err(_) => true,
+})]
 pub fn constraints_from_where_clause(
     where_clause: &[WhereTerm],
     table_references: &TableReferences,
