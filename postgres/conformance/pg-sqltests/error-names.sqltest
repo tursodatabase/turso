@@ -49,6 +49,70 @@ test select-calls-a-missing-function-called-no-such-table {
 @sqlstate 42883
 expect error {}
 
+@setup odd_names
+test create-table-that-exists-called-no-such-table {
+    CREATE TABLE "no such table"(a int);
+}
+@sqlstate 42P07
+expect error {}
+
+test create-index-that-exists-called-no-such-column {
+    CREATE TABLE t(a int);
+    CREATE INDEX "no such column" ON t(a);
+    CREATE INDEX "no such column" ON t(a);
+}
+@sqlstate 42P07
+expect error {}
+
+test create-sequence-that-exists-called-no-such-function {
+    CREATE SEQUENCE "no such function";
+    CREATE SEQUENCE "no such function";
+}
+@sqlstate 42P07
+expect error {}
+
+test create-type-that-exists-called-no-such-column {
+    CREATE TYPE "no such column" AS ENUM ('a');
+    CREATE TYPE "no such column" AS ENUM ('a');
+}
+@sqlstate 42710
+expect error {}
+
+test create-role-that-exists-called-no-such-table {
+    CREATE ROLE "no such table";
+    CREATE ROLE "no such table";
+}
+@sqlstate 42710
+expect error {}
+
+test rename-enum-label-to-one-that-exists-called-no-such-column {
+    CREATE TYPE mood AS ENUM ('a', 'no such column');
+    ALTER TYPE mood RENAME VALUE 'a' TO 'no such column';
+}
+@sqlstate 42710
+expect error {}
+
+@setup odd_names
+test create-table-with-a-column-twice-called-no-such-table {
+    CREATE TABLE t("no such table" int, "no such table" int);
+}
+@sqlstate 42701
+expect error {}
+
+@setup odd_names
+test add-column-that-exists-called-no-such-column {
+    ALTER TABLE "no such table" ADD COLUMN "no such column" int;
+}
+@sqlstate 42701
+expect error {}
+
+@setup odd_names
+test rename-column-to-one-that-exists-called-no-such-column {
+    ALTER TABLE "no such table" RENAME COLUMN a TO "no such column";
+}
+@sqlstate 42701
+expect error {}
+
 test create-table-in-missing-schema-called-no-such-table {
     CREATE TABLE "no such table".t(a int);
 }

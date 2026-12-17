@@ -712,7 +712,11 @@ fn validate(
                     col_i.col_name.as_str(),
                     j.col_name.as_str(),
                 ) {
-                    bail_parse_error!("duplicate column name: {}", j.col_name.as_str());
+                    bail_error!(
+                        DuplicateColumn,
+                        "duplicate column name: {}",
+                        j.col_name.as_str()
+                    );
                 }
             }
         }
@@ -2083,10 +2087,10 @@ pub(super) fn table_name_is_taken(
             let token = crate::util::identifier_token_for_error(&tbl_name.name);
             match object_type {
                 SchemaObjectType::Table => {
-                    bail_parse_error!("table {} already exists", token)
+                    bail_error!(DuplicateTable, "table {} already exists", token)
                 }
                 SchemaObjectType::View => {
-                    bail_parse_error!("view {} already exists", token)
+                    bail_error!(DuplicateTable, "view {} already exists", token)
                 }
                 SchemaObjectType::Index => {
                     bail_parse_error!("there is already an index named {}", tbl_name.name.as_str())
@@ -2148,7 +2152,7 @@ pub(super) fn translate_create_schema(
         .namespace_database_id(&normalized_name)
         .is_some()
     {
-        bail_parse_error!("schema {normalized_name} already exists");
+        bail_error!(DuplicateSchema, "schema {normalized_name} already exists");
     }
     let schema_version = program.begin_write_on_database(MAIN_DB_ID, resolver)?;
 
@@ -2369,7 +2373,8 @@ pub(super) fn translate_create_virtual_table(
         if *if_not_exists {
             return Ok(());
         }
-        bail_parse_error!(
+        bail_error!(
+            DuplicateTable,
             "table {} already exists",
             crate::util::identifier_token_for_error(&tbl_name.name)
         );
@@ -3292,7 +3297,7 @@ pub(super) fn relation_name_is_taken(
     if if_not_exists {
         return Ok(true);
     }
-    bail_parse_error!("relation \"{name}\" already exists")
+    bail_error!(DuplicateTable, "relation \"{name}\" already exists")
 }
 
 pub(super) fn translate_create_type(
@@ -3324,7 +3329,7 @@ pub(super) fn translate_create_type(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("type {shown} already exists");
+        bail_error!(DuplicateObject, "type {shown} already exists");
     }
     check_name_not_cast_to("type", &normalized_name, resolver)?;
 
@@ -3582,7 +3587,7 @@ pub(super) fn translate_create_domain(
         if if_not_exists {
             return Ok(());
         }
-        bail_parse_error!("type {shown} already exists");
+        bail_error!(DuplicateObject, "type {shown} already exists");
     }
     check_name_not_cast_to("domain", &normalized_name, resolver)?;
 
