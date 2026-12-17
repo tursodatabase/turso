@@ -12344,12 +12344,7 @@ fn check_db_write_allowed(
         return Ok(());
     }
     if let Some(cursor_id) = cursor_id {
-        if program
-            .prepared()
-            .explain
-            .ephemeral_cursors
-            .contains(&cursor_id)
-        {
+        if program.prepared().explain.ephemeral_cursors.get(cursor_id) {
             return Ok(());
         }
     }
@@ -12377,11 +12372,7 @@ pub(super) fn op_insert(
     // A cursor opened with OpenEphemeral, OpenAutoindex or OpenDup writes to an
     // ephemeral B-tree, so the emitter does not have to set the flag for it.
     let is_ephemeral = flag.has(InsertFlags::EPHEMERAL_TABLE_INSERT)
-        || program
-            .prepared()
-            .explain
-            .ephemeral_cursors
-            .contains(cursor_id);
+        || program.prepared().explain.ephemeral_cursors.get(*cursor_id);
 
     loop {
         match state.active_op_state.insert().sub_state {
@@ -12961,13 +12952,7 @@ pub(super) fn op_delete(
     // i.e. the DELETE and subsequent INSERT of a row are the same "change". Rows removed
     // from an ephemeral table, such as a recursive CTE queue or a window frame buffer,
     // are not changes to the database either.
-    if !is_part_of_update
-        && !program
-            .prepared()
-            .explain
-            .ephemeral_cursors
-            .contains(cursor_id)
-    {
+    if !is_part_of_update && !program.prepared().explain.ephemeral_cursors.get(*cursor_id) {
         state.record_statement_change();
     }
     state.pc += 1;

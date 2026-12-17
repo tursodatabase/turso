@@ -1,5 +1,6 @@
 use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
+use crate::translate::plan::BitSet;
 use crate::vdbe::{
     builder::CursorType,
     insn::{
@@ -7,7 +8,6 @@ use crate::vdbe::{
         RegisterOrLiteral, SorterOpenData, TypeText,
     },
 };
-use crate::HashSet;
 
 use super::{Insn, InsnReference, PreparedProgram, Value};
 use crate::function::{Func, ScalarFunc};
@@ -33,7 +33,8 @@ pub struct ExplainInfo {
     /// consumers. Empty outside `EXPLAIN QUERY PLAN` mode.
     pub(crate) cte_materializations: Vec<EqpCteMaterialization>,
     /// Cursor IDs opened as ephemeral (OpenEphemeral / OpenAutoindex / OpenDup).
-    pub(super) ephemeral_cursors: HashSet<usize>,
+    /// Cursor IDs are small, so the set keeps the first 64 of them inline.
+    pub(super) ephemeral_cursors: BitSet,
 }
 
 impl ExplainInfo {
@@ -44,22 +45,26 @@ impl ExplainInfo {
             .map(|(_, comment)| *comment)
     }
 
-    pub(super) fn build_ephemeral_cursors(&mut self, insns: &[Insn]) {
-        self.ephemeral_cursors.clear();
+    pub(super) fn build_ephemeral_cursors(
+        &mut self,
+        insns: &[Insn],
+    ) -> Result<(), crate::alloc::TryReserveError> {
+        self.ephemeral_cursors = BitSet::default();
         for insn in insns {
             match insn {
                 Insn::OpenEphemeral { cursor_id, .. } => {
-                    self.ephemeral_cursors.insert(*cursor_id);
+                    self.ephemeral_cursors.set(*cursor_id)?;
                 }
                 Insn::OpenAutoindex { cursor_id } => {
-                    self.ephemeral_cursors.insert(*cursor_id);
+                    self.ephemeral_cursors.set(*cursor_id)?;
                 }
                 Insn::OpenDup { new_cursor_id, .. } => {
-                    self.ephemeral_cursors.insert(*new_cursor_id);
+                    self.ephemeral_cursors.set(*new_cursor_id)?;
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
     pub(super) fn remap_insn_indices(&mut self, old_to_new: &[usize]) {
@@ -92,7 +97,7 @@ fn insn_to_row(
             CursorType::ViewDelta { view_name, .. } => view_name.clone(),
             CursorType::Sorter => "sorter".to_string(),
         };
-        if ephemeral_cursors.contains(&cursor_id) {
+        if ephemeral_cursors.get(cursor_id) {
             format!("ephemeral({name})")
         } else {
             name
