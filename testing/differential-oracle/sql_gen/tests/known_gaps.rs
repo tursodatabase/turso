@@ -954,3 +954,37 @@ fn no_rollback_to_a_deferring_savepoint_while_the_pragma_is_off_while_the_gap_is
     all_but_gap.remove(gap);
     assert!(run(all_but_gap).0 > 0);
 }
+
+#[test]
+fn no_rollback_to_a_savepoint_started_after_a_failed_commit_while_the_gap_is_avoided() {
+    // A COMMIT that fails on deferred violations leaves the transaction open
+    // with PRAGMA defer_foreign_keys ON. A savepoint that starts then saves
+    // the count, so after the pragma goes OFF, ROLLBACK TO it shows the gap.
+    let weights = StmtWeights {
+        select: 0,
+        rollback: 1,
+        ..StmtWeights::select_only()
+    };
+    let generator: SqlGen<Full> = SqlGen::new(
+        parent_and_child(),
+        Policy::default().with_stmt_weights(weights),
+    );
+    let mut rollbacks = 0;
+    for seed in SEEDS {
+        let mut ctx = Context::new_with_seed(seed);
+        let transaction = ctx.transaction_mut();
+        transaction.apply(&Stmt::Begin);
+        transaction.apply(&Stmt::PragmaDeferForeignKeys(Some(true)));
+        transaction.apply(&Stmt::Commit);
+        // The COMMIT failed, so the engines still have the transaction.
+        transaction.set_open(true);
+        let savepoint = transaction.new_savepoint_name();
+        transaction.apply(&Stmt::Savepoint(savepoint));
+        transaction.apply(&Stmt::PragmaDeferForeignKeys(Some(false)));
+        let stmt = generate_statement(&generator, &mut ctx).expect("the statement is generated");
+        assert!(matches!(stmt, Stmt::Rollback(None)), "got {stmt}");
+        rollbacks +=
+            ctx.avoided_gap_count(KnownGap::RollbackToRestoresPragmaDeferredViolationsInSqlite);
+    }
+    assert!(rollbacks > 0);
+}

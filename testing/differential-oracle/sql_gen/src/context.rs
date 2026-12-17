@@ -38,8 +38,10 @@ pub struct TransactionState {
     /// when a transaction ends, and also after a statement in autocommit
     /// mode, which this state does not see. So outside a transaction the
     /// value can be ON when the engines have it OFF. In a transaction, only
-    /// a generated PRAGMA changes it, so there the value is exact unless it
-    /// was already wrong when the transaction started.
+    /// a generated PRAGMA changes it. A COMMIT or RELEASE that fails leaves
+    /// the transaction and the pragma as they were, though `apply` took the
+    /// statement as the end of the transaction; [`Self::set_open`] then sets
+    /// the value to ON.
     defers_foreign_keys: bool,
 }
 
@@ -118,8 +120,12 @@ impl TransactionState {
         if !open {
             self.close();
         } else if !self.open {
+            // A COMMIT or RELEASE failed, for example on deferred foreign key
+            // violations. The engines kept the transaction, and the pragma
+            // can still be ON.
             self.open = true;
             self.opened_by_savepoint = false;
+            self.defers_foreign_keys = true;
         }
     }
 
