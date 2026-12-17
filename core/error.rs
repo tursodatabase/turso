@@ -335,6 +335,10 @@ pub enum LimboError {
     EnvVarError(#[from] std::env::VarError),
     #[error("{0}")]
     TxError(String),
+    /// ROLLBACK TO or RELEASE names a savepoint that does not exist. Like
+    /// `TxError`, it does not roll back the transaction.
+    #[error("no such savepoint: {name}")]
+    UndefinedSavepoint { name: String },
     #[error("cannot {op} - no transaction is active")]
     NoActiveTransaction { op: &'static str },
     #[error("cannot start a transaction within a transaction")]

@@ -497,11 +497,11 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         | LimboError::InvalidBlobSize(_)
         | LimboError::DatatypeMismatch => ERRCODE_DATATYPE_MISMATCH,
         LimboError::SequenceExhausted(_) => ERRCODE_SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
+        LimboError::UndefinedSavepoint { .. } => ERRCODE_S_E_INVALID_SPECIFICATION,
         LimboError::NoActiveTransaction { .. } => ERRCODE_NO_ACTIVE_SQL_TRANSACTION,
         LimboError::TransactionAlreadyActive => ERRCODE_ACTIVE_SQL_TRANSACTION,
         LimboError::ReadOnly | LimboError::QueryOnly(_) => ERRCODE_READ_ONLY_SQL_TRANSACTION,
-        LimboError::TxError(msg) => tx_error_sqlstate(msg),
-        LimboError::TxTerminated | LimboError::StatementsInProgress(_) => {
+        LimboError::TxError(_) | LimboError::TxTerminated | LimboError::StatementsInProgress(_) => {
             ERRCODE_INVALID_TRANSACTION_STATE
         }
         LimboError::WriteWriteConflict
@@ -553,14 +553,6 @@ fn raise_sqlstate(msg: &str) -> &'static str {
         ERRCODE_INVALID_PARAMETER_VALUE
     } else {
         ERRCODE_RAISE_EXCEPTION
-    }
-}
-
-fn tx_error_sqlstate(msg: &str) -> &'static str {
-    if msg.contains("no such savepoint") {
-        ERRCODE_S_E_INVALID_SPECIFICATION
-    } else {
-        ERRCODE_INVALID_TRANSACTION_STATE
     }
 }
 
@@ -715,21 +707,6 @@ mod tests {
                 ErrorReport::from(&e).sqlstate,
                 code,
                 "wrong SQLSTATE for {e:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn transaction_errors_classify_by_message() {
-        for (msg, code) in [
-            ("no such savepoint: sp", ERRCODE_S_E_INVALID_SPECIFICATION),
-            ("transaction is busy", ERRCODE_INVALID_TRANSACTION_STATE),
-        ] {
-            let e = LimboError::TxError(msg.to_string());
-            assert_eq!(
-                ErrorReport::from(&e).sqlstate,
-                code,
-                "wrong SQLSTATE for tx error {msg:?}"
             );
         }
     }

@@ -271,3 +271,19 @@ test syntax-error-near-a-name-called-malformed-json {
 }
 @sqlstate 42601
 expect error {}
+
+# The errors below come from a statement that runs.
+
+test release-missing-savepoint-called-no-such-table {
+    BEGIN;
+    RELEASE SAVEPOINT "no such table";
+}
+@sqlstate 3B001
+expect error {}
+
+test rollback-to-missing-savepoint-called-already-exists {
+    BEGIN;
+    ROLLBACK TO SAVEPOINT "s already exists";
+}
+@sqlstate 3B001
+expect error {}

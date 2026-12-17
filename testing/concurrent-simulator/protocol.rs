@@ -154,7 +154,7 @@ pub(crate) fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         // The driver reacts to all other statement errors alike, so they need
         // no kinds of their own.
         err if err.is_statement_error() => "ParseError",
-        LimboError::TxError(_) => "TxError",
+        LimboError::TxError(_) | LimboError::UndefinedSavepoint { .. } => "TxError",
         LimboError::TransactionAlreadyActive => "TransactionAlreadyActive",
         LimboError::NoActiveTransaction { op: "commit" } => "NoActiveTransactionCommit",
         LimboError::NoActiveTransaction { .. } => "NoActiveTransactionRollback",

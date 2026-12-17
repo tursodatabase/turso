@@ -57,6 +57,7 @@ pub(crate) fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::CommitDependencyAborted
         | LimboError::InvalidArgument(..)
         | LimboError::TxError(..)
+        | LimboError::UndefinedSavepoint { .. }
         | LimboError::TransactionAlreadyActive
         | LimboError::NoActiveTransaction { .. }
         | LimboError::OutOfMemory => recoverable_error_action(in_tx),

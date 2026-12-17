@@ -17,6 +17,7 @@ use turso_core::{Connection, LimboError, Result, Value};
 ///   retries. The simulator's outer loop treats them as transient and
 ///   moves on (no progress to undo because the engine never acquired
 ///   the resource).
+/// - UndefinedSavepoint: RELEASE or ROLLBACK TO of a savepoint that does not exist
 /// - UndefinedSequence: cross-connection
 ///   schema-lag artifact. Connection A's `CREATE SEQUENCE` commits;
 ///   connection B picks the seq from the model and runs `nextval`
@@ -29,6 +30,7 @@ fn is_recoverable_tx_error(err: &LimboError) -> bool {
         err,
         LimboError::WriteWriteConflict
             | LimboError::TxError(_)
+            | LimboError::UndefinedSavepoint { .. }
             | LimboError::TransactionAlreadyActive
             | LimboError::NoActiveTransaction { .. }
             | LimboError::Busy
