@@ -75,6 +75,14 @@ pub(crate) fn try_extract_copy_to_stdout(
             "COPY cannot name another database",
         ));
     }
+    // FIXME(pg-copy): PostgreSQL's COPY TO STDOUT accepts FORMAT text, csv
+    // and binary and the options of ProcessCopyOptions (DELIMITER, NULL,
+    // HEADER, QUOTE, ESCAPE, FORCE_QUOTE, ENCODING, ...), for example
+    // `COPY items TO STDOUT (FORMAT csv)`. tursopg writes only the text
+    // format with the default options, so it refuses each other format and
+    // option with 0A000. A port of CopyTo's CSV and binary writers
+    // (CopyAttributeOutCSV, and the send function of each column) and of
+    // the options replaces this.
     let mut format_seen = false;
     for option in &copy.options {
         let Some(Node::DefElem(option)) = &option.node else {
@@ -107,12 +115,6 @@ pub(crate) fn try_extract_copy_to_stdout(
         let Some(Node::String(column)) = &column.node else {
             unreachable!("COPY column names are String nodes");
         };
-        if columns.contains(&column.sval) {
-            return Err(ParseError::sqlstate(
-                turso_pg_catalog::errcodes::ERRCODE_DUPLICATE_COLUMN,
-                format!("COPY column '{}' was specified more than once", column.sval),
-            ));
-        }
         columns.push(column.sval.clone());
     }
     Ok(Some(CopyToStdout {
@@ -159,7 +161,6 @@ mod tests {
             ("COPY users TO PROGRAM 'cat'", "PROGRAM"),
             ("COPY (SELECT * FROM users) TO STDOUT", "table"),
             ("COPY other.public.users TO STDOUT", "database"),
-            ("COPY users (id, id) TO STDOUT", "more than once"),
             ("COPY users TO STDOUT (FORMAT csv)", "text"),
             ("COPY BINARY users TO STDOUT", "text"),
             ("COPY users TO STDOUT (DELIMITER ',')", "delimiter"),

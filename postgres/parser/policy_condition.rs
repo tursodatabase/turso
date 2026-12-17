@@ -1,18 +1,20 @@
 //! The text of a row-level security condition as `CREATE POLICY` wrote it.
-//! The catalogs show it when they cannot print the condition as
-//! PostgreSQL's `pg_get_expr` does.
+//! The catalog stores this text as the condition of the policy, and a load
+//! of the schema reads it back.
 
 use pg_query::protobuf::{Node, SelectStmt};
 use pg_query::NodeEnum;
 
+use crate::translator::PostgreSQLTranslator;
 use crate::ParseError;
 
 /// The text of `condition`, the `USING` or `WITH CHECK` condition of a
 /// policy, with its columns named without their table, as `pg_get_expr`
 /// prints them. A condition can only read the columns of the policy's
 /// table, and without the table's name the text stays valid after the
-/// table is renamed. A condition whose text does not parse back is refused,
-/// because pg_query does not print every expression as valid SQL.
+/// table is renamed. A condition whose text does not read back as the same
+/// expression is refused, because pg_query does not print every expression
+/// as valid SQL, and the text is what the policy is after a load.
 pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> {
     let mut condition = condition.clone();
     for_each_node(&mut condition, &mut |node| {
@@ -27,7 +29,10 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
         }
     })?;
     let text = deparse_expr(&condition)?;
-    if crate::parse(&format!("SELECT {text}")).is_err() {
+    let translator = PostgreSQLTranslator::new();
+    let written = translator.translate_expr(&condition)?;
+    let read_back = translator.translate_function_body(&format!("SELECT {text}"));
+    if read_back.ok() != Some(written) {
         return Err(ParseError::not_supported(
             "this expression in a policy condition",
         ));
@@ -38,7 +43,10 @@ pub(crate) fn written_condition(condition: &Node) -> Result<String, ParseError> 
 /// Calls `visit` with `node` and every node in it. These are the nodes the
 /// translator accepts in an expression. A subquery's FROM is not visited,
 /// because the engine refuses a policy whose subquery reads a table.
-fn for_each_node(node: &mut Node, visit: &mut impl FnMut(&mut NodeEnum)) -> Result<(), ParseError> {
+pub(crate) fn for_each_node(
+    node: &mut Node,
+    visit: &mut impl FnMut(&mut NodeEnum),
+) -> Result<(), ParseError> {
     let Some(node) = node.node.as_mut() else {
         return Ok(());
     };
@@ -96,7 +104,7 @@ fn for_each_node(node: &mut Node, visit: &mut impl FnMut(&mut NodeEnum)) -> Resu
         NodeEnum::List(list) => children.extend(&mut list.items),
         _ => {
             return Err(ParseError::not_supported(
-                "this expression in a policy condition",
+                "this expression in a stored definition",
             ))
         }
     }
@@ -135,7 +143,7 @@ fn boxed(node: &mut Option<Box<Node>>) -> impl Iterator<Item = &mut Node> {
 }
 
 /// The text pg_query prints for `expr`.
-fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
+pub(crate) fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
     use pg_query::protobuf::{LimitOption, ResTarget, SetOperation};
 
     let select = NodeEnum::SelectStmt(Box::new(SelectStmt {
@@ -163,4 +171,71 @@ fn deparse_expr(expr: &Node) -> Result<String, ParseError> {
         .ok_or_else(|| {
             ParseError::internal_error(format!("unexpected deparse of an expression: {sql}"))
         })
+}
+
+/// Puts `condition`, the condition of a policy, in the form that the engine
+/// applies: each `x IN (SELECT v)` whose subquery has no FROM and no other
+/// clause becomes `x = (SELECT v)`. PostgreSQL makes an ANY SubLink with
+/// the operator `=` of the type of `x` and the type of the column of the
+/// subquery, as for the scalar subquery `x = (SELECT v)`. The subquery
+/// gives exactly one row, so the ANY of its one value is that comparison,
+/// also when a value is NULL. The engine computes such a scalar subquery
+/// once per statement. The stored text and the printed text keep IN.
+pub(crate) fn applied_condition(condition: &mut Node) -> Result<(), ParseError> {
+    use pg_query::protobuf::{AExpr, AExprKind, SubLink, SubLinkType};
+
+    for_each_node(condition, &mut |node| {
+        let NodeEnum::SubLink(link) = node else {
+            return;
+        };
+        let is_in = link.sub_link_type() == SubLinkType::AnySublink && link.oper_name.is_empty();
+        let has_one_value = matches!(
+            link.subselect.as_deref().and_then(|select| select.node.as_ref()),
+            Some(NodeEnum::SelectStmt(select)) if is_one_value(select)
+        );
+        if !is_in || !has_one_value {
+            return;
+        }
+        let scalar = SubLink {
+            sub_link_type: SubLinkType::ExprSublink as i32,
+            subselect: link.subselect.take(),
+            location: link.location,
+            ..Default::default()
+        };
+        *node = NodeEnum::AExpr(Box::new(AExpr {
+            kind: AExprKind::AexprOp as i32,
+            name: vec![Node {
+                node: Some(NodeEnum::String(pg_query::protobuf::String {
+                    sval: "=".to_string(),
+                })),
+            }],
+            lexpr: link.testexpr.take(),
+            rexpr: Some(Box::new(Node {
+                node: Some(NodeEnum::SubLink(Box::new(scalar))),
+            })),
+            location: link.location,
+            ..Default::default()
+        }));
+    })
+}
+
+/// Whether `select` is `SELECT v` with one value and no other clause.
+fn is_one_value(select: &SelectStmt) -> bool {
+    use pg_query::protobuf::SetOperation;
+
+    select.target_list.len() == 1
+        && select.from_clause.is_empty()
+        && select.where_clause.is_none()
+        && select.group_clause.is_empty()
+        && select.having_clause.is_none()
+        && select.window_clause.is_empty()
+        && select.distinct_clause.is_empty()
+        && select.values_lists.is_empty()
+        && select.sort_clause.is_empty()
+        && select.limit_count.is_none()
+        && select.limit_offset.is_none()
+        && select.locking_clause.is_empty()
+        && select.with_clause.is_none()
+        && select.into_clause.is_none()
+        && select.op() == SetOperation::SetopNone
 }
