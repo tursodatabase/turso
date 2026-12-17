@@ -3,6 +3,7 @@ use crate::alloc::{
     ALLOC_ERR_MSG,
 };
 use crate::ast::SortOrder;
+use crate::connection::DeferredFkViolations;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
 use crate::mvcc::sqlite_schema_row::{types_table_root_page, SqliteSchemaRow};
@@ -1146,7 +1147,7 @@ enum SavepointKind {
 #[derive(Debug, Default)]
 pub struct Savepoint {
     kind: SavepointKind,
-    deferred_fk_violations: isize,
+    deferred_fk_violations: DeferredFkViolations,
     header: DatabaseHeader,
     header_dirty: bool,
     /// Versions CREATED during this savepoint (insert operations).
@@ -1182,7 +1183,7 @@ impl Savepoint {
     fn named(
         name: String,
         starts_transaction: bool,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
         header: DatabaseHeader,
         header_dirty: bool,
         write_set_len_at_begin: usize,
@@ -1219,7 +1220,7 @@ struct SavepointRollbackResult {
     /// Savepoints that were rolled back, in the order they were created (oldest to newest).
     rolledback_savepoints: Vec<Savepoint>,
     /// Deferred FK counter snapshot captured at the target named savepoint.
-    deferred_fk_violations: isize,
+    deferred_fk_violations: DeferredFkViolations,
 }
 
 /// The version chains that a transaction wrote, in the order of its first write
@@ -1407,7 +1408,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         &self,
         name: String,
         starts_transaction: bool,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
     ) {
         let depth = self.savepoint_stack.read().len();
         tracing::debug!(
@@ -7689,12 +7690,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// `starts_transaction` is true when the savepoint was opened in autocommit mode and therefore
     /// releasing the root savepoint should commit the transaction.
-    pub fn begin_named_savepoint(
+    pub(crate) fn begin_named_savepoint(
         &self,
         tx_id: TxID,
         name: String,
         starts_transaction: bool,
-        deferred_fk_violations: isize,
+        deferred_fk_violations: DeferredFkViolations,
     ) {
         let tx = self.txs.get(&tx_id).unwrap_or_else(|| {
             panic!("Transaction {tx_id} not found while beginning named savepoint")
@@ -7779,7 +7780,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// Returns the deferred FK snapshot stored on the named savepoint, or `None` if no matching
     /// savepoint exists.
-    pub fn rollback_to_named_savepoint(&self, tx_id: TxID, name: &str) -> Result<Option<isize>> {
+    pub(crate) fn rollback_to_named_savepoint(
+        &self,
+        tx_id: TxID,
+        name: &str,
+    ) -> Result<Option<DeferredFkViolations>> {
         let tx = self.txs.get(&tx_id).unwrap_or_else(|| {
             panic!("Transaction {tx_id} not found while rolling back named savepoint")
         });
