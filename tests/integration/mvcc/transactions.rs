@@ -731,33 +731,61 @@ fn test_sequence_watermark_tracks_lowest_active_allocation() {
     let mv_store = db.get_mvcc_store();
     let pager = conn.get_pager();
 
-    mv_store.set_sequence_watermark("turso_cdc_pk_autoincrement", 13);
+    mv_store.set_sequence_watermark(
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        "turso_cdc_pk_autoincrement",
+        13,
+    );
     let tx1 = mv_store.begin_tx(pager.clone()).unwrap();
     let tx2 = mv_store.begin_tx(pager.clone()).unwrap();
     mv_store
-        .register_sequence_allocation(tx1, "turso_cdc_pk_autoincrement", 10)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx1,
+            "turso_cdc_pk_autoincrement",
+            10,
+        )
         .unwrap();
     mv_store
-        .register_sequence_allocation(tx2, "turso_cdc_pk_autoincrement", 12)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx2,
+            "turso_cdc_pk_autoincrement",
+            12,
+        )
         .unwrap();
     mv_store
-        .register_sequence_allocation(tx1, "turso_cdc_pk_autoincrement", 11)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx1,
+            "turso_cdc_pk_autoincrement",
+            11,
+        )
         .unwrap();
 
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(10)
     );
 
     commit_tx(mv_store.clone(), &conn, tx1).unwrap();
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(12)
     );
 
     mv_store.rollback_tx(tx2, pager, conn.as_ref(), turso_core::MAIN_DB_ID);
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(13)
     );
 }
@@ -770,7 +798,7 @@ fn test_sequence_watermark_function_returns_current_watermark_without_active_all
     let pager = conn.get_pager();
 
     conn.execute("CREATE SEQUENCE s").unwrap();
-    mv_store.set_sequence_watermark("s", 42);
+    mv_store.set_sequence_watermark(turso_core::schema::ident::SqliteIdentRules::get(), "s", 42);
     let rows = get_rows(&conn, "SELECT sequence_watermark_experimental('s')");
 
     assert_eq!(rows.len(), 1);
@@ -778,7 +806,12 @@ fn test_sequence_watermark_function_returns_current_watermark_without_active_all
 
     let tx_id = mv_store.begin_tx(pager.clone()).unwrap();
     mv_store
-        .register_sequence_allocation(tx_id, "s", 10)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx_id,
+            "s",
+            10,
+        )
         .unwrap();
     let rows = get_rows(&conn, "SELECT sequence_watermark_experimental('s')");
 

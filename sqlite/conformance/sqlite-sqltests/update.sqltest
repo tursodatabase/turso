@@ -1469,6 +1469,60 @@ expect error {
     NOT NULL constraint failed: t.id
 }
 
+# The UPDATE target is not a row in registers, so an aggregate over it in a
+# subquery is a misuse, as in SQLite.
+@cross-check-integrity
+test update-subquery-aggregate-of-target-row-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    UPDATE t SET b = (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test update-where-subquery-aggregate-of-target-row-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    UPDATE t SET b = 1 WHERE a = (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test update-subquery-from-aggregate-of-target-row-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x, y);
+    INSERT INTO u VALUES (1, 5), (2, 6);
+    UPDATE t SET b = (SELECT sum(t.a) FROM u);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@cross-check-integrity
+test update-aggregate-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    UPDATE t SET b = count(*);
+}
+expect error {
+    misuse of aggregate function count()
+}
+
+@cross-check-integrity
+test update-returning-aggregate-misuse {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    UPDATE t SET b = 1 RETURNING count(*);
+}
+expect error {
+    misuse of aggregate function count()
+}
+
 # An alias hides the name of the UPDATE target, as in SQLite's sqlite3SrcList
 # lookup: `t.a` names no column, also in SET, in UPDATE ... FROM and in a
 # subquery.

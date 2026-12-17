@@ -131,14 +131,14 @@ use crate::sync::Arc;
 use crate::translate::{
     emitter::Resolver,
     expr::{
-        expr_contains_nondeterministic_scalar_function, expr_references_any_subquery,
-        expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
-        get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
+        as_binary_components, as_comparison, expr_is_nondeterministic,
+        expr_references_any_subquery, expr_references_subquery_id, expr_type::TypeEnv,
+        expression_can_fail_on_input, get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
-        QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences, WhereTerm,
-        WhereTermOrigin,
+        NameSource, QueryDestination, ResultSetColumn, SelectPlan, SubqueryState, TableReferences,
+        WhereTerm, WhereTermOrigin,
     },
 };
 use crate::util::exprs_are_equivalent;
@@ -517,11 +517,10 @@ fn try_rewrite_single_value_aggregate(
     let outer_tables = inner_plan.table_references.outer_query_refs();
     if outer_tables.iter().any(|outer_table| {
         outer_table.is_used()
-            && (outer_table.scope_depth != 0
-                || plan
-                    .table_references
-                    .find_joined_table_by_internal_id(outer_table.internal_id)
-                    .is_none())
+            && plan
+                .table_references
+                .find_joined_table_by_internal_id(outer_table.internal_id)
+                .is_none()
     }) {
         return Ok(None);
     }
@@ -602,11 +601,12 @@ fn try_rewrite_single_value_aggregate(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
+            name_source: NameSource::Expression,
         });
     }
     let column_count = group_columns.len();
-    inner_plan.group_by = Some(GroupBy {
+    inner_plan.group_by = Some(Box::new(GroupBy {
         exprs: group_columns,
         sort_order: vec![SortOrder::Asc; column_count],
         nulls_order: vec![None; column_count],
@@ -614,7 +614,7 @@ fn try_rewrite_single_value_aggregate(
         having: None,
         columns_read_by_group_subqueries: Vec::new(),
         synthesized: true,
-    });
+    }));
 
     let mut grouped_table = JoinedTable::new_subquery(
         format!("scalar_subquery_{subquery_id}"),
@@ -791,18 +791,18 @@ fn rewrite_aggregate_as_join_then_group(
         table: inner_table_id,
     }));
     for aggregate in &mut inner_plan.aggregates {
-        aggregate.filter_expr = Some(match aggregate.filter_expr.take() {
+        aggregate.filter_expr = Some(Box::new(match aggregate.filter_expr.take() {
             Some(filter) => Expr::Binary(
                 Box::new(inner_row_exists.clone()),
                 ast::Operator::And,
-                Box::new(filter),
+                filter,
             ),
             None => inner_row_exists.clone(),
-        });
+        }));
     }
     plan.aggregates.extend(inner_plan.aggregates);
     plan.where_clause.remove(where_index);
-    plan.group_by = Some(GroupBy {
+    plan.group_by = Some(Box::new(GroupBy {
         exprs: vec![Expr::RowId {
             database: None,
             table: outer_table_id,
@@ -813,7 +813,7 @@ fn rewrite_aggregate_as_join_then_group(
         having: Some(vec![having]),
         columns_read_by_group_subqueries: Vec::new(),
         synthesized: true,
-    });
+    }));
     plan.non_from_clause_subqueries.remove(subquery_index);
     Ok(Some(AggregateRewrite::Joined))
 }
@@ -859,7 +859,7 @@ fn find_direct_aggregate_comparison(
     let mut found = None;
     for (index, term) in plan.where_clause.iter().enumerate() {
         if !expr_references_subquery_id(&term.expr, subquery_id) {
-            if expr_contains_nondeterministic_scalar_function(&term.expr, resolver)?
+            if expr_is_nondeterministic(&term.expr, resolver)?
                 || expr_references_correlated_subquery(&term.expr, plan)
             {
                 return Ok(None);
@@ -968,12 +968,12 @@ fn can_rewrite_single_value_aggregate(plan: &SelectPlan, resolver: &Resolver<'_>
         return Ok(false);
     }
     for column in &plan.result_columns {
-        if expr_contains_nondeterministic_scalar_function(&column.expr, resolver)? {
+        if expr_is_nondeterministic(&column.expr, resolver)? {
             return Ok(false);
         }
     }
     for term in &plan.where_clause {
-        if expr_contains_nondeterministic_scalar_function(&term.expr, resolver)? {
+        if expr_is_nondeterministic(&term.expr, resolver)? {
             return Ok(false);
         }
     }
@@ -1091,10 +1091,11 @@ fn read_column_pair(
     outer_table_ids: &[TableInternalId],
     inner_table_ids: &[TableInternalId],
 ) -> Option<ColumnPair> {
-    let Expr::Binary(left, ast::Operator::Equals, right) = expr else {
+    let (left, operator, right) = as_binary_components(expr).ok().flatten()?;
+    if operator != ast::Operator::Equals.into() {
         return None;
-    };
-    match (left.as_ref(), right.as_ref()) {
+    }
+    match (left, right) {
         (
             inner @ Expr::Column {
                 table: inner_table,
@@ -1202,6 +1203,7 @@ fn coalesce_with_zero(value: Expr, zero: &str) -> Expr {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -1317,7 +1319,7 @@ fn can_rewrite_as_semi_join(plan: &SelectPlan, resolver: &Resolver<'_>) -> Resul
     let env = TypeEnv::new(Some(&plan.table_references), resolver);
     for term in &plan.where_clause {
         if expression_can_fail_on_input(&term.expr, &env)
-            || expr_contains_nondeterministic_scalar_function(&term.expr, resolver)?
+            || expr_is_nondeterministic(&term.expr, resolver)?
         {
             return Ok(false);
         }
@@ -1427,12 +1429,9 @@ fn is_inner_outer_comparison(
     outer_table_ids: &[TableInternalId],
     inner_table_ids: &[TableInternalId],
 ) -> bool {
-    let Expr::Binary(left, operator, right) = expr else {
+    let Some((left, _operator, right)) = as_comparison(expr) else {
         return false;
     };
-    if !operator.is_comparison() {
-        return false;
-    }
 
     let left_tables = collect_table_refs(left);
     let right_tables = collect_table_refs(right);

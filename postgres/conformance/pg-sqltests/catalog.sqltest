@@ -2,6 +2,7 @@
 
 @database :memory:
 
+@compat-gap "syntax:create-view"
 test pg-attribute-index-and-view-columns-do-not-inherit-not-null {
     CREATE TABLE source (id int PRIMARY KEY, value text NOT NULL);
     CREATE INDEX source_value_idx ON source(value);
@@ -20,6 +21,8 @@ expect {
     source_view|id|f
     source_view|value|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-collation-pgdump-columns {
     SELECT tableoid, oid, collname, collnamespace, collowner, collencoding
@@ -28,6 +31,7 @@ test pg-collation-pgdump-columns {
 }
 expect {}
 
+@compat-gap "syntax:create-view"
 test pg-attribute-view-and-index-user-types {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
     CREATE DOMAIN label AS text;
@@ -49,6 +53,8 @@ expect {
     typed_view|m|mood
     typed_view|l|label
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 setup indexed_tables {
     CREATE TABLE items (id int, name text, price int);
@@ -301,13 +307,25 @@ expect {
     1|updated
 }
 
-@skip-if postgres "PostgreSQL fills pg_init_privs"
+test pg-init-privs-has-the-privileges-that-initdb-granted {
+    SET search_path TO '';
+    SELECT objoid, objsubid, privtype, initprivs, tableoid::pg_catalog.regclass
+    FROM pg_init_privs
+    WHERE classoid = 'pg_catalog.pg_class'::pg_catalog.regclass
+      AND objoid = 'pg_catalog.pg_class'::pg_catalog.regclass;
+    SELECT objoid, privtype, initprivs
+    FROM pg_catalog.pg_init_privs
+    WHERE classoid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND objoid < 10000
+    ORDER BY objoid;
+}
+expect {
+    1259|0|i|{postgres=arwdDxtm/postgres,=r/postgres}|pg_init_privs
+    11|i|{postgres=UC/postgres,=U/postgres}
+    2200|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+}
+
 test pg-function-support-catalogs-are-empty {
     SET search_path TO '';
-    SELECT * FROM pg_init_privs;
-    SELECT * FROM pg_catalog.pg_init_privs;
-    SELECT objoid, classoid, objsubid, privtype, initprivs, tableoid FROM pg_init_privs;
-    SELECT objoid, classoid, objsubid, privtype, initprivs, tableoid FROM pg_catalog.pg_init_privs;
     SELECT * FROM pg_transform;
     SELECT * FROM pg_catalog.pg_transform;
     SELECT oid, trftype, trflang, trffromsql, trftosql, tableoid FROM pg_transform;
@@ -794,7 +812,7 @@ expect {
     799
 }
 expect @tursopg {
-    268
+    402
 }
 
 # pg_proc of tursopg does not have the functions of PostgreSQL under their
@@ -1290,7 +1308,7 @@ test pg-type-rows-of-built-in-types {
     FROM pg_type
     WHERE typnamespace = 11 AND ltrim(typname, '_') IN (
         'bool', 'bytea', 'int8', 'int2', 'int4', 'text', 'oid', 'json', 'cidr', 'float4',
-        'float8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
+        'float8', 'macaddr8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
     )
     ORDER BY oid;
 }
@@ -1308,6 +1326,8 @@ expect {
     651|_cidr|b|A|f|-1|f|i|x|0|,|650
     700|float4|b|N|f|4|t|i|p|1021|,|0
     701|float8|b|N|t|8|t|d|p|1022|,|0
+    774|macaddr8|b|U|f|8|f|i|p|775|,|0
+    775|_macaddr8|b|A|f|-1|f|i|x|0|,|774
     829|macaddr|b|U|f|6|f|i|p|1040|,|0
     869|inet|b|I|t|-1|f|i|m|1041|,|0
     1000|_bool|b|A|f|-1|f|i|x|0|,|16
@@ -1360,10 +1380,10 @@ expect @tursopg {
 @compat-gap "type:pg_type rows of types tursopg does not support"
 test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
     SELECT count(*) FROM pg_type
-    WHERE typname IN ('time', '_time', 'interval', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
+    WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
 }
 expect {
-    10
+    8
 }
 expect @tursopg {
     0
@@ -1382,6 +1402,152 @@ test pg-indexes-lists-index-definitions {
 expect {
     public|items|items_name_idx||CREATE INDEX items_name_idx ON items USING btree (name)
     public|items|items_price_idx||CREATE UNIQUE INDEX items_price_idx ON items USING btree (price) WHERE price > 0
+}
+
+# pg_get_indexdef and pg_indexes print the expressions and the predicate of
+# an index as pg_get_expr does. A key that is not a function call is in
+# parentheses.
+test pg-get-indexdef-prints-expressions-and-predicate-as-postgresql {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_expr_idx ON t (lower(name), (a + 1)) WHERE a > 0 AND name IS NOT NULL;
+    SELECT pg_get_indexdef(i.indexrelid), pg_get_expr(i.indexprs, i.indrelid), pg_get_expr(i.indpred, i.indrelid), x.indexdef = pg_get_indexdef(i.indexrelid)
+    FROM pg_index i JOIN pg_indexes x ON x.indexname = 't_expr_idx'
+    WHERE i.indexrelid = 't_expr_idx'::regclass;
+}
+expect {
+    CREATE INDEX t_expr_idx ON public.t USING btree (lower(name), ((a + 1))) WHERE ((a > 0) AND (name IS NOT NULL))|lower(name), (a + 1)|((a > 0) AND (name IS NOT NULL))|t
+}
+
+test pg-get-indexdef-pretty-names-a-visible-table-without-its-schema {
+    CREATE SCHEMA other;
+    CREATE TABLE items (id int, name text);
+    CREATE TABLE other.hidden (id int);
+    CREATE UNIQUE INDEX items_idx ON items (name DESC, id);
+    CREATE INDEX hidden_idx ON other.hidden (id);
+    SELECT pg_get_indexdef('items_idx'::regclass, 0, true), pg_get_indexdef('items_idx'::regclass, 0, false);
+    SELECT pg_get_indexdef('other.hidden_idx'::regclass, 0, true);
+}
+expect {
+    CREATE UNIQUE INDEX items_idx ON items USING btree (name DESC, id)|CREATE UNIQUE INDEX items_idx ON public.items USING btree (name DESC, id)
+    CREATE INDEX hidden_idx ON other.hidden USING btree (id)
+}
+
+test pg-get-indexdef-of-a-column-is-the-key-without-its-order {
+    CREATE TABLE t (a int, name text, b int);
+    CREATE INDEX t_idx ON t (lower(name), (a + 1) DESC, b NULLS FIRST) WHERE a > 0;
+    SELECT quote_literal(pg_get_indexdef('t_idx'::regclass, -1, false)),
+           pg_get_indexdef('t_idx'::regclass, 0, false),
+           pg_get_indexdef('t_idx'::regclass, 1, false),
+           pg_get_indexdef('t_idx'::regclass, 2, false),
+           pg_get_indexdef('t_idx'::regclass, 3, false),
+           quote_literal(pg_get_indexdef('t_idx'::regclass, 4, false));
+}
+expect {
+    ''|CREATE INDEX t_idx ON public.t USING btree (lower(name), ((a + 1)) DESC, b NULLS FIRST) WHERE (a > 0)|lower(name)|((a + 1))|b|''
+}
+
+test pg-get-indexdef-reads-string-literals-as-the-types-of-its-arguments {
+    CREATE TABLE t (a int, b text);
+    CREATE INDEX t_idx ON t (a, b);
+    SELECT pg_get_indexdef('t_idx'::regclass, '2', 't'), pg_get_indexdef('t_idx'::regclass, '0', 'f');
+}
+expect {
+    b|CREATE INDEX t_idx ON public.t USING btree (a, b)
+}
+
+test pg-get-indexdef-has-no-form-with-a-bigint-column {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1::bigint, true);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, bigint, boolean\) does not exist
+}
+
+test pg-get-indexdef-has-no-form-with-an-integer-for-pretty {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1, 1);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, integer, integer\) does not exist
+}
+
+# tursopg does not know the type of a scalar subquery when it chooses the
+# function.
+@compat-gap "function:pg_get_indexdef"
+test pg-get-indexdef-of-a-scalar-subquery {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef((SELECT oid FROM pg_class WHERE relname = 't_idx'));
+}
+expect {
+    CREATE INDEX t_idx ON public.t USING btree (a)
+}
+@sqlstate 42P18
+expect @tursopg error {
+    could not determine data type of argument 1 of pg_get_indexdef\(\)
+}
+
+test pg-get-indexdef-of-a-null-argument-is-null {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, NULL, true) IS NULL,
+           pg_get_indexdef('t_idx'::regclass, 0, NULL) IS NULL,
+           pg_get_indexdef(NULL, 0, true) IS NULL,
+           pg_get_indexdef('t'::regclass, 0, true) IS NULL;
+}
+expect {
+    t|t|t|t
+}
+
+test pg-get-indexdef-has-no-form-with-two-arguments {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    SELECT pg_get_indexdef('t_idx'::regclass, true);
+}
+@sqlstate 42883
+expect error {
+    function pg_get_indexdef\(regclass, boolean\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: pg_get_indexdef
+}
+
+# tursopg prints the expressions and the predicate of an index with all their
+# parentheses when pretty is true.
+@compat-gap "function:pg_get_indexdef"
+test pg-get-indexdef-pretty-prints-expressions-with-fewer-parentheses {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_idx ON t ((a + 1)) WHERE a > 0 AND name IS NOT NULL;
+    SELECT pg_get_indexdef('t_idx'::regclass, 0, true);
+    SELECT pg_get_indexdef('t_idx'::regclass, 1, true);
+}
+expect {
+    CREATE INDEX t_idx ON t USING btree ((a + 1)) WHERE a > 0 AND name IS NOT NULL
+    (a + 1)
+}
+expect @tursopg {
+    CREATE INDEX t_idx ON t USING btree (((a + 1))) WHERE ((a > 0) AND (name IS NOT NULL))
+    ((a + 1))
+}
+
+test psql-describe-table-index-list {
+    CREATE TABLE t (id integer PRIMARY KEY, name text);
+    CREATE INDEX t_name_idx ON t (name);
+    SELECT c2.relname, i.indisprimary, i.indisunique, i.indisclustered, i.indisvalid, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true),
+      pg_catalog.pg_get_constraintdef(con.oid, true), contype, condeferrable, condeferred, i.indisreplident, c2.reltablespace, false AS conperiod
+    FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i
+      LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x'))
+    WHERE c.oid = 't'::regclass AND c.oid = i.indrelid AND i.indexrelid = c2.oid
+    ORDER BY i.indisprimary DESC, c2.relname;
+}
+expect {
+    t_pkey|t|t|f|t|CREATE UNIQUE INDEX t_pkey ON t USING btree (id)|PRIMARY KEY (id)|p|f|f|f|0|f
+    t_name_idx|f|f|f|t|CREATE INDEX t_name_idx ON t USING btree (name)|||||f|0|f
 }
 
 test pg-indexes-and-pg-get-indexdef-name-the-schema-of-the-table {
@@ -1507,6 +1673,22 @@ expect {
     child|p|1|1
     parent|p|1|1
     parent|u|1|1
+}
+
+test pg-dump-table-name-lookup {
+    CREATE TABLE t (id integer PRIMARY KEY);
+    CREATE TABLE t2 (id integer);
+    SELECT c.relname
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n
+         ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+    WHERE c.relkind OPERATOR(pg_catalog.=) ANY
+        (array['r', 'S', 'v', 'm', 'f', 'p'])
+      AND c.relname OPERATOR(pg_catalog.~) '^(t)$' COLLATE pg_catalog.default
+      AND pg_catalog.pg_table_is_visible(c.oid);
+}
+expect {
+    t
 }
 
 test pg-get-indexdef {
@@ -1924,6 +2106,30 @@ expect {
     6171|pg_database_owner|0|1|0|0|0|0|-1|0
 }
 
+# initdb grants these privileges after the bootstrap, so postgres.bki does
+# not have them.
+test pg-namespace-has-the-privileges-that-initdb-grants {
+    SELECT nspname, nspowner, nspacl::text FROM pg_namespace
+    WHERE nspname IN ('pg_catalog', 'pg_toast', 'information_schema') ORDER BY nspname;
+}
+expect {
+    information_schema|10|{postgres=UC/postgres,=U/postgres}
+    pg_catalog|10|{postgres=UC/postgres,=U/postgres}
+    pg_toast|10|
+}
+
+# pg_dump compares the privileges of a schema with its row here. Without the
+# row of pg_catalog, it writes GRANT USAGE ON SCHEMA pg_catalog TO PUBLIC.
+test pg-init-privs-has-the-privileges-of-the-built-in-schemas {
+    SELECT i.objoid, i.objsubid, i.privtype, i.initprivs::text, i.initprivs::text = n.nspacl::text
+    FROM pg_init_privs i JOIN pg_namespace n ON n.oid = i.objoid
+    WHERE i.classoid = 'pg_namespace'::regclass ORDER BY i.objoid;
+}
+expect {
+    11|0|i|{postgres=UC/postgres,=U/postgres}|t
+    2200|0|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}|t
+}
+
 test pg-description-public-schema-default {
     SELECT d.objoid, d.classoid, d.objsubid, d.description
     FROM pg_catalog.pg_description d
@@ -1945,6 +2151,15 @@ expect {
     -2 billion to 2 billion integer, 4-byte storage
     system catalog schema
     system catalog schema
+}
+
+# initdb adds this comment after the bootstrap, so postgres.bki does not
+# have it.
+test pg-description-has-the-comments-that-initdb-adds {
+    SELECT description FROM pg_description WHERE objoid = 1048 AND classoid = 1255 AND objsubid = 0;
+}
+expect {
+    implementation of = operator
 }
 
 test pg-description-has-builtin-and-user-comments-together {
@@ -1992,19 +2207,45 @@ expect {
     joined_c|third
 }
 
-@skip-if postgres "PostgreSQL replaces the built-in comment of the schema public"
-test comment-on-the-public-schema-is-refused {
+test comment-on-the-public-schema-replaces-its-built-in-comment {
     COMMENT ON SCHEMA public IS 'mine';
+    SELECT description FROM pg_description
+    WHERE objoid = 2200 AND classoid = 2615 AND objsubid = 0;
+    SELECT obj_description(2200, 'pg_namespace');
+    SELECT count(*) FROM pg_description
+    WHERE description IN ('mine', 'standard public schema');
 }
-@sqlstate 0A000
-expect error {COMMENT ON a built-in object is not supported}
+expect {
+    mine
+    mine
+    1
+}
 
-@skip-if postgres "PostgreSQL removes the built-in comment of the schema public"
-test comment-on-the-public-schema-is-null-is-refused {
+test comment-on-the-public-schema-is-null-deletes-its-built-in-comment {
     COMMENT ON SCHEMA public IS NULL;
+    SELECT count(*) FROM pg_description
+    WHERE objoid = 2200 AND classoid = 2615 AND objsubid = 0;
+    SELECT obj_description(2200, 'pg_namespace') IS NULL;
+    COMMENT ON SCHEMA public IS 'back';
+    SELECT obj_description(2200, 'pg_namespace');
 }
-@sqlstate 0A000
-expect error {COMMENT ON a built-in object is not supported}
+expect {
+    0
+    t
+    back
+}
+
+test a-rollback-gives-the-built-in-comment-of-the-public-schema-back {
+    BEGIN;
+    COMMENT ON SCHEMA public IS NULL;
+    SELECT obj_description(2200, 'pg_namespace') IS NULL;
+    ROLLBACK;
+    SELECT obj_description(2200, 'pg_namespace');
+}
+expect {
+    t
+    standard public schema
+}
 
 test obj-description-reads-the-comment-of-the-public-schema {
     SELECT obj_description(oid, 'pg_namespace'), obj_description(oid, 'pg_class')
@@ -2182,6 +2423,7 @@ expect {
     0|mixed table
 }
 
+@compat-gap "syntax:create-view"
 test comment-on-view-is-stored-and-dropped-with-the-view {
     CREATE TABLE commented_view_base (a int);
     CREATE VIEW commented_view AS SELECT a FROM commented_view_base;
@@ -2194,6 +2436,8 @@ expect {
     0|a commented view
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test comment-is-rolled-back-with-its-transaction {
     CREATE TABLE comment_rolled_back (a int);
@@ -2343,17 +2587,6 @@ test comment-on-constraint-is-not-supported {
 @sqlstate 0A000
 expect error {
     COMMENT ON CONSTRAINT is not supported
-}
-
-@skip-if postgres "PostgreSQL stores comments on the columns of views"
-test comment-on-view-column-is-not-supported {
-    CREATE TABLE comment_view_base (a int);
-    CREATE VIEW comment_view AS SELECT a FROM comment_view_base;
-    COMMENT ON COLUMN comment_view.a IS 'x';
-}
-@sqlstate 0A000
-expect error {
-    COMMENT ON COLUMN of a view is not supported
 }
 
 @skip-if postgres "a PostgreSQL superuser may comment on a catalog relation"
@@ -2641,6 +2874,52 @@ expect {
     CREATE INDEX idx ON public.indexed USING btree (first DESC, second, third DESC)
 }
 
+test pg-indexdef-shows-null-order-only-when-not-default {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    CREATE INDEX i_default ON t (a);
+    CREATE INDEX i_nulls_first ON t (a NULLS FIRST);
+    CREATE INDEX i_nulls_last ON t (a NULLS LAST);
+    CREATE INDEX i_asc ON t (a ASC);
+    CREATE INDEX i_asc_nulls_first ON t (a ASC NULLS FIRST);
+    CREATE INDEX i_asc_nulls_last ON t (a ASC NULLS LAST);
+    CREATE INDEX i_desc ON t (a DESC);
+    CREATE INDEX i_desc_nulls_first ON t (a DESC NULLS FIRST);
+    CREATE INDEX i_desc_nulls_last ON t (a DESC NULLS LAST);
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_default';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_nulls_last';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc_nulls_last';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc_nulls_last';
+}
+expect {
+    CREATE INDEX i_default ON public.t USING btree (a)
+    CREATE INDEX i_nulls_first ON public.t USING btree (a NULLS FIRST)
+    CREATE INDEX i_nulls_last ON public.t USING btree (a)
+    CREATE INDEX i_asc ON public.t USING btree (a)
+    CREATE INDEX i_asc_nulls_first ON public.t USING btree (a NULLS FIRST)
+    CREATE INDEX i_asc_nulls_last ON public.t USING btree (a)
+    CREATE INDEX i_desc ON public.t USING btree (a DESC)
+    CREATE INDEX i_desc_nulls_first ON public.t USING btree (a DESC)
+    CREATE INDEX i_desc_nulls_last ON public.t USING btree (a DESC NULLS LAST)
+}
+
+# tursopg builds the index of a PRIMARY KEY or UNIQUE constraint with NULLs
+# first, where PostgreSQL puts them last. Its definition does not show that
+# yet: it shows no NULL order, as PostgreSQL does.
+test pg-indexdef-of-a-constraint-index-shows-no-null-order {
+    CREATE TABLE t (a int PRIMARY KEY, b int UNIQUE, c int NOT NULL UNIQUE);
+    SELECT substr(indexdef, strpos(indexdef, ' ON ') + 4) FROM pg_indexes WHERE tablename = 't' ORDER BY 1;
+}
+expect {
+    public.t USING btree (a)
+    public.t USING btree (b)
+    public.t USING btree (c)
+}
+
 # A relation's oid is stable: it comes from a stored catalog row, not from
 # the relation's position among sorted names. Raw oid values differ between
 # engines, so the tests compare through joins.
@@ -2760,6 +3039,7 @@ expect error {
     relation "zz_rn_seq" already exists
 }
 
+@compat-gap "syntax:create-view"
 test rename-onto-a-views-name-is-an-error {
     CREATE TABLE zz_rn_table2 (a int);
     CREATE VIEW zz_rn_view AS SELECT 1 AS a;
@@ -2769,6 +3049,8 @@ test rename-onto-a-views-name-is-an-error {
 expect error {
     relation "zz_rn_view" already exists
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test constraint-oids-are-not-relation-oids {
     CREATE TABLE zz_con_t (a int PRIMARY KEY, b int UNIQUE);
@@ -2879,6 +3161,7 @@ expect error {
     permission denied: "pg_description" is a system catalog
 }
 
+@compat-gap "syntax:create-view"
 test pg-depend-has-the-relations-that-a-view-reads {
     CREATE TABLE dep_base (a int);
     CREATE TABLE dep_other (a int);
@@ -2896,6 +3179,8 @@ expect {
     dep_base|n
     dep_other|n
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-table-is-visible-missing-oid {
     SELECT pg_table_is_visible(0), pg_table_is_visible(NULL);
@@ -2904,6 +3189,7 @@ expect {
     |
 }
 
+@compat-gap "syntax:create-view"
 test pg-table-is-visible-search-path {
     CREATE SCHEMA visible_first;
     CREATE SCHEMA visible_second;
@@ -2931,7 +3217,10 @@ expect {
     visible_second|other_name|t
     visible_second|same_name|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test pg-table-is-visible-catalog-search-path {
     CREATE VIEW public.pg_class AS SELECT 1 AS x;
     SELECT n.nspname, pg_table_is_visible(c.oid)
@@ -2957,6 +3246,8 @@ expect {
     pg_catalog|t
     public|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-class-ctas-reads-existing-relations {
     CREATE TABLE catalog_source (x int);
@@ -2976,6 +3267,7 @@ expect {
     catalog_self|1
 }
 
+@compat-gap "syntax:create-view"
 test pg-class-initial-relation-statistics {
     CREATE TABLE stats_source (x int);
     CREATE INDEX stats_ix ON stats_source(x);
@@ -2994,6 +3286,8 @@ expect {
     stats_view|0|-1
     0|-1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-class-builtin-view-statistics {
     SELECT relname, relpages, reltuples::int FROM pg_class
@@ -3086,4 +3380,106 @@ test pg-type-reports-a-not-null-domain-as-typnotnull {
 expect {
     dn|f
     dnn|t
+}
+
+# The primary key index of a table with an integer primary key is on the
+# search path, so its regclass text has no schema name.
+test regclass-of-integer-primary-key-index-has-no-schema {
+    CREATE TABLE t (id int PRIMARY KEY, v text);
+    SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    t_pkey
+}
+
+# The catalogs that have a stored table declare the types of PostgreSQL
+# for these columns.
+test pg-attribute-types-of-stored-catalogs {
+    SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod)
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'pg_catalog'
+      AND c.relname IN ('pg_description', 'pg_enum', 'pg_init_privs', 'pg_namespace')
+      AND a.attname IN ('objsubid', 'description', 'enumsortorder', 'enumlabel',
+                        'privtype', 'nspname')
+    ORDER BY c.relname, a.attnum;
+}
+expect {
+    pg_description|objsubid|integer
+    pg_description|description|text
+    pg_enum|enumsortorder|real
+    pg_enum|enumlabel|name
+    pg_init_privs|objsubid|integer
+    pg_init_privs|privtype|"char"
+    pg_namespace|nspname|name
+}
+
+# A "char" column of a catalog that has a stored table compares with a
+# string literal, and prints as its character.
+test stored-catalog-char-column-compares-with-a-literal {
+    SELECT DISTINCT privtype FROM pg_init_privs WHERE privtype = 'i' AND objoid = 1259;
+    SELECT count(*) FROM pg_init_privs WHERE privtype = 'e';
+}
+expect {
+    i
+    0
+}
+
+# A correlated subquery reads pg_constraint again for each outer row, with
+# the same cursor. Each read gives the rows of its own outer row.
+test pg-constraint-in-a-correlated-subquery-reads-each-outer-row {
+    CREATE TABLE p (id int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE a (x int REFERENCES p);
+    CREATE TABLE b (x int REFERENCES p, y int REFERENCES p (k));
+    SELECT relname, (SELECT count(*) FROM pg_constraint con WHERE con.conrelid = c.oid AND con.contype = 'f')
+    FROM pg_class c WHERE relname IN ('a', 'b', 'p') ORDER BY relname;
+}
+expect {
+    a|1
+    b|2
+    p|0
+}
+
+# pg_index has built-in rows and stored rows. Each outer row reads its own.
+test pg-index-in-a-correlated-subquery-reads-built-in-and-stored-rows {
+    CREATE TABLE p (id int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE a (x int);
+    SELECT relname, (SELECT count(*) FROM pg_index i WHERE i.indrelid = c.oid)
+    FROM pg_class c WHERE relname IN ('a', 'p', 'pg_class', 'pg_namespace') ORDER BY relname;
+}
+expect {
+    a|0
+    p|2
+    pg_class|3
+    pg_namespace|2
+}
+
+# EXISTS stops a scan at its first row, and a NULL key reads no row. The next
+# outer row starts a new scan on the same cursor.
+test pg-index-and-pg-constraint-in-exists-start-a-new-scan-for-each-outer-row {
+    CREATE TABLE p (id int PRIMARY KEY, k int UNIQUE);
+    CREATE TABLE a (x int REFERENCES p);
+    SELECT relname,
+        EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid),
+        EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conrelid = c.oid),
+        (SELECT count(*) FROM pg_index i WHERE i.indexrelid = CASE WHEN c.relname = 'a' THEN NULL ELSE c.oid END)
+    FROM pg_class c WHERE relname IN ('a', 'p', 'p_pkey') ORDER BY relname;
+}
+expect {
+    a|f|t|0
+    p|t|t|0
+    p_pkey|f|f|1
+}
+
+# PostgreSQL reads the last value of a sequence again on each scan of
+# pg_sequences, so each outer row sees the nextval of its own row.
+test pg-sequences-in-a-correlated-subquery-reads-the-current-last-value {
+    CREATE SEQUENCE rp_s;
+    SELECT t.g, t.n, (SELECT last_value FROM pg_sequences WHERE sequencename = 'rp_s' AND t.g > 0)
+    FROM (SELECT g, nextval('rp_s') AS n FROM generate_series(1, 3) AS g OFFSET 0) AS t;
+}
+expect {
+    1|1|1
+    2|2|2
+    3|3|3
 }

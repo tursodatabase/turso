@@ -331,6 +331,18 @@ impl Registers {
             })
     }
 
+    /// Moves the value out of register `index`, and leaves NULL in the
+    /// register. NULL is never NaN, so this write needs no guard.
+    #[inline]
+    pub(crate) fn take_value(&mut self, index: usize) -> Value {
+        match std::mem::replace(&mut self.values[index], Register::Value(Value::Null)) {
+            Register::Value(value) => value,
+            Register::Aggregate(_) | Register::Record(_) => {
+                unreachable!("register {index} holds an aggregate or a record, not a value")
+            }
+        }
+    }
+
     /// Takes the record buffer of register `index` for reuse, and leaves NULL
     /// in the register. See [Register::take_buf]. NULL is never NaN, so this
     /// write needs no guard.

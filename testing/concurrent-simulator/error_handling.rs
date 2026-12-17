@@ -64,7 +64,7 @@ pub fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::TransactionAlreadyActive
         | LimboError::NoActiveTransaction { .. }
         | LimboError::OutOfMemory => recoverable_error_action(in_tx),
-        LimboError::SequenceExhausted { .. } => recoverable_error_action(in_tx),
+        LimboError::SequenceExhausted(_) => recoverable_error_action(in_tx),
         LimboError::Corrupt(_) | LimboError::CheckpointFailed(_) => ErrorAction::Respawn,
         _ => ErrorAction::Fatal,
     }
@@ -98,10 +98,7 @@ mod tests {
 
     #[test]
     fn sequence_exhaustion_is_swallowed() {
-        let err = LimboError::SequenceExhausted {
-            name: "s".into(),
-            ascending: false,
-        };
+        let err = LimboError::sequence_exhausted("s".into(), false, i64::MIN);
         assert_eq!(classify_op_error(&err, true), ErrorAction::Rollback);
         assert_eq!(classify_op_error(&err, false), ErrorAction::ClearTxn);
     }

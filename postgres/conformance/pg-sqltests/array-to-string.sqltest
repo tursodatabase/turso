@@ -1,0 +1,100 @@
+# array_to_string() writes each element with the output function of the element type.
+
+@database :memory:
+
+test array-to-string-leaves-out-null-elements {
+    SELECT array_to_string(ARRAY[1,NULL,3], ',');
+}
+expect {
+    1,3
+}
+
+test array-to-string-writes-null-elements-as-the-null-string {
+    SELECT array_to_string(ARRAY[1,NULL,3], ',', '*');
+}
+expect {
+    1,*,3
+}
+
+test array-to-string-with-a-null-null-string-leaves-out-null-elements {
+    SELECT array_to_string(ARRAY[1,NULL,3], ',', NULL);
+}
+expect {
+    1,3
+}
+
+test array-to-string-of-only-null-elements {
+    SELECT array_to_string(ARRAY[NULL,NULL]::int[], ',', '*');
+}
+expect {
+    *,*
+}
+
+test array-to-string-of-an-empty-array-is-the-empty-string {
+    SELECT array_to_string(ARRAY[]::int[], ',', '*') = '';
+}
+expect {
+    t
+}
+
+test array-to-string-of-a-null-array-is-null {
+    SELECT array_to_string(NULL::int[], ',') IS NULL;
+}
+expect {
+    t
+}
+
+test array-to-string-with-a-null-separator-is-null {
+    SELECT array_to_string(ARRAY[1,2], NULL) IS NULL;
+}
+expect {
+    t
+}
+
+test array-to-string-writes-booleans-as-t-and-f {
+    SELECT array_to_string(ARRAY[true,false], '-');
+}
+expect {
+    t-f
+}
+
+test array-to-string-writes-floats-with-their-output-function {
+    SELECT array_to_string(ARRAY[1.5::float8, 1e20::float8, 100::float8], ',');
+}
+expect {
+    1.5,1e+20,100
+}
+
+test array-to-string-does-not-quote-elements {
+    SELECT array_to_string(ARRAY['a,b', 'c d', ''], ';');
+}
+expect {
+    a,b;c d;
+}
+
+test array-to-string-flattens-an-array-of-more-than-one-dimension {
+    SELECT array_to_string(ARRAY[ARRAY[1,2],ARRAY[3,4]], ',');
+}
+expect {
+    1,2,3,4
+}
+
+test array-to-string-flattens-an-array-of-booleans {
+    SELECT array_to_string(ARRAY[ARRAY[true],ARRAY[false]], ',');
+}
+expect {
+    t,f
+}
+
+test array-to-string-of-an-array-built-from-a-subquery {
+    SELECT array_to_string(ARRAY(SELECT x FROM unnest(ARRAY[1,2]) AS x), ',');
+}
+expect {
+    1,2
+}
+
+test array-to-string-of-a-text-does-not-exist {
+    SELECT array_to_string('{1,2}'::text, ',');
+}
+@sqlstate 42883
+expect error {}

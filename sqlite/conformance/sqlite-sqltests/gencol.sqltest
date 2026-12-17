@@ -3090,43 +3090,6 @@ snapshot gencol_update_after_trigger_reuses_virtual_columns {
     UPDATE t SET a = 5;
 }
 
-# COERCE stores the SET value 3.5 as 3.50, so the AFTER trigger must see the
-# virtual column that a read of the row gives.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_after_update_trigger_virtual_column_reads_coerced_set_value {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), doubled ANY AS (val * 2) VIRTUAL) STRICT;
-    CREATE TABLE log(v ANY) STRICT;
-    CREATE TRIGGER au AFTER UPDATE ON prices BEGIN INSERT INTO log VALUES (NEW.doubled); END;
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    UPDATE prices SET val = 3.5;
-    SELECT v FROM log;
-    SELECT doubled FROM prices;
-}
-expect {
-    7.00
-    7.00
-}
-
-# A type with only a DECODE reads the stored 5 as 10, so the AFTER trigger must
-# see the virtual column that a read of the row gives.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_after_update_trigger_virtual_column_reads_decoded_set_value {
-    CREATE TYPE dbl BASE integer DECODE value * 2;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, v dbl, c INT AS (CAST(v AS INTEGER) * 1)) STRICT;
-    CREATE TABLE log(x ANY) STRICT;
-    CREATE TRIGGER au AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (NEW.c); END;
-    INSERT INTO t(id, v) VALUES (1, 1);
-    UPDATE t SET v = 5;
-    SELECT x FROM log;
-    SELECT c FROM t;
-}
-expect {
-    10
-    10
-}
-
 # =============================================================================
 # 13. UPSERT
 # =============================================================================
@@ -3591,27 +3554,6 @@ test gencol_alter_add_stored_to_table_with_rows_rejected {
 }
 expect error {
     cannot add a STORED column
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_alter_add_stored_with_struct_type_rejected {
-    CREATE TYPE pt AS STRUCT(x INT, y INT);
-    CREATE TABLE t1(a INTEGER) STRICT;
-    ALTER TABLE t1 ADD COLUMN s pt AS (NULL) STORED;
-}
-expect error {
-    stored generated columns cannot use array, STRUCT, or UNION types
-}
-
-@skip-if sqlite "SQLite doesn't support array types"
-@requires custom_types "uses array types"
-test gencol_alter_add_stored_reading_array_column_rejected {
-    CREATE TABLE t1(a INTEGER[]) STRICT;
-    ALTER TABLE t1 ADD COLUMN s TEXT AS (a) STORED;
-}
-expect error {
-    stored generated columns cannot use array, STRUCT, or UNION types
 }
 
 # --- RENAME COLUMN with generated columns ---
@@ -4279,7 +4221,7 @@ test gencol_raise_after_aggregate {
     CREATE TABLE t1(a, b AS (RAISE(IGNORE)), c AS (max(a, 1) + count(*)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function count()
 }
 
 test gencol_raise_after_generated_column_loop {
@@ -4320,14 +4262,14 @@ test gencol_error_aggregate {
     CREATE TABLE t1(a INT, b INT GENERATED ALWAYS AS (sum(a)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function sum()
 }
 
 test gencol_error_aggregate_star {
     CREATE TABLE t1(a INTEGER, b AS (count(*)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function count()
 }
 
 # --- Non-deterministic functions prohibited ---
@@ -4389,36 +4331,75 @@ expect error {
     the "." operator prohibited in generated columns
 }
 
+# A schema qualifier is the "." operator only when it names the database of
+# the table. Another schema name is a column that does not exist.
+test gencol_error_doubly_qualified_temp {
+    CREATE TEMP TABLE t1(a INTEGER, b AS (temp.t1.a));
+}
+expect error {
+    the "." operator prohibited in generated columns
+}
+
+test gencol_error_doubly_qualified_main_in_temp {
+    CREATE TEMP TABLE t1(a INTEGER, b AS (main.t1.a));
+}
+expect error {
+    no such column: main.t1.a
+}
+
+test gencol_error_doubly_qualified_temp_in_main {
+    CREATE TABLE t1(a INTEGER, b AS (temp.t1.a));
+}
+expect error {
+    no such column: temp.t1.a
+}
+
+test gencol_error_add_column_doubly_qualified_temp {
+    CREATE TEMP TABLE t1(a INTEGER);
+    ALTER TABLE temp.t1 ADD COLUMN b AS (temp.t1.a);
+}
+expect error {
+    the "." operator prohibited in generated columns
+}
+
+test gencol_error_add_column_doubly_qualified_main_in_temp {
+    CREATE TEMP TABLE t1(a INTEGER);
+    ALTER TABLE temp.t1 ADD COLUMN b AS (main.t1.a);
+}
+expect error {
+    no such column: main.t1.a
+}
+
 # --- Window functions prohibited ---
 
 test gencol_error_window_function {
     CREATE TABLE t1(a INTEGER, b AS (sum(a) OVER ()));
 }
 expect error {
-    (window functions prohibited|misuse of window function)
+    misuse of window function sum()
 }
 
 test gencol_error_nested_window_function {
     CREATE TABLE t1(a INTEGER, b AS (a + sum(a) OVER ()));
 }
 expect error {
-    (window functions prohibited|misuse of window function)
+    misuse of window function sum()
 }
 
-# --- Bind parameters prohibited ---
+# --- Parameters prohibited ---
 
 test gencol_error_bind_parameter {
     CREATE TABLE t1(a INTEGER, b AS (?1 + a));
 }
 expect error {
-    (bind parameters prohibited|parameters prohibited in generated columns)
+    parameters prohibited in generated columns
 }
 
 test gencol_error_bind_parameter_unnamed {
     CREATE TABLE t1(a INTEGER, b AS (? + a));
 }
 expect error {
-    (bind parameters prohibited|parameters prohibited in generated columns)
+    parameters prohibited in generated columns
 }
 
 # --- Stored generated columns ---
@@ -4740,186 +4721,6 @@ expect error {
     integer overflow
 }
 
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_with_struct_type_rejected {
-    CREATE TYPE pt AS STRUCT(x INT, y INT);
-    CREATE TABLE t1(a INTEGER, s pt AS (NULL) STORED) STRICT;
-}
-expect error {
-    stored generated columns cannot use array, STRUCT, or UNION types
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_with_union_type_rejected {
-    CREATE TYPE number AS UNION(i INT, f REAL);
-    CREATE TABLE t1(a INTEGER, s number AS (NULL) STORED) STRICT;
-}
-expect error {
-    stored generated columns cannot use array, STRUCT, or UNION types
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_with_encoding_type_reads_back_the_value {
-    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
-    CREATE TABLE t1(id INTEGER PRIMARY KEY, a INTEGER, s cents AS (a) STORED) STRICT;
-    INSERT INTO t1(id, a) VALUES (1, 5), (2, 6);
-    UPDATE t1 SET a = 7 WHERE id = 1;
-    INSERT INTO t1(id, a) VALUES (2, 0) ON CONFLICT(id) DO UPDATE SET a = 8;
-    SELECT id, a, s FROM t1 ORDER BY id;
-}
-expect {
-    1|7|7
-    2|8|8
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_numeric_column_in_a_multi_row_insert {
-    CREATE TABLE t1(a numeric(10,2), g numeric(10,2) AS (a * 2) STORED) STRICT;
-    INSERT INTO t1(a) VALUES (1.234), (4.5), (7);
-    SELECT a, g FROM t1 ORDER BY a;
-}
-expect {
-    1.23|2.46
-    4.50|9.00
-    7.00|14.00
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_numeric_column_reads_the_coerced_set_value {
-    CREATE TABLE t1(id INTEGER PRIMARY KEY, a numeric(10,2), g numeric(10,2) AS (a * 2) STORED) STRICT;
-    INSERT INTO t1(id, a) VALUES (1, 1.5), (2, 2.5);
-    UPDATE t1 SET a = 3.456 WHERE id = 1;
-    INSERT INTO t1(id, a) VALUES (2, 0) ON CONFLICT(id) DO UPDATE SET a = 3.333;
-    SELECT id, a, g FROM t1 ORDER BY id;
-}
-expect {
-    1|3.46|6.92
-    2|3.33|6.66
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_encoding_type_in_a_before_insert_trigger {
-    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
-    CREATE TABLE t1(a INTEGER, s cents AS (a) STORED) STRICT;
-    CREATE TABLE log(x ANY) STRICT;
-    CREATE TRIGGER bi BEFORE INSERT ON t1 BEGIN INSERT INTO log VALUES (NEW.s); END;
-    INSERT INTO t1(a) VALUES (5), (6);
-    SELECT x FROM log;
-    SELECT s FROM t1;
-}
-expect {
-    5
-    6
-    5
-    6
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_numeric_column_in_a_before_insert_trigger {
-    CREATE TABLE t1(a INTEGER, s numeric(10,2) AS (a / 3.0) STORED) STRICT;
-    CREATE TABLE log(x ANY) STRICT;
-    CREATE TRIGGER bi BEFORE INSERT ON t1 BEGIN INSERT INTO log VALUES (NEW.a); END;
-    INSERT INTO t1(a) VALUES (5), (6);
-    SELECT s FROM t1 ORDER BY a;
-}
-expect {
-    1.67
-    2.00
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_with_coerce_only_type_coerces_once {
-    CREATE TYPE bump BASE integer COERCE value + 1;
-    CREATE TABLE t1(id INTEGER PRIMARY KEY, a INTEGER, g bump AS (a) STORED) STRICT;
-    INSERT INTO t1(id, a) VALUES (1, 10);
-    SELECT g FROM t1;
-    UPDATE t1 SET a = 20;
-    SELECT g FROM t1;
-    INSERT INTO t1(id, a) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET a = 30;
-    SELECT g FROM t1;
-}
-expect {
-    11
-    21
-    31
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_varchar_checks_its_length {
-    CREATE TABLE t1(id INTEGER PRIMARY KEY, a TEXT, b varchar(3) AS (a || 'x') STORED) STRICT;
-    INSERT INTO t1(id, a) VALUES (1, 'ab');
-    SELECT b FROM t1;
-    INSERT INTO t1(id, a) VALUES (2, 'abc');
-}
-expect error {
-    value too long for varchar
-}
-
-@skip-if sqlite "SQLite doesn't support array types"
-@requires custom_types "uses array types"
-test gencol_stored_with_array_type_rejected {
-    CREATE TABLE t1(a INTEGER, s INTEGER[] AS (a) STORED) STRICT;
-}
-expect error {
-    stored generated columns cannot use array, STRUCT, or UNION types
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_reading_encoding_type_column_gets_the_user_value {
-    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
-    CREATE TABLE t1(a cents, s INTEGER AS (a) STORED) STRICT;
-    INSERT INTO t1(a) VALUES (5), (6);
-    UPDATE t1 SET a = 7 WHERE a = 5;
-    SELECT a, s FROM t1;
-}
-expect {
-    7|7
-    6|6
-}
-
-@skip-if sqlite "SQLite doesn't support array types"
-@requires custom_types "uses array types"
-test gencol_stored_reading_array_column_rejected {
-    CREATE TABLE t1(a INTEGER[], s TEXT AS (a) STORED) STRICT;
-}
-expect error {
-    stored generated columns cannot use array, STRUCT, or UNION types
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_reading_encoding_type_column_through_virtual_column {
-    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
-    CREATE TABLE t1(a cents, v INTEGER AS (a) VIRTUAL, s INTEGER AS (v) STORED) STRICT;
-    INSERT INTO t1(a) VALUES (5);
-    SELECT a, v, s FROM t1;
-}
-expect {
-    5|5|5
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_stored_next_to_unread_custom_type_column {
-    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
-    CREATE TABLE t1(a INTEGER, c cents, s INTEGER AS (a * 2) STORED) STRICT;
-    INSERT INTO t1(a, c) VALUES (1, 5);
-    SELECT a, c, s FROM t1;
-}
-expect {
-    1|5|2
-}
-
 # =============================================================================
 # 17. validate_generated_expr Branch Coverage (nested expressions)
 # =============================================================================
@@ -4938,7 +4739,7 @@ test gencol_error_nested_aggregate {
     CREATE TABLE t1(a INTEGER, b AS (a + sum(a)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function sum()
 }
 
 test gencol_error_nested_nondeterministic {
@@ -4983,7 +4784,7 @@ test gencol_error_nested_aggregate_star {
     CREATE TABLE t1(a INTEGER, b AS (a + count(*)));
 }
 expect error {
-    (aggregate functions prohibited|misuse of aggregate function)
+    misuse of aggregate function count()
 }
 
 test gencol_error_nested_doubly_qualified {
@@ -5983,216 +5784,6 @@ test update-virtual-column-index-via-single-column-unique-index-scan {
     CREATE TABLE t (a, b, c UNIQUE, f UNIQUE AS (b));
     UPDATE t SET b = 42 WHERE c = 'x';
 } expect {
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol-virtual-union-tag-select-resolves-self-table-type {
-    CREATE TYPE number AS UNION(i INT, f REAL);
-    CREATE TABLE tagged(
-        id INT,
-        val number,
-        tag TEXT GENERATED ALWAYS AS (union_tag(val)) VIRTUAL
-    ) STRICT;
-    INSERT INTO tagged(id, val) VALUES (1, union_value('i', 42));
-    INSERT INTO tagged(id, val) VALUES (2, union_value('f', 3.5));
-    SELECT id, tag FROM tagged ORDER BY id;
-} expect {
-    1|i
-    2|f
-}
-
-# A virtual column over a custom-type column must see the user's value, not the
-# value ENCODE stored, in RETURNING and in trigger NEW/OLD rows.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol-virtual-reads-user-value-of-custom-type-column {
-    CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, p cents, q cents, d ANY AS (p) VIRTUAL) STRICT;
-    CREATE TABLE log(what TEXT, v ANY) STRICT;
-    CREATE TRIGGER bi BEFORE INSERT ON t BEGIN INSERT INTO log VALUES ('bi', NEW.d); END;
-    CREATE TRIGGER bu BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES ('bu', NEW.d); END;
-    CREATE TRIGGER au AFTER UPDATE ON t BEGIN
-        INSERT INTO log VALUES ('au-new', NEW.d);
-        INSERT INTO log VALUES ('au-old', OLD.d);
-    END;
-    INSERT INTO t(id, p, q) VALUES (1, 10, 5) RETURNING d;
-    UPDATE t SET q = 6 RETURNING d;
-    UPDATE t SET p = 20 RETURNING d;
-    INSERT INTO t(id, p, q) VALUES (1, 30, 7)
-        ON CONFLICT(id) DO UPDATE SET q = excluded.q RETURNING d;
-    SELECT what, v FROM log ORDER BY rowid;
-} expect {
-    10
-    10
-    20
-    20
-    bi|10
-    bu|10
-    au-new|10
-    au-old|10
-    bu|20
-    au-new|20
-    au-old|10
-    bi|30
-    bu|20
-    au-new|20
-    au-old|20
-}
-
-# UPDATE that sets one numeric column: the indexed virtual column adds it to a
-# column the UPDATE did not set, which is still in its stored form.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol-virtual-index-key-mixes-set-and-unchanged-custom-type-columns {
-    CREATE TABLE m(id INTEGER PRIMARY KEY, a numeric(10,2), b numeric(10,2), s ANY AS (a + b) VIRTUAL) STRICT;
-    CREATE INDEX m_s ON m(s);
-    INSERT INTO m(id, a, b) VALUES (1, 1.25, 2.50);
-    UPDATE m SET a = 2.00;
-    SELECT s FROM m INDEXED BY m_s WHERE s = '4.50';
-    SELECT count(*) FROM m INDEXED BY m_s WHERE s = '3.75';
-    PRAGMA integrity_check;
-} expect {
-    4.50
-    0
-    ok
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol-virtual-index-key-on-custom-type-column-uses-type-operators {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), doubled ANY AS (val * 2) VIRTUAL) STRICT;
-    CREATE INDEX prices_doubled ON prices(doubled);
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    SELECT typeof(doubled), doubled FROM prices INDEXED BY prices_doubled WHERE doubled = (SELECT val * 2 FROM prices);
-    PRAGMA integrity_check;
-    UPDATE prices SET val = 2.50;
-    SELECT typeof(doubled), doubled FROM prices INDEXED BY prices_doubled WHERE doubled = (SELECT val * 2 FROM prices);
-    INSERT INTO prices(id, val) VALUES (1, 4.50) ON CONFLICT(id) DO UPDATE SET val = excluded.val;
-    SELECT typeof(doubled), doubled FROM prices INDEXED BY prices_doubled WHERE doubled = (SELECT val * 2 FROM prices);
-    PRAGMA integrity_check;
-    DELETE FROM prices WHERE id = 1;
-    SELECT count(*) FROM prices;
-    PRAGMA integrity_check;
-} expect {
-    text|3.00
-    ok
-    text|5.00
-    text|9.00
-    ok
-    0
-    ok
-}
-
-# UPDATE and UPSERT compute the virtual columns from the SET values before
-# ENCODE. COERCE stores the SET value 2.5 as 2.50, so all that reads the new row
-# after ENCODE must see the virtual column that a read of the row gives.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_update_returning_virtual_column_reads_coerced_set_value {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), doubled ANY AS (val * 2) VIRTUAL) STRICT;
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    UPDATE prices SET val = 2.5 RETURNING doubled;
-    SELECT doubled FROM prices;
-} expect {
-    5.00
-    5.00
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_update_check_on_virtual_column_reads_coerced_set_value {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), d ANY AS (typeof(val)) VIRTUAL CHECK (d = 'text')) STRICT;
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    UPDATE prices SET val = 2.5 RETURNING d;
-    SELECT d FROM prices;
-} expect {
-    text
-    text
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_upsert_index_key_reads_coerced_set_value {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), doubled ANY AS (val * 2) VIRTUAL) STRICT;
-    CREATE INDEX prices_doubled ON prices(doubled);
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    INSERT INTO prices(id, val) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET val = 2.5;
-    PRAGMA integrity_check;
-    UPDATE prices SET val = 3.5;
-    SELECT id, doubled FROM prices INDEXED BY prices_doubled WHERE doubled = (SELECT val * 2 FROM prices);
-    PRAGMA integrity_check;
-} expect {
-    ok
-    1|7.00
-    ok
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_upsert_after_update_trigger_virtual_column_reads_coerced_set_value {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), doubled ANY AS (val * 2) VIRTUAL) STRICT;
-    CREATE TABLE log(v ANY) STRICT;
-    CREATE TRIGGER au AFTER UPDATE ON prices BEGIN INSERT INTO log VALUES (NEW.doubled); END;
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    INSERT INTO prices(id, val) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET val = 7.5;
-    SELECT v FROM log;
-    SELECT doubled FROM prices;
-} expect {
-    15.00
-    15.00
-}
-
-# NOT NULL on a virtual column must see the value that a read of the row gives,
-# as in INSERT. This DECODE reads the stored 5 as NULL.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_update_not_null_virtual_column_reads_decoded_set_value {
-    CREATE TYPE null_five BASE integer DECODE CASE WHEN value = 5 THEN NULL ELSE value END;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, v null_five, c INT NOT NULL AS (v)) STRICT;
-    INSERT INTO t VALUES (1, 1);
-    UPDATE t SET v = 5;
-}
-expect error {
-    NOT NULL constraint failed: t.c
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_upsert_not_null_virtual_column_reads_decoded_set_value {
-    CREATE TYPE null_five BASE integer DECODE CASE WHEN value = 5 THEN NULL ELSE value END;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, v null_five, c INT NOT NULL AS (v)) STRICT;
-    INSERT INTO t VALUES (1, 1);
-    INSERT INTO t VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET v = 5;
-}
-expect error {
-    NOT NULL constraint failed: t.c
-}
-
-# COERCE stores the SET value 2.5 as the text 2.50. The virtual column is NULL
-# only for the value before ENCODE, so the NOT NULL check passes, as in INSERT.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_update_not_null_virtual_column_reads_coerced_set_value {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), d ANY AS (nullif(typeof(val), 'real')) VIRTUAL NOT NULL) STRICT;
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    UPDATE prices SET val = 2.5 RETURNING d;
-    SELECT val, d FROM prices;
-} expect {
-    text
-    2.50|text
-}
-
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_upsert_not_null_virtual_column_reads_coerced_set_value {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), d ANY AS (nullif(typeof(val), 'real')) VIRTUAL NOT NULL) STRICT;
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    INSERT INTO prices(id, val) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET val = 2.5 RETURNING d;
-    SELECT val, d FROM prices;
-} expect {
-    text
-    2.50|text
 }
 
 @cross-check-integrity
@@ -7335,37 +6926,6 @@ snapshot gencol_upsert_computes_virtual_columns_once {
     INSERT INTO t(id, b) VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET b = excluded.b + 1 RETURNING c, d;
 }
 
-# COERCE stores the SET value 2.5 as 2.50, so RETURNING must show the virtual
-# column that a read of the row gives.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_upsert_returning_virtual_column_reads_coerced_set_value {
-    CREATE TABLE prices(id INTEGER PRIMARY KEY, val numeric(10,2), doubled ANY AS (val * 2) VIRTUAL) STRICT;
-    INSERT INTO prices(id, val) VALUES (1, 1.50);
-    INSERT INTO prices(id, val) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET val = 2.5 RETURNING doubled;
-    SELECT doubled FROM prices;
-}
-expect {
-    5.00
-    5.00
-}
-
-# A type with only a DECODE reads the stored 5 as 10, so RETURNING must show the
-# virtual column that a read of the row gives.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_upsert_returning_virtual_column_reads_decoded_set_value {
-    CREATE TYPE dbl BASE integer DECODE value * 2;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, v dbl, c INT AS (CAST(v AS INTEGER) * 1)) STRICT;
-    INSERT INTO t(id, v) VALUES (1, 1);
-    INSERT INTO t(id, v) VALUES (1, 0) ON CONFLICT(id) DO UPDATE SET v = 5 RETURNING c;
-    SELECT c FROM t;
-}
-expect {
-    10
-    10
-}
-
 test fk-gencol-parent-delete-key-reads-two-virtual-columns {
     PRAGMA foreign_keys=ON;
     CREATE TABLE p(a INTEGER, b INTEGER, c AS (a + 1), e AS (b + 100), k AS (c + e) UNIQUE);
@@ -7499,27 +7059,6 @@ expect {
     2|9
     2|21
     ok
-}
-
-# A type with only a DECODE reads the stored 5 as 10, so the key of an index on
-# the virtual column must hold the value that a read of the row gives.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test gencol_update_index_key_reads_decoded_set_value {
-    CREATE TYPE dbl BASE integer DECODE value * 2;
-    CREATE TABLE t(id INTEGER PRIMARY KEY, v dbl, c INT AS (CAST(v AS INTEGER) * 1)) STRICT;
-    CREATE INDEX tc ON t(c);
-    INSERT INTO t(id, v) VALUES (1, 1);
-    UPDATE t SET v = 5;
-    SELECT id, c FROM t INDEXED BY tc WHERE c = 10;
-    PRAGMA integrity_check;
-    DELETE FROM t;
-    SELECT count(*) FROM t;
-}
-expect {
-    1|10
-    ok
-    0
 }
 
 setup gencol_virtual_columns_delete_trigger {

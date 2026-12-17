@@ -200,7 +200,7 @@ fn cmd_list_tables(conn: &Connection, w: &mut dyn Write) -> bool {
 fn cmd_describe_table(conn: &Connection, table_name: &str, w: &mut dyn Write) -> bool {
     let safe_name = table_name.replace('\'', "''");
     let sql = format!(
-        "SELECT a.attname, t.typname, a.attnotnull, COALESCE(d.adbin, ''), a.attnum \
+        "SELECT a.attname, t.typname, a.attnotnull, COALESCE(pg_get_expr(d.adbin, d.adrelid), ''), a.attnum \
          FROM pg_attribute a \
          JOIN pg_class c ON a.attrelid = c.oid \
          JOIN pg_type t ON a.atttypid = t.oid \
@@ -787,7 +787,7 @@ fn print_result_set(
         let mut table_row = Row::new();
         table_row.max_height(1);
         for (idx, value) in row.get_values().enumerate() {
-            let content = value_content(value, text_types[idx], &connection);
+            let content = value_content(value, &text_types[idx], &connection);
             let alignment = match value {
                 Value::Numeric(_) => CellAlignment::Right,
                 _ => CellAlignment::Left,
@@ -817,7 +817,7 @@ fn column_text_types(stmt: &Statement) -> Vec<turso_pg::TextType> {
 /// The text of a result value, as the server sends it.
 fn value_content(
     value: &Value,
-    text_type: turso_pg::TextType,
+    text_type: &turso_pg::TextType,
     connection: &Arc<turso_core::Connection>,
 ) -> String {
     match value {
@@ -850,7 +850,7 @@ fn print_result_set_expanded(stmt: &mut Statement, w: &mut dyn Write) -> Result<
             .map_err(|e| turso_core::io_error(e, "write"))?;
         for (idx, value) in row.get_values().enumerate() {
             let col = &column_names[idx];
-            let val_str = value_content(value, text_types[idx], &connection);
+            let val_str = value_content(value, &text_types[idx], &connection);
             writeln!(w, "{col:<max_col_width$} | {val_str}")
                 .map_err(|e| turso_core::io_error(e, "write"))?;
         }

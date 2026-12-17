@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
-use crate::ast::{Expr, UnaryOperator};
-use crate::dialect::{Dialect, OperandType, OperatorChoice};
+use crate::ast::{self, Expr, UnaryOperator};
+use crate::dialect::{CastContext, Dialect, OperandType, OperatorChoice, Untyped};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 use smallvec::SmallVec;
@@ -15,12 +15,12 @@ use crate::{
         catalog::CatalogContext,
         emitter::Resolver,
         expr::{
-            check_in_subquery_operator,
+            common_type_input, expr_dialect_type,
             expr_type::{
                 first_and_third_arguments, iif_values, query_column_type, same_type_def, type_of,
                 type_ordering, ExprType,
             },
-            row_value_component_expr, row_value_len,
+            row_value_component_expr, row_value_len, typing_context,
         },
         expr_context::{ExprContext, ExprProperties},
         plan::{Plan, SelectPlan, TableReferences},
@@ -217,7 +217,7 @@ impl TextCollation {
 
     /// The collation named in a COLLATE clause.
     pub fn new(collation: &str) -> crate::Result<Self> {
-        match crate::util::normalize_ident(collation).as_str() {
+        match crate::util::fold_ascii_case(collation).as_ref() {
             "binary" => return Ok(Self::Binary),
             "nocase" => return Ok(Self::NoCase),
             "rtrim" => return Ok(Self::Rtrim),
@@ -457,6 +457,17 @@ pub fn comparison_collation_across_queries(
     if let Some(ordering) = common_type_ordering([(lhs, lhs_context), (rhs, rhs_context)])? {
         return Ok(CollationSeq::Type(ordering));
     }
+    text_comparison_collation(lhs, lhs_context, rhs, rhs_context)
+}
+
+/// The text collation that `lhs` and `rhs` compare with, by rules 1 to 3 of
+/// [comparison_collation].
+fn text_comparison_collation(
+    lhs: &Expr,
+    lhs_context: &ExprContext<'_, '_>,
+    rhs: &Expr,
+    rhs_context: &ExprContext<'_, '_>,
+) -> Result<CollationSeq> {
     let catalog = lhs_context.catalog();
     let collation = if has_collate_operator(lhs) {
         expr_collation_if_any(lhs, lhs_context, catalog)?
@@ -502,19 +513,11 @@ pub fn in_subquery_collation(
             .dialect
             .compares_timestamp_with_timestamptz(),
     )?;
-    check_in_subquery_operator(
-        lhs,
-        &lhs_context.type_env(),
-        rhs,
-        &rhs_context.type_env(),
-        types[1].clone(),
-        resolver,
-    )?;
     let has_collate = has_collate_operator(lhs) || has_collate_operator(rhs);
     if let Some(ordering) = common_ordering(&types, resolver.schema(), has_collate)? {
         return Ok(CollationSeq::Type(ordering));
     }
-    comparison_collation_across_queries(lhs, &lhs_context, rhs, &rhs_context)
+    text_comparison_collation(lhs, &lhs_context, rhs, &rhs_context)
 }
 
 /// The collation that `x IN (y1, ..., yN)` compares with. When x or any item
@@ -587,7 +590,7 @@ pub fn first_collation<'a, 'c, 's: 'c>(
 /// The collation that column `column` of a compound SELECT compares with,
 /// where `arms` are its SELECTs, after checking that the column's values in
 /// every SELECT and every row of a VALUES list compare. The collation follows
-/// the rule of [first_collation] over the result columns: a SELECT
+/// the rule of [first_collation]: a SELECT or a row of a VALUES list
 /// whose column has an order decides, so `SELECT n FROM t UNION SELECT 10`
 /// compares in numeric order and keeps one of `10.00` and `10`. Otherwise the
 /// text collation of the leftmost SELECT whose column has one, as in SQLite's
@@ -597,12 +600,315 @@ pub fn compound_column_collation(
     column: usize,
     resolver: &Resolver,
 ) -> Result<CollationSeq> {
+    let values = compound_column_exprs(arms, column, resolver);
     check_comparable_types(
         resolver.catalog.dialect.as_ref(),
-        compound_column_exprs(arms, column, resolver)
+        values
+            .clone()
             .map(|(expr, context)| (type_of(expr, &context.type_env()), context.schema())),
     )?;
-    first_collation(compound_result_column_exprs(arms, column, resolver))
+    if let Some(ordering) = common_type_ordering(values)? {
+        return Ok(CollationSeq::Type(ordering));
+    }
+    first_text_collation(compound_result_column_exprs(arms, column, resolver))
+        .map(CollationSeq::Text)
+}
+
+/// The type that the dialect gives `inputs` together: the common type of the
+/// first and second input, of that type and the third, and so on, where
+/// `construct` names the construct that joins input `index` to the ones before
+/// it. An input with no type takes the type of the next one. None when the
+/// dialect gives no type.
+fn fold_common_type(
+    dialect: &dyn Dialect,
+    inputs: &[OperandType],
+    construct: impl Fn(usize) -> &'static str,
+) -> Result<Option<ast::Type>> {
+    let mut common: Option<ast::Type> = None;
+    let mut current = inputs[0].clone();
+    for (index, next) in inputs.iter().enumerate().skip(1) {
+        match dialect
+            .choose_common_type(construct(index), &|| vec![current.clone(), next.clone()])?
+        {
+            Some(ty) => {
+                current = OperandType::Registered(ty.clone());
+                common = Some(ty);
+            }
+            None if matches!(
+                current,
+                OperandType::Untyped | OperandType::Unnamed | OperandType::Null
+            ) =>
+            {
+                current = next.clone();
+            }
+            None => {}
+        }
+    }
+    Ok(common)
+}
+
+/// Casts each result column of the SELECTs of a compound query to the type that
+/// the dialect gives its values, as PostgreSQL does for the columns of a
+/// UNION, INTERSECT and EXCEPT: it asks for the common type of the first and
+/// second SELECT, of that type and the third, and so on, and every SELECT then gives
+/// the last type. A dialect that gives none leaves the columns as they are. A
+/// VALUES list is one of the SELECTs: its rows have one type already, and the
+/// cast converts each row.
+pub fn cast_compound_columns(
+    left: &mut [(SelectPlan, ast::CompoundOperator)],
+    right_most: &mut SelectPlan,
+    resolver: &Resolver,
+) -> Result<()> {
+    let dialect = resolver.catalog.dialect.as_ref();
+    for column in 0..right_most.result_columns.len() {
+        if cast_compound_column_to_dialect_type(left, right_most, column, resolver)? {
+            continue;
+        }
+        let inputs: Vec<OperandType> = left
+            .iter()
+            .map(|(select, _)| select)
+            .chain([&*right_most])
+            .map(|select| compound_input(select, column, resolver))
+            .collect();
+        let construct = |index: usize| match left[index - 1].1 {
+            ast::CompoundOperator::Union | ast::CompoundOperator::UnionAll => "UNION",
+            ast::CompoundOperator::Intersect => "INTERSECT",
+            ast::CompoundOperator::Except => "EXCEPT",
+        };
+        let Some(ty) = fold_common_type(dialect, &inputs, construct)? else {
+            continue;
+        };
+        for select in left
+            .iter_mut()
+            .map(|(select, _)| select)
+            .chain([&mut *right_most])
+        {
+            let result_column = &mut select.result_columns[column];
+            if result_column.alias.is_none() {
+                result_column.alias = result_column
+                    .name(&select.table_references)
+                    .map(str::to_string);
+            }
+            select.cast_result_column(column, &ty);
+        }
+    }
+    for select in left
+        .iter_mut()
+        .map(|(select, _)| select)
+        .chain([&mut *right_most])
+        .filter(|select| !select.values.is_empty())
+    {
+        crate::translate::select::set_values_types(select, resolver);
+    }
+    Ok(())
+}
+
+/// What column `column` of `select` gives the common type of a compound
+/// query: the type of its expression. The rows of a VALUES list have one type
+/// already (see [cast_values_columns]), which the first row that is not a
+/// NULL has.
+fn compound_input(select: &SelectPlan, column: usize, resolver: &Resolver) -> OperandType {
+    let context = ExprContext::new(Some(&select.table_references), resolver);
+    let mut inputs = select
+        .column_exprs(column)
+        .map(|value| common_type_input(value, &context.type_env()));
+    let first = inputs
+        .next()
+        .expect("a SELECT gives a value for each of its columns");
+    let has_type = |input: &OperandType| {
+        !matches!(
+            input,
+            OperandType::Untyped | OperandType::Unnamed | OperandType::Null
+        )
+    };
+    if has_type(&first) {
+        return first;
+    }
+    inputs.find(has_type).unwrap_or(first)
+}
+
+/// Casts the values of each column of a VALUES list to the type that the
+/// dialect gives them together, as PostgreSQL gives a column of VALUES the
+/// common type of its rows: it asks for the common type of the first and second
+/// row, of that type and the third, and so on. A dialect that gives none
+/// leaves the values as they are.
+#[allow(clippy::vec_box)]
+pub fn cast_values_columns(
+    values: &mut [Vec<Box<Expr>>],
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> Result<()> {
+    let dialect = resolver.catalog.dialect.as_ref();
+    let columns = values.first().map_or(0, Vec::len);
+    let context = ExprContext::new(Some(table_references), resolver);
+    for column in 0..columns {
+        if cast_values_column_to_dialect_type(values, column, table_references, resolver)? {
+            continue;
+        }
+        let inputs: Vec<OperandType> = values
+            .iter()
+            .filter_map(|row| row.get(column))
+            .map(|value| common_type_input(value, &context.type_env()))
+            .collect();
+        let Some(ty) = fold_common_type(dialect, &inputs, |_| "VALUES")? else {
+            continue;
+        };
+        for row in values.iter_mut() {
+            let Some(value) = row.get_mut(column) else {
+                continue;
+            };
+            let inner = std::mem::replace(&mut **value, Expr::Literal(ast::Literal::Null));
+            **value = Expr::Cast {
+                expr: Box::new(inner),
+                type_name: Some(ty.clone()),
+            };
+        }
+    }
+    Ok(())
+}
+
+/// Converts column `column` of every SELECT of a compound query to the common
+/// dialect type of the SELECTs, as PostgreSQL types a tree of set operations
+/// from the left: the common type of the first and second SELECT, then of that
+/// type and the third, and so on, where a change of the common type converts
+/// the SELECTs before it again. Returns false, and changes nothing, when a
+/// SELECT has no dialect type for the column or the dialect converts none,
+/// and the dialect lets the engine's rules type the column.
+// FIXME(pg-catalog): a column that the typer can't type for every SELECT
+// falls back to the engine's rules (fold_common_type), which give the same
+// errors as PostgreSQL for types that can't be matched. Return SQLSTATE 0A000
+// instead once the typer covers every node.
+fn cast_compound_column_to_dialect_type(
+    left: &mut [(SelectPlan, ast::CompoundOperator)],
+    right_most: &mut SelectPlan,
+    column: usize,
+    resolver: &Resolver,
+) -> Result<bool> {
+    let dialect = resolver.catalog.dialect.typing();
+    let arms: Vec<&SelectPlan> = left
+        .iter()
+        .map(|(select, _)| select)
+        .chain([&*right_most])
+        .collect();
+    let mut exprs = Vec::with_capacity(arms.len());
+    for select in &arms {
+        let values: Vec<Expr> = select.column_exprs(column).cloned().collect();
+        let mut types = values
+            .iter()
+            .map(|value| expr_dialect_type(value, Some(&select.table_references), resolver));
+        let first = types.next().flatten();
+        let Some(ty) = first.filter(|first| types.all(|ty| ty == Some(*first))) else {
+            dialect.untyped(Untyped::SetInput)?;
+            return Ok(false);
+        };
+        exprs.push((values, ty));
+    }
+    let mut common = exprs[0].1;
+    for index in 1..exprs.len() {
+        let Some(next) = dialect.common_type(&[common, exprs[index].1]) else {
+            dialect.untyped(Untyped::CommonType(common, exprs[index].1))?;
+            return Ok(false);
+        };
+        let changed = if next == common {
+            index..=index
+        } else {
+            0..=index
+        };
+        for (arm, (values, ty)) in arms
+            .iter()
+            .zip(exprs.iter_mut())
+            .take(index + 1)
+            .skip(*changed.start())
+        {
+            let engine = typing_context(Some(&arm.table_references), resolver);
+            for value in values.iter_mut() {
+                let Some(converted) =
+                    dialect.coerce(value, *ty, next, CastContext::Implicit, &engine)
+                else {
+                    dialect.untyped(Untyped::Conversion {
+                        from: *ty,
+                        to: next,
+                        context: CastContext::Implicit,
+                    })?;
+                    return Ok(false);
+                };
+                *value = converted;
+            }
+            *ty = next;
+        }
+        common = next;
+    }
+    for (select, (values, _)) in left
+        .iter_mut()
+        .map(|(select, _)| select)
+        .chain([&mut *right_most])
+        .zip(exprs)
+    {
+        let result_column = &mut select.result_columns[column];
+        if result_column.alias.is_none() {
+            result_column.alias = result_column
+                .name(&select.table_references)
+                .map(str::to_string);
+        }
+        select.set_column_exprs(column, values);
+    }
+    Ok(true)
+}
+
+/// Converts column `column` of every row of a VALUES list to the common dialect
+/// type of the rows, as PostgreSQL does (transformValuesClause). Returns false,
+/// and changes nothing, when a row has no dialect type for the column or the
+/// dialect converts none, and the dialect lets the engine's rules type the
+/// column.
+// FIXME(pg-catalog): a column that the typer can't type for every row
+// falls back to the engine's rules (fold_common_type), which give the same
+// errors as PostgreSQL for types that can't be matched. Return SQLSTATE 0A000
+// instead once the typer covers every node.
+#[allow(clippy::vec_box)]
+fn cast_values_column_to_dialect_type(
+    values: &mut [Vec<Box<Expr>>],
+    column: usize,
+    table_references: &TableReferences,
+    resolver: &Resolver,
+) -> Result<bool> {
+    let dialect = resolver.catalog.dialect.typing();
+    let mut types = Vec::with_capacity(values.len());
+    for row in values.iter() {
+        let Some(ty) = row
+            .get(column)
+            .and_then(|value| expr_dialect_type(value, Some(table_references), resolver))
+        else {
+            dialect.untyped(Untyped::SetInput)?;
+            return Ok(false);
+        };
+        types.push(ty);
+    }
+    let Some(common) = dialect.common_type(&types) else {
+        let other = types
+            .iter()
+            .find(|ty| **ty != types[0])
+            .unwrap_or(&types[0]);
+        dialect.untyped(Untyped::CommonType(types[0], *other))?;
+        return Ok(false);
+    };
+    let engine = typing_context(Some(table_references), resolver);
+    let mut converted = Vec::with_capacity(values.len());
+    for (row, ty) in values.iter().zip(&types) {
+        let Some(value) = dialect.coerce(&row[column], *ty, common, CastContext::Implicit, &engine)
+        else {
+            dialect.untyped(Untyped::Conversion {
+                from: *ty,
+                to: common,
+                context: CastContext::Implicit,
+            })?;
+            return Ok(false);
+        };
+        converted.push(value);
+    }
+    for (row, value) in values.iter_mut().zip(converted) {
+        *row[column] = value;
+    }
+    Ok(true)
 }
 
 /// The collation of a compound SELECT's ORDER BY term `column COLLATE name`,
@@ -869,10 +1175,12 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::Exists(_)
         | Expr::FieldAccess { .. }
         | Expr::FunctionCallStar { .. }
+        | Expr::TypedCall { .. }
         | Expr::Id(_)
         | Expr::IsNull(_)
         | Expr::Like { .. }
         | Expr::Literal(_)
+        | Expr::TypedConst { .. }
         | Expr::MergedColumn(_)
         | Expr::Name(_)
         | Expr::NotNull(_)
@@ -880,10 +1188,11 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
         | Expr::Qualified(..)
         | Expr::Raise(..)
         | Expr::Register { .. }
+        | Expr::AggregateOfEnclosingQuery { .. }
         | Expr::RowId { .. }
         | Expr::Subquery(_)
         | Expr::Unary(..)
-        | Expr::Variable(_) => Ok(()),
+        | Expr::Parameter(_) => Ok(()),
         Expr::Array { .. } | Expr::Subscript { .. } => {
             unreachable!("Array and Subscript are desugared into function calls by the parser")
         }
@@ -929,6 +1238,8 @@ fn check_type_accepts_collate(ty: &ExprType, schema: &Schema) -> Result<()> {
         // 1, 'a')`, applies to one of its values, and that value is checked as
         // the operand of its own COLLATE.
         ExprType::RowValue => true,
+        // A record is not text.
+        ExprType::Record { .. } => false,
     };
     if accepts {
         return Ok(());
@@ -976,7 +1287,7 @@ fn check_comparable(
     if allow_timestamp_with_timestamptz && timestamp_compared_with_timestamptz(&x, &y) {
         return Ok(());
     }
-    if same_type_def(&x, &y) {
+    if same_type_def(&x, &y) || x.is_storage_class_type() || y.is_storage_class_type() {
         return Ok(());
     }
     if dialect_casts_to_compare(dialect, &x, &y) {
@@ -999,7 +1310,7 @@ fn check_comparable(
 fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> bool {
     let operand = |ty: &TypeDef| {
         OperandType::Registered(crate::ast::Type {
-            name: ty.name.clone(),
+            name: ty.stored_name().to_string(),
             size: None,
             array_dimensions: 0,
         })
@@ -1011,8 +1322,8 @@ fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> 
 /// FIXME(pg-catalog): HACK. This hand-written pair stands in for pg_operator's
 /// comparison operators of timestamp with timestamptz and for pg_cast's
 /// implicit cast of timestamp to timestamptz. It is correct ONLY because both
-/// types store the same UTC text and the session time zone is always UTC, so
-/// the stored texts compare as PostgreSQL's values do. It becomes WRONG as
+/// types store the same number of microseconds and the session time zone is
+/// always UTC, so the stored numbers compare as PostgreSQL's values do. It becomes WRONG as
 /// soon as a session time zone other than UTC exists (a SET TIME ZONE, or a
 /// TimeZone setting): then a timestamp must be read in that zone before it is
 /// compared. It covers comparisons of the two scalar types only ([check_comparable] with
@@ -1020,7 +1331,7 @@ fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> 
 /// PostgreSQL's result is a timestamptz, which we would print without `+00`.
 /// Delete it when pg_operator and pg_cast are vendored.
 fn timestamp_compared_with_timestamptz(x: &TypeDef, y: &TypeDef) -> bool {
-    let is = |ty: &TypeDef, name: &str| ty.name.eq_ignore_ascii_case(name);
+    let is = |ty: &TypeDef, name: &str| ty.stored_name().eq_ignore_ascii_case(name);
     (is(x, "timestamp") && is(y, "timestamptz")) || (is(x, "timestamptz") && is(y, "timestamp"))
 }
 
@@ -1034,29 +1345,35 @@ pub const INDEX_EXPRESSION_NOT_IMMUTABLE: &str =
 pub const INDEX_PREDICATE_NOT_IMMUTABLE: &str =
     "functions in index predicate must be marked IMMUTABLE";
 
-/// Fails when `expr`, an expression stored in the schema (a generated column,
-/// an index expression or a partial index WHERE), compares a timestamp with a
-/// timestamptz, with `message` as the error. PostgreSQL refuses that there,
-/// because its comparison functions of the two types are STABLE and a schema
-/// expression must be IMMUTABLE. CHECK and DEFAULT expressions are not checked,
-/// since PostgreSQL allows them. Does nothing when the dialect does not allow the
-/// comparison, as it is refused everywhere then.
+/// Fails when `expr` compares a timestamp with a timestamptz. `expr` is a bound
+/// generated column, index expression or partial index WHERE of `table`, as
+/// `kind` says. PostgreSQL refuses the comparison there, because its comparison
+/// functions of the two types are STABLE and such an expression must be
+/// IMMUTABLE. CHECK and policy expressions are not checked, since PostgreSQL
+/// allows the comparison in them. Does nothing when the dialect does not allow
+/// the comparison, as it is refused everywhere then.
 ///
 /// FIXME(pg-catalog): HACK. This stands in for pg_proc.provolatile of the
 /// comparison functions of timestamp with timestamptz. Delete it together with
 /// [timestamp_compared_with_timestamptz].
 ///
-/// FIXME: Turso has no single place where a schema expression is type-checked
-/// at DDL time, so each DDL statement that stores one (CREATE TABLE, ALTER TABLE ADD
-/// COLUMN, CREATE INDEX) calls this on its own.
-/// It must not be called when the schema loads: databases that have such an
-/// expression must keep opening.
+/// The binder of schema expressions calls this for a generated column, so
+/// each statement that binds one does the check. CREATE INDEX calls it for
+/// its expressions after it binds the names of all of them, because PostgreSQL
+/// reports an unknown name in one of them first.
 pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
     expr: &Expr,
     table: &crate::schema::BTreeTable,
+    kind: crate::translate::expr::SelfReference,
     resolver: &Resolver,
-    message: &str,
 ) -> Result<()> {
+    use crate::translate::expr::SelfReference;
+    let message = match kind {
+        SelfReference::GeneratedColumn => GENERATION_EXPRESSION_NOT_IMMUTABLE,
+        SelfReference::IndexExpression => INDEX_EXPRESSION_NOT_IMMUTABLE,
+        SelfReference::PartialIndexWhere => INDEX_PREDICATE_NOT_IMMUTABLE,
+        SelfReference::Check | SelfReference::RowSecurityPolicy => return Ok(()),
+    };
     if !resolver
         .catalog
         .dialect
@@ -1069,11 +1386,9 @@ pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
     // timestamp with a timestamptz refused and once as the dialect allows it.
     // It is the mixed comparison that is refused when the first fails and
     // the second passes. Other errors are the translator's to report.
-    let mut expr = expr.clone();
-    crate::schema::resolve_gencol_expr_columns(&mut expr, table.columns())?;
     let refusing = ExprContext::over_schema_table(table, resolver, true);
     let allowing = ExprContext::over_schema_table(table, resolver, false);
-    crate::translate::expr::walk_expr(&expr, &mut |e: &Expr| {
+    crate::translate::expr::walk_expr(expr, &mut |e: &Expr| {
         if check_expr_collation(e, &refusing).is_err() && check_expr_collation(e, &allowing).is_ok()
         {
             return Err(LimboError::ParseError(message.to_string()));
@@ -1235,7 +1550,7 @@ fn operand_order(ty: &ExprType, schema: &Schema, has_collate: bool) -> Result<Op
 
 /// The collation of one expression, or None when it has none (SQLite's
 /// `sqlite3ExprCollSeq`). A column has its declared collation, BINARY when it
-/// declares none, and so do a register and a variable that stand for a column
+/// declares none, and so do a register and a parameter that stand for a column
 /// (rewritten column references, a trigger's NEW.x and OLD.x). A value an index
 /// method provides in place of an expression it computes has none. CAST and unary `+` pass on the collation of their operand. A
 /// row value has the collation of its first element. Any other expression has
@@ -1261,9 +1576,8 @@ fn expr_collation_if_any(
             register,
             custom_type: _custom_type,
         } => Ok(metadata.register_collation(*register)),
-        Expr::Variable(variable) => variable
-            .col_collation
-            .as_deref()
+        Expr::Parameter(parameter) => parameter
+            .collation()
             .map(|name| catalog.resolve_collation(name))
             .transpose(),
         Expr::MergedColumn(columns) => {
@@ -1299,6 +1613,27 @@ fn expr_collation_if_any(
 /// alias (INTEGER PRIMARY KEY) is the rowid and has none, as in SQLite.
 pub(crate) fn column_collation(column: &crate::schema::Column) -> Option<TextCollation> {
     (!column.is_rowid_alias()).then(|| column.text_collation().unwrap_or(TextCollation::Binary))
+}
+
+/// Whether [expr_collation_if_any] can give the expression a collation. A
+/// column reference counts, bound or not, because a column without a
+/// declared collation still has BINARY.
+pub(crate) fn can_have_collation(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column { .. }
+        | Expr::Id(_)
+        | Expr::Name(_)
+        | Expr::Qualified(..)
+        | Expr::DoublyQualified(..)
+        | Expr::Register { .. }
+        | Expr::MergedColumn(_) => true,
+        Expr::Parameter(parameter) => parameter.collation().is_some(),
+        Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
+            can_have_collation(expr)
+        }
+        Expr::Parenthesized(exprs) => exprs.first().is_some_and(|e| can_have_collation(e)),
+        _ => has_collate_operator(expr),
+    }
 }
 
 /// Whether the expression contains a COLLATE operator outside of a subquery
@@ -1353,7 +1688,10 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::NotNull(expr)
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
-        Expr::FunctionCall { args, .. } => args.iter().for_each(|arg| f(arg)),
+        Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
+            args.iter().for_each(|arg| f(arg))
+        }
+        Expr::AggregateOfEnclosingQuery { call, .. } => f(call),
         Expr::InList { lhs, rhs, .. } => {
             f(lhs);
             rhs.iter().for_each(|item| f(item));
@@ -1394,10 +1732,11 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::FunctionCallStar { .. }
         | Expr::Id(_)
         | Expr::Literal(_)
+        | Expr::TypedConst { .. }
         | Expr::Name(_)
         | Expr::Qualified(..)
         | Expr::Subquery(_)
-        | Expr::Variable(_)
+        | Expr::Parameter(_)
         | Expr::Default => {}
     }
 }
@@ -1765,6 +2104,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         };
         assert_eq!(
             comparison_collation(
@@ -1877,7 +2217,7 @@ mod tests {
     ) -> TableReferences {
         let mut table_references = TableReferences::new_empty();
         let columns = vec![Column::new(
-            Some("foo".to_string()),
+            "foo".to_string(),
             "text".to_string(),
             None,
             None,
@@ -1886,6 +2226,7 @@ mod tests {
             ColDef::default(),
         )];
         let table = Table::BTree(Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             0,
             "foo".to_string(),
             vec![],
@@ -1913,6 +2254,7 @@ mod tests {
             table,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
         });
 
@@ -1926,7 +2268,7 @@ mod tests {
         let mut table_references = TableReferences::new_empty();
         // Left table t1(id=1)
         let columns = vec![Column::new(
-            Some("a".to_string()),
+            "a".to_string(),
             "text".to_string(),
             None,
             None,
@@ -1950,7 +2292,9 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "t1".to_string(),
                 vec![],
@@ -1965,7 +2309,7 @@ mod tests {
         });
         // Right table t2(id=2)
         let columns = vec![Column::new(
-            Some("b".to_string()),
+            "b".to_string(),
             "text".to_string(),
             None,
             None,
@@ -1989,7 +2333,9 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "t2".to_string(),
                 vec![],
@@ -2011,7 +2357,7 @@ mod tests {
         use crate::ast::SortOrder;
         let mut table_references = TableReferences::new_empty();
         let columns = vec![Column::new(
-            Some("id".to_string()),
+            "id".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -2038,8 +2384,10 @@ mod tests {
             join_info: None,
             plan_estimate: None,
             row_filter: None,
+            permissions: None,
             indexed: None,
             table: Table::BTree(Arc::new(BTreeTable::new(
+                crate::schema::ident::SqliteIdentRules::get(),
                 0,
                 "bar".to_string(),
                 vec![("id".to_string(), SortOrder::Asc)],
@@ -2052,5 +2400,183 @@ mod tests {
             ))),
         });
         table_references
+    }
+
+    #[derive(Clone, Debug)]
+    struct ArbCollateValue(crate::types::Value);
+
+    impl quickcheck::Arbitrary for ArbCollateValue {
+        fn arbitrary(g: &mut quickcheck::Gen) -> Self {
+            use crate::types::Value;
+            let tag = u8::arbitrary(g) % 8;
+            let val = match tag {
+                0 => Value::Null,
+                1 => {
+                    const INT_EDGES: [i64; 10] = [
+                        0,
+                        1,
+                        -1,
+                        1i64 << 53,
+                        (1i64 << 53) + 1,
+                        i64::MIN,
+                        i64::MIN + 1,
+                        i64::MAX - 1024,
+                        i64::MAX - 1,
+                        i64::MAX,
+                    ];
+                    Value::from_i64(*g.choose(&INT_EDGES).unwrap())
+                }
+                2 => Value::from_i64(i64::arbitrary(g)),
+                3 => {
+                    const FLOAT_EDGES: [f64; 10] = [
+                        0.0,
+                        -0.0,
+                        1.0,
+                        -1.0,
+                        (1i64 << 53) as f64,
+                        i64::MIN as f64,
+                        i64::MAX as f64,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        f64::NAN,
+                    ];
+                    Value::from_f64(*g.choose(&FLOAT_EDGES).unwrap())
+                }
+                4..=6 => {
+                    let len = match u8::arbitrary(g) % 4 {
+                        0 => usize::arbitrary(g) % 24,
+                        1 => 56 + (usize::arbitrary(g) % 16),
+                        2 => 120 + (usize::arbitrary(g) % 24),
+                        _ => usize::arbitrary(g) % 200,
+                    };
+                    let mut s = String::with_capacity(len);
+                    for _ in 0..len {
+                        let b = u8::arbitrary(g);
+                        s.push(match b % 6 {
+                            0 => '\0',
+                            1 => ' ',
+                            2 => (b'a' + (b % 26)) as char,
+                            3 => (b'A' + (b % 26)) as char,
+                            4 => 'Ä',
+                            _ => 'ä',
+                        });
+                    }
+                    Value::build_text(s)
+                }
+                _ => {
+                    let len = usize::arbitrary(g) % 32;
+                    let mut bytes = std::vec::Vec::with_capacity(len);
+                    for _ in 0..len {
+                        bytes.push(u8::arbitrary(g));
+                    }
+                    Value::from_slice(&bytes).unwrap()
+                }
+            };
+            Self(val)
+        }
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_collation_hash_agrees_with_compare(a: ArbCollateValue, b: ArbCollateValue) -> bool {
+        // Given two arbitrary SQLite values spanning int/float edges, NaNs, blobs, NULs, spaces, and UTF-8
+        use rapidhash::fast::RapidHasher;
+        use std::collections::hash_map::DefaultHasher;
+        let hash_default = |c: &CollationSeq, v: ValueRef| {
+            let mut h = DefaultHasher::new();
+            c.hash_value(v, &mut h);
+            h.finish()
+        };
+        let hash_rapid = |c: &CollationSeq, v: ValueRef| {
+            let mut h = RapidHasher::new(0x1234_5678_9abc_def0);
+            c.hash_value(v, &mut h);
+            h.finish()
+        };
+
+        // When comparing and hashing under BINARY, NOCASE, and RTRIM
+        for collation in [
+            CollationSeq::BINARY,
+            CollationSeq::NOCASE,
+            CollationSeq::RTRIM,
+        ] {
+            if collation.compare(a.0.as_ref(), b.0.as_ref()).is_eq()
+                && (hash_default(&collation, a.0.as_ref())
+                    != hash_default(&collation, b.0.as_ref())
+                    || hash_rapid(&collation, a.0.as_ref()) != hash_rapid(&collation, b.0.as_ref()))
+            {
+                // Then equal values must always hash identically on both hashers
+                return false;
+            }
+        }
+        true
+    }
+
+    #[quickcheck_macros::quickcheck]
+    fn prop_nocase_hash_matches_case_flips_and_nul_tails(
+        prefix_seed: std::vec::Vec<u8>,
+        tail_seed: std::vec::Vec<u8>,
+        flip_bits: std::vec::Vec<bool>,
+    ) -> bool {
+        // Given arbitrary mixed-case strings spanning multiple 64-byte chunks and optional embedded NULs
+        use rapidhash::fast::RapidHasher;
+        let mut s_orig = String::new();
+        let mut s_flipped = String::new();
+        for (idx, &b) in prefix_seed.iter().take(260).enumerate() {
+            let ch = match b % 5 {
+                0 => (b'a' + (b % 26)) as char,
+                1 => (b'A' + (b % 26)) as char,
+                2 => ' ',
+                3 => '0',
+                _ => 'é',
+            };
+            s_orig.push(ch);
+            let flip = flip_bits.get(idx).copied().unwrap_or(false);
+            if flip && ch.is_ascii_alphabetic() {
+                s_flipped.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+            } else {
+                s_flipped.push(ch);
+            }
+        }
+        let tail_len = tail_seed.len().min(80);
+        let mut nul_a = s_orig.clone();
+        let mut nul_b = s_flipped.clone();
+        nul_a.push('\0');
+        nul_b.push('\0');
+        for &b in &tail_seed[..tail_len] {
+            nul_a.push((b'a' + (b % 26)) as char);
+            nul_b.push((b'A' + ((b.wrapping_add(7)) % 26)) as char);
+        }
+
+        let hash_nocase = |s: &str| {
+            let mut h = RapidHasher::new(0);
+            let v = ValueRef::Text(crate::types::TextRef::new(
+                s,
+                crate::types::TextSubtype::Text,
+            ));
+            CollationSeq::NOCASE.hash_value(v, &mut h);
+            h.finish()
+        };
+        let eq_nocase = |a: &str, b: &str| {
+            let va = ValueRef::Text(crate::types::TextRef::new(
+                a,
+                crate::types::TextSubtype::Text,
+            ));
+            let vb = ValueRef::Text(crate::types::TextRef::new(
+                b,
+                crate::types::TextSubtype::Text,
+            ));
+            CollationSeq::NOCASE.compare(va, vb).is_eq()
+        };
+
+        // When comparing and hashing case-flipped pairs and equal-length post-NUL-divergent pairs
+        let direct_ok =
+            eq_nocase(&s_orig, &s_flipped) && hash_nocase(&s_orig) == hash_nocase(&s_flipped);
+        let nul_ok = eq_nocase(&nul_a, &nul_b) && hash_nocase(&nul_a) == hash_nocase(&nul_b);
+
+        // Then NOCASE equality and hashing agree on every pair
+        direct_ok && nul_ok
     }
 }

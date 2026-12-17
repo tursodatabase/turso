@@ -33,12 +33,13 @@ use std::iter::{FusedIterator, Peekable};
 use std::ops::Deref;
 use std::task::{Poll, Waker};
 
-mod builtin;
+pub(crate) mod array_text;
 mod custom_type;
 mod enum_type;
 
-pub(crate) use builtin::builtin_types;
-pub use custom_type::{Conversion, ConversionFn, Subscript, TextInput, TextOutput, Type, UserType};
+pub use custom_type::{
+    Conversion, ConversionFn, Order, Subscript, TextInput, TextOutput, TextOutputFn, Type, UserType,
+};
 pub use enum_type::{
     alter_enum_values, enum_identity_of, resolve_enum_values, AlteredEnum, EnumValue, NewLabelId,
 };
@@ -1929,18 +1930,20 @@ mod immutable_record {
             values(self.get_payload())
         }
 
-        /// Decodes all values, like `get_values`, without a heap allocation for
-        /// a record with at most 8 values.
+        /// Decodes all values into `values`, like `get_values`, without a heap
+        /// allocation for a record with at most 8 values. The caller gives the
+        /// vector because it has 200 bytes: a returned vector was copied out of
+        /// this function and then out of the `Result`.
         #[inline]
-        pub fn get_values_inline(&self) -> Result<InlineValues<'_>> {
-            let mut values = InlineValues::new();
+        pub fn get_values_inline<'b>(&'b self, values: &mut InlineValues<'b>) -> Result<()> {
+            values.clear();
             for value in iter(self.get_payload())? {
                 let value = value?;
                 // A failed allocation for a longer record is an error, as in `values`.
                 values.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
                 values.push(value);
             }
-            Ok(values)
+            Ok(())
         }
 
         pub fn get_two_values(
@@ -2826,6 +2829,26 @@ impl IndexInfo {
         index: &Index,
         alloc: A,
     ) -> Result<Self, TryReserveError> {
+        let (key_info, has_rowid, num_cols, is_unique) = Self::parts_of_index(index);
+        Self::new_in(key_info, has_rowid, num_cols, is_unique, alloc)
+    }
+
+    /// Whether this IndexInfo is equal to the one that
+    /// [Self::new_from_index_in] builds for `index`. Unlike a comparison with
+    /// a new IndexInfo, it does not allocate.
+    #[turso_macros::spec(ensures: |out| *out
+        == Self::new_from_index(index).is_ok_and(|built| built == *self))]
+    pub(crate) fn describes(&self, index: &Index) -> bool {
+        let (key_info, has_rowid, num_cols, is_unique) = Self::parts_of_index(index);
+        self.has_rowid == has_rowid
+            && self.num_cols == num_cols
+            && self.is_unique == is_unique
+            && key_info.eq(self.key_info.iter().cloned())
+    }
+
+    /// The fields of the IndexInfo of `index`: the key info as an iterator,
+    /// then `has_rowid`, `num_cols` and `is_unique`.
+    fn parts_of_index(index: &Index) -> (impl Iterator<Item = KeyInfo> + '_, bool, usize, bool) {
         // A backing_btree stores the index method's complete opaque key. Unlike
         // an ordinary secondary index, it must not append the base-table rowid.
         // MVCC's commit-time conflict validation handles these
@@ -2845,13 +2868,8 @@ impl IndexInfo {
                 collation: CollationSeq::BINARY,
                 nulls_order: None,
             }));
-        Self::new_in(
-            key_info,
-            has_rowid,
-            index.columns.len() + (has_rowid as usize),
-            index.unique,
-            alloc,
-        )
+        let num_cols = index.columns.len() + (has_rowid as usize);
+        (key_info, has_rowid, num_cols, index.unique)
     }
 }
 
@@ -4534,7 +4552,8 @@ mod tests {
                 .unwrap();
             let record = create_record(values);
             let record_ref = ImmutableRecordRef::from_bin_record(record.get_payload());
-            let inline = record_ref.get_values_inline().unwrap();
+            let mut inline = InlineValues::new();
+            record_ref.get_values_inline(&mut inline).unwrap();
             assert_eq!(
                 inline.as_slice(),
                 record_ref.get_values().unwrap().as_slice()
@@ -4546,7 +4565,9 @@ mod tests {
         let corrupt = [3u8, 1, 33, 7, b'a', b'b'];
         let record_ref = ImmutableRecordRef::from_bin_record(&corrupt);
         assert!(record_ref.get_values().is_err());
-        assert!(record_ref.get_values_inline().is_err());
+        assert!(record_ref
+            .get_values_inline(&mut InlineValues::new())
+            .is_err());
     }
 
     pub fn compare_immutable_for_testing(
@@ -5716,6 +5737,58 @@ mod tests {
 
         for value in values {
             assert_eq!(value.try_clone().unwrap(), value);
+        }
+    }
+
+    /// An MVCC cursor shares the IndexInfo of the keys of an index only when
+    /// `describes` accepts it. Thus `describes` must accept an IndexInfo
+    /// exactly when it is equal to the IndexInfo of the index.
+    #[test]
+    fn index_info_describes_only_an_equal_index() {
+        use crate::ast::NullsOrder;
+        use crate::schema::ident::Ident;
+        use crate::schema::IndexColumn;
+
+        let one_column = Index {
+            name: Ident::internal("i".to_string()),
+            table_name: "t".to_string(),
+            root_page: 2,
+            columns: IndexColumn::new_many(["a"]),
+            unique: false,
+            ephemeral: false,
+            has_rowid: true,
+            where_clause: None,
+            prefilter: None,
+            index_method: None,
+            on_conflict: None,
+            constraint_name: None,
+            bound: None,
+        };
+        let variant = |change: fn(&mut Index)| {
+            let mut index = one_column.clone();
+            change(&mut index);
+            index
+        };
+        let indexes = [
+            one_column.clone(),
+            variant(|index| index.unique = true),
+            variant(|index| index.has_rowid = false),
+            variant(|index| index.columns[0].order = SortOrder::Desc),
+            variant(|index| index.columns[0].collation = CollationSeq::NOCASE),
+            variant(|index| index.columns[0].nulls_order = Some(NullsOrder::Last)),
+            variant(|index| index.columns = IndexColumn::new_many(["a", "b"])),
+            // Another column with the same order: the IndexInfo is equal.
+            variant(|index| index.columns = IndexColumn::new_many(["b"])),
+        ];
+        for described in &indexes {
+            let index_info = IndexInfo::new_from_index(described).unwrap();
+            assert_that!(index_info.describes(described)).is_true();
+            for index in &indexes {
+                let equal = index_info == IndexInfo::new_from_index(index).unwrap();
+                assert_that!(index_info.describes(index))
+                    .described_as(format!("{index_info:?} and {index:?}"))
+                    .is_equal_to(equal);
+            }
         }
     }
 }

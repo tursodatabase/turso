@@ -4,7 +4,7 @@ use super::integer::{integer_text_out_of_range, read_integer_text, IntegerSpelli
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{Conversion, StorageClass, TextInput, Type};
+use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{Numeric, Result, Value};
 use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
 
@@ -36,8 +36,8 @@ impl Type for Oid {
         Some(Conversion::Function(oid_coerce))
     }
 
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Integer)
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

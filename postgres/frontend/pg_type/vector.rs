@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
 use turso_core::type_ordering::TypeOrdering;
-use turso_core::types::{Conversion, StorageClass, TextInput, Type};
+use turso_core::types::{Conversion, Order, TextInput, Type};
 use turso_core::{ArrayValue, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -105,7 +105,8 @@ impl Vector {
         let Ok(array) = ArrayValue::decode(blob) else {
             return false;
         };
-        (array.lower_bound == LOWER_BOUND || array.elements.is_empty())
+        array.dimensions == 1
+            && (array.lower_bound == LOWER_BOUND || array.elements.is_empty())
             && array.elements.iter().all(|element| match element {
                 Value::Numeric(Numeric::Integer(number)) => {
                     self.element(i128::from(*number)) == Some(*number)
@@ -117,6 +118,7 @@ impl Vector {
 
 fn encode(elements: Vec<Value>) -> Result<Value> {
     ArrayValue {
+        dimensions: 1,
         lower_bound: LOWER_BOUND,
         elements,
     }
@@ -192,15 +194,11 @@ impl Type for Vector {
         Some(Vector::element_name(*self))
     }
 
-    fn ordering(&self) -> Option<TypeOrdering> {
-        Some(match self {
+    fn order(&self) -> Order {
+        Order::Own(match self {
             Vector::Int2 => TypeOrdering::stored_array(),
             Vector::Oid => TypeOrdering::stored_vector(),
         })
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Blob)
     }
 }
 

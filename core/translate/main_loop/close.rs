@@ -367,7 +367,7 @@ fn emit_unmatched_right_rows(
     for index in unmatched_indexes {
         if unmatched_index_cursors
             .iter()
-            .any(|(other_index, _)| other_index.name.eq_ignore_ascii_case(index.name.as_str()))
+            .any(|(other_index, _)| other_index.name.is(index.name.as_str()))
         {
             continue;
         }
@@ -381,7 +381,7 @@ fn emit_unmatched_right_rows(
     let index_cursor_id = unmatched_rows_operation.index().map(|index| {
         unmatched_index_cursors
             .iter()
-            .find(|(candidate, _)| candidate.name.eq_ignore_ascii_case(index.name.as_str()))
+            .find(|(candidate, _)| candidate.name.is(index.name.as_str()))
             .map(|(_, cursor_id)| *cursor_id)
             .expect("the unmatched-right index must have a cursor")
     });
@@ -706,6 +706,11 @@ pub(super) fn emit_table_read_advance(
                             is_index: false,
                         });
                     }
+                    // A seek key with an IN column seeks again for the next
+                    // IN value.
+                    if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
+                        emit_in_seek_end(program, None, loop_start, meta);
+                    }
                 }
                 Search::InSeek { index, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
@@ -812,6 +817,7 @@ fn assign_new_subquery_output(
                 SubqueryType::RowValue {
                     result_reg_start,
                     num_regs: *num_regs,
+                    column: 0,
                     row_count_reg,
                 },
                 QueryDestination::RowValueSubqueryResult {
@@ -882,6 +888,10 @@ fn replace_subquery_output(
             } = expr
             {
                 if *expr_subquery_id == subquery_id {
+                    turso_assert!(
+                        !matches!(query_type, SubqueryType::RowValue { column: 1.., .. }),
+                        "a SELECT holds no row value split into its columns"
+                    );
                     *query_type = new_query_type.clone();
                     found = true;
                 }
@@ -894,10 +904,14 @@ fn replace_subquery_output(
     fn replace_in_seek(
         seek: &mut SeekDef,
         subquery_id: TableInternalId,
+        old_query_type: &SubqueryType,
         new_query_type: &SubqueryType,
     ) -> Result<bool> {
         let mut found = false;
         for key in &mut seek.prefix {
+            if let Some(source) = &mut key.in_values {
+                found |= replace_in_source(source, subquery_id, old_query_type, new_query_type)?;
+            }
             for expr in [
                 key.eq.as_mut().map(|value| &mut value.1),
                 key.lower_bound.as_mut().map(|value| &mut value.1),
@@ -968,7 +982,8 @@ fn replace_subquery_output(
             operation_uses_subquery |= replace_in_expr(cmp_expr, subquery_id, new_query_type)?;
         }
         Operation::Search(Search::Seek { seek_def, .. }) => {
-            operation_uses_subquery |= replace_in_seek(seek_def, subquery_id, new_query_type)?;
+            operation_uses_subquery |=
+                replace_in_seek(seek_def, subquery_id, old_query_type, new_query_type)?;
         }
         Operation::Search(Search::InSeek { source, .. }) => {
             operation_uses_subquery |=
@@ -978,7 +993,7 @@ fn replace_subquery_output(
             for branch in &mut scan.branches {
                 operation_uses_subquery |= match &mut branch.access {
                     MultiIndexBranchAccess::Seek { seek_def } => {
-                        replace_in_seek(seek_def, subquery_id, new_query_type)?
+                        replace_in_seek(seek_def, subquery_id, old_query_type, new_query_type)?
                     }
                     MultiIndexBranchAccess::InSeek { source } => {
                         replace_in_source(source, subquery_id, old_query_type, new_query_type)?
@@ -1085,7 +1100,7 @@ pub(super) fn emit_autoindex(
     });
     program.preassign_label_to_next_insn(label_ephemeral_build_loop_start);
     let label_ephemeral_build_loop_next = program.allocate_label();
-    if let Some(filter) = &index.where_clause {
+    if let Some(filter) = &index.prefilter {
         let filter_passed = program.allocate_label();
         // The table's planned operation reads from the new index. While that
         // index is being built, expressions must read the source cursor.

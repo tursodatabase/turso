@@ -1,0 +1,59 @@
+@database :memory:
+
+# The correlated subquery runs again for each row that the UPDATE changes, and its
+# OpenRead instructions use the open cursors again. When the join key is NULL, the
+# LEFT JOIN gives a NULL row for t3. The UPDATE writes t between two runs of the
+# subquery, and this write saves the position of each cursor on t. The cursor of t3
+# must forget its row of the last run, and give NULL for this NULL row.
+
+setup rowid-key {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    INSERT INTO t VALUES(1,2,'x1'),(2,NULL,'x2');
+}
+
+@setup rowid-key
+@cross-check-integrity
+test update-correlated-subquery-left-join-null-rowid-key {
+    UPDATE t SET c = (SELECT t3.c FROM t t2 LEFT JOIN t t3 ON t3.a = t2.b WHERE t2.a = t.a);
+    SELECT * FROM t;
+}
+expect {
+    1|2|x2
+    2||
+}
+
+setup index-key {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c, d);
+    CREATE INDEX tb ON t(b);
+    INSERT INTO t VALUES(1,10,20,'x1'),(2,20,NULL,'x2'),(3,30,10,'x3');
+}
+
+@setup index-key
+@cross-check-integrity
+test update-correlated-subquery-left-join-null-index-key {
+    UPDATE t SET d = (SELECT t3.d FROM t t2 LEFT JOIN t t3 ON t3.b = t2.c WHERE t2.a = t.a);
+    SELECT * FROM t;
+}
+expect {
+    1|10|20|x2
+    2|20||
+    3|30|10|x2
+}
+
+setup covering-index-key {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    CREATE INDEX tbc ON t(b, c);
+    INSERT INTO t VALUES(1,10,20),(2,20,NULL),(3,30,10);
+}
+
+@setup covering-index-key
+@cross-check-integrity
+test update-correlated-subquery-left-join-null-covering-index-key {
+    UPDATE t SET c = (SELECT t3.b FROM t t2 LEFT JOIN t t3 ON t3.b = t2.c WHERE t2.a = t.a);
+    SELECT * FROM t;
+}
+expect {
+    1|10|20
+    2|20|
+    3|30|10
+}

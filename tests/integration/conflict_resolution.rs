@@ -5575,3 +5575,61 @@ fn test_or_rollback_restores_temp_schema() {
         assert_eq!(rows.len(), 2, "[{label}] main table after OR ROLLBACK");
     }
 }
+
+/// A table keeps its indexes in the order of SQLite after the database is
+/// opened again, so a conflict error names the same index as SQLite. SQLite
+/// makes the automatic indexes of a table when it reads the table row, before
+/// the CREATE INDEX rows.
+#[turso_macros::test(mvcc)]
+fn conflict_names_the_index_of_sqlite_after_reopen(tmp_db: TempDatabase) {
+    let cases: &[&[&str]] = &[
+        &[
+            "CREATE TABLE t(a UNIQUE, b UNIQUE, c)",
+            "CREATE UNIQUE INDEX ic ON t(c)",
+            "CREATE UNIQUE INDEX iab ON t(a, b)",
+        ],
+        // REPLACE indexes stay after the other indexes.
+        &[
+            "CREATE TABLE t(a UNIQUE ON CONFLICT REPLACE, b UNIQUE, c)",
+            "CREATE UNIQUE INDEX ic ON t(c)",
+        ],
+        &[
+            "CREATE TABLE t(a PRIMARY KEY, b UNIQUE ON CONFLICT REPLACE, c UNIQUE)",
+            "CREATE UNIQUE INDEX ic ON t(c)",
+            "CREATE UNIQUE INDEX iab ON t(a, b)",
+        ],
+    ];
+    let insert = "INSERT INTO t VALUES(1, 1, 1)";
+    for setup in cases {
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in *setup {
+            sqlite.execute_batch(sql).unwrap();
+        }
+        sqlite.execute_batch(insert).unwrap();
+        let expected = sqlite_try_exec(&sqlite, insert);
+
+        let path = {
+            let db = TempDatabase::builder()
+                .with_mvcc(tmp_db.enable_mvcc)
+                .build();
+            let conn = db.connect_limbo();
+            for sql in *setup {
+                conn.execute(sql).unwrap();
+            }
+            conn.execute(insert).unwrap();
+            assert_eq!(limbo_try_exec(&conn, insert), expected, "{setup:?}");
+            conn.close().unwrap();
+            db.path.clone()
+        };
+        let reopened = TempDatabase::builder()
+            .with_db_path(&path)
+            .with_mvcc(tmp_db.enable_mvcc)
+            .build();
+        let conn = reopened.connect_limbo();
+        assert_eq!(
+            limbo_try_exec(&conn, insert),
+            expected,
+            "after reopen: {setup:?}"
+        );
+    }
+}

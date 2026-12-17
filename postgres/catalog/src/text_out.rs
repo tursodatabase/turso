@@ -25,7 +25,7 @@ pub(crate) fn push_vector<T: Display>(elements: &[T], out: &mut String) {
 /// when it has a double quote, a backslash, a brace, a comma or white
 /// space in it. In quotes, a backslash comes before each double quote and
 /// backslash.
-pub(crate) fn push_array<T: Display>(elements: &[T], out: &mut String) {
+pub fn push_array<T: Display>(elements: &[T], out: &mut String) {
     out.push('{');
     let mut text = String::new();
     for (position, element) in elements.iter().enumerate() {
@@ -84,63 +84,7 @@ pub(crate) struct Float4(pub(crate) f32);
 
 impl Display for Float4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value = self.0;
-        if value.is_nan() {
-            return f.write_str("NaN");
-        }
-        if value.is_infinite() {
-            return f.write_str(if value > 0.0 { "Infinity" } else { "-Infinity" });
-        }
-        if value == 0.0 {
-            return f.write_str(if value.is_sign_negative() { "-0" } else { "0" });
-        }
-        // Rust's exponent notation has the shortest digits, as `float4out`
-        // has: "-1.5e-5".
-        let scientific = format!("{value:e}");
-        let (mantissa, exponent) = scientific
-            .split_once('e')
-            .expect("exponent notation has an e");
-        let exponent: i32 = exponent.parse().expect("the exponent is an integer");
-        let (sign, mantissa) = match mantissa.strip_prefix('-') {
-            Some(mantissa) => ("-", mantissa),
-            None => ("", mantissa),
-        };
-        let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-        f.write_str(sign)?;
-        if (-4..6).contains(&exponent) {
-            write_fixed(f, &digits, exponent)
-        } else {
-            let (first, rest) = digits.split_at(1);
-            f.write_str(first)?;
-            if !rest.is_empty() {
-                write!(f, ".{rest}")?;
-            }
-            let exponent_sign = if exponent < 0 { '-' } else { '+' };
-            write!(f, "e{exponent_sign}{:02}", exponent.abs())
-        }
-    }
-}
-
-/// Writes `digits`, whose first digit has the decimal exponent `exponent`,
-/// in fixed notation without trailing zeros after the decimal point.
-fn write_fixed(f: &mut fmt::Formatter<'_>, digits: &str, exponent: i32) -> fmt::Result {
-    if exponent < 0 {
-        f.write_str("0.")?;
-        for _ in 0..(-exponent - 1) {
-            f.write_str("0")?;
-        }
-        return f.write_str(digits);
-    }
-    let integer_length = usize::try_from(exponent).expect("the exponent is positive") + 1;
-    if digits.len() <= integer_length {
-        f.write_str(digits)?;
-        for _ in digits.len()..integer_length {
-            f.write_str("0")?;
-        }
-        Ok(())
-    } else {
-        let (integer, fraction) = digits.split_at(integer_length);
-        write!(f, "{integer}.{fraction}")
+        f.write_str(&crate::float_out::float4_text(self.0))
     }
 }
 
@@ -214,6 +158,7 @@ mod tests {
         assert_eq!(text(-0.000015), "-1.5e-05");
         assert_eq!(text(1e10), "1e+10");
         assert_eq!(text(3.4028235e38), "3.4028235e+38");
+        assert_eq!(text(312985.12), "312985.12");
         assert_eq!(text(0.0), "0");
         assert_eq!(text(-0.0), "-0");
         assert_eq!(text(f32::INFINITY), "Infinity");

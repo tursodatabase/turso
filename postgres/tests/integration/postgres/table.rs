@@ -345,79 +345,10 @@ fn drop_sequence_of_a_serial_column_is_refused() {
 }
 
 #[test]
-fn refused_drop_names_the_view_that_reads_the_relation() {
+fn refused_drop_names_the_schema_the_search_path_lacks() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE base (a int)").unwrap();
-    conn.execute("INSERT INTO base VALUES (7)").unwrap();
-    conn.execute("CREATE VIEW reader AS SELECT a FROM base")
-        .unwrap();
-    conn.execute("CREATE SCHEMA other").unwrap();
-    conn.execute("CREATE VIEW other.reader_of_reader AS SELECT a FROM public.reader")
-        .unwrap();
-
-    let error = conn.execute("DROP TABLE base").unwrap_err();
-    assert_eq!(
-        error.message,
-        "cannot drop table base because other objects depend on it"
-    );
-    assert_eq!(
-        error.detail.as_deref(),
-        Some(
-            "view reader depends on table base\n\
-             view other.reader_of_reader depends on view reader"
-        )
-    );
-    let error = conn.execute("DROP VIEW reader").unwrap_err();
-    assert_eq!(
-        error.message,
-        "cannot drop view reader because other objects depend on it"
-    );
-    assert_eq!(
-        error.detail.as_deref(),
-        Some("view other.reader_of_reader depends on view reader")
-    );
-
-    let rows = conn
-        .query("SELECT a FROM other.reader_of_reader")
-        .unwrap()
-        .unwrap()
-        .run_collect_rows()
-        .unwrap();
-    assert_eq!(rows[0][0].to_string(), "7");
-}
-
-#[test]
-fn refused_drop_quotes_names_and_names_the_schema_the_search_path_lacks() {
-    let db = TempDatabase::builder().build();
-    let conn = db.connect_postgres();
-    conn.execute(r#"CREATE TABLE "T" (a int)"#).unwrap();
-    conn.execute(r#"CREATE VIEW "my view" AS SELECT a FROM "T""#)
-        .unwrap();
-    let error = conn.execute(r#"DROP TABLE "T""#).unwrap_err();
-    assert_eq!(
-        error.message,
-        r#"cannot drop table "T" because other objects depend on it"#
-    );
-    assert_eq!(
-        error.detail.as_deref(),
-        Some(r#"view "my view" depends on table "T""#)
-    );
-
     conn.execute("CREATE SCHEMA o").unwrap();
-    conn.execute("CREATE TABLE o.f (a int, b int)").unwrap();
-    conn.execute("CREATE VIEW o.fv AS SELECT b FROM o.f")
-        .unwrap();
-    let error = conn.execute("ALTER TABLE o.f DROP COLUMN b").unwrap_err();
-    assert_eq!(
-        error.message,
-        "cannot drop column b of table o.f because other objects depend on it"
-    );
-    assert_eq!(
-        error.detail.as_deref(),
-        Some("view o.fv depends on column b of table o.f")
-    );
-
     conn.execute("CREATE SEQUENCE o.s").unwrap();
     conn.execute("CREATE TABLE u (n bigint DEFAULT nextval('o.s'))")
         .unwrap();
@@ -434,34 +365,17 @@ fn failed_drop_of_several_relations_drops_none() {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE kept (a int)").unwrap();
     conn.execute("INSERT INTO kept VALUES (6)").unwrap();
-    conn.execute("CREATE VIEW kept_view AS SELECT a FROM kept")
-        .unwrap();
     conn.execute("CREATE TABLE owner (id serial)").unwrap();
     conn.execute("CREATE TABLE borrower (n bigint DEFAULT nextval('owner_id_seq'))")
         .unwrap();
 
     let error = conn.execute("DROP TABLE kept, missing").unwrap_err();
     assert_eq!(error.sqlstate, "42P01", "{error}");
-    let error = conn.execute("DROP VIEW kept_view, missing").unwrap_err();
-    assert_eq!(error.message, "no such view: missing");
-    let error = conn.execute("DROP TABLE borrower, kept").unwrap_err();
-    assert_eq!(
-        error.message,
-        "cannot drop desired object(s) because other objects depend on them"
-    );
-    assert_eq!(
-        error.detail.as_deref(),
-        Some("view kept_view depends on table kept")
-    );
-    assert_eq!(
-        error.hint.as_deref(),
-        Some("Use DROP ... CASCADE to drop the dependent objects too.")
-    );
     let error = conn.execute("DROP TABLE kept, owner CASCADE").unwrap_err();
     assert_eq!(error.sqlstate, "0A000", "{error}");
 
     let rows = conn
-        .query("SELECT a FROM kept_view")
+        .query("SELECT a FROM kept")
         .unwrap()
         .unwrap()
         .run_collect_rows()
@@ -736,7 +650,7 @@ fn identity_kind_is_kept_after_reopen() {
     let conn = db.connect_postgres();
     let mut rows = conn
         .query(
-            "SELECT a.attname, a.attidentity FROM pg_attribute a \
+            "SELECT a.attname, a.attidentity::text FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
              WHERE c.relname = 'kinds' AND a.attnum > 0 ORDER BY a.attnum",
         )
@@ -752,6 +666,27 @@ fn identity_kind_is_kept_after_reopen() {
         .map(|(n, k)| (n.as_str(), k.as_str()))
         .collect();
     assert_eq!(kinds, [("a", "a"), ("b", "d"), ("c", ""), ("d", "")]);
+}
+
+/// Older versions stored a UNIQUE constraint that names a column twice. As in
+/// those versions, the core connection translates without the check that
+/// refuses such a constraint. The table stays usable after the schema loads
+/// again.
+#[turso_macros::test]
+fn stored_unique_with_a_column_named_twice_still_loads(db: TempDatabase) {
+    let raw = db.connect_limbo();
+    raw.execute("CREATE TABLE public.twice (b int, c int, UNIQUE (b, c, B))")
+        .unwrap();
+    drop(raw);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap();
+    let error = conn.execute("INSERT INTO twice VALUES (1, 1)").unwrap_err();
+    assert_eq!(error.sqlstate, "23505", "{error}");
+    let error = conn
+        .execute("CREATE TABLE again (b int, UNIQUE (b, b))")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "42701", "{error}");
 }
 
 /// VACUUM rebuilds the database from the stored text of its tables, which

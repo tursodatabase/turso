@@ -1,28 +1,31 @@
-use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, TriggerEvent, With};
+use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
+use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
-use crate::schema::Table;
+use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
-use crate::translate::emitter::Resolver;
+use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
+use crate::translate::emitter::{emit_program, Resolver};
 use crate::translate::expand::CteScope;
-use crate::translate::expr::{process_returning_clause, walk_expr, BindScope, WalkControl};
+use crate::translate::expr::{process_returning_clause, BindScope, QueryBindContext};
+use crate::translate::fkeys::{emit_fk_restrict_halt, open_read_table};
 use crate::translate::optimizer::optimize_plan;
 use crate::translate::plan::{
-    DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, Operation, Plan,
-    QueryDestination, ResultSetColumn, Scan, Search, SelectPlan,
+    DeletePlan, DmlSafety, DmlSafetyReason, IterationDirection, JoinOrderMember, NameSource,
+    Operation, Plan, QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
 };
 use crate::translate::planner::parse_where;
+use crate::translate::stmt_journal::table_has_fks;
 use crate::translate::subquery::{
     plan_subqueries_from_returning, plan_subqueries_from_select_plan,
-    plan_subqueries_from_where_clause,
 };
-use crate::translate::trigger_exec::has_triggers_including_temp;
 use crate::translate::{roles, row_security};
 use crate::util::normalize_ident;
-use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
+use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
+use crate::vdbe::insn::Insn;
 use crate::Result;
 
-use super::plan::{ColumnUsedMask, JoinedTable, TableReferences, WhereTerm};
+use super::plan::{ColumnUsedMask, JoinedTable, TableReferences};
 
 // validate the delete statment, returning the underlying table if validation passes
 fn validate_delete(
@@ -88,7 +91,7 @@ fn validate_delete(
 
 /// Plans and optimizes a DELETE, up to its emission with
 /// [crate::translate::emitter::emit_program].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn plan_delete(
     tbl_name: &QualifiedName,
@@ -100,6 +103,7 @@ pub fn plan_delete(
     truncate: bool,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<Plan> {
     let (privilege, command) = if truncate {
         (ast::Privilege::Truncate, Command::Truncate)
@@ -108,7 +112,8 @@ pub fn plan_delete(
     };
     let namespace = resolver.resolve_queried_table(tbl_name)?;
     let database_id = namespace.database_id;
-    let normalized_table_name = normalize_ident(tbl_name.name.as_str());
+    let normalized_table_name =
+        normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let table = validate_delete(
         resolver,
         &normalized_table_name,
@@ -118,15 +123,14 @@ pub fn plan_delete(
         connection,
     )?;
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     let cte_scope = with
         .map(|with| CteScope::new(with, None, &[], program))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
-        ..BindScope::default()
+        ..*root
     };
     let mut delete_plan = prepare_delete_plan(
         program,
@@ -139,35 +143,45 @@ pub fn plan_delete(
         &scope,
         connection,
         namespace,
+        command,
     )?;
 
-    // Plan subqueries in the WHERE clause
+    // A DELETE with a subquery in WHERE reads its rowids with a SELECT first.
     if let Plan::Delete(ref mut delete_plan_inner) = delete_plan {
         if let Some(ref mut rowset_plan) = delete_plan_inner.rowset_plan {
-            plan_subqueries_from_select_plan(program, rowset_plan, resolver, connection, &scope)?;
-        } else {
-            // Normal path: subqueries are in the DELETE plan's WHERE
-            plan_subqueries_from_where_clause(
-                program,
-                &mut delete_plan_inner.non_from_clause_subqueries,
-                &mut delete_plan_inner.table_references,
-                &mut delete_plan_inner.where_clause,
-                &scope,
-                resolver,
-                connection,
-            )?;
+            plan_subqueries_from_select_plan(program, rowset_plan, resolver)?;
         }
         let reads_target_columns = delete_reads_target_columns(delete_plan_inner)?;
         let target = &delete_plan_inner.table_references.joined_tables()[0];
-        let lowercase_name = target.table.legacy_name();
-        roles::check_write_privileges(
+        let lowercase_name = target.table.legacy_name_ref();
+        roles::require_write_privileges(
             resolver,
-            connection,
             target.namespace,
             &lowercase_name,
+            target.table.columns(),
             privilege,
-            reads_target_columns,
-        )?;
+            &[],
+            &reads_target_columns,
+        );
+
+        if truncate {
+            let dependents = crate::translate::view::dependents_outside_removal(
+                resolver,
+                connection,
+                target.namespace,
+                &lowercase_name,
+            );
+            resolver.with_schema(target.namespace.database_id, |schema| {
+                connection.dialect().checks().check_truncate(
+                    schema,
+                    target.namespace.id,
+                    &lowercase_name,
+                    &dependents,
+                )
+            })?;
+        }
+
+        let reads_target_columns = reads_target_columns.any();
         roles::hide_constraint_values_from_role_without_select(
             program,
             resolver,
@@ -184,73 +198,202 @@ pub fn plan_delete(
         )?;
     }
 
-    optimize_plan(program, &mut delete_plan, resolver, connection)?;
-    if let Plan::Delete(delete_plan_inner) = &mut delete_plan {
-        // Re-check after optimization: chosen access paths can make "delete while scanning"
-        // unsafe, so we may need to collect rowids first.
-        record_delete_optimizer_safety(delete_plan_inner, resolver, connection)?;
-        if delete_plan_inner.safety.requires_stable_write_set() {
-            ensure_delete_uses_rowset(program, delete_plan_inner);
-        }
-
-        // Rewrite the Delete plan after optimization whenever a RowSet is used (trigger/subquery
-        // safety or optimizer-induced safety), so the joined table is treated as a plain table
-        // scan again.
-        //
-        // RowSets re-seek the base table cursor for every delete, so expressions that reference
-        // columns during index maintenance must bind to the table cursor again (not the index we
-        // originally used to find the rowids).
-        //
-        // e.g. DELETE using idx_x gathers rowids, but BEFORE DELETE trigger causes re-seek on
-        // table, so expression indexes must read from that table cursor.
-        if delete_plan_inner.rowset_plan.is_some() {
-            if let Some(joined_table) = delete_plan_inner
-                .table_references
-                .joined_tables_mut()
-                .first_mut()
-            {
-                if matches!(joined_table.table, Table::BTree(_)) {
-                    joined_table.op = Operation::Scan(Scan::BTreeTable {
-                        iter_dir: IterationDirection::Forwards,
-                        index: None,
-                    });
-                }
-            }
-        }
-    }
+    optimize_delete_plan(program, &mut delete_plan, resolver, connection)?;
     let Plan::Delete(ref delete) = delete_plan else {
         panic!("delete_plan is not a DeletePlan");
     };
-    super::stmt_journal::set_delete_stmt_journal_flags(program, delete, resolver, connection)?;
+
+    super::stmt_journal::set_delete_stmt_journal_flags(program, delete, resolver)?;
     let opts = ProgramBuilderOpts::new(1, estimate_num_instructions(delete), 0);
     program.extend(&opts);
     Ok(delete_plan)
 }
 
-/// Whether WHERE or RETURNING reads the columns of the target table, which
-/// makes the DELETE need SELECT on it and its SELECT policies apply, as in
-/// PostgreSQL. Subqueries must be planned first, so that only a subquery
-/// that refers to the target table counts as reading it.
-fn delete_reads_target_columns(plan: &DeletePlan) -> Result<bool> {
+/// Emits the DELETE of every row of `table` that DROP TABLE runs when foreign
+/// keys are on, as SQLite's `sqlite3FkDropTable` does. A dialect that runs no
+/// foreign key actions on table removal gets no DELETE
+/// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+/// statement fails if an immediate violation remains, before DROP TABLE
+/// changes the schema.
+///
+/// The DELETE needs no privilege on the table and no row-level security
+/// policy limits it, because the rows go away with the table.
+pub fn emit_delete_of_dropped_table(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    tbl_name: &QualifiedName,
+    table: &Arc<Table>,
+    namespace: NamespaceRef,
+) -> Result<()> {
+    if !connection.foreign_keys_enabled()
+        || !connection
+            .dialect()
+            .table_removal_runs_foreign_key_actions()
+    {
+        return Ok(());
+    }
+
+    let Some(btree) = table.btree() else {
+        return Ok(());
+    };
+
+    let is_referenced = resolver.with_schema(namespace.database_id, |s| {
+        s.any_resolved_fks_referencing(namespace.id, btree.name.as_str())
+    });
+
+    // When no key references the table, its rows matter only for the
+    // violations of its own keys, which go away with the rows. Only a deferred
+    // key can have violations when a statement starts.
+    let has_deferred_key = btree
+        .foreign_keys
+        .iter()
+        .any(|fk| resolver.fk_is_deferred(fk));
+
+    if !is_referenced && !has_deferred_key {
+        return Ok(());
+    }
+
+    if !btree.has_rowid {
+        // DELETE does not support WITHOUT ROWID tables, and each write to such
+        // a table that has foreign keys fails while foreign keys are on. So no
+        // statement counted violations for the keys of this table, and only
+        // its rows from a time with foreign keys off stand in the way.
+        if is_referenced {
+            let cursor_id = open_read_table(program, &btree, namespace.database_id);
+            let is_empty = program.allocate_label();
+            program.emit_insn(Insn::Rewind {
+                cursor_id,
+                pc_if_empty: is_empty,
+            });
+            program.emit_halt_err(
+                SQLITE_ERROR,
+                "foreign keys on WITHOUT ROWID tables are not supported".to_string(),
+            );
+            program.preassign_label_to_next_insn(is_empty);
+            program.emit_insn(Insn::Close { cursor_id });
+        }
+
+        return Ok(());
+    }
+
+    let after_delete = program.allocate_label();
+    if !is_referenced {
+        program.emit_insn(Insn::FkIfZero {
+            deferred: true,
+            target_pc: after_delete,
+        });
+    }
+
+    let indexes = dropped_table_indexes(resolver, namespace, &btree)?;
+    program.with_deletes_rows_of_dropped_table(indexes, |program| {
+        let mut plan = prepare_delete_plan(
+            program,
+            resolver,
+            tbl_name,
+            Arc::clone(table),
+            None,
+            vec![],
+            None,
+            &BindScope::default(),
+            connection,
+            namespace,
+            Command::Delete,
+        )?;
+        optimize_delete_plan(program, &mut plan, resolver, connection)?;
+        emit_program(connection, resolver, program, plan)
+    })?;
+
+    // With PRAGMA defer_foreign_keys, COMMIT checks the violations instead.
+    if !resolver.defer_foreign_keys {
+        let no_violations = program.allocate_label();
+        program.emit_insn(Insn::FkIfZero {
+            deferred: false,
+            target_pc: no_violations,
+        });
+        emit_fk_restrict_halt(program, None)?;
+        program.preassign_label_to_next_insn(no_violations);
+    }
+
+    program.preassign_label_to_next_insn(after_delete);
+    // Like a DELETE statement, the DELETE sets `changes()` to the number of
+    // rows that it deleted. The rows that DROP TABLE changes in the schema
+    // table after this point do not count.
+    program.emit_insn(Insn::ResetCount);
+    Ok(())
+}
+
+/// Whether a program can read the indexes of `table` while the DELETE that
+/// DROP TABLE runs deletes its rows. Two things can read the indexes:
+///
+/// - A key of the table on itself that the DELETE checks. Its checks read the
+///   table as the parent and as the child.
+/// - An ON DELETE CASCADE, SET NULL or SET DEFAULT action. Its program changes
+///   the child rows. That change can fire triggers and key checks, and these
+///   can read any table.
+///
+/// Nothing else reads them: the DELETE fires no trigger of the table, and the
+/// check of a NO ACTION or RESTRICT key reads only the child table. When
+/// neither case exists, the DELETE need not write the indexes. An index entry
+/// of a deleted row can mislead only a program that reads the index, and DROP
+/// TABLE destroys the index next.
+fn dropped_table_indexes(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &Arc<BTreeTable>,
+) -> Result<DroppedTableIndexes> {
+    resolver.with_schema(namespace.database_id, |s| {
+        let read_as_parent = s
+            .resolved_fks_referencing_dropped_table(namespace.id, table.name.as_str())?
+            .iter()
+            .any(|fk_ref| {
+                fk_ref.is_self_referencing()
+                    || match fk_ref.fk.on_delete {
+                        RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
+                        RefAct::NoAction | RefAct::Restrict => false,
+                    }
+            });
+        let read_as_child = s
+            .resolved_fks_for_dropped_child(namespace.id, table)?
+            .iter()
+            .any(|(_, fk_ref)| {
+                fk_ref
+                    .as_ref()
+                    .is_some_and(ResolvedFkRef::is_self_referencing)
+            });
+
+        Ok(if read_as_parent || read_as_child {
+            DroppedTableIndexes::MayBeRead
+        } else {
+            DroppedTableIndexes::Unread
+        })
+    })
+}
+
+/// The columns of the target table that WHERE or RETURNING reads. A read
+/// makes the DELETE need SELECT on them and makes the SELECT policies of the
+/// table apply, as in PostgreSQL. Subqueries must be planned first, so that
+/// only a subquery that refers to the target table counts as reading it.
+fn delete_reads_target_columns(plan: &DeletePlan) -> Result<roles::ColumnsRead> {
     let target = &plan.table_references.joined_tables()[0];
-    let reads_in_where = match &plan.rowset_plan {
-        Some(rowset_plan) => roles::reads_columns_of(
+    let mut read = match &plan.rowset_plan {
+        Some(rowset_plan) => roles::columns_read_of(
             target.internal_id,
             rowset_plan.where_clause.iter().map(|term| &term.expr),
             &rowset_plan.non_from_clause_subqueries,
         )?,
-        None => roles::reads_columns_of(
+        None => roles::columns_read_of(
             target.internal_id,
             plan.where_clause.iter().map(|term| &term.expr),
             &plan.non_from_clause_subqueries,
         )?,
     };
-    let reads_in_returning = roles::reads_columns_of(
+    read.add(&roles::columns_read_of(
         target.internal_id,
         plan.result_columns.iter().map(|column| &column.expr),
         &plan.non_from_clause_subqueries,
-    )?;
-    Ok(reads_in_where || reads_in_returning)
+    )?)?;
+    Ok(read)
 }
 
 /// Limits the rows that `command`, DELETE or TRUNCATE, removes to those
@@ -286,7 +429,7 @@ fn filter_deleted_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn prepare_delete_plan(
     program: &mut ProgramBuilder,
@@ -299,8 +442,8 @@ pub fn prepare_delete_plan(
     scope: &BindScope,
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
+    command: Command,
 ) -> Result<Plan> {
-    let database_id = namespace.database_id;
     let btree_table_for_triggers = table.btree();
     let table = if let Some(table) = table.virtual_table() {
         // SQLite runs RETURNING on a virtual table as a BEFORE trigger, which it
@@ -314,12 +457,7 @@ pub fn prepare_delete_plan(
     } else {
         crate::bail_parse_error!("Table is neither a virtual table nor a btree table");
     };
-    let indexes: Vec<_> = resolver.with_schema(database_id, |schema| {
-        schema
-            .get_indices(namespace.id, table.name())
-            .cloned()
-            .collect()
-    });
+    let indexes = indexes_written_by_delete(program, resolver, namespace, table.name());
     let joined_tables = vec![JoinedTable {
         op: Operation::default_scan_for(&table),
         unmatched_right_rows_plan: None,
@@ -335,23 +473,43 @@ pub fn prepare_delete_plan(
         indexed,
         plan_estimate: None,
         row_filter: None,
+        permissions: None,
     }];
     let mut table_references = TableReferences::new(joined_tables, vec![]);
 
     let mut where_predicates = vec![];
     let has_where_clause = where_clause.is_some();
-
-    // Parse the WHERE clause
+    // The subqueries of WHERE are evaluated by the SELECT that reads the
+    // rowids to delete.
+    let where_query = QueryBindContext::default();
     parse_where(
         where_clause,
         &mut table_references,
-        scope,
+        &BindScope {
+            clause: SubqueryOrigin::SelectWhere,
+            query: Some(&where_query),
+            ..*scope
+        },
         &mut where_predicates,
         resolver,
+        program,
+        connection,
     )?;
+    let where_subqueries = where_query.subqueries.into_inner();
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
     let mut non_from_clause_subqueries = vec![];
+    // As for UPDATE, SQLite resolves RETURNING through the table name, not
+    // through the alias of the target, so `RETURNING alias.col` fails.
+    // PostgreSQL keeps the alias.
+    let uses_table_name = resolver.catalog.dialect.returning_uses_table_name();
+    let target = &mut table_references.joined_tables_mut()[0];
+    let alias = target.identifier.clone();
+    let has_alias = target.has_alias;
+    if uses_table_name {
+        target.identifier = target.table.name().to_string();
+        target.has_alias = false;
+    }
     plan_subqueries_from_returning(
         program,
         &mut non_from_clause_subqueries,
@@ -361,8 +519,16 @@ pub fn prepare_delete_plan(
         resolver,
         connection,
     )?;
+    let target = &mut table_references.joined_tables_mut()[0];
+    target.identifier = alias;
+    target.has_alias = has_alias;
 
-    let result_columns = process_returning_clause(&mut returning, &mut table_references, resolver)?;
+    let result_columns = process_returning_clause(
+        &mut returning,
+        &mut table_references,
+        &non_from_clause_subqueries,
+        resolver,
+    )?;
 
     // Check if there are DELETE triggers. If so, we need to materialize the write set into a RowSet first.
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact
@@ -370,34 +536,30 @@ pub fn prepare_delete_plan(
     // to skip the rowset materialization.
     let has_delete_triggers = btree_table_for_triggers
         .as_ref()
-        .map(|bt| {
-            has_triggers_including_temp(
-                resolver,
-                namespace,
-                TriggerEvent::Delete,
-                None,
-                bt,
-                connection,
-            )
-        })
-        .unwrap_or(false);
+        .is_some_and(|bt| delete_fires_triggers(program, resolver, namespace, bt, connection));
 
-    let has_foreign_keys = connection.foreign_keys_enabled()
-        && btree_table_for_triggers.as_ref().is_some_and(|bt| {
-            resolver.with_schema(database_id, |s| {
-                s.has_foreign_keys(namespace.id, bt.name.as_str())
-            })
-        });
+    // A TRUNCATE of a dialect that runs no foreign key actions on table
+    // removal does no foreign key work for the rows it deletes.
+    let runs_fk_actions = match command {
+        Command::Truncate => connection
+            .dialect()
+            .table_removal_runs_foreign_key_actions(),
+        Command::Select | Command::Insert | Command::Update | Command::Delete => true,
+    };
+    let checks_fks = runs_fk_actions
+        && btree_table_for_triggers
+            .as_ref()
+            .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
     // SQLite erases the whole table with OP_Clear in this case. It does not
     // call sqlite3WhereBegin() then, so it never checks whether it can use
     // the INDEXED BY index.
     let sqlite_erases_table_without_scan =
-        !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !has_foreign_keys;
+        !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !checks_fks;
     let joined_table = &mut table_references.joined_tables_mut()[0];
     if let Some(ast::Indexed::IndexedBy(name)) = &joined_table.indexed {
-        let names_partial_index = indexes.iter().any(|index| {
-            index.where_clause.is_some() && index.name.eq_ignore_ascii_case(name.as_str())
-        });
+        let names_partial_index = indexes
+            .iter()
+            .any(|index| index.where_clause.is_some() && index.name.is(name.as_str()));
         if sqlite_erases_table_without_scan && names_partial_index {
             joined_table.indexed = None;
         }
@@ -407,7 +569,7 @@ pub fn prepare_delete_plan(
     if has_delete_triggers {
         safety.require(DmlSafetyReason::Trigger);
     }
-    if where_clause_has_subquery(&where_predicates) {
+    if !where_subqueries.is_empty() {
         safety.require(DmlSafetyReason::SubqueryInWhere);
     }
 
@@ -421,37 +583,19 @@ pub fn prepare_delete_plan(
         rowset_reg: None,
         non_from_clause_subqueries,
         safety,
+        checks_fks,
     };
 
     if delete_plan.safety.requires_stable_write_set() {
         ensure_delete_uses_rowset(program, &mut delete_plan);
+        let rowset_plan = delete_plan
+            .rowset_plan
+            .as_mut()
+            .expect("ensure_delete_uses_rowset makes a rowset plan");
+        rowset_plan.non_from_clause_subqueries = where_subqueries;
     }
 
     Ok(Plan::Delete(Box::new(delete_plan)))
-}
-
-/// Check if any WHERE predicate contains a subquery (Subquery, InSelect, or Exists).
-fn where_clause_has_subquery(predicates: &[WhereTerm]) -> bool {
-    for pred in predicates {
-        let mut found = false;
-        let _ = walk_expr(&pred.expr, &mut |e| {
-            if matches!(
-                e,
-                Expr::Subquery(_) | Expr::InSelect { .. } | Expr::Exists(_)
-            ) {
-                found = true;
-            }
-            Ok(if found {
-                WalkControl::SkipChildren
-            } else {
-                WalkControl::Continue
-            })
-        });
-        if found {
-            return true;
-        }
-    }
-    false
 }
 
 fn estimate_num_instructions(plan: &DeletePlan) -> usize {
@@ -460,23 +604,80 @@ fn estimate_num_instructions(plan: &DeletePlan) -> usize {
     base + plan.table_references.joined_tables().len() * 10
 }
 
-/// Add post-optimizer reasons that force "collect rowids first, then delete".
-fn record_delete_optimizer_safety(
-    plan: &mut DeletePlan,
+/// Optimizes a DELETE plan, and makes it collect the rowids first when it is
+/// not safe to delete the rows while it scans them.
+fn optimize_delete_plan(
+    program: &mut ProgramBuilder,
+    delete_plan: &mut Plan,
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
+    optimize_plan(program, delete_plan, resolver, connection)?;
+    let Plan::Delete(delete_plan_inner) = delete_plan else {
+        panic!("delete_plan is not a DeletePlan");
+    };
+    // Re-check after optimization: chosen access paths can make "delete while scanning"
+    // unsafe, so we may need to collect rowids first.
+    record_delete_optimizer_safety(delete_plan_inner, resolver)?;
+    if delete_plan_inner.safety.requires_stable_write_set() {
+        ensure_delete_uses_rowset(program, delete_plan_inner);
+    }
+
+    // Rewrite the Delete plan after optimization whenever a RowSet is used (trigger/subquery
+    // safety or optimizer-induced safety), so the joined table is treated as a plain table
+    // scan again.
+    //
+    // RowSets re-seek the base table cursor for every delete, so expressions that reference
+    // columns during index maintenance must bind to the table cursor again (not the index we
+    // originally used to find the rowids).
+    //
+    // e.g. DELETE using idx_x gathers rowids, but BEFORE DELETE trigger causes re-seek on
+    // table, so expression indexes must read from that table cursor.
+    if delete_plan_inner.rowset_plan.is_some() {
+        if let Some(joined_table) = delete_plan_inner
+            .table_references
+            .joined_tables_mut()
+            .first_mut()
+        {
+            if matches!(joined_table.table, Table::BTree(_)) {
+                joined_table.op = Operation::Scan(Scan::BTreeTable {
+                    iter_dir: IterationDirection::Forwards,
+                    index: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Add post-optimizer reasons that force "collect rowids first, then delete".
+fn record_delete_optimizer_safety(plan: &mut DeletePlan, resolver: &Resolver) -> Result<()> {
     let table = plan
         .table_references
         .joined_tables()
         .first()
         .expect("DELETE should have one target table");
-    // FK actions fire after the row is deleted, and a rowid equality search never steps to
-    // a next row, so the actions cannot change which rows this DELETE visits.
-    if connection.foreign_keys_enabled()
-        && !matches!(table.op, Operation::Search(Search::RowidEq { .. }))
-    {
-        if let Some(bt) = table.btree() {
+    if plan.checks_fks {
+        if !table.op.affects_max_1_row() {
+            // When foreign key constraints are on and the table is the child or
+            // the parent of a foreign key, SQLite collects the rowids first and
+            // deletes the rows in rowid order instead of in the order of the
+            // scan, unless the WHERE clause finds at most one row
+            // (sqlite3FkRequired in fkey.c, bComplex in delete.c). The order
+            // decides whether a self-referencing RESTRICT key fails: it fails
+            // when a parent row is deleted before a row that references it.
+            plan.safety.require(DmlSafetyReason::ForeignKeyChange);
+        } else if !matches!(table.op, Operation::Search(Search::RowidEq { .. })) {
+            // SQLite deletes in place here, because the WHERE clause finds at
+            // most one row. Turso is stricter when a referencing key has an
+            // action: the action fires after the row is deleted and can write
+            // the target table while the scan is open. A unique index search
+            // still steps to a next index entry, so it can then visit a row
+            // that the action wrote. A rowid equality search never steps to a
+            // next row, so it can delete in place.
+            let bt = table
+                .btree()
+                .expect("checks_fks is only set for a B-tree table");
             let has_fk_actions = resolver
                 .with_schema(table.namespace.database_id, |s| {
                     s.resolved_fks_referencing(table.namespace.id, bt.name.as_str())
@@ -549,7 +750,8 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
+            name_source: NameSource::Expression,
         }],
         where_clause: std::mem::take(&mut plan.where_clause),
         group_by: None,
@@ -573,12 +775,12 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
         distinctness: super::plan::Distinctness::NonDistinct,
         values: vec![],
         window: None,
-        // WHERE subqueries should already be planned into this SelectPlan when needed.
         non_from_clause_subqueries: vec![],
         input_cardinality_hint: None,
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     };
     plan.rowset_plan = Some(rowset_plan);
 }

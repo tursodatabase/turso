@@ -1,0 +1,423 @@
+# The macaddr and macaddr8 types read text as PostgreSQL does and write it in
+# the canonical form `08:00:2b:01:02:03`.
+
+@database :memory:
+
+test macaddr-reads-the-forms-that-postgres-reads {
+    SELECT
+        '08:00:2b:01:02:03'::macaddr,
+        '08-00-2b-01-02-03'::macaddr,
+        '08002b:010203'::macaddr,
+        '08002b-010203'::macaddr,
+        '0800.2b01.0203'::macaddr,
+        '0800-2b01-0203'::macaddr,
+        '08002b010203'::macaddr,
+        '08002B010203'::macaddr;
+}
+expect {
+    08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03
+}
+
+test macaddr-reads-single-digits-and-white-space {
+    SELECT '8:0:2b:1:2:3'::macaddr, ' 08:00:2b:01:02:03 '::macaddr, '08 00 2b 01 02 03'::macaddr;
+}
+expect {
+    08:00:2b:01:02:03|08:00:2b:01:02:03|08:00:2b:01:02:03
+}
+
+test macaddr-reads-a-short-last-digit {
+    SELECT '08002b01020'::macaddr, '1234.5678.9ab'::macaddr;
+}
+expect {
+    08:00:2b:01:02:00|12:34:56:78:9a:0b
+}
+
+test macaddr-refuses-the-wrong-number-of-bytes {
+    SELECT '08:00:2b:01:02'::macaddr;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr: "08:00:2b:01:02"
+}
+
+test macaddr-refuses-a-seventh-byte {
+    SELECT '08:00:2b:01:02:03:04'::macaddr;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr: "08:00:2b:01:02:03:04"
+}
+
+test macaddr-refuses-mixed-separators {
+    SELECT '08:00:2b-01:02:03'::macaddr;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr: "08:00:2b-01:02:03"
+}
+
+test macaddr-refuses-text-after-the-address {
+    SELECT '08:00:2b:01:02:03x'::macaddr;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr: "08:00:2b:01:02:03x"
+}
+
+test macaddr-refuses-a-byte-above-255 {
+    SELECT '100:0:0:0:0:0'::macaddr;
+}
+@sqlstate 22003
+expect error {
+    invalid octet value in "macaddr" value: "100:0:0:0:0:0"
+}
+
+test macaddr-refuses-a-negative-byte {
+    SELECT '-1:0:0:0:0:0'::macaddr;
+}
+@sqlstate 22003
+expect error {
+    invalid octet value in "macaddr" value: "-1:0:0:0:0:0"
+}
+
+test macaddr8-reads-the-forms-that-postgres-reads {
+    SELECT
+        '08:00:2b:01:02:03:04:05'::macaddr8,
+        '08-00-2b-01-02-03-04-05'::macaddr8,
+        '08002b:0102030405'::macaddr8,
+        '08002b-0102030405'::macaddr8,
+        '0800.2b01.0203.0405'::macaddr8,
+        '0800-2b01-0203-0405'::macaddr8,
+        '08002b01:02030405'::macaddr8,
+        '08002b0102030405'::macaddr8,
+        '08002B0102030405'::macaddr8;
+}
+expect {
+    08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05
+}
+
+test macaddr8-reads-pairs-in-any-grouping {
+    SELECT '08:00:2b:0102:030405'::macaddr8, '08002b01020304:05'::macaddr8, '  08.00.2b.01.02.03.04.05  '::macaddr8;
+}
+expect {
+    08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05
+}
+
+test macaddr8-puts-ff-fe-in-an-address-of-six-bytes {
+    SELECT '08:00:2b:01:02:03'::macaddr8, '08002b010203'::macaddr8, '0800.2b01.0203'::macaddr8;
+}
+expect {
+    08:00:2b:ff:fe:01:02:03|08:00:2b:ff:fe:01:02:03|08:00:2b:ff:fe:01:02:03
+}
+
+test macaddr8-ignores-one-character-after-the-address {
+    SELECT '08:00:2b:01:02:03:04:05x'::macaddr8, '08:00:2b:01:02:03:04:05:'::macaddr8;
+}
+expect {
+    08:00:2b:01:02:03:04:05|08:00:2b:01:02:03:04:05
+}
+
+test macaddr8-refuses-single-digits {
+    SELECT '8:0:2b:1:2:3:4:5'::macaddr8;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr8: "8:0:2b:1:2:3:4:5"
+}
+
+test macaddr8-refuses-seven-bytes {
+    SELECT '08:00:2b:01:02:03:04'::macaddr8;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr8: "08:00:2b:01:02:03:04"
+}
+
+test macaddr8-refuses-nine-bytes {
+    SELECT '08:00:2b:01:02:03:04:05:06'::macaddr8;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr8: "08:00:2b:01:02:03:04:05:06"
+}
+
+test macaddr8-refuses-mixed-separators {
+    SELECT '08:00:2b-01:02:03:04:05'::macaddr8;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr8: "08:00:2b-01:02:03:04:05"
+}
+
+test macaddr8-refuses-white-space-inside {
+    SELECT '0800 2b01 0203 0405'::macaddr8;
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr8: "0800 2b01 0203 0405"
+}
+
+test macaddr-column-stores-the-canonical-form {
+    CREATE TABLE t (id int, m macaddr, m8 macaddr8);
+    INSERT INTO t VALUES
+        (1, '08-00-2B-01-02-03', '08002b0102030405'),
+        (2, '0800.2b01.0204', '0800.2b01.0203.0406'),
+        (3, NULL, NULL);
+    SELECT id, m, m8 FROM t ORDER BY id;
+}
+expect {
+    1|08:00:2b:01:02:03|08:00:2b:01:02:03:04:05
+    2|08:00:2b:01:02:04|08:00:2b:01:02:03:04:06
+    3||
+}
+
+test macaddr-column-default {
+    CREATE TABLE t (id int, m macaddr DEFAULT '08-00-2b-01-02-03', m8 macaddr8 DEFAULT '08002b010203');
+    INSERT INTO t (id) VALUES (1);
+    SELECT m, m8 FROM t;
+}
+expect {
+    08:00:2b:01:02:03|08:00:2b:ff:fe:01:02:03
+}
+
+test macaddr-column-refuses-text-that-is-not-an-address {
+    CREATE TABLE t (m macaddr);
+    INSERT INTO t VALUES ('nope');
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type macaddr: "nope"
+}
+
+test macaddr-sorts-by-its-bytes {
+    CREATE TABLE t (m macaddr);
+    INSERT INTO t VALUES ('ff:00:00:00:00:00'), ('08:00:2b:01:02:03'), ('0a:00:00:00:00:00'), ('00:ff:ff:ff:ff:ff'), ('08:00:2b:01:02:04');
+    SELECT m FROM t ORDER BY m;
+}
+expect {
+    00:ff:ff:ff:ff:ff
+    08:00:2b:01:02:03
+    08:00:2b:01:02:04
+    0a:00:00:00:00:00
+    ff:00:00:00:00:00
+}
+
+test macaddr8-sorts-by-its-bytes {
+    CREATE TABLE t (m macaddr8);
+    INSERT INTO t VALUES ('ff:00:00:00:00:00:00:00'), ('08:00:2b:01:02:03:04:05'), ('0a:00:00:00:00:00:00:00'), ('00:ff:ff:ff:ff:ff:ff:ff'), ('08:00:2b:01:02:03'::macaddr8);
+    SELECT m FROM t ORDER BY m;
+}
+expect {
+    00:ff:ff:ff:ff:ff:ff:ff
+    08:00:2b:01:02:03:04:05
+    08:00:2b:ff:fe:01:02:03
+    0a:00:00:00:00:00:00:00
+    ff:00:00:00:00:00:00:00
+}
+
+test macaddr-unique-refuses-two-spellings-of-one-address {
+    CREATE TABLE t (m macaddr UNIQUE);
+    INSERT INTO t VALUES ('08:00:2b:01:02:03');
+    INSERT INTO t VALUES ('08-00-2B-01-02-03');
+}
+@sqlstate 23505
+expect error {
+    duplicate key value violates unique constraint "t_m_key"
+}
+
+test macaddr-distinct-joins-two-spellings-of-one-address {
+    CREATE TABLE t (m macaddr);
+    INSERT INTO t VALUES ('08:00:2b:01:02:03'), ('08-00-2B-01-02-03'), ('0800.2b01.0203');
+    SELECT DISTINCT m FROM t;
+}
+expect {
+    08:00:2b:01:02:03
+}
+
+test macaddr-group-by {
+    CREATE TABLE t (m macaddr);
+    INSERT INTO t VALUES ('08:00:2b:01:02:03'), ('08-00-2B-01-02-03'), ('00:00:00:00:00:01');
+    SELECT m, count(*) FROM t GROUP BY m ORDER BY m;
+}
+expect {
+    00:00:00:00:00:01|1
+    08:00:2b:01:02:03|2
+}
+
+test macaddr-equals-a-literal-in-another-spelling {
+    CREATE TABLE t (id int, m macaddr);
+    INSERT INTO t VALUES (1, '08:00:2b:01:02:03'), (2, '00:00:00:00:00:01');
+    SELECT id FROM t WHERE m = '08-00-2B-01-02-03';
+}
+expect {
+    1
+}
+
+test macaddr-compares-with-less-than {
+    CREATE TABLE t (id int, m macaddr);
+    INSERT INTO t VALUES (1, '08:00:2b:01:02:03'), (2, '00:00:00:00:00:01'), (3, 'ff:00:00:00:00:00');
+    SELECT id FROM t WHERE m < '08:00:2b:01:02:03' ORDER BY id;
+}
+expect {
+    2
+}
+
+test macaddr-column-type-names {
+    CREATE TABLE t (m macaddr, m8 macaddr8);
+    SELECT format_type(atttypid, atttypmod), atttypid::regtype::text
+    FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    macaddr|macaddr
+    macaddr8|macaddr8
+}
+
+test macaddr-in-information-schema {
+    CREATE TABLE t (m macaddr, m8 macaddr8);
+    SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;
+}
+expect {
+    m|macaddr|macaddr
+    m8|macaddr8|macaddr8
+}
+
+test pg-input-is-valid-reads-the-text-of-macaddr {
+    SELECT pg_input_is_valid('08-00-2b-01-02-03', 'macaddr'), pg_input_is_valid('08:00:2b:01:02', 'macaddr'),
+        pg_input_is_valid('08002b010203', 'macaddr8'), pg_input_is_valid('8:0:2b:1:2:3:4:5', 'macaddr8');
+}
+expect {
+    t|f|t|f
+}
+
+test macaddr-in-list-reads-each-literal-as-a-macaddr {
+    CREATE TABLE t (m macaddr);
+    INSERT INTO t VALUES ('08:00:2b:01:02:03'), ('00:00:00:00:00:01');
+    SELECT count(*) FROM t WHERE m IN ('08-00-2B-01-02-03', '0800.2b01.0204');
+}
+expect {
+    1
+}
+
+test macaddr-is-not-compared-with-text {
+    SELECT '08:00:2b:01:02:03'::macaddr = 'x'::text;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: macaddr = text
+}
+
+@compat-gap "cast:macaddr -> macaddr8"
+test cast-macaddr-to-macaddr8 {
+    SELECT '08:00:2b:01:02:03'::macaddr::macaddr8;
+}
+expect {
+    08:00:2b:ff:fe:01:02:03
+}
+@sqlstate 42846
+expect @tursopg error {
+    cannot cast type macaddr to macaddr8
+}
+
+@compat-gap "cast:macaddr8 -> macaddr"
+test cast-macaddr8-to-macaddr {
+    SELECT '08:00:2b:ff:fe:01:02:03'::macaddr8::macaddr;
+}
+expect {
+    08:00:2b:01:02:03
+}
+@sqlstate 42846
+expect @tursopg error {
+    cannot cast type macaddr8 to macaddr
+}
+
+@compat-gap "operator:~ macaddr"
+test macaddr-bitwise-not {
+    SELECT ~ '08:00:2b:01:02:03'::macaddr;
+}
+expect {
+    f7:ff:d4:fe:fd:fc
+}
+@sqlstate 42883
+expect @tursopg error {
+    operator does not exist: ~ macaddr
+}
+
+@compat-gap "operator:macaddr & macaddr"
+test macaddr-bitwise-and {
+    SELECT '08:00:2b:01:02:03'::macaddr & '0f:0f:0f:0f:0f:0f'::macaddr;
+}
+expect {
+    08:00:0b:01:02:03
+}
+@sqlstate 42883
+expect @tursopg error {
+    operator does not exist: macaddr & macaddr
+}
+
+@compat-gap "operator:macaddr = macaddr8"
+test macaddr-equals-macaddr8-is-not-unique {
+    SELECT '08:00:2b:01:02:03'::macaddr = '08:00:2b:ff:fe:01:02:03'::macaddr8;
+}
+@sqlstate 42725
+expect error {
+    operator is not unique: macaddr = macaddr8
+}
+@sqlstate 42883
+expect @tursopg error {
+    operator does not exist: macaddr = macaddr8
+}
+
+@compat-gap "function:trunc"
+test macaddr-trunc {
+    SELECT coalesce(trunc('08:00:2b:01:02:03'::macaddr)::text, 'NULL');
+}
+expect {
+    08:00:2b:00:00:00
+}
+expect @tursopg {
+    NULL
+}
+
+test macaddr-min-is-not-defined {
+    CREATE TABLE t (m macaddr);
+    INSERT INTO t VALUES ('08:00:2b:01:02:03'), ('00:00:00:00:00:01');
+    SELECT min(m) FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+test macaddr-length-is-not-defined {
+    SELECT length('08:00:2b:01:02:03'::macaddr);
+}
+@sqlstate 42883
+expect error {}
+
+test macaddr-joins-text-through-its-output {
+    SELECT '08-00-2b-01-02-03'::macaddr || 'x', 'x' || '08:00:2b:01:02:03'::macaddr, '0800.2b01.0203'::macaddr8 || ' !';
+}
+expect {
+    08:00:2b:01:02:03x|x08:00:2b:01:02:03|08:00:2b:ff:fe:01:02:03 !
+}
+
+test macaddr-is-not-joined-to-a-macaddr {
+    SELECT '08:00:2b:01:02:03'::macaddr || '08:00:2b:01:02:03'::macaddr;
+}
+@sqlstate 42883
+expect error {}
+
+test macaddr-copy-out-writes-the-canonical-text {
+    CREATE TABLE t (id int, m macaddr, m8 macaddr8);
+    INSERT INTO t VALUES (1, '08-00-2b-01-02-03', '08002b0102030405'), (2, NULL, NULL);
+    COPY t TO STDOUT;
+}
+expect {
+    1|08:00:2b:01:02:03|08:00:2b:01:02:03:04:05
+    2|\N|\N
+}
+
+test macaddr-in-json-is-its-canonical-text {
+    SELECT to_json('08-00-2b-01-02-03'::macaddr), to_json('08002b0102030405'::macaddr8);
+}
+expect {
+    "08:00:2b:01:02:03"|"08:00:2b:01:02:03:04:05"
+}

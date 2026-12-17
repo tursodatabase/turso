@@ -1,11 +1,12 @@
 use super::*;
+use crate::translate::alter::add_column_leaves_default_unstored;
 use crate::translate::emitter::gencol::emit_virtual_column_store;
 
 /// Read a single column from a BTreeTable cursor, transparently computing
 /// virtual generated columns inline instead of hitting `emit_column`.
 /// All bulk column-reading call sites should use this instead of
 /// `emit_column_or_rowid` directly.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_table_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
@@ -32,7 +33,7 @@ pub fn emit_table_column(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn do_emit_table_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
@@ -44,7 +45,10 @@ pub(super) fn do_emit_table_column(
     resolver: &Resolver,
 ) -> Result<()> {
     match column.generated_type() {
-        GeneratedType::Virtual { expr, .. } => {
+        GeneratedType::Virtual { .. } => {
+            let expr = column
+                .bound_generated_expr()
+                .expect("the column is generated");
             let end_column_emission = match self_table_context {
                 SelfTableContext::ForSelect { .. } => {
                     let end = program.allocate_label();
@@ -119,7 +123,19 @@ pub fn emit_stored_column(
             let custom_type = resolver
                 .schema()
                 .resolve_type(&column.ty_str, table.is_strict)?;
-            match (column.default.as_ref(), custom_type) {
+            // Only a row written before ADD COLUMN lacks the column, and ADD
+            // COLUMN leaves only a constant default unstored. Every row stores
+            // a column with another default, so that default is not compiled
+            // here. Its compilation can fail when the rows are fine: a
+            // dialect can change what a function that the default calls
+            // stands for.
+            let unstored_default = column.bound_default().filter(|_| {
+                column
+                    .default
+                    .as_ref()
+                    .is_some_and(|default| add_column_leaves_default_unstored(default))
+            });
+            match (unstored_default, custom_type) {
                 (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
                 (Some(default_expr), None) if column.is_array() => {
                     Some((table, column, default_expr))
@@ -143,7 +159,7 @@ pub fn emit_stored_column(
         program,
         column,
         default_expr,
-        &table.name.to_ascii_lowercase(),
+        &table.name.key(),
         DefaultTarget::Register(target_register),
         resolver,
     )?;

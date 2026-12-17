@@ -3,7 +3,6 @@
 
 @database :memory:
 
-@compat-gap "type:time"
 test datetime-input-postgresql-forms {
     CREATE TABLE t (id int, d date, tm time, ts timestamp, tz timestamptz);
     INSERT INTO t VALUES (1, '2024-1-5', '9:30', '2024-1-5 10:00', '2024-1-5 10:00+00');
@@ -18,24 +17,14 @@ expect {
     3|2024-01-05|00:00:00|2024-01-05 10:00:00|2024-01-05 04:30:00+00
     4|2024-01-05|00:00:00|2024-01-05 10:00:00|2024-01-05 15:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-input-cast {
     SELECT '2024-1-5'::date, '9:30'::time, '2024-1-5 10:00'::timestamp;
 }
 expect {
     2024-01-05|09:30:00|2024-01-05 10:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-input-keeps-microseconds {
     CREATE TABLE t (id int, tm time, ts timestamp, tz timestamptz);
     INSERT INTO t VALUES (1, '10:00:00.123456', '2024-01-05 10:00:00.123456', '2024-01-05 10:00:00.123456+00:00');
@@ -48,12 +37,7 @@ expect {
     2|10:00:00.0005|2024-01-05 10:00:00.0005|2024-01-05 10:00:00.5+00
     3|10:00:00.000002|2024-01-05 10:00:00.123458|2024-01-06 00:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-input-unique-microseconds {
     CREATE TABLE u (id int, tm time UNIQUE, ts timestamp UNIQUE);
     INSERT INTO u VALUES (1, '10:00:00', '2024-01-05 10:00:00');
@@ -63,12 +47,7 @@ test datetime-input-unique-microseconds {
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-input-offsets {
     CREATE TABLE t (id int, tm time, ts timestamp, tz timestamptz);
     INSERT INTO t VALUES (1, '10:00:00+02:00', '2024-01-05 10:00:00+02:00', '2024-01-05 10:00:00+02:00');
@@ -78,10 +57,6 @@ test datetime-input-offsets {
 expect {
     1|10:00:00|2024-01-05 10:00:00|2024-01-05 08:00:00+00
     2|10:00:00|2024-01-05 01:00:00|2024-01-04 23:00:00+00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 test datetime-input-timestamptz-without-offset {
@@ -93,7 +68,6 @@ expect {
     2024-01-05 10:00:00+00
 }
 
-@compat-gap "type:time"
 test datetime-input-midnight-and-leap-second-carry {
     CREATE TABLE t (id int, tm time, ts timestamp);
     INSERT INTO t VALUES (1, '24:00:00', '2024-01-05 24:00:00');
@@ -105,10 +79,6 @@ expect {
     1|24:00:00|2024-01-06 00:00:00
     2|24:00:00|2025-01-01 00:00:00
     3|10:01:00|2024-01-05 10:01:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 test datetime-input-rejects-feb-30 {
@@ -186,7 +156,6 @@ expect error {
     date/time field value out of range: "2024-01-05 24:00:00.1"
 }
 
-@compat-gap "type:time"
 test datetime-time-input-accepts-iso-date-before-time {
     CREATE TABLE t(id INTEGER PRIMARY KEY, tm time);
     INSERT INTO t VALUES (1, '2024-01-05 10:00');
@@ -201,12 +170,7 @@ expect {
     3|10:00:00
     4|10:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-time-input-rejects-date-form-1 {
     CREATE TABLE t(tm time);
     INSERT INTO t VALUES ('Jan 5 2024 10:00');
@@ -215,12 +179,7 @@ test datetime-time-input-rejects-date-form-1 {
 expect error {
     invalid input syntax for type time: "Jan 5 2024 10:00"
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-time-input-rejects-date-form-2 {
     CREATE TABLE t(tm time);
     INSERT INTO t VALUES ('10:00 Jan 5 2024');
@@ -229,12 +188,7 @@ test datetime-time-input-rejects-date-form-2 {
 expect error {
     invalid input syntax for type time: "10:00 Jan 5 2024"
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-time-input-rejects-date-form-3 {
     CREATE TABLE t(tm time);
     INSERT INTO t VALUES ('2024-01-05T10:00');
@@ -243,12 +197,7 @@ test datetime-time-input-rejects-date-form-3 {
 expect error {
     invalid input syntax for type time: "2024-01-05T10:00"
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-time-input-rejects-date-form-4 {
     CREATE TABLE t(tm time);
     INSERT INTO t VALUES ('10:00 2024-01-05');
@@ -257,12 +206,7 @@ test datetime-time-input-rejects-date-form-4 {
 expect error {
     invalid input syntax for type time: "10:00 2024-01-05"
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-@compat-gap "type:time"
 test datetime-time-input-rejects-date-form-5 {
     CREATE TABLE t(tm time);
     INSERT INTO t VALUES ('20240105 10:00');
@@ -271,55 +215,51 @@ test datetime-time-input-rejects-date-form-5 {
 expect error {
     invalid input syntax for type time: "20240105 10:00"
 }
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
-}
 
-# PostgreSQL accepts the values below. Turso stores these types as text that
-# must sort in time order, which these values would not, so it rejects them.
-
-@compat-gap "type:date"
 test datetime-input-rejects-bc {
     CREATE TABLE t (d date);
     INSERT INTO t VALUES ('0044-03-15 BC');
 }
 expect {
 }
-@sqlstate 22007
-expect @tursopg error {
-    BC dates are not supported for type date
+
+test datetime-input-accepts-bc {
+    CREATE TABLE t (d date);
+    INSERT INTO t VALUES ('0044-03-15 BC');
+    SELECT d FROM t;
+}
+expect {
+    0044-03-15 BC
 }
 
-@skip-if postgres "PostgreSQL accepts years past 9999"
-test datetime-input-rejects-year-past-9999 {
+test datetime-input-accepts-year-past-9999 {
     CREATE TABLE t (ts timestamp);
     INSERT INTO t VALUES ('10000-01-01 00:00:00');
+    SELECT ts FROM t;
 }
-expect error {
-    years must be written with 4 digits
+expect {
+    10000-01-01 00:00:00
 }
 
-@skip-if postgres "PostgreSQL accepts infinity"
-test datetime-input-rejects-infinity {
+test datetime-input-accepts-infinity {
     CREATE TABLE t (ts timestamp);
-    INSERT INTO t VALUES ('infinity');
+    INSERT INTO t VALUES ('infinity'), ('-infinity');
+    SELECT ts FROM t ORDER BY ts;
 }
-expect error {
-    the timestamp value "infinity" is not supported
+expect {
+    -infinity
+    infinity
 }
 
 # PostgreSQL reads `z10` as a POSIX time zone 10 hours behind UTC, so this is
-# midnight in that zone: 2024-01-05 00:00:00 as a timestamp. Time zones are not
-# supported yet; reading `z` as UTC followed by 10:00 would give 10:00:00.
-
-@skip-if postgres "PostgreSQL reads z10 as a time zone"
-test datetime-input-rejects-posix-time-zone {
+# midnight in that zone: 2024-01-05 00:00:00 as a timestamp.
+test datetime-input-reads-a-posix-time-zone {
     CREATE TABLE t (ts timestamp);
     INSERT INTO t VALUES ('2024-01-05 z10:00');
+    SELECT ts FROM t;
 }
-expect error {
-    invalid input syntax for type timestamp: "2024-01-05 z10:00"
+expect {
+    2024-01-05 00:00:00
 }
 
 # A string compared with a date or time column is read as a value of the
@@ -472,7 +412,6 @@ setup datetime-compare-date-index {
     INSERT INTO ts VALUES (1, '2024-01-05 00:00:00', '2024-01-05 00:00:00+00'), (2, '2024-01-05 12:00:00', '2024-01-05 14:00:00+02');
 }
 
-@compat-gap "operator:date = timestamp"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-eq-timestamp-scan {
     SELECT d.id, ts.id FROM d, ts WHERE d.d = ts.ts ORDER BY d.id, ts.id;
@@ -480,12 +419,7 @@ test datetime-compare-date-eq-timestamp-scan {
 expect {
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamp
-}
 
-@compat-gap "operator:date < timestamp"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-lt-timestamp-scan {
     SELECT d.id, ts.id FROM d, ts WHERE d.d < ts.ts ORDER BY d.id, ts.id;
@@ -495,12 +429,7 @@ expect {
     1|2
     2|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamp
-}
 
-@compat-gap "operator:date >= timestamp"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-ge-timestamp-scan {
     SELECT d.id, ts.id FROM d, ts WHERE d.d >= ts.ts ORDER BY d.id, ts.id;
@@ -510,12 +439,7 @@ expect {
     3|1
     3|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamp
-}
 
-@compat-gap "operator:date = timestamptz"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-eq-timestamptz-scan {
     SELECT d.id, ts.id FROM d, ts WHERE d.d = ts.tz ORDER BY d.id, ts.id;
@@ -523,12 +447,7 @@ test datetime-compare-date-eq-timestamptz-scan {
 expect {
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamptz
-}
 
-@compat-gap "operator:date <> timestamptz"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-ne-timestamptz-scan {
     SELECT d.id, ts.id FROM d, ts WHERE d.d <> ts.tz ORDER BY d.id, ts.id;
@@ -540,12 +459,7 @@ expect {
     3|1
     3|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamptz
-}
 
-@compat-gap "operator:date <= timestamptz"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-le-timestamptz-scan {
     SELECT d.id, ts.id FROM d, ts WHERE d.d <= ts.tz ORDER BY d.id, ts.id;
@@ -556,12 +470,7 @@ expect {
     2|1
     2|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamptz
-}
 
-@compat-gap "operator:date > timestamptz"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-gt-timestamptz-scan {
     SELECT d.id, ts.id FROM d, ts WHERE d.d > ts.tz ORDER BY d.id, ts.id;
@@ -570,12 +479,7 @@ expect {
     3|1
     3|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamptz
-}
 
-@compat-gap "operator:timestamp > date"
 @setup datetime-compare-date-no-index
 test datetime-compare-timestamp-gt-date-scan {
     SELECT ts.id, d.id FROM d, ts WHERE ts.ts > d.d ORDER BY ts.id, d.id;
@@ -584,10 +488,6 @@ expect {
     1|1
     2|1
     2|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamp with type date
 }
 
 @compat-gap "operator:timestamptz = date"
@@ -603,7 +503,6 @@ expect @tursopg error {
     cannot compare type timestamptz with type date
 }
 
-@compat-gap "operator:date >= timestamp"
 @setup datetime-compare-date-no-index
 test datetime-compare-date-between-timestamps-scan {
     SELECT id FROM d WHERE d BETWEEN CAST('2024-01-04 12:00:00' AS timestamp) AND CAST('2024-01-06 00:00:00' AS timestamp) ORDER BY id;
@@ -612,12 +511,7 @@ expect {
     2
     3
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamp
-}
 
-@compat-gap "operator:date = timestamp"
 @setup datetime-compare-date-index
 test datetime-compare-date-eq-timestamp-index {
     SELECT d.id, ts.id FROM d, ts WHERE d.d = ts.ts ORDER BY d.id, ts.id;
@@ -625,12 +519,7 @@ test datetime-compare-date-eq-timestamp-index {
 expect {
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamp
-}
 
-@compat-gap "operator:date < timestamp"
 @setup datetime-compare-date-index
 test datetime-compare-date-lt-timestamp-index {
     SELECT d.id, ts.id FROM d, ts WHERE d.d < ts.ts ORDER BY d.id, ts.id;
@@ -640,12 +529,7 @@ expect {
     1|2
     2|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamp
-}
 
-@compat-gap "operator:date >= timestamp"
 @setup datetime-compare-date-index
 test datetime-compare-date-ge-timestamp-index {
     SELECT d.id, ts.id FROM d, ts WHERE d.d >= ts.ts ORDER BY d.id, ts.id;
@@ -655,12 +539,7 @@ expect {
     3|1
     3|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamp
-}
 
-@compat-gap "operator:date = timestamptz"
 @setup datetime-compare-date-index
 test datetime-compare-date-eq-timestamptz-index {
     SELECT d.id, ts.id FROM d, ts WHERE d.d = ts.tz ORDER BY d.id, ts.id;
@@ -668,12 +547,7 @@ test datetime-compare-date-eq-timestamptz-index {
 expect {
     2|1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamptz
-}
 
-@compat-gap "operator:date <> timestamptz"
 @setup datetime-compare-date-index
 test datetime-compare-date-ne-timestamptz-index {
     SELECT d.id, ts.id FROM d, ts WHERE d.d <> ts.tz ORDER BY d.id, ts.id;
@@ -685,12 +559,7 @@ expect {
     3|1
     3|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamptz
-}
 
-@compat-gap "operator:date <= timestamptz"
 @setup datetime-compare-date-index
 test datetime-compare-date-le-timestamptz-index {
     SELECT d.id, ts.id FROM d, ts WHERE d.d <= ts.tz ORDER BY d.id, ts.id;
@@ -701,12 +570,7 @@ expect {
     2|1
     2|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamptz
-}
 
-@compat-gap "operator:date > timestamptz"
 @setup datetime-compare-date-index
 test datetime-compare-date-gt-timestamptz-index {
     SELECT d.id, ts.id FROM d, ts WHERE d.d > ts.tz ORDER BY d.id, ts.id;
@@ -715,12 +579,7 @@ expect {
     3|1
     3|2
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamptz
-}
 
-@compat-gap "operator:timestamp > date"
 @setup datetime-compare-date-index
 test datetime-compare-timestamp-gt-date-index {
     SELECT ts.id, d.id FROM d, ts WHERE ts.ts > d.d ORDER BY ts.id, d.id;
@@ -729,10 +588,6 @@ expect {
     1|1
     2|1
     2|2
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamp with type date
 }
 
 @compat-gap "operator:timestamptz = date"
@@ -748,7 +603,6 @@ expect @tursopg error {
     cannot compare type timestamptz with type date
 }
 
-@compat-gap "operator:date >= timestamp"
 @setup datetime-compare-date-index
 test datetime-compare-date-between-timestamps-index {
     SELECT id FROM d WHERE d BETWEEN CAST('2024-01-04 12:00:00' AS timestamp) AND CAST('2024-01-06 00:00:00' AS timestamp) ORDER BY id;
@@ -757,12 +611,7 @@ expect {
     2
     3
 }
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type date with type timestamp
-}
 
-@compat-gap "type:time"
 test datetime-compare-date-with-time-is-an-error {
     CREATE TABLE d (d date);
     SELECT * FROM d WHERE d = CAST('10:00' AS time);
@@ -770,10 +619,6 @@ test datetime-compare-date-with-time-is-an-error {
 @sqlstate 42883
 expect error {
     operator does not exist: date = time without time zone
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 # The order of the fields matters: `T` needs a date before it and a time after it,
@@ -808,7 +653,6 @@ expect {
     11|2024-01-05 22:00:00
 }
 
-@compat-gap "type:time"
 test datetime-input-time-with-t {
     CREATE TABLE t(id int, tm time);
     INSERT INTO t VALUES (1, 'T 10:00'), (2, 'T10:00 PM'), (3, '2024-01-05 10:00');
@@ -818,10 +662,6 @@ expect {
     1|10:00:00
     2|22:00:00
     3|10:00:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 test datetime-input-rejects-order-2024-01-05t {
@@ -905,7 +745,6 @@ expect error {
     invalid input syntax for type date: "10:00 2024-01-05"
 }
 
-@compat-gap "type:time"
 test datetime-input-rejects-order-time-after-am-pm-and-date {
     CREATE TABLE t(tm time);
     INSERT INTO t VALUES ('2024-01-05 PM 10:00');
@@ -913,10 +752,6 @@ test datetime-input-rejects-order-time-after-am-pm-and-date {
 @sqlstate 22007
 expect error {
     invalid input syntax for type time: "2024-01-05 PM 10:00"
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 # A timestamp compared with a timestamptz works in tursopg only because the
@@ -1002,6 +837,32 @@ expect error {
     functions in index predicate must be marked IMMUTABLE
 }
 
+# PostgreSQL binds the names of all the expressions of an index before it
+# checks that they are immutable, so an unknown column is the error.
+
+test datetime-compare-ts-tz-partial-index-unknown-column-in-expression-comes-first {
+    CREATE TABLE iu (ts timestamp, tz timestamptz);
+    CREATE INDEX iu_i ON iu ((nosuch + 1)) WHERE ts < tz;
+}
+@sqlstate 42703
+expect error {}
+
+test datetime-compare-ts-tz-index-expression-unknown-column-in-later-expression-comes-first {
+    CREATE TABLE iv (ts timestamp, tz timestamptz);
+    CREATE INDEX iv_i ON iv ((ts < tz), (nosuch + 1));
+}
+@sqlstate 42703
+expect error {}
+
+test datetime-compare-ts-tz-partial-index-predicate-is-checked-before-expression {
+    CREATE TABLE iw (ts timestamp, tz timestamptz);
+    CREATE INDEX iw_i ON iw ((ts < tz)) WHERE ts < tz;
+}
+@sqlstate 42P17
+expect error {
+    functions in index predicate must be marked IMMUTABLE
+}
+
 test datetime-compare-ts-tz-index-expression-case-operand-is-an-error {
     CREATE TABLE ic (ts timestamp);
     CREATE INDEX ic_i ON ic ((CASE ts WHEN '2026-01-01+00'::timestamptz THEN 1 END));
@@ -1029,7 +890,6 @@ expect {
     2026-02-01 00:00:00
 }
 
-@compat-gap "operator:timestamp UNION timestamptz"
 @setup datetime-compare-ts-tz
 test datetime-result-union {
     SELECT ts FROM a UNION SELECT tz FROM b ORDER BY 1;
@@ -1038,10 +898,6 @@ expect {
     2024-01-05 09:00:00+00
     2024-01-05 10:00:00+00
     2024-01-05 11:00:00+00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type timestamp with type timestamptz
 }
 
 @compat-gap "operator:timestamp JOIN USING timestamptz"

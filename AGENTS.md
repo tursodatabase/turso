@@ -36,14 +36,28 @@ A release build takes several times longer than a debug build and doubles the si
   .sqltest test.
 - Databases and sidecar files that older Turso versions wrote open in newer versions,
   except for files written by features listed in `docs/sql-reference/experimental-features.mdx`.
+- The PostgreSQL frontend and all PostgreSQL-specific code have no backward-compatibility
+  guarantee. A change can break databases, catalog tables, SQL behavior or APIs that only
+  the PostgreSQL frontend uses. Do not add migration code or compatibility shims for them,
+  and do not report such breaks as problems in reviews.
 - If a change alters SQL or CLI behavior that users can see, update the matching page in
   `docs/sql-reference/` in the same commit.
 - `bindings/rust` and `serverless/rust` have the same public API. When you change the API
   of one, make the same change to the other in the same commit.
 - When behavior differs between the SQLite frontend and the PostgreSQL frontend, add a
-  method to the `Dialect` trait in `core/dialect/`. The default implementation
-  matches SQLite. `PostgresDialect` overrides it.
+  method to the `Dialect` trait in `core/dialect/`. A method that accepts or refuses a
+  statement goes in the `DialectChecks` trait instead and returns `Result<()>`, not a
+  `bool`. Methods of `Dialect`, `DialectChecks` and `DialectTyping` have no default
+  implementations and no fallbacks: declare a new method without a body, and implement
+  it explicitly in every dialect, so that each dialect decides it. A test dialect writes
+  the methods where it differs, and forwards the others with `#[turso_macros::delegate]`.
+  `scripts/lint/run.sh` refuses a default in these traits. It cannot see a check that
+  is written as a `bool` method of `Dialect`.
+- A read-only open of a database is not relevant for the PostgreSQL frontend at this
+  time. Do not add code or tests for a case that only a read-only open shows, and do not
+  report such a case as a problem in reviews.
 - Put PostgreSQL code in `postgres/`.
+- A new PostgreSQL function needs its rows of `pg_proc` in `postgres/frontend/procs.rs`, so that the resolver chooses the row of each call. Do not add a function to `LEGACY_FUNCTIONS` or a rule for it to `function_choice.rs`.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).
 - When code hand-codes a PostgreSQL rule because Turso lacks the PostgreSQL facility
@@ -55,6 +69,9 @@ A release build takes several times longer than a debug build and doubles the si
   new one, such as `FIXME(pg-search-path)`. Check each PostgreSQL fact in the
   comment against PostgreSQL itself, for example with a catalog query.
 - For an impossible state, use an assertion.
+- When a type implements a trait by calling the same methods on an inner value, put
+  `#[turso_macros::delegate(to = ..)]` on the impl and write only the methods that do
+  something else. The trait needs `#[turso_macros::delegatable(module = ..)]`.
 - When a function has a precondition, a postcondition or an invariant that a comment
   states, write it as a spec with `#[turso_macros::spec(requires: .., ensures: ..)]`.
   Specs run only with `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
@@ -75,6 +92,13 @@ A release build takes several times longer than a debug build and doubles the si
   instead of a rule in this file. Put shared matchers in `scripts/lint/utils/`. Use dylint only
   when the rule needs type information. Run the rules with `scripts/lint/run.sh`.
 - In a file, place each function below the functions that call it.
+- Give each item and field that you add, or whose declaration you change, the lowest
+  visibility that its uses need: private, `pub(super)`, `pub(crate)` or `pub`. A module
+  needs the visibility that its items need. If an item needs more visibility, for example
+  because it is public API, write `#[turso_macros::keep_visibility("reason")]` on it. For a
+  field, write `#[keep_visibility("reason")]` on the field and
+  `#[derive(turso_macros::KeepVisibility)]` on its struct. `scripts/lint/visibility.sh`
+  checks this rule, and `scripts/lint/visibility.sh --fix` changes the visibilities.
 - Before you open a pull request, run `scripts/new-definitions.sh`. For each new
   definition, search for an existing function or type that does the same job, and use it
   instead. Inline a new function that has one caller if its name does not make the

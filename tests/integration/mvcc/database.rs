@@ -2185,6 +2185,34 @@ fn mvcc_reset_after_vacuum_clears_checkpointed_empty_version_buckets() {
     }
 }
 
+/// Each statement opens its index cursors with a new IndexInfo. The keys of an index share
+/// one IndexInfo, so that the index does not keep a copy for each statement that wrote to it.
+#[test]
+fn mvcc_index_keys_of_many_statements_share_one_index_info() {
+    let db = MvccTestDb::new();
+    db.conn
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    db.conn.execute("CREATE INDEX idx_t_v ON t(v)").unwrap();
+    for i in 0..4 {
+        db.conn
+            .execute(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .unwrap();
+    }
+
+    let indexes = db.mvcc_store.index_rows.iter().collect::<Vec<_>>();
+    assert_eq!(indexes.len(), 1, "only idx_t_v has keys");
+    let keys = indexes[0].value();
+    assert_eq!(keys.len(), 4);
+    let first = keys.front().unwrap();
+    for key in keys.iter() {
+        assert!(
+            Arc::ptr_eq(&key.key().metadata, &first.key().metadata),
+            "the keys of the index must share one IndexInfo"
+        );
+    }
+}
+
 /// Reads the schema from the B-tree image, as VACUUM does after it rewrote it,
 /// instead of from the MVCC store.
 fn reparse_physical_schema(conn: &Arc<Connection>) -> Arc<Schema> {
@@ -4316,6 +4344,29 @@ fn test_sequence_watermark_tracks_nextval_allocations() {
     writer.execute("COMMIT").unwrap();
     let rows = get_rows(&observer, "SELECT sequence_watermark_experimental('s')");
     assert_eq!(rows[0][0].as_int().unwrap(), 3);
+}
+
+#[test]
+fn test_sequence_state_read_in_a_transaction_sees_nextval_of_other_connections() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let reader = db.connect();
+    let writer = db.connect();
+    reader.execute("CREATE SEQUENCE s START WITH 1").unwrap();
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    let rows = get_rows(&reader, "SELECT last_value, is_called FROM s");
+    assert_eq!(rows[0][0].as_int().unwrap(), 1);
+    assert_eq!(rows[0][1].as_int().unwrap(), 0);
+
+    let rows = get_rows(&writer, "SELECT nextval('s')");
+    assert_eq!(rows[0][0].as_int().unwrap(), 1);
+    let rows = get_rows(&writer, "SELECT nextval('s')");
+    assert_eq!(rows[0][0].as_int().unwrap(), 2);
+
+    let rows = get_rows(&reader, "SELECT last_value, is_called FROM s");
+    assert_eq!(rows[0][0].as_int().unwrap(), 2);
+    assert_eq!(rows[0][1].as_int().unwrap(), 1);
+    reader.execute("COMMIT").unwrap();
 }
 
 /// What this test checks: a sync-style cursor that bounds its scan by
@@ -9998,34 +10049,6 @@ fn test_drop_recreate_indexed_table_many_inserts_restart() {
     }
 }
 
-/// What this test checks: CREATE TYPE (which writes to __turso_internal_types,
-/// not sqlite_schema) is visible to a second connection under MVCC.
-/// Why this matters: The commit phase must detect schema changes even when no
-/// rows are written to sqlite_schema. Without the fix, did_commit_schema_change
-/// stayed false and the second connection never reloaded the schema.
-#[test]
-fn test_create_type_visible_to_second_connection_under_mvcc() {
-    let db =
-        MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_custom_types(true));
-
-    // conn1: define a custom type
-    let conn1 = db.connect();
-    conn1
-        .execute("CREATE TYPE my_uint(value any) BASE text ENCODE my_uint_enc(value) DECODE CAST(my_uint_dec(value) AS text)")
-        .unwrap();
-    conn1.close().unwrap();
-
-    // conn2: the type should be visible without reopening the database
-    let conn2 = db.connect();
-    let rows = get_rows(
-        &conn2,
-        "SELECT name FROM sqlite_turso_types WHERE name LIKE 'my_uint%'",
-    );
-    assert_eq!(rows.len(), 1, "CREATE TYPE should be visible to conn2");
-    assert_eq!(rows[0][0].to_string(), "my_uint(value any)");
-    conn2.close().unwrap();
-}
-
 /// Dropped roots that are still live roots must not be walked twice.
 #[test]
 fn test_integrity_check_ignores_dropped_root_that_is_live_after_recovery() {
@@ -11226,14 +11249,9 @@ fn busy_from_log_tx_does_not_block_subsequent_commit(group_commit: bool) {
 /// finishes.
 #[test]
 fn logical_log_offset_advances_only_after_on_log_write_complete() {
-    use turso_core::io::FileSyncType;
     use turso_core::mvcc;
-    use turso_core::mvcc::database::{LogRecord, RowVersion};
-    use turso_core::mvcc::persistent_storage::logical_log::{LogHeader, OnSerializationComplete};
     use turso_core::mvcc::persistent_storage::DurableStorage;
-    use turso_core::storage::sqlite3_ondisk::DatabaseHeader;
-    use turso_core::EncryptionContext;
-    use turso_core::{CheckpointResult, File, Result, IO};
+    use turso_core::{Result, IO};
 
     #[derive(Debug)]
     struct DeferredOnLogWriteCompleteStorage {
@@ -11261,34 +11279,8 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
             self.advances.load(Ordering::Acquire)
         }
     }
+    #[turso_macros::delegate(to = *self.inner)]
     impl DurableStorage for DeferredOnLogWriteCompleteStorage {
-        fn serialize_row_version(
-            &self,
-            log_record: &mut LogRecord,
-            row_id: &RowID,
-            row_version: &RowVersion,
-            portable_extension: Option<&[u8]>,
-        ) -> Result<()> {
-            self.inner
-                .serialize_row_version(log_record, row_id, row_version, portable_extension)
-        }
-        fn serialize_database_header(
-            &self,
-            log_record: &mut LogRecord,
-            header: &DatabaseHeader,
-        ) -> Result<()> {
-            self.inner.serialize_database_header(log_record, header)
-        }
-        fn log_tx(
-            &self,
-            m: LogRecord,
-            c: OnSerializationComplete<'_>,
-        ) -> Result<(Completion, u64)> {
-            self.inner.log_tx(m, c)
-        }
-        fn upgrade_header_for_log_tx(&self, m: &LogRecord) -> Result<Option<Completion>> {
-            self.inner.upgrade_header_for_log_tx(m)
-        }
         fn on_log_write_complete(&self) -> Result<Completion> {
             if self.arm.swap(false, Ordering::AcqRel) {
                 let c = Completion::new_wait();
@@ -11297,66 +11289,12 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
             }
             self.inner.on_log_write_complete()
         }
-        fn sync(&self, t: FileSyncType) -> Result<Completion> {
-            self.inner.sync(t)
-        }
-        fn update_header(&self) -> Result<Completion> {
-            self.inner.update_header()
-        }
-        fn truncate(
-            &self,
-            checkpointed_through_ts: u64,
-        ) -> Result<(
-            Completion,
-            turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
-        )> {
-            self.inner.truncate(checkpointed_through_ts)
-        }
-        fn finish_truncate(&self) {
-            self.inner.finish_truncate()
-        }
-        fn reset_to_fresh_header(&self) -> Result<Completion> {
-            self.inner.reset_to_fresh_header()
-        }
-        fn get_logical_log_file(&self) -> Arc<dyn File> {
-            self.inner.get_logical_log_file()
-        }
-        fn logical_log_offset(&self) -> u64 {
-            self.inner.logical_log_offset()
-        }
-        fn should_checkpoint(&self) -> bool {
-            self.inner.should_checkpoint()
-        }
-        fn set_checkpoint_threshold(&self, t: i64) {
-            self.inner.set_checkpoint_threshold(t)
-        }
-        fn checkpoint_threshold(&self) -> i64 {
-            self.inner.checkpoint_threshold()
-        }
         fn advance_logical_log_offset_after_success(&self, b: u64) -> Result<()> {
             if self.pending.lock().as_ref().is_some_and(|c| !c.finished()) {
                 panic!("logical log offset advanced before on_log_write_complete finished");
             }
             self.advances.fetch_add(1, Ordering::AcqRel);
             self.inner.advance_logical_log_offset_after_success(b)
-        }
-        fn discard_pending_log_write(&self) -> Result<()> {
-            self.inner.discard_pending_log_write()
-        }
-        fn restore_logical_log_state_after_recovery(&self, o: u64, c: u32) {
-            self.inner.restore_logical_log_state_after_recovery(o, c)
-        }
-        fn set_header(&self, h: LogHeader) {
-            self.inner.set_header(h)
-        }
-        fn on_checkpoint_start(&self) -> Result<()> {
-            self.inner.on_checkpoint_start()
-        }
-        fn on_checkpoint_end(&self, r: Result<&CheckpointResult>) -> Result<()> {
-            self.inner.on_checkpoint_end(r)
-        }
-        fn encryption_ctx(&self) -> Option<EncryptionContext> {
-            self.inner.encryption_ctx()
         }
     }
 

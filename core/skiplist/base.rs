@@ -609,7 +609,7 @@ where
     /// Returns the entry with the largest key.
     pub fn back<'a: 'g, 'g>(&'a self, guard: &'g Guard) -> Option<Entry<'a, 'g, K, V, C, A>> {
         self.check_guard(guard);
-        let n = self.search_bound::<K>(Bound::Unbounded, true, guard)?;
+        let n = self.search_bound::<K, true>(Bound::Unbounded, guard)?;
         Some(Entry {
             parent: self,
             node: n,
@@ -637,7 +637,7 @@ where
         Q: ?Sized,
     {
         self.check_guard(guard);
-        let n = self.search_bound(Bound::Included(key), false, guard)?;
+        let n = self.search_bound::<_, false>(Bound::Included(key), guard)?;
         if !self.comparator.equivalent(&n.key, key) {
             return None;
         }
@@ -662,7 +662,7 @@ where
         Q: ?Sized,
     {
         self.check_guard(guard);
-        let n = self.search_bound(bound, false, guard)?;
+        let n = self.search_bound::<_, false>(bound, guard)?;
         Some(Entry {
             parent: self,
             node: n,
@@ -683,7 +683,7 @@ where
         Q: ?Sized,
     {
         self.check_guard(guard);
-        let n = self.search_bound(bound, true, guard)?;
+        let n = self.search_bound::<_, true>(bound, guard)?;
         Some(Entry {
             parent: self,
             node: n,
@@ -900,7 +900,7 @@ where
             // If `curr` is marked, that means `pred` is removed and we have to use
             // a key search.
             if curr.tag() == 1 {
-                return self.search_bound(lower_bound, false, guard);
+                return self.search_after_removed_node(lower_bound, guard);
             }
 
             while let Some(c) = NodeRef::from_shared(curr) {
@@ -914,7 +914,7 @@ where
                     } else {
                         // On failure, we cannot do anything reasonable to continue
                         // searching from the current position. Restart the search.
-                        return self.search_bound(lower_bound, false, guard);
+                        return self.search_after_removed_node(lower_bound, guard);
                     }
                 }
 
@@ -925,18 +925,36 @@ where
         }
     }
 
+    /// The key search of [Self::next_node] after it finds a removed node.
+    ///
+    /// A removal during a step is rare. A cold function keeps the search out of each inlined
+    /// copy of [Self::next_node], so that the steps stay small.
+    #[cold]
+    #[inline(never)]
+    fn search_after_removed_node<'a>(
+        &'a self,
+        lower_bound: Bound<&K>,
+        guard: &'a Guard,
+    ) -> Option<NodeRef<'a, K, V>> {
+        self.search_bound::<_, false>(lower_bound, guard)
+    }
+
     /// Searches for first/last node that is greater/less/equal to a key in the skip list.
     ///
-    /// If `upper_bound == true`: the last node less than (or equal to) the key.
+    /// If `UPPER_BOUND` is true: the last node less than (or equal to) the key.
     ///
-    /// If `upper_bound == false`: the first node greater than (or equal to) the key.
+    /// If `UPPER_BOUND` is false: the first node greater than (or equal to) the key.
     ///
     /// This is unsafe because the returned nodes are bound to the lifetime of
     /// the `SkipList`, not the `Guard`.
-    fn search_bound<'a, Q>(
+    ///
+    /// Always inlined, so that each caller has a copy for its bound and its direction. When
+    /// the compiler decides alone, the decision changes with the split of the crate into
+    /// codegen units, and a change in another module can make a search slower.
+    #[inline(always)]
+    fn search_bound<'a, Q, const UPPER_BOUND: bool>(
         &'a self,
         bound: Bound<&Q>,
-        upper_bound: bool,
         guard: &'a Guard,
     ) -> Option<NodeRef<'a, K, V>>
     where
@@ -1001,7 +1019,7 @@ where
                         // The condition determines whether we should stop the search. For the upper
                         // bound, we return the last node before the condition became true. For the
                         // lower bound, we return the first node after the condition became true.
-                        if upper_bound {
+                        if UPPER_BOUND {
                             if !below_upper_bound(&self.comparator, &bound, &c.key) {
                                 break;
                             }
@@ -1332,7 +1350,7 @@ where
             // level.
             // TODO(Amanieu): can we use relaxed ordering here?
             if n.get_level(height - 1).load(Ordering::SeqCst, guard).tag() == 1 {
-                self.search_bound(Bound::Included(&n.key), false, guard);
+                self.search_bound::<_, false>(Bound::Included(&n.key), guard);
             }
 
             // Finally, return the new entry.
@@ -1467,7 +1485,7 @@ where
                             n.decrement(&self.alloc, guard);
                         } else {
                             // Failed! Just repeat the search to completely unlink the node.
-                            self.search_bound(Bound::Included(key), false, guard);
+                            self.search_bound::<_, false>(Bound::Included(key), guard);
                             break;
                         }
                     }
@@ -1685,7 +1703,7 @@ where
 
             // Search for the key to unlink the node from the skip list.
             self.parent
-                .search_bound(Bound::Included(&self.node.key), false, self.guard);
+                .search_bound::<_, false>(Bound::Included(&self.node.key), self.guard);
 
             true
         } else {
@@ -1761,7 +1779,7 @@ where
     pub fn prev(&self) -> Option<Self> {
         let n = self
             .parent
-            .search_bound(Bound::Excluded(&self.node.key), true, self.guard)?;
+            .search_bound::<_, true>(Bound::Excluded(&self.node.key), self.guard)?;
         Some(Entry {
             parent: self.parent,
             node: n,
@@ -1854,7 +1872,7 @@ where
 
             // Search for the key to unlink the node from the skip list.
             self.parent
-                .search_bound(Bound::Included(&self.node.key), false, guard);
+                .search_bound::<_, false>(Bound::Included(&self.node.key), guard);
 
             true
         } else {
@@ -1939,7 +1957,7 @@ where
             loop {
                 n = self
                     .parent
-                    .search_bound(Bound::Excluded(&n.key), true, guard)?;
+                    .search_bound::<_, true>(Bound::Excluded(&n.key), guard)?;
                 if let Some(e) = RefEntry::try_acquire(self.parent, n) {
                     return Some(e);
                 }
@@ -1995,10 +2013,10 @@ where
         self.tail = match self.tail {
             Some(n) => self
                 .parent
-                .search_bound(Bound::Excluded(&n.key), true, self.guard),
+                .search_bound::<_, true>(Bound::Excluded(&n.key), self.guard),
             None => self
                 .parent
-                .search_bound::<K>(Bound::Unbounded, true, self.guard),
+                .search_bound::<K, true>(Bound::Unbounded, self.guard),
         };
         if let (Some(h), Some(t)) = (self.head, self.tail) {
             if self.parent.comparator.compare(&h.key, &t.key).is_ge() {
@@ -2160,7 +2178,7 @@ where
                 .next_node(n.as_tower(), Bound::Excluded(&n.key), self.guard),
             None => self
                 .parent
-                .search_bound(self.range.start_bound(), false, self.guard),
+                .search_bound::<_, false>(self.range.start_bound(), self.guard),
         };
         if let Some(h) = self.head {
             match self.tail {
@@ -2199,10 +2217,10 @@ where
         self.tail = match self.tail {
             Some(n) => self
                 .parent
-                .search_bound::<K>(Bound::Excluded(&n.key), true, self.guard),
+                .search_bound::<K, true>(Bound::Excluded(&n.key), self.guard),
             None => self
                 .parent
-                .search_bound(self.range.end_bound(), true, self.guard),
+                .search_bound::<_, true>(self.range.end_bound(), self.guard),
         };
         if let Some(t) = self.tail {
             match self.head {

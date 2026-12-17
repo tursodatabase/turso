@@ -1,9 +1,9 @@
 use super::*;
 use crate::namespace::NamespaceId;
 use crate::translate::roles;
-use crate::translate::sequence::emit_sequence_descriptor_literals;
+use crate::translate::sequence::emit_backing_table_row_insert;
 use crate::vdbe::builder::CursorType;
-use crate::vdbe::insn::{to_u32, InsertFlags, RegisterOrLiteral};
+use crate::vdbe::insn::RegisterOrLiteral;
 
 /// The base logic for translating LIKE and GLOB expressions.
 /// The logic for handling "NOT LIKE" is different depending on whether the expression
@@ -62,11 +62,7 @@ pub(super) fn translate_like_base(
                 constant_mask,
                 start_reg: crate::vdbe::insn::to_u32(start_reg),
                 dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
-                    func: Func::Scalar(func),
-                    arg_count,
-                    collation: CollationSeq::BINARY,
-                },
+                func: FuncCtx::new(Func::Scalar(func), arg_count),
             });
         }
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
@@ -94,11 +90,7 @@ pub(super) fn translate_like_base(
                 constant_mask: 0,
                 start_reg: crate::vdbe::insn::to_u32(start_reg),
                 dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx {
-                    func,
-                    arg_count,
-                    collation: CollationSeq::BINARY,
-                },
+                func: FuncCtx::new(func, arg_count),
             });
         }
     }
@@ -245,10 +237,13 @@ pub(super) fn translate_sequence_function(
         translate_expr(program, referenced_tables, arg, start_reg + i, resolver)?;
     }
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     if is_nextval {
+        // nextval() can fail at runtime with SequenceExhausted. It emits
+        // SequenceComputeNext instead of Insn::Function, so mark the program
+        // as may-abort here so multi-write statements open a statement journal.
+        program.mark_may_abort();
         crate::translate::sequence::emit_disk_read_nextval(
             program,
             resolver,
@@ -320,23 +315,14 @@ pub(super) fn translate_sequence_function(
                 value: 1,
             });
         }
-        emit_sequence_descriptor_literals(program, &seq_arc, col_base + 2);
-
-        let record_reg = program.alloc_register();
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(col_base),
-            count: 7,
-            dest_reg: to_u32(record_reg),
-            index_name: None,
-            affinity_str: None,
-        });
-        program.emit_insn(Insn::Insert {
-            cursor: cursor_id,
-            key_reg: start_reg + 1,
-            record_reg,
-            flag: InsertFlags::new().require_seek().skip_all_change_counts(),
-            table_name: normalized_name.clone(),
-        });
+        emit_backing_table_row_insert(
+            program,
+            cursor_id,
+            &seq_arc,
+            col_base,
+            start_reg + 1,
+            &normalized_name,
+        );
         program.emit_insn(Insn::SetSequenceCurrval {
             db: database_id,
             namespace: namespace.id,
@@ -355,7 +341,7 @@ pub(super) fn translate_sequence_function(
             database_id,
             &mangled_seq_name,
             start_reg + 1,
-        )?;
+        );
     }
 
     Ok(target_register)
@@ -377,7 +363,10 @@ pub(crate) fn names_mangled_sequence(args: &[Box<ast::Expr>], resolver: &Resolve
         return false;
     };
     resolver.with_schema(crate::MAIN_DB_ID, |schema| {
-        !schema.demangle_name(&normalize_ident(&name)).0.is_root()
+        !schema
+            .demangle_name(&normalize_ident(resolver.schema().ident_rules(), &name))
+            .0
+            .is_root()
     })
 }
 
@@ -386,14 +375,11 @@ pub(crate) fn qualify_sequence_argument(
     resolver: &Resolver,
 ) -> Option<Box<[Box<ast::Expr>]>> {
     let seq_name_raw = extract_string_literal(args.first()?).ok()?;
-    if seq_name_raw.contains('.') {
+    if seq_name_raw.contains('.') && !seq_name_raw.contains('"') {
         return None;
     }
-    let name = normalize_ident(&seq_name_raw);
-    let (namespace, name) = match resolver.sequence_of_mangled_name(&name) {
-        Some(sequence) => sequence,
-        None => (resolver.find_existing_sequence(&name)?, name),
-    };
+    let (namespace, name) =
+        crate::translate::sequence::resolve_sequence_name(&seq_name_raw, resolver)?;
     let runtime_name = resolver.runtime_sequence_name(namespace, &name);
     let mut args = args.to_vec();
     args[0] = Box::new(ast::Expr::Literal(ast::Literal::String(format!(

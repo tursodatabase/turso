@@ -82,10 +82,6 @@ cat > src/SUMMARY.md << 'EOF'
 - [CREATE TRIGGER](statements/create-trigger.md)
 - [DROP TRIGGER](statements/drop-trigger.md)
 - [CREATE VIRTUAL TABLE](statements/create-virtual-table.md)
-- [CREATE TYPE](statements/create-type.md)
-- [DROP TYPE](statements/drop-type.md)
-- [CREATE DOMAIN](statements/create-domain.md)
-- [DROP DOMAIN](statements/drop-domain.md)
 - [Transactions](statements/transactions.md)
 - [ATTACH DATABASE](statements/attach-database.md)
 - [DETACH DATABASE](statements/detach-database.md)
@@ -101,7 +97,6 @@ cat > src/SUMMARY.md << 'EOF'
 - [Math](functions/math.md)
 - [JSON](functions/json.md)
 - [Window](functions/window.md)
-- [Array](functions/array.md)
 - [Vector](functions/vector.md)
 - [Full-Text Search](functions/fts.md)
 

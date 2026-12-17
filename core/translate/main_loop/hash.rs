@@ -60,7 +60,7 @@ pub(super) enum HashBuildPlan<'a, 'plan> {
 }
 
 impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     /// Capture the immutable inputs needed to decide whether to reuse or build.
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
@@ -326,6 +326,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
                 planner.table_references,
                 cond,
                 skip_to_next,
+                true,
                 &planner.t_ctx.resolver,
             )?;
         }
@@ -565,7 +566,7 @@ pub(super) struct HashProbeSetupEmitter<'a, 'plan> {
 }
 
 impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
         t_ctx: &'a mut TranslateCtx<'plan>,
@@ -827,11 +828,11 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         if build_table_cursor_id.is_some() && !payload_has_build_rowid && !build_table_is_live {
             self.t_ctx
                 .resolver
-                .cache_expr_reg(Cow::Owned(rowid_expr), match_reg, false);
+                .cache_expr_reg(Cow::Owned(rowid_expr), match_reg);
         }
         if let Some(payload_reg) = payload_dest_reg {
             for (i, payload) in payload_columns.iter().enumerate() {
-                let (payload_table_id, expr, is_column) = match payload {
+                let (payload_table_id, expr) = match payload {
                     MaterializedColumnRef::Column {
                         table_id,
                         column_idx,
@@ -844,7 +845,6 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                             column: *column_idx,
                             is_rowid_alias: *is_rowid_alias,
                         },
-                        true,
                     ),
                     MaterializedColumnRef::RowId { table_id } => (
                         *table_id,
@@ -852,21 +852,14 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                             database: None,
                             table: *table_id,
                         },
-                        false,
                     ),
                 };
                 if self.live_table_ids.contains(&payload_table_id) {
                     continue;
                 }
-                if is_column {
-                    self.t_ctx
-                        .resolver
-                        .cache_expr_reg(Cow::Owned(expr), payload_reg + i, true);
-                } else {
-                    self.t_ctx
-                        .resolver
-                        .cache_expr_reg(Cow::Owned(expr), payload_reg + i, false);
-                }
+                self.t_ctx
+                    .resolver
+                    .cache_expr_reg(Cow::Owned(expr), payload_reg + i);
             }
         } else if let Some(build_table_cursor_id) =
             build_table_cursor_id.filter(|_| !build_table_is_live)
@@ -1262,12 +1255,11 @@ impl GraceHashLoop {
             target_pc: grace_advance,
         });
 
-        // Re-position probe cursor via SeekRowid
-        program.emit_insn(Insn::SeekRowid {
-            cursor_id: probe_cursor_id,
-            src_reg: probe_rowid_reg,
-            target_pc: grace_probe_top,
-        });
+        // FULL OUTER emits a probe row that has no match, so the probe cursor
+        // must be on that row before the miss path runs.
+        if is_full_outer {
+            emit_grace_probe_seek(program, probe_cursor_id, probe_rowid_reg, grace_probe_top);
+        }
 
         // For FULL OUTER, HashProbe miss needs to go to the outer-check path
         // (emit unmatched probe row with NULL build columns).
@@ -1290,6 +1282,13 @@ impl GraceHashLoop {
             num_payload: to_u32(num_payload),
             probe_rowid_reg: None, // grace-only: HashGraceLoadPartition already loaded this partition
         });
+
+        // Other join types read the probe row only when it matches, so a probe
+        // row without a match is not read again from the probe table. The
+        // HashNext loop below keeps the cursor on this row for its next matches.
+        if !is_full_outer {
+            emit_grace_probe_seek(program, probe_cursor_id, probe_rowid_reg, grace_probe_top);
+        }
 
         // Jump INTO the shared inner body (conditions, result columns, aggregation).
         // The IfPos dispatch before the main loop's HashNext will route back here.
@@ -1452,4 +1451,19 @@ impl GraceHashLoop {
         program.preassign_label_to_next_insn(grace_done);
         Ok(())
     }
+}
+
+/// Put the probe cursor back on the buffered probe row that the grace loop
+/// is processing.
+fn emit_grace_probe_seek(
+    program: &mut ProgramBuilder,
+    probe_cursor_id: CursorID,
+    probe_rowid_reg: usize,
+    grace_probe_top: BranchOffset,
+) {
+    program.emit_insn(Insn::SeekRowid {
+        cursor_id: probe_cursor_id,
+        src_reg: probe_rowid_reg,
+        target_pc: grace_probe_top,
+    });
 }

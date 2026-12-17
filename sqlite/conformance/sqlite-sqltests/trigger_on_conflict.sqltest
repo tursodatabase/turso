@@ -599,3 +599,67 @@ expect {
     2|1|y
     3|0|x
 }
+
+# A conflict target names columns of the table that the INSERT writes.
+# SQLite resolves it against that table before NEW and OLD, so
+# ON CONFLICT(new.x) of an INSERT into a table named "new" names the column
+# x of that table.
+@cross-check-integrity
+test upsert-target-in-a-table-named-new {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    CREATE TABLE "new"(x UNIQUE, y);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO "new" VALUES(new.b, new.c) ON CONFLICT(new.x) DO UPDATE SET y = excluded.y;
+    END;
+    INSERT INTO t VALUES(1, 10, 'a');
+    INSERT INTO t VALUES(2, 10, 'b');
+    SELECT * FROM "new";
+}
+expect {
+    10|b
+}
+
+@cross-check-integrity
+test upsert-target-in-a-table-named-old {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);
+    CREATE TABLE "old"(x UNIQUE, y);
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN
+        INSERT INTO "old" VALUES(old.b, new.c) ON CONFLICT(old.x) DO UPDATE SET y = excluded.y;
+    END;
+    INSERT INTO t VALUES(1, 10, 'a');
+    UPDATE t SET c = 'b';
+    UPDATE t SET c = 'c';
+    SELECT * FROM "old";
+}
+expect {
+    10|c
+}
+
+# The rewrite of NEW and OLD visits the WHERE of a conflict target before
+# the DO UPDATE SET clause, in the order in which SQLite resolves them. So
+# when both read a column that NEW does not have, the error names the
+# column of the WHERE, as in SQLite.
+test upsert-unknown-new-columns-error-names-the-target-where {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE u(x UNIQUE, y);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO u VALUES(new.b, 1) ON CONFLICT(x) WHERE new.w > 0 DO UPDATE SET y = new.s;
+    END;
+    INSERT INTO t VALUES(1, 10);
+}
+expect error {
+    no such column: new\.w
+}
+
+# NEW in the conflict target of another table cannot match an index of
+# that table.
+test upsert-target-with-the-new-row {
+    CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+    CREATE TABLE u(x UNIQUE);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO u VALUES(new.b) ON CONFLICT(new.b) DO NOTHING;
+    END;
+    INSERT INTO t VALUES(1, 10);
+}
+expect error {
+}

@@ -35,62 +35,36 @@ pub fn parse_vector<'a>(
 }
 
 pub fn vector32(args: &[Register]) -> Result<Value> {
-    if args.len() != 1 {
-        return Err(LimboError::ConversionError(
-            "vector32 requires exactly one argument".to_string(),
-        ));
-    }
-    let value = args[0].get_value();
-    let vector = parse_vector(value, Some(VectorType::Float32Dense))?;
-    let vector = operations::convert::vector_convert(vector, VectorType::Float32Dense)?;
-    Ok(operations::serialize::vector_serialize(vector)?)
+    vector_of_type(args, "vector32", VectorType::Float32Dense)
 }
 
 pub fn vector32_sparse(args: &[Register]) -> Result<Value> {
-    if args.len() != 1 {
-        return Err(LimboError::ConversionError(
-            "vector32_sparse requires exactly one argument".to_string(),
-        ));
-    }
-    let value = args[0].get_value();
-    let vector = parse_vector(value, Some(VectorType::Float32Sparse))?;
-    let vector = operations::convert::vector_convert(vector, VectorType::Float32Sparse)?;
-    Ok(operations::serialize::vector_serialize(vector)?)
+    vector_of_type(args, "vector32_sparse", VectorType::Float32Sparse)
 }
 
 pub fn vector64(args: &[Register]) -> Result<Value> {
-    if args.len() != 1 {
-        return Err(LimboError::ConversionError(
-            "vector64 requires exactly one argument".to_string(),
-        ));
-    }
-    let value = args[0].get_value();
-    let vector = parse_vector(value, Some(VectorType::Float64Dense))?;
-    let vector = operations::convert::vector_convert(vector, VectorType::Float64Dense)?;
-    Ok(operations::serialize::vector_serialize(vector)?)
+    vector_of_type(args, "vector64", VectorType::Float64Dense)
 }
 
 pub fn vector8(args: &[Register]) -> Result<Value> {
-    if args.len() != 1 {
-        return Err(LimboError::ConversionError(
-            "vector8 requires exactly one argument".to_string(),
-        ));
-    }
-    let value = args[0].get_value();
-    let vector = parse_vector(value, Some(VectorType::Float8))?;
-    let vector = operations::convert::vector_convert(vector, VectorType::Float8)?;
-    Ok(operations::serialize::vector_serialize(vector)?)
+    vector_of_type(args, "vector8", VectorType::Float8)
 }
 
 pub fn vector1bit(args: &[Register]) -> Result<Value> {
+    vector_of_type(args, "vector1bit", VectorType::Float1Bit)
+}
+
+/// Converts the one argument of the SQL function `name` to a vector of
+/// `vector_type` and serializes it.
+fn vector_of_type(args: &[Register], name: &str, vector_type: VectorType) -> Result<Value> {
     if args.len() != 1 {
-        return Err(LimboError::ConversionError(
-            "vector1bit requires exactly one argument".to_string(),
-        ));
+        return Err(LimboError::ConversionError(format!(
+            "{name} requires exactly one argument"
+        )));
     }
     let value = args[0].get_value();
-    let vector = parse_vector(value, Some(VectorType::Float1Bit))?;
-    let vector = operations::convert::vector_convert(vector, VectorType::Float1Bit)?;
+    let vector = parse_vector(value, Some(vector_type))?;
+    let vector = operations::convert::vector_convert(vector, vector_type)?;
     Ok(operations::serialize::vector_serialize(vector)?)
 }
 
@@ -120,62 +94,55 @@ pub fn vector_extract(args: &[Register]) -> Result<Value> {
 }
 
 pub fn vector_distance_cos(args: &[Register]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(LimboError::ConversionError(
-            "vector_distance_cos requires exactly two arguments".to_string(),
-        ));
-    }
-
-    let value_0 = args[0].get_value();
-    let value_1 = args[1].get_value();
-    let x = parse_vector(value_0, None)?;
-    let y = parse_vector(value_1, None)?;
-    let dist = operations::distance_cos::vector_distance_cos(&x, &y)?;
-    Ok(Value::from_f64(dist))
+    distance_of_args(
+        args,
+        "vector_distance_cos",
+        operations::distance_cos::vector_distance_cos,
+    )
 }
 
 pub fn vector_distance_l2(args: &[Register]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(LimboError::ConversionError(
-            "distance_l2 requires exactly two arguments".to_string(),
-        ));
-    }
-
-    let value_0 = args[0].get_value();
-    let value_1 = args[1].get_value();
-    let x = parse_vector(value_0, None)?;
-    let y = parse_vector(value_1, None)?;
-    let dist = operations::distance_l2::vector_distance_l2(&x, &y)?;
-    Ok(Value::from_f64(dist))
+    distance_of_args(
+        args,
+        "distance_l2",
+        operations::distance_l2::vector_distance_l2,
+    )
 }
 
 pub fn vector_distance_jaccard(args: &[Register]) -> Result<Value> {
-    if args.len() != 2 {
-        return Err(LimboError::ConversionError(
-            "distance_jaccard requires exactly two arguments".to_string(),
-        ));
-    }
-
-    let value_0 = args[0].get_value();
-    let value_1 = args[1].get_value();
-    let x = parse_vector(value_0, None)?;
-    let y = parse_vector(value_1, None)?;
-    let dist = operations::jaccard::vector_distance_jaccard(&x, &y)?;
-    Ok(Value::from_f64(dist))
+    distance_of_args(
+        args,
+        "distance_jaccard",
+        operations::jaccard::vector_distance_jaccard,
+    )
 }
 
 pub fn vector_distance_dot(args: &[Register]) -> Result<Value> {
+    distance_of_args(
+        args,
+        "distance_dot",
+        operations::distance_dot::vector_distance_dot,
+    )
+}
+
+/// Parses the two arguments of the SQL distance function `name` as vectors
+/// and returns `distance` of them.
+fn distance_of_args(
+    args: &[Register],
+    name: &str,
+    distance: fn(&Vector, &Vector) -> Result<f64>,
+) -> Result<Value> {
     if args.len() != 2 {
-        return Err(LimboError::ConversionError(
-            "distance_dot requires exactly two arguments".to_string(),
-        ));
+        return Err(LimboError::ConversionError(format!(
+            "{name} requires exactly two arguments"
+        )));
     }
 
     let value_0 = args[0].get_value();
     let value_1 = args[1].get_value();
     let x = parse_vector(value_0, None)?;
     let y = parse_vector(value_1, None)?;
-    let dist = operations::distance_dot::vector_distance_dot(&x, &y)?;
+    let dist = distance(&x, &y)?;
     Ok(Value::from_f64(dist))
 }
 

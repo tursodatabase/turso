@@ -17,7 +17,6 @@ use tokio::time::timeout;
 
 const TURSO_CLI_EXPERIMENTAL_FLAGS: &[&str] = &[
     "--experimental-views",
-    "--experimental-custom-types",
     "--experimental-attach",
     "--experimental-index-method",
     "--experimental-vacuum",
@@ -100,7 +99,9 @@ impl SqlBackend for CliBackend {
     }
 
     fn capabilities(&self) -> HashSet<Capability> {
-        Capability::all_set()
+        let mut capabilities = Capability::all_set();
+        capabilities.remove(&Capability::CustomTypes);
+        capabilities
     }
 
     fn is_sqlite(&self) -> bool {

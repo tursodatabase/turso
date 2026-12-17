@@ -52,9 +52,12 @@ struct ContextInner {
     // TODO: add abort signal
 }
 
-#[derive(Debug, Clone)]
+/// The wakers of the tasks that wait on a completion. A completion keeps its
+/// context inline: the completion is already behind an `Arc`, so the context
+/// needs no allocation of its own.
+#[derive(Debug)]
 pub struct Context {
-    inner: Arc<Mutex<ContextInner>>,
+    inner: Mutex<ContextInner>,
 }
 
 impl ContextInner {
@@ -80,7 +83,7 @@ impl Default for Context {
 impl Context {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(ContextInner::new())),
+            inner: Mutex::new(ContextInner::new()),
         }
     }
 
@@ -104,9 +107,10 @@ impl Context {
 
 pub(super) struct CompletionInner {
     completion_type: CompletionType,
-    /// None means we completed successfully
+    /// None means we completed successfully. The error is boxed, because each
+    /// completion has this field and few completions fail.
     // Thread safe with OnceLock
-    pub(super) result: crate::sync::OnceLock<Option<CompletionError>>,
+    pub(super) result: crate::sync::OnceLock<Option<Box<CompletionError>>>,
     context: Context,
     /// The group this completion belongs to, if any. `CompletionGroup::add`
     /// sets it before the completion is submitted, so by the time the
@@ -341,9 +345,13 @@ impl Completion {
     where
         F: Fn(Result<i32, CompletionError>) + Send + Sync + 'static,
     {
-        Self::new(CompletionType::Write(WriteCompletion::new(Box::new(
-            complete,
-        ))))
+        Self::new_write_boxed(Box::new(complete))
+    }
+
+    /// [Self::new_write] for a callback that is boxed already. `new_write`
+    /// boxes its callback, so a boxed callback would need a second allocation.
+    pub fn new_write_boxed(complete: Box<WriteComplete>) -> Self {
+        Self::new(CompletionType::Write(WriteCompletion::new(complete)))
     }
 
     pub fn new_read<F>(buf: Arc<Buffer>, complete: F) -> Self
@@ -353,10 +361,13 @@ impl Completion {
             + Sync
             + 'static,
     {
-        Self::new(CompletionType::Read(ReadCompletion::new(
-            buf,
-            Box::new(complete),
-        )))
+        Self::new_read_boxed(buf, Box::new(complete))
+    }
+
+    /// [Self::new_read] for a callback that is boxed already. `new_read` boxes
+    /// its callback, so a boxed callback would need a second allocation.
+    pub fn new_read_boxed(buf: Arc<Buffer>, complete: Box<ReadComplete>) -> Self {
+        Self::new(CompletionType::Read(ReadCompletion::new(buf, complete)))
     }
     pub fn new_sync<F>(complete: F) -> Self
     where
@@ -448,7 +459,7 @@ impl Completion {
 
     pub fn get_error(&self) -> Option<CompletionError> {
         match &self.inner {
-            Some(inner) => inner.result.get().and_then(|res| *res),
+            Some(inner) => inner.result.get().and_then(|res| res.as_deref().copied()),
             None => None,
         }
     }
@@ -514,14 +525,14 @@ impl Completion {
             };
 
             // Use callback error if present, otherwise use the original IO error
-            callback_error.or_else(|| result.err())
+            callback_error.or_else(|| result.err()).map(Box::new)
         });
         // Only the call that finished this completion counts it into its
         // group.
         if first {
             let parent = inner.parent.lock().take();
             if let Some(group) = parent {
-                group.group_one_done(inner.result.get().and_then(|e| *e));
+                group.group_one_done(inner.result.get().and_then(|e| e.as_deref().copied()));
             }
         }
         inner.context.wake();

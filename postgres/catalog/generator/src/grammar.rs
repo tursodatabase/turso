@@ -140,7 +140,7 @@ fn index_parser<'src>() -> impl Parser<'src, &'src str, Statement<'src>, ParseEr
 }
 
 /// An `insert` command and its values: `insert ( 16 bool ',' _null_ )`.
-pub(crate) fn insert_parser<'src>() -> impl Parser<'src, &'src str, Vec<Token>, ParseError<'src>> {
+fn insert_parser<'src>() -> impl Parser<'src, &'src str, Vec<Token>, ParseError<'src>> {
     // A quote inside a quoted value is written twice.
     let quoted = just("''")
         .to('\'')

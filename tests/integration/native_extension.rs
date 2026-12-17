@@ -217,6 +217,7 @@ fn native_scalar_borrows_the_same_registers_across_io() {
         clock: &io,
         statement_times: &statement_times,
         collation: &CollationSeq::BINARY,
+        pure_call: None,
     };
     let value = finish(&queue, || {
         function.func.call_scalar(&mut state, &context, &args)
@@ -596,7 +597,7 @@ fn native_scalar_helper_queries_release_nested_trigger_state_on_cancellation() {
                     _ => unreachable!(),
                 }
                 assert!(!conn.is_nested_stmt(), "{mode}: {explicit}: {cancellation}");
-                assert!(conn.executing_triggers.read().is_empty());
+                assert!(conn.executing_triggers.is_empty());
                 // An I/O error rolls back the whole transaction, like SQLite
                 // on SQLITE_IOERR, so the explicit transaction (and its 503
                 // row) is already gone and COMMIT has nothing to commit.
@@ -1160,7 +1161,7 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
         .unwrap();
         let mut stmt = conn.prepare("INSERT INTO parent VALUES (7)").unwrap();
         assert!(matches!(stmt.step().unwrap(), StepResult::IO));
-        assert_eq!(conn.executing_triggers.read().len(), 2);
+        assert_eq!(conn.executing_triggers.len(), 2);
         assert_eq!(conn.last_insert_rowid(), 97);
         if fail_completion {
             queue
@@ -1176,7 +1177,7 @@ fn abort_releases_nested_trigger_calls_and_restores_trigger_state() {
             stmt.reset().unwrap();
         }
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
-        assert!(conn.executing_triggers.read().is_empty());
+        assert!(conn.executing_triggers.is_empty());
         assert_eq!(conn.last_insert_rowid(), 7);
         assert!(conn
             .prepare("SELECT id FROM parent")

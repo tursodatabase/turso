@@ -48,17 +48,8 @@ struct TempFileCountingIO {
 
 use turso_core::sync::atomic::Ordering;
 
-use turso_core::MonotonicInstant;
-use turso_core::WallClockInstant;
-
-impl Clock for TempFileCountingIO {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = self.inner)]
+impl Clock for TempFileCountingIO {}
 
 impl IO for TempFileCountingIO {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
