@@ -68,6 +68,7 @@ pub(crate) fn choose_aggregate_function(
         args,
         filter_over,
         within_group,
+        schema_expr: ast::CallBinding { lowered: false, .. },
         ..
     } = expr
     else {
@@ -109,6 +110,7 @@ pub(crate) fn read_literal_operands(
             args,
             filter_over,
             within_group,
+            schema_expr: ast::CallBinding { lowered: false, .. },
             ..
         } = expr
         {
@@ -143,6 +145,7 @@ pub(crate) fn read_literal_operands(
             };
             let literal = std::mem::replace(*operand, ast::Expr::Literal(ast::Literal::Null));
             **operand = ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(literal),
                 type_name: Some(ty),
             };
@@ -150,6 +153,7 @@ pub(crate) fn read_literal_operands(
         if let Some(ty) = cast_to {
             let wrapped_expr = std::mem::replace(expr, ast::Expr::Literal(ast::Literal::Null));
             *expr = ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(wrapped_expr),
                 type_name: Some(ty),
             };
@@ -192,6 +196,7 @@ fn cast_case_results(
     for result in results {
         let value = std::mem::replace(&mut **result, ast::Expr::Literal(ast::Literal::Null));
         **result = ast::Expr::Cast {
+            binding: None,
             expr: Box::new(value),
             type_name: Some(ty.clone()),
         };
@@ -247,6 +252,7 @@ fn choose_function_call(
         };
         let value = std::mem::replace(arg.as_mut(), ast::Expr::Literal(ast::Literal::Null));
         **arg = ast::Expr::Cast {
+            binding: None,
             expr: Box::new(value),
             type_name: Some(ty),
         };
@@ -362,33 +368,6 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
         ExprType::Null if is_null_literal(without_wrappers(expr)) => null,
         ty => dialect_operand_type(expr, ty, env),
     }
-}
-
-/// The types of the bound arguments `args` of a function call, as the dialect
-/// sees them.
-pub(crate) fn argument_types(
-    args: &[Box<ast::Expr>],
-    tables: Option<&TableReferences>,
-    resolver: &Resolver<'_>,
-) -> Vec<OperandType> {
-    let context = ExprContext::new(tables, resolver);
-    let env = context.type_env();
-    args.iter()
-        .map(|arg| match operand_type(arg, &env, OperandType::Null) {
-            // Only a parameter takes its type from where it is used. Another
-            // value with the engine's type ANY, such as a column of a table
-            // function, has a type that nothing declares.
-            OperandType::Untyped
-                if !matches!(
-                    super::expr_type::without_wrappers(arg),
-                    ast::Expr::Parameter(_)
-                ) =>
-            {
-                OperandType::Unnamed
-            }
-            ty => ty,
-        })
-        .collect()
 }
 
 /// The type of `expr` as the dialect sees an input of a construct that gives
@@ -601,6 +580,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::IsNull(_)
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
+        | ast::Expr::Resolved { .. }
         | ast::Expr::TypedConst { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Name(_)
@@ -873,7 +853,9 @@ fn prefix_symbol(op: &ast::UnaryOperator) -> Option<&'static str> {
     match op {
         ast::UnaryOperator::Negative => Some("-"),
         ast::UnaryOperator::BitwiseNot => Some("~"),
-        ast::UnaryOperator::Positive | ast::UnaryOperator::Not => None,
+        ast::UnaryOperator::Positive
+        | ast::UnaryOperator::Not
+        | ast::UnaryOperator::TruthTest { .. } => None,
     }
 }
 

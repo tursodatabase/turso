@@ -14,4 +14,4 @@ workspace = true
 turso_ast = { workspace = true }
 turso_macros = { workspace = true }
 turso_pg_catalog = { workspace = true }
-
+turso_pg_parser = { workspace = true }

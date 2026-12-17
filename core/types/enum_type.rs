@@ -13,6 +13,13 @@ pub struct EnumValue {
     pub label: String,
 }
 
+impl EnumValue {
+    /// The position of an existing label in declaration order.
+    pub fn position_of(values: &[Self], label: &str) -> Option<usize> {
+        values.iter().position(|value| value.label == label)
+    }
+}
+
 /// The ids of `labels`: a label without an id gets the one after the id
 /// before it, and the first gets 1. No two labels have the same label or the
 /// same id.
@@ -26,7 +33,7 @@ pub fn resolve_enum_values(labels: &[ast::EnumLabel]) -> Result<Vec<EnumValue>> 
                 LimboError::ParseError(format!("no id is left for enum label '{}'", label.label))
             })?,
         };
-        if values.iter().any(|value| value.label == label.label) {
+        if EnumValue::position_of(&values, &label.label).is_some() {
             return Err(LimboError::ParseError(format!(
                 "duplicate enum label '{}'",
                 label.label
@@ -70,12 +77,9 @@ pub fn alter_enum_values(
     body: &ast::AlterTypeBody,
 ) -> Result<Option<AlteredEnum>> {
     let position_of = |label: &str| {
-        values
-            .iter()
-            .position(|value| value.label == label)
-            .ok_or_else(|| {
-                LimboError::ParseError(format!("\"{label}\" is not an existing enum label"))
-            })
+        EnumValue::position_of(values, label).ok_or_else(|| {
+            LimboError::ParseError(format!("\"{label}\" is not an existing enum label"))
+        })
     };
     let mut altered = values.to_vec();
     let mut provided_at = None;
@@ -85,7 +89,7 @@ pub fn alter_enum_values(
             if_not_exists,
             position,
         } => {
-            if values.iter().any(|value| &value.label == label) {
+            if EnumValue::position_of(values, label).is_some() {
                 if *if_not_exists {
                     return Ok(None);
                 }
@@ -125,7 +129,7 @@ pub fn alter_enum_values(
         }
         ast::AlterTypeBody::RenameValue { from, to } => {
             let at = position_of(from)?;
-            if values.iter().any(|value| &value.label == to) {
+            if EnumValue::position_of(values, to).is_some() {
                 return Err(already_exists(to));
             }
             altered[at].label.clone_from(to);

@@ -475,8 +475,8 @@ struct ViewNameUsage<'r, 'a> {
 impl AstVisitor for ViewNameUsage<'_, '_> {
     fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
         if let ast::Expr::FunctionCall { name, args, .. } = expr {
-            check_sequence_namespace_usage(expr, self.resolver)?;
             let catalog = &self.resolver.catalog;
+            check_sequence_namespace_usage(expr, catalog)?;
             if let Some(role) = catalog.lookup_usage_role() {
                 catalog.resolve_sql_function_as(name.as_str(), args.len(), Some(role))?;
             }

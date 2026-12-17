@@ -50,6 +50,7 @@ pub(crate) fn emit_recursive_cte(
     output_limit_context.label_main_loop_end = Some(recursive_cte_end);
     init_limit(
         program,
+        None,
         &mut output_limit_context,
         &recursive_cte.limit,
         &recursive_cte.offset,

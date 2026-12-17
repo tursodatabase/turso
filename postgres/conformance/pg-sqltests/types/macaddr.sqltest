@@ -313,9 +313,9 @@ test cast-macaddr-to-macaddr8 {
 expect {
     08:00:2b:ff:fe:01:02:03
 }
-@sqlstate 42846
+@sqlstate 0A000
 expect @tursopg error {
-    cannot cast type macaddr to macaddr8
+    not supported
 }
 
 @compat-gap "cast:macaddr8 -> macaddr"
@@ -325,9 +325,9 @@ test cast-macaddr8-to-macaddr {
 expect {
     08:00:2b:01:02:03
 }
-@sqlstate 42846
+@sqlstate 0A000
 expect @tursopg error {
-    cannot cast type macaddr8 to macaddr
+    not supported
 }
 
 @compat-gap "operator:~ macaddr"
@@ -337,9 +337,9 @@ test macaddr-bitwise-not {
 expect {
     f7:ff:d4:fe:fd:fc
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    operator does not exist: ~ macaddr
+    execution of the selected overload is not supported
 }
 
 @compat-gap "operator:macaddr & macaddr"
@@ -349,22 +349,17 @@ test macaddr-bitwise-and {
 expect {
     08:00:0b:01:02:03
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    operator does not exist: macaddr & macaddr
+    execution of the selected overload is not supported
 }
 
-@compat-gap "operator:macaddr = macaddr8"
 test macaddr-equals-macaddr8-is-not-unique {
     SELECT '08:00:2b:01:02:03'::macaddr = '08:00:2b:ff:fe:01:02:03'::macaddr8;
 }
 @sqlstate 42725
 expect error {
     operator is not unique: macaddr = macaddr8
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: macaddr = macaddr8
 }
 
 @compat-gap "function:trunc"

@@ -7456,7 +7456,6 @@ dependencies = [
  "chrono",
  "hex",
  "parking_lot",
- "pg_query",
  "rustc-hash 2.1.1",
  "ryu",
  "serde",
@@ -7553,6 +7552,7 @@ dependencies = [
  "async-trait",
  "futures",
  "pgwire",
+ "postgres-types",
  "tempfile",
  "tokio",
  "tracing",
@@ -7599,6 +7599,7 @@ dependencies = [
  "turso_ast",
  "turso_macros",
  "turso_pg_catalog",
+ "turso_pg_parser",
 ]
 
 [[package]]

@@ -192,6 +192,7 @@ fn translate_expr_by_kind(
     resolver: &Resolver,
 ) -> Result<usize> {
     match expr {
+        turso_ast::Expr::Resolved { .. } => unreachable!("unlowered expression"),
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -282,11 +283,17 @@ fn translate_expr_by_kind(
         ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
             emit_literal(program, lit, target_register)
         }
-        ast::Expr::TypedCall { function, args, .. } => translate_typed_call(
+        ast::Expr::TypedCall {
+            function,
+            args,
+            argument_types,
+            ..
+        } => translate_typed_call(
             program,
             referenced_tables,
             *function,
             args,
+            argument_types,
             target_register,
             resolver,
         ),
@@ -882,21 +889,40 @@ fn translate_cast_expr(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let ast::Expr::Cast { expr, type_name } = expr else {
+    let ast::Expr::Cast {
+        expr,
+        type_name,
+        binding,
+    } = expr
+    else {
         unreachable!("translate_cast_expr expects Expr::Cast");
     };
+    let bound = binding
+        .map(|b| {
+            resolver
+                .catalog
+                .dialect
+                .typing()
+                .cast_target(b.result, resolver.schema())
+        })
+        .transpose()?;
+    let (mut resolved, declaration) = match bound {
+        Some((resolved, declaration)) => (Some(resolved), Some(declaration)),
+        None => (None, None),
+    };
+    let type_name = declaration.as_ref().or(type_name.as_ref());
     let applied = apply_dialect_cast(
         referenced_tables,
         expr,
-        type_name.as_ref(),
-        crate::dialect::CastContext::Explicit,
+        type_name,
+        resolved.as_ref(),
+        *binding,
         resolver,
     )?;
     let operand = match &applied {
         CastDecision::Applied(operand) => operand,
-        CastDecision::EngineRules => &**expr,
+        CastDecision::RegisteredInput(_) | CastDecision::EngineRules => &**expr,
     };
-    let type_name = type_name.as_ref();
     // A CAST to a custom type gives the value a column of the type reads, after
     // ENCODE and then DECODE, so that operators, functions and comparisons see
     // both alike: `CAST(42 AS cents)` is 42, and `-CAST(1.5 AS numeric(10,2))`
@@ -909,11 +935,29 @@ fn translate_cast_expr(
         resolver,
     )?;
 
-    if let (CastDecision::EngineRules, Some(tn)) = (&applied, type_name) {
-        let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
-        let target = custom_type_cast_chain(tn, resolver.schema())?;
-        check_cast_from_text_input_type(&source, target.as_ref(), tn, resolver)?;
-        emit_output_before_cast(program, &source, tn, target_register, resolver)?;
+    if let Some(tn) = type_name {
+        let source = match &applied {
+            CastDecision::Applied(_) | CastDecision::RegisteredInput(None) => None,
+            CastDecision::RegisteredInput(Some(def)) => Some(Arc::clone(def)),
+            CastDecision::EngineRules => {
+                assert!(binding.is_none(), "a bound cast has a conversion");
+                let source = type_of(expr, &TypeEnv::new(referenced_tables, resolver));
+                match source {
+                    ExprType::Custom { type_def, .. } if tn.array_dimensions == 0 => Some(type_def),
+                    ExprType::Array {
+                        element,
+                        dimensions,
+                    } if dimensions == tn.array_dimensions => match *element {
+                        ExprType::Custom { type_def, .. } => Some(type_def),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+        };
+        if let Some(source) = source {
+            emit_output_before_cast(program, &source, tn, target_register, resolver)?;
+        }
     }
 
     let cast_type_name = type_name.as_ref().map(|tn| crate::util::dequote(&tn.name));
@@ -927,7 +971,7 @@ fn translate_cast_expr(
                 array_dimensions: 0,
                 ..tn.clone()
             };
-            if let Some(resolved) = custom_type_cast_chain(&element_type, resolver.schema())? {
+            if let Some(resolved) = cast_chain(resolved.take(), &element_type, resolver.schema())? {
                 emit_array_leaf_loop(
                     program,
                     target_register,
@@ -970,7 +1014,7 @@ fn translate_cast_expr(
             )?;
             return Ok(target_register);
         }
-        if let Some(resolved) = custom_type_cast_chain(tn, resolver.schema())? {
+        if let Some(resolved) = cast_chain(resolved, tn, resolver.schema())? {
             emit_custom_type_cast(program, resolved, tn, target_register, resolver)?;
             return Ok(target_register);
         }
@@ -992,26 +1036,13 @@ fn translate_cast_expr(
 /// `emit_output_for_other_type`).
 fn emit_output_before_cast(
     program: &mut ProgramBuilder,
-    source: &ExprType,
+    type_def: &crate::schema::TypeDef,
     type_name: &ast::Type,
     reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let (element, dimensions) = match source {
-        ExprType::Array {
-            element,
-            dimensions,
-        } => (&**element, *dimensions),
-        element => (element, 0),
-    };
-    let ExprType::Custom { type_def, .. } = element else {
-        return Ok(());
-    };
-    if dimensions != type_name.array_dimensions {
-        return Ok(());
-    }
     let target = crate::util::dequote(&type_name.name);
-    if dimensions == 0 {
+    if type_name.array_dimensions == 0 {
         return emit_output_for_other_type(program, type_def, &target, reg, resolver);
     }
     emit_array_leaf_loop(program, reg, ArrayInput::Blob, |program, leaf_reg| {
@@ -1121,7 +1152,8 @@ pub(crate) fn apply_dialect_cast(
     referenced_tables: Option<&TableReferences>,
     operand: &ast::Expr,
     type_name: Option<&ast::Type>,
-    context: crate::dialect::CastContext,
+    resolved: Option<&crate::schema::ResolvedType>,
+    binding: Option<ast::CastBinding>,
     resolver: &Resolver,
 ) -> Result<CastDecision> {
     let Some(type_name) = type_name else {
@@ -1130,33 +1162,56 @@ pub(crate) fn apply_dialect_cast(
 
     use super::expr_type::{cast_source_of, cast_target_of, type_ref_of_name, written_type_params};
     let source = || {
+        if let Some(binding) = binding {
+            return resolver
+                .catalog
+                .dialect
+                .typing()
+                .cast_source(binding.source, resolver.schema());
+        }
         cast_source_of(
             operand,
             &TypeEnv::new(referenced_tables, resolver),
             resolver.schema(),
         )
     };
-    let target = cast_target_of(
-        type_ref_of_name(
-            &crate::util::dequote(&type_name.name),
-            type_name.array_dimensions,
-            written_type_params(type_name)
-                .into_iter()
-                .map(|param| *param)
-                .collect(),
+    let modifiers = written_type_params(type_name)
+        .into_iter()
+        .map(|param| *param)
+        .collect();
+    let target = if let Some(resolved) = resolved {
+        let Some(base) = resolved.base_type() else {
+            return Err(crate::LimboError::NotSupported(
+                "a cast without a registered base type".into(),
+            ));
+        };
+        crate::dialect::TypeRef {
+            identity: crate::dialect::TypeIdentity::Registered(Arc::clone(base)),
+            array_dimensions: type_name.array_dimensions,
+            modifiers,
+        }
+    } else {
+        cast_target_of(
+            type_ref_of_name(
+                &crate::util::dequote(&type_name.name),
+                type_name.array_dimensions,
+                modifiers,
+                resolver.schema(),
+            ),
             resolver.schema(),
-        ),
-        resolver.schema(),
-    )?;
+        )?
+    };
 
-    resolver
-        .catalog
-        .dialect
-        .apply_cast(operand, &source, &target, context)
+    resolver.catalog.dialect.apply_cast(
+        operand,
+        &source,
+        &target,
+        crate::dialect::CastContext::Explicit,
+    )
 }
 
 /// Emits a CAST of the value in `reg` to the custom type `type_name`, whose
-/// types are `resolved` (see `custom_type_cast_chain`).
+/// types are `resolved` (see `cast_chain`).
 fn emit_custom_type_cast(
     program: &mut ProgramBuilder,
     resolved: crate::schema::ResolvedType,
@@ -1217,23 +1272,30 @@ fn emit_custom_type_cast(
 /// domain stores through every type under it, then checks its constraints on
 /// the stored value. A CAST with type arguments applies their limits too:
 /// CAST('3.504' AS numeric(10,2)) is 3.50. Array types are not covered here.
-fn custom_type_cast_chain(
+fn cast_chain(
+    bound: Option<crate::schema::ResolvedType>,
     type_name: &ast::Type,
     schema: &crate::schema::Schema,
 ) -> Result<Option<crate::schema::ResolvedType>> {
-    if type_name.array_dimensions > 0 {
-        return Ok(None);
-    }
-    let Some(mut resolved) =
-        schema.resolve_type_unchecked(&crate::util::dequote(&type_name.name))?
-    else {
-        return Ok(None);
+    let mut resolved = match bound {
+        Some(chain) => chain,
+        None => {
+            if type_name.is_array() {
+                return Ok(None);
+            }
+            let Some(chain) =
+                schema.resolve_type_unchecked(&crate::util::dequote(&type_name.name))?
+            else {
+                return Ok(None);
+            };
+            if !chain.is_domain() && is_sqlite_cast_to(chain.leaf(), type_name) {
+                return Ok(None);
+            }
+            chain
+        }
     };
     if resolved.is_domain() {
         return Ok(Some(resolved));
-    }
-    if is_sqlite_cast_to(resolved.leaf(), type_name) {
-        return Ok(None);
     }
     resolved.chain.truncate(1);
     Ok(Some(resolved))
@@ -1328,9 +1390,7 @@ fn translate_function_call_expr(
         CollationSeq::BINARY
     };
     let func_ctx = FuncCtx {
-        pure_call: schema_expr
-            .0
-            .filter(|kind| *kind != ast::SchemaExprKind::ColumnDefault),
+        pure_call: schema_expr.schema,
         func,
         arg_count: crate::vdbe::insn::to_u32(args_count),
         collation,
@@ -1348,6 +1408,17 @@ fn translate_function_call_expr(
         )
     };
 
+    // The dialect already accepted this window call. Reaching scalar
+    // emission means the plan cannot compute it in this position.
+    if schema_expr.function.is_some()
+        && filter_over.over_clause.is_some()
+        && (func_ctx.func.is_aggregate() || matches!(func_ctx.func, Func::Window(_)))
+    {
+        return Err(crate::LimboError::NotSupported(format!(
+            "window function {}() in this expression is not supported",
+            name.as_str()
+        )));
+    }
     match &func_ctx.func {
         // An aggregate that no query computes, as SQLite's TK_AGG_FUNCTION
         // with no AggInfo (expr.c).
@@ -2336,7 +2407,7 @@ fn translate_function_call_star_expr(
         filter_over: filter_over.clone(),
         order_by: vec![],
         within_group: vec![],
-        schema_expr: *schema_expr,
+        schema_expr: schema_expr.clone(),
     };
     translate_expr(
         program,
@@ -3273,6 +3344,9 @@ fn translate_unary_expr(
             });
             Ok(target_register)
         }
+        (UnaryOperator::TruthTest { .. }, _) => {
+            crate::bail_parse_error!("a truth test must be lowered before execution")
+        }
         (UnaryOperator::Not, _) => {
             let reg = program.alloc_register();
             translate_expr(program, referenced_tables, expr, reg, resolver)?;
@@ -3460,26 +3534,24 @@ fn translate_typed_call(
     referenced_tables: Option<&TableReferences>,
     function: ast::FunctionId,
     args: &[Box<ast::Expr>],
+    argument_types: &[Option<ast::DialectType>],
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    // The typer types all nodes of an expression or none. An untyped argument
-    // means a rewrite broke that. A register holds a value that a statement
-    // assigns to a column. Its type is the dialect type of the expression that
-    // computed the value (dialect_assignment_cast).
-    turso_assert!(
-        args.iter().all(|arg| matches!(
-            arg.as_ref(),
-            ast::Expr::TypedConst { .. }
-                | ast::Expr::TypedCall { .. }
-                | ast::Expr::Column { .. }
-                | ast::Expr::Register { .. }
-        )),
-        "a typed call has an untyped argument"
+    crate::turso_assert!(
+        args.len() == argument_types.len(),
+        "a rewrite changed the number of arguments"
     );
     let func = resolver.resolve_function_id(function, args.len())?;
     let start = program.alloc_registers(args.len());
-    for (i, arg) in args.iter().enumerate() {
+    for (i, (arg, expected)) in args.iter().zip(argument_types).enumerate() {
+        // A register holds the value already computed for this argument.
+        if let Some(ty) = expected {
+            crate::turso_assert!(
+                matches!(&**arg, ast::Expr::Register { .. }) || arg.dialect_type() == Some(*ty),
+                "a rewrite changed a typed argument"
+            );
+        }
         translate_expr(program, referenced_tables, arg, start + i, resolver)?;
     }
     let func_ctx = FuncCtx {

@@ -1175,11 +1175,11 @@ impl CompoundLimit {
         resolver: &Resolver,
     ) -> crate::Result<Self> {
         let reg_limit = program.alloc_register();
-        emit_limit_counter(program, &limit, reg_limit, resolver)?;
+        emit_limit_counter(program, None, &limit, reg_limit, resolver)?;
         let offset = match offset {
             Some(offset) => {
                 let reg_offset = program.alloc_register();
-                emit_offset_counter(program, &offset, reg_offset, reg_limit, resolver)?;
+                emit_offset_counter(program, None, &offset, reg_offset, reg_limit, resolver)?;
                 Some((offset, reg_offset))
             }
             None => None,

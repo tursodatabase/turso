@@ -86,7 +86,7 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(base_expr));
                                 }
                             }
-                            ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => {
+                            ast::Expr::Resolved { expr, .. } | ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => {
                                 stack.push(WalkItem::Expr(expr));
                             }
                             ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {
@@ -233,176 +233,7 @@ where
     func(expr)
 }
 
-/// Calls `visit` on each direct sub-expression of `expr`, in the order that
-/// [walk_expr_mut] visits them.
-pub(crate) fn for_each_child_mut(
-    expr: &mut ast::Expr,
-    visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
-) -> Result<()> {
-    fn over_clause(
-        over: &mut ast::Over,
-        visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
-    ) -> Result<()> {
-        let ast::Over::Window(window) = over else {
-            return Ok(());
-        };
-        for part_expr in window.partition_by.iter_mut() {
-            visit(part_expr)?;
-        }
-        for sort_col in window.order_by.iter_mut() {
-            visit(&mut sort_col.expr)?;
-        }
-        if let Some(frame_clause) = &mut window.frame_clause {
-            frame_bound(&mut frame_clause.start, visit)?;
-            if let Some(end_bound) = &mut frame_clause.end {
-                frame_bound(end_bound, visit)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn frame_bound(
-        bound: &mut ast::FrameBound,
-        visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
-    ) -> Result<()> {
-        match bound {
-            ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => visit(expr),
-            ast::FrameBound::CurrentRow
-            | ast::FrameBound::UnboundedFollowing
-            | ast::FrameBound::UnboundedPreceding => Ok(()),
-        }
-    }
-
-    match expr {
-        ast::Expr::SubqueryResult { lhs, .. } => {
-            if let Some(lhs) = lhs {
-                visit(lhs)?;
-            }
-        }
-        ast::Expr::Between {
-            lhs, start, end, ..
-        } => {
-            visit(lhs)?;
-            visit(start)?;
-            visit(end)?;
-        }
-        ast::Expr::Binary(lhs, _, rhs) => {
-            visit(lhs)?;
-            visit(rhs)?;
-        }
-        ast::Expr::Case {
-            base,
-            when_then_pairs,
-            else_expr,
-        } => {
-            if let Some(base_expr) = base {
-                visit(base_expr)?;
-            }
-            for (when_expr, then_expr) in when_then_pairs.iter_mut() {
-                visit(when_expr)?;
-                visit(then_expr)?;
-            }
-            if let Some(else_expr) = else_expr {
-                visit(else_expr)?;
-            }
-        }
-        ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => visit(expr)?,
-        ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {}
-        ast::Expr::FunctionCall {
-            args,
-            order_by,
-            within_group,
-            filter_over,
-            ..
-        } => {
-            for arg in args.iter_mut() {
-                visit(arg)?;
-            }
-            for sort_col in order_by.iter_mut() {
-                visit(&mut sort_col.expr)?;
-            }
-            for sort_col in within_group.iter_mut() {
-                visit(&mut sort_col.expr)?;
-            }
-            if let Some(filter_clause) = &mut filter_over.filter_clause {
-                visit(filter_clause)?;
-            }
-            if let Some(over) = &mut filter_over.over_clause {
-                over_clause(over, visit)?;
-            }
-        }
-        ast::Expr::TypedCall { args, .. } => {
-            for arg in args.iter_mut() {
-                visit(arg)?;
-            }
-        }
-        ast::Expr::FunctionCallStar { filter_over, .. } => {
-            if let Some(filter_clause) = &mut filter_over.filter_clause {
-                visit(filter_clause)?;
-            }
-            if let Some(over) = &mut filter_over.over_clause {
-                over_clause(over, visit)?;
-            }
-        }
-        ast::Expr::MergedColumn(columns) => {
-            for column in columns.iter_mut() {
-                visit(column)?;
-            }
-        }
-        ast::Expr::InList { lhs, rhs, .. } => {
-            visit(lhs)?;
-            for expr in rhs.iter_mut() {
-                visit(expr)?;
-            }
-        }
-        ast::Expr::InSelect { lhs, .. } => visit(lhs)?,
-        ast::Expr::InTable { lhs, args, .. } => {
-            visit(lhs)?;
-            for expr in args.iter_mut() {
-                visit(expr)?;
-            }
-        }
-        ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) | ast::Expr::Unary(_, expr) => {
-            visit(expr)?
-        }
-        ast::Expr::Like {
-            lhs, rhs, escape, ..
-        } => {
-            visit(lhs)?;
-            visit(rhs)?;
-            if let Some(esc_expr) = escape {
-                visit(esc_expr)?;
-            }
-        }
-        ast::Expr::Parenthesized(exprs) => {
-            for expr in exprs.iter_mut() {
-                visit(expr)?;
-            }
-        }
-        ast::Expr::Raise(_, expr) => {
-            if let Some(raise_expr) = expr {
-                visit(raise_expr)?;
-            }
-        }
-        ast::Expr::FieldAccess { base, .. } => visit(base)?,
-        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
-        }
-        ast::Expr::Id(_)
-        | ast::Expr::Column { .. }
-        | ast::Expr::RowId { .. }
-        | ast::Expr::Literal(_)
-        | ast::Expr::TypedConst { .. }
-        | ast::Expr::DoublyQualified(..)
-        | ast::Expr::Name(_)
-        | ast::Expr::Qualified(..)
-        | ast::Expr::Parameter(_)
-        | ast::Expr::Register { .. }
-        | ast::Expr::AggregateOfEnclosingQuery { .. }
-        | ast::Expr::Default => {}
-    }
-    Ok(())
-}
+pub(crate) use ast::for_each_child_mut;
 
 pub fn expr_references_subquery_id(expr: &ast::Expr, subquery_id: TableInternalId) -> bool {
     let mut found = false;
@@ -588,6 +419,8 @@ pub(crate) fn expr_contains_function(
                 schema_expr: _schema_expr,
             } => catalog.resolve_function(name.as_str(), 0)?,
             ast::Expr::TypedCall {
+                operator: _operator,
+                argument_types: _argument_types,
                 function,
                 args,
                 result: _result,

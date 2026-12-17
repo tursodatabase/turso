@@ -40,7 +40,9 @@ use pgwire::api::{
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::copy::{CopyData, CopyDone, CopyOutResponse};
 use pgwire::messages::data::DataRow;
-use pgwire::messages::extendedquery::{Bind, BindComplete, Describe, Execute, Sync as PgSync};
+use pgwire::messages::extendedquery::{
+    Bind, BindComplete, Describe, Execute, Parse, ParseComplete, Sync as PgSync,
+};
 use pgwire::messages::response::{
     EmptyQueryResponse, ErrorResponse, ReadyForQuery, TransactionStatus,
 };
@@ -387,6 +389,40 @@ impl ExtendedQueryHandler for TursoPgHandler {
     type Statement = String;
     type QueryParser = TimedQueryParser;
 
+    // pgwire maps an OID outside its built-in table to None. Only a zero
+    // in Parse requests inference. Resolve other OIDs in this session.
+    async fn on_parse<C>(&self, client: &mut C, message: Parse) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let mut types = Vec::with_capacity(message.type_oids.len());
+        for oid in message.type_oids {
+            if oid == 0 {
+                types.push(None);
+                continue;
+            }
+            match wire_type(self.conn.inner(), oid) {
+                Ok(ty) => types.push(Some(ty)),
+                Err(error) => return finish_query(client, Err(error), true, &self.conn).await,
+            }
+        }
+        let sql = self
+            .query_parser
+            .parse_sql(client, &message.query, &types)
+            .await?;
+        let name = message.name.unwrap_or_else(|| DEFAULT_NAME.to_owned());
+        client
+            .portal_store()
+            .put_statement(Arc::new(StoredStatement::new(name, sql, types)));
+        client
+            .send(PgWireBackendMessage::ParseComplete(ParseComplete::new()))
+            .await?;
+        Ok(())
+    }
+
     async fn on_execute<C>(&self, client: &mut C, message: Execute) -> PgWireResult<()>
     where
         C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -470,7 +506,7 @@ impl ExtendedQueryHandler for TursoPgHandler {
             return Ok(Response::EmptyQuery);
         }
 
-        let mut stmt = conn.prepare(query).map_err(pg_error)?;
+        let mut stmt = prepare_extended(conn, &portal.statement)?;
 
         // Bind parameters from the portal
         bind_portal_parameters(&mut stmt, portal)?;
@@ -497,15 +533,13 @@ impl ExtendedQueryHandler for TursoPgHandler {
         if has_no_statements(&target.statement)? {
             return Ok(DescribeStatementResponse::new(vec![], vec![]));
         }
-        let stmt = conn.prepare(&target.statement).map_err(pg_error)?;
-
-        // FIXME(pg-catalog): This describes a parameter with no declared type as text, where PostgreSQL gives the type its context requires. A typed expression tree replaces this.
-        let param_types: Vec<Type> = target
-            .parameter_types
+        let stmt = prepare_extended(conn, target)?;
+        let param_types = stmt
+            .parameter_types()
             .iter()
-            .map(|t| t.clone().unwrap_or(Type::TEXT))
-            .collect();
-
+            .copied()
+            .map(|oid| wire_type(stmt.connection(), oid))
+            .collect::<PgWireResult<Vec<_>>>()?;
         let fields = describe_fields(&stmt, &Format::UnifiedText)?;
         Ok(DescribeStatementResponse::new(param_types, fields))
     }
@@ -522,9 +556,7 @@ impl ExtendedQueryHandler for TursoPgHandler {
         if has_no_statements(&portal.statement.statement)? {
             return Ok(DescribePortalResponse::new(vec![]));
         }
-        let stmt = conn
-            .prepare(&portal.statement.statement)
-            .map_err(pg_error)?;
+        let stmt = prepare_extended(conn, &portal.statement)?;
 
         let fields = describe_fields(&stmt, &portal.result_column_format)?;
         Ok(DescribePortalResponse::new(fields))
@@ -627,6 +659,19 @@ fn has_no_statements(sql: &str) -> PgWireResult<bool> {
     Ok(statements.is_empty())
 }
 
+fn prepare_extended(
+    conn: &PgConnection,
+    target: &StoredStatement<String>,
+) -> PgWireResult<turso_pg::Statement> {
+    let oids = target
+        .parameter_types
+        .iter()
+        .map(|ty| ty.as_ref().map_or(0, Type::oid))
+        .collect::<Vec<_>>();
+    conn.prepare_with_types(&target.statement, &oids)
+        .map_err(pg_error)
+}
+
 /// The fields of an ordinary result set, or none for commands and COPY.
 fn describe_fields(stmt: &turso_pg::Statement, format: &Format) -> PgWireResult<Vec<FieldInfo>> {
     if stmt.result_kind() != StatementResultKind::Rows {
@@ -647,7 +692,20 @@ fn build_field_info(stmt: &turso_pg::Statement, format: &Format) -> PgWireResult
     (0..stmt.num_columns())
         .map(|i| {
             let name = stmt.get_column_name(i).into_owned();
-            let pg_type = resolve_pg_type_for_column(stmt, i);
+            let mut pg_type = match stmt.result_type(i) {
+                Some(ty) => wire_type(stmt.connection(), ty.id.0)?,
+                None => {
+                    return Err(wire_error(
+                        SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        format!("missing result type for {name}"),
+                    ))
+                }
+            };
+            // RowDescription uses the base type of a domain. Parameters
+            // and array elements keep the domain OID.
+            while let postgres_types::Kind::Domain(base) = pg_type.kind() {
+                pg_type = base.clone();
+            }
             if !binary[i] {
                 return Ok(FieldInfo::new(name, None, None, pg_type, FieldFormat::Text));
             }
@@ -746,93 +804,25 @@ impl BinaryEncoding {
     }
 }
 
-/// Decide the PG wire type for a result column.
-///
-/// `get_column_type_info` is the single source of truth: it handles direct
-/// table-column references (declared name, array depth, custom-type kind,
-/// resolved primitive), bare literals (`SELECT 42` -> INTEGER), and typed
-/// expressions like CAST. When it returns `Ok(None)` (no determined primitive)
-/// or `Err` (custom types not enabled — won't happen in PG mode, but the wire
-/// layer shouldn't panic if it does), the safe default is TEXT;
-/// `encode_value` already handles per-value type mismatches.
-fn resolve_pg_type_for_column(stmt: &turso_pg::Statement, idx: usize) -> Type {
-    use turso_core::ColumnTypeKind;
+fn wire_type(conn: &turso_core::Connection, oid: u32) -> PgWireResult<Type> {
+    use postgres_types::Kind;
+    use turso_pg::UserTypeKind;
 
-    let Some(info) = stmt.get_column_type_info(idx).ok().flatten() else {
-        return Type::TEXT;
-    };
-    // STRUCT and UNION columns live as BLOBs on disk, but exposing them as
-    // BYTEA would force clients to deal with raw bytes. Map them to JSONB so
-    // libpq/psql/JDBC see structured data they can introspect.
-    let mut base = match info.kind {
-        ColumnTypeKind::Struct | ColumnTypeKind::Union => Type::JSONB,
-        _ => {
-            // Prefer the declared name (the user-visible type), then fall
-            // back to the resolved base for custom/domain types whose
-            // declared name isn't in the lookup table.
-            let mapped = sqlite_type_to_pg_type(&info.declared_name);
-            if mapped == Type::TEXT {
-                info.base_type
-                    .as_deref()
-                    .map(sqlite_type_to_pg_type)
-                    .unwrap_or(Type::TEXT)
-            } else {
-                mapped
-            }
-        }
-    };
-    if info.array_dimensions > 0 {
-        base = scalar_pg_type_to_array_type(&base);
+    if let Some(ty) = Type::from_oid(oid) {
+        return Ok(ty);
     }
-    base
-}
-
-/// FIXME(pg-catalog): This hand-codes typarray of pg_type, and sends an array of any type it does not list as text[]. A lookup of typarray in a pg_type table replaces this.
-/// Map a scalar PG type to its array counterpart.
-fn scalar_pg_type_to_array_type(scalar: &Type) -> Type {
-    if *scalar == Type::INT2 {
-        Type::INT2_ARRAY
-    } else if *scalar == Type::INT4 {
-        Type::INT4_ARRAY
-    } else if *scalar == Type::INT8 {
-        Type::INT8_ARRAY
-    } else if *scalar == Type::FLOAT8 {
-        Type::FLOAT8_ARRAY
-    } else if *scalar == Type::BOOL {
-        Type::BOOL_ARRAY
-    } else if *scalar == Type::TEXT || *scalar == Type::VARCHAR {
-        Type::TEXT_ARRAY
-    } else if *scalar == Type::UUID {
-        Type::UUID_ARRAY
-    } else if *scalar == Type::JSON {
-        Type::JSON_ARRAY
-    } else if *scalar == Type::JSONB {
-        Type::JSONB_ARRAY
-    } else if *scalar == Type::DATE {
-        Type::DATE_ARRAY
-    } else if *scalar == Type::TIME {
-        Type::TIME_ARRAY
-    } else if *scalar == Type::TIMESTAMP {
-        Type::TIMESTAMP_ARRAY
-    } else if *scalar == Type::TIMESTAMPTZ {
-        Type::TIMESTAMPTZ_ARRAY
-    } else if *scalar == Type::INET {
-        Type::INET_ARRAY
-    } else if *scalar == Type::CIDR {
-        Type::CIDR_ARRAY
-    } else if *scalar == Type::MACADDR {
-        Type::MACADDR_ARRAY
-    } else if *scalar == Type::MACADDR8 {
-        Type::MACADDR8_ARRAY
-    } else if *scalar == Type::NUMERIC {
-        Type::NUMERIC_ARRAY
-    } else if *scalar == Type::BYTEA {
-        Type::BYTEA_ARRAY
-    } else if *scalar == Type::FLOAT4 {
-        Type::FLOAT4_ARRAY
-    } else {
-        Type::TEXT_ARRAY
-    }
+    let (schema, name, kind) = turso_pg::user_type(conn, oid).ok_or_else(|| {
+        wire_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("unsupported wire type {oid}"),
+        )
+    })?;
+    let kind = match kind {
+        UserTypeKind::Enum(labels) => Kind::Enum(labels),
+        UserTypeKind::Domain(base) => Kind::Domain(wire_type(conn, base)?),
+        UserTypeKind::Array(element) => Kind::Array(wire_type(conn, element)?),
+    };
+    Ok(Type::new(name, oid, kind, schema))
 }
 
 /// Execute a query that returns rows and build a Query response.
@@ -840,6 +830,7 @@ fn execute_query(
     stmt: &mut turso_pg::Statement,
     header: Arc<Vec<FieldInfo>>,
 ) -> PgWireResult<Response> {
+    assert_eq!(header.len(), stmt.num_columns());
     let mut rows: Vec<PgWireResult<DataRow>> = Vec::new();
     let header_clone = header.clone();
     let text_types: Vec<turso_pg::TextType> = (0..stmt.num_columns())
@@ -851,15 +842,12 @@ fn execute_query(
     let on_row = |row: &turso_core::Row| {
         let mut encoder = DataRowEncoder::new(header_clone.clone());
         for (i, val) in row.get_values().enumerate() {
-            let (pg_type, format) = header_clone
-                .get(i)
-                .map(|fi| (fi.datatype().clone(), fi.format()))
-                .unwrap_or((Type::TEXT, FieldFormat::Text));
+            let field = &header_clone[i];
             encode_value(
                 &mut encoder,
                 val,
-                &pg_type,
-                format,
+                field.datatype(),
+                field.format(),
                 &text_types[i],
                 &connection,
             )
@@ -985,15 +973,20 @@ fn bind_portal_parameters(
     )?;
     let connection = stmt.connection().clone();
     for (i, (bytes, binary)) in portal.parameters.iter().zip(binary).enumerate() {
-        let declared = portal.statement.parameter_types.get(i);
+        let oid = stmt.parameter_types().get(i).ok_or_else(|| {
+            wire_error(
+                SQLSTATE_PROTOCOL_VIOLATION,
+                format!("no parameter ${}", i + 1),
+            )
+        })?;
+        let pg_type = wire_type(&connection, *oid)?;
         let value = match bytes {
             None => Value::Null,
             Some(bytes) => {
-                let pg_type = declared.and_then(|t| t.as_ref()).unwrap_or(&Type::UNKNOWN);
                 if binary {
-                    binary_parameter_value(bytes, pg_type, i + 1, &connection)?
+                    binary_parameter_value(bytes, &pg_type, i + 1, &connection)?
                 } else {
-                    pg_bytes_to_value(bytes, pg_type, Some(&connection))?
+                    pg_bytes_to_value(bytes, &pg_type, Some(&connection))?
                 }
             }
         };
@@ -1003,20 +996,12 @@ fn bind_portal_parameters(
         let idx = stmt
             .parameter_index(&pg_param_name)
             .unwrap_or_else(|| NonZero::new(i + 1).expect("parameter index must be non-zero"));
-        // Ignore bind errors: parameter index mismatches or value coercion
-        // failures surface as wire-protocol errors during the subsequent
-        // execute, with a more useful message than a generic Bind failure.
-        let _ = stmt.bind_at(idx, value);
+        stmt.bind_at(idx, value).map_err(pg_error)?;
     }
     Ok(())
 }
 
-/// FIXME(pg-catalog): This refuses a binary parameter of unknown type because Turso cannot work out its type from the query. A typed expression tree replaces this refusal.
-/// Reads parameter `$n` sent in binary format as `pg_type`, the type Parse
-/// declared for it. A type whose binary format is its text is read as in text
-/// format. A parameter whose type Parse left out or left unspecified (OID 0)
-/// has type `unknown` and is refused: PostgreSQL works out its type from the
-/// query, and tursopg cannot.
+/// Decode a binary parameter using the type established during preparation.
 fn binary_parameter_value(
     bytes: &[u8],
     pg_type: &Type,
@@ -1042,9 +1027,7 @@ fn binary_parameter_value(
     }
 }
 
-/// FIXME(pg-catalog): This hand-codes the input function (typinput in pg_type) of each declared parameter type, and differs from it: it reads numeric as a float. A call to the typinput function of the declared type replaces this.
-/// Convert raw parameter bytes to a turso Value based on the PostgreSQL type.
-/// Assumes text format encoding (UTF-8 string representations).
+/// Decode text input according to the resolved parameter type.
 fn pg_bytes_to_value(
     bytes: &[u8],
     pg_type: &Type,
@@ -1060,26 +1043,17 @@ fn pg_bytes_to_value(
         return read(connection, text).map_err(|error| pg_error(error.into()));
     }
 
-    match *pg_type {
-        // FIXME(pg-catalog): PostgreSQL resolves an unknown-type parameter from its context, as an operand of an operator or a function or as a target column. A typed expression tree replaces this guess.
-        // UNKNOWN: try to infer type from text content (numeric-looking values
-        // should be bound as numbers so comparisons with COUNT/SUM etc. work)
-        Type::UNKNOWN => {
-            if let Ok(i) = text.parse::<i64>() {
-                Ok(Value::from_i64(i))
-            } else if let Ok(f) = text.parse::<f64>() {
-                Ok(Value::from_f64(f))
-            } else if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("t") {
-                Ok(Value::from_i64(1))
-            } else if text.eq_ignore_ascii_case("false") || text.eq_ignore_ascii_case("f") {
-                Ok(Value::from_i64(0))
-            } else {
-                Ok(Value::from_text(text.to_owned()))
-            }
-        }
-        // TEXT, VARCHAR, and all other types → text
-        _ => Ok(Value::from_text(text.to_owned())),
+    // Arrays, enums and domains read their text in the registered
+    // storage conversion. A catalog entry alone supplies no decoder.
+    if connection.is_some_and(|conn| {
+        turso_pg::has_stored_input(&conn.current_schema(), i64::from(pg_type.oid()))
+    }) {
+        return Ok(Value::from_text(text.to_owned()));
     }
+    Err(wire_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("input of type {pg_type} is not supported"),
+    ))
 }
 
 fn encode_value(
@@ -1116,8 +1090,8 @@ fn encode_text(
 }
 
 /// Binary format writes a value in the encoding of its column's type, not of
-/// the stored value: `count(*)` is typed text, and `coalesce(NULL::float8, 1)`
-/// holds an integer. A value that the type cannot hold, such as 12.5 in the
+/// the stored value. For example, `coalesce(NULL::float8, 1)` can hold
+/// an integer. A value that the type cannot hold, such as 12.5 in the
 /// int4 column of `SELECT 1 UNION ALL SELECT 12.5`, is refused with 0A000.
 fn encode_binary(
     encoder: &mut DataRowEncoder,
@@ -1193,51 +1167,6 @@ fn binary_value_not_supported(pg_type: &Type) -> turso_core::LimboError {
         pg_type.name()
     );
     sqlstate_error(SQLSTATE_FEATURE_NOT_SUPPORTED, message, None)
-}
-
-/// FIXME(pg-catalog): This is a second hand-written map from type names to pg_type entries, besides `pg_type_oid` in postgres/frontend/catalog.rs, and the two disagree: this one sends numeric without a precision as float8 and timetz as time, where pg_type has numeric (1700) and timetz (1266). A lookup in a pg_type table replaces this.
-fn sqlite_type_to_pg_type(type_str: &str) -> Type {
-    let upper = type_str.to_uppercase();
-    match upper.as_str() {
-        "SMALLINT" | "INT2" => Type::INT2,
-        "INTEGER" | "INT" | "INT4" | "SERIAL" | "SMALLSERIAL" => Type::INT4,
-        "BIGINT" | "INT8" | "BIGSERIAL" => Type::INT8,
-        "FLOAT4" => Type::FLOAT4,
-        "REAL" | "FLOAT" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "NUMERIC" | "DECIMAL" => {
-            Type::FLOAT8
-        }
-        "CHAR" => Type::CHAR,
-        "TEXT" | "VARCHAR" | "CHARACTER VARYING" | "CHARACTER" => Type::TEXT,
-        "NAME" => Type::NAME,
-        "BLOB" | "BYTEA" => Type::BYTEA,
-        "BOOLEAN" | "BOOL" => Type::BOOL,
-        "REGCLASS" => Type::REGCLASS,
-        "REGTYPE" => Type::REGTYPE,
-        "INT2VECTOR" => Type::INT2_VECTOR,
-        "OIDVECTOR" => Type::OID_VECTOR,
-        "UUID" => Type::UUID,
-        "JSON" => Type::JSON,
-        "JSONB" => Type::JSONB,
-        "DATE" => Type::DATE,
-        "TIME" | "TIMETZ" => Type::TIME,
-        "TIMESTAMP" => Type::TIMESTAMP,
-        "TIMESTAMPTZ" => Type::TIMESTAMPTZ,
-        "INTERVAL" => Type::INTERVAL,
-        "INET" => Type::INET,
-        "CIDR" => Type::CIDR,
-        "MACADDR" => Type::MACADDR,
-        "MACADDR8" => Type::MACADDR8,
-        _ => {
-            // Handle parameterized types like varchar(50), numeric(10,2)
-            if upper.starts_with("VARCHAR") || upper.starts_with("CHAR") {
-                Type::VARCHAR
-            } else if upper.starts_with("NUMERIC") || upper.starts_with("DECIMAL") {
-                Type::NUMERIC
-            } else {
-                Type::TEXT
-            }
-        }
-    }
 }
 
 fn error_info(message: &str) -> ErrorInfo {
@@ -1753,7 +1682,7 @@ mod tests {
             // json_each() returns the text of a member, which is not a number.
             (
                 "SELECT value FROM json_each('{\"a\":\"s\"}')",
-                Type::TEXT,
+                Type::JSON,
                 b"\0\0\0\x03\"s\"",
                 b"\0\0\0\x03\"s\"",
             ),
@@ -1810,8 +1739,9 @@ mod tests {
             ),
         ] {
             let mut stmt = conn.prepare(sql).unwrap();
-            let fields = Arc::new(build_field_info(&stmt, &Format::UnifiedBinary).unwrap());
-            let Err(error) = execute_query(&mut stmt, fields) else {
+            let outcome = build_field_info(&stmt, &Format::UnifiedBinary)
+                .and_then(|fields| execute_query(&mut stmt, Arc::new(fields)));
+            let Err(error) = outcome else {
                 panic!("{sql}: no error");
             };
             assert_eq!(sqlstate(error), expected, "{sql}");
@@ -1844,9 +1774,7 @@ mod tests {
                 &b"42"[..],
                 Some(Value::from_text("42")),
             ),
-            // Type OID 0: PostgreSQL reads `SELECT $1::int4` with these bytes
-            // as 42.
-            (vec![None], b"\0\0\0\x2a", None),
+            (vec![None], b"42", Some(Value::from_text("42"))),
             (
                 vec![Some(Type::BYTEA)],
                 b"\\x41",
@@ -1854,14 +1782,22 @@ mod tests {
             ),
             (vec![Some(Type::INT8)], b"\0\0\0\0\0\0\0\x2a", None),
             (vec![Some(Type::TIMESTAMPTZ)], b"\0\0\0\0\0\0\0\0", None),
-            (vec![], b"42", None),
+            (vec![], b"42", Some(Value::from_text("42"))),
         ] {
             let mut portal = Portal::<String>::default();
             portal.statement =
                 Arc::new(StoredStatement::new(String::new(), String::new(), declared));
             portal.parameter_format = Format::UnifiedBinary;
             portal.parameters = vec![Some(bytes.to_vec().into())];
-            let mut stmt = conn.prepare("SELECT $1").unwrap();
+            let mut stmt = prepare_extended(
+                &conn,
+                &StoredStatement::new(
+                    String::new(),
+                    "SELECT $1".to_owned(),
+                    portal.statement.parameter_types.clone(),
+                ),
+            )
+            .unwrap();
             match (bind_portal_parameters(&mut stmt, &portal), expected) {
                 (Ok(()), Some(value)) => assert_eq!(stmt.run_collect_rows().unwrap(), [[value]]),
                 (Err(error), None) => assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED),
@@ -1870,8 +1806,7 @@ mod tests {
         }
     }
 
-    /// A parameter sent without a type has type unknown, which PostgreSQL
-    /// reads as text input, whatever the text looks like.
+    /// The target type selects the input function for an undeclared parameter.
     #[test]
     fn untyped_parameters_are_text_input_for_time_and_json_types() {
         let conn = memory_connection();
@@ -1905,13 +1840,20 @@ mod tests {
                 Value::from_text("x")
             ]]
         );
+        let rows = bind(
+            "UPDATE w SET ts = $1 WHERE ts IS NOT NULL RETURNING ts::text",
+            "20200102",
+        );
+        assert_eq!(rows, [[Value::from_text("2020-01-02 00:00:00")]]);
+        let rows = bind(
+            "INSERT INTO w (ts) VALUES ($1), ($1) RETURNING ts::text",
+            "20200104",
+        );
+        assert_eq!(rows, vec![vec![Value::from_text("2020-01-04 00:00:00")]; 2]);
     }
 
-    /// Known gap: PostgreSQL stores the text 'true' of an untyped parameter in
-    /// a jsonb column as the JSON value true. tursopg binds it as a boolean,
-    /// which the column stores as the number 1.
     #[test]
-    fn untyped_parameter_true_in_jsonb_is_a_known_gap() {
+    fn inferred_jsonb_parameter_preserves_true() {
         let conn = memory_connection();
         conn.execute("CREATE TABLE w (j jsonb)").unwrap();
         let mut portal = Portal::<String>::default();
@@ -1926,12 +1868,11 @@ mod tests {
         stmt.run_collect_rows().unwrap();
         let mut stmt = conn.prepare("SELECT j::text FROM w").unwrap();
         let rows = stmt.run_collect_rows().unwrap();
-        assert_eq!(rows, [[Value::from_text("1")]]);
+        assert_eq!(rows, [[Value::from_text("true")]]);
     }
 
     /// PostgreSQL reads the text '20240101' of an untyped parameter compared
-    /// with a date column as the date 2024-01-01, although tursopg binds the
-    /// number-like text as a number.
+    /// with a date column as the date 2024-01-01.
     #[test]
     fn untyped_number_like_parameter_compared_with_date_is_read_as_a_date() {
         let conn = memory_connection();
@@ -1964,8 +1905,8 @@ mod tests {
             ));
             portal.parameters = vec![Some(text.as_bytes().to_vec().into())];
             let mut stmt = conn.prepare(sql).unwrap();
-            bind_portal_parameters(&mut stmt, &portal).unwrap();
-            stmt.run_collect_rows()
+            bind_portal_parameters(&mut stmt, &portal)?;
+            stmt.run_collect_rows().map_err(pg_error)
         };
         let text = |sql: &str, parameter: &str| match run(sql, parameter).unwrap().as_slice() {
             [row] => row[0].to_string(),
@@ -1993,9 +1934,7 @@ mod tests {
     }
 
     /// PostgreSQL reads the text '1' of an untyped parameter on the right of
-    /// jsonb `-` as text, and deletes the string element "1". tursopg binds
-    /// the number-like text as a number, but the choice of the operator casts
-    /// the parameter to text, so `-` deletes the string element "1" too.
+    /// jsonb subtraction as text, and deletes the string element "1".
     #[test]
     fn untyped_number_like_parameter_of_jsonb_minus_deletes_a_key() {
         let conn = memory_connection();
@@ -2626,10 +2565,14 @@ mod tests {
     }
 
     #[test]
-    fn test_pg_bytes_to_value_unknown_type_as_text() {
-        // Unknown types should be treated as text
-        let val = pg_bytes_to_value(b"some-point-value", &Type::POINT, None).unwrap();
-        assert_eq!(val, Value::from_text("some-point-value".to_owned()));
+    fn a_catalog_oid_without_input_cannot_accept_text_parameters() {
+        let conn = memory_connection();
+        let read = |ty: &Type| pg_bytes_to_value(b"{1,2}", ty, Some(conn.inner()));
+        assert_eq!(read(&Type::INT4_ARRAY).unwrap(), Value::from_text("{1,2}"));
+        for ty in [Type::POINT, Type::INT4_RANGE, Type::POINT_ARRAY] {
+            let err = read(&ty).unwrap_err();
+            assert_eq!(sqlstate(err), SQLSTATE_FEATURE_NOT_SUPPORTED);
+        }
     }
 
     #[test]
@@ -2714,57 +2657,126 @@ mod tests {
     }
 
     #[test]
-    fn test_sqlite_type_to_pg_type() {
-        assert_eq!(sqlite_type_to_pg_type("INTEGER"), Type::INT4);
-        assert_eq!(sqlite_type_to_pg_type("INT"), Type::INT4);
-        assert_eq!(sqlite_type_to_pg_type("INT4"), Type::INT4);
-        assert_eq!(sqlite_type_to_pg_type("SMALLINT"), Type::INT2);
-        assert_eq!(sqlite_type_to_pg_type("INT2"), Type::INT2);
-        assert_eq!(sqlite_type_to_pg_type("BIGINT"), Type::INT8);
-        assert_eq!(sqlite_type_to_pg_type("INT8"), Type::INT8);
-        assert_eq!(sqlite_type_to_pg_type("REAL"), Type::FLOAT8);
-        assert_eq!(sqlite_type_to_pg_type("TEXT"), Type::TEXT);
-        assert_eq!(sqlite_type_to_pg_type("BLOB"), Type::BYTEA);
-        assert_eq!(sqlite_type_to_pg_type("BOOLEAN"), Type::BOOL);
-        assert_eq!(sqlite_type_to_pg_type("TIMESTAMP"), Type::TIMESTAMP);
-        assert_eq!(sqlite_type_to_pg_type("TIMESTAMPTZ"), Type::TIMESTAMPTZ);
-        assert_eq!(sqlite_type_to_pg_type("DATE"), Type::DATE);
-        assert_eq!(sqlite_type_to_pg_type("JSON"), Type::JSON);
-        assert_eq!(sqlite_type_to_pg_type("JSONB"), Type::JSONB);
-        assert_eq!(sqlite_type_to_pg_type("UUID"), Type::UUID);
-        // Unknown types map to TEXT
-        assert_eq!(sqlite_type_to_pg_type("UNKNOWN"), Type::TEXT);
-    }
-
-    #[test]
-    fn test_unknown_type_inference() {
-        // UNKNOWN type should infer integers from numeric-looking strings
-        let val = pg_bytes_to_value(b"42", &Type::UNKNOWN, None).unwrap();
-        assert!(matches!(
-            val,
-            Value::Numeric(turso_core::Numeric::Integer(42))
-        ));
-
-        // UNKNOWN type should infer floats
-        let val = pg_bytes_to_value(b"3.14", &Type::UNKNOWN, None).unwrap();
-        if let Value::Numeric(turso_core::Numeric::Float(f)) = val {
-            #[allow(clippy::approx_constant)]
-            let expected = 3.14;
-            assert!((f64::from(f) - expected).abs() < 0.001);
-        } else {
-            panic!("Expected Float");
+    fn text_parameters_preserve_numeric_and_boolean_spellings() {
+        for text in ["42", "03.140", "true", "f", "hello"] {
+            let value = pg_bytes_to_value(text.as_bytes(), &Type::TEXT, None).unwrap();
+            assert_eq!(value, Value::from_text(text));
         }
-
-        // UNKNOWN type should keep text for non-numeric strings
-        let val = pg_bytes_to_value(b"hello", &Type::UNKNOWN, None).unwrap();
-        assert!(matches!(val, Value::Text(_)));
     }
 
-    /// Known gap: PostgreSQL 18 describes `1.5::numeric` as numeric (oid
-    /// 1700). tursopg describes it as float8, so a client decodes the value
-    /// with the wrong type.
     #[test]
-    fn numeric_result_column_oid_is_a_known_gap() {
+    fn wire_types_match_the_builtin_catalog() {
+        let conn = memory_connection();
+        let mut stmt = conn.prepare("SELECT oid, typname FROM pg_type").unwrap();
+        let types = stmt.run_collect_rows().unwrap();
+        assert!(!types.is_empty());
+        for row in types {
+            let oid = u32::try_from(row[0].as_int().unwrap()).unwrap();
+            let ty = wire_type(conn.inner(), oid).unwrap();
+            assert_eq!(ty.oid(), oid);
+            assert_eq!(ty.name(), row[1].to_string(), "OID {oid}");
+        }
+    }
+
+    #[test]
+    fn describe_enums_and_their_arrays_by_catalog_oid() {
+        let (_client, conn) = copy_test_client();
+        conn.execute("CREATE TYPE mood AS ENUM ('sad','ok')")
+            .unwrap();
+        conn.execute("CREATE TABLE local_types (m mood, a mood[])")
+            .unwrap();
+        let stmt = conn.prepare("SELECT * FROM local_types").unwrap();
+        let fields = build_field_info(&stmt, &Format::UnifiedText).unwrap();
+        for (i, name) in ["mood", "_mood"].iter().enumerate() {
+            let ty = fields[i].datatype();
+            assert_eq!(ty.oid(), stmt.result_type(i).unwrap().id.0);
+            assert_eq!(ty.name(), *name);
+            assert_eq!(ty.schema(), "public");
+        }
+    }
+
+    #[test]
+    fn describe_domain_results_by_their_base_type() {
+        let (_client, conn) = copy_test_client();
+        conn.execute("CREATE DOMAIN posint AS int").unwrap();
+        conn.execute("CREATE DOMAIN nested AS posint").unwrap();
+        conn.execute("CREATE TABLE t (x posint, y nested)").unwrap();
+        let stmt = conn.prepare("SELECT x, y FROM t").unwrap();
+        let fields = build_field_info(&stmt, &Format::UnifiedText).unwrap();
+        for (i, field) in fields.iter().enumerate() {
+            assert_ne!(stmt.result_type(i).unwrap().id.0, Type::INT4.oid());
+            assert_eq!(field.datatype(), &Type::INT4);
+        }
+    }
+
+    #[test]
+    fn parse_refuses_an_unknown_parameter_oid() {
+        let (mut client, _conn) = copy_test_client();
+        let mut parse = b"\0SELECT $1\0\0\x01".to_vec();
+        parse.extend_from_slice(&u32::MAX.to_be_bytes());
+        client.write_message(b'P', &parse).unwrap();
+        let events = sync_and_read(&mut client);
+        assert_eq!(
+            error_sqlstate(&events),
+            Some(SQLSTATE_FEATURE_NOT_SUPPORTED)
+        );
+    }
+
+    #[test]
+    fn describe_uses_analyzed_types() {
+        let (mut client, conn) = copy_test_client();
+        conn.execute("CREATE TYPE mood AS ENUM ('sad','ok')")
+            .unwrap();
+        conn.execute("CREATE DOMAIN posint AS int").unwrap();
+        let mut types = conn
+            .prepare("SELECT oid FROM pg_type WHERE typname IN ('mood', 'posint') ORDER BY typname")
+            .unwrap();
+        let rows = types.run_collect_rows().unwrap();
+        let mood = u32::try_from(rows[0][0].as_int().unwrap()).unwrap();
+        let posint = u32::try_from(rows[1][0].as_int().unwrap()).unwrap();
+        for (sql, declared, inferred, result) in [
+            ("SELECT $1", &[mood][..], &[mood][..], mood),
+            ("SELECT $1", &[posint], &[posint], Type::INT4.oid()),
+            ("SELECT $1 + 1, $2", &[0, 20][..], &[23u32, 20][..], 23),
+            ("SELECT $1 + 1", &[], &[23], 23),
+            ("SELECT $1 + 1", &[0u32], &[23], 23),
+            ("SELECT $1 + 1", &[20], &[20], 20),
+            ("SELECT NULL + 1", &[], &[], 23),
+            ("SELECT $2::int, $1::text", &[], &[25, 23], 23),
+        ] {
+            let mut parse = vec![0];
+            parse.extend_from_slice(sql.as_bytes());
+            parse.push(0);
+            parse.extend_from_slice(&(declared.len() as u16).to_be_bytes());
+            for oid in declared {
+                parse.extend_from_slice(&oid.to_be_bytes());
+            }
+            client.write_message(b'P', &parse).unwrap();
+            client.write_message(b'D', b"S\0").unwrap();
+            client.write_message(b'S', b"").unwrap();
+            assert!(matches!(
+                client.read_event().unwrap(),
+                BackendEvent::Other(b'1')
+            ));
+            let mut expected = (inferred.len() as u16).to_be_bytes().to_vec();
+            for oid in inferred {
+                expected.extend_from_slice(&oid.to_be_bytes());
+            }
+            assert_eq!(client.read_message().unwrap(), (b't', expected), "{sql}");
+            let event = client.read_event().unwrap();
+            assert!(
+                matches!(&event, BackendEvent::RowDescription(c) if c[0].type_oid == result),
+                "{sql}: {event:?}"
+            );
+            assert!(matches!(
+                client.read_event().unwrap(),
+                BackendEvent::ReadyForQuery(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn numeric_result_column_oid() {
         let (mut client, _conn) = copy_test_client();
         let events = client.simple_query("SELECT 5::int2, 1.5::numeric").unwrap();
         let oids: Vec<u32> = events
@@ -2776,7 +2788,6 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{events:?}"));
-        // PostgreSQL 18 sends [21, 1700].
-        assert_eq!(oids, [Type::INT2.oid(), Type::FLOAT8.oid()]);
+        assert_eq!(oids, [Type::INT2.oid(), Type::NUMERIC.oid()]);
     }
 }

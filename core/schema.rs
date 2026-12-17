@@ -464,14 +464,6 @@ pub struct TypeDef {
     /// Whether the type is a pseudo-type (see `Type::is_pseudo`), which no
     /// column has.
     pub is_pseudo: bool,
-    /// FIXME(pg-catalog): This field hand-codes that pg_cast has entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric, and none from the other types that read text. A lookup in a pg_cast table replaces this.
-    /// Whether values of the type may be cast to number and boolean types, as
-    /// PostgreSQL casts jsonb to the integer types, real, double precision,
-    /// numeric and boolean. A CAST
-    /// from a type that reads text is refused otherwise (see
-    /// `Schema::refuses_non_text_input`). False for a domain, user type and
-    /// STRUCT or UNION; a domain takes the answer of the types under it.
-    pub casts_to_numbers_and_booleans: bool,
     /// OUTPUT of the type (see `Type::output`). None for a domain, a user
     /// type and a STRUCT or UNION.
     pub output: Option<crate::types::TextOutput>,
@@ -801,7 +793,6 @@ impl TypeDef {
                     order: crate::types::Order::Unordered,
                     is_type_of_conditions: false,
                     is_pseudo: false,
-                    casts_to_numbers_and_booleans: false,
                     output: None,
                     subscript: None,
                     params_optional: false,
@@ -845,7 +836,6 @@ impl TypeDef {
                     order: crate::types::Order::Unordered,
                     is_type_of_conditions: false,
                     is_pseudo: false,
-                    casts_to_numbers_and_booleans: false,
                     output: None,
                     subscript: None,
                     params_optional: false,
@@ -883,7 +873,6 @@ impl TypeDef {
             order: ty.order(),
             is_type_of_conditions: ty.is_type_of_conditions(),
             is_pseudo: ty.is_pseudo(),
-            casts_to_numbers_and_booleans: ty.casts_to_numbers_and_booleans(),
             output: ty.output(),
             subscript: ty.subscript(),
             params_optional: ty.params_optional(),
@@ -928,7 +917,6 @@ impl TypeDef {
             order: crate::types::Order::Stored,
             is_type_of_conditions: false,
             is_pseudo: false,
-            casts_to_numbers_and_booleans: false,
             output: None,
             subscript: None,
             params_optional: false,
@@ -2415,17 +2403,36 @@ impl Schema {
     /// Resolve a custom type fully without a strictness check.
     /// Returns `Ok(None)` if the type is not in the registry.
     pub fn resolve_type_unchecked(&self, type_name: &str) -> crate::Result<Option<ResolvedType>> {
-        // As in `get_type_def_unchecked`: an empty registry has no type for
-        // any key, and the key allocates two times.
-        if self.type_registry.is_empty() {
-            return Ok(None);
-        }
-        let key = type_registry_key(type_name);
-        if !self.type_registry.contains_key(&key) {
-            return Ok(None);
-        }
-        let (primitive, chain) = self.resolve_base_type_chain(type_name)?;
-        Ok(Some(ResolvedType { primitive, chain }))
+        self.get_type_def_unchecked(type_name)
+            .map(|def| self.resolve_registered_type(Arc::clone(def)))
+            .transpose()
+    }
+
+    /// Follow a type already selected by the dialect. Only its base types
+    /// still need a name lookup.
+    pub fn resolve_registered_type(&self, def: Arc<TypeDef>) -> crate::Result<ResolvedType> {
+        let mut chain = vec![];
+        let mut visited = std::collections::HashSet::new();
+        let mut current = def;
+        let primitive = loop {
+            let key = type_registry_key(current.stored_name());
+            if !visited.insert(key.clone()) {
+                return Err(crate::LimboError::ParseError(format!(
+                    "circular type dependency detected: {key}"
+                )));
+            }
+            let base = type_registry_key(current.base());
+            let storage = current.is_storage_class_type();
+            chain.try_push(current)?;
+            if storage {
+                break key;
+            }
+            let Some(next) = self.type_registry.get(&base) else {
+                break base;
+            };
+            current = Arc::clone(next);
+        };
+        Ok(ResolvedType { primitive, chain })
     }
 
     /// The plain SQL type the type takes as input: its input type, followed
@@ -2434,41 +2441,6 @@ impl Schema {
     /// can't be declared with, such as `(value float)`.
     pub fn plain_input_type(&self, resolved: &ResolvedType) -> Result<StrictType> {
         self.plain_value_type(&resolved.leaf().name, resolved.input_type())
-    }
-
-    /// FIXME(pg-catalog): This proxies a missing pg_cast entry by checking for an ENCODE and a text input. A lookup in a pg_cast table replaces this.
-    /// Whether `resolved` is a type that reads text and has an ENCODE, such as
-    /// date or json, in a dialect that refuses a CAST from such a type to a
-    /// type that does not read text (see
-    /// `Dialect::text_input_types_refuse_other_kinds`). A number stored into
-    /// or cast to such a type is not refused; it is read as its text. The
-    /// check looks at what the type declares, not at its name.
-    pub fn refuses_non_text_input(
-        &self,
-        resolved: &ResolvedType,
-        dialect: &dyn crate::dialect::Dialect,
-    ) -> Result<bool> {
-        if !dialect.text_input_types_refuse_other_kinds() {
-            return Ok(false);
-        }
-        let has_encode = resolved
-            .chain
-            .iter()
-            .any(|type_def| type_def.encode().is_some());
-        Ok(has_encode
-            && matches!(
-                self.plain_input_type(resolved)?,
-                StrictType::Stores(crate::types::StorageClass::Text)
-            ))
-    }
-
-    /// Whether a CAST from `resolved` to a number or boolean type is allowed
-    /// although the type reads text (see `TypeDef::casts_to_numbers_and_booleans`).
-    pub fn casts_to_numbers_and_booleans(&self, resolved: &ResolvedType) -> bool {
-        resolved
-            .chain
-            .iter()
-            .any(|type_def| type_def.casts_to_numbers_and_booleans)
     }
 
     /// The plain SQL type that `value_type`, the value type of type
@@ -2632,31 +2604,10 @@ impl Schema {
         &self,
         type_name: &str,
     ) -> crate::Result<(String, Vec<Arc<TypeDef>>)> {
-        let mut chain = vec![];
-        let mut visited = std::collections::HashSet::new();
-        let mut current = type_registry_key(type_name);
-
-        loop {
-            if !visited.insert(current.clone()) {
-                return Err(crate::LimboError::ParseError(format!(
-                    "circular type dependency detected: {current}"
-                )));
-            }
-            match self.type_registry.get(&current) {
-                Some(td) => {
-                    chain.try_push(Arc::clone(td))?;
-                    let base = type_registry_key(td.base());
-                    if td.is_storage_class_type() {
-                        return Ok((current, chain));
-                    }
-                    current = base;
-                }
-                None => {
-                    // current is not in the registry — it's a primitive
-                    return Ok((current, chain));
-                }
-            }
-        }
+        Ok(match self.resolve_type_unchecked(type_name)? {
+            Some(resolved) => (resolved.primitive, resolved.chain),
+            None => (type_registry_key(type_name), Vec::new()),
+        })
     }
 
     /// Parse a CREATE TYPE SQL string and add the type to the in-memory
@@ -2706,7 +2657,7 @@ impl Schema {
             }))) => {
                 let type_def = TypeDef::from_domain(
                     &domain_name,
-                    &base_type,
+                    &base_type.name,
                     not_null,
                     &constraints,
                     default,
@@ -4411,21 +4362,23 @@ impl Schema {
                         id: NamespaceId,
                         kind: SelfReference,
                         name: &str|
-             -> Result<Expr> {
+             -> Result<BoundExpression> {
                 let mut expr = expr.clone();
                 let namespace = crate::namespace::NamespaceRef {
                     database_id: crate::MAIN_DB_ID,
                     id,
                 };
-                bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver).map_err(
-                    |err| {
-                        LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
-                    },
-                )?;
-                Ok(expr)
+                let ty = bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver)
+                    .map_err(|err| {
+                    LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
+                })?;
+                Ok(BoundExpression { expr, ty })
             };
-            let bind_default = |expr: &Expr, name: &str| -> Result<Expr> {
+            let bind_default = |column: &Column, expr: &Expr, name: &str| -> Result<Expr> {
                 let mut expr = expr.clone();
+                dialect
+                    .typing()
+                    .bind_column_default(&mut expr, column, None, self, syms)?;
                 crate::translate::expr::bind_column_default(&mut expr, true, &resolver).map_err(
                     |err| {
                         LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
@@ -4453,7 +4406,8 @@ impl Schema {
                                 Some(_) => Ok(None),
                                 None => {
                                     let kind = SelfReference::Check;
-                                    bind(&c.expr, table, id, kind, btree.name.as_str()).map(Some)
+                                    bind(&c.expr, table, id, kind, btree.name.as_str())
+                                        .map(|bound| Some(bound.expr))
                                 }
                             })
                             .try_collect::<Result<_>>()??;
@@ -4465,9 +4419,11 @@ impl Schema {
                             .iter()
                             .enumerate()
                             .filter(|(_, column)| column.default_bound.is_none())
-                            .filter_map(|(pos, column)| Some((pos, column.default.as_deref()?)))
-                            .map(|(pos, expr)| {
-                                bind_default(expr, btree.name.as_str()).map(|e| (pos, e))
+                            .filter_map(|(pos, column)| {
+                                Some((pos, column, column.default.as_deref()?))
+                            })
+                            .map(|(pos, column, expr)| {
+                                bind_default(column, expr, btree.name.as_str()).map(|e| (pos, e))
                             })
                             .try_collect::<Result<Vec<_>>>()??;
                         if !defaults.is_empty() {
@@ -4491,7 +4447,8 @@ impl Schema {
                         })
                         .map(|(pos, expr)| {
                             let kind = SelfReference::GeneratedColumn;
-                            bind(expr, table, id, kind, btree.name.as_str()).map(|e| (pos, e))
+                            bind(expr, table, id, kind, btree.name.as_str())
+                                .map(|bound| (pos, bound.expr))
                         })
                         .try_collect::<Result<Vec<_>>>()??;
                     if !generated.is_empty() {
@@ -4517,6 +4474,7 @@ impl Schema {
                             .as_deref()
                             .map(|expr| {
                                 bind(expr, table, id, SelfReference::PartialIndexWhere, name)
+                                    .map(|bound| bound.expr)
                             })
                             .transpose()?;
                         let keys = index
@@ -7486,12 +7444,12 @@ impl BTreeTable {
                 kind,
                 resolver,
             )
-            .map(|()| expr)
+            .map(|_| expr)
         };
         let self_table = Table::BTree(Arc::new(self.clone()));
         for column in &mut self.columns {
             if column.default_bound.is_none() {
-                column.bind_default(resolver)?;
+                column.bind_default(resolver, None)?;
             }
             if let GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound } =
                 &mut column.generated_type
@@ -9367,11 +9325,19 @@ impl Column {
     pub(crate) fn bind_default(
         &mut self,
         resolver: &crate::translate::emitter::Resolver,
+        connection: Option<&Arc<crate::Connection>>,
     ) -> Result<()> {
         if let Some(default) = self.default.as_deref() {
+            let mut default = default.clone();
+            resolver.catalog.dialect.typing().bind_column_default(
+                &mut default,
+                self,
+                connection,
+                resolver.schema(),
+                resolver.catalog.symbol_table,
+            )?;
             let mut checked = default.clone();
             crate::translate::expr::bind_column_default(&mut checked, false, resolver)?;
-            let mut default = default.clone();
             crate::translate::expr::bind_column_default(&mut default, true, resolver)?;
             self.default_bound = Some(Box::new(default));
         }
@@ -9739,8 +9705,14 @@ pub struct Index {
 pub struct BoundIndexExpressions {
     /// One item for each index column. The item of a column that is not an
     /// expression is None.
-    pub keys: Vec<Option<Expr>>,
+    pub keys: Vec<Option<BoundExpression>>,
     pub where_clause: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundExpression {
+    pub expr: Expr,
+    pub ty: Option<ast::DialectType>,
 }
 
 #[allow(dead_code)]
@@ -9957,7 +9929,7 @@ impl Index {
     /// column is not an expression.
     pub fn bound_key_expr(&self, pos: usize) -> Option<&Expr> {
         self.columns[pos].expression()?;
-        bound(&self.bound).keys[pos].as_ref()
+        bound(&self.bound).keys[pos].as_ref().map(|key| &key.expr)
     }
 
     /// The bound expression whose value the key column at `pos` holds: the

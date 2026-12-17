@@ -379,6 +379,10 @@ pub enum LimboError {
 }
 
 impl LimboError {
+    pub fn invalid_enum_label(type_name: String, label: String) -> Self {
+        Self::InvalidEnumLabel(Box::new(InvalidEnumLabel { type_name, label }))
+    }
+
     pub fn dependent_objects(dropped: String, dependents: Vec<String>) -> Self {
         Self::DependentObjects(Box::new(DependentObjects {
             dropped,

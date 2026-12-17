@@ -947,10 +947,6 @@ test auth-function-name-in-uppercase-quotes-is-not-an-auth-function {
 expect error {
     function auth\.UID\(\) does not exist
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: auth\.UID
-}
 
 @setup auth_functions
 test auth-jwt-prints-the-claims-as-jsonb {

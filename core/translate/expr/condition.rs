@@ -697,6 +697,7 @@ fn translate_leaf_condition_expr(
             }
         }
         ast::Expr::Literal(_)
+        | ast::Expr::Resolved { .. }
         | ast::Expr::TypedConst { .. }
         | ast::Expr::Cast { .. }
         | ast::Expr::FunctionCall { .. }

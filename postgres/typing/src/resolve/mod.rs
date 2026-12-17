@@ -1,11 +1,12 @@
 //! Chooses the function of a call from the types of its arguments, with the
 //! rules of PostgreSQL 18.
 
-mod candidates;
+pub(crate) mod candidates;
 pub mod catalog;
-mod coerce;
-mod error;
-mod function;
+pub(crate) mod coerce;
+pub(crate) mod error;
+pub(crate) mod function;
+pub(crate) mod generic;
 
 pub use candidates::FunctionName;
 use catalog::ANYOID;
@@ -28,6 +29,7 @@ pub enum ArgType {
 /// What PostgreSQL does to an argument to make it the type of its parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgCoercion {
+    Array,
     None,
     Relabel,
     /// Calls the cast function with this oid.
@@ -78,7 +80,6 @@ pub enum Resolution {
 pub enum Reason {
     /// A parameter or the result is of a polymorphic type, such as `anyelement`.
     Polymorphic,
-    Defaults,
     Composite,
     Array,
     /// The call is a cast written as a function call, such as `text(x)`.
@@ -91,6 +92,8 @@ pub enum Reason {
     TooManyArguments,
     /// The catalog has no `pg_type` row for a type of the call.
     MissingType,
+    /// A concrete polymorphic element has no corresponding array.
+    MissingArrayType,
 }
 
 /// What the result type of the call is: the type of the row that PostgreSQL
@@ -169,5 +172,82 @@ mod tests {
             can_coerce_type(&Builtins, &[class], &[other], Coercion::Implicit),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn compatible_arrays_can_widen_their_elements_but_exact_arrays_cannot() {
+        let actual = [
+            Builtins.pg_type_oid("_int4").unwrap(),
+            Builtins.pg_type_oid("int8").unwrap(),
+        ];
+        let matches =
+            |types: &[i64]| can_coerce_type(&Builtins, &actual, types, Coercion::Implicit);
+        assert_eq!(
+            matches(&[catalog::ANYCOMPATIBLEARRAYOID, catalog::ANYCOMPATIBLEOID]),
+            Ok(true)
+        );
+        assert_eq!(
+            matches(&[catalog::ANYARRAYOID, catalog::ANYELEMENTOID]),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn jsonb_set_can_omit_create_if_missing_but_not_replacement() {
+        let name = FunctionName::built_in("jsonb_set");
+        let rows = candidates::funcname_get_candidates(&Builtins, name, 3, &[], false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].args, [3802, 1009, 3802]);
+        assert!(
+            candidates::funcname_get_candidates(&Builtins, name, 2, &[], false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_unknown_parameter_does_not_get_the_literal_cast_shortcut() {
+        use function::{choose_candidate, FuncDetailCode};
+        let name = FunctionName::built_in("int4");
+        let target = Builtins.pg_type_oid("int4");
+        let choose = |literal| {
+            choose_candidate(
+                &Builtins,
+                name,
+                &[catalog::UNKNOWNOID],
+                vec![],
+                target,
+                literal,
+            )
+            .unwrap()
+            .code
+        };
+        assert_eq!(choose(true), FuncDetailCode::Coercion);
+        assert_eq!(choose(false), FuncDetailCode::NotFound);
+    }
+
+    #[test]
+    fn explicit_variadic_keeps_the_path_array_intact() {
+        let name = FunctionName::built_in("jsonb_extract_path");
+        let rows = candidates::funcname_get_candidates(&Builtins, name, 2, &[], true).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].args, [3802, 1009]);
+        assert_eq!(rows[0].nvargs, 0);
+    }
+
+    #[test]
+    fn argument_names_require_a_valid_oid() {
+        let oid = Builtins.pg_proc("jsonb_set")[0].oid;
+        assert!(!Builtins.argument_names(oid).is_empty());
+        assert!(Builtins.argument_names(oid + (1_i64 << 32)).is_empty());
+    }
+
+    #[test]
+    fn named_arguments_match_in_call_order() {
+        let name = FunctionName::built_in("jsonb_set");
+        let named = ["replacement".into(), "path".into()];
+        let rows = candidates::funcname_get_candidates(&Builtins, name, 3, &named, false).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].args, [3802, 3802, 1009]);
     }
 }

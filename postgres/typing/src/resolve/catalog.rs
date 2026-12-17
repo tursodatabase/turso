@@ -38,6 +38,15 @@ pub trait Catalog {
 
     fn pg_proc(&self, name: &str) -> Vec<ProcRow<'_>>;
 
+    fn argument_names(&self, _oid: i64) -> Vec<String> {
+        vec![]
+    }
+
+    /// The range, subtype and multirange for a range or multirange oid.
+    fn range(&self, _oid: i64) -> Option<(i64, i64, i64)> {
+        None
+    }
+
     fn inherits(&self, _child: i64, _parent: i64) -> bool {
         false
     }
@@ -48,14 +57,27 @@ pub trait Catalog {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeRow {
-    pub(crate) base: i64,
+    pub base: i64,
+    pub collation: u32,
+    pub subscript: Subscript,
     pub category: char,
     pub is_preferred: bool,
+    /// Whether the type input function skips NULL constants.
+    pub input_strict: bool,
     pub kind: TypeKind,
     /// `typelem` when the type subscripts as an array, 0 for any other type.
     pub array_element: i64,
     /// `typarray`: the array type over this type, 0 without one.
     pub array_type: i64,
+}
+
+/// The subscript handler in pg_type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Subscript {
+    None,
+    Array,
+    Raw(i64),
+    Jsonb,
 }
 
 /// `pg_type.typtype`.
@@ -121,7 +143,7 @@ pub fn get_element_type(catalog: &dyn Catalog, typid: i64) -> i64 {
     }
 }
 
-pub(super) fn is_complex(catalog: &dyn Catalog, type_id: i64) -> Result<bool, Reason> {
+pub(crate) fn is_complex(catalog: &dyn Catalog, type_id: i64) -> Result<bool, Reason> {
     let type_tuple = catalog.pg_type(type_id).ok_or(Reason::MissingType)?;
     Ok(type_tuple.kind == TypeKind::Composite)
 }

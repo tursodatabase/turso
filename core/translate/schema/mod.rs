@@ -216,6 +216,7 @@ fn resolve_check_expr_type(
         }
         ast::Expr::Collate(inner, _) => resolve_check_expr_type(inner, columns, resolver),
         ast::Expr::Cast {
+            binding: _binding,
             type_name,
             expr: _expr,
         } => {
@@ -239,7 +240,7 @@ fn resolve_check_expr_type(
                 Ok(inner_ty)
             }
             UnaryOperator::BitwiseNot => Ok(CheckExprType::Integer),
-            UnaryOperator::Not => Ok(CheckExprType::Integer),
+            UnaryOperator::Not | UnaryOperator::TruthTest { .. } => Ok(CheckExprType::Integer),
         },
         ast::Expr::Binary(lhs, op, rhs) => {
             match op {
@@ -634,6 +635,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::Qualified(_, _)
         | ast::Expr::DoublyQualified(_, _, _)
         | ast::Expr::Literal(_)
+        | ast::Expr::Resolved { .. }
         | ast::Expr::TypedConst { .. }
         | ast::Expr::Parameter(_)
         | ast::Expr::Register { .. }
@@ -1329,19 +1331,6 @@ fn derive_ctas_schema(
         }
         _ => bail_parse_error!("unexpected plan type for CTAS"),
     };
-    // SQLite derives a compound output affinity from all arms, not only the leftmost arm.
-    let compound_arms = match &plan {
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => {
-            let mut arms = Vec::with_capacity(left.len() + 1);
-            arms.extend(left.iter().map(|(select, _)| select));
-            arms.push(right_most);
-            Some(arms)
-        }
-        _ => None,
-    };
-
     // Collect names first, then make them unique as a FROM subquery does.
     let mut names: Vec<String> = result_columns
         .iter()
@@ -1354,47 +1343,58 @@ fn derive_ctas_schema(
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
-    let mut declared = Vec::with_capacity(result_columns.len());
-
-    for (column_index, (col, name)) in result_columns.iter().zip(&names).enumerate() {
-        // Names come from the leftmost arm, but compound affinity can weaken its type.
-        let ty = compound_arms
-            .as_ref()
-            .map(|arms| compound_column_affinity(arms, column_index, resolver).short_type_name())
-            .unwrap_or_else(|| col.declared_type(table_refs, resolver));
-
-        let (ty, array_dimensions) =
-            registered_type_to_declare(&plan, column_index, resolver, connection)
-                .unwrap_or_else(|| (ty.to_string(), 0));
-        declared.push((name, ty, array_dimensions));
-    }
-
-    // A STRICT table has a type for each column. A column with none keeps its values as they are.
-    let strict = declared.iter().any(|(_, _, dimensions)| *dimensions > 0);
-    for (name, ty, array_dimensions) in declared {
-        let ty = if ty.is_empty() && strict {
-            "ANY".to_string()
-        } else {
-            ty
+    // A registered type enforces its input conversion and range checks only
+    // in a STRICT table. This also applies to tables without array columns.
+    let strict = resolver.statement.is_some();
+    let declared = if let Some(typing) = resolver.statement {
+        let types = typing.column_types(&program.statement_types.results)?;
+        assert_eq!(
+            types.len(),
+            result_columns.len(),
+            "CREATE TABLE AS result width"
+        );
+        types
+    } else {
+        // SQLite derives a compound output affinity from all arms, not only the leftmost arm.
+        let compound_arms = match &plan {
+            Plan::CompoundSelect {
+                left, right_most, ..
+            } => {
+                let mut arms = Vec::with_capacity(left.len() + 1);
+                arms.extend(left.iter().map(|(select, _)| select));
+                arms.push(right_most);
+                Some(arms)
+            }
+            _ => None,
         };
-        let quoted = quote_identifier(name);
-        if ty.is_empty() {
-            sql_parts.push(quoted);
-        } else {
-            sql_parts.push(format!(
-                "{quoted} {ty}{}",
-                "[]".repeat(array_dimensions as usize)
-            ));
-        }
 
-        let col_type = if ty.is_empty() {
+        let mut types = Vec::with_capacity(result_columns.len());
+        for (column_index, col) in result_columns.iter().enumerate() {
+            // Names come from the leftmost arm, but compound affinity can weaken its type.
+            let ty = compound_arms
+                .as_ref()
+                .map(|arms| {
+                    compound_column_affinity(arms, column_index, resolver).short_type_name()
+                })
+                .unwrap_or_else(|| col.declared_type(table_refs, resolver));
+
+            types.push(ast::Type {
+                name: ty.to_string(),
+                size: None,
+                array_dimensions: 0,
+            });
+        }
+        types
+    };
+
+    for (name, ty) in names.iter().zip(declared) {
+        let quoted = quote_identifier(name);
+        let col_type = if ty.name.is_empty() {
+            sql_parts.push(quoted);
             None
         } else {
-            Some(ast::Type {
-                name: ty,
-                size: None,
-                array_dimensions,
-            })
+            sql_parts.push(format!("{quoted} {ty}"));
+            Some(ty)
         };
         col_defs.push(ColumnDefinition {
             col_name: ast::Name::exact(name.clone()),
@@ -1416,42 +1416,8 @@ fn derive_ctas_schema(
     Ok((info, col_defs))
 }
 
-/// The name of the registered type to declare for result column `column`, and the dimensions of
-/// the array it declares, when the dialect keeps the type of a column in CREATE TABLE AS. A type
-/// that changes the stored value is not kept: [check_ctas_column_types] asks the dialect about it.
-fn registered_type_to_declare(
-    plan: &Plan,
-    column: usize,
-    resolver: &Resolver,
-    connection: &Arc<Connection>,
-) -> Option<(String, u32)> {
-    if !connection.dialect().ctas_declares_registered_types() {
-        return None;
-    }
-    let (element, dimensions) = match query_column_type(plan, column, resolver) {
-        ExprType::Array {
-            element,
-            dimensions,
-        } => (*element, dimensions),
-        element => (element, 0),
-    };
-    let name = match element {
-        ExprType::Custom { type_def, .. }
-            if type_def.is_builtin && !type_def.is_domain && !type_def.changes_stored_value() =>
-        {
-            type_def.stored_name().to_string()
-        }
-        ExprType::Untyped | ExprType::Builtin(BuiltinType::Text) if dimensions > 0 => {
-            "text".to_string()
-        }
-        _ => return None,
-    };
-    Some((name, dimensions))
-}
-
-/// The new CTAS table types its columns with SQLite declared types, so the
-/// dialect decides what happens to a column of a custom type before the table
-/// is created. Every arm of a compound select is checked.
+/// Check the values that the SELECT will write to the new table. A column
+/// that needs a storage conversion cannot use the direct CTAS insert.
 fn check_ctas_column_types(
     plan: &Plan,
     names: &[String],
@@ -1873,10 +1839,7 @@ pub fn translate_create_table(
         table.resolve_types_and_domains(schema)
     })?;
     for column in table.columns_mut().iter_mut() {
-        column.bind_default(resolver)?;
-    }
-    for column in table.columns() {
-        check_default_type(column, resolver)?;
+        column.bind_default(resolver, Some(connection))?;
     }
     // The catalog command of the dialect reads the key columns of each
     // constraint, so a key column that the table does not have must fail
@@ -2091,40 +2054,6 @@ pub(crate) fn table_name_is_taken(
             }
         }
     }
-}
-
-/// Asks the dialect whether the DEFAULT of `column` can be written to it.
-pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result<()> {
-    let Some(default) = column.bound_default() else {
-        return Ok(());
-    };
-    if column.ty_str.is_empty() {
-        return Ok(());
-    }
-    let source = || {
-        crate::translate::expr::expr_type::cast_source_of(
-            default,
-            &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-            resolver.schema(),
-        )
-    };
-    let column_type = crate::translate::expr::expr_type::type_ref_of_name(
-        &column.ty_str,
-        column.array_dimensions(),
-        crate::translate::expr::expr_type::column_modifiers(column),
-        resolver.schema(),
-    );
-    // A DEFAULT is written to the column as an assignment is, so a domain
-    // takes it as the type the domain is based on.
-    let cast_target =
-        crate::translate::expr::expr_type::cast_target_of(column_type.clone(), resolver.schema())?;
-
-    resolver.catalog.dialect.checks().check_column_default(
-        column.name.as_str(),
-        &source,
-        &column_type,
-        &cast_target,
-    )
 }
 
 /// Translates `CREATE SCHEMA name`: a new namespace of the main
@@ -3606,26 +3535,21 @@ pub fn translate_create_domain(
         // A column of the domain takes this DEFAULT as a value of the base
         // type, so the dialect checks it as the DEFAULT of a column of that
         // type, named as the domain (as PostgreSQL's DefineDomain does).
-        let source = || {
-            crate::translate::expr::expr_type::cast_source_of(
-                def,
-                &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-                resolver.schema(),
-            )
-        };
-        let base = crate::translate::expr::expr_type::type_ref_of_name(
-            &base_normalized,
-            0,
-            Vec::new(),
-            resolver.schema(),
+        let column = Column::new(
+            shown.clone(),
+            base_normalized.clone(),
+            None,
+            None,
+            crate::util::type_from_name(&base_normalized).0,
+            None,
+            ColDef::default(),
         );
-        let cast_target =
-            crate::translate::expr::expr_type::cast_target_of(base.clone(), resolver.schema())?;
-        resolver.catalog.dialect.checks().check_column_default(
-            &shown,
-            &source,
-            &base,
-            &cast_target,
+        resolver.catalog.dialect.typing().bind_column_default(
+            &mut def.clone(),
+            &column,
+            Some(connection),
+            resolver.schema(),
+            resolver.catalog.symbol_table,
         )?;
     }
     // A CAST to the domain from its own CHECK or DEFAULT would run that
@@ -4096,7 +4020,6 @@ pub(crate) fn type_def_uses_type(type_def: &TypeDef, registry_key: &str) -> Resu
         order: _,
         is_type_of_conditions: _,
         is_pseudo: _,
-        casts_to_numbers_and_booleans: _,
         output: _,
         subscript: _,
         params_optional: _,

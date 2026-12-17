@@ -68,6 +68,7 @@ fn column(index: usize) -> ast::Expr {
 
 fn cast(expr: ast::Expr, name: &str) -> ast::Expr {
     ast::Expr::Cast {
+        binding: None,
         expr: Box::new(expr),
         type_name: Some(ast::Type {
             name: name.to_string(),
@@ -89,12 +90,12 @@ fn typed_const(text: &str, id: u32) -> ast::Expr {
 }
 
 fn call(function: FunctionId, args: Vec<ast::Expr>, id: u32) -> ast::Expr {
-    ast::Expr::TypedCall {
+    ast::Expr::typed_call(
         function,
-        args: args.into_iter().map(Box::new).collect(),
-        result: TypeId(id),
-        comparison: None,
-    }
+        args.into_iter().map(Box::new).collect(),
+        TypeId(id),
+        None,
+    )
 }
 
 fn typed(expr: ast::Expr, columns: &'static [u32]) -> Result<(ast::Expr, DialectType), Error> {
@@ -213,12 +214,12 @@ fn a_btree_comparison_records_the_comparison_it_makes() {
     assert_eq!(ty_of, ty(16));
     assert_eq!(
         expr,
-        ast::Expr::TypedCall {
-            function: proc("int84lt", &[INT8, INT4]),
-            args: vec![Box::new(column(0)), Box::new(typed_const("2", INT4))],
-            result: TypeId(16),
-            comparison: Some(ast::Operator::Less),
-        }
+        ast::Expr::typed_call(
+            proc("int84lt", &[INT8, INT4]),
+            vec![Box::new(column(0)), Box::new(typed_const("2", INT4))],
+            TypeId(16),
+            Some(ast::Operator::Less),
+        )
     );
     let (expr, _) = typed(
         compare(column(0), ast::Operator::NotEquals, number("2")),
@@ -321,5 +322,59 @@ fn an_argument_that_the_typer_cannot_type_leaves_the_call_unjudged() {
     assert_eq!(
         typed(upper, &[]),
         Err(Error::Unsupported(Unsupported::Node("Numeric")))
+    );
+}
+
+#[test]
+fn an_input_function_receives_the_resolved_type_and_only_constant_text() {
+    use turso_pg_typing::{analyze_expr, Inputs};
+    let seen = std::cell::RefCell::new(Vec::new());
+    let read = |oid, raw: &str| {
+        seen.borrow_mut().push((oid, raw.to_owned()));
+        Ok(())
+    };
+    let analyze = |expr| {
+        analyze_expr(
+            &expr,
+            &Builtins,
+            Inputs {
+                read_literal: Some(&read),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(analyze(string("1")).ty.id.0, 705);
+    assert_eq!(analyze(cast(string("can''t"), "text")).ty.id.0, 25);
+    assert_eq!(analyze(cast(cast(string("9"), "text"), "int4")).ty.id.0, 23);
+    assert_eq!(
+        analyze(cast(ast::Expr::Literal(ast::Literal::Null), "uuid"))
+            .ty
+            .id
+            .0,
+        2950
+    );
+    assert_eq!(
+        seen.into_inner(),
+        [(25, "can't".to_owned()), (25, "9".to_owned())]
+    );
+}
+
+#[test]
+fn a_catalog_type_needs_no_runtime_input_function() {
+    use turso_pg_typing::{analyze_expr, Inputs};
+    for (name, oid) in [("point", 600), ("money", 790)] {
+        let tree =
+            analyze_expr(&cast(string("unread"), name), &Builtins, Inputs::default()).unwrap();
+        assert_eq!(tree.ty.id.0, oid);
+    }
+}
+
+#[test]
+fn unknown_inputs_have_text_as_their_common_type() {
+    let unknown = ty(705);
+    assert_eq!(
+        turso_pg_typing::common_type(&[unknown, unknown], &Builtins),
+        Some(ty(25))
     );
 }

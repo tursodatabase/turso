@@ -156,6 +156,9 @@ pub fn process_returning_clause(
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
                         (Some(name.as_str().to_string()), None)
                     }
+                    Some(ast::As::TableColumns { .. }) => {
+                        unreachable!("table alias on a result column")
+                    }
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }
@@ -174,6 +177,7 @@ pub fn process_returning_clause(
                     implicit_column_name,
                     written_name: None,
                     contains_aggregates: false,
+                    dialect_type: None,
                     values_type: None,
                     name_source: NameSource::of(expr, Some(&*table_references)),
                 });
@@ -201,6 +205,7 @@ pub fn process_returning_clause(
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
+                        dialect_type: None,
                         values_type: None,
                         name_source: NameSource::Expression,
                     });

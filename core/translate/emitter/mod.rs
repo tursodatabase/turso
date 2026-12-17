@@ -141,6 +141,7 @@ impl From<bool> for DoubleQuotedDml {
 }
 
 pub struct Resolver<'a> {
+    pub(crate) statement: Option<&'a dyn crate::dialect::StatementTyping>,
     pub(crate) catalog: CatalogContext<'a>,
     pub expr_to_reg_cache_enabled: bool,
     /// Cache entries for previously translated expressions.
@@ -435,6 +436,7 @@ impl<'a> Resolver<'a> {
             ),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            statement: None,
             query_level: 0,
             register_columns: HashMap::default(),
             row_value_subqueries: Rc::default(),
@@ -489,6 +491,7 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: false,
             expr_to_reg_cache: Vec::new(),
+            statement: self.statement,
             query_level: self.query_level,
             register_columns: HashMap::default(),
             row_value_subqueries: self.row_value_subqueries.fork(),
@@ -513,6 +516,7 @@ impl<'a> Resolver<'a> {
             catalog: self.catalog.fork(),
             expr_to_reg_cache_enabled: self.expr_to_reg_cache_enabled,
             expr_to_reg_cache: self.expr_to_reg_cache.clone(),
+            statement: self.statement,
             query_level: self.query_level,
             register_columns: self.register_columns.clone(),
             row_value_subqueries: self.row_value_subqueries.fork(),
@@ -536,6 +540,7 @@ impl<'a> Resolver<'a> {
     /// deeper.
     pub(crate) fn fork_for_subquery(&self) -> Resolver<'a> {
         Resolver {
+            statement: self.statement,
             query_level: self.query_level + 1,
             ..self.fork_with_expr_cache()
         }
@@ -657,7 +662,12 @@ impl<'a> Resolver<'a> {
         trigger_name: String,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.with_database_scope_mut(namespace, "trigger", trigger_name, f)
+        // NEW and OLD refer to the caller's registers. They are not
+        // parameters of the SQL statement that fired the trigger.
+        let statement = self.statement.take();
+        let result = self.with_database_scope_mut(namespace, "trigger", trigger_name, f);
+        self.statement = statement;
+        result
     }
 
     /// Restrict table resolution to the view's own database while `f` runs,
@@ -1924,6 +1934,7 @@ pub(crate) fn emit_jump_if_other_spelling(
 /// hence [LimitCtx::initialize_counter] being false in those cases.
 pub(crate) fn init_limit(
     program: &mut ProgramBuilder,
+    tables: Option<&TableReferences>,
     t_ctx: &mut TranslateCtx,
     limit: &Option<Box<Expr>>,
     offset: &Option<Box<Expr>>,
@@ -1938,7 +1949,7 @@ pub(crate) fn init_limit(
 
     if limit_ctx.initialize_counter {
         if let Some(expr) = limit {
-            emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
+            emit_limit_counter(program, tables, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
         }
     }
 
@@ -1948,6 +1959,7 @@ pub(crate) fn init_limit(
             t_ctx.reg_offset = Some(offset_reg);
             t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
                 program,
+                tables,
                 expr,
                 offset_reg,
                 limit_ctx.reg_limit,
@@ -1971,6 +1983,7 @@ pub(crate) fn init_limit(
 /// the counter changes after the bytecode sets it.
 pub(crate) fn emit_limit_counter(
     program: &mut ProgramBuilder,
+    tables: Option<&TableReferences>,
     limit: &Expr,
     reg_limit: usize,
     resolver: &Resolver,
@@ -2004,7 +2017,7 @@ pub(crate) fn emit_limit_counter(
         _ => {
             _ = translate_expr_no_constant_opt(
                 program,
-                None,
+                tables,
                 limit,
                 reg_limit,
                 resolver,
@@ -2026,6 +2039,7 @@ pub(crate) fn emit_limit_counter(
 /// bytecode sets it.
 pub(crate) fn emit_offset_counter(
     program: &mut ProgramBuilder,
+    tables: Option<&TableReferences>,
     offset: &Expr,
     reg_offset: usize,
     reg_limit: usize,
@@ -2058,7 +2072,7 @@ pub(crate) fn emit_offset_counter(
         _ => {
             _ = translate_expr_no_constant_opt(
                 program,
-                None,
+                tables,
                 offset,
                 reg_offset,
                 resolver,

@@ -17,6 +17,8 @@ pub(crate) enum SettingScope {
 
 #[derive(Default)]
 pub(crate) struct PgSessionState {
+    #[cfg(test)]
+    pub(crate) oracle: std::sync::OnceLock<crate::type_differential::Observation>,
     settings: Mutex<ConnectionSettings>,
     time_zone: Mutex<Option<(String, Arc<FoundZone>)>>,
     prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,

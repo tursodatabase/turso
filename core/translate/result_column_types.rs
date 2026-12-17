@@ -32,21 +32,16 @@ pub(crate) fn result_column_types(
                     expr => expression_type(&type_of(expr, &env), resolver.schema()),
                 }
             };
-            let dialect_type =
-                expr_dialect_type(&result_column.expr, Some(table_references), resolver);
-            match info {
-                Some(info) => Some(ColumnTypeInfo {
-                    dialect_type,
-                    ..info
-                }),
-                None => {
-                    assert!(
-                        dialect_type.is_none(),
-                        "a column with a dialect type has a type name"
-                    );
-                    None
-                }
-            }
+            // A dialect can have a type for a result with no storage type
+            // name. In that case it supplies the complete result metadata.
+            info.map(|info| ColumnTypeInfo {
+                dialect_type: expr_dialect_type(
+                    &result_column.expr,
+                    Some(table_references),
+                    resolver,
+                ),
+                ..info
+            })
         })
         .collect()
 }

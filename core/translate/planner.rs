@@ -485,6 +485,12 @@ fn add_aggregate_if_not_exists(
     filter_expr: Option<Box<ast::Expr>>,
 ) -> Result<()> {
     if distinctness.is_distinct() && args.len() != 1 {
+        if matches!(expr, Expr::FunctionCall { schema_expr, .. } if schema_expr.function.is_some())
+        {
+            return Err(crate::LimboError::NotSupported(
+                "DISTINCT with multiple arguments is not supported".into(),
+            ));
+        }
         crate::bail_parse_error!("DISTINCT aggregate functions must have exactly one argument");
     }
     if aggs
@@ -1174,6 +1180,8 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
         };
         let argument_scope = if reads_only_earlier_tables {
             BindScope {
+                table_argument: true,
+                clause: SubqueryOrigin::ExprWithoutFromClause,
                 aliases: &[],
                 hidden_tables: &hidden_tables,
                 ..*scope
@@ -1315,23 +1323,62 @@ where
 #[turso_macros::trace_stack]
 pub fn parse_limit(
     mut limit: Limit,
+    mut tables: Option<&mut TableReferences>,
     scope: &BindScope,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
 ) -> Result<(Option<Box<Expr>>, Option<Box<Expr>>)> {
-    // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
-    // subquery in them can read the CTEs of the query.
+    // LIMIT can never read the current row. The dialect decides whether
+    // the rows of enclosing queries are visible.
+    let outer = resolver
+        .catalog
+        .dialect
+        .clause_scope(ClauseKind::LimitOffset)
+        .enclosing_queries;
+    if !outer {
+        tables = None;
+    }
+    let hidden = tables
+        .as_deref()
+        .filter(|_| resolver.statement.is_none())
+        .map(|t| {
+            t.joined_tables()
+                .iter()
+                .map(|t| t.internal_id)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let scope = BindScope {
+        parent: if outer { scope.parent } else { None },
+        hidden_tables: &hidden,
         clause: SubqueryOrigin::SelectLimitOffset,
         query: scope.query,
         ..scope.root()
     };
-    // FIXME(pg-catalog): PostgreSQL converts LIMIT and OFFSET to int8
-    // (transformLimitClause). A typed LIMIT keeps the type of its expression
-    // here. The counter holds a 64-bit integer, so the value is the same.
-    for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
-        bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
+    let mut operands = [
+        (Some(&mut limit.expr), false),
+        (limit.offset.as_mut(), true),
+    ];
+    if resolver.catalog.dialect.bind_offset_first() {
+        operands.reverse();
+    }
+    for (expr, offset) in operands {
+        let Some(expr) = expr else { continue };
+        bind_names_and_subqueries(
+            expr,
+            tables.as_deref_mut(),
+            &scope,
+            resolver,
+            program,
+            connection,
+        )?;
+        if let Some(typing) = resolver
+            .statement
+            .filter(|_| !scope.query.is_some_and(|q| q.defer_implementation))
+        {
+            typing.lower_limit(expr, offset);
+        }
     }
     Ok((Some(limit.expr), limit.offset))
 }

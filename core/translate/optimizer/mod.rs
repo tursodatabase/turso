@@ -438,6 +438,7 @@ fn try_match_index_method_pattern(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
+                    dialect_type: None,
                     values_type: None,
                     name_source: NameSource::Expression,
                 });
@@ -1998,6 +1999,7 @@ pub(crate) fn write_set_plan(
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
+        dialect_type: None,
         values_type: None,
         name_source: NameSource::Expression,
     });
@@ -2604,6 +2606,8 @@ fn where_term_rejects_null_row(
         // A strict function returns NULL for a NULL argument, so one argument
         // that rejects is enough.
         ast::Expr::TypedCall {
+            operator: _operator,
+            argument_types: _argument_types,
             function,
             args,
             result: _result,
@@ -4327,6 +4331,7 @@ impl Optimizable for ast::Expr {
     /// by writing more complex code.
     fn is_nonnull(&self, properties: &impl ExprProperties, types: &TypeEnv) -> bool {
         match self {
+            turso_ast::Expr::Resolved { .. } => unreachable!("unlowered expression"),
             Expr::SubqueryResult { .. } => false,
             Expr::Between {
                 lhs, start, end, ..
@@ -4439,6 +4444,7 @@ impl Optimizable for ast::Expr {
     /// Returns true if the expression is a constant i.e. does not depend on columns and can be evaluated only once during the execution
     fn is_constant(&self, resolver: &Resolver<'_>) -> bool {
         match self {
+            turso_ast::Expr::Resolved { .. } => unreachable!("unlowered expression"),
             Expr::SubqueryResult { .. } => false,
             Expr::Between {
                 lhs, start, end, ..

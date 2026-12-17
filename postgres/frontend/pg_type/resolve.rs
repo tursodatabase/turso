@@ -162,6 +162,9 @@ fn cast_target_key(
     };
     match resolved {
         Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
+        Some(ResolvedType::OnlyInPostgres(ns)) if ns != PG_CATALOG => {
+            Err(unsupported_cast_target(name))
+        }
         Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres(_)) => Ok(None),
         Some(ResolvedType::RowOfRelation) => Err(unsupported_cast_target(&written_name)),
         None if dimensions == 0 && array_element_type(conn, schema, name).is_some() => {

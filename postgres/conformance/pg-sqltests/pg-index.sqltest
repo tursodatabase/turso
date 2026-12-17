@@ -154,3 +154,16 @@ expect {
     2663|1259|t|f|2 3|0 0
     t
 }
+
+test pg-index-expression-attributes-have-the-bound-result-types {
+    CREATE TABLE typ_ix(n int);
+    CREATE INDEX typ_expr ON typ_ix
+        ((n+1), lower(n::text), (CASE WHEN n IS NULL THEN 1::bigint ELSE 2 END));
+    SELECT atttypid FROM pg_attribute
+    WHERE attrelid = 'typ_expr'::regclass ORDER BY attnum;
+}
+expect {
+    23
+    25
+    20
+}

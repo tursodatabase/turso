@@ -50,6 +50,7 @@ impl StorageClassMask {
 
 pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties) -> Affinity {
     match expr {
+        turso_ast::Expr::Resolved { expr, .. } => get_expr_affinity(expr, metadata),
         ast::Expr::Column {
             table,
             column,
@@ -67,6 +68,13 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             ..
         }) => Affinity::Integer,
         ast::Expr::Cast {
+            binding: Some(binding),
+            ..
+        } => metadata
+            .bound_cast_affinity(binding.result)
+            .unwrap_or(Affinity::None),
+        ast::Expr::Cast {
+            binding: None,
             type_name,
             expr: _expr,
         } => {
@@ -146,6 +154,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
 /// the arms of a compound (UNION/INTERSECT/EXCEPT) subquery.
 pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -> StorageClassMask {
     match expr {
+        turso_ast::Expr::Resolved { expr, .. } => expr_data_type(expr, metadata),
         ast::Expr::Collate(inner, _) | ast::Expr::Unary(ast::UnaryOperator::Positive, inner) => {
             expr_data_type(inner, metadata)
         }

@@ -88,6 +88,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (930, "network_supeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_supeq"),
     (1026, "timezone", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1184], 1114, "timestamptz_izone"),
     (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25, "format_type"),
+    (1619, "pg_typeof", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[2276], 2206, "pg_typeof"),
     (1158, "to_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 1184, "float8_timestamptz"),
     (1159, "timezone", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1184], 1114, "timestamptz_zone"),
     (1168, "interval_um", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 1186, "interval_um"),
@@ -254,6 +255,8 @@ pub(crate) const PROCS: &[Proc] = procs![
     (6372, "int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 20, "bytea_int8"),
     (6395, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17, "aggregate_dummy"),
     (6396, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17, "aggregate_dummy"),
+    (3217, "jsonb_extract_path", "f", false, true, false, "i", "s", 1.0, 0.0, 25, &[3802, 1009], 3802, "jsonb_extract_path"),
+    (3940, "jsonb_extract_path_text", "f", false, true, false, "i", "s", 1.0, 0.0, 25, &[3802, 1009], 25, "jsonb_extract_path_text"),
 ];
 
 /// The `prosrc` of the functions that the frontend implements itself, where
@@ -272,6 +275,9 @@ const NATIVE_SOURCES: &[&str] = &[
 /// The `prosrc` of the functions that the frontend implements under that
 /// name, and that the resolver chooses the row of.
 const RESOLVED_SOURCES: &[&str] = &[
+    "jsonb_extract_path",
+    "jsonb_extract_path_text",
+    "pg_typeof",
     "timestamp_trunc",
     "timestamptz_trunc",
     "timestamptz_trunc_zone",
@@ -393,9 +399,7 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "jsonb_exists",
     "jsonb_exists_all",
     "jsonb_exists_any",
-    "jsonb_extract_path",
     "jsonb_extract_path_op",
-    "jsonb_extract_path_text",
     "jsonb_extract_path_text_op",
     "jsonb_field",
     "jsonb_field_text",
@@ -508,13 +512,17 @@ pub(crate) fn procs_with_source(source: &str) -> &'static [&'static Proc] {
 /// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
 /// any row of `pg_proc`, so that PostgreSQL has no function of that name.
 pub(crate) fn is_internal_name(name: &str) -> bool {
+    !procs_with_source(name).is_empty() && !has_pg_proc_name(name)
+}
+
+pub(crate) fn has_pg_proc_name(name: &str) -> bool {
     static NAMES: LazyLock<std::collections::HashSet<&'static str>> = LazyLock::new(|| {
         turso_pg_catalog::PG_PROC
             .iter()
             .map(|row| row.proname)
             .collect()
     });
-    !procs_with_source(name).is_empty() && !NAMES.contains(name)
+    NAMES.contains(name)
 }
 
 /// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.

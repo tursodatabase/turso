@@ -260,7 +260,6 @@ expect {
 @sqlstate 42601
 expect @tursopg error {}
 
-@compat-gap "function:pg_typeof"
 test now-minus-interval-days {
     SELECT pg_typeof(now() - interval '7 days');
     SELECT count(*) FROM (SELECT 1) AS one WHERE (now() - interval '7 days') < now() + interval '1000 years';
@@ -269,8 +268,6 @@ expect {
     timestamp with time zone
     1
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 @compat-gap "type:interval"
 test now-minus-interval-field-qualifier {
@@ -550,7 +547,7 @@ expect {
     2026-01-01 01:00:00
     2026-01-01 02:00:00
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 test timestamptz-cast-to-date {

@@ -95,6 +95,7 @@ pub fn translate(
     query_mode: QueryMode,
     input: &str,
     origin: crate::statement::StatementOrigin,
+    text: crate::statement::SqlText,
 ) -> Result<Program> {
     tracing::trace!("querying {}", input);
     let change_cnt_on = matches!(
@@ -132,7 +133,16 @@ pub fn translate(
 
     program.prologue();
     let qualifiers = connection.qualifiers(schema);
+    let state = if origin.is_engine() || text == crate::statement::SqlText::Engine {
+        None
+    } else {
+        connection
+            .dialect()
+            .typing()
+            .begin_statement(&connection, &stmt)?
+    };
     let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
+    resolver.statement = state.as_deref();
 
     walk_stmt_expressions(&stmt, &mut |expr| {
         if let ast::Expr::Parameter(parameter) = expr {
@@ -449,12 +459,14 @@ pub fn translate_inner(
     // and a set-aside for it allocates two empty maps for each prepare.
     let callers_subqueries = program.flags.is_subprogram().then(|| {
         (
+            resolver.statement.take(),
             std::mem::take(&mut resolver.row_value_subqueries),
             std::mem::take(&mut resolver.in_subquery_column_types),
         )
     });
     let result = translate_statement(stmt, resolver, program, connection, input, root);
-    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
+    if let Some((statement, row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
+        resolver.statement = statement;
         resolver.row_value_subqueries = row_value_subqueries;
         resolver.in_subquery_column_types = in_subquery_column_types;
     }
@@ -1034,7 +1046,7 @@ fn translate_other_statement(
             }
             schema::translate_create_domain(
                 &domain_name,
-                &base_type,
+                &base_type.name,
                 not_null,
                 &constraints,
                 default,
@@ -1304,6 +1316,7 @@ mod tests {
             QueryMode::Normal,
             "",
             crate::statement::StatementOrigin::Root,
+            crate::statement::SqlText::Dialect,
         );
         let err = result.unwrap_err().to_string();
         assert!(
@@ -1358,6 +1371,7 @@ mod tests {
             QueryMode::Normal,
             "",
             crate::statement::StatementOrigin::Root,
+            crate::statement::SqlText::Dialect,
         )
         .expect_err("translation should fail with malformed sqlite_sequence");
         match err {
@@ -1394,6 +1408,7 @@ mod tests {
             QueryMode::Normal,
             "",
             crate::statement::StatementOrigin::Root,
+            crate::statement::SqlText::Dialect,
         )
         .expect_err("translation should fail with missing sqlite_sequence");
         match err {

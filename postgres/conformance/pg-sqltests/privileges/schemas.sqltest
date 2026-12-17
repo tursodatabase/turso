@@ -1216,10 +1216,6 @@ test the-search-path-skips-a-function-of-a-schema-without-usage {
 expect error {
     function answer\(\) does not exist
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: answer
-}
 
 @setup usage_objects
 test the-search-path-finds-a-table-of-a-schema-with-usage {
@@ -1480,6 +1476,20 @@ test a-default-calls-a-function-whose-body-uses-a-sequence-of-a-schema-without-u
     CREATE ROLE su_default_body_seq;
     SET ROLE su_default_body_seq;
     INSERT INTO public.df VALUES (DEFAULT, 1);
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema su
+}
+
+@setup usage_objects
+test default-values-checks-schema-usage-in-a-function-body {
+    CREATE FUNCTION public.next_s() RETURNS bigint LANGUAGE sql AS 'SELECT nextval(''su.s'')';
+    CREATE TABLE public.df (id bigint DEFAULT public.next_s(), x int);
+    GRANT INSERT ON public.df TO PUBLIC;
+    CREATE ROLE su_default_body_seq;
+    SET ROLE su_default_body_seq;
+    INSERT INTO public.df DEFAULT VALUES;
 }
 @sqlstate 42501
 expect error {

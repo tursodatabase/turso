@@ -297,8 +297,7 @@ expect {
     none|none|10
 }
 
-# tursopg cannot check the types of the arguments of jsonb_delete as
-# PostgreSQL does, so a call by name is refused. The operator - checks them.
+# The engine only implements the two-argument forms.
 @compat-gap "function:jsonb_delete"
 test jsonb-delete-function {
     SELECT jsonb_delete('{"a":1,"b":2,"c":3}', 'a', 'b') ->> 'c', jsonb_delete('[1,2]', 0);
@@ -306,9 +305,9 @@ test jsonb-delete-function {
 expect {
     3|[2]
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    no such function: jsonb_delete
+    the selected overload of jsonb_delete\(\) is not supported
 }
 
 # -> gives jsonb for a jsonb value, so - deletes from its result.

@@ -268,8 +268,8 @@ pub enum Stmt {
         if_not_exists: bool,
         /// domain name
         domain_name: String,
-        /// base type (primitive or another domain/custom type)
-        base_type: String,
+        /// Base type including any written type modifier and array bounds.
+        base_type: Type,
         /// default expression
         default: Option<Box<Expr>>,
         /// NOT NULL constraint
@@ -551,6 +551,21 @@ pub struct DialectType {
     pub modifier: TypeMod,
 }
 
+/// The types on the two sides of an analyzed cast. PostgreSQL keeps
+/// these on the argument and result of a RelabelType, CoerceViaIO or FuncExpr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CastBinding {
+    /// The selected cast function, when the conversion is a call.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub function: Option<FunctionId>,
+    pub source: DialectType,
+    pub result: DialectType,
+}
+
 /// A dialect's function id (a pg_proc oid in PostgreSQL). A typed call runs
 /// the function that the dialect registered under this id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -630,6 +645,8 @@ pub enum Expr {
     },
     /// CAST expression
     Cast {
+        /// Set by the dialect after it selects the conversion.
+        binding: Option<CastBinding>,
         /// expression
         expr: Box<Expr>,
         /// `AS` type name
@@ -664,9 +681,9 @@ pub enum Expr {
         within_group: Vec<SortedColumn>,
         /// `FILTER`
         filter_over: FunctionTail,
-        /// The schema expression that holds the call. Name binding sets it.
+        /// The result of statement analysis and the schema context set by name binding.
         #[cfg_attr(feature = "serde", serde(default))]
-        schema_expr: SchemaExprCall,
+        schema_expr: CallBinding,
     },
     /// Function call expression with '*' as arg
     FunctionCallStar {
@@ -674,9 +691,9 @@ pub enum Expr {
         name: Name,
         /// `FILTER`
         filter_over: FunctionTail,
-        /// The schema expression that holds the call. Name binding sets it.
+        /// The result of statement analysis and the schema context set by name binding.
         #[cfg_attr(feature = "serde", serde(default))]
-        schema_expr: SchemaExprCall,
+        schema_expr: CallBinding,
     },
     /// The value of an unqualified USING column that more than one table can supply.
     ///
@@ -809,14 +826,21 @@ pub enum Expr {
         /// index expression
         index: Box<Expr>,
     },
+    /// The type of an expression that has no type field of its own.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    Resolved { expr: Box<Expr>, ty: DialectType },
     /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
     TypedConst { value: Literal, ty: DialectType },
     /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
-    /// Operators and casts are calls too. Not SQL syntax. The arguments are
-    /// typed nodes or columns.
+    /// Operators and casts are calls too. An argument can be a subquery.
     TypedCall {
+        /// The operator that selected the function, if any. A reference
+        /// to this target in GROUP BY must still denote the same operator.
+        operator: Option<(u32, OperatorSyntax)>,
         function: FunctionId,
         args: Vec<Box<Expr>>,
+        /// Types carried by the arguments before planner rewrites.
+        argument_types: Box<[Option<DialectType>]>,
         /// The result type. PostgreSQL keeps no modifier for it.
         result: TypeId,
         /// The engine's comparison operator that gives the same result as
@@ -855,7 +879,7 @@ pub enum ParameterKind {
     Named(Box<str>),
     /// A marker numbered by its index, with a declared type. A parser does not
     /// make this kind.
-    Declared(Box<Type>),
+    Declared(DialectType),
     /// A column of the row of the caller of a subprogram: a trigger's NEW or
     /// OLD column, or a key of the parent row in a foreign key action. A
     /// parser does not make this kind.
@@ -886,10 +910,10 @@ impl Parameter {
     }
 
     /// A marker numbered by `index` whose value has type `ty`.
-    pub fn declared(index: NonZeroU32, ty: Type) -> Self {
+    pub fn declared(index: NonZeroU32, ty: DialectType) -> Self {
         Self {
             index,
-            kind: ParameterKind::Declared(Box::new(ty)),
+            kind: ParameterKind::Declared(ty),
         }
     }
 
@@ -939,8 +963,10 @@ impl Parameter {
     pub fn custom_type(&self) -> Option<&Type> {
         match &self.kind {
             ParameterKind::CallerColumn { custom_type, .. } => custom_type.as_deref(),
-            ParameterKind::Declared(ty) => Some(ty),
-            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
+            ParameterKind::Declared(_)
+            | ParameterKind::Anonymous
+            | ParameterKind::Numbered
+            | ParameterKind::Named(_) => None,
         }
     }
 
@@ -986,6 +1012,56 @@ pub enum SubqueryType {
 }
 
 impl Expr {
+    /// Save only types attached directly to an argument. A column or
+    /// subquery gets its type from the plan and can change shape.
+    pub fn typed_call(
+        function: FunctionId,
+        args: Vec<Box<Expr>>,
+        result: TypeId,
+        comparison: Option<Operator>,
+    ) -> Self {
+        let argument_types = args
+            .iter()
+            .map(|arg| match &**arg {
+                // Binding still replaces SQL functions with their bodies.
+                Self::FunctionCall { schema_expr, .. } if !schema_expr.lowered => None,
+                _ => arg.dialect_type(),
+            })
+            .collect();
+        Self::TypedCall {
+            operator: None,
+            function,
+            args,
+            argument_types,
+            result,
+            comparison,
+        }
+    }
+
+    /// The type on the node itself, independent of a table scope.
+    pub fn dialect_type(&self) -> Option<DialectType> {
+        match self {
+            Self::Cast {
+                binding: Some(binding),
+                ..
+            } => Some(binding.result),
+            Self::Parameter(Parameter {
+                kind: ParameterKind::Declared(ty),
+                ..
+            }) => Some(*ty),
+            Self::Resolved { ty, .. } => Some(*ty),
+            Self::TypedConst { ty, .. } => Some(*ty),
+            Self::FunctionCall { schema_expr, .. } | Self::FunctionCallStar { schema_expr, .. } => {
+                schema_expr.result
+            }
+            Self::TypedCall { result, .. } => Some(DialectType {
+                id: *result,
+                modifier: TypeMod::NONE,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn into_boxed(self) -> Box<Expr> {
         Box::new(self)
     }
@@ -1053,6 +1129,7 @@ impl Expr {
 
     pub fn cast(expr: Expr, type_name: Option<Type>) -> Expr {
         Expr::Cast {
+            binding: None,
             expr: Box::new(expr),
             type_name,
         }
@@ -1156,6 +1233,15 @@ pub enum LikeOperator {
     Match,
     /// `REGEXP`
     Regexp,
+}
+
+/// The engine can implement the selected operator as an instruction
+/// even when it has no separately callable function for it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum OperatorSyntax {
+    Binary(Operator),
+    Prefix(UnaryOperator),
 }
 
 /// SQL operators
@@ -1280,6 +1366,8 @@ impl Operator {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UnaryOperator {
+    /// A truth test requires a boolean even when it tests for UNKNOWN.
+    TruthTest { value: Option<bool>, negated: bool },
     /// bitwise negation (`~`)
     BitwiseNot,
     /// negative-sign
@@ -1437,6 +1525,8 @@ pub enum As {
     As(Name),
     /// no `AS`
     Elided(Name), // FIXME Ids
+    /// A FROM alias with an explicit column list.
+    TableColumns { name: Box<Name>, columns: Vec<Name> },
     /// Implicit column name from original SQL text (not serialized to SQL).
     /// Used to preserve the original expression text as the column name
     /// for unaliased expressions, matching SQLite behavior.
@@ -1457,6 +1547,7 @@ impl As {
             | As::Elided(name)
             | As::ImplicitColumnName(name)
             | As::ReplacedColumnName(name) => name,
+            As::TableColumns { name, .. } => name,
         }
     }
 
@@ -2970,27 +3061,69 @@ pub enum SchemaExprKind {
     PartialIndexWhere,
     IndexExpression,
     GeneratedColumn,
-    /// The DEFAULT of a column, which an INSERT writes into a row for the
-    /// keyword DEFAULT. The definition was checked when it was created, so
-    /// the call needs no check of the names it uses. It may read the clock.
-    ColumnDefault,
 }
 
-/// The [SchemaExprKind] of a function call, or None for a call that is not in
-/// a schema expression. Two calls that differ only here are equal, as
-/// SQLite's sqlite3ExprCompare does not compare `op2` of a function, so an
-/// index expression still matches the same call in a query.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct SchemaExprCall(pub Option<SchemaExprKind>);
+pub enum Quantifier {
+    Any,
+    All,
+}
 
-impl PartialEq for SchemaExprCall {
-    fn eq(&self, _other: &Self) -> bool {
-        true
+/// Written syntax whose operands use the normal call traversal. The
+/// binder compares it before replacing a call with its implementation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CallSyntax {
+    Function { name: Vec<String>, variadic: bool },
+    ScalarArray(Vec<String>, Quantifier),
+    Subscripts { slice: bool, dimensions: usize },
+}
+
+/// The binding of a function call. SQLite ignores the schema context when
+/// it matches a call in a query to the same call in an index.
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CallBinding {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub syntax: Option<Box<CallSyntax>>,
+    /// The source selected a field of the first argument with (value).name.
+    pub field_notation: bool,
+    /// The operator written by the user when the dialect runs it as a call.
+    pub operator: Option<Box<str>>,
+    /// The selected operator. Its function can implement more than one operator.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub operator_id: Option<u32>,
+    /// Whether the statement qualified this call with the system catalog.
+    pub catalog_qualified: bool,
+    pub schema: Option<SchemaExprKind>,
+    /// The function selected before name binding or inlining.
+    pub function: Option<FunctionId>,
+    /// The resolved result before the call is mapped to a storage function.
+    pub result: Option<DialectType>,
+    /// The call already names its implementation and has its argument casts.
+    pub lowered: bool,
+}
+
+impl PartialEq for CallBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.syntax == other.syntax
+            && self.field_notation == other.field_notation
+            && self.catalog_qualified == other.catalog_qualified
+            && self.operator == other.operator
+            && self.operator_id == other.operator_id
+            && self.function == other.function
+            && self.result == other.result
     }
 }
 
-impl Eq for SchemaExprCall {}
+impl Eq for CallBinding {}
 
 /// Function call tail
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3094,4 +3227,174 @@ pub enum FrameExclude {
     Group,
     /// `TIES`
     Ties,
+}
+
+/// Calls `visit` on each direct sub-expression of `expr`. The caller
+/// visits subqueries separately because they have their own scope.
+pub fn for_each_child_mut<E>(
+    expr: &mut Expr,
+    visit: &mut dyn FnMut(&mut Expr) -> Result<(), E>,
+) -> Result<(), E> {
+    fn over_clause<E>(
+        over: &mut Over,
+        visit: &mut dyn FnMut(&mut Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Over::Window(window) = over else {
+            return Ok(());
+        };
+        for part_expr in window.partition_by.iter_mut() {
+            visit(part_expr)?;
+        }
+        for sort_col in window.order_by.iter_mut() {
+            visit(&mut sort_col.expr)?;
+        }
+        if let Some(frame_clause) = &mut window.frame_clause {
+            frame_bound(&mut frame_clause.start, visit)?;
+            if let Some(end_bound) = &mut frame_clause.end {
+                frame_bound(end_bound, visit)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn frame_bound<E>(
+        bound: &mut FrameBound,
+        visit: &mut dyn FnMut(&mut Expr) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match bound {
+            FrameBound::Following(expr) | FrameBound::Preceding(expr) => visit(expr),
+            FrameBound::CurrentRow
+            | FrameBound::UnboundedFollowing
+            | FrameBound::UnboundedPreceding => Ok(()),
+        }
+    }
+
+    match expr {
+        Expr::Resolved { expr, .. } => visit(expr)?,
+        Expr::SubqueryResult { lhs, .. } => {
+            if let Some(lhs) = lhs {
+                visit(lhs)?;
+            }
+        }
+        Expr::Between {
+            lhs, start, end, ..
+        } => {
+            visit(lhs)?;
+            visit(start)?;
+            visit(end)?;
+        }
+        Expr::Binary(lhs, _, rhs) => {
+            visit(lhs)?;
+            visit(rhs)?;
+        }
+        Expr::Case {
+            base,
+            when_then_pairs,
+            else_expr,
+        } => {
+            if let Some(base_expr) = base {
+                visit(base_expr)?;
+            }
+            for (when_expr, then_expr) in when_then_pairs.iter_mut() {
+                visit(when_expr)?;
+                visit(then_expr)?;
+            }
+            if let Some(else_expr) = else_expr {
+                visit(else_expr)?;
+            }
+        }
+        Expr::Cast { expr, .. } | Expr::Collate(expr, _) => visit(expr)?,
+        Expr::Exists(_) | Expr::Subquery(_) => {}
+        Expr::FunctionCall {
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+            for sort_col in order_by.iter_mut() {
+                visit(&mut sort_col.expr)?;
+            }
+            for sort_col in within_group.iter_mut() {
+                visit(&mut sort_col.expr)?;
+            }
+            if let Some(filter_clause) = &mut filter_over.filter_clause {
+                visit(filter_clause)?;
+            }
+            if let Some(over) = &mut filter_over.over_clause {
+                over_clause(over, visit)?;
+            }
+        }
+        Expr::TypedCall { args, .. } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+        }
+        Expr::FunctionCallStar { filter_over, .. } => {
+            if let Some(filter_clause) = &mut filter_over.filter_clause {
+                visit(filter_clause)?;
+            }
+            if let Some(over) = &mut filter_over.over_clause {
+                over_clause(over, visit)?;
+            }
+        }
+        Expr::MergedColumn(columns) => {
+            for column in columns.iter_mut() {
+                visit(column)?;
+            }
+        }
+        Expr::InList { lhs, rhs, .. } => {
+            visit(lhs)?;
+            for expr in rhs.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        Expr::InSelect { lhs, .. } => visit(lhs)?,
+        Expr::InTable { lhs, args, .. } => {
+            visit(lhs)?;
+            for expr in args.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        Expr::IsNull(expr) | Expr::NotNull(expr) | Expr::Unary(_, expr) => visit(expr)?,
+        Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            visit(lhs)?;
+            visit(rhs)?;
+            if let Some(esc_expr) = escape {
+                visit(esc_expr)?;
+            }
+        }
+        Expr::Parenthesized(exprs) => {
+            for expr in exprs.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        Expr::Raise(_, expr) => {
+            if let Some(raise_expr) = expr {
+                visit(raise_expr)?;
+            }
+        }
+        Expr::FieldAccess { base, .. } => visit(base)?,
+        Expr::Array { .. } | Expr::Subscript { .. } => {
+            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        }
+        Expr::Id(_)
+        | Expr::Column { .. }
+        | Expr::RowId { .. }
+        | Expr::Literal(_)
+        | Expr::TypedConst { .. }
+        | Expr::DoublyQualified(..)
+        | Expr::Name(_)
+        | Expr::Qualified(..)
+        | Expr::Parameter(_)
+        | Expr::Register { .. }
+        | Expr::AggregateOfEnclosingQuery { .. }
+        | Expr::Default => {}
+    }
+    Ok(())
 }

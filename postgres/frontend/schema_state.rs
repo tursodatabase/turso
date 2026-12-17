@@ -31,6 +31,8 @@ pub(crate) struct SchemaState {
     pub(crate) roles: Arc<RoleCatalog>,
     pub(crate) functions: Arc<FunctionCatalog>,
     pub(crate) namespace_acls: Arc<NamespaceAcls>,
+    #[cfg(test)]
+    pub(crate) oracle_type_oids: std::sync::OnceLock<std::collections::HashMap<String, (i64, i64)>>,
 }
 
 /// The frontend's schema state, or None when it is not loaded, as in a
@@ -172,6 +174,8 @@ impl SchemaStateRows {
             roles: Arc::new(std::mem::take(&mut self.roles)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
+            #[cfg(test)]
+            oracle_type_oids: Default::default(),
         }));
         Ok(())
     }

@@ -172,15 +172,14 @@ expect @tursopg error {
     not supported
 }
 
-@skip-if postgres "median is not a PostgreSQL function"
-test median-of-a-numeric-is-refused {
+test median-requires-a-catalog-entry {
     CREATE TABLE t (n numeric(10, 2));
     INSERT INTO t VALUES (1.50), (2.25);
     SELECT median(n) FROM t;
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect error {
-    not supported
+    does not exist
 }
 
 # trunc(numeric, integer) has a row in pg_proc that the trunc() of SQLite,

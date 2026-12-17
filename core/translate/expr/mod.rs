@@ -104,6 +104,7 @@ pub(crate) use affinity::{
 pub(crate) use arrays::{emit_array_leaf_loop, emit_custom_type_encode_columns, ArrayInput};
 pub(crate) use binary::{row_value_component_expr, row_value_len};
 pub use binding::{bind_and_rewrite_expr, bind_names_and_subqueries, BindScope};
+pub(crate) use binding::{bind_table_operands, finish_window_expression, implement_expression};
 pub(super) use binding::{find_unqualified_column, for_each_outer_read, lookup_unqualified_column};
 pub(crate) use columns::{emit_encoded_default, DefaultTarget};
 pub use columns::{emit_stored_column, emit_table_column};
@@ -143,5 +144,5 @@ pub(crate) use walk::{expr_contains_function, expression_can_fail_on_input, is_v
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
-    WalkControl,
+    walk_expr_mut_post, WalkControl,
 };

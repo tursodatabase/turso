@@ -243,6 +243,12 @@ Only the owner of the table or a superuser may drop its policies.
 DROP POLICY own_docs ON docs;
 ```
 
+### `CREATE TYPE` and `CREATE DOMAIN`
+
+Turso derives the OID of each user type from its name. If the OID
+is already in use by another type, the command fails with SQLSTATE
+`0A000`. Choose a different name for the new type.
+
 ### `CREATE FUNCTION` — define a function in SQL
 
 ```sql
@@ -360,6 +366,11 @@ PostgreSQL.
 An argument is cast to the type of its parameter, also where PostgreSQL
 finds no function for the types of the arguments: `add_one(1.5)` for
 `add_one(x int)` rounds the argument, and PostgreSQL reports `42883`.
+
+`CREATE TABLE` and `ALTER TABLE … ADD COLUMN` resolve functions in a
+column default against the PostgreSQL catalog and the session's SQL
+functions. A function available only to the storage engine gives
+`42883`. The default is evaluated when a row needs it.
 
 A default, a `CHECK` constraint or a view that calls a function without a
 schema keeps the function that the name finds when it is created, as in
@@ -1083,4 +1094,62 @@ or a subquery in the `FROM` clause does the same job inside one statement.
 ```sql
 WITH active AS (SELECT id FROM users WHERE active)
 SELECT count(*) FROM active;
+```
+
+### XML
+
+The PostgreSQL frontend reports SQLSTATE `0A000` for XML types,
+expressions and built-in functions. For example, both
+`SELECT XMLPARSE(DOCUMENT '<x/>')` and `SELECT '<'::xml` fail with
+this error.
+
+### `SELECT` with `USING`
+
+`SELECT *` lists the columns of a `USING` join first, in the order
+that they appear in `USING`.
+
+### `LIMIT` and `OFFSET`
+
+A subquery can use columns from an enclosing query in `LIMIT` and
+`OFFSET`. The frontend checks `OFFSET` before `LIMIT` when it infers
+parameter types, including after a set operation.
+
+### Prepared statements
+
+The frontend resolves the types of parameters and results when it prepares
+a query. For example, in `SELECT $1 + 1`, the parameter and the result
+both have type `integer`. The frontend reports an error if it cannot
+determine the type of a result.
+
+When preparing a query, the frontend looks up functions in the PostgreSQL
+catalog. Engine functions such as `zeroblob`, `median` and
+`array_set_element` have no entry there. Calling them with or without
+the `pg_catalog` prefix reports SQLSTATE `42883` (undefined function).
+
+An unqualified column name can refer to an outer query. For example,
+`SELECT (SELECT x FROM (SELECT 1 AS y) AS x) FROM (SELECT 2 AS x) AS t`
+returns the integer `2`. The outer column takes precedence over the inner
+table alias.
+
+A client can supply parameter types in the Parse message. Describe
+reports the parameter types that the frontend resolved.
+Bind uses those types to decode parameter values.
+
+The wire protocol reports the catalog OID of an enum or array in a
+result column. A domain result has the OID of its base type. Parameters
+keep their declared type, including a domain. Use zero in Parse to ask
+the server to infer a parameter type.
+
+### `pg_typeof(expression)`
+
+`pg_typeof` returns the type of its argument as a `regtype`, even when
+the value is NULL. A string literal or NULL without a type has type
+`unknown` here. In a SELECT result column the frontend converts such
+a literal to `text`.
+
+```sql
+SELECT pg_typeof(NULL);                -- unknown
+SELECT pg_typeof(NULL::integer);       -- integer
+SELECT pg_typeof(ARRAY[1, 2]);         -- integer[]
+SELECT pg_typeof((SELECT 'example'));  -- text
 ```

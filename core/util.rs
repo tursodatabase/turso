@@ -341,7 +341,7 @@ pub fn try_substitute_parameters(
                 order_by: order_by.clone(),
                 within_group: within_group.clone(),
                 filter_over: filter_over.clone(),
-                schema_expr: *schema_expr,
+                schema_expr: schema_expr.clone(),
             }))
         }
         Expr::Parameter(parameter) => {
@@ -668,17 +668,18 @@ fn exprs_match(
             Expr::Cast {
                 expr: expr1,
                 type_name: type1,
+                binding: binding1,
             },
             Expr::Cast {
                 expr: expr2,
                 type_name: type2,
+                binding: binding2,
             },
         ) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
-                && match (type1, type2) {
-                    (Some(t1), Some(t2)) => t1.name.eq_ignore_ascii_case(&t2.name),
-                    _ => false,
-                }
+            binding1 == binding2
+                && exprs_match(expr1, expr2, operands_can_swap, self_table)
+                && (binding1.is_some()
+                    || matches!((type1, type2), (Some(t1), Some(t2)) if t1.name.eq_ignore_ascii_case(&t2.name)))
         }
         (Expr::Collate(expr1, collation1), Expr::Collate(expr2, collation2)) => {
             // TODO: check correctness of comparing colation as strings
@@ -763,19 +764,24 @@ fn exprs_match(
         ) => ty1 == ty2 && check_literal_equivalency(value1, value2),
         (
             Expr::TypedCall {
+                argument_types: _,
+                operator: op1,
                 function: function1,
                 args: args1,
                 result: result1,
                 comparison: _comparison1,
             },
             Expr::TypedCall {
+                argument_types: _,
+                operator: op2,
                 function: function2,
                 args: args2,
                 result: result2,
                 comparison: _comparison2,
             },
         ) => {
-            function1 == function2
+            op1 == op2
+                && function1 == function2
                 && result1 == result2
                 && args1.len() == args2.len()
                 && args1
@@ -3176,6 +3182,7 @@ pub mod tests {
     #[test]
     fn test_cast_exprs_equivalent() {
         let cast1 = Expr::Cast {
+            binding: None,
             expr: Box::new(Expr::Literal(Literal::Numeric("123".to_string()))),
             type_name: Some(Type {
                 name: "INTEGER".to_string(),
@@ -3185,6 +3192,7 @@ pub mod tests {
         };
 
         let cast2 = Expr::Cast {
+            binding: None,
             expr: Box::new(Expr::Literal(Literal::Numeric("123".to_string()))),
             type_name: Some(Type {
                 name: "integer".to_string(),

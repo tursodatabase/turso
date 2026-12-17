@@ -94,3 +94,29 @@ expect error {}
 expect @tursopg error {
     no such column: public.excluded.b
 }
+
+@setup data
+test update-returning-sees-both-target-and-from {
+    UPDATE t SET b=1 FROM u WHERE t.a=u.a RETURNING a;
+}
+@sqlstate 42702
+expect error {}
+
+@setup data
+test update-returning-qualified-target-with-from {
+    UPDATE t SET b=1 FROM u WHERE t.a=u.a AND t.a=2 RETURNING t.b;
+}
+expect {
+    1
+}
+
+@setup data
+@compat-gap "syntax:update-from"
+test update-returning-qualified-source {
+    UPDATE t SET b=1 FROM u WHERE t.a=u.a AND t.a=2 RETURNING u.a;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}

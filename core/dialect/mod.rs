@@ -38,7 +38,12 @@ pub use catalog::{
     RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
-pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
+#[doc(hidden)]
+pub use typing::__delegate_DialectTyping;
+pub use typing::{
+    BindOperand, BoundColumns, DialectTyping, FunctionInfo, StatementTypes, StatementTyping,
+    SubqueryOrigin, Volatility,
+};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
@@ -99,7 +104,7 @@ pub struct SqlFunction {
 pub enum SqlFunctionLookup {
     /// The call is of no SQL function.
     None,
-    Found(SqlFunction),
+    Found(Box<SqlFunction>),
     /// Several SQL functions take that number of arguments, and the types of
     /// the arguments choose between them. The error refuses a call whose
     /// argument types are not known.
@@ -224,6 +229,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// canonical SQLite text produced by the engine AST formatter because
     /// engine-generated and AST-only statements use that representation.
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)>;
+
+    /// Parse SQL prepared directly on a core connection using its session catalog.
+    fn parse_for_prepare(&self, conn: &Arc<Connection>, sql: &str) -> Result<(Option<Cmd>, usize)>;
 
     /// Parse the first statement in SQL that core keeps: the stored
     /// definitions of tables, indexes, views, triggers and virtual tables,
@@ -378,14 +386,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// arguments calls. A dialect uses it for functions that users define
     /// with an SQL expression. Consulted for a name that
     /// [`Dialect::resolve_function`] does not resolve, before extension
-    /// functions. `argument_types` gives the types of the arguments once
-    /// they are bound, and is None before that.
+    /// functions. When analysis selected a function, use its identifier
+    /// to find the definition in the visible schemas.
     fn resolve_sql_function(
         &self,
         scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-        argument_types: Option<&dyn Fn() -> Vec<OperandType>>,
+        selected: Option<ast::FunctionId>,
     ) -> Result<SqlFunctionLookup>;
 
     /// Whether this dialect needs the custom-type machinery (ENCODE,
@@ -431,12 +439,18 @@ pub trait Dialect: Send + Sync + 'static {
     /// comma: the condition only sees `b` and `c`.
     fn join_condition_reads_only_tables_since_comma(&self) -> bool;
 
+    /// Whether star expansion puts the merged columns first in USING order.
+    fn merged_columns_first(&self) -> bool;
+
     /// Whether a qualified name such as `x.y`, where no table in scope is
     /// named `x`, is reported as a missing table instead of a missing column.
     ///
     /// SQLite reports "no such column: x.y" (lookupName). PostgreSQL reports
     /// a missing FROM-clause entry for `x`, which is an undefined table.
     fn unknown_qualifier_is_missing_table(&self) -> bool;
+
+    /// Whether UPDATE RETURNING can refer to the tables in FROM.
+    fn returning_sees_from(&self) -> bool;
 
     /// Whether RETURNING names the row that the statement wrote by the table
     /// name of the target, instead of through the FROM entry of the target.
@@ -741,6 +755,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// every clause reads the enclosing queries.
     fn clause_scope(&self, clause: ClauseKind) -> Visibility;
 
+    /// Whether to bind OFFSET before LIMIT. The first use can fix a parameter type.
+    fn bind_offset_first(&self) -> bool;
+
+    /// PostgreSQL's transformUpdateStmt binds WHERE, RETURNING, then SET.
+    /// SQLite binds SET, RETURNING, then WHERE. The order determines which
+    /// use of a parameter fixes its type and which error is reported first.
+    fn bind_update_where_first(&self) -> bool;
+
     /// Whether the body of a CTE can name the columns of the queries around
     /// the FROM clause that uses the CTE.
     ///
@@ -875,20 +897,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL accepts them. SQLite raises an error.
     fn allows_qualified_columns_in_index_terms(&self) -> bool;
 
-    /// FIXME(pg-catalog): This hand-codes the absence of pg_cast entries from date and json to numbers, booleans and bytea. It decides a CAST only when `apply_cast` gives `CastDecision::EngineRules`, which the PostgreSQL frontend gives for the types of its `ENGINE_RULE_TYPES`. It also decides what such a column stores, which no cast table covers. Rows for these types in the frontend's cast table replace the CAST half.
-    /// Whether a CAST from a custom type that reads text and has an ENCODE
-    /// (such as date, timestamp or json) is refused when its target does
-    /// not read text.
-    ///
-    /// PostgreSQL has no cast from these types to numbers, booleans or bytea:
-    /// `date '2020-01-01'::int` fails. SQLite reads the text as a number, so
-    /// it gives 2020, which is a wrong answer. A number stored into or cast
-    /// to one of these types is read as its text, so `20200101::date` gives
-    /// 2020-01-01 where PostgreSQL refuses it: tursopg binds a parameter sent
-    /// without a type as a number when its text is one, and refusing numbers
-    /// would refuse such parameters too.
-    fn text_input_types_refuse_other_kinds(&self) -> bool;
-
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array
@@ -913,11 +921,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// `a`.
     fn fires_triggers_in_name_order(&self) -> bool;
 
-    /// Whether CREATE TABLE AS declares a column of a registered type that
-    /// keeps its stored value, such as a float, with the name of the type, as
-    /// PostgreSQL keeps the type of each result column. If not, it declares
-    /// the affinity of the expression, as SQLite does.
-    fn ctas_declares_registered_types(&self) -> bool;
     /// Appends a blob element of an array to the array's text, as in
     /// `{"X'6162'"}`.
     ///
@@ -1217,12 +1220,18 @@ pub enum CastContext {
 /// What is known about the type of a cast operand.
 #[derive(Debug, Clone)]
 pub enum CastSource {
-    /// A string literal or a parameter. Its type comes from where it is used.
+    /// The value already has the type of its target column.
+    Converted,
+    /// The binder checked both ends of this assignment before lowering.
+    Assignment(ast::CastBinding),
+    /// The type is known but has no storage implementation.
+    Unsupported(ast::DialectType),
+    /// A string literal, NULL or a parameter that takes its type from context.
     Untyped,
     /// A value of a known type, and the type the dialect assigns to it when
     /// the dialect typed the expression of the value.
     Typed(TypeRef, Option<ast::DialectType>),
-    /// A value that nothing declares a type for, such as NULL.
+    /// A value whose source type is unavailable.
     Unnamed,
 }
 
@@ -1284,6 +1293,9 @@ pub enum CastDecision {
     /// may be the operand of the cast wrapped in a conversion, to the target
     /// and checks nothing else.
     Applied(ast::Expr),
+    /// Run the declared input function. The source, if present, supplies
+    /// its output function. The engine need not type the operand again.
+    RegisteredInput(Option<Arc<TypeDef>>),
     /// The dialect leaves the cast to the rules of the engine.
     EngineRules,
 }
@@ -1291,6 +1303,7 @@ pub enum CastDecision {
 /// A clause of a SELECT whose names `Dialect::clause_scope` describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClauseKind {
+    LimitOffset,
     Where,
     On,
     GroupBy,

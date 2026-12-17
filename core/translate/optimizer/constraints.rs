@@ -1942,6 +1942,8 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
         // comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`), which is NULL when an
         // input is NULL.
         ast::Expr::TypedCall {
+            operator: _operator,
+            argument_types: _argument_types,
             function: _function,
             args,
             result: _result,

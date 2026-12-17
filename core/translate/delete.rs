@@ -198,6 +198,9 @@ pub fn plan_delete(
         )?;
     }
 
+    if let Some(typing) = resolver.statement {
+        program.statement_types = typing.finish()?;
+    }
     optimize_delete_plan(program, &mut delete_plan, resolver, connection)?;
     let Plan::Delete(ref delete) = delete_plan else {
         panic!("delete_plan is not a DeletePlan");
@@ -750,6 +753,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         }],

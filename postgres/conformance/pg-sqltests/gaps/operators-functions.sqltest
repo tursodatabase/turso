@@ -293,7 +293,7 @@ expect {
     a
     b
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-41: jsonb -> int index
@@ -450,7 +450,7 @@ test to-tsvector-output {
 expect {
     'brown':3 'fox':4 'quick':2
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-60: int4range @> elem
@@ -461,7 +461,7 @@ test int4range-elem {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-61: range overlap / strictly left / adjacent
@@ -483,7 +483,7 @@ test tstzrange-contains {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-63: json_build_object
@@ -495,7 +495,7 @@ test json-build-object {
 expect {
     {"id" : 1, "s" : "abc"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-64: jsonb_build_object
@@ -507,7 +507,7 @@ test jsonb-build-object {
 expect {
     {"s": "abc", "id": 1}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-65: json_agg
@@ -519,7 +519,7 @@ test json-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-66: jsonb_agg
@@ -531,7 +531,7 @@ test jsonb-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-70: array_to_json
@@ -552,7 +552,7 @@ test json-object-agg {
 expect {
     { "abc" : 10, "Abd" : null }
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-72: coalesce(json_agg(...), '[]')
@@ -564,7 +564,7 @@ test coalesce-json-agg {
 expect {
     []
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-73: count(*) OVER ()
@@ -635,15 +635,12 @@ expect {
 }
 
 # B-81: pg_typeof
-@compat-gap "function:pg_typeof"
 test pg-typeof {
     SELECT pg_typeof(1), pg_typeof(1.5), pg_typeof('a'::text), pg_typeof(true);
 }
 expect {
     integer|numeric|text|boolean
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-82: integer division truncates
 test integer-division-truncates {
@@ -913,14 +910,14 @@ expect {
 expect @tursopg error {}
 
 # B-122: jsonb_set / || / - operators
-@compat-gap "function:jsonb_set"
+@compat-gap "operator:jsonb || jsonb"
 test jsonb-set-operators {
     SELECT jsonb_set('{"a":1}', '{a}', '2'), '{"a":1}'::jsonb || '{"b":2}'::jsonb, '{"a":1,"b":2}'::jsonb - 'a';
 }
 expect {
     {"a": 2}|{"a": 1, "b": 2}|{"b": 2}
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-123: jsonb_typeof / jsonb_array_length
@@ -931,7 +928,7 @@ test jsonb-typeof-jsonb-array-length {
 expect {
     array|2
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-108: generate_series column alias
@@ -983,7 +980,7 @@ expect raw {
 [{"id":1,"s":"abc"}, 
  {"id":2,"s":"Abd"}]
 }
-@sqlstate 42703
+@sqlstate 0A000
 expect @tursopg error {}
 
 # The name of a function in FROM that returns one value for each row is the
@@ -1118,7 +1115,6 @@ expect {
 }
 
 # B-128: jsonb || concatenates two objects
-# B-122 also uses ||. tursopg concatenates the text of the two values.
 @compat-gap "operator:jsonb || jsonb"
 test jsonb-concatenates-two-objects {
     SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb;
@@ -1126,9 +1122,8 @@ test jsonb-concatenates-two-objects {
 expect {
     {"a": 1, "b": 2}
 }
-expect @tursopg {
-    {"a": 1}{"b": 2}
-}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # B-130: 16 nested scalar subqueries
 # Same cause as B-124. tursopg accepts 15 levels, so this is the first depth that fails.
@@ -1161,7 +1156,7 @@ test pg-size-pretty {
 expect {
     8192 bytes|10 MB
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # to_char with the numeric format patterns: PostgreSQL's answers recorded
@@ -1196,15 +1191,11 @@ expect error {
 }
 
 # Unquoted C folds to c, and PostgreSQL has no collation named "c".
-@compat-gap "syntax:collate"
 test unquoted-collate-c-does-not-exist {
     SELECT 'a' COLLATE C;
 }
 @sqlstate 42704
 expect error {}
-expect @tursopg {
-    a
-}
 
 # The default collation of the database is en_US.utf8 in PostgreSQL 18;
 # tursopg compares text bytewise, so uppercase sorts before lowercase.
@@ -1257,25 +1248,48 @@ test percentile-disc-of-inet {
 expect {
     10.0.0.2
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:mode"
 test mode-of-an-untyped-literal {
     SELECT mode() WITHIN GROUP (ORDER BY 'a');
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    a
-}
 
-@compat-gap "function:mode"
 test mode-of-a-null-literal {
     SELECT mode() WITHIN GROUP (ORDER BY NULL) IS NULL;
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
+
+@compat-gap "syntax:window before IN subquery"
+test window-result-in-a-subquery {
+    SELECT min(1) OVER () IN (SELECT 1);
+}
+expect {
     t
 }
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:window in row comparison"
+test compare-a-row-with-a-window-to-a-subquery {
+    SELECT (1, min(1) OVER ()) = (SELECT 1, 1);
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:percentile_cont"
+test ordered-set-argument-aggregates-an-outer-column {
+    SELECT (SELECT percentile_cont(avg(x)) WITHIN GROUP (ORDER BY 1::float8))
+    FROM (SELECT 0.5::float8 AS x) AS ty;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}

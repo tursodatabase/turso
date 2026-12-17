@@ -137,6 +137,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
+        Expr::Resolved { expr, .. } => expr_vector_size(expr)?,
         Expr::Literal(_) | Expr::TypedConst { .. } => 1,
         Expr::Name(_) => 1,
         Expr::NotNull(expr) => {

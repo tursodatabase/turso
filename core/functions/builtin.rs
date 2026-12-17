@@ -1057,12 +1057,10 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::EnumInvalidLabel => {
             check_arg_count(args, 2)?;
-            Err(LimboError::InvalidEnumLabel(Box::new(
-                crate::error::InvalidEnumLabel {
-                    type_name: args[1].get_value().to_string(),
-                    label: args[0].get_value().to_string(),
-                },
-            )))
+            Err(LimboError::invalid_enum_label(
+                args[1].get_value().to_string(),
+                args[0].get_value().to_string(),
+            ))
         }
         ScalarFunc::NumericFit => {
             check_arg_count(args, 3)?;

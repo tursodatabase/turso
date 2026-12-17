@@ -56,9 +56,6 @@ expect error {
     operator does not exist: integer\[\] \+ integer
 }
 
-# tursopg makes CREATE TABLE AS tables non-STRICT, so their int4 columns accept
-# any value and are not typed.
-@compat-gap "type:int4"
 test create-table-as-column-refuses-text {
     CREATE TABLE t AS SELECT 1::int4 AS x;
     INSERT INTO t VALUES ('abc');
@@ -68,12 +65,7 @@ test create-table-as-column-refuses-text {
 expect error {
     invalid input syntax for type integer: "abc"
 }
-expect @tursopg {
-    2
-    1
-}
 
-@compat-gap "type:int4"
 test create-table-as-column-raises-an-error-of-an-integer-operator {
     CREATE TABLE t (n int4);
     INSERT INTO t VALUES (2147483647);
@@ -83,9 +75,6 @@ test create-table-as-column-raises-an-error-of-an-integer-operator {
 @sqlstate 22003
 expect error {
     integer out of range
-}
-expect @tursopg {
-    2147483648
 }
 
 # The query lists an aggregate with a copy of its call, so the operators in
@@ -110,8 +99,8 @@ expect {
 }
 
 test separators-in-a-bigint-preserve-integer-division {
-    SELECT 10_000_000_000 / 3, 10_000_000_000 / 3 = 3333333333;
+    SELECT pg_typeof(10_000_000_000), 10_000_000_000 / 3, 10_000_000_000 / 3 = 3333333333;
 }
 expect {
-    3333333333|t
+    bigint|3333333333|t
 }

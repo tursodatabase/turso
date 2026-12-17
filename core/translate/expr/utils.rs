@@ -80,6 +80,8 @@ pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &as
 /// The arguments and the comparison of a typed call that records one.
 fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
     let ast::Expr::TypedCall {
+        operator: _,
+        argument_types: _,
         function: _function,
         args,
         result: _result,
@@ -98,6 +100,7 @@ fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast
 /// e.g. (((t.x > 5))) -> t.x > 5
 pub fn unwrap_parens(expr: &ast::Expr) -> Result<&ast::Expr> {
     match expr {
+        ast::Expr::Resolved { expr, ty: _ty } => unwrap_parens(expr),
         ast::Expr::Column {
             database: _database,
             table: _table,
@@ -149,7 +152,7 @@ pub fn skip_parens_and_collate(mut expr: &ast::Expr) -> &ast::Expr {
     loop {
         match expr {
             ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => expr = &exprs[0],
-            ast::Expr::Collate(inner, _) => expr = inner,
+            ast::Expr::Resolved { expr: inner, .. } | ast::Expr::Collate(inner, _) => expr = inner,
             _ => return expr,
         }
     }

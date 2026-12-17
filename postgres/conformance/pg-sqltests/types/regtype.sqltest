@@ -241,10 +241,6 @@ test regtype-casts-text-with-an-explicit-cast-only {
 expect error {
     column "t" is of type regtype but expression is of type text
 }
-@sqlstate 42804
-expect @tursopg error {
-    a value of type text cannot be assigned to type regtype
-}
 
 test regtype-refuses-a-cast-to-boolean {
     SELECT 'int4'::regtype::boolean;

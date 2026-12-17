@@ -189,7 +189,7 @@ test enum-range-lists-the-labels-in-order {
 expect {
     {sad,ok,happy}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 setup moods_and_colors {
@@ -679,18 +679,14 @@ expect {
 expect @tursopg error {}
 
 @setup mood_arrays
-@compat-gap "type:_mood"
 test enum-array-position-of-an-untyped-label {
     SELECT array_position(ms, 'happy') FROM t WHERE id = 1;
 }
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_arrays
-@compat-gap "type:_mood"
 test enum-array-remove-of-an-untyped-label {
     SELECT array_remove(ms, 'sad') FROM t ORDER BY id;
 }
@@ -698,11 +694,8 @@ expect {
     {happy}
     {ok}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_arrays
-@compat-gap "type:_mood"
 test enum-array-append-of-an-untyped-label {
     SELECT array_append(ms, 'ok') FROM t ORDER BY id;
 }
@@ -710,8 +703,6 @@ expect {
     {sad,happy,ok}
     {ok,ok}
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 setup mood_values {
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
@@ -720,26 +711,20 @@ setup mood_values {
 }
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-equals-an-untyped-array-literal {
     SELECT id FROM t WHERE ms = '{ok}';
 }
 expect {
     2
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-differs-from-an-untyped-array-literal {
     SELECT id FROM t WHERE ms <> '{ok}';
 }
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @setup mood_values
 @compat-gap "type:_mood"
@@ -775,7 +760,6 @@ expect {
 expect @tursopg error {}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-concatenated-with-an-untyped-label {
     SELECT ms || 'sad' FROM t WHERE id = 1;
 }
@@ -783,18 +767,11 @@ test enum-array-concatenated-with-an-untyped-label {
 expect error {
     malformed array literal: "sad"
 }
-@sqlstate 0A000
-expect @tursopg error {
-    operator || of an enum array and a value of unknown type is not supported
-}
 
 @setup mood_values
-@compat-gap "type:_mood"
 test enum-array-concatenated-with-an-untyped-array-literal {
     SELECT array_cat(ms, '{sad}') FROM t WHERE id = 1;
 }
 expect {
     {happy,sad,sad}
 }
-@sqlstate 0A000
-expect @tursopg error {}

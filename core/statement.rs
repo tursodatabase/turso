@@ -192,6 +192,24 @@ pub struct ColumnTypeInfo {
     pub dialect_type: Option<crate::ast::DialectType>,
 }
 
+impl ColumnTypeInfo {
+    /// Metadata for a result whose type is known only to the dialect.
+    pub fn from_dialect(
+        declared_name: String,
+        array_dimensions: u32,
+        ty: crate::ast::DialectType,
+    ) -> Self {
+        Self {
+            declared_name,
+            array_dimensions,
+            base_type: None,
+            output: None,
+            kind: ColumnTypeKind::Builtin,
+            dialect_type: Some(ty),
+        }
+    }
+}
+
 /// Classification of a result column's declared type.
 ///
 /// Returned as part of [`ColumnTypeInfo`]. `#[non_exhaustive]` so that new
@@ -1268,6 +1286,7 @@ impl Statement {
                 mode,
                 &self.program.sql,
                 self.origin,
+                self.sql_text,
             )?
         };
 

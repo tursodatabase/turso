@@ -136,6 +136,7 @@ pub enum StatementResultKind {
 }
 
 pub struct Statement {
+    types: turso_core::dialect::StatementTypes,
     result_kind: StatementResultKind,
     pub(crate) inner: turso_core::Statement,
     deferred: Option<Box<DeferredExecution>>,
@@ -160,6 +161,7 @@ pub struct Statement {
 impl Statement {
     pub(crate) fn new(inner: turso_core::Statement) -> Self {
         Self {
+            types: Default::default(),
             result_kind: StatementResultKind::Command,
             inner,
             deferred: None,
@@ -170,6 +172,91 @@ impl Statement {
             post_run: None,
             marks_query_start: false,
         }
+    }
+
+    pub(crate) fn with_types(mut self, types: turso_core::dialect::StatementTypes) -> Self {
+        self.types = self.inner.get_program().statement_types.clone();
+        if !types.results.is_empty() {
+            self.types.results = types.results;
+        }
+        self
+    }
+
+    /// Check the signature before either the embedded client or the server
+    /// can read a row. A command can have private columns in its program.
+    pub(crate) fn complete_types(&mut self, declared: &[u32]) -> turso_core::Result<()> {
+        if self.result_kind == StatementResultKind::Rows
+            && (self.types.results.len() != self.num_columns()
+                || self.types.results.iter().any(|ty| ty.id.0 == 0))
+        {
+            return Err(crate::error::not_supported(
+                "a result without a PostgreSQL type",
+            ));
+        }
+        // The binder sees only referenced parameters. Parse can declare more.
+        let types = &mut self.types.parameters;
+        if let Some(extra) = declared.get(types.len()..) {
+            types.extend_from_slice(extra);
+        }
+        if let Some(i) = types.iter().position(|&oid| oid == 0) {
+            return Err(crate::error::sqlstate_error(
+                turso_pg_parser::sqlstate::SQLSTATE_INDETERMINATE_DATATYPE,
+                format!("could not determine data type of parameter ${}", i + 1),
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// SHOW outputs one text field for each setting.
+    pub(crate) fn with_text_results(mut self) -> Self {
+        self.types.results = vec![
+            turso_core::ast::DialectType {
+                id: turso_core::ast::TypeId(25),
+                modifier: turso_core::ast::TypeMod::NONE
+            };
+            self.num_columns()
+        ];
+        self
+    }
+
+    /// The analyzed type of a result column.
+    pub fn result_type(&self, index: usize) -> Option<turso_core::ast::DialectType> {
+        self.types.results.get(index).copied()
+    }
+
+    /// PostgreSQL parameter OIDs, in $1, $2, ... order.
+    pub fn parameter_types(&self) -> &[u32] {
+        &self.types.parameters
+    }
+
+    /// The result of parse analysis, with the storage information from the planner.
+    pub fn get_column_type_info(
+        &self,
+        index: usize,
+    ) -> turso_core::Result<Option<turso_core::ColumnTypeInfo>> {
+        let info = self.inner.get_column_type_info(index)?;
+        let Some(&ty) = self.types.results.get(index) else {
+            assert!(self.result_kind != StatementResultKind::Rows || index >= self.num_columns());
+            return Ok(info);
+        };
+        let info = match info {
+            Some(mut info) => {
+                info.dialect_type = Some(ty);
+                info
+            }
+            None => {
+                let oid = i64::from(ty.id.0);
+                let element = crate::pg_type::built_in_array_element(oid);
+                let name = match turso_pg_catalog::PgType::by_oid(ty.id.0) {
+                    Some(row) => element.map_or(row.typname, |t| t.name).to_string(),
+                    None => crate::catalog::custom_type_name(self.inner.get_connection(), oid)
+                        .ok_or_else(|| crate::error::not_supported(format!("result type {oid}")))?,
+                };
+                turso_core::ColumnTypeInfo::from_dialect(name, u32::from(element.is_some()), ty)
+            }
+        };
+        Ok(Some(info))
     }
 
     /// Result semantics independent of core columns and read/write policy.

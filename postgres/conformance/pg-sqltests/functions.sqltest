@@ -2124,10 +2124,6 @@ test function-whose-name-starts-with-a-bracket-does-not-exist {
 expect error {
     function \[x\(\) does not exist
 }
-@sqlstate 42883
-expect @tursopg error {
-    no such function: \[x
-}
 
 test mod-of-integers-is-integer {
     SELECT mod(67, 100), mod(-7, 3), mod(7::bigint, 2::smallint), mod(-9223372036854775808, -1);
@@ -3766,25 +3762,17 @@ expect error {}
 expect @tursopg error {}
 
 # PostgreSQL has no ORDER BY in an aggregate that has OVER.
-@compat-gap "syntax:aggregate-order-by-with-over"
 test aggregate-order-by-with-over {
     SELECT sum(x ORDER BY x) OVER () FROM (VALUES (1)) AS t(x);
 }
 @sqlstate 0A000
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
 
-# PostgreSQL finds no function abs with two arguments before it looks at
-# OVER. tursopg looks at OVER first, as SQLite does.
-@compat-gap "function:abs"
 test over-on-a-non-aggregate-with-a-wrong-argument-count {
     SELECT abs(1, 2) OVER ();
 }
 @sqlstate 42883
 expect error {}
-@sqlstate 42809
-expect @tursopg error {}
 
 # The clock functions keep microseconds. Of 200 clock readings at least one
 # has more than three fraction digits (PostgreSQL leaves out trailing zeros).

@@ -3,7 +3,7 @@
 use crate::catalog::{pg_type_name, pg_type_oid};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
-use crate::operators::{engine_type_oid, operand_type_name};
+use crate::operators::operand_type_name;
 use crate::procs::{is_resolved, proc_with_oid, UNIMPLEMENTED_SOURCES};
 use crate::resolve::{resolve_function, ArgCoercion, ArgType, PgCatalog, Resolution, ResolveError};
 use turso_core::ast;
@@ -76,11 +76,6 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
 /// The type the resolver is given for an argument, or `None` for a type that
 /// `pg_type` has no row for here: an enum, a record, or an engine type that
 /// stands for no one type.
-///
-/// FIXME(pg-expression-types): A value that has no type, such as a NULL, a
-/// subquery or a column of a table that is not STRICT, fails here, and an
-/// engine type is read as the PostgreSQL type it most often stands for. Typing
-/// every value removes both.
 pub(crate) fn argument_type(
     name: &str,
     index: usize,
@@ -94,13 +89,6 @@ pub(crate) fn argument_type(
             Some(oid) => (oid, ty.array_dimensions),
             None => return Ok(None),
         },
-        OperandType::Engine {
-            ty,
-            array_dimensions,
-        } => match engine_type_oid(*ty) {
-            Some(oid) => (oid, *array_dimensions),
-            None => return Ok(None),
-        },
         OperandType::Unnamed => {
             return Err(sqlstate_error(
                 SQLSTATE_INDETERMINATE_DATATYPE,
@@ -111,7 +99,7 @@ pub(crate) fn argument_type(
                 None,
             ))
         }
-        OperandType::Enum(_) | OperandType::Record => return Ok(None),
+        OperandType::Engine { .. } | OperandType::Enum(_) | OperandType::Record => return Ok(None),
     };
     if array_dimensions == 0 {
         return Ok(Some(ArgType::Known(oid)));
@@ -123,7 +111,7 @@ pub(crate) fn argument_type(
 }
 
 /// The type to cast an argument to, `None` for a type that has no name here.
-fn cast_type(oid: i64) -> Option<ast::Type> {
+pub(crate) fn cast_type(oid: i64) -> Option<ast::Type> {
     Some(ast::Type {
         name: pg_type_name(oid)?.to_string(),
         size: None,

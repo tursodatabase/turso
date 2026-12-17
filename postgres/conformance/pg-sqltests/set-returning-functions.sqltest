@@ -317,7 +317,7 @@ expect {
     2
     3
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 @compat-gap "function:generate_series"
@@ -331,7 +331,7 @@ expect {
     2|1
     2|2
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 @compat-gap "function:unnest"
@@ -342,7 +342,7 @@ expect {
     1
     2
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # A correlated subquery calls unnest again for each outer row, with the same

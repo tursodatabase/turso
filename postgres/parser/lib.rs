@@ -99,7 +99,7 @@ impl ParseError {
     }
 
     /// PostgreSQL's `feature_not_supported` error, reading "`what` is not supported".
-    pub(crate) fn not_supported(what: impl std::fmt::Display) -> Self {
+    pub fn not_supported(what: impl std::fmt::Display) -> Self {
         Self::sqlstate(
             sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
             format!("{what} is not supported"),
@@ -165,7 +165,7 @@ pub use type_name::{parse_type_name, WrittenTypeName};
 
 /// Parse a PostgreSQL SQL statement using pg_query
 pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
-    pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
+    pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(|error| parse_error(sql, error))
 }
 
 /// Parses a CREATE TABLE or ALTER TABLE statement, but does not truncate the
@@ -214,10 +214,31 @@ fn restore_engine_name(
 /// The error for SQL that pg_query refuses. pg_query gives only the message
 /// of PostgreSQL's error, not its SQLSTATE, so the errors that PostgreSQL
 /// does not report as syntax errors are recognized by their message.
-fn parse_error(error: pg_query::Error) -> ParseError {
+fn parse_error(sql: &str, error: pg_query::Error) -> ParseError {
     match &error {
         pg_query::Error::Parse(message) if is_reserved_role_name_error(message) => {
             ParseError::sqlstate(sqlstate::SQLSTATE_RESERVED_NAME, message.clone())
+        }
+        // FIXME(pg-parser): libpg_query only returns the diagnostic text.
+        // Use the SQLSTATE from the parser once it exposes errcode.
+        pg_query::Error::Parse(message) => {
+            let code = match message.as_str() {
+                // scan.l rejects an escape in E'' with 22025. parser.c
+                // reports 42601 for the same diagnostic in U& literals.
+                "invalid Unicode escape" if matches!(pg_query::scan(sql), Err(pg_query::Error::Scan(e)) if e==*message) => {
+                    "22025"
+                }
+                s if s.starts_with("invalid byte sequence for encoding ") => "22021",
+                s if s.starts_with("precision for type float must be ") => "22023",
+                s if s.starts_with("frame start cannot ")
+                    || s.starts_with("frame end cannot ")
+                    || s.starts_with("frame starting from ") =>
+                {
+                    "42P20"
+                }
+                _ => return ParseError::PgQuery(error.into()),
+            };
+            ParseError::sqlstate(code, message.clone())
         }
         _ => ParseError::PgQuery(error.into()),
     }
@@ -229,6 +250,29 @@ fn parse_error(error: pg_query::Error) -> ParseError {
 fn is_reserved_role_name_error(message: &str) -> bool {
     (message.starts_with("role name \"") && message.ends_with("\" is reserved"))
         || message.ends_with(" cannot be used as a role name here")
+}
+
+/// Whether the statement has a query to analyze for result and parameter types.
+pub fn is_query(parsed: &ParseResult) -> bool {
+    if let Some(NodeEnum::AlterTableStmt(alter)) = first_statement(parsed) {
+        use pg_query::protobuf::AlterTableType;
+        return alter.cmds.iter().any(|cmd| {
+            matches!(cmd.node.as_ref(), Some(NodeEnum::AlterTableCmd(cmd))
+                if cmd.subtype() == AlterTableType::AtAddConstraint)
+        });
+    }
+    if let Some(NodeEnum::CreateTableAsStmt(ctas)) = first_statement(parsed) {
+        return ctas.objtype == pg_query::protobuf::ObjectType::ObjectTable as i32;
+    }
+    matches!(
+        first_statement(parsed),
+        Some(
+            NodeEnum::SelectStmt(_)
+                | NodeEnum::InsertStmt(_)
+                | NodeEnum::UpdateStmt(_)
+                | NodeEnum::DeleteStmt(_)
+        )
+    )
 }
 
 /// Whether the first statement in `parsed` sends rows to the client.

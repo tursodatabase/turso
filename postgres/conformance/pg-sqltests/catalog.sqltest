@@ -1475,9 +1475,6 @@ expect error {
     function pg_get_indexdef\(regclass, integer, integer\) does not exist
 }
 
-# tursopg does not know the type of a scalar subquery when it chooses the
-# function.
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef-of-a-scalar-subquery {
     CREATE TABLE t (a int);
     CREATE INDEX t_idx ON t (a);
@@ -1485,10 +1482,6 @@ test pg-get-indexdef-of-a-scalar-subquery {
 }
 expect {
     CREATE INDEX t_idx ON public.t USING btree (a)
-}
-@sqlstate 42P18
-expect @tursopg error {
-    could not determine data type of argument 1 of pg_get_indexdef\(\)
 }
 
 test pg-get-indexdef-of-a-null-argument-is-null {
@@ -1511,10 +1504,6 @@ test pg-get-indexdef-has-no-form-with-two-arguments {
 @sqlstate 42883
 expect error {
     function pg_get_indexdef\(regclass, boolean\) does not exist
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: pg_get_indexdef
 }
 
 # tursopg prints the expressions and the predicate of an index with all their
@@ -3482,4 +3471,48 @@ expect {
     1|1|1
     2|2|2
     3|3|3
+}
+
+test pg-type-uses-catalog-functions-and-collations {
+    SELECT typname, typinput, typoutput, typsubscript, typcollation
+    FROM pg_type WHERE typname IN ('int4','text','_int4','_text','jsonb')
+    ORDER BY typname;
+}
+expect {
+    _int4|array_in|array_out|array_subscript_handler|0
+    _text|array_in|array_out|array_subscript_handler|100
+    int4|int4in|int4out|-|0
+    jsonb|jsonb_in|jsonb_out|jsonb_subscript_handler|0
+    text|textin|textout|-|100
+}
+
+test pg-type-procedures-have-their-catalog-oids {
+    SELECT typinput::oid, typoutput::oid FROM pg_type WHERE typname = 'int4';
+}
+expect {
+    42|43
+}
+
+test pg-type-domain-and-array-inherit-collation {
+    CREATE DOMAIN catalogue_label AS text;
+    SELECT typname, typinput, typoutput, typlen, typcollation
+    FROM pg_type WHERE typname IN ('catalogue_label', '_catalogue_label')
+    ORDER BY typname;
+}
+expect {
+    _catalogue_label|array_in|array_out|-1|100
+    catalogue_label|domain_in|textout|-1|100
+}
+
+test pg-attribute-uses-the-catalog-types-of-pg-type {
+    SELECT attname, atttypid FROM pg_attribute
+    WHERE attrelid = 'pg_type'::regclass
+      AND attname IN ('oid', 'typinput', 'typarray', 'typname')
+    ORDER BY 1;
+}
+expect {
+    oid|26
+    typarray|26
+    typinput|24
+    typname|19
 }

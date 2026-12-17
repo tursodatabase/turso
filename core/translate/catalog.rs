@@ -428,6 +428,13 @@ impl<'a> CatalogContext<'a> {
         };
         clauses.check_scalar_function(name)?;
         check_sql_function_body(name, &function.body, &*self.dialect, self.symbol_table)?;
+        // A stored call keeps its binding. Names in the SQL body must
+        // still be checked as the caller, before substitution introduces
+        // arguments from the stored definition.
+        crate::translate::expr::walk_expr(&function.body, &mut |expr| {
+            crate::translate::expr::check_sequence_namespace_usage(expr, self)?;
+            Ok(crate::translate::expr::WalkControl::Continue)
+        })?;
         let mut body = function.body;
         count_added_expressions(added, expression_count(&body)?, called)?;
         let uses = parameter_uses(&body, args.len())?;
@@ -571,13 +578,11 @@ impl<'a> CatalogContext<'a> {
         argument_count: usize,
         usage_role: Option<RoleId>,
     ) -> Result<Option<crate::dialect::SqlFunction>> {
-        // FIXME(pg-catalog): The types of the arguments are not known here,
-        // so a call that they choose the function of is refused. Each caller
-        // is to choose the function as bind_names does, after it has bound
-        // the arguments ([CatalogContext::choose_sql_function]).
+        // Stored expressions have no analysis binding. An ambiguous name
+        // cannot identify a body to inline.
         match self.look_up_sql_function(name, argument_count, None, usage_role)? {
             SqlFunctionLookup::None => Ok(None),
-            SqlFunctionLookup::Found(function) => Ok(Some(function)),
+            SqlFunctionLookup::Found(function) => Ok(Some(*function)),
             SqlFunctionLookup::NeedsArgumentTypes(refusal) => Err(refusal),
         }
     }
@@ -598,9 +603,8 @@ impl<'a> CatalogContext<'a> {
         self.look_up_sql_function(name, argument_count, None, usage_role)
     }
 
-    /// The expression that the engine compiles in place of a call of the
-    /// SQL function `name` with the bound arguments `args`, whose types
-    /// `argument_types` gives. None when the call is not of an SQL function.
+    /// Inline the SQL function selected by the dialect. Calls from a stored
+    /// definition can use their qualified name without a function identifier.
     /// `bind_body` binds the body of the function before the arguments take
     /// the place of its parameters, so each argument is bound only once.
     /// `added` counts the expressions that the body adds, and comes with the
@@ -610,17 +614,16 @@ impl<'a> CatalogContext<'a> {
         name: &str,
         args: &[Box<ast::Expr>],
         clauses: AggregateClauses,
-        argument_types: &dyn Fn() -> Vec<crate::dialect::OperandType>,
+        selected: Option<ast::FunctionId>,
         added: &mut usize,
         bind_body: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
     ) -> Result<Option<ast::Expr>> {
         let usage_role = self.lookup_usage_role();
-        let function =
-            match self.look_up_sql_function(name, args.len(), Some(argument_types), usage_role)? {
-                SqlFunctionLookup::None => return Ok(None),
-                SqlFunctionLookup::Found(function) => function,
-                SqlFunctionLookup::NeedsArgumentTypes(refusal) => return Err(refusal),
-            };
+        let function = match self.look_up_sql_function(name, args.len(), selected, usage_role)? {
+            SqlFunctionLookup::None => return Ok(None),
+            SqlFunctionLookup::Found(function) => *function,
+            SqlFunctionLookup::NeedsArgumentTypes(refusal) => return Err(refusal),
+        };
         clauses.check_scalar_function(name)?;
         check_sql_function_body(name, &function.body, &*self.dialect, self.symbol_table)?;
         let mut body = function.body;
@@ -642,7 +645,7 @@ impl<'a> CatalogContext<'a> {
         &self,
         name: &str,
         argument_count: usize,
-        argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
+        selected: Option<ast::FunctionId>,
         usage_role: Option<RoleId>,
     ) -> Result<SqlFunctionLookup> {
         // A name with the wrong number of arguments for a built-in function
@@ -657,7 +660,7 @@ impl<'a> CatalogContext<'a> {
             &self.function_scope(usage_role),
             name,
             argument_count,
-            argument_types,
+            selected,
         )?;
         if let SqlFunctionLookup::Found(function) = &lookup {
             crate::turso_assert!(

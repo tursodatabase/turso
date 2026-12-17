@@ -397,26 +397,33 @@ pub(crate) fn wraps_negative_integers(source: Option<CastType>, target: CastType
         && source.is_none_or(|source| source.smallest_integer().is_some_and(|min| min < 0))
 }
 
-pub(crate) enum Resolution {
-    Unchanged,
-    Convert,
+/// The executor can implement a catalog conversion with a registered
+/// cast or through the input and output functions of string types.
+pub(crate) fn require_conversion(source: CastType, target: CastType) -> Result<()> {
+    if source == target
+        || source.is_string()
+        || target.is_string()
+        || CASTS
+            .iter()
+            .any(|cast| cast.source == source && cast.target == target)
+    {
+        return Ok(());
+    }
+    Err(crate::error::not_supported(format!(
+        "a cast from {} to {}",
+        source.name(),
+        target.name()
+    )))
 }
 
-pub(crate) fn resolve(
-    source: CastType,
-    target: CastType,
-    context: CastContext,
-) -> Result<Resolution> {
-    if source == target {
-        return Ok(Resolution::Unchanged);
-    }
+pub(crate) fn resolve(source: CastType, target: CastType, context: CastContext) -> Result<()> {
     let listed = CASTS
         .iter()
         .any(|cast| cast.source == source && cast.target == target && cast.context <= context);
     let through_text = (target.is_string() && context >= CastContext::Assignment)
         || (source.is_string() && context == CastContext::Explicit);
-    if listed || through_text {
-        return Ok(Resolution::Convert);
+    if source == target || listed || through_text {
+        return Ok(());
     }
     let (sqlstate, message) = match context {
         CastContext::Assignment => (

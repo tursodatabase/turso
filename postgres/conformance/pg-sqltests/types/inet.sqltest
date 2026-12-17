@@ -497,7 +497,7 @@ test inet-array-column {
 expect {
     {10.0.0.1,::1}|::1/128
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
     arrays of type inet are not supported
 }
@@ -511,9 +511,9 @@ test concat-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    function concat\(inet, unknown\) does not exist
+    execution of the selected overload is not supported
 }
 
 @compat-gap "function:concat_ws"
@@ -525,9 +525,9 @@ test concat-ws-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    function concat_ws\(unknown, inet, unknown\) does not exist
+    execution of the selected overload is not supported
 }
 
 @compat-gap "function:format"
@@ -539,9 +539,9 @@ test format-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    function format\(unknown, inet\) does not exist
+    execution of the selected overload is not supported
 }
 
 @compat-gap "function:to_jsonb"
@@ -553,9 +553,9 @@ test to-jsonb-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    function to_jsonb\(inet\) does not exist
+    execution of the selected overload is not supported
 }
 
 @compat-gap "function:array_to_string"
@@ -567,9 +567,9 @@ test array-to-string-writes-an-inet-as-text {
 expect {
     t
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    function array_to_string\(inet\[\], unknown\) does not exist
+    execution of the selected overload is not supported
 }
 
 test length-of-an-inet {

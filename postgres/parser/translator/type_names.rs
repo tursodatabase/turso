@@ -45,10 +45,6 @@ impl WrittenType {
         &self.base
     }
 
-    pub(super) fn dimensions(&self) -> u32 {
-        self.dimensions
-    }
-
     /// The name with a `[]` for each dimension.
     pub(super) fn sql_name(&self) -> String {
         format!("{}{}", self.base, "[]".repeat(self.dimensions as usize))
@@ -95,6 +91,7 @@ impl PostgreSQLTranslator {
         type_name: &pg_query::protobuf::TypeName,
         resolution: TypeResolution,
     ) -> Result<WrittenType, ParseError> {
+        super::check_xml_type(type_name)?;
         let location = usize::try_from(type_name.location).ok();
         let dimensions = type_name.array_bounds.len();
         let base = match self.resolve(&type_name.names, location, resolution)? {
@@ -219,18 +216,16 @@ pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
         .any(|takes| written.base.eq_ignore_ascii_case(takes))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
-/// The Turso type that a CAST to `written` names.
+/// FIXME(pg-catalog): Casts name registered types. A lookup by pg_type OID would remove this translation.
+/// The Turso type that a CAST to `pg_type` names.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
-pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, ParseError> {
-    let pg_type = &written.base;
-    let is_array = written.dimensions > 0;
+pub(super) fn cast_target_type(pg_type: &str, dimensions: u32) -> Result<ast::Type, ParseError> {
+    let is_array = dimensions > 0;
 
     let name = match (pg_type.to_uppercase().as_str(), is_array) {
         // The dialect applies the casts to these types, and tells them apart
-        // by their PostgreSQL names. An array keeps the SQLite name of its
-        // element type, which is the name core's arrays know.
+        // by their PostgreSQL names, including the element of an array.
         ("REAL" | "FLOAT4", _) => "float4",
         ("DOUBLE PRECISION" | "FLOAT8", _) => "float8",
         ("TEXT", false) => "text",
@@ -239,11 +234,11 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("MACADDR8", false) => "macaddr8",
         ("INET", false) => "inet",
         ("CIDR", false) => "cidr",
-        ("OID", false) => "oid",
+        ("OID", _) => "oid",
         ("NAME", _) => "name",
-        ("REGCLASS", false) => "regclass",
-        ("REGTYPE", false) => "regtype",
-        ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
+        ("REGCLASS", _) => "regclass",
+        ("REGTYPE", _) => "regtype",
+        ("SERIAL" | "SMALLSERIAL", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
         // The frontend registers these types, so the cast names the type
@@ -272,11 +267,11 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         _ => pg_type,
     };
 
-    check_array_dimensions(written.dimensions)?;
+    check_array_dimensions(dimensions)?;
     Ok(ast::Type {
         name: name.to_string(),
         size: None,
-        array_dimensions: written.dimensions,
+        array_dimensions: dimensions,
     })
 }
 
@@ -347,7 +342,7 @@ mod tests {
     ) -> (ast::Stmt, Vec<(usize, String)>) {
         let parsed = crate::parse(sql).unwrap();
         let translator = translator.with_source_text(sql);
-        let stmt = translator.translate(&parsed).unwrap();
+        let stmt = translator.prepare(&parsed).unwrap();
         (stmt, translator.type_name_splices())
     }
 

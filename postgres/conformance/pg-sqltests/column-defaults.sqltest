@@ -139,3 +139,31 @@ expect {
     5|8
     7|1
 }
+
+test create-table-resolves-default-functions-in-the-sql-catalog {
+    CREATE TABLE d (x int[] DEFAULT array_set_element(ARRAY[1,2], 1, 5));
+}
+@sqlstate 42883
+expect error {
+    does not exist
+}
+
+test add-column-resolves-default-functions-in-the-sql-catalog {
+    CREATE TABLE d (id int);
+    ALTER TABLE d ADD COLUMN x int[] DEFAULT array_set_element(ARRAY[1,2], 1, 5);
+}
+@sqlstate 42883
+expect error {
+    does not exist
+}
+
+test pg-typeof-in-a-default-keeps-its-argument-type {
+    CREATE TABLE d (v regtype DEFAULT pg_typeof(5));
+    INSERT INTO d DEFAULT VALUES;
+    INSERT INTO d VALUES (DEFAULT);
+    SELECT v FROM d;
+}
+expect {
+    integer
+    integer
+}

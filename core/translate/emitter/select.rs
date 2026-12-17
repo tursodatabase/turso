@@ -144,6 +144,7 @@ fn emit_values_query<'a>(
 ) -> Result<usize> {
     init_limit(
         program,
+        Some(&plan.table_references),
         t_ctx,
         &plan.limit,
         &plan.offset,
@@ -292,7 +293,14 @@ fn emit_query_loops<'a>(
     }
 
     let end_label = program.allocate_label();
-    init_limit(program, t_ctx, &plan.limit, &plan.offset, end_label)?;
+    init_limit(
+        program,
+        Some(&plan.table_references),
+        t_ctx,
+        &plan.limit,
+        &plan.offset,
+        end_label,
+    )?;
 
     for aggregate in &mut plan.aggregates {
         if aggregate.order_by().is_empty() {
@@ -1128,6 +1136,7 @@ fn build_materialized_build_input_plan(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         }],
@@ -1144,6 +1153,7 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
+                    dialect_type: None,
                     values_type: None,
                     name_source: NameSource::Expression,
                 });
@@ -1171,6 +1181,7 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
+                    dialect_type: None,
                     values_type: None,
                     name_source: NameSource::Expression,
                 });

@@ -117,6 +117,7 @@ impl Dialect for TestDialect {
     fn is_constant_that_cannot_fail(&self, expr: &turso_core::ast::Expr) -> bool {
         use turso_core::ast::Literal;
         let Expr::Cast {
+            binding: _,
             expr,
             type_name: Some(type_name),
         } = expr
@@ -225,7 +226,7 @@ impl Dialect for TestDialect {
         _scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+        _selected: Option<turso_core::ast::FunctionId>,
     ) -> Result<SqlFunctionLookup> {
         use turso_core::ast::{Literal, Name, Operator, Parameter};
 
@@ -309,7 +310,7 @@ impl Dialect for TestDialect {
             ),
             _ => return Ok(SqlFunctionLookup::None),
         };
-        Ok(SqlFunctionLookup::Found(SqlFunction {
+        Ok(SqlFunctionLookup::Found(Box::new(SqlFunction {
             qualified_name: name.to_string(),
             return_type: turso_core::ast::Type {
                 name: "INTEGER".to_string(),
@@ -317,7 +318,7 @@ impl Dialect for TestDialect {
                 array_dimensions: 0,
             },
             body,
-        }))
+        })))
     }
 
     fn exec_scalar_function(
@@ -357,6 +358,7 @@ impl Dialect for TestDialect {
     }
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl DialectTyping for TestDialect {
     /// Types each `column + literal` on an INT column, in any part of `expr`,
     /// as a call of [TestDialect::MAX], and each `column - literal` as a call
@@ -390,12 +392,12 @@ impl DialectTyping for TestDialect {
                 value: value.clone(),
                 ty,
             };
-            *expr = Expr::TypedCall {
+            *expr = Expr::typed_call(
                 function,
-                args: vec![left.clone(), Box::new(constant)],
-                result: ty.id,
-                comparison: None,
-            };
+                vec![left.clone(), Box::new(constant)],
+                ty.id,
+                None,
+            );
             Ok(turso_core::WalkControl::SkipChildren)
         })?;
         Ok(())
@@ -410,22 +412,15 @@ impl DialectTyping for TestDialect {
         }
     }
 
-    fn untyped(&self, _part: Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
-        name.eq_ignore_ascii_case("INT")
-            .then_some(TestDialect::TYPED)
-    }
-
-    /// The dialect has one type, so it is the common type of any inputs.
-    fn common_type(
+    fn declared_type(
         &self,
-        inputs: &[turso_core::ast::DialectType],
+        column: &turso_core::schema::Column,
+        _schema: &turso_core::schema::Schema,
     ) -> Option<turso_core::ast::DialectType> {
-        assert!(inputs.iter().all(|ty| *ty == TestDialect::TYPED));
-        Some(TestDialect::TYPED)
+        (column.ty_params.is_empty()
+            && !column.is_array()
+            && column.ty_str.eq_ignore_ascii_case("INT"))
+        .then_some(TestDialect::TYPED)
     }
 
     /// The dialect has one type, so a conversion changes nothing.
@@ -436,9 +431,9 @@ impl DialectTyping for TestDialect {
         to: turso_core::ast::DialectType,
         _context: turso_core::dialect::CastContext,
         _engine: &dyn turso_core::ast::TypingContext,
-    ) -> Option<turso_core::ast::Expr> {
+    ) -> turso_core::Result<Option<turso_core::ast::Expr>> {
         assert!(from == TestDialect::TYPED && to == TestDialect::TYPED);
-        Some(expr.clone())
+        Ok(Some(expr.clone()))
     }
 }
 

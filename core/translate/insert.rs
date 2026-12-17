@@ -5,7 +5,6 @@ use crate::ast::{
 };
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
-use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -13,7 +12,6 @@ use crate::translate::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
-use crate::translate::sequence::sequence_called_by;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
 use crate::{
@@ -31,11 +29,10 @@ use crate::{
         },
         expand::CteScope,
         expr::{
-            bind_and_rewrite_expr, emit_constraint_values_output, emit_returning_results,
-            emit_returning_scan_back, process_returning_clause,
-            restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, BindScope,
-            NoConstantOptReason, ReturningBufferCtx, WalkControl,
+            emit_constraint_values_output, emit_returning_results, emit_returning_scan_back,
+            process_returning_clause, restore_returning_row_image_in_cache,
+            seed_returning_row_image_in_cache, translate_expr, translate_expr_no_constant_opt,
+            walk_expr, BindScope, NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
             emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
@@ -43,10 +40,11 @@ use crate::{
         },
         plan::{
             default_column_name, ColumnMask, ColumnUsedMask, EvalAt, JoinedTable,
-            NonFromClauseSubquery, Operation, QueryDestination, ResultSetColumn, TableReferences,
+            NonFromClauseSubquery, Operation, Plan, QueryDestination, ResultSetColumn,
+            TableReferences,
         },
         planner::ROWID_STRS,
-        select::translate_insert_source_select,
+        select::{bind_select_plan_from_arms, emit_bound_select, SelectSource},
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
             emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery,
@@ -295,13 +293,21 @@ pub fn translate_insert(
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
     let lowercase_name = table.legacy_name_ref();
+    let mut inserted = inserted_columns(&table, &columns, &body);
+    // Named defaults need INSERT permission but supply no value to type.
+    let value_count = inserted.len();
+    inserted.extend(
+        default_columns
+            .iter()
+            .filter_map(|name| written_column(&table, name)),
+    );
     roles::require_write_privileges(
         resolver,
         namespace,
         &lowercase_name,
         table.columns(),
         ast::Privilege::Insert,
-        &inserted_columns(&table, &columns, &default_columns, &body),
+        &inserted,
         &roles::ColumnsRead::default(),
     );
     roles::hide_constraint_values_from_role_without_select(
@@ -341,8 +347,19 @@ pub fn translate_insert(
     if !overriding_system_value && !connection.writes_stored_values() {
         ensure_no_always_identity_values(&table, &columns, &body)?;
     }
+    if let Some(typing) = resolver.statement {
+        if !columns.is_empty() && value_count != columns.len() {
+            let missing = columns
+                .iter()
+                .find(|name| written_column(&table, name).is_none())
+                .unwrap();
+            crate::bail_parse_error!("no such column: {}", missing.as_str());
+        }
+        typing.insert_columns(&table, &inserted[..value_count])?;
+    }
     let BoundInsertResult {
         mut values,
+        assignments,
         mut upsert_actions,
         inserting_multiple_rows,
     } = bind_insert(
@@ -379,6 +396,26 @@ pub fn translate_insert(
     } else {
         Vec::new()
     };
+    let source = match body {
+        InsertBody::DefaultValues => InsertSource::DefaultValues,
+        InsertBody::Select(_, _) if !inserting_multiple_rows => InsertSource::Values,
+        InsertBody::Select(select, _) if resolver.statement.is_some() => {
+            // The source determines parameter types used by RETURNING.
+            // The coroutine destination is allocated later, during emission.
+            let plan = program.nested(|program| {
+                bind_insert_select(
+                    program,
+                    resolver,
+                    select,
+                    &scope,
+                    QueryDestination::Unset,
+                    connection,
+                )
+            })?;
+            InsertSource::Select(InsertSelect::Bound(plan))
+        }
+        InsertBody::Select(select, _) => InsertSource::Select(InsertSelect::Unbound(select)),
+    };
     let (mut table_references, result_columns, mut returning_subqueries) = plan_insert_returning(
         program,
         resolver,
@@ -394,6 +431,9 @@ pub fn translate_insert(
         result_columns.iter().map(|column| &column.expr),
         &returning_subqueries,
     )?;
+    if let Some(typing) = resolver.statement {
+        program.statement_types = typing.finish()?;
+    }
     let reads_columns = updates_on_conflict
         || upsert_actions
             .iter()
@@ -533,6 +573,10 @@ pub fn translate_insert(
         None,
         namespace,
     )?;
+    ctx.value_sources = assignments
+        .into_iter()
+        .map(crate::dialect::CastSource::Assignment)
+        .collect();
     program
         .flags
         .set_has_statement_conflict(on_conflict.is_some());
@@ -575,7 +619,7 @@ pub fn translate_insert(
         &mut ctx,
         resolver,
         &mut values,
-        body,
+        source,
         &columns,
         &table_references,
         namespace,
@@ -1791,7 +1835,6 @@ fn resolve_upserts(
                 table,
                 ctx,
                 insertion,
-                sets.as_slice(),
                 &set_column_names,
                 where_clause.as_deref(),
                 do_update,
@@ -2091,24 +2134,11 @@ fn emit_notnulls(
     Ok(())
 }
 
-/// The columns of `table` that an INSERT gives a value to, as PostgreSQL
-/// counts them for the INSERT privilege (`insertedCols`): the columns of the
-/// column list, or else every column that takes a value, in the order of the
-/// table. The column list is `columns` and `default_columns`, the columns
-/// that the statement named with the value DEFAULT. `INSERT ... DEFAULT
-/// VALUES` gives no column a value.
-///
-/// See [written_column] for a name of the column list.
-fn inserted_columns(
-    table: &Table,
-    columns: &[ast::Name],
-    default_columns: &[ast::Name],
-    body: &InsertBody,
-) -> Vec<usize> {
-    if !columns.is_empty() || !default_columns.is_empty() {
+/// Columns that receive values, in the order of the INSERT input.
+fn inserted_columns(table: &Table, columns: &[ast::Name], body: &InsertBody) -> Vec<usize> {
+    if !columns.is_empty() {
         return columns
             .iter()
-            .chain(default_columns)
             .filter_map(|column| written_column(table, column))
             .collect();
     }
@@ -2253,6 +2283,7 @@ fn require_target_reads(
 struct BoundInsertResult {
     #[allow(clippy::vec_box)]
     values: Vec<Box<Expr>>,
+    assignments: Vec<ast::CastBinding>,
     upsert_actions: Vec<(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)>,
     inserting_multiple_rows: bool,
 }
@@ -2332,89 +2363,8 @@ fn ensure_value_allowed_at(table: &Table, columns: &[ast::Name], position: usize
     }
 }
 
-/// Resolve `Expr::Default` in a VALUES row by replacing it with the column's
-/// default expression from the schema.
-fn resolve_defaults_in_row(
-    row: &mut [Box<Expr>],
-    table: &Table,
-    columns: &[ast::Name],
-    resolver: &Resolver,
-) -> Result<()> {
-    let is_strict = table.is_strict();
-    for (i, expr) in row.iter_mut().enumerate() {
-        if !matches!(expr.as_ref(), Expr::Default) {
-            continue;
-        }
-        *expr = match insert_target_column(table, columns, i) {
-            Some(col) => {
-                let mut default = written_default_expr(col, is_strict, resolver);
-                name_objects_of_definition(&mut default, resolver)?;
-                default
-            }
-            None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
-        };
-    }
-    Ok(())
-}
-
-/// Writes the names in `default`, a DEFAULT as written, so that binding it
-/// with the row of the statement does not check USAGE on the namespaces of
-/// the objects it names: a call of an SQL function becomes the body of the
-/// function, and a call of a sequence names it by the name it is stored under
-/// and is marked as the call of a column default, which needs no USAGE.
-/// PostgreSQL keeps the objects that a DEFAULT names, so a statement that
-/// writes the DEFAULT needs no USAGE on their namespaces.
-fn name_objects_of_definition(default: &mut Expr, resolver: &Resolver) -> Result<()> {
-    walk_expr_mut(default, &mut |expr| {
-        if let Some((namespace, sequence)) = sequence_called_by(expr, resolver) {
-            let stored_name = resolver.mangle_name(namespace, &sequence);
-            let text = resolver
-                .schema()
-                .ident_rules()
-                .text_of_names(&[&stored_name]);
-            if let Expr::FunctionCall {
-                args, schema_expr, ..
-            } = expr
-            {
-                args[0] = Box::new(Expr::Literal(ast::Literal::String(format!(
-                    "'{}'",
-                    text.replace('\'', "''")
-                ))));
-                *schema_expr = ast::SchemaExprCall(Some(ast::SchemaExprKind::ColumnDefault));
-            }
-            return Ok(WalkControl::Continue);
-        }
-        let Expr::FunctionCall {
-            name,
-            distinctness,
-            args,
-            order_by,
-            within_group,
-            filter_over,
-            ..
-        } = &*expr
-        else {
-            return Ok(WalkControl::Continue);
-        };
-        let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-        let inlined = resolver.catalog.inline_function_call(
-            name.as_str(),
-            args,
-            clauses,
-            0,
-            WrittenCall::InDefinition,
-        )?;
-        if let Some(inlined) = inlined {
-            *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
-            return Ok(WalkControl::SkipChildren);
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(())
-}
-
 /// The column that the value at `position` of an INSERT row is written to.
-fn insert_target_column<'a>(
+pub(super) fn insert_target_column<'a>(
     table: &'a Table,
     columns: &[ast::Name],
     position: usize,
@@ -2443,20 +2393,6 @@ pub(crate) fn column_default_expr(
         bound_column_default(column, is_strict, resolver)?
             .map_or(Expr::Literal(ast::Literal::Null), Cow::into_owned),
     ))
-}
-
-/// The value that a column takes when a statement writes DEFAULT to it, for a
-/// statement that binds its expressions later: the DEFAULT as written, which
-/// the statement binds as it binds the rest of its row.
-fn written_default_expr(column: &Column, is_strict: bool, resolver: &Resolver) -> Box<Expr> {
-    let default = column.default.as_deref().cloned().or_else(|| {
-        let resolved = resolver
-            .schema()
-            .resolve_type(&column.ty_str, is_strict)
-            .ok()??;
-        resolved.default_expr().cloned()
-    });
-    Box::new(default.unwrap_or(Expr::Literal(ast::Literal::Null)))
 }
 
 /// The bound DEFAULT that a statement stores in `column`: the one of the
@@ -2495,6 +2431,7 @@ fn bind_insert(
     alias: Option<&ast::Name>,
 ) -> Result<BoundInsertResult> {
     let mut values: Vec<Box<Expr>> = vec![];
+    let mut assignments = vec![];
     let mut upsert: Option<Box<Upsert>> = None;
     let mut upsert_actions: Vec<(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)> = Vec::new();
     let mut inserting_multiple_rows = false;
@@ -2512,13 +2449,6 @@ fn bind_insert(
         }
         InsertBody::Select(select, upsert_opt) => {
             if select.body.compounds.is_empty() {
-                // DEFAULT is a value only in a VALUES list that is the source
-                // itself. In a compound SELECT it stays, and binding refuses it.
-                if let OneSelect::Values(values_expr) = &mut select.body.select {
-                    for row in values_expr.iter_mut() {
-                        resolve_defaults_in_row(row, table, columns, resolver)?;
-                    }
-                }
                 match &mut select.body.select {
                     // TODO see how to avoid clone
                     OneSelect::Values(values_expr) if values_expr.len() <= 1 => {
@@ -2536,8 +2466,31 @@ fn bind_insert(
                             // No tables are in scope, so a double-quoted name is a
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
-                            for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                bind_and_rewrite_expr(expr, Some(&mut no_tables), scope, resolver)?;
+                            for (i, expr) in values_expr[0].iter_mut().enumerate() {
+                                if matches!(**expr, Expr::Default) {
+                                    if let Some(typing) = resolver.statement {
+                                        typing.insert_default(i)?;
+                                    }
+                                    if let Some(col) = insert_target_column(table, columns, i) {
+                                        *expr =
+                                            column_default_expr(col, table.is_strict(), resolver)?;
+                                    }
+                                    continue;
+                                }
+                                crate::translate::expr::bind_names_and_subqueries(
+                                    expr,
+                                    Some(&mut no_tables),
+                                    &BindScope {
+                                        insert_value: true,
+                                        ..scope.in_clause(super::plan::SubqueryOrigin::DmlSet)
+                                    },
+                                    resolver,
+                                    program,
+                                    connection,
+                                )?;
+                            }
+                            if let Some(typing) = resolver.statement {
+                                assignments = typing.values_row()?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2572,25 +2525,28 @@ fn bind_insert(
     }
     Ok(BoundInsertResult {
         values,
+        assignments,
         upsert_actions,
         inserting_multiple_rows,
     })
 }
 
-/// Depending on the InsertBody, we begin to initialize the source of the insert values
-/// into registers using the following methods:
-///
-/// Values with a single row, expressions are directly evaluated into registers, so nothing
-/// is emitted here, we simply allocate the cursor ID and store the arity.
-///
-/// Values with multiple rows, we use a coroutine to yield each row into registers directly.
-///
-/// Select, we use a coroutine to yield each row from the SELECT into registers,
-/// materializing into a temporary table if the target table is also read by the SELECT.
-///
-/// For DefaultValues, we allocate the cursor and extend the empty values vector with either the
-/// default expressions registered for the columns, or NULLs, so they can be translated into
-/// registers later.
+#[allow(clippy::large_enum_variant)]
+enum InsertSource {
+    DefaultValues,
+    Values,
+    Select(InsertSelect),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum InsertSelect {
+    Unbound(ast::Select),
+    Bound(Plan),
+}
+
+/// Allocate the target cursor and prepare the input rows. A SELECT or
+/// multi-row VALUES yields rows from a coroutine. When the source reads
+/// the target table, the INSERT first saves its rows in a temporary table.
 #[expect(clippy::too_many_arguments)]
 #[allow(clippy::vec_box)]
 #[turso_macros::trace_stack]
@@ -2601,7 +2557,7 @@ fn init_source_emission<'a>(
     ctx: &mut InsertEmitCtx<'a>,
     resolver: &Resolver,
     values: &mut Vec<Box<Expr>>,
-    body: InsertBody,
+    source: InsertSource,
     columns: &[ast::Name],
     table_references: &TableReferences,
     namespace: NamespaceRef,
@@ -2617,105 +2573,78 @@ fn init_source_emission<'a>(
         connection,
     );
 
-    let (num_values, cursor_id) = match body {
-        InsertBody::Select(select, _) => {
-            // Simple common case of INSERT INTO <table> VALUES (...) without compounds.
-            // Note: values.is_empty() check ensures we use the multi-row path when
-            // single-row VALUES contains subqueries (values extraction was skipped).
-            if !values.is_empty()
-                && select.body.compounds.is_empty()
-                && matches!(&select.body.select, OneSelect::Values(values) if values.len() <= 1)
-            {
-                (
-                    values.len(),
-                    program.alloc_cursor_id_keyed(
-                        CursorKey::table(table_references.joined_tables()[0].internal_id),
-                        CursorType::BTreeTable(ctx.table.clone()),
-                    ),
-                )
-            } else {
-                // Multiple rows - use coroutine for value population
-                let value_columns: Vec<Option<&Column>> =
-                    match ctx.table.is_strict && !program.flags.writes_stored_values() {
-                        true => {
-                            let value_count = match columns.is_empty() {
-                                true => table
-                                    .columns()
-                                    .iter()
-                                    .filter(|c| !c.hidden() && !c.is_generated())
-                                    .count(),
-                                false => columns.len(),
-                            };
-                            (0..value_count)
-                                .map(|position| insert_target_column(table, columns, position))
-                                .collect()
-                        }
-                        false => Vec::new(),
-                    };
-                let (yield_reg, num_result_cols, value_sources) = emit_insert_select_coroutine(
+    let (num_values, cursor_id) = match source {
+        InsertSource::Values => (
+            values.len(),
+            program.alloc_cursor_id_keyed(
+                CursorKey::table(table_references.joined_tables()[0].internal_id),
+                CursorType::BTreeTable(ctx.table.clone()),
+            ),
+        ),
+        InsertSource::Select(select) => {
+            let (yield_reg, num_result_cols, value_sources) = emit_insert_select_coroutine(
+                program,
+                select,
+                ctx.halt_label,
+                resolver,
+                connection,
+                (table, columns),
+                scope,
+            )?;
+            ctx.value_sources = value_sources;
+            let cursor_id = program.alloc_cursor_id_keyed(
+                CursorKey::table(table_references.joined_tables()[0].internal_id),
+                CursorType::BTreeTable(ctx.table.clone()),
+            );
+
+            // From SQLite
+            /* Set useTempTable to TRUE if the result of the SELECT statement
+             ** should be written into a temporary table (template 4).  Set to
+             ** FALSE if each output row of the SELECT can be written directly into
+             ** the destination table (template 3).
+             **
+             ** A temp table must be used if the table being updated is also one
+             ** of the tables being read by the SELECT statement.  Also use a
+             ** temp table in the case of row triggers.
+             */
+            if program.is_table_open(table) || has_insert_triggers {
+                let temp_table = insert_select_temp_table(table, columns, num_result_cols)?;
+                ctx.temp_table_ctx = Some(emit_insert_select_into_temp_table(
                     program,
-                    select,
-                    ctx.halt_label,
-                    resolver,
-                    connection,
-                    &value_columns,
-                    scope,
-                )?;
-                ctx.value_sources = value_sources;
-                let cursor_id = program.alloc_cursor_id_keyed(
-                    CursorKey::table(table_references.joined_tables()[0].internal_id),
-                    CursorType::BTreeTable(ctx.table.clone()),
-                );
+                    temp_table,
+                    yield_reg,
+                    num_result_cols,
+                ));
 
-                // From SQLite
-                /* Set useTempTable to TRUE if the result of the SELECT statement
-                 ** should be written into a temporary table (template 4).  Set to
-                 ** FALSE if each output row of the SELECT can be written directly into
-                 ** the destination table (template 3).
-                 **
-                 ** A temp table must be used if the table being updated is also one
-                 ** of the tables being read by the SELECT statement.  Also use a
-                 ** temp table in the case of row triggers.
-                 */
-                if program.is_table_open(table) || has_insert_triggers {
-                    let temp_table = insert_select_temp_table(table, columns, num_result_cols)?;
-                    ctx.temp_table_ctx = Some(emit_insert_select_into_temp_table(
-                        program,
-                        temp_table,
-                        yield_reg,
-                        num_result_cols,
-                    ));
+                program.emit_insn(Insn::OpenWrite {
+                    cursor_id,
+                    root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
+                    db: ctx.namespace.database_id,
+                });
+            } else {
+                program.emit_insn(Insn::OpenWrite {
+                    cursor_id,
+                    root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
+                    db: ctx.namespace.database_id,
+                });
 
-                    program.emit_insn(Insn::OpenWrite {
-                        cursor_id,
-                        root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
-                        db: ctx.namespace.database_id,
-                    });
-                } else {
-                    program.emit_insn(Insn::OpenWrite {
-                        cursor_id,
-                        root_page: RegisterOrLiteral::Literal(ctx.table.root_page),
-                        db: ctx.namespace.database_id,
-                    });
+                program.preassign_label_to_next_insn(ctx.loop_labels.loop_start);
 
-                    program.preassign_label_to_next_insn(ctx.loop_labels.loop_start);
-
-                    // on EOF, jump to select_exhausted to check FK constraints
-                    let select_exhausted = program.allocate_label();
-                    ctx.loop_labels.select_exhausted = Some(select_exhausted);
-                    program.emit_insn(Insn::Yield {
-                        yield_reg,
-                        end_offset: select_exhausted,
-                        subtype_clear_start_reg: 0,
-                        subtype_clear_count: 0,
-                    });
-                }
-
-                ctx.yield_reg_opt = Some(yield_reg);
-                (num_result_cols, cursor_id)
+                // on EOF, jump to select_exhausted to check FK constraints
+                let select_exhausted = program.allocate_label();
+                ctx.loop_labels.select_exhausted = Some(select_exhausted);
+                program.emit_insn(Insn::Yield {
+                    yield_reg,
+                    end_offset: select_exhausted,
+                    subtype_clear_start_reg: 0,
+                    subtype_clear_count: 0,
+                });
             }
+
+            ctx.yield_reg_opt = Some(yield_reg);
+            (num_result_cols, cursor_id)
         }
-        InsertBody::DefaultValues => {
+        InsertSource::DefaultValues => {
             let storable_columns: Vec<_> = table
                 .columns()
                 .iter()
@@ -2739,7 +2668,7 @@ fn init_source_emission<'a>(
     ctx.cursor_id = cursor_id;
     // Only the conversion of the values of a STRICT table reads their sources
     // (see `insert_value_sources`).
-    if ctx.yield_reg_opt.is_none() && ctx.table.is_strict {
+    if ctx.yield_reg_opt.is_none() && ctx.table.is_strict && ctx.value_sources.is_empty() {
         let env = crate::translate::expr::expr_type::TypeEnv::new(None, resolver);
         ctx.value_sources = values
             .iter()
@@ -3872,11 +3801,11 @@ fn translate_virtual_table_insert(
         };
         let (yield_reg, num_values, _) = emit_insert_select_coroutine(
             program,
-            select,
+            InsertSelect::Unbound(select),
             halt_label,
             resolver,
             connection,
-            &[],
+            (&table, &columns),
             scope,
         )?;
         // As in SQLite, the rows are copied into a temporary table first when
@@ -4060,7 +3989,7 @@ fn plan_insert_returning(
     table: &Table,
     table_name: &str,
     namespace: NamespaceRef,
-    returning: &mut [ResultColumn],
+    returning: &mut Vec<ResultColumn>,
     scope: &BindScope,
     connection: &Arc<Connection>,
 ) -> Result<(
@@ -4107,7 +4036,7 @@ pub(crate) fn plan_returning(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
-    returning: &mut [ResultColumn],
+    returning: &mut Vec<ResultColumn>,
     scope: &BindScope,
 ) -> Result<(Vec<ResultSetColumn>, Vec<NonFromClauseSubquery>)> {
     // Plan subqueries in RETURNING expressions before processing
@@ -4166,18 +4095,42 @@ pub(crate) fn emit_insert_returning_row(
     )
 }
 
+fn bind_insert_select(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    select: ast::Select,
+    scope: &BindScope,
+    destination: QueryDestination,
+    connection: &Arc<Connection>,
+) -> Result<Plan> {
+    bind_select_plan_from_arms(
+        select.body.select,
+        select.body.compounds,
+        select.with,
+        select.order_by,
+        select.limit,
+        resolver,
+        program,
+        &[],
+        scope,
+        destination,
+        connection,
+        SelectSource::Insert,
+    )
+}
+
 /// Emits a coroutine that yields the rows of the SELECT, or of the multi-row
-/// VALUES, that an INSERT reads. `value_columns` has the column that each
-/// value of a row is written to. `scope` is the scope of the INSERT, which has
+/// VALUES, that an INSERT reads. `target` identifies the columns that receive
+/// each row. `scope` is the scope of the INSERT, which has
 /// its CTEs. Returns the coroutine's yield register, the number of columns in
 /// each row, and the source type of each value of a row.
 fn emit_insert_select_coroutine(
     program: &mut ProgramBuilder,
-    select: ast::Select,
+    select: InsertSelect,
     halt_label: BranchOffset,
     resolver: &Resolver,
     connection: &Arc<Connection>,
-    value_columns: &[Option<&Column>],
+    target: (&Table, &[ast::Name]),
     scope: &BindScope,
 ) -> Result<(usize, usize, Vec<crate::dialect::CastSource>)> {
     let yield_reg = program.alloc_register();
@@ -4195,15 +4148,23 @@ fn emit_insert_select_coroutine(
         coroutine_implementation_start: halt_label,
     };
     let (num_result_cols, value_sources) = program.nested(|program| {
-        translate_insert_source_select(
-            select,
-            resolver,
-            program,
-            query_destination,
-            connection,
-            value_columns,
-            scope,
-        )
+        let plan = match select {
+            InsertSelect::Unbound(select) => bind_insert_select(
+                program,
+                resolver,
+                select,
+                scope,
+                query_destination,
+                connection,
+            )?,
+            InsertSelect::Bound(mut plan) => {
+                *plan
+                    .select_query_destination_mut()
+                    .expect("INSERT source is a query") = query_destination;
+                plan
+            }
+        };
+        emit_bound_select(plan, resolver, program, connection, Some(target))
     })?;
 
     program.emit_insn(Insn::EndCoroutine { yield_reg });

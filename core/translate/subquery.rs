@@ -749,6 +749,7 @@ fn cast_in_subquery_operands(
         if let Some(type_name) = lhs_cast {
             let value = std::mem::replace(lhs, ast::Expr::Literal(ast::Literal::Null));
             *lhs = ast::Expr::Cast {
+                binding: None,
                 expr: Box::new(value),
                 type_name: Some(type_name),
             };
@@ -840,39 +841,41 @@ pub fn plan_bound_update_subqueries<'e>(
     update_column_used_masks(table_references, non_from_clause_subqueries)
 }
 
-/// Binds the names and the subqueries of the rows of a VALUES clause. The
-/// subqueries go to `bound`, and are planned with the query.
+/// Each row of VALUES has the scope of a SELECT list. Bind all rows
+/// before selecting a common type for each column.
 #[allow(clippy::vec_box)]
-pub fn bind_subqueries_from_values(
+pub(crate) fn bind_subqueries_from_values(
     program: &mut ProgramBuilder,
-    bound: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     values: &mut [Vec<Box<ast::Expr>>],
+    is_insert_source: bool,
     scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let query = QueryBindContext::default();
-    // Like SQLite, a row of VALUES is bound as the result columns of a
-    // SELECT. VALUES computes no aggregate of its own, so only an aggregate
-    // of an enclosing query can be in it.
-    let scope = BindScope {
-        clause: SubqueryOrigin::SelectList,
-        query: Some(&query),
-        allows_aggregates: true,
-        ..*scope
-    };
-    for expr in values.iter_mut().flatten() {
-        bind_names_and_subqueries(
-            expr,
-            Some(table_references),
-            &scope,
-            resolver,
-            program,
-            connection,
-        )?;
+    for row in values {
+        for (i, expr) in row.iter_mut().enumerate() {
+            // Only a VALUES list directly supplying an INSERT allows DEFAULT.
+            // Use the bound value when converting the row to the target columns.
+            if is_insert_source && matches!(**expr, ast::Expr::Default) {
+                if let Some(typing) = resolver.statement {
+                    typing.insert_default(i)?;
+                }
+                continue;
+            }
+            bind_names_and_subqueries(
+                expr,
+                Some(table_references),
+                scope,
+                resolver,
+                program,
+                connection,
+            )?;
+        }
+        if let Some(typing) = resolver.statement {
+            typing.values_row()?;
+        }
     }
-    bound.extend(query.subqueries.into_inner());
     Ok(())
 }
 
@@ -884,11 +887,21 @@ pub fn plan_subqueries_from_returning(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
-    returning: &mut [ast::ResultColumn],
+    returning: &mut Vec<ast::ResultColumn>,
     scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
+    if resolver.statement.is_some() {
+        // Bind all targets in output order so a star in the middle of the
+        // list occupies the same slots in the signature and the result.
+        *returning = super::expand::expand_result_columns(
+            std::mem::take(returning),
+            table_references,
+            resolver,
+            connection,
+        )?;
+    }
     // SQLite resolves the names of the list first, then expands it
     // (trigger.c, sqlite3ExpandReturning). The expansion refuses TABLE.*,
     // and its message replaces the message of a name error, as each

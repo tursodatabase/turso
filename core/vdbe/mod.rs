@@ -2505,6 +2505,7 @@ pub struct PreparedProgram {
     /// `Vdbe.bIsReader`.
     pub reads_database_file: bool,
     pub result_columns: Vec<ResultSetColumn>,
+    pub statement_types: crate::dialect::StatementTypes,
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
     pub result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     pub table_references: TableReferences,

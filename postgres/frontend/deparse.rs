@@ -303,6 +303,7 @@ pub(crate) fn relations_referenced(conn: &Connection, expr: &ast::Expr) -> Vec<i
 fn regclass_argument(conn: &Connection, arg: &ast::Expr) -> Option<i64> {
     let name = match arg {
         ast::Expr::Cast {
+            binding: _,
             expr,
             type_name: Some(type_name),
         } if reg_kind(&type_name.name) == Some(RegKind::Class) => expr.as_ref(),
@@ -355,6 +356,7 @@ pub(crate) fn name_reg_constants(conn: &Connection, expr: &ast::Expr) -> ast::Ex
     let mut expr = expr.clone();
     walk_expr_mut(&mut expr, &mut |expr| {
         if let ast::Expr::Cast {
+            binding: _,
             expr: operand,
             type_name: Some(type_name),
         } = expr
@@ -389,6 +391,7 @@ impl Printer<'_> {
             ast::Expr::Id(name) | ast::Expr::Qualified(_, name) => self.column(name),
             ast::Expr::Literal(literal) => literal_text(literal),
             ast::Expr::Cast {
+                binding: _,
                 expr,
                 type_name: Some(type_name),
             } if reg_kind(&type_name.name).is_some() => match expr.as_ref() {
@@ -403,6 +406,7 @@ impl Printer<'_> {
                 _ => None,
             },
             ast::Expr::Cast {
+                binding: _,
                 expr,
                 type_name: Some(type_name),
             } if type_name.name.eq_ignore_ascii_case("numeric") => match expr.as_ref() {
@@ -416,6 +420,7 @@ impl Printer<'_> {
                 _ => None,
             },
             ast::Expr::Cast {
+                binding: _,
                 expr,
                 type_name: Some(type_name),
             } if type_name.name.eq_ignore_ascii_case("boolean") => match expr.as_ref() {

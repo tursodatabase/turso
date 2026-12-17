@@ -800,7 +800,7 @@ impl WriteSql for Stmt {
                 }
                 s.text(domain_name)?;
                 s.keyword("AS")?;
-                s.text(base_type)?;
+                base_type.write_sql(s, context)?;
                 if let Some(ref def) = default {
                     s.keyword("DEFAULT")?;
                     def.write_sql(s, context)?;
@@ -1048,7 +1048,9 @@ impl WriteSql for Expr {
                 }
                 s.keyword("END")
             }
-            Self::Cast { expr, type_name } => {
+            Self::Cast {
+                expr, type_name, ..
+            } => {
                 s.keyword("CAST")?;
                 s.punct("(")?;
                 expr.write_sql(s, context)?;
@@ -1201,6 +1203,7 @@ impl WriteSql for Expr {
                 }
                 Ok(())
             }
+            Self::Resolved { expr, .. } => expr.write_sql(s, context),
             Self::Literal(lit) | Self::TypedConst { value: lit, .. } => lit.write_sql(s, context),
             // Written with the function id, since that is all the engine knows.
             // Not valid SQL.
@@ -1245,6 +1248,10 @@ impl WriteSql for Expr {
                 s.punct("(")?;
                 query.write_sql(s, context)?;
                 s.punct(")")
+            }
+            Self::Unary(op @ UnaryOperator::TruthTest { .. }, sub_expr) => {
+                sub_expr.write_sql(s, context)?;
+                op.write_sql(s, context)
             }
             Self::Unary(op, sub_expr) => {
                 op.write_sql(s, context)?;
@@ -1347,6 +1354,17 @@ impl_display_for_write_sql!(UnaryOperator);
 impl WriteSql for UnaryOperator {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, _: &C) -> fmt::Result {
         match self {
+            Self::TruthTest { value, negated } => {
+                s.keyword("IS")?;
+                if *negated {
+                    s.keyword("NOT")?;
+                }
+                s.keyword(match value {
+                    Some(true) => "TRUE",
+                    Some(false) => "FALSE",
+                    None => "UNKNOWN",
+                })
+            }
             Self::BitwiseNot => s.punct("~"),
             Self::Negative => s.punct("-"),
             Self::Not => s.keyword("NOT"),
@@ -1528,6 +1546,13 @@ impl WriteSql for As {
                 name.write_sql(s, context)
             }
             Self::Elided(ref name) => name.write_sql(s, context),
+            Self::TableColumns { name, columns } => {
+                s.keyword("AS")?;
+                name.write_sql(s, context)?;
+                s.punct("(")?;
+                comma(columns, s, context)?;
+                s.punct(")")
+            }
             Self::ImplicitColumnName(_) | Self::ReplacedColumnName(_) => Ok(()),
         }
     }

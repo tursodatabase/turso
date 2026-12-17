@@ -517,6 +517,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::IsNull(_)
         | Expr::Like { .. }
         | Expr::Literal(_)
+        | Expr::Resolved { .. }
         | Expr::TypedConst { .. }
         | Expr::MergedColumn(_)
         | Expr::Name(_)

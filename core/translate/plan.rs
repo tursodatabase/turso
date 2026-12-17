@@ -127,6 +127,8 @@ pub(super) fn compound_column_affinity(
 
 #[derive(Debug, Clone)]
 pub struct ResultSetColumn {
+    /// The result of analysis before the planner rewrites the expression.
+    pub(crate) dialect_type: Option<ast::DialectType>,
     /// `a + 1` in `SELECT a + 1 FROM t`
     pub expr: ast::Expr,
     /// `col` in `SELECT a AS col FROM t`
@@ -1304,6 +1306,7 @@ impl SelectPlan {
         let cast = |expr: &mut Expr| {
             let value = std::mem::replace(expr, Expr::Literal(ast::Literal::Null));
             *expr = Expr::Cast {
+                binding: None,
                 expr: Box::new(value),
                 type_name: Some(type_name.clone()),
             };
@@ -1324,25 +1327,6 @@ impl SelectPlan {
             .is_empty()
             .then(|| &self.result_columns[column].expr);
         values.chain(result_column)
-    }
-
-    /// Replaces the expressions that [Self::column_exprs] gives for `column`
-    /// with `exprs`, which has one expression for each of them, in order.
-    pub(crate) fn set_column_exprs(&mut self, column: usize, exprs: Vec<ast::Expr>) {
-        if self.values.is_empty() {
-            let [expr] = <[ast::Expr; 1]>::try_from(exprs)
-                .unwrap_or_else(|_| panic!("a result column has one expression"));
-            self.result_columns[column].expr = expr;
-            return;
-        }
-        assert_eq!(
-            exprs.len(),
-            self.values.len(),
-            "one expression for each row"
-        );
-        for (row, expr) in self.values.iter_mut().zip(exprs) {
-            *row[column] = expr;
-        }
     }
 
     pub fn joined_tables(&self) -> &[JoinedTable] {
@@ -1472,6 +1456,7 @@ pub struct DeletePlan {
 #[derive(Debug, Clone)]
 pub struct UpdateSetClause {
     pub column_index: usize,
+    pub assignment: Option<ast::CastBinding>,
     /// Names the SET list used for this column, as written. UPDATE OF triggers
     /// match against these, so `SET rowid` and `SET id` differ even when `id` is
     /// the INTEGER PRIMARY KEY.
@@ -1486,6 +1471,7 @@ impl UpdateSetClause {
         Self {
             column_index,
             column_names: vec![column_name],
+            assignment: None,
             expr,
         }
     }
@@ -1708,7 +1694,7 @@ pub fn resolve_unqualified_column(
     tables: &[JoinedTable],
     column_name: &str,
 ) -> Result<Option<ResolvedColumn>> {
-    resolve_unqualified_column_except(tables, column_name, &[])
+    resolve_unqualified_column_except(tables, column_name, &[], false)
 }
 
 /// Like [resolve_unqualified_column], but the tables in `excluded` have no columns.
@@ -1716,6 +1702,7 @@ pub fn resolve_unqualified_column_except(
     tables: &[JoinedTable],
     column_name: &str,
     excluded: &[TableInternalId],
+    merge_types: bool,
 ) -> Result<Option<ResolvedColumn>> {
     let lookup = |table: &JoinedTable, include_rowid_names: bool| {
         if excluded.contains(&table.internal_id) {
@@ -1736,6 +1723,7 @@ pub fn resolve_unqualified_column_except(
         rules_of_tables(tables),
         tables,
         column_name,
+        merge_types,
         |table| table.join_info.as_ref(),
         |table| lookup(table, !has_declared_column),
     );
@@ -1794,6 +1782,7 @@ pub fn unqualified_column_sources<'a, S>(
     rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
     column_name: &str,
+    merge_types: bool,
     join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
     lookup: impl Fn(&'a S) -> ColumnLookup,
 ) -> UnqualifiedColumnSources {
@@ -1804,7 +1793,10 @@ pub fn unqualified_column_sources<'a, S>(
         let using_join_type = join_info(source)
             .filter(|join_info| join_info.merges_column(rules, column_name))
             .map(|join_info| join_info.join_type);
-        if already_found && matches!(using_join_type, Some(JoinType::Inner | JoinType::LeftOuter)) {
+        if !merge_types
+            && already_found
+            && matches!(using_join_type, Some(JoinType::Inner | JoinType::LeftOuter))
+        {
             continue;
         }
         let column_index = match lookup(source) {
@@ -1824,6 +1816,7 @@ pub fn unqualified_column_sources<'a, S>(
         match using_join_type {
             // A repeated name is valid only when this source merged it with USING.
             None => ambiguous = true,
+            Some(_) if merge_types => found.push((source_index, column_index)),
             Some(JoinType::RightOuter) => {
                 found.clear();
                 ambiguous = false;
@@ -3478,7 +3471,11 @@ pub(super) fn query_output_columns(
         // compound itself removes duplicates with the collation of
         // `compound_column_collation`, which looks at every SELECT.
         let result_type = query_column_type(plan, column_index, resolver);
-        let text_collation = expr_text_collation(result_expr, &context, context.catalog())?;
+        let text_collation = Some(expr_text_collation(
+            result_expr,
+            &context,
+            context.catalog(),
+        )?);
         let dimensions = result_type.array_dimensions();
         if dimensions > ast::MAX_ARRAY_DIMENSIONS {
             crate::bail_parse_error!(
@@ -3488,7 +3485,7 @@ pub(super) fn query_output_columns(
             );
         }
         column.set_array_dimensions(dimensions);
-        column.set_collation(Some(text_collation));
+        column.set_collation(text_collation);
         column.set_type_ordering(type_ordering(&result_type, resolver.schema()));
         column_types.try_push(result_type)?;
     }
@@ -4197,6 +4194,13 @@ pub(crate) fn query_dialect_column_types(
     plan: &Plan,
     resolver: &Resolver,
 ) -> Result<alloc::Vec<Option<ast::DialectType>>> {
+    let columns = naming_select(plan).0;
+    if columns.iter().all(|col| col.dialect_type.is_some()) {
+        return Ok(columns
+            .iter()
+            .map(|col| col.dialect_type)
+            .try_collect::<alloc::Vec<_>>()?);
+    }
     let arms: Vec<&SelectPlan> = match plan {
         Plan::Select(select) => vec![select],
         Plan::CompoundSelect {

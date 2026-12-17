@@ -80,7 +80,7 @@ impl Dialect for SqliteDialect {
         _scope: &turso_core::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<turso_core::dialect::OperandType>>,
+        _selected: Option<ast::FunctionId>,
     ) -> turso_core::Result<turso_core::SqlFunctionLookup> {
         // SQLite has no functions that users define in SQL.
         Ok(turso_core::SqlFunctionLookup::None)
@@ -110,6 +110,14 @@ impl Dialect for SqliteDialect {
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
         self.parse_internal(sql)
+    }
+
+    fn parse_for_prepare(
+        &self,
+        conn: &std::sync::Arc<turso_core::Connection>,
+        sql: &str,
+    ) -> Result<(Option<ast::Cmd>, usize)> {
+        conn.dialect().parse(sql)
     }
 
     fn parse_internal(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -220,7 +228,15 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn merged_columns_first(&self) -> bool {
+        false
+    }
+
     fn unknown_qualifier_is_missing_table(&self) -> bool {
+        false
+    }
+
+    fn returning_sees_from(&self) -> bool {
         false
     }
 
@@ -384,8 +400,19 @@ impl Dialect for SqliteDialect {
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: ResultAliases::AnyName,
-            enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
+            enclosing_queries: !matches!(
+                clause,
+                ClauseKind::GroupBy | ClauseKind::OrderBy | ClauseKind::LimitOffset
+            ),
         }
+    }
+
+    fn bind_offset_first(&self) -> bool {
+        false
+    }
+
+    fn bind_update_where_first(&self) -> bool {
+        false
     }
 
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
@@ -444,20 +471,12 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
 
     fn generates_integer_primary_keys(&self) -> bool {
         true
-    }
-
-    fn ctas_declares_registered_types(&self) -> bool {
-        false
     }
 
     fn write_array_blob_element(&self, out: &mut String, blob: &[u8]) {
@@ -539,7 +558,46 @@ impl Dialect for SqliteDialect {
 }
 /// SQLite types expressions during code generation, with no dialect types.
 impl DialectTyping for SqliteDialect {
+    fn begin_statement(
+        &self,
+        _connection: &std::sync::Arc<turso_core::Connection>,
+        _statement: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<Option<Box<dyn turso_core::dialect::StatementTyping>>> {
+        Ok(None)
+    }
+
     fn type_expr(&self, _expr: &mut ast::Expr, _context: &dyn ast::TypingContext) -> Result<()> {
+        Ok(())
+    }
+
+    fn bind_index_expression(
+        &self,
+        _expr: &mut turso_core::ast::Expr,
+        _table: &turso_core::schema::Table,
+        _predicate: bool,
+        _schema: &turso_core::schema::Schema,
+        _syms: &turso_core::SymbolTable,
+    ) -> turso_core::Result<Option<turso_core::ast::DialectType>> {
+        Ok(None)
+    }
+
+    fn check_constraint(
+        &self,
+        _connection: &std::sync::Arc<turso_core::Connection>,
+        _expr: &turso_core::ast::Expr,
+        _table: &turso_core::schema::Table,
+    ) -> turso_core::Result<()> {
+        Ok(())
+    }
+
+    fn bind_column_default(
+        &self,
+        _expr: &mut turso_core::ast::Expr,
+        _column: &turso_core::schema::Column,
+        _connection: Option<&std::sync::Arc<turso_core::Connection>>,
+        _schema: &turso_core::schema::Schema,
+        _syms: &turso_core::SymbolTable,
+    ) -> turso_core::Result<()> {
         Ok(())
     }
 
@@ -548,16 +606,28 @@ impl DialectTyping for SqliteDialect {
     }
 
     // SQLite has no dialect types, so the engine's rules type every part.
-    fn untyped(&self, _part: turso_core::dialect::Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, _name: &str) -> Option<ast::DialectType> {
+    fn declared_type(
+        &self,
+        _column: &turso_core::schema::Column,
+        _schema: &turso_core::schema::Schema,
+    ) -> Option<ast::DialectType> {
         None
     }
 
-    fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
-        unreachable!("SqliteDialect assigns no dialect types")
+    fn cast_target(
+        &self,
+        _ty: turso_core::ast::DialectType,
+        _schema: &turso_core::schema::Schema,
+    ) -> Result<(turso_core::schema::ResolvedType, turso_core::ast::Type)> {
+        unreachable!("this dialect never binds a cast target")
+    }
+
+    fn cast_source(
+        &self,
+        _ty: turso_core::ast::DialectType,
+        _schema: &turso_core::schema::Schema,
+    ) -> turso_core::dialect::CastSource {
+        turso_core::dialect::CastSource::Unnamed
     }
 
     fn coerce(
@@ -567,7 +637,7 @@ impl DialectTyping for SqliteDialect {
         _to: ast::DialectType,
         _context: turso_core::dialect::CastContext,
         _engine: &dyn ast::TypingContext,
-    ) -> Option<ast::Expr> {
+    ) -> turso_core::Result<Option<ast::Expr>> {
         unreachable!("SqliteDialect assigns no dialect types")
     }
 }
@@ -600,16 +670,6 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_default(
-        &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-        _cast_target: &TypeRef,
-    ) -> Result<()> {
         Ok(())
     }
 

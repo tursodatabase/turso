@@ -347,6 +347,9 @@ impl SimValue {
 
     pub fn unary_exec(&self, operator: ast::UnaryOperator) -> SimValue {
         let new_value = match operator {
+            ast::UnaryOperator::TruthTest { .. } => {
+                unreachable!("the SQLite generator does not emit truth tests")
+            }
             ast::UnaryOperator::BitwiseNot => self.0.exec_bit_not(),
             ast::UnaryOperator::Negative => {
                 SimValue(types::Value::from_i64(0))

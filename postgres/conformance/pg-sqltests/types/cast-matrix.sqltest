@@ -1227,11 +1227,16 @@ expect {
     1
 }
 
+@compat-gap "type:regproc"
 test cast-text-literal-to-regproc {
     SELECT '5'::regproc;
 }
 expect {
     5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type regproc are not supported
 }
 
 # A type keeps its identity on the way to a cast, whatever name it is written
@@ -1359,14 +1364,11 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "cast:int4 -> point"
 test cast-int4-to-point {
     SELECT 5::point;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A value written to a column, between each pair of the types of pg_cast.
 

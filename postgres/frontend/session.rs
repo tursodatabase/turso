@@ -5,7 +5,7 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
-use crate::catalog::{self, PostgresDialect, TypingMode, BUILTIN_SCHEMA_NAMES};
+use crate::catalog::{self, ExecutionMode, PostgresDialect, BUILTIN_SCHEMA_NAMES};
 use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
@@ -98,23 +98,22 @@ pub fn open_database(
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
 ) -> crate::Result<(Arc<dyn turso_core::IO>, Arc<turso_core::Database>)> {
-    open_database_with_typing(path, vfs, flags, opts, TypingMode::default())
+    open_database_with_execution_mode(path, vfs, flags, opts, ExecutionMode::default())
 }
 
-/// Like [open_database], where `typing` says what statements do with the
-/// parts that the PostgreSQL typer can't type.
-pub fn open_database_with_typing(
+/// Like [open_database], with control over how typed operations run.
+pub fn open_database_with_execution_mode(
     path: &str,
     vfs: Option<&str>,
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
-    typing: TypingMode,
+    execution: ExecutionMode,
 ) -> crate::Result<(Arc<dyn turso_core::IO>, Arc<turso_core::Database>)> {
     let io = match vfs {
         Some(vfs) => turso_core::Database::io_for_vfs(vfs)?,
         None => turso_core::Database::io_for_path(path)?,
     };
-    let db = open_with_typing(io.clone(), path, flags, opts, typing)?;
+    let db = open_with_execution_mode(io.clone(), path, flags, opts, execution)?;
     Ok((io, db))
 }
 
@@ -126,15 +125,15 @@ pub fn open_database_with_io(
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
 ) -> crate::Result<Arc<turso_core::Database>> {
-    open_with_typing(io, path, flags, opts, TypingMode::default())
+    open_with_execution_mode(io, path, flags, opts, ExecutionMode::default())
 }
 
-fn open_with_typing(
+fn open_with_execution_mode(
     io: Arc<dyn turso_core::IO>,
     path: &str,
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
-    typing: TypingMode,
+    execution: ExecutionMode,
 ) -> crate::Result<Arc<turso_core::Database>> {
     let is_empty =
         turso_core::is_memory_like(path) || io.open_file(path, flags, true)?.size()? == 0;
@@ -143,10 +142,11 @@ fn open_with_typing(
     }
     let file = io.open_file(path, flags, true)?;
     let db_file = Arc::new(turso_core::storage::database::DatabaseFile::new(file));
-    let options = turso_core::OpenOptions::new(Arc::new(PostgresDialect::with_typing(typing)))
-        .storage(db_file)
-        .flags(flags)
-        .db_opts(opts.with_mvcc(true));
+    let options =
+        turso_core::OpenOptions::new(Arc::new(PostgresDialect::with_execution_mode(execution)))
+            .storage(db_file)
+            .flags(flags)
+            .db_opts(opts.with_mvcc(true));
     let mut state = crate::OpenDatabaseState::default();
     loop {
         match crate::open_database_async(
@@ -236,7 +236,16 @@ impl PgConnection {
     }
 
     pub fn prepare(&self, sql: impl AsRef<str>) -> crate::Result<crate::Statement> {
-        prepare_statement(&self.inner, sql.as_ref()).map_err(Into::into)
+        self.prepare_with_types(sql, &[])
+    }
+
+    /// Prepare with the parameter OIDs supplied by the client. Zero requests inference.
+    pub fn prepare_with_types(
+        &self,
+        sql: impl AsRef<str>,
+        parameters: &[u32],
+    ) -> crate::Result<crate::Statement> {
+        prepare_statement(&self.inner, sql.as_ref(), parameters).map_err(Into::into)
     }
 
     pub fn prepare_copy_to_stdout(
@@ -334,7 +343,7 @@ impl Iterator for PgQueryRunner<'_> {
 
         let sql = &self.stmts[self.index];
         self.index += 1;
-        let res = prepare_statement(self.conn, sql)
+        let res = prepare_statement(self.conn, sql, &[])
             .map(Some)
             .map_err(Into::into);
         Some(res)
@@ -407,7 +416,11 @@ fn is_nested_begin_error(e: &crate::Error) -> bool {
     matches!(e.core_error(), LimboError::TransactionAlreadyActive)
 }
 
-fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crate::Statement> {
+fn prepare_statement(
+    pg_conn: &Arc<PgConnectionInner>,
+    sql: &str,
+    parameters: &[u32],
+) -> Result<crate::Statement> {
     let sql = sql.trim();
     if sql.is_empty() {
         return Err(LimboError::InvalidArgument(
@@ -415,7 +428,10 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
         ));
     }
     let was_aborted = pg_conn.tx.is_aborted();
-    let result = prepare_statement_inner(pg_conn, sql);
+    let result = prepare_statement_inner(pg_conn, sql, parameters).and_then(|mut stmt| {
+        stmt.complete_types(parameters)?;
+        Ok(stmt)
+    });
     // In PostgreSQL any error inside a transaction block aborts the block,
     // including errors raised before execution: syntax errors, unknown
     // objects, unsupported statements. A snapshot-taking statement that
@@ -437,14 +453,25 @@ fn prepare_statement(pg_conn: &Arc<PgConnectionInner>, sql: &str) -> Result<crat
 fn prepare_statement_inner(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &str,
+    parameters: &[u32],
 ) -> Result<crate::Statement> {
+    if !parameters.is_empty() {
+        let schema = pg_conn.conn.current_schema();
+        for &oid in parameters {
+            if oid != 0 && crate::catalog::type_properties(&schema, i64::from(oid)).is_none() {
+                return Err(crate::error::not_supported(format!("parameter type {oid}")));
+            }
+        }
+    }
     let TranslatedStatement {
+        query,
+        types,
         translated,
         sql,
         result_kind,
         marks_query_start,
         enum_labels,
-    } = match translate_statement(pg_conn, sql)? {
+    } = match translate_statement(pg_conn, sql, parameters)? {
         Translation::Prepared(stmt) => return Ok(*stmt),
         Translation::Translated(translated) => *translated,
     };
@@ -456,9 +483,12 @@ fn prepare_statement_inner(
     if translated.prereqs.is_empty() && translated.postreqs.is_empty() {
         let labels_checked_first = enum_labels.is_err()
             && creates_type_with_free_name(&pg_conn.conn, translated.cmd.stmt());
-        let prepared = pg_conn
-            .conn
-            .prepare_translated_cmd(translated.cmd, &sql)
+        let prepared =
+            if !query && matches!(translated.cmd, ast::Cmd::Stmt(ast::Stmt::Select(_))) {
+                pg_conn.conn.prepare_generated_cmd(translated.cmd, &sql)
+            } else {
+                pg_conn.conn.prepare_translated_cmd(translated.cmd, &sql)
+            }
             .map_err(schema_error);
         let stmt = match (labels_checked_first, enum_labels) {
             (true, Err(labels_error)) => {
@@ -471,6 +501,7 @@ fn prepare_statement_inner(
             }
         };
         return Ok(crate::Statement::new(stmt)
+            .with_types(types)
             .with_result_kind(result_kind)
             .with_tx_tracking(conn, tx, role)
             .with_query_start_marking(marks_query_start)
@@ -506,6 +537,7 @@ fn prepare_statement_inner(
             },
         ),
     )
+    .with_types(types)
     .with_result_kind(result_kind)
     .with_tx_tracking(conn, tx, role)
     .with_query_start_marking(marks_query_start)
@@ -522,6 +554,8 @@ enum Translation<'a> {
 
 /// A PostgreSQL statement translated to the statements that run it.
 struct TranslatedStatement<'a> {
+    query: bool,
+    types: turso_core::dialect::StatementTypes,
     translated: TranslateResult,
     /// The SQL text of the statement, rewritten when the frontend named
     /// what the statement creates.
@@ -542,6 +576,7 @@ struct TranslatedStatement<'a> {
 fn translate_statement<'a>(
     pg_conn: &Arc<PgConnectionInner>,
     sql: &'a str,
+    parameters: &[u32],
 ) -> Result<Translation<'a>> {
     reject_sqlite_catalog_access(sql)?;
 
@@ -670,6 +705,7 @@ fn translate_statement<'a>(
             ));
         }
     }
+    let mut types = turso_core::dialect::StatementTypes::default();
     let conn_for_names = Arc::clone(&pg_conn.conn);
     let conn_for_functions = Arc::clone(&pg_conn.conn);
     let conn_for_types = Arc::clone(&pg_conn.conn);
@@ -718,8 +754,9 @@ fn translate_statement<'a>(
                 })
         })
         .with_repeated_unique_column_check();
+    let translator = translator.with_parameter_types(parameters.to_vec());
     let translated = translator
-        .translate_with_prereqs(&parse_result)
+        .prepare_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
     sql_functions::check_catalog_qualified_calls(
         &pg_conn.conn,
@@ -763,7 +800,18 @@ fn translate_statement<'a>(
         }
         _ => {}
     }
+    if matches!(translated.cmd, ast::Cmd::ExplainQueryPlan { .. }) {
+        // EXPLAIN returns the plan columns from core, independent of the query targets.
+        types.results = [23, 23, 23, 25]
+            .map(|oid| ast::DialectType {
+                id: ast::TypeId(oid),
+                modifier: ast::TypeMod::NONE,
+            })
+            .to_vec();
+    }
     Ok(Translation::Translated(Box::new(TranslatedStatement {
+        query: turso_pg_parser::is_query(&parse_result),
+        types,
         translated,
         sql,
         result_kind,
@@ -832,7 +880,11 @@ fn execute_prepared(
     let tag = CommandTag::of(
         &turso_pg_parser::parse(&prepared.query).map_err(crate::error::sql_parse_error)?,
     );
-    let mut stmt = prepare_statement_inner(pg_conn, &prepared.query)?;
+    let mut stmt = prepare_statement_inner(
+        pg_conn,
+        &prepared.query,
+        &vec![26; prepared.parameter_count],
+    )?;
     for (i, value) in values.into_iter().enumerate() {
         let index = stmt
             .parameter_index(&format!("${}", i + 1))
@@ -863,7 +915,7 @@ fn check_function_modifiers(
 /// PREPARE runs, as in PostgreSQL. A write in a read-only transaction fails
 /// when EXECUTE runs it.
 fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Result<()> {
-    match prepare_statement_inner(pg_conn, &stmt.query) {
+    match prepare_statement_inner(pg_conn, &stmt.query, &vec![26; stmt.parameter_count]) {
         Ok(_) | Err(LimboError::ReadOnly) => Ok(()),
         Err(error) => Err(error),
     }
@@ -1758,7 +1810,7 @@ impl CommandSequence {
                 crate::Statement::new(conn.prepare_ast_stmt(stmt.clone()).map_err(schema_error)?)
             }
             DeferredCommand::Postgres(_) => {
-                prepare_statement_inner(pg_conn, sql)?.without_tx_tracking()
+                prepare_statement_inner(pg_conn, sql, &[])?.without_tx_tracking()
             }
             DeferredCommand::Sqlite(_) => crate::Statement::new(conn.prepare_sqlite(sql)?),
             DeferredCommand::Engine(_) => {
@@ -2500,7 +2552,7 @@ fn try_prepare_special(
         FrontendStmt::Set(set_stmt) => crate::Statement::new(handle_pg_set(pg_conn, &set_stmt)?),
         FrontendStmt::SetTransaction => prepare_set_transaction(pg_conn, parse_result)?,
         FrontendStmt::Show(show_stmt) => {
-            crate::Statement::new(handle_pg_show(pg_conn, &show_stmt)?)
+            crate::Statement::new(handle_pg_show(pg_conn, &show_stmt)?).with_text_results()
         }
         FrontendStmt::CopyTo(copy) => {
             result_kind = StatementResultKind::CopyOut;
@@ -2794,7 +2846,7 @@ pub(crate) fn undefined_schema(schema: &str) -> LimboError {
 }
 
 fn noop_statement(conn: &Arc<Connection>) -> Result<Statement> {
-    conn.prepare("SELECT 0 WHERE 0")
+    conn.prepare_sqlite("SELECT 0 WHERE 0")
 }
 
 fn handle_pg_set(pg_conn: &Arc<PgConnectionInner>, set_stmt: &PgSetStmt) -> Result<Statement> {
@@ -4018,6 +4070,28 @@ mod tests {
         .unwrap();
         drop(io);
         super::PgConnection::connect(&db).unwrap()
+    }
+
+    #[test]
+    fn a_row_description_needs_an_oid_for_every_column() {
+        let conn = test_connection();
+        // Prepare the storage query alone to simulate losing the binding.
+        for results in [
+            vec![],
+            vec![turso_core::ast::DialectType {
+                id: turso_core::ast::TypeId(0),
+                modifier: turso_core::ast::TypeMod::NONE,
+            }],
+        ] {
+            let mut stmt = crate::Statement::new(conn.inner().prepare_sqlite("SELECT 1").unwrap())
+                .with_types(turso_core::dialect::StatementTypes {
+                    results,
+                    parameters: vec![],
+                })
+                .with_result_kind(crate::StatementResultKind::Rows);
+            let err = stmt.complete_types(&[]).expect_err("missing result OID");
+            assert_eq!(crate::error::sqlstate(&err), "0A000");
+        }
     }
 
     #[test]

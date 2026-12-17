@@ -1944,6 +1944,7 @@ fn action_child_key(column: &ForeignKeyColumn, child_col: &str) -> Expr {
         ForeignKeyComparison::CastChild { to } => Expr::Cast {
             expr: Box::new(child_key),
             type_name: Some(cast_type(to)),
+            binding: None,
         },
         ForeignKeyComparison::StoredValues | ForeignKeyComparison::Converted(_) => child_key,
     }
@@ -2709,6 +2710,7 @@ fn emit_child_value_cast(
             custom_type,
         }),
         type_name: Some(cast_type(to)),
+        binding: None,
     };
     translate_expr(program, None, &cast, dest, resolver)?;
     Ok(())

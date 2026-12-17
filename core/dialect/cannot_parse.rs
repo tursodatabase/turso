@@ -69,7 +69,7 @@ impl Dialect for DialectThatCannotParse {
         _scope: &crate::dialect::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-        _argument_types: Option<&dyn Fn() -> Vec<crate::dialect::OperandType>>,
+        _selected: Option<ast::FunctionId>,
     ) -> crate::Result<crate::dialect::SqlFunctionLookup> {
         Ok(crate::dialect::SqlFunctionLookup::None)
     }
@@ -96,6 +96,14 @@ impl Dialect for DialectThatCannotParse {
 
     fn parse(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
         self.parse_internal(sql)
+    }
+
+    fn parse_for_prepare(
+        &self,
+        conn: &std::sync::Arc<crate::Connection>,
+        sql: &str,
+    ) -> Result<(Option<ast::Cmd>, usize)> {
+        conn.dialect().parse(sql)
     }
 
     fn parse_internal(&self, sql: &str) -> Result<(Option<ast::Cmd>, usize)> {
@@ -204,7 +212,15 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn merged_columns_first(&self) -> bool {
+        false
+    }
+
     fn unknown_qualifier_is_missing_table(&self) -> bool {
+        false
+    }
+
+    fn returning_sees_from(&self) -> bool {
         false
     }
 
@@ -368,8 +384,19 @@ impl Dialect for DialectThatCannotParse {
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: ResultAliases::AnyName,
-            enclosing_queries: !matches!(clause, ClauseKind::GroupBy | ClauseKind::OrderBy),
+            enclosing_queries: !matches!(
+                clause,
+                ClauseKind::GroupBy | ClauseKind::OrderBy | ClauseKind::LimitOffset
+            ),
         }
+    }
+
+    fn bind_offset_first(&self) -> bool {
+        false
+    }
+
+    fn bind_update_where_first(&self) -> bool {
+        false
     }
 
     fn cte_body_sees_queries_around_its_use(&self) -> bool {
@@ -428,20 +455,12 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
 
     fn generates_integer_primary_keys(&self) -> bool {
         true
-    }
-
-    fn ctas_declares_registered_types(&self) -> bool {
-        false
     }
 
     fn write_array_blob_element(&self, out: &mut String, blob: &[u8]) {
@@ -524,6 +543,14 @@ impl Dialect for DialectThatCannotParse {
 
 /// This dialect parses no statement, so it types no expression.
 impl DialectTyping for DialectThatCannotParse {
+    fn begin_statement(
+        &self,
+        _connection: &std::sync::Arc<crate::Connection>,
+        _statement: &crate::ast::Stmt,
+    ) -> crate::Result<Option<Box<dyn crate::dialect::StatementTyping>>> {
+        Ok(None)
+    }
+
     fn type_expr(
         &self,
         _expr: &mut crate::ast::Expr,
@@ -532,20 +559,63 @@ impl DialectTyping for DialectThatCannotParse {
         Ok(())
     }
 
+    fn bind_index_expression(
+        &self,
+        _expr: &mut crate::ast::Expr,
+        _table: &crate::schema::Table,
+        _predicate: bool,
+        _schema: &crate::schema::Schema,
+        _syms: &crate::SymbolTable,
+    ) -> crate::Result<Option<crate::ast::DialectType>> {
+        Ok(None)
+    }
+
+    fn check_constraint(
+        &self,
+        _connection: &std::sync::Arc<crate::Connection>,
+        _expr: &crate::ast::Expr,
+        _table: &crate::schema::Table,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+
+    fn bind_column_default(
+        &self,
+        _expr: &mut crate::ast::Expr,
+        _column: &crate::schema::Column,
+        _connection: Option<&std::sync::Arc<crate::Connection>>,
+        _schema: &crate::schema::Schema,
+        _syms: &crate::SymbolTable,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
+
     fn function(&self, _function: crate::ast::FunctionId) -> crate::dialect::FunctionInfo {
         unreachable!("DialectThatCannotParse writes no typed calls")
     }
 
-    fn untyped(&self, _part: crate::dialect::Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
+    fn declared_type(
+        &self,
+        _column: &crate::schema::Column,
+        _schema: &crate::schema::Schema,
+    ) -> Option<crate::ast::DialectType> {
         None
     }
 
-    fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
-        unreachable!("DialectThatCannotParse assigns no dialect types")
+    fn cast_target(
+        &self,
+        _ty: crate::ast::DialectType,
+        _schema: &crate::schema::Schema,
+    ) -> Result<(crate::schema::ResolvedType, crate::ast::Type)> {
+        unreachable!("this dialect never binds a cast target")
+    }
+
+    fn cast_source(
+        &self,
+        _ty: crate::ast::DialectType,
+        _schema: &crate::schema::Schema,
+    ) -> crate::dialect::CastSource {
+        crate::dialect::CastSource::Unnamed
     }
 
     fn coerce(
@@ -555,7 +625,7 @@ impl DialectTyping for DialectThatCannotParse {
         _to: crate::ast::DialectType,
         _context: crate::dialect::CastContext,
         _engine: &dyn crate::ast::TypingContext,
-    ) -> Option<crate::ast::Expr> {
+    ) -> Result<Option<crate::ast::Expr>> {
         unreachable!("DialectThatCannotParse assigns no dialect types")
     }
 }
@@ -590,16 +660,6 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_default(
-        &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-        _cast_target: &TypeRef,
-    ) -> Result<()> {
         Ok(())
     }
 

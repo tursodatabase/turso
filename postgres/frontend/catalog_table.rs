@@ -60,7 +60,7 @@ use turso_pg_catalog::{
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::casts::CastType;
-use crate::catalog::{PostgresDialect, TypingMode};
+use crate::catalog::PostgresDialect;
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
@@ -193,7 +193,7 @@ impl Catalog {
     fn of<C: CatalogTable>() -> Self {
         // The dialect reads the SQL as it reads the SQL of the stored
         // table when it loads the schema of a database.
-        let table = catalog_dialect()
+        let table = PostgresDialect::default()
             .parse_table_sql(C::CREATE_SQL, 0)
             .unwrap_or_else(|error| {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
@@ -205,7 +205,11 @@ impl Catalog {
             "{} has a type for each column",
             C::NAME
         );
-        let readers = table.columns().iter().map(BuiltinReader::of).collect();
+        let readers = table
+            .columns()
+            .iter()
+            .map(|column| BuiltinReader::of(i64::from(C::OID), column))
+            .collect();
         let key = C::ROWS.key_columns();
         assert!(
             (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
@@ -487,12 +491,15 @@ enum BuiltinReader {
 }
 
 impl BuiltinReader {
-    fn of(column: &Column) -> Self {
+    fn of(relation: i64, column: &Column) -> Self {
         if column.is_array() {
-            let element = crate::catalog::pg_type_oid(&column.ty_str)
-                .and_then(crate::catalog::pg_type_name)
+            // The overlay stores oid[] as int4[]. Only the catalog
+            // tells us which input function reads an element.
+            let element = crate::catalog::catalog_attribute(relation, &column.name)
+                .and_then(|attr| turso_pg_catalog::PgType::by_oid(attr.atttypid))
+                .and_then(|array| crate::catalog::pg_type_name(i64::from(array.typelem)))
                 .and_then(CastType::from_name)
-                .unwrap_or_else(|| panic!("no cast gives an array of {}", column.ty_str));
+                .unwrap_or_else(|| panic!("missing array type for {relation}.{}", column.name));
             return Self::Array(element);
         }
         match crate::pg_type::input_of_type_that_stores_no_text(&column.ty_str) {
@@ -531,15 +538,13 @@ impl BuiltinReader {
 /// not always the type of the column in PostgreSQL: an `oid` is an `int4`.
 /// Once each column has its type, the generator writes PostgreSQL syntax.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
-    match parse_statement(catalog_dialect().get_internal_dialect().as_ref(), sql) {
+    match parse_statement(
+        PostgresDialect::default().get_internal_dialect().as_ref(),
+        sql,
+    ) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
         other => panic!("the generated statement {sql:?} does not parse: {other:?}"),
     }
-}
-
-/// The dialect that reads the SQL of a catalog.
-fn catalog_dialect() -> PostgresDialect {
-    PostgresDialect::with_typing(TypingMode::default())
 }
 
 /// `sql`, a `CREATE INDEX` statement that the generator writes for the

@@ -27,6 +27,48 @@ fn constraint_violation(error: &Error) -> &ErrorReport {
 }
 
 #[test]
+fn reject_colliding_type_oids_before_writing_the_catalog() {
+    let (_io, conn) = pg_connection();
+    // In public, aaaa and akms both get OID 53704 and array OID 63704.
+    let mut prepared = conn.prepare("CREATE DOMAIN akms AS int").unwrap();
+    conn.execute("CREATE TYPE aaaa AS ENUM ('ok')").unwrap();
+    assert_eq!(prepared.run_collect_rows().unwrap_err().sqlstate, "0A000");
+    conn.execute("CREATE TABLE t (a aaaa, b aaaa[])").unwrap();
+    for sql in ["CREATE DOMAIN akms AS int", "CREATE TYPE akms AS ENUM ()"] {
+        let error = exec_err(&conn, sql);
+        assert_eq!(error.sqlstate, "0A000", "{sql}");
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("Try creating the enum or domain with a different name.")
+        );
+    }
+    conn.execute("ALTER TYPE aaaa ADD VALUE 'new'").unwrap();
+    conn.execute("INSERT INTO t VALUES ('new', '{ok}')")
+        .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT count(*) FROM t WHERE a = 'new' AND b[1] = 'ok'")
+        .unwrap();
+    assert_eq!(stmt.run_collect_rows().unwrap()[0][0].as_int(), Some(1));
+    drop(stmt);
+
+    conn.execute("DROP TABLE t").unwrap();
+    conn.execute("DROP TYPE aaaa").unwrap();
+    conn.execute("CREATE DOMAIN akms AS int").unwrap();
+    for sql in [
+        "CREATE DOMAIN aaaa AS text",
+        "CREATE TYPE aaaa AS ENUM ('bad')",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "0A000", "{sql}");
+    }
+    let mut stmt = conn
+        .prepare("SELECT typname FROM pg_type WHERE oid = 53704")
+        .unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_string(), "akms");
+}
+
+#[test]
 fn embedded_execute_formats_postgres_errors() {
     let (_io, conn) = pg_connection();
     conn.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
@@ -289,7 +331,7 @@ fn errors_report_postgres_sqlstates() {
         ("SELECT nonexistent_fn_xyz()", "42883"),
         ("CREATE TABLE t_present (id INT)", "42P07"),
         ("SELECT abs(-9223372036854775808)", "22003"),
-        ("SELECT zeroblob(1000000001)", "22001"),
+        ("SELECT zeroblob(1000000001)", "42883"),
         ("SELECT nextval('s_exhaust')", "2200H"),
     ] {
         let e = exec_err(&conn, sql);

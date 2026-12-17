@@ -26,7 +26,7 @@ test boolean-true-raw-value-inside-json-build-object {
 expect {
     t|{"v" : true}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-02: smallint 12: raw value, inside json_build_object
@@ -39,7 +39,7 @@ test smallint-12-raw-value-inside-json-build-object {
 expect {
     12|{"v" : 12}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-03: integer 123: raw value, inside json_build_object
@@ -52,7 +52,7 @@ test integer-123-raw-value-inside-json-build-object {
 expect {
     123|{"v" : 123}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-04: bigint 9007199254740993: raw value, inside json_build_object
@@ -65,7 +65,7 @@ test bigint-9007199254740993-raw-and-in-json-build-object {
 expect {
     9007199254740993|{"v" : 9007199254740993}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-05: numeric(10,2) 1.005: raw value, inside json_build_object
@@ -78,7 +78,7 @@ test numeric-10-2-1-005-raw-and-in-json-build-object {
 expect {
     1.01|{"v" : 1.01}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-06: numeric 1.50: raw value, inside json_build_object
@@ -91,7 +91,7 @@ test numeric-1-50-raw-value-inside-json-build-object {
 expect {
     1.50|{"v" : 1.50}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-07: numeric 123456789012345678901234567890.123: raw value, inside json_build_object
@@ -104,7 +104,7 @@ test numeric-with-30-integer-digits-raw-and-in-json-build-object {
 expect {
     123456789012345678901234567890.123|{"v" : 123456789012345678901234567890.123}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-08: real 1.1: raw value, inside json_build_object
@@ -117,7 +117,7 @@ test real-1-1-raw-value-inside-json-build-object {
 expect {
     1.1|{"v" : 1.1}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-09: double precision 0.1: raw value, inside json_build_object
@@ -130,7 +130,7 @@ test double-precision-0-1-raw-and-in-json-build-object {
 expect {
     0.1|{"v" : 0.1}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-10: text 'héllo "q"': raw value, inside json_build_object
@@ -143,7 +143,7 @@ test text-h-llo-q-raw-value-inside-json-build-object {
 expect {
     héllo "q"|{"v" : "héllo \"q\""}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-11: uuid 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11': raw value, inside json_build_object
@@ -156,7 +156,7 @@ test upper-case-uuid-raw-and-in-json-build-object {
 expect {
     a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|{"v" : "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-12: date '2026-10-08': raw value, inside json_build_object
@@ -169,9 +169,9 @@ test date-raw-and-in-json-build-object {
 expect {
     2026-10-08|{"v" : "2026-10-08"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {
-    no such function: json_build_object
+    the selected overload of json_build_object\(\) is not supported
 }
 
 # C-13: time '12:34:56.789': raw value, inside json_build_object
@@ -184,7 +184,7 @@ test time-with-milliseconds-raw-and-in-json-build-object {
 expect {
     12:34:56.789|{"v" : "12:34:56.789"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-14: timetz '12:34:56+02': raw value, inside json_build_object
@@ -210,7 +210,7 @@ test timestamp-with-t-separator-raw-and-in-json-build-object {
 expect {
     2026-10-08 12:00:00.5|{"v" : "2026-10-08T12:00:00.5"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-16: timestamptz '2026-10-08 14:00:00+02': raw value, inside json_build_object
@@ -223,7 +223,7 @@ test timestamptz-with-offset-raw-and-in-json-build-object {
 expect {
     2026-10-08 12:00:00+00|{"v" : "2026-10-08T12:00:00+00:00"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-17: timestamptz '2026-10-08T12:00:00.123456Z': raw value, inside json_build_object
@@ -236,7 +236,7 @@ test timestamptz-with-z-and-microseconds-raw-and-in-json-build-object {
 expect {
     2026-10-08 12:00:00.123456+00|{"v" : "2026-10-08T12:00:00.123456+00:00"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-18: interval '1 day 2 hours': raw value, inside json_build_object
@@ -249,7 +249,7 @@ test interval-raw-and-in-json-build-object {
 expect {
     1 day 02:00:00|{"v" : "1 day 02:00:00"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-19: interval '90 minutes': raw value, inside json_build_object
@@ -262,7 +262,7 @@ test interval-90-minutes-raw-value-inside-json-build {
 expect {
     01:30:00|{"v" : "01:30:00"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-20: json '{"b": 2,  "a":1}': raw value, inside json_build_object
@@ -275,7 +275,7 @@ test json-b-2-a-1-raw-value-inside-json-build-object {
 expect {
     {"b": 2,  "a":1}|{"v" : {"b": 2,  "a":1}}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-21: jsonb '{"b": 2,  "a":1, "c": {"z": 1.50}}': raw value, inside json_build_object
@@ -288,7 +288,7 @@ test jsonb-object-raw-and-in-json-build-object {
 expect {
     {"a": 1, "b": 2, "c": {"z": 1.50}}|{"v" : {"a": 1, "b": 2, "c": {"z": 1.50}}}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-22: bytea '\xdeadbeef': raw value, inside json_build_object
@@ -301,7 +301,7 @@ test bytea-raw-and-in-json-build-object {
 expect {
     \\xdeadbeef|{"v" : "\\\\xdeadbeef"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-23: text[] '{a,"b c",NULL}': raw value, inside json_build_object
@@ -314,7 +314,7 @@ test text-array-with-null-raw-and-in-json-build-object {
 expect {
     {a,"b c",NULL}|{"v" : ["a","b c",null]}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-24: int[] '{1,2,3}': raw value, inside json_build_object
@@ -327,7 +327,7 @@ test int-1-2-3-raw-value-inside-json-build-object {
 expect {
     {1,2,3}|{"v" : [1,2,3]}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-25: jsonb[] ARRAY['{"a":1}'::jsonb]: raw value, inside json_build_object
@@ -340,7 +340,7 @@ test jsonb-array-column-raw-and-in-json-build-object {
 expect {
     {"{\"a\": 1}"}|{"v" : [{"a": 1}]}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-26: mood 'happy': raw value, inside json_build_object
@@ -354,7 +354,7 @@ test mood-happy-raw-value-inside-json-build-object {
 expect {
     happy|{"v" : "happy"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-27: posint 5: raw value, inside json_build_object
@@ -368,7 +368,7 @@ test posint-5-raw-value-inside-json-build-object {
 expect {
     5|{"v" : 5}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-28: varchar(5) 'ab': raw value, inside json_build_object
@@ -381,7 +381,7 @@ test varchar-5-ab-raw-value-inside-json-build-object {
 expect {
     ab|{"v" : "ab"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-29: char(3) 'ab': raw value, inside json_build_object
@@ -394,7 +394,7 @@ test char-3-ab-raw-value-inside-json-build-object {
 expect {
     ab |{"v" : "ab "}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-30: real 'NaN': raw value, inside json_build_object
@@ -407,7 +407,7 @@ test real-nan-raw-value-inside-json-build-object {
 expect {
     NaN|{"v" : "NaN"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-31: numeric 'NaN': raw value, inside json_build_object
@@ -420,7 +420,7 @@ test numeric-nan-raw-value-inside-json-build-object {
 expect {
     NaN|{"v" : "NaN"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-32: double precision 'Infinity': raw value, inside json_build_object
@@ -433,7 +433,7 @@ test double-precision-infinity-raw-value-inside-json {
 expect {
     Infinity|{"v" : "Infinity"}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-40: json_agg of mixed-type row
@@ -445,7 +445,7 @@ test json-agg-of-mixed-type-row {
 expect {
     [{"b" : true, "n" : 1.50, "ts" : "2026-10-08T12:00:00+00:00", "j" : {"x": 1}, "jb" : {"y": 2}, "u" : "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}]
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-41: text[] inside json object
@@ -457,7 +457,7 @@ test text-inside-json-object {
 expect {
     {"arr" : ["a"]}
 }
-@sqlstate 42883
+@sqlstate 0A000
 expect @tursopg error {}
 
 # C-42: ::text cast of each type
@@ -471,15 +471,12 @@ expect {
 
 # C-43: result column type of bool comparison via pg_typeof
 @setup t_b_n_ts_j_jb_arr_u_with_rows
-@compat-gap "function:pg_typeof"
 test result-column-types-via-pg-typeof {
     SELECT pg_typeof(b), pg_typeof(n), pg_typeof(ts), pg_typeof(jb), pg_typeof(arr) FROM t;
 }
 expect {
     boolean|numeric|timestamp with time zone|jsonb|text[]
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # C-45: text[] output of an element with a newline
 test text-output-of-an-element-with-a-newline {
@@ -501,10 +498,7 @@ test json-object-two-arguments-of-timestamptz {
 @sqlstate 42883
 expect error {}
 
-# json_group_array is a SQLite aggregate. PostgreSQL has no such function and
-# errors. tursopg runs SQLite's aggregate and writes the timestamptz as the
-# number it is stored as.
-@compat-gap "function:json_group_array"
+# PostgreSQL has no json_group_array aggregate.
 test json-group-array-of-timestamptz {
     CREATE TABLE t (ts timestamptz);
     INSERT INTO t VALUES ('2026-10-08 12:00:00.123456+00');
@@ -512,12 +506,8 @@ test json-group-array-of-timestamptz {
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    [844776000123456]
-}
 
 # json_object(keys text[], values text[]) is PostgreSQL's json_object.
-# tursopg runs SQLite's json_object, which refuses an array as a key.
 @compat-gap "function:json_object"
 test json-object-of-key-and-value-arrays {
     SELECT json_object(ARRAY['ts'], ARRAY['2026-10-08 12:00:00+00']);
@@ -525,5 +515,5 @@ test json-object-of-key-and-value-arrays {
 expect {
     {"ts" : "2026-10-08 12:00:00+00"}
 }
-@sqlstate 42000
+@sqlstate 0A000
 expect @tursopg error {}

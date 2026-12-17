@@ -1,421 +1,583 @@
-use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
+//! PostgreSQL 18.6 parse analysis. See licenses/postgres-license.md.
+//! The input tree contains no execution state. Only the parameter types
+//! are shared between a query and its subqueries.
+use crate::{
+    catalog::{Column, Relation},
+    resolve::{self, catalog::*, ResolveError},
+    Catalog, Coercion, Error, Unsupported,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    sync::Arc,
+};
+use turso_ast::{self as ast, DialectType, Expr, Literal, TypeId, TypeMod, TypingContext};
+use turso_ast::{CallSyntax as Syntax, Quantifier};
 
-use crate::catalog::Catalog;
-use crate::resolve::{self, ArgType, Resolution, ResolveError};
+mod calls;
+mod convert;
+mod expressions;
+mod query;
+pub use query::{Arm, Place};
 
-/// Why the typer didn't type an expression: it lacks a PostgreSQL rule. It
-/// never means PostgreSQL rejects the expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Unsupported {
-    /// A node kind the typer has no rule for: the name of the kind of
-    /// expression, operator or constant.
-    Node(&'static str),
-    /// A column the engine has no type for.
-    ColumnType,
-    /// A type name with no pg_type row, or with a modifier or array dimensions.
-    TypeName,
-    /// No operator `name` matches the operand types `left` and `right` (pg_type
-    /// oids) exactly. PostgreSQL then picks among candidates
-    /// (oper_select_candidate); the typer doesn't yet.
-    NoExactOperator {
-        name: &'static str,
-        left: Option<u32>,
-        right: u32,
-    },
-    /// A cast pg_cast doesn't list, or whose function takes more than one
-    /// argument.
-    Cast,
-    /// The engine can't run the function PostgreSQL picked.
-    NotImplemented,
-    /// A call of a function. The typer checks that a row of pg_proc takes the
-    /// arguments, and the engine runs the call by its name.
-    Call,
+type Result<T> = std::result::Result<T, Error>;
+
+/// The input function for an unknown constant, supplied by the session or
+/// by the reference database when analyzing a catalog snapshot.
+pub trait LiteralReader {
+    fn read_literal(&self, oid: i64, text: &str) -> std::result::Result<(), ResolveError>;
 }
 
-/// Why the typer gave no type to an expression.
+impl<F> LiteralReader for F
+where
+    F: Fn(i64, &str) -> std::result::Result<(), ResolveError>,
+{
+    fn read_literal(&self, oid: i64, text: &str) -> std::result::Result<(), ResolveError> {
+        self(oid, text)
+    }
+}
+
+/// Inputs to parse analysis in addition to the catalog. Declared parameters
+/// occupy the first slots. PREPARE can infer further slots.
+#[derive(Default, Clone, Copy)]
+pub struct Inputs<'a> {
+    pub relations: &'a [Relation],
+    pub parameters: &'a [u32],
+    /// Read an unknown string once coercion has selected its base type.
+    /// A catalog without input functions can still resolve the expression.
+    pub read_literal: Option<&'a dyn LiteralReader>,
+    pub bound: Option<&'a dyn TypingContext>,
+}
+
+impl Inputs<'_> {
+    pub fn parameter_types(&self) -> RefCell<BTreeMap<u32, u32>> {
+        RefCell::new(
+            self.parameters
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| (i as u32 + 1, if t == 0 { UNKNOWNOID as u32 } else { t }))
+                .collect(),
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct Analysis {
+    pub query: TypedQuery,
+    pub parameters: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TypedQuery {
+    pub targets: Vec<TypedExpr>,
+    pub names: Vec<String>,
+    /// Expressions in FROM, predicates, sort keys, assignments and limits.
+    pub clauses: Vec<TypedExpr>,
+    pub group_keys: Vec<TypedExpr>,
+    /// Field descriptors of anonymous record outputs, by target index.
+    pub record_fields: BTreeMap<usize, Vec<Column>>,
+    // HAVING, ORDER BY and window keys must pass the grouping checks.
+    grouped_from: usize,
+    shape: Box<QueryShape>,
+    source_ids: Vec<usize>,
+    // Relations whose primary key appears in every grouping set.
+    grouped_relations: Vec<usize>,
+}
+
+/// Parts of a query that are not in the list of typed children.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryShape {
+    sources: Vec<(String, String)>,
+    joins: Vec<ast::JoinOperator>,
+    distinct: bool,
+    distinct_on: usize,
+    grouped: bool,
+    having: bool,
+    order: Vec<(ast::SortOrder, ast::NullsOrder)>,
+}
+
+/// Aggregate ordering refers to an argument or an extra sort expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AggregateSortKey {
+    pub child: usize,
+    pub direction: ast::SortOrder,
+    pub nulls: ast::NullsOrder,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    /// The typer lacks a PostgreSQL rule.
-    Unsupported(Unsupported),
-    /// PostgreSQL raises this error while it analyzes the expression.
-    Rejected(ResolveError),
+pub enum Kind {
+    Constant(Literal),
+    Parameter(u32),
+    Column {
+        depth: usize,
+        relation: usize,
+        column: usize,
+    },
+    BoundColumn(ast::TableInternalId, usize),
+    Function {
+        oid: u32,
+        variadic: usize,
+        direct: usize,
+        aggregate: bool,
+        distinct: bool,
+        order: Box<[AggregateSortKey]>,
+        /// Query levels up to the owner of a non-window aggregate.
+        aggregate_level: usize,
+        /// WindowFunc.winref identifies the definition before its keys are typed.
+        window: Option<usize>,
+        set: bool,
+    },
+    Operator {
+        quantifier: Option<Quantifier>,
+        oid: u32,
+        function: u32,
+    },
+    Coerce(resolve::ArgCoercion),
+    Collate,
+    Row,
+    Field(usize),
+    QueryOutput(usize),
+    CaseTest,
+    BooleanTest {
+        value: Option<bool>,
+        negated: bool,
+    },
+    Array,
+    Subscript,
+    Subquery {
+        shape: Box<QueryShape>,
+        columns: Vec<String>,
+        sources: Vec<usize>,
+    },
+    Construct(&'static str),
 }
 
-impl From<Unsupported> for Error {
-    fn from(unsupported: Unsupported) -> Self {
-        Error::Unsupported(unsupported)
+/// A clause and an expression that refers to it share the same node.
+/// A conversion at one use must leave the other uses intact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedExpr(Arc<Node>);
+
+impl std::ops::Deref for TypedExpr {
+    type Target = Node;
+
+    fn deref(&self) -> &Node {
+        &self.0
     }
 }
 
-/// Types the bound expression `expr` by the PostgreSQL 18 rules (transformExpr
-/// in parse_expr.c). Returns the typed expression and its type. Constants
-/// become TypedConst; operators and casts become TypedCall of the function
-/// PostgreSQL runs. If any node is unsupported, so is the whole expression.
-/// An expression that PostgreSQL rejects gives [Error::Rejected].
-pub fn type_expr(
-    expr: &ast::Expr,
-    catalog: &dyn Catalog,
-    context: &dyn TypingContext,
-) -> Result<(ast::Expr, DialectType), Error> {
-    let typer = Typer { catalog, context };
-    typer.typed(expr)
-}
-
-/// The contexts in which PostgreSQL converts a value to another type
-/// (CoercionContext in primnodes.h).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Coercion {
-    /// Without a written cast, as an operand or a column of a UNION.
-    Implicit,
-    /// To the type of the column that the value is stored in.
-    Assignment,
-    /// A written CAST.
-    Explicit,
-}
-
-/// The common type of inputs of types `inputs`, as PostgreSQL chooses it for a
-/// column of a UNION or a VALUES list (select_common_type in
-/// parse_coerce.c). None when PostgreSQL finds none; it then raises an error,
-/// which the typer leaves to the engine's rules.
-// FIXME(pg-catalog): an input of type unknown, a domain and a polymorphic
-// type are not handled. The typer gives no such types.
-pub fn common_type(inputs: &[DialectType], catalog: &dyn Catalog) -> Option<DialectType> {
-    let (first, rest) = inputs.split_first()?;
-    if rest.iter().all(|ty| ty == first) {
-        return Some(*first);
+impl std::ops::DerefMut for TypedExpr {
+    fn deref_mut(&mut self) -> &mut Node {
+        Arc::make_mut(&mut self.0)
     }
-    let mut common = first.id;
-    let (mut category, mut preferred) = catalog.type_category(common.0)?;
-    for ty in rest {
-        if ty.id == common {
-            continue;
+}
+
+/// A typed node. The first children of a call are the converted arguments.
+/// Aggregate keys and filters follow those arguments. Window definitions
+/// are expressions in the enclosing query's clauses.
+#[derive(Clone, Debug, Eq)]
+pub struct Node {
+    pub kind: Kind,
+    pub ty: DialectType,
+    pub collation: u32,
+    pub input_collation: u32,
+    pub children: Vec<TypedExpr>,
+    pub argument_types: Vec<u32>,
+    explicit: bool,
+    collation_conflict: bool,
+    // assign_query_collations reports conflicting explicit collations after
+    // the enclosing query has resolved its operators and functions.
+    invalid_collation: bool,
+    arity: usize,
+}
+impl TypedExpr {
+    fn attach(&self, expr: &mut Expr) {
+        if let Expr::Resolved { ty, .. } = expr {
+            // Target-list conversion of an unknown literal.
+            *ty = self.ty;
+        } else {
+            *expr = Expr::Resolved {
+                expr: Box::new(std::mem::take(expr)),
+                ty: self.ty,
+            };
         }
-        let (next_category, next_preferred) = catalog.type_category(ty.id.0)?;
-        if next_category != category {
-            return None;
+    }
+}
+
+impl Analysis {
+    pub fn validate(&self, c: &dyn Catalog) -> std::result::Result<(), String> {
+        if self.query.names.len() != self.query.targets.len() {
+            return Err("missing result column".into());
         }
-        if !preferred
-            && can_coerce_implicitly(common, ty.id, catalog)
-            && !can_coerce_implicitly(ty.id, common, catalog)
+        if self
+            .parameters
+            .iter()
+            .any(|&oid| i64::from(oid) == UNKNOWNOID || c.pg_type(i64::from(oid)).is_none())
         {
-            common = ty.id;
-            category = next_category;
-            preferred = next_preferred;
+            return Err("unresolved parameter type".into());
         }
+        for e in self
+            .query
+            .targets
+            .iter()
+            .chain(&self.query.clauses)
+            .chain(&self.query.group_keys)
+        {
+            e.validate(c, &self.parameters)?
+        }
+        Ok(())
     }
-    // Inputs of different types give no type modifier (select_common_typmod).
-    Some(type_of_oid(common.0))
 }
-
-struct Typer<'a> {
-    catalog: &'a dyn Catalog,
-    context: &'a dyn TypingContext,
-}
-
-impl Typer<'_> {
-    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Error> {
-        match expr {
-            // A node that the typer wrote keeps its type.
-            ast::Expr::TypedConst { ty, .. } => Ok((expr.clone(), *ty)),
-            ast::Expr::TypedCall { result, .. } => Ok((expr.clone(), type_of_oid(result.0))),
-            ast::Expr::Literal(ast::Literal::Numeric(text)) => {
-                let ty = self.builtin(integer_constant_type(text)?)?;
-                let value = ast::Literal::Numeric(text.clone());
-                Ok((ast::Expr::TypedConst { value, ty }, ty))
-            }
-            ast::Expr::Column { table, column, .. } => {
-                let ty = self
-                    .context
-                    .column_type(*table, *column)
-                    .ok_or(Unsupported::ColumnType)?;
-                Ok((expr.clone(), ty))
-            }
-            // PostgreSQL has no node for parentheses.
-            ast::Expr::Parenthesized(items) if items.len() == 1 => self.typed(&items[0]),
-            ast::Expr::Binary(left, op, right) => {
-                let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
-                let left = self.typed(left)?;
-                let right = self.typed(right)?;
-                self.operator(name, Some(left), right)
-            }
-            ast::Expr::Unary(op, operand) => {
-                let name = prefix_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
-                let operand = self.typed(operand)?;
-                self.operator(name, None, operand)
-            }
-            ast::Expr::Cast {
-                expr: operand,
-                type_name: Some(type_name),
-            } => {
-                let target = self.named_type(type_name)?;
-                let operand = self.typed(operand)?;
-                self.cast(operand, target)
-            }
-            // An aggregate or a window call has its own rules: the engine runs it.
-            ast::Expr::FunctionCall {
-                name,
-                distinctness: None,
-                args,
-                order_by,
-                within_group,
-                filter_over,
-                ..
-            } if order_by.is_empty()
-                && within_group.is_empty()
-                && filter_over.filter_clause.is_none()
-                && filter_over.over_clause.is_none() =>
-            {
-                self.function_call(name.as_str(), args)?;
-                Err(Unsupported::Call.into())
-            }
-            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
-            _ => Err(Unsupported::Node(expr.into()).into()),
+impl TypedExpr {
+    fn validate(&self, c: &dyn Catalog, parameters: &[u32]) -> std::result::Result<(), String> {
+        if c.pg_type(self.oid()).is_none()
+            || self.arity != self.children.len()
+            || self.argument_types.len() > self.arity
+        {
+            return Err(format!("incomplete {:?} node", self.kind));
         }
-    }
-
-    /// The operator `name` whose operand types match exactly (binary_oper_exact
-    /// and left_oper in parse_oper.c), as a call of its function (make_op).
-    fn operator(
-        &self,
-        name: &'static str,
-        left: Option<(ast::Expr, DialectType)>,
-        right: (ast::Expr, DialectType),
-    ) -> Result<(ast::Expr, DialectType), Error> {
-        let left_type = left.as_ref().map(|(_, ty)| ty.id.0);
-        let row = self.catalog.operator(name, left_type, right.1.id.0).ok_or(
-            Unsupported::NoExactOperator {
-                name,
-                left: left_type,
-                right: right.1.id.0,
-            },
-        )?;
-        let args = left.into_iter().chain([right]).map(|(expr, _)| expr);
-        let call = call(
-            row.function,
-            args.collect(),
-            row.result,
-            self.catalog.comparison(row.oid),
-            self.context,
-        )?;
-        Ok((call, type_of_oid(row.result)))
-    }
-
-    /// A CAST of `operand` to `target`.
-    fn cast(
-        &self,
-        operand: (ast::Expr, DialectType),
-        target: DialectType,
-    ) -> Result<(ast::Expr, DialectType), Error> {
-        let expr = coerce(
-            operand.0,
-            operand.1,
-            target,
-            Coercion::Explicit,
-            self.catalog,
-            self.context,
-        )?;
-        Ok((expr, target))
-    }
-
-    /// Fails with the error of PostgreSQL when pg_proc has a function `name` and
-    /// no row of it takes `args` (ParseFuncOrColumn).
-    fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Result<(), Error> {
-        let resolver: &dyn resolve::Catalog = self.catalog;
-        // FIXME(pg-proc-only): The engine runs functions that pg_proc does not
-        // have, so a call of an unknown name is not refused. PostgreSQL refuses
-        // it with 42883. A row of pg_proc for every function replaces this.
-        if resolver.pg_proc(name).is_empty() {
-            return Ok(());
-        }
-        // FIXME(pg-catalog): pg_proc has no row here for a function that a
-        // user defined, and the engine chooses the function of such a call.
-        // A row of pg_proc for each such function replaces this.
-        if self.context.is_sql_function_call(name, args.len()) {
-            return Ok(());
-        }
-        let mut types = Vec::with_capacity(args.len());
-        for arg in args {
-            types.push(self.argument_type(arg)?);
-        }
-        match resolve::resolve_function(resolver, resolve::FunctionName::built_in(name), &types) {
-            Resolution::Error(error) => Err(Error::Rejected(error)),
-            Resolution::Resolved(_) | Resolution::Unsupported(_) => Ok(()),
-        }
-    }
-
-    /// The type of an argument as parse analysis gives it, without a rewrite of
-    /// the argument. A string literal has no type yet.
-    fn argument_type(&self, arg: &ast::Expr) -> Result<ArgType, Error> {
-        match arg {
-            ast::Expr::Parenthesized(items) if items.len() == 1 => self.argument_type(&items[0]),
-            ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null) => {
-                Ok(ArgType::Unknown)
+        match self.kind {
+            Kind::Parameter(i) if parameters.get(i as usize - 1) != Some(&self.ty.id.0) => {
+                return Err(format!("parameter ${i}"))
             }
-            ast::Expr::Literal(ast::Literal::True | ast::Literal::False) => {
-                Ok(ArgType::Known(i64::from(self.builtin("bool")?.id.0)))
-            }
-            ast::Expr::Cast {
-                expr: operand,
-                type_name: Some(type_name),
-            } => {
-                let target = self.named_type(type_name)?;
-                match self.argument_type(operand)? {
-                    ArgType::Unknown => Ok(ArgType::Known(i64::from(target.id.0))),
-                    ArgType::Known(source)
-                        if source == i64::from(target.id.0)
-                            || u32::try_from(source).is_ok_and(|source| {
-                                self.catalog.cast(source, target.id.0).is_some()
-                            }) =>
-                    {
-                        Ok(ArgType::Known(i64::from(target.id.0)))
-                    }
-                    ArgType::Known(_) => Err(Unsupported::Cast.into()),
+            Kind::Operator { function, .. } | Kind::Function { oid: function, .. } => {
+                let row = c
+                    .function(function)
+                    .ok_or_else(|| format!("unknown function {function}"))?;
+                if !is_polymorphic_type(i64::from(row.result)) && row.result != self.ty.id.0 {
+                    return Err(format!("incorrect result of function {function}"));
                 }
             }
-            arg => Ok(ArgType::Known(i64::from(self.typed(arg)?.1.id.0))),
+            Kind::Coerce(resolve::ArgCoercion::Function(oid))
+                if c.function(oid as u32).is_none() =>
+            {
+                return Err(format!("unknown coercion function {oid}"));
+            }
+            Kind::Subquery { ref columns, .. } if columns.len() > self.children.len() => {
+                return Err("missing subquery output".into())
+            }
+            _ => {}
         }
-    }
-
-    /// The type that a written type name stands for, as the catalog finds it.
-    fn named_type(&self, type_name: &ast::Type) -> Result<DialectType, Error> {
-        if type_name.size.is_some() || type_name.array_dimensions > 0 {
-            return Err(Unsupported::TypeName.into());
+        for (index, child) in self.children.iter().enumerate() {
+            if self
+                .argument_types
+                .get(index)
+                .is_some_and(|&ty| ty != child.ty.id.0)
+            {
+                return Err(format!("wrong child {index} of {:?}", self.kind));
+            }
+            child.validate(c, parameters)?;
         }
-        self.builtin(&type_name.name)
+        Ok(())
     }
-
-    fn builtin(&self, name: &str) -> Result<DialectType, Error> {
-        Ok(type_named(name, self.catalog).ok_or(Unsupported::TypeName)?)
+    fn inconsistent_param(&self, params: &BTreeMap<u32, u32>) -> bool {
+        matches!(self.kind,Kind::Parameter(i) if params.get(&i)!=Some(&self.ty.id.0))
+            || self.children.iter().any(|e| e.inconsistent_param(params))
     }
-}
-
-/// The type named `name` (without a modifier), as `catalog` finds it.
-fn type_named(name: &str, catalog: &dyn Catalog) -> Option<DialectType> {
-    catalog.type_oid(name).map(type_of_oid)
-}
-
-/// Whether PostgreSQL converts a value of type `from` to `to` without a
-/// written cast (can_coerce_type with COERCION_IMPLICIT).
-// FIXME(pg-catalog): for the base types that the typer gives, a pg_cast row
-// decides. Domains, arrays and polymorphic types need the other rules of
-// find_coercion_pathway.
-fn can_coerce_implicitly(from: TypeId, to: TypeId, catalog: &dyn Catalog) -> bool {
-    catalog
-        .cast(from.0, to.0)
-        .is_some_and(|row| row.context == 'i')
-}
-
-/// `expr`, of type `from`, converted to `to` as PostgreSQL does in `context`
-/// (coerce_type in parse_coerce.c). A conversion to the type of the value
-/// changes nothing. Other conversions run the function of their pg_cast row,
-/// when `context` allows the row and the function returns `to`.
-// FIXME(pg-catalog): a cast to a type with a modifier, a binary-compatible
-// cast (castmethod b), a cast through the input and output functions
-// (castmethod i), a function that also takes the type modifier
-// (build_coercion_expression), and a function whose result coerce_type
-// relabels as `to` (such as int4(int2) for int2 to oid) are not supported.
-pub fn coerce(
-    expr: ast::Expr,
-    from: DialectType,
-    to: DialectType,
-    context: Coercion,
-    catalog: &dyn Catalog,
-    engine: &dyn TypingContext,
-) -> Result<ast::Expr, Unsupported> {
-    if from == to {
-        return Ok(expr);
+    fn oid(&self) -> i64 {
+        i64::from(self.ty.id.0)
     }
-    if to.modifier != TypeMod::NONE {
-        return Err(Unsupported::Cast);
+    fn contains(&self, p: fn(&Kind) -> bool) -> bool {
+        p(&self.kind)
+            || (!matches!(self.kind, Kind::Subquery { .. })
+                && self.children.iter().any(|child| child.contains(p)))
     }
-    if from.id == to.id {
-        return Ok(expr);
+    fn has_set(&self) -> bool {
+        self.contains(|k| matches!(k, Kind::Function { set: true, .. }))
     }
-    let allowed: &[char] = match context {
-        Coercion::Implicit => &['i'],
-        Coercion::Assignment => &['i', 'a'],
-        Coercion::Explicit => &['i', 'a', 'e'],
-    };
-    let row = catalog
-        .cast(from.id.0, to.id.0)
-        .filter(|row| allowed.contains(&row.context))
-        .filter(|row| row.method == 'f')
-        .filter(|row| {
-            catalog
-                .function(row.function)
-                .is_some_and(|f| f.arg_count == 1 && f.result == to.id.0)
+    fn has_aggregate(&self) -> bool {
+        query::aggregate_at(self, 0)
+    }
+    fn has_window(&self) -> bool {
+        self.contains(|k| {
+            matches!(
+                k,
+                Kind::Function {
+                    window: Some(_),
+                    ..
+                }
+            )
         })
-        .ok_or(Unsupported::Cast)?;
-    call(row.function, vec![expr], to.id.0, None, engine)
-}
-
-/// A call of pg_proc row `function`, when the engine runs it. `comparison`
-/// is the engine's comparison operator that gives the same result.
-fn call(
-    function: u32,
-    args: Vec<ast::Expr>,
-    result: u32,
-    comparison: Option<ast::Operator>,
-    engine: &dyn TypingContext,
-) -> Result<ast::Expr, Unsupported> {
-    let function = FunctionId(function);
-    if !engine.has_function(function, args.len()) {
-        return Err(Unsupported::NotImplemented);
     }
-    Ok(ast::Expr::TypedCall {
-        function,
-        args: args.into_iter().map(Box::new).collect(),
-        result: TypeId(result),
-        comparison,
-    })
-}
-
-/// The type of an integer constant (make_const in parse_node.c): int4 if it
-/// fits in 32 bits, else int8. Larger numbers are numeric, which the typer
-/// doesn't support yet.
-fn integer_constant_type(text: &str) -> Result<&'static str, Unsupported> {
-    match text.parse::<i64>() {
-        Ok(value) if i32::try_from(value).is_ok() => Ok("int4"),
-        Ok(_) => Ok("int8"),
-        Err(_) => Err(Unsupported::Node("Numeric")),
+    // nodeFuncs.c exprTypmod. A common modifier survives only when all
+    // converted alternatives have the same type and modifier.
+    fn common_modifier(values: &[Self]) -> TypeMod {
+        match values.first() {
+            Some(first) if values.iter().all(|e| e.ty == first.ty) => first.ty.modifier,
+            _ => TypeMod::NONE,
+        }
+    }
+    fn with_modifier(mut self, modifier: i32) -> Self {
+        self.ty.modifier = TypeMod(modifier);
+        self
     }
 }
 
-/// The PostgreSQL name of a Turso AST operator.
-fn binary_operator_name(op: &ast::Operator) -> Option<&'static str> {
-    use ast::Operator;
-    Some(match op {
-        Operator::Add => "+",
-        Operator::Subtract => "-",
-        Operator::Multiply => "*",
-        Operator::Divide => "/",
-        Operator::Modulus => "%",
-        Operator::BitwiseAnd => "&",
-        Operator::BitwiseOr => "|",
-        Operator::LeftShift => "<<",
-        Operator::RightShift => ">>",
-        Operator::Equals => "=",
-        Operator::NotEquals => "<>",
-        Operator::Less => "<",
-        Operator::LessEquals => "<=",
-        Operator::Greater => ">",
-        Operator::GreaterEquals => ">=",
-        _ => return None,
-    })
+/// A bound expression before target-list conversion of unknown literals.
+pub fn analyze_expr(expr: &Expr, catalog: &dyn Catalog, inputs: Inputs<'_>) -> Result<TypedExpr> {
+    let params = inputs.parameter_types();
+    let empty = RefCell::default();
+    let level = Typer::new(catalog, inputs, &params, &empty);
+    let value = level.typed(&mut expr.clone())?;
+    if value.invalid_collation {
+        return Err(reject("42P21", "conflicting collations"));
+    }
+    level.check_sort_collations()?;
+    Ok(value)
 }
 
-fn prefix_operator_name(op: &ast::UnaryOperator) -> Option<&'static str> {
-    match op {
-        ast::UnaryOperator::Negative => Some("-"),
-        ast::UnaryOperator::Positive => Some("+"),
-        ast::UnaryOperator::BitwiseNot => Some("~"),
-        ast::UnaryOperator::Not => None,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprContext {
+    Ordinary,
+    Scalar,
+    Having,
+    Group,
+    WindowDefinition,
+    Values,
+    SingleRowInsert,
+}
+
+/// Metadata for table and subquery ids assigned by the core binder.
+#[derive(Default, Clone)]
+pub struct BoundStatement {
+    pub joins: BTreeMap<usize, ast::JoinType>,
+    pub tables: BTreeMap<usize, (usize, Relation)>,
+    pub subqueries: BTreeMap<usize, TypedQuery>,
+    windows: Rc<RefCell<Vec<ast::Window>>>,
+}
+
+#[derive(Clone)]
+pub struct Typer<'a> {
+    catalog: &'a dyn Catalog,
+    read_literal: Option<&'a dyn LiteralReader>,
+    context: Option<&'a dyn TypingContext>,
+    relations: &'a [Relation],
+    params: &'a RefCell<BTreeMap<u32, u32>>,
+    bound: &'a RefCell<BoundStatement>,
+    pub bind_operand: Option<&'a dyn Fn(&mut Expr) -> Result<()>>,
+    defer_windows: bool,
+    // Share deferred sort errors with expressions at this query level.
+    sort_conflict: Rc<Cell<bool>>,
+    expr_context: ExprContext,
+}
+impl<'a> Typer<'a> {
+    pub fn new(
+        catalog: &'a dyn Catalog,
+        inputs: Inputs<'a>,
+        params: &'a RefCell<BTreeMap<u32, u32>>,
+        bound: &'a RefCell<BoundStatement>,
+    ) -> Self {
+        Self {
+            catalog,
+            read_literal: inputs.read_literal,
+            context: inputs.bound,
+            relations: inputs.relations,
+            params,
+            bound,
+            bind_operand: None,
+            defer_windows: false,
+            sort_conflict: Rc::default(),
+            expr_context: ExprContext::Ordinary,
+        }
+    }
+    /// Check the types inferred at all occurrences of each parameter.
+    pub fn finish(&self, query: TypedQuery) -> Result<Analysis> {
+        query.check_collations()?;
+        let params = self.params.borrow();
+        // check_variable_parameters runs before PREPARE checks for gaps.
+        if !params.is_empty()
+            && query
+                .targets
+                .iter()
+                .chain(&query.clauses)
+                .chain(&query.group_keys)
+                .any(|e| e.inconsistent_param(&params))
+        {
+            return Err(reject("42P08", "inconsistent parameter reference"));
+        }
+        let mut parameters = vec![];
+        for (&index, &oid) in params.iter() {
+            if index as usize != parameters.len() + 1 || oid == UNKNOWNOID as u32 {
+                return Err(reject("42P18", "indeterminate parameter"));
+            }
+            parameters.push(oid);
+        }
+        let analysis = Analysis { query, parameters };
+        analysis
+            .validate(self.catalog)
+            .map_err(|_| Unsupported::Node("incomplete analysis"))?;
+        Ok(analysis)
+    }
+
+    fn node(&self, kind: Kind, oid: i64, children: Vec<TypedExpr>) -> Result<TypedExpr> {
+        let argument_types = children.iter().map(|e| e.ty.id.0).collect();
+        self.node_with_signature(kind, oid, children, argument_types)
+    }
+
+    fn node_with_signature(
+        &self,
+        kind: Kind,
+        oid: i64,
+        mut children: Vec<TypedExpr>,
+        argument_types: Vec<u32>,
+    ) -> Result<TypedExpr> {
+        if matches!(oid, 142 | 143) {
+            return Err(reject("0A000", "XML"));
+        }
+        let default = self
+            .catalog
+            .pg_type(oid)
+            .ok_or(Unsupported::TypeName)?
+            .collation;
+        let InputCollation {
+            oid: input,
+            explicit,
+            conflict,
+            invalid,
+        } = self.input_collation(&kind, &mut children[..argument_types.len()]);
+        let collation = if default == 0 || conflict {
+            0
+        } else if input == 0 {
+            default
+        } else {
+            input
+        };
+        let collation_conflict = conflict && default != 0 && !matches!(kind, Kind::Collate);
+        Ok(TypedExpr(Arc::new(Node {
+            kind,
+            ty: ty(oid),
+            collation,
+            input_collation: if conflict { 0 } else { input },
+            explicit: explicit && collation != 0,
+            collation_conflict,
+            invalid_collation: invalid || children.iter().any(|e| e.invalid_collation),
+            arity: children.len(),
+            argument_types,
+            children,
+        })))
+    }
+    fn input_collation(&self, kind: &Kind, args: &mut [TypedExpr]) -> InputCollation {
+        // parse_collate.c. A row and a query keep independent collations.
+        if matches!(
+            kind,
+            Kind::Row
+                | Kind::Subquery { .. }
+                | Kind::Construct("exists" | "and" | "or" | "between" | "row comparison")
+        ) {
+            return InputCollation::default();
+        }
+        let mut input = InputCollation::default();
+        let mut count = args.len();
+        if let Kind::Function {
+            oid,
+            aggregate: true,
+            direct,
+            variadic,
+            ..
+        } = *kind
+        {
+            if let Some(('h', _)) = self.catalog.aggregate(oid) {
+                // assign_hypothetical_collations combines each hypothetical
+                // value with its own ordering column. Variadic sort keys
+                // never select a single collation for the whole aggregate.
+                let (values, keys) = args.split_at_mut(direct);
+                let extra = direct - keys.len();
+                for (arg, key) in values[extra..].iter().zip(keys.iter_mut()) {
+                    let mut pair = InputCollation::default();
+                    pair.merge(arg);
+                    pair.merge(key);
+                    input.invalid |= pair.invalid || pair.conflict;
+                    key.collation = pair.oid;
+                }
+                if variadic != 0 || keys.len() != 1 {
+                    count = extra;
+                }
+            }
+        }
+        // An aggregate's extra ORDER BY keys and FILTER have their own
+        // collations. Only the arguments select the aggregate's collation.
+        for arg in &args[..count] {
+            input.merge(arg);
+        }
+        input
+    }
+
+    fn construct(&self, name: &'static str, oid: i64, args: Vec<TypedExpr>) -> Result<TypedExpr> {
+        let modifier = match name {
+            "case" | "coalesce" | "least" | "greatest" | "values" | "set operation" | "join" => {
+                TypedExpr::common_modifier(&args)
+            }
+            _ => TypeMod::NONE,
+        };
+        Ok(self
+            .node(Kind::Construct(name), oid, args)?
+            .with_modifier(modifier.0))
+    }
+    fn type_row(&self, id: i64) -> Result<TypeRow> {
+        self.catalog
+            .pg_type(id)
+            .ok_or_else(|| Unsupported::TypeName.into())
+    }
+    fn base(&self, id: i64) -> Result<i64> {
+        Ok(get_base_type(self.catalog, id)?)
+    }
+    fn array_type(&self, elem: i64) -> Result<i64> {
+        let oid = self.type_row(elem)?.array_type;
+        if oid == 0 {
+            return Err(reject("42704", "array type"));
+        }
+        Ok(oid)
     }
 }
 
-fn type_of_oid(oid: u32) -> DialectType {
+fn ty(oid: i64) -> DialectType {
     DialectType {
-        id: TypeId(oid),
+        id: TypeId(oid.try_into().expect("pg_type oid")),
         modifier: TypeMod::NONE,
+    }
+}
+
+fn reject(code: &'static str, step: impl Into<String>) -> Error {
+    Error::Rejected(ResolveError::Analysis {
+        code,
+        step: step.into(),
+    })
+}
+impl From<resolve::Reason> for Error {
+    fn from(r: resolve::Reason) -> Self {
+        match r {
+            resolve::Reason::MissingArrayType => reject("42704", "array type"),
+            _ => Error::Unsupported(Unsupported::Resolution(r)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct InputCollation {
+    oid: u32,
+    explicit: bool,
+    conflict: bool,
+    invalid: bool,
+}
+
+impl InputCollation {
+    fn merge(&mut self, e: &TypedExpr) {
+        if e.collation_conflict && !self.explicit {
+            self.conflict = true;
+        }
+        if e.collation == 0 {
+            return;
+        }
+        if e.explicit && self.explicit && e.collation != self.oid {
+            self.invalid = true;
+            return;
+        }
+        if e.explicit || (!self.explicit && !self.conflict && (self.oid == 0 || self.oid == 100)) {
+            self.oid = e.collation;
+            self.explicit = e.explicit;
+            self.conflict = false;
+        } else if !self.explicit && e.collation != self.oid && e.collation != 100 {
+            self.conflict = true;
+        }
     }
 }

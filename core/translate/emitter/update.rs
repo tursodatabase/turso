@@ -1054,15 +1054,20 @@ fn emit_deferred_notnull_checks<'a>(
 pub(crate) fn set_value_sources<'e>(
     column_count: usize,
     table_references: &TableReferences,
-    set_values: impl Iterator<Item = (usize, &'e ast::Expr)>,
+    set_values: impl Iterator<Item = (usize, &'e ast::Expr, Option<ast::CastBinding>)>,
     resolver: &Resolver,
 ) -> Vec<crate::dialect::CastSource> {
     let env = crate::translate::expr::expr_type::TypeEnv::new(Some(table_references), resolver);
-    let mut sources = vec![crate::dialect::CastSource::Unnamed; column_count];
-    for (column_index, expr) in set_values {
+    // ON CONFLICT also copies unchanged values from the stored row.
+    let mut sources = vec![crate::dialect::CastSource::Converted; column_count];
+    for (column_index, expr, assignment) in set_values {
         if let Some(source) = sources.get_mut(column_index) {
-            *source =
-                crate::translate::expr::expr_type::cast_source_of(expr, &env, resolver.schema());
+            *source = match assignment {
+                Some(binding) => crate::dialect::CastSource::Assignment(binding),
+                None => {
+                    crate::translate::expr::expr_type::cast_source_of(expr, &env, resolver.schema())
+                }
+            };
         }
     }
     sources

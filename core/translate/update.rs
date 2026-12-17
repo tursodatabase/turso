@@ -217,6 +217,9 @@ fn prepare_and_optimize_update_plan(
         is_internal_schema_change,
     )?;
 
+    if let Some(typing) = resolver.statement {
+        program.statement_types = typing.finish()?;
+    }
     if let Some(ddl_query_for_cdc_update) = ddl_query_for_cdc_update {
         if program.capture_data_changes_info().has_updates() {
             update_plan.cdc_update_alter_statement = Some(ddl_query_for_cdc_update.to_string());
@@ -338,18 +341,21 @@ fn prepare_update_plan(
     let mut from_tables = TableReferences::new_empty();
     let mut where_clause = vec![];
     let mut vtab_predicates = vec![];
+    let query = QueryBindContext::default();
     parse_from(
         body.from.take(),
         resolver,
         program,
-        scope,
+        &BindScope {
+            from_query: Some(&query),
+            ..*scope
+        },
         &mut where_clause,
         &mut vtab_predicates,
         &mut from_tables,
         connection,
     )?;
     plan_from_clause_subqueries(program, &mut from_tables, resolver)?;
-    let query = QueryBindContext::default();
     let where_scope = BindScope {
         clause: SubqueryOrigin::DmlWhere,
         query: Some(&query),
@@ -428,61 +434,68 @@ fn prepare_update_plan(
     let mut read_scope_tables = TableReferences::new(vec![target_table], vec![]);
     read_scope_tables.extend(from_tables);
 
-    // SQLite binds the SET values of UPDATE ... FROM as the result columns of
-    // a SELECT over the target and the FROM tables (update.c,
-    // updateFromSelect). The write-set SELECT is that SELECT, so its
-    // subqueries are planned as result-column subqueries. That SELECT also
-    // computes the aggregates of SET, so an aggregate there makes it an
-    // aggregate query with one row. A plain UPDATE binds SET with no
-    // aggregate context (NC_UUpsert only), so an aggregate that it must
-    // compute is a misuse.
-    let (set_origin, set_computes_aggregates) = if is_update_from {
-        let dialect = &resolver.catalog.dialect;
-        (
-            SubqueryOrigin::SelectList,
-            dialect.update_from_set_computes_aggregates(),
-        )
-    } else {
-        (SubqueryOrigin::DmlSet, false)
-    };
-    let set_scope = BindScope {
-        allows_aggregates: set_computes_aggregates,
-        computes_aggregates: set_computes_aggregates,
-        ..where_scope.in_clause(set_origin)
-    };
-    for set in &mut body.sets {
-        bind_set_expr(&mut set.expr, &mut |expr| {
-            bind_names_and_subqueries(
-                expr,
-                Some(&mut read_scope_tables),
-                &set_scope,
-                resolver,
-                program,
-                connection,
+    let mut bind_set = |program: &mut ProgramBuilder,
+                        tables: &mut TableReferences,
+                        select: &mut Vec<_>,
+                        other: &mut Vec<_>|
+     -> crate::Result<_> {
+        // SQLite binds the SET values of UPDATE ... FROM as the result columns of
+        // a SELECT over the target and the FROM tables (update.c,
+        // updateFromSelect). The write-set SELECT is that SELECT, so its
+        // subqueries are planned as result-column subqueries. That SELECT also
+        // computes the aggregates of SET, so an aggregate there makes it an
+        // aggregate query with one row. A plain UPDATE binds SET with no
+        // aggregate context (NC_UUpsert only), so an aggregate that it must
+        // compute is a misuse.
+        let (set_origin, set_computes_aggregates) = if is_update_from {
+            let dialect = &resolver.catalog.dialect;
+            (
+                SubqueryOrigin::SelectList,
+                dialect.update_from_set_computes_aggregates(),
             )
-        })?;
-    }
-    let set_aggregates = query.aggregates.take();
-    plan_bound_update_subqueries(
-        program,
-        if is_update_from {
-            &mut select_subqueries
         } else {
-            &mut non_from_clause_subqueries
-        },
-        &mut read_scope_tables,
-        body.sets.iter_mut().map(|set| set.expr.as_mut()),
-        query.subqueries.take(),
-        resolver,
-    )?;
+            (SubqueryOrigin::DmlSet, false)
+        };
+        let set_scope = BindScope {
+            allows_aggregates: set_computes_aggregates,
+            computes_aggregates: set_computes_aggregates,
+            ..where_scope.in_clause(set_origin)
+        };
+        for set in &mut body.sets {
+            bind_set_expr(&mut set.expr, &mut |expr| {
+                bind_names_and_subqueries(
+                    expr,
+                    Some(tables),
+                    &set_scope,
+                    resolver,
+                    program,
+                    connection,
+                )
+            })?;
+        }
+        let set_aggregates = query.aggregates.take();
+        plan_bound_update_subqueries(
+            program,
+            if is_update_from { select } else { other },
+            tables,
+            body.sets.iter_mut().map(|set| set.expr.as_mut()),
+            query.subqueries.take(),
+            resolver,
+        )?;
 
-    let mut set_clauses =
-        collect_update_set_clauses(&mut body.sets, &table, &table_name, resolver)?;
-
-    let result_columns = if !body.returning.is_empty() {
+        let set_clauses =
+            collect_update_set_clauses(&mut body.sets, &table, &table_name, resolver)?;
+        Ok((set_clauses, set_aggregates))
+    };
+    let mut bind_returning = |program: &mut ProgramBuilder,
+                              tables: &TableReferences,
+                              subqueries: &mut Vec<_>| {
+        if body.returning.is_empty() {
+            return Ok(vec![]);
+        }
         // Plan subqueries in RETURNING expressions before processing
         // (so SubqueryResult nodes are cloned into result_columns)
-        let mut returning_target = read_scope_tables.joined_tables()[0].clone();
+        let mut returning_target = tables.joined_tables()[0].clone();
         // SQLite resolves RETURNING columns for an aliased UPDATE target through the
         // base table name, not the UPDATE alias. Keep the target table in scope, but
         // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
@@ -491,13 +504,16 @@ fn prepare_update_plan(
             returning_target.identifier = table_name.to_string();
             returning_target.has_alias = false;
         }
-        let mut returning_table_references = TableReferences::new(
-            vec![returning_target],
-            read_scope_tables.outer_query_refs().to_vec(),
-        );
+        let mut returning_table_references =
+            TableReferences::new(vec![returning_target], tables.outer_query_refs().to_vec());
+        if resolver.catalog.dialect.returning_sees_from() {
+            for t in &tables.joined_tables()[1..] {
+                returning_table_references.add_joined_table(t.clone());
+            }
+        }
         plan_subqueries_from_returning(
             program,
-            &mut non_from_clause_subqueries,
+            subqueries,
             &mut returning_table_references,
             &mut body.returning,
             scope,
@@ -505,52 +521,94 @@ fn prepare_update_plan(
             connection,
         )?;
 
-        process_returning_clause(
+        let columns = process_returning_clause(
             &mut body.returning,
             &mut returning_table_references,
-            &non_from_clause_subqueries,
+            subqueries,
             resolver,
-        )?
-    } else {
-        vec![]
+        )?;
+        // The write set saves only the target row. A FROM column
+        // cannot be read after the SELECT cursor has moved on.
+        for t in &returning_table_references.joined_tables()[1..] {
+            if roles::columns_read_of(t.internal_id, columns.iter().map(|c| &c.expr), subqueries)?
+                .any()
+            {
+                return Err(crate::LimboError::NotSupported(
+                    "UPDATE RETURNING a FROM column".into(),
+                ));
+            }
+        }
+        Ok(columns)
     };
+    let bind_where = |program: &mut ProgramBuilder,
+                      tables: &mut TableReferences,
+                      select: &mut Vec<_>,
+                      other: &mut Vec<_>| {
+        // As in SQLite, WHERE cannot name a RETURNING alias.
+        let where_terms_from_on = where_clause.len();
+        parse_where(
+            body.where_clause,
+            tables,
+            &where_scope,
+            &mut where_clause,
+            resolver,
+            program,
+            connection,
+        )?;
+        append_vtab_predicates_to_where_clause(
+            &mut vtab_predicates,
+            tables,
+            &where_scope,
+            &mut where_clause,
+            resolver,
+            program,
+            connection,
+        )?;
+        plan_bound_update_subqueries(
+            program,
+            if is_update_from { select } else { other },
+            tables,
+            where_clause[where_terms_from_on..]
+                .iter_mut()
+                .map(|term| &mut term.expr),
+            query.subqueries.take(),
+            resolver,
+        )
+    };
+    let (mut set_clauses, set_aggregates, result_columns);
+    if resolver.catalog.dialect.bind_update_where_first() {
+        bind_where(
+            program,
+            &mut read_scope_tables,
+            &mut select_subqueries,
+            &mut non_from_clause_subqueries,
+        )?;
+        result_columns =
+            bind_returning(program, &read_scope_tables, &mut non_from_clause_subqueries)?;
+        (set_clauses, set_aggregates) = bind_set(
+            program,
+            &mut read_scope_tables,
+            &mut select_subqueries,
+            &mut non_from_clause_subqueries,
+        )?;
+    } else {
+        (set_clauses, set_aggregates) = bind_set(
+            program,
+            &mut read_scope_tables,
+            &mut select_subqueries,
+            &mut non_from_clause_subqueries,
+        )?;
+        result_columns =
+            bind_returning(program, &read_scope_tables, &mut non_from_clause_subqueries)?;
+        bind_where(
+            program,
+            &mut read_scope_tables,
+            &mut select_subqueries,
+            &mut non_from_clause_subqueries,
+        )?;
+    }
 
     let columns = table.columns();
-    // As in SQLite, WHERE cannot name a RETURNING alias.
-    let where_terms_from_on = where_clause.len();
-    parse_where(
-        body.where_clause,
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        program,
-        connection,
-    )?;
-    append_vtab_predicates_to_where_clause(
-        &mut vtab_predicates,
-        &mut read_scope_tables,
-        &where_scope,
-        &mut where_clause,
-        resolver,
-        program,
-        connection,
-    )?;
-    plan_bound_update_subqueries(
-        program,
-        if is_update_from {
-            &mut select_subqueries
-        } else {
-            &mut non_from_clause_subqueries
-        },
-        &mut read_scope_tables,
-        where_clause[where_terms_from_on..]
-            .iter_mut()
-            .map(|term| &mut term.expr),
-        query.subqueries.take(),
-        resolver,
-    )?;
-
     let columns_modified_by_triggers = match table.btree() {
         Some(btree) => {
             let before_triggers = get_triggers_including_temp(
@@ -628,7 +686,9 @@ fn prepare_update_plan(
         set_value_sources(
             columns.len(),
             &read_scope_tables,
-            set_clauses.iter().map(|c| (c.column_index, &*c.expr)),
+            set_clauses
+                .iter()
+                .map(|c| (c.column_index, &*c.expr, c.assignment)),
             resolver,
         )
     } else {
@@ -782,6 +842,7 @@ fn build_update_from_select(
             alias: Some(format!("__update_from_{idx}")),
             implicit_column_name: None,
             written_name: None,
+            dialect_type: None,
             values_type: None,
             name_source: NameSource::Expression,
         });
@@ -856,6 +917,7 @@ fn collect_update_set_clauses(
         let values = split_update_set_values(expr, set.col_names.len())?;
 
         for (col_name, mut expr) in set.col_names.iter().zip(values) {
+            let default = matches!(expr.as_ref(), Expr::Default);
             let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
 
             let col_index = match column_lookup.get(&ident) {
@@ -863,7 +925,7 @@ fn collect_update_set_clauses(
                     let col = &table.columns()[*idx];
                     col.ensure_not_generated("UPDATE", col_name.as_str())?;
                     col.ensure_update_value_allowed(&expr, col_name.as_str())?;
-                    if matches!(expr.as_ref(), Expr::Default) {
+                    if default {
                         expr = column_default_expr(col, table.is_strict(), resolver)?;
                     }
                     *idx
@@ -876,6 +938,16 @@ fn collect_update_set_clauses(
                 },
             };
 
+            let assignment = if let Some(typing) = resolver.statement {
+                typing.update_column(
+                    table,
+                    col_index,
+                    set_clauses.iter().any(|set| set.column_index == col_index),
+                    default,
+                )?
+            } else {
+                None
+            };
             match set_clauses
                 .iter_mut()
                 .find(|set| set.column_index == col_index)
@@ -884,7 +956,11 @@ fn collect_update_set_clauses(
                     existing.column_names.push(col_name.clone());
                     compose_update_set_clause(existing, expr)
                 }
-                None => set_clauses.push(UpdateSetClause::new(col_index, col_name.clone(), expr)),
+                None => {
+                    let mut set = UpdateSetClause::new(col_index, col_name.clone(), expr);
+                    set.assignment = assignment;
+                    set_clauses.push(set);
+                }
             }
         }
     }

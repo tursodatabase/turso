@@ -178,11 +178,10 @@ fn computed_bytea_is_described_as_bytea() {
     );
 }
 
-/// A parameter that the client declares as integer does not choose a
-/// function: the engine does not know the type that the client declared.
 #[test]
-fn declared_parameter_does_not_choose_a_function_of_two_schemas() {
+fn a_declared_parameter_selects_the_matching_overload_across_schemas() {
     const INT4_OID: u32 = 23;
+    const TEXT_OID: u32 = 25;
     let server = TestServer::start();
     let mut client = server.connect();
     for sql in [
@@ -193,12 +192,14 @@ fn declared_parameter_does_not_choose_a_function_of_two_schemas() {
     ] {
         query(&mut client, sql);
     }
-    let events = query_with_parameter(&mut client, "SELECT f($1)", INT4_OID, "5");
-    let sqlstate = events.iter().find_map(|event| match event {
-        BackendEvent::ErrorResponse(fields) => fields.get(&b'C').cloned(),
-        _ => None,
-    });
-    assert_eq!(sqlstate.as_deref(), Some("0A000"), "{events:?}");
+    for (oid, expected) in [(INT4_OID, "public"), (TEXT_OID, "s")] {
+        let events = query_with_parameter(&mut client, "SELECT f($1)", oid, "5");
+        let row = events.iter().find_map(|event| match event {
+            BackendEvent::DataRow(row) => Some(row),
+            _ => None,
+        });
+        assert_eq!(row.unwrap(), &[Some(expected.to_owned())], "{events:?}");
+    }
 }
 
 /// A "char" value is described as "char", whether it is a column, a cast or a

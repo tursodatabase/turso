@@ -483,6 +483,7 @@ expect @tursopg error {
     unsupported PostgreSQL type: money
 }
 
+@compat-gap "type:regproc"
 test table-named-regproc-does-not-hide-the-type {
     CREATE TABLE regproc (x int);
     SELECT 'now'::regproc IS NOT NULL;
@@ -490,13 +491,22 @@ test table-named-regproc-does-not-hide-the-type {
 expect {
     t
 }
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type regproc are not supported
+}
 
+@compat-gap "type:regnamespace"
 test table-named-regnamespace-does-not-hide-the-type {
     CREATE TABLE regnamespace (x int);
     SELECT 'public'::regnamespace IS NOT NULL;
 }
 expect {
     t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type regnamespace are not supported
 }
 
 test cast-to-a-table-off-the-search-path {
@@ -578,14 +588,11 @@ expect @tursopg error {
 }
 
 # D-45: wrong arg type to function
-@compat-gap "function:lower"
 test wrong-arg-type-to-function {
     SELECT lower(1, 2);
 }
 @sqlstate 42883
 expect error {}
-@sqlstate 42601
-expect @tursopg error {}
 
 # D-46: column count mismatch on insert
 @setup t_id

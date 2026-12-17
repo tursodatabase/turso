@@ -116,10 +116,6 @@ test bytea-column-refuses-a-number {
 expect error {
     column "v" is of type bytea but expression is of type integer
 }
-@sqlstate 42804
-expect @tursopg error {
-    a value of type int4 cannot be assigned to type bytea
-}
 
 test bytea-column-refuses-a-text-column {
     CREATE TABLE src (t text);
@@ -130,10 +126,6 @@ test bytea-column-refuses-a-text-column {
 @sqlstate 42804
 expect error {
     column "v" is of type bytea but expression is of type text
-}
-@sqlstate 42804
-expect @tursopg error {
-    a value of type text cannot be assigned to type bytea
 }
 
 test bytea-pg-input-is-valid {
@@ -282,10 +274,6 @@ test bytea-has-no-contained-by-operator {
 @sqlstate 42883
 expect error {
     operator does not exist: bytea <@ bytea
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: bytea @> bytea
 }
 
 test bytea-has-no-overlap-operator {
@@ -491,10 +479,6 @@ test bytea-assignment-refuses-an-integer-column {
 expect error {
     column "v" is of type bytea but expression is of type integer
 }
-@sqlstate 42804
-expect @tursopg error {
-    a value of type int4 cannot be assigned to type bytea
-}
 
 test bytea-has-no-operator-with-an-integer {
     SELECT '\x01'::bytea = 1;
@@ -611,4 +595,15 @@ expect {
     17|21|6370|e|f
     17|23|6371|e|f
     17|20|6372|e|f
+}
+
+test bytea-default-uses-the-result-type-of-the-call {
+    CREATE TABLE d (b bytea DEFAULT length('a')::bytea);
+    INSERT INTO d DEFAULT VALUES;
+    INSERT INTO d VALUES (DEFAULT);
+    SELECT b FROM d;
+}
+expect {
+    \x00000001
+    \x00000001
 }
