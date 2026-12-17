@@ -17,6 +17,7 @@ use crate::translate::optimizer::optimize_plan;
 use crate::translate::optimizer::unnest::rewrite_correlated_subqueries;
 use crate::translate::plan::{
     Aggregate, JoinType, Plan, QueryDestination, SelectPlan, SubqueryState, TableReferences,
+    WhereTermOrigin,
 };
 use crate::translate::planner::add_aggregate;
 use crate::translate::select::prepare_select_plan;
@@ -329,6 +330,11 @@ fn build_select_plan_dag(
     let mut on_by_step = vec![Vec::new(); inputs.len()];
     let mut filters_by_step = vec![Vec::new(); inputs.len()];
     for term in &plan.where_clause {
+        // A virtual term is only a planning hint for its BETWEEN term. The
+        // BETWEEN term gives the filter.
+        if term.origin == WhereTermOrigin::Virtual {
+            continue;
+        }
         if let Some(origin) = term.origin.join_origin() {
             let step = *binding_positions
                 .get(&origin.right_table())

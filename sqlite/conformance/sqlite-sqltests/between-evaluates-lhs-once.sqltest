@@ -111,3 +111,48 @@ test not_between_lower_true_skips_upper_bound {
 expect {
     2
 }
+
+# A kept BETWEEN also gives the planner a comparison term for each bound, as
+# SQLite's virtual WHERE terms do, so an index on a bound column still serves
+# the range while the BETWEEN term evaluates its left side once.
+setup indexed_schema {
+    CREATE TABLE ti (id INTEGER PRIMARY KEY, lo INTEGER, hi INTEGER);
+    INSERT INTO ti VALUES (1, 1, 2), (2, 3, 4), (3, 1, 4);
+    CREATE INDEX ti_lo ON ti(lo);
+    CREATE INDEX ti_hi ON ti(hi);
+}
+
+@setup indexed_schema
+test between_subquery_lhs_indexed_bound {
+    SELECT id FROM ti WHERE (SELECT max(id) FROM ti) BETWEEN lo AND hi ORDER BY id;
+}
+expect {
+    2
+    3
+}
+
+@setup indexed_schema
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+snapshot between_subquery_lhs_indexed_bound {
+    SELECT id FROM ti WHERE (SELECT max(id) FROM ti) BETWEEN lo AND hi;
+}
+
+# A correlated left side that reads the same table gives a self-referential
+# constraint, so the planner does not use a bound index as a seek key.
+setup correlated_indexed_schema {
+    CREATE TABLE ci (id INTEGER PRIMARY KEY, a INTEGER, lo INTEGER, hi INTEGER);
+    INSERT INTO ci VALUES (1, 1, 0, 2), (2, 3, 4, 5), (3, 2, 1, 3);
+    CREATE INDEX ci_lo ON ci(lo);
+    CREATE INDEX ci_hi ON ci(hi);
+}
+
+@setup correlated_indexed_schema
+test between_correlated_subquery_lhs_indexed_bounds {
+    SELECT id FROM ci
+    WHERE (SELECT a FROM ci AS inner_ci WHERE inner_ci.id = ci.id) BETWEEN lo AND hi
+    ORDER BY id;
+}
+expect {
+    1
+    3
+}

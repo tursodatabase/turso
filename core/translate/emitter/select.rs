@@ -21,7 +21,7 @@ use crate::{
             BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
             IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
             Scan, Search, SeekKeyComponent, SelectPlan, SimpleAggregate, SubqueryEvalPhase,
-            SubqueryOrigin, SubqueryState, TableReferences,
+            SubqueryOrigin, SubqueryState, TableReferences, WhereTermOrigin,
         },
         planner::table_mask_from_expr,
         select::emit_simple_count,
@@ -972,6 +972,14 @@ fn build_materialized_build_input_plan(
     // consumed again below, after the access methods are checked.
     let mut where_clause = plan.where_clause.clone();
     for term in where_clause.iter_mut() {
+        if term.origin == WhereTermOrigin::Virtual {
+            // A virtual term is only a planning hint for its BETWEEN term. Its
+            // expression can read a subquery result that the subplan does not
+            // have, so keep it consumed and give it a constant expression.
+            term.consumed = true;
+            term.expr = Expr::Literal(ast::Literal::Numeric("1".to_string()));
+            continue;
+        }
         let mask = table_mask_from_expr(
             &term.expr,
             &plan.table_references,
