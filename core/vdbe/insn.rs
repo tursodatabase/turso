@@ -2618,6 +2618,50 @@ pub enum Insn {
         version: crate::CdcVersion,
         cdc_mode: String,
     },
+
+    /// Calls code of a dialect that types on the registers from `start_reg`,
+    /// one for each argument of the call site, and writes the value to
+    /// `dest`. When the call is strict and an argument is NULL, writes NULL
+    /// and does not call the code.
+    DialectCall {
+        call: Arc<crate::dialect::DialectCall>,
+        start_reg: usize,
+        dest: usize,
+    },
+
+    /// Starts a loop over the elements of the array in `array_reg`, which is
+    /// not NULL. The dialect's code gives the elements. `loop_reg` names the
+    /// loop for the instructions that follow.
+    DialectArrayOpen {
+        array: Arc<crate::dialect::DialectArray>,
+        array_reg: usize,
+        loop_reg: usize,
+    },
+
+    /// Writes the next element of the loop `loop_reg` to `dest`, or jumps to
+    /// `target_pc_when_done` when the loop has no more elements.
+    DialectArrayNext {
+        loop_reg: usize,
+        dest: usize,
+        target_pc_when_done: BranchOffset,
+    },
+
+    /// Keeps the value in `value_reg` as the next element of the array that
+    /// the loop `loop_reg` builds.
+    DialectArrayPush {
+        loop_reg: usize,
+        value_reg: usize,
+    },
+
+    /// Ends the loop `loop_reg`: the dialect's code builds an array with the
+    /// dimensions of the array in `source_reg` from the kept elements, and
+    /// the instruction writes it to `dest`.
+    DialectArrayClose {
+        array: Arc<crate::dialect::DialectArray>,
+        loop_reg: usize,
+        source_reg: usize,
+        dest: usize,
+    },
 }
 
 const fn get_insn_virtual_table() -> [InsnFunction; InsnVariants::COUNT] {
@@ -2876,6 +2920,11 @@ impl InsnVariants {
             InsnVariants::VacuumInto => execute::op_vacuum_into,
             InsnVariants::Vacuum => execute::op_vacuum,
             InsnVariants::InitCdcVersion => execute::op_init_cdc_version,
+            InsnVariants::DialectCall => execute::op_dialect_call,
+            InsnVariants::DialectArrayOpen => execute::op_dialect_array_open,
+            InsnVariants::DialectArrayNext => execute::op_dialect_array_next,
+            InsnVariants::DialectArrayPush => execute::op_dialect_array_push,
+            InsnVariants::DialectArrayClose => execute::op_dialect_array_close,
         }
     }
 }

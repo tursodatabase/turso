@@ -657,6 +657,11 @@ pub enum AggFunc {
     PercentileDisc,
     #[strum(disabled)]
     External(Arc<ExtFunc>),
+    /// An aggregate function of a dialect that types, which the dialect's
+    /// typer chose for the call (pg_proc.prokind 'a' in PostgreSQL), with
+    /// the code that the dialect gave for it.
+    #[strum(disabled)]
+    Dialect(Arc<crate::dialect::DialectAggregate>),
 }
 
 #[derive(Debug, Clone, strum::EnumIter)]
@@ -907,6 +912,7 @@ impl PartialEq for AggFunc {
             | (Self::PercentileCont, Self::PercentileCont)
             | (Self::PercentileDisc, Self::PercentileDisc) => true,
             (Self::External(a), Self::External(b)) => Arc::ptr_eq(a, b),
+            (Self::Dialect(a), Self::Dialect(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -948,6 +954,9 @@ impl AggFunc {
                 .agg_args()
                 .map(|argc| argc.max(0) as usize)
                 .unwrap_or(0),
+            Self::Dialect(_) => {
+                unreachable!("the dialect's typer checked the arguments of its aggregate")
+            }
         }
     }
 
@@ -972,6 +981,9 @@ impl AggFunc {
             #[cfg(feature = "json")]
             Self::JsonGroupObject | Self::JsonbGroupObject => &[2],
             Self::External(_) => &[-1],
+            Self::Dialect(_) => {
+                unreachable!("the dialect's typer checked the arguments of its aggregate")
+            }
         }
     }
 
@@ -999,6 +1011,7 @@ impl AggFunc {
             #[cfg(feature = "json")]
             Self::JsonGroupObject => "json_group_object",
             Self::External(_) => "extension function",
+            Self::Dialect(_) => "aggregate of the dialect",
         }
     }
 }

@@ -221,8 +221,28 @@ impl SortableIndexKey {
             )?),
             metadata,
         };
+        key.refuse_comparison_that_can_fail()?;
         key.check_stored()?;
         Ok(key)
+    }
+
+    fn refuse_comparison_that_can_fail(&self) -> Result<()> {
+        for info in self.metadata.key_info.iter() {
+            match &info.collation {
+                CollationSeq::Text(_) | CollationSeq::Type(_) => {}
+                // FIXME(pg-opfamily): the skip list of the keys of an index
+                // compares its keys through `Ord`, which cannot give the
+                // error of a comparison function of a dialect to the
+                // statement. So it takes only a key whose comparison the
+                // dialect calls total. A key with a comparison that can
+                // fail needs a list with a comparison that can fail.
+                CollationSeq::Dialect(ordering) if ordering.is_total() => {}
+                CollationSeq::Dialect(_) => {
+                    return Err(crate::translate::collate::engine_cannot_compare());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_stored(&self) -> Result<()> {
@@ -413,7 +433,7 @@ impl SortableIndexKey {
                 std::iter::once(&lhs_value),
                 std::iter::once(&rhs_value),
                 &self.metadata.key_info[i..i + 1],
-            );
+            )?;
 
             if cmp != std::cmp::Ordering::Equal {
                 return Ok(false);
@@ -446,6 +466,9 @@ impl PartialOrd for SortableIndexKey {
 
 impl Ord for SortableIndexKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // [Self::new_from_payload_in] takes only keys whose comparison
+        // cannot fail: stored values that their type orders, and keys of a
+        // dialect whose comparison the dialect calls total.
         self.compare(other).expect("Failed to compare IndexKeys")
     }
 }

@@ -424,6 +424,7 @@ fn index_key_order_matches_compare_immutable() {
             &rhs_values[..num_cols],
             &lhs.metadata.key_info[..num_cols],
         )
+        .unwrap()
     };
 
     // A probe gives the order of its key. A key of an index map gives the reverse order

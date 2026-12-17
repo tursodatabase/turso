@@ -689,6 +689,9 @@ pub fn translate_aggregation_step(
         minmax_keeps_best_reg: None,
     };
     let data = match func {
+        AggFunc::Dialect(_) => {
+            unreachable!("the typed path of the translator is not wired yet")
+        }
         AggFunc::Avg => step(distinct_single_arg(program, "avg")?),
         AggFunc::Count0 => {
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));

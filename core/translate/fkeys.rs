@@ -1464,8 +1464,13 @@ pub(crate) fn emit_fk_child_new_key_check(
                 rhs: parent_reg,
                 target_pc: self_mismatch,
                 flags: CmpInsFlags::default().jump_if_null(),
+                // The order of the parent key type of a dialect that types is
+                // the order of the operator class of the parent key. Under it, a
+                // child value that the typer lets the checks compare as stored
+                // ([ForeignKeyComparison::StoredValues]) is equal to the parent
+                // value when pfeqop says that they are equal.
                 collation: match (write, &column.parent.collation) {
-                    (_, collation @ CollationSeq::Type(_))
+                    (_, collation @ (CollationSeq::Type(_) | CollationSeq::Dialect(_)))
                     | (ChildRowWrite::Update { .. }, collation) => collation.clone(),
                     (ChildRowWrite::Insert { .. }, CollationSeq::Text(_)) => {
                         CollationSeq::for_internal_values()
@@ -2071,6 +2076,9 @@ fn action_old_key_parameter(
     let collation = match column.child_search_collation() {
         CollationSeq::Text(collation) => Some(collation.name()),
         CollationSeq::Type(_) => None,
+        CollationSeq::Dialect(_) => {
+            unreachable!("the key of a dialect that types compares with a typed parameter")
+        }
     };
 
     Ok(ast::Parameter::for_column(

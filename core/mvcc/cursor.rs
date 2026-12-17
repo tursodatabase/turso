@@ -162,7 +162,7 @@ fn current_pos_is_only_row_of_seek_key(
                     target_values.iter(),
                     current_values.iter(),
                     &index_info.key_info[..target.column_count()],
-                )
+                )?
                 .is_eq()
             }
         }

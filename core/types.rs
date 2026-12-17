@@ -1236,6 +1236,9 @@ pub enum AggContext {
     /// would inflate every `Register` in the register file.
     External(Box<ExternalAggState>),
     Native(crate::native_ext::AggregateState),
+    /// The state that the code of a dialect that types keeps for one
+    /// aggregate call.
+    Dialect(crate::dialect::DialectAggregateState),
 }
 
 impl AggContext {
@@ -1262,7 +1265,7 @@ impl AggContext {
     pub fn payload_mut(&mut self) -> &mut [Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload_mut() called on extension aggregate")
             }
         }
@@ -1273,7 +1276,7 @@ impl AggContext {
     pub fn payload_vec_mut(&mut self) -> &mut Vec<Value> {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload_vec_mut() called on extension aggregate")
             }
         }
@@ -1283,7 +1286,7 @@ impl AggContext {
     pub fn payload(&self) -> &[Value] {
         match self {
             Self::Builtin(payload) => payload,
-            Self::External(_) | Self::Native(_) => {
+            Self::External(_) | Self::Native(_) | Self::Dialect(_) => {
                 panic!("payload() called on extension aggregate")
             }
         }
@@ -2873,11 +2876,12 @@ impl IndexInfo {
     }
 }
 
-pub fn compare_immutable<V1, V2, E1, E2, I1, I2>(
+/// Orders two keys. Fails when the comparison code of a dialect fails.
+pub(crate) fn compare_immutable<V1, V2, E1, E2, I1, I2>(
     l: I1,
     r: I2,
     column_info: &[KeyInfo],
-) -> std::cmp::Ordering
+) -> Result<std::cmp::Ordering>
 where
     V1: AsValueRef,
     V2: AsValueRef,
@@ -2901,12 +2905,17 @@ where
     );
     let (l, r) = (l.take(column_info.len()), r.take(column_info.len()));
     for (i, (l, r)) in l.zip(r).enumerate() {
-        let cmp = cmp_in_column(&l.as_value_ref(), &r.as_value_ref(), &column_info[i]);
+        let (l, r) = (l.as_value_ref(), r.as_value_ref());
+        let key = &column_info[i];
+        let cmp = match &key.collation {
+            CollationSeq::Dialect(_) => try_cmp_in_column(&l, &r, key)?,
+            _ => cmp_in_column(&l, &r, key),
+        };
         if !cmp.is_eq() {
-            return cmp;
+            return Ok(cmp);
         }
     }
-    std::cmp::Ordering::Equal
+    Ok(std::cmp::Ordering::Equal)
 }
 
 pub fn compare_immutable_iter<V, E1, E2>(
@@ -2936,11 +2945,10 @@ where
     Ok(std::cmp::Ordering::Equal)
 }
 
-/// [cmp_in_column] that fails for a stored value its type cannot read.
+/// [cmp_in_column] that fails for a stored value its type cannot read, and
+/// with the error of the comparison code of a dialect.
 pub fn try_cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Result<Ordering> {
-    key.collation.check_stored(*a)?;
-    key.collation.check_stored(*b)?;
-    Ok(cmp_in_column(a, b, key))
+    Ok(cmp_with_sort(key.collation.try_compare(*a, *b)?, a, b, key))
 }
 
 pub fn cmp_in_column(a: &ValueRef, b: &ValueRef, key: &KeyInfo) -> Ordering {
@@ -3478,9 +3486,7 @@ where
         };
 
         let key_info = &index_info.key_info[field_idx];
-        key_info.collation.check_stored(lhs_value)?;
-        key_info.collation.check_stored(*rhs_value)?;
-        let comparison = key_info.collation.compare(lhs_value, *rhs_value);
+        let comparison = key_info.collation.try_compare(lhs_value, *rhs_value)?;
 
         let final_comparison = cmp_with_sort(comparison, &lhs_value, rhs_value, key_info);
 

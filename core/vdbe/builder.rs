@@ -432,6 +432,16 @@ pub struct ProgramBuilder {
     /// more than the level of the parent program for a trigger or foreign key
     /// action program.
     subprogram_depth: usize,
+    /// The register that a [ast::Typed::CaseTest] node reads: the operand of
+    /// the CASE, or the element of the array cast, that is compiled now.
+    #[allow(dead_code, reason = "the typed code of the translator reads it")]
+    pub(crate) case_test_register: Option<usize>,
+    /// The domains whose CHECK constraints are compiled now, the innermost
+    /// last, each with the register of the value that its checks test. A
+    /// [ast::Typed::CoerceToDomainValue] node reads the register of the last
+    /// one.
+    #[allow(dead_code, reason = "the typed code of the translator reads it")]
+    pub(crate) open_domains: Vec<(ast::TypeId, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -984,6 +994,8 @@ impl ProgramBuilder {
             has_materialized_views: false,
             required_permissions: Vec::new(),
             subprogram_depth,
+            case_test_register: None,
+            open_domains: Vec::new(),
         }
     }
 
@@ -2314,6 +2326,10 @@ impl ProgramBuilder {
                 Insn::Program {
                     ignore_jump_target, ..
                 } => resolve(ignore_jump_target, "Program")?,
+                Insn::DialectArrayNext {
+                    target_pc_when_done,
+                    ..
+                } => resolve(target_pc_when_done, "DialectArrayNext")?,
                 _ => {}
             }
         }

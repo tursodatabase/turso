@@ -1,7 +1,7 @@
 use std::{borrow::Borrow, cmp::Ordering, collections::HashMap, hash::Hasher, str::FromStr as _};
 
 use crate::ast::{self, Expr, UnaryOperator};
-use crate::dialect::{CastContext, Dialect, OperandType, OperatorChoice, Untyped};
+use crate::dialect::{CastContext, Dialect, DialectOrdering, OperandType, OperatorChoice, Untyped};
 use icu_collator::{options::CollatorOptions, Collator, CollatorBorrowed};
 use icu_locale::Locale;
 use smallvec::SmallVec;
@@ -41,6 +41,11 @@ pub enum CollationSeq {
     /// decides how every pair of values compares. A comparison gets it when an
     /// operand's type has an order.
     Type(TypeOrdering),
+    /// The order of a type of a dialect that types, which the engine cannot
+    /// compute: the comparison function of the dialect decides how two keys
+    /// that are not NULL compare. The comparison can fail, so a place that
+    /// compares such keys uses [Self::try_compare].
+    Dialect(Arc<DialectOrdering>),
 }
 
 /// How two texts compare under SQLite's comparison.
@@ -101,19 +106,25 @@ impl CollationSeq {
     /// queries that compare with one must not use a hash table.
     #[inline]
     pub const fn can_hash(&self) -> bool {
-        !self.is_custom()
+        !self.is_custom() && !matches!(self, Self::Dialect(_))
     }
 
     pub fn name(&self) -> String {
         match self {
             Self::Text(collation) => collation.name(),
             Self::Type(ordering) => ordering.name().to_string(),
+            Self::Dialect(ordering) => {
+                let function = ordering.order.compare;
+                let function = function.expect("an order of a dialect has a comparison function");
+                format!("function {}", function.0)
+            }
         }
     }
 
     /// Orders two values. With a type's order, as the type orders them.
     /// Otherwise values of different kinds order as NULL, numbers, text,
-    /// blobs, and two texts compare with the text collation.
+    /// blobs, and two texts compare with the text collation. Panics for the
+    /// order of a dialect: [Self::try_compare] compares such keys.
     #[inline(always)]
     pub fn compare(&self, lhs: ValueRef, rhs: ValueRef) -> Ordering {
         match (self, lhs, rhs) {
@@ -122,6 +133,9 @@ impl CollationSeq {
                 collation.compare_strings(lhs.as_str(), rhs.as_str())
             }
             (Self::Text(_), _, _) => lhs.cmp(&rhs),
+            (Self::Dialect(_), _, _) => {
+                unreachable!("the comparison of a dialect can fail: see CollationSeq::try_compare")
+            }
         }
     }
 
@@ -131,6 +145,10 @@ impl CollationSeq {
         match self {
             Self::Type(ordering) => ordering.check_stored(value),
             Self::Text(_) => Ok(()),
+            // The comparison function of a dialect reads the stored value
+            // itself, and its comparison fails for a value that it cannot
+            // read.
+            Self::Dialect(_) => Ok(()),
         }
     }
 
@@ -141,6 +159,22 @@ impl CollationSeq {
         match self {
             Self::Type(ordering) => ordering.compare_operands(lhs, rhs),
             Self::Text(_) => Ok(self.compare(lhs, rhs)),
+            Self::Dialect(ordering) => ordering.compare(lhs, rhs),
+        }
+    }
+
+    /// [Self::compare] of two stored keys. It fails for a stored value that
+    /// the order of its type cannot read, and with the error of the
+    /// comparison function of a dialect.
+    #[inline(always)]
+    pub(crate) fn try_compare(&self, lhs: ValueRef, rhs: ValueRef) -> Result<Ordering> {
+        match self {
+            Self::Text(_) | Self::Type(_) => {
+                self.check_stored(lhs)?;
+                self.check_stored(rhs)?;
+                Ok(self.compare(lhs, rhs))
+            }
+            Self::Dialect(ordering) => ordering.compare(lhs, rhs),
         }
     }
 
@@ -151,6 +185,9 @@ impl CollationSeq {
         let collation = match self {
             Self::Type(ordering) => return ordering.hash(value, hasher),
             Self::Text(collation) => collation,
+            Self::Dialect(_) => {
+                unreachable!("no hash table has a key of a dialect: see CollationSeq::can_hash")
+            }
         };
         const NULL_HASH: u8 = 0;
         const INT_HASH: u8 = 1;
@@ -966,6 +1003,12 @@ pub(crate) fn first_text_collation<'a, 'c, 's: 'c>(
         }
     }
     Ok(TextCollation::Binary)
+}
+
+/// The error of a statement of a dialect that types that needs a comparison
+/// of keys that the engine cannot make as the dialect does.
+pub(crate) fn engine_cannot_compare() -> LimboError {
+    LimboError::NotSupported("a key that the engine cannot compare as the dialect does".to_string())
 }
 
 /// The order that values compared with each other use when one of them has a
