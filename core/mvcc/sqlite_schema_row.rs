@@ -1,6 +1,5 @@
 //! The layout of a `sqlite_schema` record: (type, name, tbl_name, rootpage, sql).
 
-use crate::schema::TURSO_TYPES_TABLE_NAME;
 use crate::types::{
     ImmutableRecord, ImmutableRecordRef, TextRef, TextSubtype, ValueIterator, ValueRef,
 };
@@ -79,10 +78,6 @@ impl<'a> SqliteSchemaRow<'a> {
         ];
         ImmutableRecord::from_values(columns, columns.len())
     }
-
-    fn is_types_table(&self) -> bool {
-        self.row_type == "table" && self.name == TURSO_TYPES_TABLE_NAME
-    }
 }
 
 fn text_column<'a>(value: ValueRef<'a>, column: &str) -> Result<&'a str> {
@@ -92,20 +87,6 @@ fn text_column<'a>(value: ValueRef<'a>, column: &str) -> Result<&'a str> {
             "sqlite_schema {column} must be text, got {other:?}"
         ))),
     }
-}
-
-/// The root page of the types table, if one of the `sqlite_schema` records
-/// in `records` is its row.
-pub(crate) fn types_table_root_page<'a>(
-    records: impl IntoIterator<Item = &'a [u8]>,
-) -> Result<Option<i64>> {
-    for record in records {
-        let row = SqliteSchemaRow::from_record_bytes(record)?;
-        if row.is_types_table() {
-            return Ok(Some(row.root_page));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -194,20 +175,6 @@ mod tests {
             let err = SqliteSchemaRow::from_record_bytes(record.get_payload()).unwrap_err();
             assert!(matches!(err, LimboError::Corrupt(_)), "{err:?}");
         }
-    }
-
-    #[test]
-    fn finds_the_types_table_root_page() {
-        let user_table = table_record("t", 2);
-        let types_table = table_record(TURSO_TYPES_TABLE_NAME, 7);
-        assert_eq!(
-            types_table_root_page([user_table.get_payload()]).unwrap(),
-            None
-        );
-        assert_eq!(
-            types_table_root_page([user_table.get_payload(), types_table.get_payload()]).unwrap(),
-            Some(7)
-        );
     }
 
     #[test]

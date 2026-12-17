@@ -6,9 +6,8 @@
 //! UPDATE action reads it from the resolved key, so that they all find the
 //! same rows.
 
-use crate::dialect::{column_type_refs, DialectTyper, ForeignKeyComparison, KeyColumnTypes};
-use crate::function::Func;
-use crate::schema::{BTreeTable, Column, ForeignKey, Schema};
+use crate::dialect::{DialectTyper, ForeignKeyComparison};
+use crate::schema::{BTreeTable, Column, ForeignKey};
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::affinity::Affinity;
 use crate::Result;
@@ -21,10 +20,6 @@ pub struct ForeignKeyColumn {
     pub(crate) child_pos: usize,
     /// The parent key column.
     pub parent: ParentKeyColumn,
-    /// The collation of the child key column, or None when the column has a
-    /// type of a dialect. The comparison of such a key never converts the
-    /// key, so no search reads the collation of its child column.
-    pub(super) child_collation: Option<CollationSeq>,
     /// The affinity applied when a child key value is compared with a parent
     /// key value, as SQLite compares `parent_col = child_col`.
     pub(crate) comparison_affinity: Affinity,

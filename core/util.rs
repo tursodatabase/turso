@@ -256,6 +256,7 @@ pub fn renamed_automatic_index_name(
 /// Unparsed index that comes from a sql query, i.e not an automatic index
 ///
 /// CREATE INDEX idx ON table_name(sql)
+#[derive(Clone)]
 pub struct UnparsedFromSqlIndex {
     pub table_name: String,
     pub root_page: i64,
@@ -1941,7 +1942,7 @@ pub fn visit_stmt<V: AstVisitor>(stmt: &ast::Stmt, visitor: &mut V) -> Result<()
     Ok(())
 }
 
-pub(crate) use visit_mut::{visit_expr_with_subqueries_mut, visit_stmt_mut};
+pub(crate) use visit_mut::visit_stmt_mut;
 
 /// The mutable walk over a statement: [visit_stmt_mut] and
 /// [visit_expr_with_subqueries_mut] give each expression to a closure, which
@@ -2831,31 +2832,6 @@ pub(crate) fn check_expr_references_column(expr: &ast::Expr, col_name: &str) -> 
         Ok(WalkControl::Continue)
     });
     found
-}
-
-/// The expression of `SELECT <expr>` without FROM or any other clause.
-pub(crate) fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
-    if select.with.is_some()
-        || !select.body.compounds.is_empty()
-        || !select.order_by.is_empty()
-        || select.limit.is_some()
-    {
-        return None;
-    }
-    match &select.body.select {
-        ast::OneSelect::Select {
-            distinctness: None,
-            columns,
-            from: None,
-            where_clause: None,
-            group_by: None,
-            window_clause,
-        } if window_clause.is_empty() => match columns.as_slice() {
-            [ast::ResultColumn::Expr(expr, _)] => Some(expr),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 #[cfg(test)]

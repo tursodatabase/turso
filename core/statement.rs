@@ -1247,6 +1247,13 @@ impl Statement {
             )?
         };
 
+        // The values bound before stay bound, so the dialect decides whether
+        // the new program may read them.
+        conn.dialect_ref().checks().check_reprepared_parameters(
+            self.program.parameters.dialect_types(),
+            new_program.parameters.dialect_types(),
+        )?;
+
         // Save parameters before they are reset
         let parameters = std::mem::take(&mut self.state.parameters);
         let (max_registers, cursor_count) = match self.query_mode {

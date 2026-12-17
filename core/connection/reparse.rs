@@ -121,6 +121,7 @@ impl Connection {
         // the loader swaps our schema with a new clean schema that has the same header cookie
         // before it prepares its first statement.
         let mut loader = SchemaLoader::new(
+            self.clone(),
             Arc::new(fresh),
             load_steps(
                 self,
@@ -249,12 +250,10 @@ mod tests {
             schema.dialect_schema = Some(Arc::new(()));
         })
         .unwrap();
-        let fresh = crate::schema::builtin::schema_builder(
-            crate::schema::ident::SqliteIdentRules::get(),
-            false,
-        )
-        .unwrap()
-        .build();
+        let fresh =
+            crate::schema::builtin::schema_builder(crate::schema::ident::SqliteIdentRules::get())
+                .unwrap()
+                .build();
         assert!(fresh.dialect_schema.is_none());
 
         conn.install_schema_keeping_dialect_schema(&fresh).unwrap();

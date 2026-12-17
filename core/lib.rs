@@ -116,10 +116,6 @@ use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
 pub use translate::alter::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED;
-pub use translate::collate::{
-    GENERATION_EXPRESSION_NOT_IMMUTABLE, INDEX_EXPRESSION_NOT_IMMUTABLE,
-    INDEX_PREDICATE_NOT_IMMUTABLE,
-};
 pub use translate::emitter::TransactionMode;
 use turso_macros::AtomicEnum;
 
@@ -200,7 +196,7 @@ pub use storage::{
     },
 };
 pub use translate::collate::CollationSeq;
-pub use translate::expr::{walk_expr, walk_expr_mut, WalkControl};
+pub use translate::expr::{walk_expr, walk_expr_mut, AnalyzedExpression, WalkControl};
 pub use translate::sequence::{emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write};
 pub use turso_ext::ContextDestructor;
 pub use turso_macros::{
@@ -224,7 +220,7 @@ pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};
 pub use vdbe::insn::{
-    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
+    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral,
 };
 pub use vdbe::metrics::CursorWork;
 pub use vdbe::{
@@ -236,8 +232,6 @@ pub use vtab::{InternalVirtualTable, InternalVirtualTableCursor, VirtualTable};
 
 /// Database index for the main database (always 0 in SQLite).
 pub const MAIN_DB_ID: usize = 0;
-
-mod turso_types_vtab;
 
 /// Database index for the temp database (always 1 in SQLite).
 pub const TEMP_DB_ID: usize = 1;

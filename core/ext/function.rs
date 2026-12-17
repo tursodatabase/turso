@@ -45,7 +45,6 @@ impl ExternalFunc {
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
                 receives_argument_types: false,
                 takes_records: false,
-                returns_argument_type: None,
                 function: Arc::new(function),
             },
         })
@@ -85,31 +84,6 @@ impl ExternalFunc {
             "a function that takes records needs receiving_argument_types"
         );
         *takes_records = true;
-        self
-    }
-
-    /// FIXME(pg-catalog): HACK. Its only callers are date_trunc (index 1), and jsonb_field, jsonb_extract_path and
-    /// jsonb_extract_path_op (index 0) in postgres/frontend/functions.rs. PostgreSQL takes
-    /// a result type from prorettype in pg_proc or oprresult in pg_operator,
-    /// not from an argument. A pg_proc and pg_operator lookup replaces it;
-    /// remove it then.
-    ///
-    /// Gives the function's result the type of the argument at `index`. The
-    /// function returns `Value`, which declares no type of its own.
-    pub fn returning_argument_type(mut self, index: usize) -> Self {
-        let ExtFunc::NativeScalar {
-            return_type,
-            returns_argument_type,
-            ..
-        } = &mut self.func
-        else {
-            panic!("only a native scalar function can return an argument's type");
-        };
-        assert!(
-            return_type.is_none(),
-            "a function that returns an argument's type declares no return type"
-        );
-        *returns_argument_type = Some(index);
         self
     }
 

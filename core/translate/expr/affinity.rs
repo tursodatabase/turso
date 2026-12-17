@@ -62,9 +62,6 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             database: _database,
             table: _table,
         } => Affinity::Integer,
-        ast::Expr::Typed(_) | ast::Expr::Unresolved(_) => {
-            crate::translate::expr::engine_rule_on_dialect_node("affinity rules", expr.into())
-        }
         ast::Expr::Parameter(ast::Parameter {
             kind: ast::ParameterKind::CallerColumn { is_rowid: true, .. },
             ..
@@ -74,9 +71,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             expr: _expr,
         } => {
             if let Some(type_name) = type_name {
-                metadata.cast_affinity(type_name).unwrap_or_else(|| {
-                    Affinity::of_written_type(&crate::util::dequote(&type_name.name))
-                })
+                Affinity::of_written_type(&crate::util::dequote(&type_name.name))
             } else {
                 Affinity::None
             }

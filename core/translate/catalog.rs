@@ -1,11 +1,9 @@
-use std::borrow::Cow;
 use std::cell::RefCell;
 
 use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoIteratorExt;
-use crate::dialect::SqlFunctionLookup;
 use crate::function::Func;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Schema;
@@ -13,10 +11,9 @@ use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::security::roles::{RoleId, UsageRole, UsageState};
 use crate::sync::Arc;
 use crate::util::normalize_ident;
-use crate::{AggregateClause, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
+use crate::{DatabaseCatalog, LimboError, Result, RwLock, SymbolTable};
 
 use super::collate::TextCollation;
-use super::insert::expr_contains_subquery;
 use super::plan::BitSet;
 
 pub(crate) struct CatalogContext<'a> {
@@ -221,10 +218,6 @@ impl<'a> CatalogContext<'a> {
         }
     }
 
-    pub fn schema(&self) -> &Schema {
-        self.schema
-    }
-
     /// The context of a statement that the engine writes about its own
     /// tables while it compiles the statement of this context. It has the
     /// rules of every statement of the engine (see
@@ -267,7 +260,7 @@ impl<'a> CatalogContext<'a> {
         self.has_temp_schema
     }
 
-    pub(crate) fn with_database_scope<T>(
+    fn with_database_scope<T>(
         &self,
         namespace: NamespaceRef,
         kind: &'static str,
@@ -282,7 +275,12 @@ impl<'a> CatalogContext<'a> {
                 kind,
                 object_name,
             });
+        // The definition is stored, so its lookups need no USAGE
+        // ([CatalogContext::lookup_usage_role]). The typer reads the shared
+        // role, so it is None here too.
+        let role = self.usage_role.replace(None);
         let result = f();
+        self.usage_role.replace(role);
         *self.database_scope.borrow_mut() = previous;
         result
     }
@@ -495,18 +493,63 @@ impl<'a> CatalogContext<'a> {
     }
 
     pub(crate) fn resolve_existing_table_named(&self, table_name: &str) -> Result<NamespaceRef> {
-        self.find_existing_table_named(table_name)
-            .ok_or_else(|| LimboError::ParseError(format!("no such object: {table_name}")))
+        let namespace = self
+            .find_existing_table_named(table_name)
+            .ok_or_else(|| LimboError::ParseError(format!("no such object: {table_name}")))?;
+        self.check_names_engine_table(namespace, None, table_name)?;
+        Ok(namespace)
     }
 
     pub(crate) fn find_existing_table(
         &self,
         qualified_name: &ast::QualifiedName,
     ) -> Result<Option<NamespaceRef>> {
-        if qualified_name.namespace.is_some() {
-            return self.resolve_namespace(qualified_name).map(Some);
+        let table_name = qualified_name.name.as_str();
+        let found = match &qualified_name.namespace {
+            Some(_) => Some(self.resolve_namespace(qualified_name)?),
+            None => self.find_existing_table_named(table_name),
+        };
+        if let Some(namespace) = found {
+            let written_namespace = qualified_name.namespace.as_ref().map(ast::Name::as_str);
+            self.check_names_engine_table(namespace, written_namespace, table_name)?;
         }
-        Ok(self.find_existing_table_named(qualified_name.name.as_str()))
+        Ok(found)
+    }
+
+    /// Asks the dialect of the statement whether the statement may name the
+    /// table `table_name`, which a lookup found in `namespace`. The dialect
+    /// decides only for a table that the engine can keep for itself: the
+    /// schema table of a database, or a stored table of the root namespace of
+    /// the main database that has no overlay. A statement of the engine has
+    /// the dialect of the engine, which accepts.
+    fn check_names_engine_table(
+        &self,
+        namespace: NamespaceRef,
+        written_namespace: Option<&str>,
+        table_name: &str,
+    ) -> Result<()> {
+        let is_stored_root_table = || {
+            if !namespace.id.is_root() {
+                return false;
+            }
+            if Self::namespace_of_schema_table(table_name) == Some(namespace) {
+                return true;
+            }
+            namespace.database_id == crate::MAIN_DB_ID
+                && self
+                    .schema
+                    .get_btree_table(namespace.id, table_name)
+                    .is_some()
+                && !self
+                    .symbol_table
+                    .table_overlays
+                    .contains_key(&*self.schema.ident_rules().key(table_name))
+        };
+        self.dialect.checks().check_names_stored_root_table(
+            written_namespace,
+            table_name,
+            &is_stored_root_table,
+        )
     }
 
     fn find_existing_table_named(&self, table_name: &str) -> Option<NamespaceRef> {
@@ -746,6 +789,8 @@ impl<'a> CatalogContext<'a> {
             return self.resolve_namespace_without_usage(qualified_name);
         }
         self.search_order.first().copied().ok_or_else(|| {
+            // FIXME(pg-engine-errors): PostgreSQL's wording, written in core; a typed
+            // `Refusal` variant that the dialect words replaces it.
             LimboError::ParseError("no schema has been selected to create in".to_string())
         })
     }
@@ -773,48 +818,6 @@ impl<'a> CatalogContext<'a> {
     /// else the name the namespace was added under.
     pub(crate) fn name_of_namespace(&self, namespace: NamespaceRef) -> Option<String> {
         self.qualifiers.name_of(namespace)
-    }
-}
-
-impl AggregateClauses {
-    /// The clauses of a function call with these parts.
-    pub(crate) fn new(
-        distinctness: &Option<ast::Distinctness>,
-        order_by: &[ast::SortedColumn],
-        within_group: &[ast::SortedColumn],
-        filter_over: &ast::FunctionTail,
-    ) -> Self {
-        Self {
-            distinct: distinctness.is_some(),
-            order_by: !order_by.is_empty(),
-            within_group: within_group.len(),
-            filter: filter_over.filter_clause.is_some(),
-            over: filter_over.over_clause.is_some(),
-        }
-    }
-
-    /// Whether the call has one of the clauses.
-    fn any(self) -> bool {
-        self.distinct || self.order_by || self.within_group > 0 || self.filter || self.over
-    }
-
-    /// Fails when the call of scalar function `name` has one of the clauses.
-    /// ORDER BY, OVER and FILTER are reported as on a call of a built-in
-    /// scalar function.
-    fn check_scalar_function(self, name: &str) -> Result<()> {
-        let clause = if self.distinct {
-            Some(AggregateClause::Distinct)
-        } else if self.within_group > 0 {
-            Some(AggregateClause::WithinGroup)
-        } else {
-            super::expr::refused_clause(true, self.filter, self.over, self.order_by)
-        };
-        clause.map_or(Ok(()), |clause| {
-            Err(LimboError::InvalidFunctionType {
-                name: name.to_string(),
-                clause,
-            })
-        })
     }
 }
 
@@ -852,58 +855,6 @@ pub(super) fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
         Ok(WalkControl::SkipChildren)
     })?;
     Ok(is_deeper)
-}
-
-/// Fails when `body`, the body of SQL function `name`, calls an aggregate
-/// or window function: a function that is one, or any function with a
-/// clause that only such a function takes. The engine compiles the body in
-/// place of a call of a scalar function. An aggregate in it would compute
-/// one value for the rows of the query that has the call. `dialect` and
-/// `symbol_table` find the functions, as for a statement.
-pub(crate) fn check_sql_function_body(
-    name: &str,
-    body: &ast::Expr,
-    dialect: &dyn crate::dialect::Dialect,
-    symbol_table: &SymbolTable,
-) -> Result<()> {
-    use crate::translate::expr::{walk_expr, WalkControl};
-
-    let mut calls_aggregate = false;
-    walk_expr(body, &mut |expr| {
-        // Only an aggregate takes `*` in place of its arguments.
-        if matches!(expr, ast::Expr::FunctionCallStar { .. }) {
-            calls_aggregate = true;
-        }
-        if let ast::Expr::FunctionCall {
-            name,
-            args,
-            distinctness,
-            order_by,
-            within_group,
-            filter_over,
-            ..
-        } = expr
-        {
-            let has_clause =
-                AggregateClauses::new(distinctness, order_by, within_group, filter_over).any();
-            // A name that is not found is an error of the statement that
-            // calls the function.
-            let is_aggregate = resolve_function(dialect, symbol_table, name.as_str(), args.len())
-                .is_ok_and(|func| {
-                    func.is_some_and(|func| func.is_aggregate() || matches!(func, Func::Window(_)))
-                });
-            if has_clause || is_aggregate {
-                calls_aggregate = true;
-            }
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    if calls_aggregate {
-        return Err(LimboError::NotSupported(format!(
-            "an aggregate or window function in the body of function {name} is not supported"
-        )));
-    }
-    Ok(())
 }
 
 /// The function that a statement names `name` and calls with `arg_count`

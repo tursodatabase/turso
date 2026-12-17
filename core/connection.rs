@@ -1313,7 +1313,10 @@ impl Connection {
     }
 
     /// Prepares `sql`, which is in SQLite syntax whatever the dialect of the
-    /// database is.
+    /// database is. Only the parser is that of SQLite: the statement is a
+    /// statement of the user, so the dialect of the database resolves and
+    /// types it. A statement that the engine writes about its own tables
+    /// needs an engine origin instead: see [`StatementOrigin::is_engine`].
     pub fn prepare_sqlite(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
         self.prepare_with_text(sql, StatementOrigin::Root, SqlText::Engine)
     }
@@ -3050,6 +3053,8 @@ impl Connection {
                     self.db.dialect().as_ref(),
                 ) {
                     Ok(()) => {}
+                    // FIXME(pg-engine-errors): a duplicate found by its text;
+                    // a typed error replaces the match.
                     Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
                     Err(LimboError::ExtensionError(msg)) => {
                         eprintln!("Warning: {msg}");
@@ -3057,21 +3062,21 @@ impl Connection {
                     Err(e) => return Err(e),
                 }
             }
-
-            // The schema already holds every stored type.
-            match schema.populate_types_views_then_indices(
+            match schema.populate_views_then_indices(
                 &self.dialect(),
                 &syms,
-                &[],
                 unbuilt,
                 false,
+                crate::schema::StoredExpressionBind::Now,
             ) {
                 Ok(()) => {}
+                // FIXME(pg-engine-errors): a duplicate found by its text;
+                // a typed error replaces the match.
                 Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
                 Err(LimboError::ExtensionError(msg)) => eprintln!("Warning: {msg}"),
                 Err(e) => return Err(e),
             }
-            Ok(())
+            schema.check_no_pending_tables()
         })?
     }
 
@@ -3139,6 +3144,33 @@ impl Connection {
 
     pub fn current_schema(&self) -> Arc<Schema> {
         self.schema.read().clone()
+    }
+
+    /// The tree of stage 1 of the bind of `expr`, an expression that
+    /// `schema` stores in the namespace `namespace`
+    /// ([crate::translate::expr::analyze_stored_expression]): bound and
+    /// typed, with each call of an SQL function still a call, as the tree
+    /// of parse analysis in PostgreSQL. It is bound by the resolver that
+    /// the load of the schema binds with ([Schema::stored_schema_resolver]).
+    /// A printer of stored expressions reads it. No statement runs it: a
+    /// bind that a statement runs has stage 2 too.
+    pub fn analyze_stored_expression(
+        &self,
+        schema: &Schema,
+        namespace: crate::namespace::NamespaceId,
+        what: crate::AnalyzedExpression<'_>,
+        expr: &ast::Expr,
+    ) -> Result<ast::Expr> {
+        let syms = self.syms.read();
+        let stored_scope = schema.stored_schema_scope();
+        let resolver = schema.stored_schema_resolver(&stored_scope, &syms, self.dialect());
+        let mut expr = expr.clone();
+        let namespace = crate::namespace::NamespaceRef {
+            database_id: crate::MAIN_DB_ID,
+            id: namespace,
+        };
+        crate::translate::expr::analyze_stored_expression(&mut expr, what, namespace, &resolver)?;
+        Ok(expr)
     }
 
     pub fn attached_database_names(&self) -> Vec<String> {
@@ -4037,6 +4069,8 @@ impl Connection {
         name: &str,
     ) -> Result<(NamespaceRef, Arc<crate::schema::Sequence>)> {
         let not_found = |seq_name: &str| {
+            // FIXME(pg-engine-errors): PostgreSQL's wording, written in core; a typed
+            // `Refusal` variant that the dialect words replaces it.
             LimboError::ParseError(format!("sequence \"{seq_name}\" does not exist"))
         };
         let get = |namespace: NamespaceRef, seq_name: &str| {

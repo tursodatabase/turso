@@ -876,9 +876,10 @@ fn assign_new_subquery_output(
             )
         }
     };
-    *plan
-        .select_query_destination_mut()
-        .expect("a subquery must have a query destination") = destination;
+    // Each SELECT of a compound subquery writes to the new storage. A SELECT
+    // that kept the storage of the original would change the value that the
+    // main loop computed, and leave the storage of the copy empty.
+    crate::translate::compound_select::set_select_plan_destination(plan, &destination);
     subquery.query_type = query_type.clone();
     query_type
 }

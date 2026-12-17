@@ -37,14 +37,6 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn foreign_key_comparison_lookup(&self) -> super::ForeignKeyComparisonLookup {
-        |_, _| super::ForeignKeyComparison::StoredValues
-    }
-
     fn unchanged_child_key_check(&self) -> super::UnchangedChildKeyCheck {
         super::UnchangedChildKeyCheck::Always
     }
@@ -114,9 +106,11 @@ impl Dialect for DialectThatCannotParse {
         error.into_sqlite_error()
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(&self, _schema: &Schema, sql: &str, root_page: i64) -> Result<StoredTable> {
         reject_postgres_table_sql(sql)?;
-        BTreeTable::from_stored_sql(self, sql, root_page, false)
+        Ok(StoredTable::Table(Box::new(BTreeTable::from_stored_sql(
+            self, sql, root_page, false,
+        )?)))
     }
 
     fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
@@ -241,10 +235,6 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn unknown_qualifier_is_missing_table(&self) -> bool {
-        false
-    }
-
     fn returning_uses_table_name(&self) -> bool {
         true
     }
@@ -259,6 +249,26 @@ impl Dialect for DialectThatCannotParse {
 
     fn binds_names_at_create(&self) -> bool {
         false
+    }
+
+    fn binds_stored_expressions_after_load_steps(&self) -> bool {
+        false
+    }
+
+    fn stored_expression_bind_failure(
+        &self,
+        _cause: &LimboError,
+        malformed: LimboError,
+    ) -> LimboError {
+        malformed
+    }
+
+    fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError {
+        refusal.sqlite_error()
+    }
+
+    fn row_id_names(&self) -> &'static [&'static str] {
+        &crate::translate::planner::ROWID_STRS
     }
 
     fn relation_name_in_messages(
@@ -386,6 +396,10 @@ impl Dialect for DialectThatCannotParse {
         ForeignKeyOrder::NewestFirst
     }
 
+    fn referenced_key_change(&self) -> super::ReferencedKeyChange {
+        super::ReferencedKeyChange::UnequalValue
+    }
+
     fn checks_restrict_before_actions(&self) -> bool {
         false
     }
@@ -396,6 +410,22 @@ impl Dialect for DialectThatCannotParse {
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
         false
+    }
+
+    fn sequence_named_by<'a>(
+        &self,
+        argument: &'a ast::Expr,
+    ) -> Option<crate::dialect::SequenceArgument<'a>> {
+        match argument {
+            ast::Expr::Literal(ast::Literal::String(text)) => {
+                Some(crate::dialect::SequenceArgument::Name(text))
+            }
+            _ => None,
+        }
+    }
+
+    fn boolean_value_evaluation(&self) -> crate::dialect::BooleanEvaluation {
+        crate::dialect::BooleanEvaluation::BothOperands
     }
 
     fn row_count_evaluation(&self) -> crate::dialect::RowCountEvaluation {
@@ -417,6 +447,14 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
+    fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
+        true
+    }
+
+    fn compound_order_by_terms(&self) -> CompoundOrderByTerms {
+        CompoundOrderByTerms::AnyArm
+    }
+
     fn exists_drops_result_columns(&self, _query: &ExistsQuery) -> bool {
         true
     }
@@ -431,6 +469,11 @@ impl Dialect for DialectThatCannotParse {
 
     fn update_from_set_computes_aggregates(&self) -> bool {
         true
+    }
+
+    fn update_clause_order(&self) -> [crate::dialect::UpdateClause; 3] {
+        use crate::dialect::UpdateClause::*;
+        [Set, Returning, Where]
     }
 
     fn having_makes_query_grouped(&self) -> bool {
@@ -449,10 +492,6 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
-    fn mod_of_integers_is_integer(&self) -> bool {
-        false
-    }
-
     fn sum_counts_infinite_inputs(&self) -> bool {
         false
     }
@@ -465,20 +504,16 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn allows_qualified_columns_in_index_terms(&self) -> bool {
-        false
-    }
-
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        false
-    }
-
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
 
     fn generates_integer_primary_keys(&self) -> bool {
         true
+    }
+
+    fn primary_key_implies_not_null(&self) -> bool {
+        false
     }
 
     fn ctas_declares_registered_types(&self) -> bool {
@@ -508,53 +543,26 @@ impl Dialect for DialectThatCannotParse {
     }
 }
 
-/// This dialect parses no statement, so it types no expression.
-impl DialectTyping for DialectThatCannotParse {
-    fn type_expr(
-        &self,
-        _expr: &mut crate::ast::Expr,
-        _context: &dyn crate::ast::TypingContext,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    fn function(&self, _function: crate::ast::FunctionId) -> crate::dialect::FunctionInfo {
-        unreachable!("DialectThatCannotParse writes no typed calls")
-    }
-
-    fn untyped(&self, _part: crate::dialect::Untyped) -> Result<()> {
-        Ok(())
-    }
-
-    fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
-        None
-    }
-
-    fn can_be_rowid_alias(&self, _ty: &crate::ast::Type) -> bool {
-        false
-    }
-
-    fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
-        unreachable!("DialectThatCannotParse assigns no dialect types")
-    }
-
-    fn coerce(
-        &self,
-        _expr: &crate::ast::Expr,
-        _from: crate::ast::DialectType,
-        _to: crate::ast::DialectType,
-        _context: crate::dialect::CastContext,
-        _engine: &dyn crate::ast::TypingContext,
-    ) -> Option<crate::ast::Expr> {
-        unreachable!("DialectThatCannotParse assigns no dialect types")
-    }
-}
-
 /// Unit tests attach databases through the API, so ATTACH is permitted. This
 /// dialect parses no statement that reaches the other checks, so they accept,
 /// as in SQLite.
 impl DialectChecks for DialectThatCannotParse {
+    fn check_ungrouped_columns<'a>(
+        &self,
+        _first_ungrouped: &dyn Fn() -> Result<Option<crate::dialect::UngroupedColumn<'a>>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn validate_attach(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_reprepared_parameters(
+        &self,
+        _old: Option<&[ast::DialectType]>,
+        _new: Option<&[ast::DialectType]>,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -562,35 +570,24 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_column_type(
+    // Only the PostgreSQL parser makes a declared parameter, and this
+    // dialect has no type that a parameter can declare.
+    fn check_declared_parameter_type(
         &self,
-        _column: &str,
-        _type_def: &TypeDef,
-        _array_dimensions: u32,
+        _schema: &Schema,
+        parameter: &ast::Parameter,
+        ty: &ast::Type,
     ) -> Result<()> {
-        Ok(())
+        Err(crate::LimboError::ParseError(format!(
+            "the type {} of parameter ${} is not a registered type",
+            ty.name, parameter.index
+        )))
     }
 
-    fn check_domain_base_type(&self, _type_def: &TypeDef) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_ctas_column_type(&self, _column: &str, _type_name: Option<&str>) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_string_literal_comparison(&self, _type_name: &str) -> Result<()> {
-        Ok(())
-    }
-
-    fn check_column_default(
-        &self,
-        _column_name: &str,
-        _source: &dyn Fn() -> CastSource,
-        _column_type: &TypeRef,
-        _cast_target: &TypeRef,
-    ) -> Result<()> {
-        Ok(())
+    fn check_reserved_object_name(&self, name: &str) -> Result<()> {
+        Err(crate::LimboError::ParseError(format!(
+            "Object name reserved for internal use: {name}"
+        )))
     }
 
     fn check_foreign_key_target<'a>(
@@ -600,29 +597,27 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
-    fn check_foreign_key_column_types(
+    fn check_join_using_column(
         &self,
-        _schema: &Schema,
-        _fk: &ForeignKey,
-        _child: &BTreeTable,
-        _parent: &BTreeTable,
+        _column: &str,
+        _side_with_name_twice: &dyn Fn() -> Option<JoinSide>,
     ) -> Result<()> {
         Ok(())
     }
 
-    fn check_condition_type(
+    fn check_names_stored_root_table(
         &self,
-        _construct: &str,
-        _condition: &ast::Expr,
-        _source: &dyn Fn() -> CastSource,
-        _domain: &dyn Fn() -> Option<String>,
-        _condition_type: &TypeRef,
+        _namespace: Option<&str>,
+        _table: &str,
+        _is_stored_root_table: &dyn Fn() -> bool,
     ) -> Result<()> {
         Ok(())
     }
 
-    fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
-        Ok(())
+    fn check_qualified_name_in_schema_expression(&self, place: &str) -> Result<()> {
+        Err(LimboError::ParseError(format!(
+            "the \".\" operator prohibited in {place}"
+        )))
     }
 
     fn check_truncate(
@@ -656,6 +651,42 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_insert_value_count(
+        &self,
+        table: &crate::schema::Table,
+        _targets: crate::dialect::InsertTargets,
+        columns: usize,
+        values: usize,
+    ) -> Result<()> {
+        Err(crate::dialect::sqlite_insert_value_count_error(
+            table, columns, values,
+        ))
+    }
+
+    fn check_row_count_column(
+        &self,
+        _clause: &str,
+        _column: &mut dyn FnMut() -> Result<crate::dialect::RowCountColumn>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_conflict_target_predicate(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_collate_clause(&self, _place: crate::dialect::CollatePlace) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_without_rowid_table(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_reads_sequence_as_relation(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn check_schema_expression_is_immutable(
         &self,
         _kind: crate::dialect::SelfReference,
@@ -664,10 +695,44 @@ impl DialectChecks for DialectThatCannotParse {
         Ok(())
     }
 
+    fn check_recursive_term(&self, term: crate::dialect::RecursiveTerm) -> Result<()> {
+        crate::dialect::sqlite_recursive_term_check(term)
+    }
+
     fn check_array_column_type(&self) -> Result<()> {
         Err(LimboError::ParseError(
             "Array column types are not supported in SQLite mode".to_string(),
         ))
+    }
+
+    fn check_column_type(
+        &self,
+        column: &ast::ColumnDefinition,
+        table_name: &str,
+        is_strict: bool,
+    ) -> Result<()> {
+        crate::dialect::sqlite_column_type_check(column, table_name, is_strict)
+    }
+
+    fn check_returning_subquery_reads_target(&self, _table: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_returning_names_from_table(
+        &self,
+        _binds_with_from: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_cte_column_names(
+        &self,
+        cte: &str,
+        columns: usize,
+        names: usize,
+        recursive: bool,
+    ) -> Result<()> {
+        crate::dialect::sqlite_cte_column_names_check(cte, columns, names, recursive)
     }
 }
 

@@ -9,8 +9,8 @@ use super::{
         update::emit_program_for_update,
     },
     expr::{
-        bound_to_table, emit_constraint_values_output, emit_schema_condition_flag,
-        emit_stored_column, emit_table_column, translate_check_constraint_jumps,
+        bound_to_table, emit_schema_condition_flag, emit_stored_column, emit_table_column,
+        emit_typed_constraint_values_output, translate_check_constraint_jumps,
         translate_expr_no_constant_opt, walk_expr, NoConstantOptReason, WalkControl,
     },
     group_by::GroupByMetadata,
@@ -363,21 +363,6 @@ impl SelfTableScope {
             .as_ref()
             .and_then(|affinities| affinities.get(column).copied())
     }
-
-    fn column_type_str(&self, column: usize) -> Option<String> {
-        match &self.context {
-            SelfTableContext::ForDML { table, .. } => {
-                table.columns().get(column).map(|c| c.ty_str.clone())
-            }
-            SelfTableContext::ForSelect {
-                table_ref_id,
-                referenced_tables,
-            } => referenced_tables
-                .find_table_by_internal_id(*table_ref_id)
-                .and_then(|(_, table_ref)| table_ref.columns().get(column))
-                .map(|c| c.ty_str.clone()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -392,7 +377,6 @@ impl Resolver<'static> {
             Box::leak(Box::new(RwLock::new(DatabaseCatalog::new()))),
             Box::leak(Box::new(crate::Qualifiers::default())),
             Box::leak(Box::new(SymbolTable::new())),
-            true,
             DoubleQuotedDml::Enabled,
             Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
             None,
@@ -559,20 +543,6 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Counts a SELECT until the binder leaves its scope.
-    pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
-        let depth = self.fork_shared.query_nesting_depth.get();
-        if self.remaining_query_depth() == 0 {
-            return Err(query_nested_too_deeply_error());
-        }
-        self.fork_shared.query_nesting_depth.set(depth + 1);
-        self.required_permissions.enter_query();
-        Ok(NestedQueryGuard {
-            depth: &self.fork_shared.query_nesting_depth,
-            required_permissions: &self.required_permissions,
-        })
-    }
-
     /// Forks the resolver to compile a statement that the engine writes
     /// about its own tables inside the statement of this resolver, such as
     /// the `UPDATE sqlite_schema` of an `ALTER TABLE`. The statement of the
@@ -595,14 +565,14 @@ impl<'a> Resolver<'a> {
 
     /// Counts a SELECT until the binder leaves its scope.
     pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
-        let depth = self.query_nesting_depth.get();
+        let depth = self.fork_shared.query_nesting_depth.get();
         if self.remaining_query_depth() == 0 {
             return Err(query_nested_too_deeply_error());
         }
-        self.query_nesting_depth.set(depth + 1);
+        self.fork_shared.query_nesting_depth.set(depth + 1);
         self.required_permissions.enter_query();
         Ok(NestedQueryGuard {
-            depth: &self.query_nesting_depth,
+            depth: &self.fork_shared.query_nesting_depth,
             required_permissions: &self.required_permissions,
         })
     }
@@ -671,13 +641,6 @@ impl<'a> Resolver<'a> {
                 .1
                 .btree(),
         }
-    }
-
-    pub(crate) fn self_table_column_type_str(&self, column: usize) -> Option<String> {
-        self.self_table_scope
-            .borrow()
-            .as_ref()
-            .and_then(|scope| scope.column_type_str(column))
     }
 
     /// Like `CatalogContext::with_database_scope`, but for callers that hold `&mut Resolver`
@@ -2563,7 +2526,7 @@ fn emit_check_constraint_bytecode(
                     if resolver.catalog.dialect.constraint_errors_show_values() {
                         let row_names: Vec<&str> =
                             column_mappings.iter().map(|(name, _)| *name).collect();
-                        emit_constraint_values_output(
+                        emit_typed_constraint_values_output(
                             program,
                             resolver,
                             &table,

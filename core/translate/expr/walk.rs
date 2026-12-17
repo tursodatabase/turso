@@ -702,7 +702,7 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
 /// Returns true if this expression calls a function for which
 /// `matches_function` returns true, or has a typed node for which
 /// `matches_typed` returns true. `catalog` resolves the names.
-pub(crate) fn expr_contains_function(
+pub(super) fn expr_contains_function(
     expr: &ast::Expr,
     catalog: &crate::translate::catalog::CatalogContext<'_>,
     matches_function: impl Fn(&Func) -> bool,

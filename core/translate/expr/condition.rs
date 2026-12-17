@@ -103,17 +103,7 @@ pub(super) fn translate_in_list(
     for (i, expr) in rhs.iter().enumerate() {
         let last_condition = i == rhs.len() - 1;
         let rhs_reg = program.alloc_registers(lhs_arity);
-        translate_compared_operand(program, referenced_tables, expr, lhs, rhs_reg, resolver)?;
-        // The left side as it is compared with this element.
-        let lhs_reg = translate_in_lhs_for_element(
-            program,
-            referenced_tables,
-            lhs,
-            lhs_reg,
-            lhs_arity,
-            expr,
-            resolver,
-        )?;
+        translate_compared_operand(program, referenced_tables, expr, rhs_reg, resolver)?;
 
         if lhs_arity == 1 {
             // Scalar comparison path
@@ -569,7 +559,12 @@ fn translate_leaf_condition_expr(
             SubqueryType::RowValue { num_regs, .. } => {
                 if *num_regs != 1 {
                     // A query like SELECT * FROM t WHERE (SELECT ...) must return a single column.
-                    crate::bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
+                    return Err(resolver.catalog.dialect.refusal_error(
+                        crate::dialect::Refusal::ScalarSubqueryColumnCount {
+                            columns: *num_regs,
+                            in_result_list: false,
+                        },
+                    ));
                 }
                 let result_reg = program.alloc_register();
                 translate_expr(program, Some(referenced_tables), expr, result_reg, resolver)?;

@@ -8,9 +8,7 @@ use crate::mvcc::database::{
     RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
     MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
-use crate::mvcc::sqlite_schema_row::{
-    types_table_root_page, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
-};
+use crate::mvcc::sqlite_schema_row::{SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT};
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -3900,7 +3898,6 @@ enum BuildLocalSchemaViewState {
     ReadRecord { rowid: i64 },
     Advance,
     MergeMvccDelta,
-    StartTypesScan,
     Done,
 }
 
@@ -3908,19 +3905,16 @@ pub struct BuildLocalSchemaViewStateMachine<
     Clock: LogicalClock,
     A: ConcurrentAllocator = TursoAllocator,
 > {
-    pager: Arc<Pager>,
-    /// Cursor over the B-tree of the table being scanned.
+    /// Cursor over the B-tree of sqlite_schema.
     cursor: BTreeCursor,
-    /// The table being scanned: sqlite_schema, then the types table.
+    /// The table being scanned: sqlite_schema.
     table_id: MVTableId,
     mvstore: Arc<MvStore<Clock, A>>,
     connection: Arc<Connection>,
     snapshot_ts: u64,
     state: BuildLocalSchemaViewState,
-    /// Rows of the table being scanned, by rowid.
+    /// Rows of sqlite_schema, by rowid.
     rows: HashMap<i64, ImmutableRecordRef<'static>>,
-    /// The sqlite_schema rows, once that scan is done.
-    schema_rows: Option<HashMap<i64, ImmutableRecordRef<'static>>>,
     finalized: bool,
 }
 
@@ -3931,13 +3925,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
         connection: Arc<Connection>,
         snapshot_ts: u64,
     ) -> Self {
-        let cursor = BTreeCursor::new_table(
-            pager.clone(),
-            SQLITE_SCHEMA_ROOT_PAGE,
-            SQLITE_SCHEMA_COLUMN_COUNT,
-        );
+        let cursor =
+            BTreeCursor::new_table(pager, SQLITE_SCHEMA_ROOT_PAGE, SQLITE_SCHEMA_COLUMN_COUNT);
         Self {
-            pager,
             cursor,
             table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
             mvstore,
@@ -3945,7 +3935,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
             snapshot_ts,
             state: BuildLocalSchemaViewState::Rewind,
             rows: HashMap::default(),
-            schema_rows: None,
             finalized: false,
         }
     }
@@ -4077,10 +4066,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                 };
                 let schema = self.mvstore.build_schema_from_rows(
                     &self.connection,
-                    schema_rows
+                    self.rows
                         .iter()
                         .map(|(rowid, record)| (*rowid, record.get_payload())),
-                    &type_sqls,
+                    // FIXME(pg-catalog): the state of the dialect is the one
+                    // of the connection, not the one of the rows of this
+                    // snapshot. A scan of the state tables of the dialect
+                    // at the snapshot would give the rows to pass here.
+                    &[],
                     schema_cookie,
                     &tvfs,
                 )?;

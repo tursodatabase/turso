@@ -1,7 +1,4 @@
 use super::*;
-use crate::dialect::CastDecision;
-use crate::translate::catalog::{AggregateClauses, WrittenCall};
-use crate::types::StrictType;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
 #[derive(Debug)]
@@ -188,6 +185,20 @@ fn translate_expr_by_kind(
             target_register,
             resolver,
         ),
+        ast::Expr::Binary(lhs, operator @ (ast::Operator::And | ast::Operator::Or), rhs)
+            if resolver.catalog.dialect.boolean_value_evaluation()
+                == crate::dialect::BooleanEvaluation::StopWhenDecided =>
+        {
+            typed::translate_and_or(
+                program,
+                referenced_tables,
+                lhs,
+                *operator == ast::Operator::And,
+                rhs,
+                target_register,
+                resolver,
+            )
+        }
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -375,10 +386,10 @@ fn translate_subquery_result_expr(
     resolver: &Resolver,
 ) -> Result<usize> {
     let ast::Expr::SubqueryResult {
-        subquery_id,
         lhs,
         not_in,
         query_type,
+        ..
     } = expr
     else {
         unreachable!("translate_subquery_result_expr expects Expr::SubqueryResult");
@@ -416,42 +427,13 @@ fn translate_subquery_result_expr(
             let lhs_column_count = lhs_columns.len();
             let lhs_column_regs_start = program.alloc_registers(lhs_column_count);
             for (i, lhs_column) in lhs_columns.iter().enumerate() {
-                let read_as = read_untyped_operand_as(lhs_column, resolver.schema(), || {
-                    let column_types = resolver
-                        .subqueries
-                        .in_column_types(*subquery_id)
-                        .ok_or_else(|| {
-                            LimboError::InternalError(format!(
-                                "IN subquery {subquery_id} has no result column types"
-                            ))
-                        })?;
-                    column_types.get(i).cloned().ok_or_else(|| {
-                        LimboError::InternalError(format!(
-                            "IN subquery {subquery_id} has no result column {i}"
-                        ))
-                    })
-                })?;
-                match read_as {
-                    Some(resolved) => {
-                        translate_untyped_operand_as(
-                            program,
-                            referenced_tables,
-                            lhs_column,
-                            &resolved,
-                            lhs_column_regs_start + i,
-                            resolver,
-                        )?;
-                    }
-                    None => {
-                        translate_expr(
-                            program,
-                            referenced_tables,
-                            lhs_column,
-                            lhs_column_regs_start + i,
-                            resolver,
-                        )?;
-                    }
-                }
+                translate_expr(
+                    program,
+                    referenced_tables,
+                    lhs_column,
+                    lhs_column_regs_start + i,
+                    resolver,
+                )?;
             }
             // The NULL checks come after every column is loaded, because the
             // scan at label_null_rewind compares all of them.
@@ -621,9 +603,16 @@ fn translate_subquery_result_expr(
             row_count_reg,
         } => {
             if *num_regs != 1 {
-                crate::bail_parse_error!("sub-select returns {num_regs} columns - expected 1");
+                return Err(resolver.catalog.dialect.refusal_error(
+                    crate::dialect::Refusal::ScalarSubqueryColumnCount {
+                        columns: *num_regs,
+                        in_result_list: false,
+                    },
+                ));
             }
             if let Some(row_count_reg) = *row_count_reg {
+                // FIXME(pg-engine-errors): 21000 from this text;
+                // a Halt with a typed error replaces it.
                 program.emit_insn(Insn::HaltIfNull {
                     constraint_info: None,
                     target_reg: row_count_reg,
@@ -736,14 +725,6 @@ fn translate_case_expr(
     // case statement we're processing.
     let base_reg = base.as_ref().map(|_| program.alloc_register());
     let expr_reg = program.alloc_register();
-    let values_type = untyped_values_type(
-        when_then_pairs
-            .iter()
-            .map(|(_, then)| then.as_ref())
-            .chain(else_expr.as_deref()),
-        referenced_tables,
-        resolver,
-    )?;
     if let Some(base_expr) = base {
         translate_expr(
             program,
@@ -754,35 +735,14 @@ fn translate_case_expr(
         )?;
     };
     for (when_expr, then_expr) in when_then_pairs {
-        let when_type = match base {
-            Some(base_expr) => {
-                untyped_operand_type(when_expr, base_expr, referenced_tables, resolver)?
-            }
-            None => None,
-        };
-        // A WHEN value read as a value of the base's type gets its own
-        // register, so its conversion is computed once.
-        let when_reg = match when_type {
-            Some(resolved) => {
-                let reg = program.alloc_register();
-                translate_untyped_operand_as(
-                    program,
-                    referenced_tables,
-                    when_expr,
-                    &resolved,
-                    reg,
-                    resolver,
-                )?
-            }
-            None => translate_expr_no_constant_opt(
-                program,
-                referenced_tables,
-                when_expr,
-                expr_reg,
-                resolver,
-                NoConstantOptReason::RegisterReuse,
-            )?,
-        };
+        let when_reg = translate_expr_no_constant_opt(
+            program,
+            referenced_tables,
+            when_expr,
+            expr_reg,
+            resolver,
+            NoConstantOptReason::RegisterReuse,
+        )?;
         match base_reg {
             // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
             Some(base_reg) => program.emit_insn(Insn::Ne {
@@ -813,13 +773,13 @@ fn translate_case_expr(
             }),
         };
         // THEN...
-        translate_returned_value(
+        translate_expr_no_constant_opt(
             program,
             referenced_tables,
             then_expr,
-            values_type.as_ref(),
             target_register,
             resolver,
+            NoConstantOptReason::RegisterReuse,
         )?;
         program.emit_insn(Insn::Goto {
             target_pc: return_label,
@@ -831,13 +791,13 @@ fn translate_case_expr(
     }
     match else_expr {
         Some(expr) => {
-            translate_returned_value(
+            translate_expr_no_constant_opt(
                 program,
                 referenced_tables,
                 expr,
-                values_type.as_ref(),
                 target_register,
                 resolver,
+                NoConstantOptReason::RegisterReuse,
             )?;
         }
         // If ELSE isn't specified, it means ELSE null.
@@ -1028,34 +988,17 @@ fn translate_function_call_expr(
 ) -> Result<usize> {
     let ast::Expr::FunctionCall {
         name,
-        distinctness,
+        distinctness: _,
         args,
         filter_over,
-        order_by,
-        within_group,
+        order_by: _,
+        within_group: _,
         schema_expr,
     } = expr
     else {
         unreachable!("translate_function_call_expr expects Expr::FunctionCall");
     };
     let args_count = args.len();
-    // Binding inlines the calls it sees. An expression that is compiled
-    // without binding, like a column default, gets here.
-    if let Some(inlined) = resolver.catalog.inline_function_call(
-        name.as_str(),
-        args,
-        AggregateClauses::new(distinctness, order_by, within_group, filter_over),
-        program.depth_of_compiled_expr(),
-        WrittenCall::InDefinition,
-    )? {
-        return translate_expr(
-            program,
-            referenced_tables,
-            &inlined,
-            target_register,
-            resolver,
-        );
-    }
     let Some(func) = resolver.resolve_function(name.as_str(), args_count)? else {
         crate::bail_parse_error!("no such function: {}", name.as_str());
     };
@@ -1252,19 +1195,14 @@ fn translate_function_call_expr(
                     // coalesce function is implemented as a series of not null checks
                     // whenever a not null check succeeds, we jump to the end of the series
                     let label_coalesce_end = program.allocate_label();
-                    let values_type = untyped_values_type(
-                        args.iter().map(|arg| arg.as_ref()),
-                        referenced_tables,
-                        resolver,
-                    )?;
                     for (index, arg) in args.iter().enumerate() {
-                        let reg = translate_returned_value(
+                        let reg = translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             arg,
-                            values_type.as_ref(),
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                         if index < args.len() - 1 {
                             program.emit_insn(Insn::NotNull {
@@ -1335,20 +1273,14 @@ fn translate_function_call_expr(
                             srf.to_string()
                         );
                     }
-
-                    let values_type = untyped_values_type(
-                        args.iter().map(|arg| arg.as_ref()),
-                        referenced_tables,
-                        resolver,
-                    )?;
                     let temp_reg = program.alloc_register();
-                    translate_returned_value(
+                    translate_expr_no_constant_opt(
                         program,
                         referenced_tables,
                         &args[0],
-                        values_type.as_ref(),
                         temp_reg,
                         resolver,
+                        NoConstantOptReason::RegisterReuse,
                     )?;
                     let before_copy_label = program.allocate_label();
                     program.emit_insn(Insn::NotNull {
@@ -1356,13 +1288,13 @@ fn translate_function_call_expr(
                         target_pc: before_copy_label,
                     });
 
-                    translate_returned_value(
+                    translate_expr_no_constant_opt(
                         program,
                         referenced_tables,
                         &args[1],
-                        values_type.as_ref(),
                         temp_reg,
                         resolver,
+                        NoConstantOptReason::RegisterReuse,
                     )?;
                     program.preassign_label_to_next_insn(before_copy_label);
                     program.emit_insn(Insn::Copy {
@@ -1378,11 +1310,6 @@ fn translate_function_call_expr(
 
                     let iif_end_label = program.allocate_label();
                     let condition_reg = program.alloc_register();
-                    let values_type = untyped_values_type(
-                        iif_values(args).map(|arg| arg.as_ref()),
-                        referenced_tables,
-                        resolver,
-                    )?;
 
                     for pair in args.chunks_exact(2) {
                         let condition_expr = &pair[0];
@@ -1404,13 +1331,13 @@ fn translate_function_call_expr(
                             jump_if_null: true,
                         });
 
-                        translate_returned_value(
+                        translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             value_expr,
-                            values_type.as_ref(),
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                         program.emit_insn(Insn::Goto {
                             target_pc: iif_end_label,
@@ -1420,13 +1347,13 @@ fn translate_function_call_expr(
                     }
 
                     if args.len() % 2 != 0 {
-                        translate_returned_value(
+                        translate_expr_no_constant_opt(
                             program,
                             referenced_tables,
                             args.last().unwrap(),
-                            values_type.as_ref(),
                             target_register,
                             resolver,
+                            NoConstantOptReason::RegisterReuse,
                         )?;
                     } else {
                         program.emit_insn(Insn::Null {
@@ -1593,12 +1520,17 @@ fn translate_function_call_expr(
                     let first_reg = program.alloc_register();
                     let second_reg = program.alloc_register();
                     if matches!(srf, ScalarFunc::Nullif) {
-                        translate_compared_pair(
+                        translate_compared_operand(
                             program,
                             referenced_tables,
                             &args[0],
-                            &args[1],
                             first_reg,
+                            resolver,
+                        )?;
+                        translate_compared_operand(
+                            program,
+                            referenced_tables,
+                            &args[1],
                             second_reg,
                             resolver,
                         )?;

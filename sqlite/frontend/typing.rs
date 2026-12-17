@@ -21,7 +21,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::Cast {
             type_name: Some(type_name),
             ..
-        } => cast_type(type_name, typer.schema()),
+        } => cast_type(type_name),
         ast::Expr::Unary(op, inner) => match op {
             ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Boolean),
             ast::UnaryOperator::BitwiseNot => ExprType::Builtin(BuiltinType::Integer),
@@ -213,7 +213,6 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
         Func::Scalar(ScalarFunc::StringToArray) => {
             ExprType::array(ExprType::Builtin(BuiltinType::Text), 1)
         }
-        Func::Scalar(ScalarFunc::Record) => typer.record_type(args),
         Func::Agg(AggFunc::ArrayAgg) => ExprType::array(
             args.first()
                 .map_or(ExprType::Builtin(BuiltinType::Any), |arg| {
@@ -239,7 +238,6 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
     match result_type {
         ResultType::Declared(return_type) => declared_return_type(return_type, args, typer),
         ResultType::FirstArgument => first_argument().unwrap_or(any),
-        ResultType::Argument(index) => args.get(index).map_or(any, |arg| typer.type_of(arg)),
         ResultType::OneOfTheArguments => common_type(args.iter().map(|arg| arg.as_ref()), typer),
         ResultType::OneOfTheIifValues => {
             common_type(iif_values(args).map(|arg| arg.as_ref()), typer)
@@ -333,11 +331,7 @@ fn declared_return_type(
 /// that a decimal written in the statement mixed with an integer stays a
 /// decimal. String literals count as text. Any other mix is `Any`.
 fn common_type<'e>(exprs: impl Iterator<Item = &'e ast::Expr>, typer: &ExprTyper) -> ExprType {
-    let exprs: Vec<&ast::Expr> = exprs.collect();
-    if let Some(ty) = typer.chosen_common_type(&exprs) {
-        return ty;
-    }
-    common_of_types(exprs.into_iter().map(|expr| typer.type_of(expr)))
+    common_of_types(exprs.map(|expr| typer.type_of(expr)))
 }
 
 fn common_of_types(types: impl Iterator<Item = ExprType>) -> ExprType {

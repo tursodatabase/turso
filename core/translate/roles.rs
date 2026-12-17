@@ -1097,15 +1097,20 @@ pub fn translate_grant(
         let Some((namespace, kind)) =
             crate::translate::alter::owned_relation(resolver, qualified_name, &normalized_name)
         else {
-            bail_parse_error!(
-                "relation \"{}\" does not exist",
-                crate::util::table_name_for_error(qualified_name)
-            );
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::MissingRelation {
+                    name: &crate::util::table_name_for_error(qualified_name),
+                },
+            ));
         };
         if kind == ast::RelationKind::Index {
+            // FIXME(pg-engine-errors): PostgreSQL's wording, written in core; a typed
+            // `Refusal` variant that the dialect words replaces it.
             bail_parse_error!("\"{normalized_name}\" is an index");
         }
         if *on_sequences && kind != ast::RelationKind::Sequence {
+            // FIXME(pg-engine-errors): PostgreSQL's wording, written in core; a typed
+            // `Refusal` variant that the dialect words replaces it.
             bail_parse_error!("\"{normalized_name}\" is not a sequence");
         }
         // Only the main database has dialect schema state to store the

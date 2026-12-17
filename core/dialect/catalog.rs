@@ -15,10 +15,7 @@ use crate::{
         sequence::emit_disk_read_nextval,
     },
     util::renamed_automatic_index_name,
-    vdbe::{
-        builder::ProgramBuilder,
-        insn::{Insn, TypeText},
-    },
+    vdbe::{builder::ProgramBuilder, insn::Insn},
     Connection, LimboError, Result, Value, MAIN_DB_ID,
 };
 use std::{cell::Cell, sync::Arc};
@@ -114,6 +111,32 @@ impl<'a> CmdContext<'a> {
     /// the schema of the function, as in the CHECK constraint of a table.
     pub fn check_domain_constraint(&self, mut check: ast::Expr) -> Result<()> {
         crate::translate::expr::bind_domain_check(&mut check, false, self.resolver)
+    }
+
+    /// The tree of stage 1 of the bind of `expr`, an expression that the
+    /// statement stores in the namespace `namespace` of its database. It is
+    /// the tree that [Connection::analyze_stored_expression] gives for an
+    /// expression that the schema has. The schema does not have this
+    /// expression yet, so the resolver of the statement binds it. A catalog
+    /// reads the tree to find the objects that the expression depends on.
+    pub fn analyze_new_expression(
+        &self,
+        namespace: NamespaceId,
+        what: crate::AnalyzedExpression<'_>,
+        expr: &ast::Expr,
+    ) -> Result<ast::Expr> {
+        let mut expr = expr.clone();
+        let namespace = NamespaceRef {
+            database_id: self.database_id,
+            id: namespace,
+        };
+        crate::translate::expr::analyze_stored_expression(
+            &mut expr,
+            what,
+            namespace,
+            self.resolver,
+        )?;
+        Ok(expr)
     }
 
     /// Emits the bytecode that takes the next value of the sequence `name`
@@ -328,6 +351,9 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
+    /// The text of the statement, in the syntax of the dialect that parsed
+    /// it.
+    pub input: &'a str,
     /// The index as the engine resolved the statement: which key is a
     /// column of the table and which is an expression. Its root page is not
     /// known yet.

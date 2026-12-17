@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use crate::dialect::Dialect;
 use crate::numeric::Numeric;
-use crate::types::{TextOutput, Value};
+use crate::types::Value;
 use crate::vdbe::array_value::{
     inner_array, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND, MAX_DIMENSIONS,
 };
@@ -316,12 +316,7 @@ fn skip_whitespace(chars: &mut Chars<'_>) {
 /// - Text elements → double-quoted if they contain special chars, unquoted otherwise
 /// - Numeric elements → unquoted
 /// - Blob elements → as `dialect` writes them
-/// - Other elements → as `element_output` writes them, when there is one
-pub(crate) fn serialize_array_from_blob(
-    blob: &[u8],
-    dialect: &dyn Dialect,
-    element_output: Option<TextOutput>,
-) -> Result<String> {
+pub(crate) fn serialize_array_from_blob(blob: &[u8], dialect: &dyn Dialect) -> Result<String> {
     let view = ArrayView::parse(blob)?;
     let mut result = String::new();
     let shape = ArrayValue::decode(blob)?.shape()?;
@@ -374,13 +369,7 @@ fn write_value_ref_pg(
     result: &mut String,
     val: &crate::ValueRef<'_>,
     dialect: &dyn Dialect,
-    element_output: Option<&TextOutput>,
 ) -> Result<()> {
-    if let (Some(output), false) = (element_output, matches!(val, crate::ValueRef::Null)) {
-        let text = output.write(&Value::try_from(*val)?)?;
-        write_pg_text_element(result, &text);
-        return Ok(());
-    }
     match val {
         crate::ValueRef::Null => result.push_str("NULL"),
         crate::ValueRef::Numeric(Numeric::Integer(n)) => {
@@ -519,7 +508,6 @@ mod tests {
             let written = serialize_array_from_blob(
                 &blob,
                 &crate::dialect::cannot_parse::DialectThatCannotParse,
-                None,
             )
             .unwrap();
             assert_eq!(written, text);
@@ -617,7 +605,7 @@ mod tests {
         for (lower_bound, expected) in [(1, "{1,2}"), (0, "[0:1]={1,2}"), (-3, "[-3:-2]={1,2}")] {
             let blob = bounded_blob(lower_bound, &elements);
             assert_eq!(
-                serialize_array_from_blob(&blob, &dialect, None).unwrap(),
+                serialize_array_from_blob(&blob, &dialect).unwrap(),
                 expected
             );
         }

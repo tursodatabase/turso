@@ -5,8 +5,7 @@ use crate::turso_assert;
 use tracing::{instrument, Level};
 
 use super::collate::{
-    check_collate_operand, check_expr_collation, comparison_collation, first_collation,
-    in_list_collation, CollationSeq,
+    check_collate_operand, comparison_collation, first_collation, in_list_collation, CollationSeq,
 };
 use super::emitter::Resolver;
 use super::expr_context::{ExprContext, ExprProperties};
@@ -121,11 +120,12 @@ pub(crate) use emission::{
     seed_returning_row_image_in_cache,
 };
 pub use metadata::ConditionMetadata;
-pub(crate) use translator::is_sqlite_cast_to;
 pub use translator::{
     resolve_expr, translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
 };
-pub(crate) use typed::{assert_no_engine_code, translate_row_count, with_case_test};
+pub(crate) use typed::{
+    assert_no_engine_code, emit_typed_constraint_values_output, translate_row_count, with_case_test,
+};
 pub use utils::{
     as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,
     skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
@@ -134,15 +134,12 @@ pub(crate) use utils::{
     as_typed_any_of_list, as_typed_operator, column_reference_name, in_list_operands,
 };
 pub use vectors::expr_vector_size;
-pub(crate) use walk::{
-    expr_contains_function, expression_can_fail_on_input, is_volatile_function,
-    typed_node_volatility,
-};
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
     expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
     WalkControl,
 };
+pub(crate) use walk::{expression_can_fail_on_input, typed_node_volatility};
 
 /// Stops when a rule of the engine is asked about a node of a dialect that
 /// types. `node` is the name of its variant. The dialect decides everything about such a node, so a caller

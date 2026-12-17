@@ -188,18 +188,10 @@ impl PartialOrd for ArrayElements {
 
 impl Ord for ArrayElements {
     fn cmp(&self, other: &Self) -> Ordering {
-        let by_length = if self.3 {
-            self.1.len().cmp(&other.1.len())
-        } else {
-            Ordering::Equal
-        };
-        by_length
-            .then_with(|| {
-                self.1
-                    .iter()
-                    .map(null_last_key)
-                    .cmp(other.1.iter().map(null_last_key))
-            })
+        self.1
+            .iter()
+            .map(null_last_key)
+            .cmp(other.1.iter().map(null_last_key))
             .then(self.0.dimensions.cmp(&other.0.dimensions))
             .then_with(|| {
                 let lengths =
@@ -365,15 +357,11 @@ mod tests {
         static FIRST: OrderingDef = OrderingDef {
             name: "same_name",
             compare: |_, _| Ordering::Equal,
-            compare_operands: None,
-            reads_text_operands: true,
             hash: |_, _| {},
         };
         static SECOND: OrderingDef = OrderingDef {
             name: "same_name",
             compare: |_, _| Ordering::Equal,
-            compare_operands: None,
-            reads_text_operands: true,
             hash: |_, _| {},
         };
         assert_eq!(TypeOrdering::new(&FIRST), TypeOrdering::new(&FIRST));

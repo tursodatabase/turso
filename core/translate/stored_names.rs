@@ -1,15 +1,18 @@
 //! Binds the names in the expressions that a statement stores in the schema:
-//! a default, a CHECK constraint, a policy or the query of a view. A name
-//! that is looked up by the search path gets the namespace that it resolves
-//! to when the object is made, so the stored expression keeps its sequence
-//! or function after the search path changes.
+//! a default or a CHECK constraint. A name that is looked up by the search
+//! path gets the namespace that it resolves to when the object is made, so
+//! the stored expression keeps its sequence or function after the search
+//! path changes.
 
 use crate::ast;
+use crate::dialect::CallSchema;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::translate::sequence::bind_sequence_call;
 use crate::util::rewrite_select_expressions;
-use crate::Result;
+use crate::{LimboError, Result};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a statement that makes an object stores for the names in the
 /// expressions of the object.
@@ -23,11 +26,12 @@ pub enum StoredNames {
     Bound,
 }
 
-/// Qualifies each sequence, and each SQL function of the dialect,
-/// named without a schema in the expressions that `stmt` stores in the
-/// schema with the schema it resolves to now, so the expressions keep that
-/// sequence or function after the search path changes. A dialect that does
-/// not bind names when an object is made keeps them as written.
+/// Qualifies each sequence named without a schema in the expressions that
+/// `stmt` stores in the schema with the schema it resolves to now, so the
+/// expressions keep that sequence after the search path changes. The text
+/// of the statement gets the schema of each function
+/// ([statement_with_call_schemas]). A dialect that does not bind names when
+/// an object is made keeps them as written.
 pub(crate) fn bind_names_in_stored_expressions(
     stmt: &mut ast::Stmt,
     resolver: &Resolver,
@@ -229,14 +233,7 @@ fn bind_names_in_column_constraints(
 fn bind_names(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
     let mut bound = false;
     walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
-        bound |= bind_sequence_call(expr, resolver);
-        bound |= bind_function_name(expr, resolver)?;
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            bound |= bind_names_in_select(select, resolver)?;
-        }
+        bound |= bind_name(expr, resolver)?;
         Ok(WalkControl::Continue)
     })?;
     Ok(bound)
@@ -245,34 +242,21 @@ fn bind_names(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
 fn bind_names_in_select(select: &mut ast::Select, resolver: &Resolver) -> Result<bool> {
     let mut bound = false;
     rewrite_select_expressions(select, &mut |expr: &mut ast::Expr| {
-        bound |= bind_sequence_call(expr, resolver);
-        bound |= bind_function_name(expr, resolver)?;
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            bound |= bind_names_in_select(select, resolver)?;
-        }
+        bound |= bind_name(expr, resolver)?;
         Ok(())
     })?;
     Ok(bound)
 }
 
-/// Gives the call `expr` of an SQL function the name that finds the function
-/// with any search path. Returns whether the name changed.
-fn bind_function_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
-    let ast::Expr::FunctionCall { name, args, .. } = expr else {
-        return Ok(false);
-    };
-    let Some(function) = resolver
-        .catalog
-        .resolve_sql_function(name.as_str(), args.len())?
-    else {
-        return Ok(false);
-    };
-    if function.qualified_name == name.as_str() {
-        return Ok(false);
+/// Binds the name of the sequence of the call `expr`, and the names in the
+/// query of the subquery `expr`. Returns whether a name changed.
+fn bind_name(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
+    let mut bound = bind_sequence_call(expr, resolver);
+    if let ast::Expr::Subquery(select)
+    | ast::Expr::Exists(select)
+    | ast::Expr::InSelect { rhs: select, .. } = expr
+    {
+        bound |= bind_names_in_select(select, resolver)?;
     }
-    *name = ast::Name::exact(function.qualified_name);
-    Ok(true)
+    Ok(bound)
 }

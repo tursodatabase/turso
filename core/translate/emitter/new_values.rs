@@ -72,26 +72,11 @@ pub(in crate::translate) fn emit_input_conversion(
             StatementValues::All => None,
             StatementValues::Only(columns) => Some(columns),
         };
-        for (i, column) in table.columns().iter().enumerate() {
-            let statement_gave_value = match only_columns {
-                Some(columns) => columns.get(i),
-                None => !column.is_generated(),
-            };
-            if statement_gave_value {
-                let source = || sources.get(i).cloned().unwrap_or(CastSource::Unnamed);
-                let reg = layout.to_register(start_reg, i);
-                emit_assignment_cast(program, resolver, column, reg, &source)?;
-            }
-        }
         program.emit_insn(Insn::TypeCheck {
             start_reg,
             count: layout.num_non_virtual_cols(),
             check_generated: false,
-            table_reference: BTreeTable::input_type_check_table_ref(
-                table,
-                resolver.schema(),
-                only_columns,
-            )?,
+            table_reference: BTreeTable::input_type_check_table_ref(table, only_columns)?,
         });
         return Ok(());
     }

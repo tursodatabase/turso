@@ -2,9 +2,8 @@
 //! that runs the statements of each step.
 
 use crate::connection::Connection;
-use crate::namespace::NamespaceId;
 use crate::schema::{
-    Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes, TURSO_TYPES_TABLE_NAME,
+    Schema, Sequence, SequencesByNamespace, StoredExpressionBind, UnbuiltViewsAndIndexes,
 };
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
@@ -110,6 +109,21 @@ impl SchemaLoad {
     pub fn schema_mut(&mut self) -> Result<&mut Schema> {
         Ok(Schema::try_make_mut(&mut self.schema)?)
     }
+
+    /// Part of the workaround at [crate::dialect::StoredTable::Wait]:
+    /// builds the tables that were put aside, and the views and indexes put
+    /// aside with them. The PostgreSQL frontend calls it in a load step,
+    /// after it put its state in the schema.
+    // FIXME(pg-schema-load): deleted with [crate::dialect::StoredTable::Wait].
+    pub fn load_pending_tables(&mut self) -> Result<()> {
+        if !self.schema.has_pending_tables() {
+            return Ok(());
+        }
+        let conn = self.conn.clone();
+        let dialect = conn.db.dialect();
+        let syms = conn.syms.read();
+        Schema::try_make_mut(&mut self.schema)?.load_pending_tables(&dialect, &syms)
+    }
 }
 
 /// Runs the steps of a schema load one after the other. It holds what is
@@ -145,12 +159,13 @@ pub(crate) enum SchemaInstall {
 
 impl SchemaLoader {
     pub(crate) fn new(
+        conn: Arc<Connection>,
         schema: Arc<Schema>,
         steps: Vec<Box<dyn LoadStep>>,
         install: SchemaInstall,
     ) -> Self {
         Self {
-            load: SchemaLoad::new(schema),
+            load: SchemaLoad::new(schema, conn),
             steps: steps.into(),
             statement: None,
             install,
@@ -163,6 +178,8 @@ impl SchemaLoader {
     pub(crate) fn run(&mut self, conn: &Arc<Connection>) -> IOResultOr<()> {
         loop {
             if self.statement.is_none() && !self.prepare_next_statement(conn)? {
+                // A dialect that makes a table wait must load it in a step.
+                self.load.schema.check_no_pending_tables()?;
                 return Ok(IOResult::Done(()));
             }
             let step = self
@@ -586,6 +603,7 @@ impl LoadStep for StoredExpressions {
 mod tests {
     use super::*;
     use crate::dialect::cannot_parse::DialectThatCannotParse;
+    use crate::namespace::NamespaceId;
     use crate::security::roles::SessionRole;
     use crate::sync::atomic::{AtomicBool, Ordering};
     use crate::sync::Mutex;
@@ -666,6 +684,7 @@ mod tests {
             assert_eq!(conn.mvcc_enabled(), mvcc);
             let found = Arc::new(AtomicBool::new(false));
             let mut loader = SchemaLoader::new(
+                conn.clone(),
                 db.schema.lock().clone(),
                 vec![
                     Box::new(NamesANamespace::default()),
@@ -701,6 +720,7 @@ mod tests {
             .unwrap();
         let shared = db.schema.lock().clone();
         let mut loader = SchemaLoader::new(
+            conn.clone(),
             shared.clone(),
             load_steps(&conn, StepsFor::Open),
             SchemaInstall::Shared,
@@ -779,15 +799,14 @@ mod tests {
             schema.dialect_schema = Some(Arc::new("loaded before the reload"));
         })
         .unwrap();
-        let mut fresh = crate::schema::builtin::schema_builder(
-            crate::schema::ident::SqliteIdentRules::get(),
-            false,
-        )
-        .unwrap()
-        .build();
+        let mut fresh =
+            crate::schema::builtin::schema_builder(crate::schema::ident::SqliteIdentRules::get())
+                .unwrap()
+                .build();
         fresh.schema_version = conn.schema.read().schema_version;
         let seen = Arc::new(Mutex::new(None));
         let mut loader = SchemaLoader::new(
+            conn.clone(),
             Arc::new(fresh),
             vec![
                 Box::new(StoresADialectSchema {

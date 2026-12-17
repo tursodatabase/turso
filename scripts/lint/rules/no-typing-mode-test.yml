@@ -73,7 +73,7 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(analyze_names|analyze_self_reference)$
+            regex: ^(analyze_names)$
 ---
 # Root, not folded into analyze_names. BETWEEN in WHERE is rewritten to
 # two comparisons before the bind, only with no typer: the typer writes
@@ -116,7 +116,7 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(validate|check_column_type)$
+            regex: ^(validate)$
 ---
 # Root, not folded into declared_value_type. The word HIDDEN in the
 # declared type of a column of a virtual table is taken out before the
@@ -158,7 +158,7 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(resolve_sorted_columns_with_catalog|translate_create_index)$
+            regex: ^(resolve_sorted_columns_with_catalog)$
 ---
 # A named gap, FIXME(pg-opfamily). The rewrite writes an equality of the
 # engine and reads the engine's comparison rules. The optimizer seam owns
@@ -181,7 +181,7 @@ rule:
             field: name
             regex: ^(rewrite_correlated_subqueries)$
 ---
-# Three places.
+# Two places.
 # parse_named_table: a function in FROM. One syntax node
 # (SelectTable::TableCall) has two meanings: a table-valued function of
 # the engine, or a function that the typer chooses. It goes when the
@@ -206,4 +206,4 @@ rule:
           kind: function_item
           has:
             field: name
-            regex: ^(parse_named_table|parenthesized_join_output_columns|plan_join_constraint)$
+            regex: ^(parse_named_table|parenthesized_join_output_columns)$

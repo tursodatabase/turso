@@ -1924,6 +1924,7 @@ impl Database {
                     // to the shared schema before the whole schema is read.
                     let loader = state.schema_loader.get_or_insert_with(|| {
                         SchemaLoader::new(
+                            conn.clone(),
                             db.schema.lock().clone(),
                             load_steps(conn, StepsFor::Open),
                             SchemaInstall::Shared,

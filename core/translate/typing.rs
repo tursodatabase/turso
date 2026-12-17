@@ -535,7 +535,35 @@ impl StatementTyping {
             typer: RefCell::new(typer),
             subquery_columns: RefCell::default(),
             aggregates: RefCell::default(),
+            written_calls: RefCell::default(),
         }
+    }
+
+    /// Starts to keep the function of each call that the statement writes
+    /// without a schema.
+    fn keep_written_calls(&self) {
+        self.written_calls.borrow_mut().get_or_insert_default();
+    }
+
+    /// Whether the statement stores the schema of the function of each call
+    /// that it writes without one.
+    pub(super) fn keeps_written_calls(&self) -> bool {
+        self.written_calls.borrow().is_some()
+    }
+
+    /// Keeps `call`, a call that the statement writes without a schema.
+    pub(super) fn add_written_call(&self, call: WrittenCall) {
+        self.written_calls
+            .borrow_mut()
+            .as_mut()
+            .expect("the statement keeps its written calls")
+            .push(call);
+    }
+
+    /// The calls of [Self::add_written_call], or nothing when the statement
+    /// does not keep them.
+    fn written_calls(&self) -> Vec<WrittenCall> {
+        self.written_calls.borrow().clone().unwrap_or_default()
     }
 
     /// Keeps `aggregate`, the call site and the code of the aggregate call

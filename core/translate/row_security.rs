@@ -11,15 +11,14 @@
 //! statements that change them into an [`AccessStatement`] for the dialect to
 //! record.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::ast::{self, TableInternalId};
-use crate::translate::catalog::{AggregateClauses, WrittenCall};
 
 use crate::{
     bail_parse_error,
     dialect::{AccessStatement, CmdContext},
-    function::Func,
     namespace::{NamespaceId, NamespaceRef},
     schema::{BTreeTable, Column, Schema, Table},
     security::permission::{Action, Object, PermissionDenied},
@@ -29,17 +28,16 @@ use crate::{
         emitter::{with_columns_in_registers, Resolver},
         expr::{
             bind_policy_subquery_value, bind_self_reference, translate_expr_no_constant_opt,
-            validate_function_tail, walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference,
-            WalkControl,
+            walk_expr, walk_expr_mut, NoConstantOptReason, SelfReference, WalkControl,
         },
         expression_index::single_table_column_usage,
         plan::{JoinInfo, JoinOrigin, JoinedTable, TableReferences, WhereTerm, WhereTermOrigin},
         planner::break_predicate_at_and_boundaries,
         roles,
         schema::emit_schema_cookie,
+        stored_names::statement_with_call_schemas,
     },
     util::normalize_ident,
-    util::single_value_of,
     vdbe::{builder::ProgramBuilder, insn::Insn},
     vtab::{VirtualTable, VirtualTableType},
     Connection, Dialect, LimboError, Result, MAIN_DB_ID,
@@ -673,7 +671,8 @@ fn columns_of_table(expr: &ast::Expr, internal_id: ast::TableInternalId) -> Resu
     Ok(columns)
 }
 
-/// A condition that no row passes.
+/// A condition that no row passes: a boolean false, as PostgreSQL's
+/// add_security_quals adds when no permissive policy applies.
 fn no_rows() -> ast::Expr {
     ast::Expr::Literal(ast::Literal::False)
 }
@@ -714,8 +713,9 @@ pub(crate) fn translate_set_row_security(
 /// unqualified column names.
 /// [`crate::translate::roles::check_statement_privileges`] lets the table's
 /// owner and superusers run it.
-pub(crate) fn translate_create_policy(
+pub(super) fn translate_create_policy(
     policy: &ast::CreatePolicy,
+    input: &str,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
@@ -727,9 +727,11 @@ pub(crate) fn translate_create_policy(
             ast::PolicyCommand::Select | ast::PolicyCommand::Delete
         )
     {
+        // FIXME(pg-engine-errors): 42601 by the default rule; a typed Refusal replaces it.
         bail_parse_error!("WITH CHECK cannot be applied to SELECT or DELETE");
     }
     if policy.using_expr.is_some() && policy.command == ast::PolicyCommand::Insert {
+        // FIXME(pg-engine-errors): 42601 by the default rule; a typed Refusal replaces it.
         bail_parse_error!("only WITH CHECK expression allowed for INSERT");
     }
     // The policy name is kept as the parser gives it, as in PostgreSQL,
@@ -740,6 +742,39 @@ pub(crate) fn translate_create_policy(
         .flatten()
     {
         prepare_policy_expr(expr, namespace, &table, resolver)?;
+    }
+    // PostgreSQL analyzes a policy condition when CREATE POLICY runs, so an
+    // error in the condition, such as a function that does not exist, is
+    // an error of CREATE POLICY. The analysis also chooses the function of
+    // each call, and the stored text of a condition keeps that choice.
+    resolver.typing.keep_written_calls();
+    let self_table = Table::BTree(table.clone());
+    for expr in [&stored.using_expr, &stored.check_expr]
+        .into_iter()
+        .flatten()
+    {
+        let mut expr = expr.clone();
+        replace_scalar_selects(&mut expr);
+        bind_self_reference(
+            &mut expr,
+            &self_table,
+            TableInternalId::SELF_TABLE,
+            namespace,
+            SelfReference::RowSecurityPolicy,
+            resolver,
+        )?;
+    }
+    // A later statement reads the text of a condition with its own search
+    // path, so the text names each function of a user with its schema. The
+    // dialect writes the text of the conditions when it parses a statement.
+    if let Cow::Owned(statement) = statement_with_call_schemas(input, resolver)? {
+        let (Some(ast::Cmd::Stmt(ast::Stmt::CreatePolicy(named))), _) =
+            resolver.catalog.dialect.parse(&statement)?
+        else {
+            unreachable!("a CREATE POLICY statement with a schema before a name is one");
+        };
+        stored.using_sql = named.using_sql;
+        stored.check_sql = named.check_sql;
     }
     translate_access_statement(
         &AccessStatement::CreatePolicy {
@@ -827,6 +862,7 @@ pub(crate) fn reject_change_of_policy_column(
                 resolver,
             )?;
             if single_table_column_usage(&expr).is_some_and(|(_, columns)| columns.get(column)) {
+                // FIXME(pg-engine-errors): 2BP01 from this text; a typed Refusal replaces it.
                 bail_parse_error!(
                     "cannot change column \"{column_name}\" of table \"{table_name}\" because policy \"{}\" uses it",
                     policy.name
@@ -858,13 +894,16 @@ fn row_security_table(
             .get_materialized_view(namespace.id, &table_name)
             .is_some();
     if is_view {
+        // FIXME(pg-engine-errors): 42809 from this text; a typed Refusal replaces it.
         bail_parse_error!("\"{table_name}\" is not a table");
     }
     match schema.get_btree_table(namespace.id, &table_name) {
         Some(table) => Ok((namespace, table)),
         None if schema.get_table(namespace.id, &table_name).is_some() => {
+            // FIXME(pg-engine-errors): 42809 from this text; a typed Refusal replaces it.
             bail_parse_error!("\"{table_name}\" is not a table")
         }
+        // FIXME(pg-engine-errors): 42P01 from this text; a typed Refusal replaces it.
         None => bail_parse_error!(
             "relation \"{}\" does not exist",
             crate::util::table_name_for_error(qualified_name)
@@ -909,12 +948,16 @@ fn prepare_policy_expr(
         match expr {
             ast::Expr::Subquery(select) => {
                 let Some(value) = single_value_of_mut(select) else {
+                    // FIXME(pg-engine-errors): 0A000 from this text;
+                    // NotSupported or a Refusal replaces it.
                     bail_parse_error!("subqueries in policies are not supported")
                 };
                 prepare_policy_expr(value, namespace, table, resolver)?;
                 return Ok(WalkControl::SkipChildren);
             }
             ast::Expr::Exists(_) | ast::Expr::InSelect { .. } => {
+                // FIXME(pg-engine-errors): 0A000 from this text;
+                // NotSupported or a Refusal replaces it.
                 bail_parse_error!("subqueries in policies are not supported")
             }
             ast::Expr::Qualified(qualifier, name) => {
@@ -950,51 +993,8 @@ fn prepare_policy_expr(
                 *expr = policy_column(name, table)?;
             }
             ast::Expr::Parameter(_) => {
+                // FIXME(pg-engine-errors): 42P02 from this text; a typed Refusal replaces it.
                 bail_parse_error!("there is no parameter $1")
-            }
-            ast::Expr::FunctionCall {
-                name,
-                args,
-                distinctness,
-                order_by,
-                within_group,
-                filter_over,
-                schema_expr: _schema_expr,
-            } => {
-                let clauses =
-                    AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-                // The policy keeps a call of an SQL function: a statement
-                // that applies the policy inlines it with the function's
-                // definition at that time.
-                let inlines = resolver
-                    .catalog
-                    .inline_function_call(
-                        name.as_str(),
-                        args,
-                        clauses,
-                        0,
-                        WrittenCall::ByStatement,
-                    )?
-                    .is_some();
-                if !inlines {
-                    check_policy_function(name.as_str(), args.len(), resolver)?;
-                    // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
-                    // CREATE POLICY succeeds and every later statement on the table fails.
-                    validate_function_tail(
-                        name.as_str(),
-                        args.len(),
-                        filter_over,
-                        !order_by.is_empty(),
-                        &resolver.catalog,
-                    )?;
-                }
-            }
-            ast::Expr::FunctionCallStar {
-                name,
-                filter_over: _filter_over,
-                schema_expr: _schema_expr,
-            } => {
-                check_policy_function(name.as_str(), 0, resolver)?;
             }
             _ => {}
         }
@@ -1006,6 +1006,7 @@ fn prepare_policy_expr(
 /// Column `name` of `table` as a policy stores it: unqualified and quoted.
 fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
     let Some((_, column)) = table.get_column(name.as_str()) else {
+        // FIXME(pg-engine-errors): 42703 from this text; a typed Refusal replaces it.
         bail_parse_error!("column \"{}\" does not exist", name.as_str());
     };
     if column.is_virtual_generated() {
@@ -1015,21 +1016,6 @@ fn policy_column(name: &ast::Name, table: &BTreeTable) -> Result<ast::Expr> {
         "\"{}\"",
         name.as_str().replace('"', "\"\"")
     ))))
-}
-
-/// A policy condition is checked on one row at a time, so it can only call
-/// scalar functions, as in PostgreSQL.
-fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> Result<()> {
-    match resolver.resolve_function(name, arg_count)? {
-        None => bail_parse_error!("function {name} does not exist"),
-        Some(func) if func.is_aggregate() => {
-            bail_parse_error!("aggregate functions are not allowed in policy expressions")
-        }
-        Some(Func::Window(_)) => {
-            bail_parse_error!("window functions are not allowed in policy expressions")
-        }
-        Some(_) => Ok(()),
-    }
 }
 
 /// Replaces each `(SELECT <expr>)` without FROM or any other clause by
@@ -1048,6 +1034,31 @@ fn replace_scalar_selects(expr: &mut ast::Expr) {
 
 fn parenthesized(expr: ast::Expr) -> ast::Expr {
     ast::Expr::Parenthesized(vec![Box::new(expr)])
+}
+
+/// The expression of `SELECT <expr>` without FROM or any other clause.
+fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
+    if select.with.is_some()
+        || !select.body.compounds.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+    {
+        return None;
+    }
+    match &select.body.select {
+        ast::OneSelect::Select {
+            distinctness: None,
+            columns,
+            from: None,
+            where_clause: None,
+            group_by: None,
+            window_clause,
+        } if window_clause.is_empty() => match columns.as_slice() {
+            [ast::ResultColumn::Expr(expr, _)] => Some(expr),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// [`single_value_of`], to change the expression.
@@ -1157,14 +1168,14 @@ mod tests {
             row_policy("r", false, Some(equals("r", 1)), None),
         ];
 
-        for conditions in [
-            conditions_of(&policies, using_condition),
-            conditions_of(&[], with_check_condition),
-        ] {
-            assert_eq!(conditions.len(), 1);
-            assert_eq!(conditions[0].policy, None);
-            assert_eq!(conditions[0].expr, ast::Expr::Literal(ast::Literal::False));
-        }
+        assert_eq!(
+            texts(&conditions_of(&policies, using_condition)),
+            vec![(None, "FALSE".to_string())]
+        );
+        assert_eq!(
+            texts(&conditions_of(&[], with_check_condition)),
+            vec![(None, "FALSE".to_string())]
+        );
     }
 
     fn row_policy(
@@ -1271,7 +1282,6 @@ mod tests {
             &attached_databases,
             &qualifiers,
             &syms,
-            true,
             DoubleQuotedDml::Enabled,
             Arc::new(RowSecurityInSchemasWithState),
             None,

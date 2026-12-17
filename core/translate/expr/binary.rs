@@ -68,15 +68,8 @@ fn emit_row_valued_binary_expr(
 
     let lhs_reg = program.alloc_registers(lhs_arity);
     let rhs_reg = program.alloc_registers(lhs_arity);
-    translate_compared_pair(
-        program,
-        referenced_tables,
-        e1,
-        e2,
-        lhs_reg,
-        rhs_reg,
-        resolver,
-    )?;
+    translate_compared_operand(program, referenced_tables, e1, lhs_reg, resolver)?;
+    translate_compared_operand(program, referenced_tables, e2, rhs_reg, resolver)?;
 
     emit_binary_expr_row_valued(
         program,
@@ -95,6 +88,29 @@ fn emit_row_valued_binary_expr(
         emit_cond_jump(program, metadata, target_register);
     }
     Ok(target_register)
+}
+
+/// Translates `operand`, one side of a comparison, into `reg`. In a row value
+/// such as `(a, b) = (1, 2)`, each element is translated into its own
+/// register, starting at `reg`.
+pub(super) fn translate_compared_operand(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    reg: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let len = row_value_len(operand)?;
+    if len <= 1 {
+        return translate_expr(program, referenced_tables, operand, reg, resolver);
+    }
+    // Each component is translated as one value, so a row value nested
+    // inside another is "row value misused", as in SQLite.
+    for i in 0..len {
+        let component = row_value_component_expr(operand, i)?;
+        translate_expr(program, referenced_tables, &component, reg + i, resolver)?;
+    }
+    Ok(reg)
 }
 
 /// Function instructions read contiguous registers start_reg..start_reg+arg_count.
@@ -161,17 +177,10 @@ pub(super) fn emit_binary_expr_scalar(
         }
         Ok(target_register)
     } else {
-        let (e1_reg, e2_reg) = if op.is_comparison() {
-            (
-                resolve_compared_value(program, referenced_tables, e1, e2, resolver)?,
-                resolve_compared_value(program, referenced_tables, e2, e1, resolver)?,
-            )
-        } else {
-            (
-                resolve_expr(program, referenced_tables, e1, resolver)?,
-                resolve_expr(program, referenced_tables, e2, resolver)?,
-            )
-        };
+        let (e1_reg, e2_reg) = (
+            resolve_expr(program, referenced_tables, e1, resolver)?,
+            resolve_expr(program, referenced_tables, e2, resolver)?,
+        );
 
         match emit_mode {
             BinaryEmitMode::Value => emit_binary_insn(
@@ -487,7 +496,7 @@ pub(super) fn translate_row_value(
 /// The number of components [row_value_component_expr] splits `expr` into.
 /// As in SQLite's `sqlite3ExprVectorSize`, only `(a, b)` and a planned row
 /// subquery have more than one; every other expression is one value.
-pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
+fn row_value_len(expr: &Expr) -> Result<usize> {
     Ok(match unwrap_parens(expr)? {
         Expr::Parenthesized(exprs) => exprs.len(),
         Expr::SubqueryResult { query_type, .. } => match query_type {

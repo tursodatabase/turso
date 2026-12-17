@@ -7,7 +7,7 @@ use crate::ast::{self, SortOrder};
 
 use crate::{
     emit_explain,
-    schema::{Index, IndexColumn, PseudoCursorType, Schema},
+    schema::{Index, IndexColumn, PseudoCursorType},
     translate::{collate::CollationSeq, group_by::is_orderby_agg_or_const, plan::Aggregate},
     turso_assert,
     util::exprs_are_equivalent,
@@ -51,7 +51,7 @@ pub struct EmitOrderBy;
 impl EmitOrderBy {
     /// Initialize resources needed for ORDER BY processing
     #[expect(clippy::too_many_arguments)]
-    pub fn init(
+    pub(super) fn init(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
         result_columns: &[ResultSetColumn],

@@ -133,11 +133,6 @@ pub enum ExtFunc {
         /// Whether an argument of a call can name the row of a table of the
         /// query. The argument is then a record of the columns of the row.
         takes_records: bool,
-        /// FIXME(pg-catalog): HACK. Set only by
-        /// `ExternalFunc::returning_argument_type`, for
-        /// date_trunc. The index of the argument
-        /// whose type the result has, instead of `return_type`.
-        returns_argument_type: Option<usize>,
         function: Arc<dyn crate::native_ext::ScalarFactory>,
     },
     NativeAggregate {
@@ -218,15 +213,9 @@ impl ExtFunc {
 
     /// How the type of the function's result follows from its arguments.
     pub fn result_type(&self) -> ResultType {
-        match self {
-            Self::NativeScalar {
-                returns_argument_type: Some(index),
-                ..
-            } => ResultType::Argument(*index),
-            _ => match self.return_type() {
-                Some(return_type) => ResultType::Declared(return_type),
-                None => ResultType::Unknown,
-            },
+        match self.return_type() {
+            Some(return_type) => ResultType::Declared(return_type),
+            None => ResultType::Unknown,
         }
     }
 
@@ -1133,10 +1122,6 @@ pub enum ScalarFunc {
     Record,
     // Struct/Union construction and access
     StructPack,
-    StructExtractFunc,
-    UnionValueFunc,
-    UnionTagFunc,
-    UnionExtractFunc,
     // Sequence functions
     NextVal,
     CurrVal,
@@ -1254,11 +1239,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::ArrayOverlap
             | ScalarFunc::ArrayContainsAll
             | ScalarFunc::Record => true,
-            ScalarFunc::StructPack
-            | ScalarFunc::StructExtractFunc
-            | ScalarFunc::UnionValueFunc
-            | ScalarFunc::UnionTagFunc
-            | ScalarFunc::UnionExtractFunc => true,
+            ScalarFunc::StructPack => true,
             ScalarFunc::NextVal
             | ScalarFunc::CurrVal
             | ScalarFunc::CurrValOfComputedName
@@ -1284,8 +1265,6 @@ impl ScalarFunc {
             Self::ArrayElement => ResultType::ElementOfTheFirstArgument,
             // CAST is translated as an expression, never called by name.
             Self::Cast
-            | Self::StructExtractFunc
-            | Self::UnionExtractFunc
             // An integer, or a real with the 'subsec' modifier.
             | Self::UnixEpoch
             // A record type with the fields that the call names, which the
@@ -1294,7 +1273,6 @@ impl ScalarFunc {
             // A value of whatever struct or union type it is compared with or
             // stored in, such as `pos <> struct_pack(0, 0)` on a point column.
             | Self::StructPack
-            | Self::UnionValueFunc
             // Always NULL.
             | Self::Attach
             | Self::Detach => ResultType::Unknown,
@@ -1369,8 +1347,7 @@ impl ScalarFunc {
             | Self::IntToBoolean
             | Self::ArrayToString
             | Self::TestUintEncode
-            | Self::StatGet
-            | Self::UnionTagFunc => ResultType::Declared(ReturnType::Text),
+            | Self::StatGet => ResultType::Declared(ReturnType::Text),
             Self::RandomBlob
             | Self::ZeroBlob
             | Self::Unhex
@@ -1495,10 +1472,6 @@ impl ScalarFunc {
             | Self::ArrayToString
             | Self::Record
             | Self::StructPack
-            | Self::StructExtractFunc
-            | Self::UnionValueFunc
-            | Self::UnionTagFunc
-            | Self::UnionExtractFunc
             | Self::NextVal
             | Self::CurrVal
             | Self::CurrValOfComputedName
@@ -2094,12 +2067,6 @@ pub enum ResultType {
     Declared(ReturnType),
     /// The first argument, unchanged: `nullif(x, y)` and `likely(x)` return x.
     FirstArgument,
-    /// FIXME(pg-catalog): HACK. Only `ExternalFunc::returning_argument_type`
-    /// gives it, for date_trunc
-    /// (index 1), and jsonb_field, jsonb_extract_path and
-    /// jsonb_extract_path_op (index 0); a pg_proc and pg_operator lookup
-    /// replaces it. The argument at this index, unchanged.
-    Argument(usize),
     /// One of the arguments, unchanged: `coalesce`, `ifnull`, `min`, `max`.
     OneOfTheArguments,
     /// One of the values of `iif(c1, v1, c2, v2, ..., else)`: every second

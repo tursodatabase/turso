@@ -349,6 +349,9 @@ pub struct AddColumnData {
     pub column: Column,
     pub(crate) check_constraints: Vec<CheckConstraint>,
     pub(crate) foreign_keys: Vec<Arc<ForeignKey>>,
+    /// The stored text of the table with the column, when the dialect wrote
+    /// it ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
 /// Data for AddConstraint instruction (boxed to keep Insn small).
@@ -365,6 +368,9 @@ pub struct AddConstraintData {
     /// The automatic index of an added UNIQUE constraint, without its root
     /// page, and the register that has the root page.
     pub(crate) automatic_index: Option<(Arc<Index>, usize)>,
+    /// The stored text of the table with the constraint, when the dialect
+    /// wrote it ([`crate::schema::BTreeTable::dialect_sql`]).
+    pub(crate) dialect_sql: Option<Arc<str>>,
 }
 
 /// Data for AlterColumn instruction (boxed to keep Insn small).
@@ -570,13 +576,17 @@ pub struct ConstraintInfo {
     /// Whether `violation_regs` hold the whole row, which PostgreSQL shows
     /// as "Failing row contains", and not the key of `column_names`. The
     /// names of the columns of the row are not kept: only the translation
-    /// reads them, see `emit_constraint_values_output`.
+    /// reads them, see `emit_typed_constraint_values_output`.
     pub(crate) row_values: bool,
     pub(crate) foreign_key: Option<crate::ForeignKeyViolation>,
 }
 
 impl ConstraintInfo {
+    /// `namespace` is the namespace of `table`. The violation names the
+    /// table by its mangled name, so that a dialect with namespaces can find
+    /// the table of the key.
     pub(crate) fn primary_key<'a>(
+        namespace: crate::namespace::NamespaceId,
         table: &str,
         name: Option<String>,
         cols: impl IntoIterator<Item = &'a str>,
@@ -586,7 +596,7 @@ impl ConstraintInfo {
             kind: crate::ConstraintKind::PrimaryKey,
             constraint_name: name,
             index_name: None,
-            table_name: Name::exact_str(table),
+            table_name: Name::exact_str(&crate::namespace::mangle_name(namespace, table)),
             column_names: cols.into_iter().map(Name::exact_str).collect(),
             violation_regs: regs.into_iter().collect(),
             row_values: false,
@@ -594,7 +604,9 @@ impl ConstraintInfo {
         }
     }
 
+    /// `namespace` is the namespace of `table`, as for [Self::primary_key].
     pub(crate) fn unique_index(
+        namespace: crate::namespace::NamespaceId,
         table: &BTreeTable,
         index: &Index,
         regs: impl IntoIterator<Item = usize>,
@@ -608,7 +620,10 @@ impl ConstraintInfo {
             kind,
             constraint_name: index.constraint_name.clone(),
             index_name: Some(index.name.as_str().to_string()),
-            table_name: Name::exact_str(&table.name.rules().key(table.name.as_str())),
+            table_name: Name::exact_str(&crate::namespace::mangle_name(
+                namespace,
+                &table.name.rules().key(table.name.as_str()),
+            )),
             column_names: index
                 .columns
                 .iter()
@@ -1150,14 +1165,6 @@ pub enum Insn {
     /// Input: reg = record-format BLOB. Output: reg = PG array text like '{1,2,3}'.
     ArrayDecode {
         reg: usize,
-        /// Writes each element, when the type of the elements has an OUTPUT.
-        element_output: Option<crate::types::TextOutput>,
-    },
-
-    /// Replace a non-NULL value with its text written by the OUTPUT of its type.
-    ValueOutput {
-        reg: usize,
-        output: crate::types::TextOutput,
     },
 
     /// Access element at index from a record-format array BLOB.
@@ -2143,14 +2150,6 @@ pub enum Insn {
         index: NonZero<usize>,
         dest: usize,
     },
-    /// Move the value of register `src` into parameter `index` of a
-    /// subprogram: the register of its caller that [Insn::Param] reads.
-    /// Register `src` holds NULL after the move. A BEFORE trigger sets a
-    /// column of NEW with this opcode.
-    SetParam {
-        index: NonZero<usize>,
-        src: usize,
-    },
     /// If either register is null put null else put 0
     ZeroOrNull {
         /// Source register (P1).
@@ -2307,10 +2306,7 @@ pub enum Insn {
         data: Box<RenameTableData>,
     },
     DropColumn {
-        db: usize,
-        namespace: NamespaceId,
-        table: String,
-        column_index: usize,
+        data: Box<DropColumnData>,
     },
     AddColumn {
         data: Box<AddColumnData>,
@@ -2683,11 +2679,8 @@ impl InsnVariants {
             InsnVariants::ColumnHasField => execute::op_column_has_field,
             InsnVariants::IsType => execute::op_is_type,
             InsnVariants::TypeCheck => execute::op_type_check,
-            InsnVariants::ConvertToType => execute::op_convert_to_type,
-            InsnVariants::TypeConversion => execute::op_type_conversion,
             InsnVariants::ArrayEncode => execute::op_array_encode,
             InsnVariants::ArrayDecode => execute::op_array_decode,
-            InsnVariants::ValueOutput => execute::op_value_output,
             InsnVariants::ArrayElement => execute::op_array_element,
             InsnVariants::ArrayLength => execute::op_array_length,
             InsnVariants::ArrayLeafCount => execute::op_array_leaf_count,
@@ -2695,8 +2688,6 @@ impl InsnVariants {
             InsnVariants::ArraySetLeaves => execute::op_array_set_leaves,
             InsnVariants::MakeArray => execute::op_make_array,
             InsnVariants::StructField => execute::op_struct_field,
-            InsnVariants::UnionPack => execute::op_union_pack,
-            InsnVariants::UnionTag => execute::op_union_tag,
             InsnVariants::UnionExtract => execute::op_union_extract,
             InsnVariants::BlobRead => execute::op_blob_read,
             InsnVariants::BlobWrite => execute::op_blob_write,
@@ -2786,7 +2777,6 @@ impl InsnVariants {
             InsnVariants::ResetSorter => execute::op_reset_sorter,
             InsnVariants::DropTable => execute::op_drop_table,
             InsnVariants::DropTrigger => execute::op_drop_trigger,
-            InsnVariants::DropType => execute::op_drop_type,
             InsnVariants::AddSequence => execute::op_add_sequence,
             InsnVariants::DropSequence => execute::op_drop_sequence,
             InsnVariants::AddNamespace => execute::op_add_namespace,
@@ -2797,7 +2787,6 @@ impl InsnVariants {
             InsnVariants::SequenceRegisterAllocation => execute::op_sequence_register_allocation,
             InsnVariants::SequenceBeginInnerTx => execute::op_sequence_begin_inner_tx,
             InsnVariants::SequenceCommitInnerTx => execute::op_sequence_commit_inner_tx,
-            InsnVariants::AddType => execute::op_add_type,
             InsnVariants::CatalogApply => execute::op_catalog_apply,
             InsnVariants::DropView => execute::op_drop_view,
             InsnVariants::Close => execute::op_close,
@@ -2809,7 +2798,6 @@ impl InsnVariants {
             InsnVariants::AddImm => execute::op_add_imm,
             InsnVariants::Variable => execute::op_variable,
             InsnVariants::Param => execute::op_param,
-            InsnVariants::SetParam => execute::op_set_param,
             InsnVariants::ZeroOrNull => execute::op_zero_or_null,
             InsnVariants::Not => execute::op_not,
             InsnVariants::IsTrue => execute::op_is_true,
@@ -2947,7 +2935,6 @@ impl Insn {
             | Self::DropView { .. }
             | Self::DropIndex { .. }
             | Self::DropTrigger { .. }
-            | Self::DropType { .. }
             | Self::AddSequence { .. }
             | Self::DropSequence { .. }
             | Self::AddNamespace { .. }
@@ -2958,7 +2945,6 @@ impl Insn {
             | Self::SequenceRegisterAllocation { .. }
             | Self::SequenceBeginInnerTx { .. }
             | Self::SequenceCommitInnerTx { .. }
-            | Self::AddType { .. }
             | Self::CatalogApply { .. }
             | Self::ParseSchema { .. }
             | Self::PopulateMaterializedViews { .. }

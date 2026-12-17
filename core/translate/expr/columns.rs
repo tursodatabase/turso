@@ -207,8 +207,6 @@ pub(crate) fn emit_encoded_default(
         } => {
             let mut only_this_column = ColumnMask::default();
             only_this_column.set(column_index)?;
-            let mut sources = vec![crate::dialect::CastSource::Unnamed; table.columns().len()];
-            sources[column_index] = source;
             crate::translate::emitter::new_values::emit_input_conversion(
                 program,
                 resolver,

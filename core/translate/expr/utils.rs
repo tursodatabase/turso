@@ -62,9 +62,7 @@ pub fn as_binary_components(
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
         ))),
-        other => {
-            Ok(typed_comparison(other).map(|(lhs, operator, rhs)| (lhs, operator.into(), rhs)))
-        }
+        _ => Ok(None),
     }
 }
 

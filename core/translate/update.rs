@@ -1,10 +1,12 @@
+use crate::dialect::Refusal;
+use crate::dialect::UpdateClause;
 use crate::sync::Arc;
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
 use crate::alloc::TursoIteratorExt;
-use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
+use crate::ast::{self, Expr};
 use crate::namespace::NamespaceRef;
 use crate::schema::{ColDef, Column, Type, EXPR_INDEX_SENTINEL, ROWID_SENTINEL};
 use crate::security::policy::Command;
@@ -12,10 +14,6 @@ use crate::translate::emitter::Resolver;
 use crate::translate::expr::{bind_names_and_subqueries, BindScope, QueryBindContext};
 use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::plan::{ColumnMask, Operation};
-use crate::translate::planner::ROWID_STRS;
-use crate::translate::trigger_exec::{
-    columns_modified_by_triggers, get_triggers_including_temp, UpdatedColumns,
-};
 use crate::translate::{roles, row_security};
 use crate::{
     bail_parse_error,
@@ -26,7 +24,6 @@ use crate::{
 use turso_macros::turso_assert;
 
 use super::emitter::emit_program;
-use super::emitter::update::set_value_sources;
 use super::expand::{parse_from, CteScope};
 use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
@@ -280,10 +277,13 @@ pub(super) fn bind_update(
         s.get_table(namespace.id, target_name.as_str())
     }) {
         Some(table) => table,
-        None => bail_parse_error!(
-            "no such table: {}",
-            crate::util::table_name_for_error(&body.tbl_name)
-        ),
+        None => {
+            return Err(resolver.catalog.dialect.refusal_error(
+                crate::dialect::Refusal::MissingRelation {
+                    name: &crate::util::table_name_for_error(&body.tbl_name),
+                },
+            ))
+        }
     };
     if binder.in_trigger && table.virtual_table().is_some() {
         bail_parse_error!(
@@ -474,32 +474,12 @@ fn prepare_update_plan(
     )?;
 
     row_security::plan_filters(program, &mut read_scope_tables, &mut where_clause, resolver)?;
-    let columns_modified_by_triggers = match table.btree() {
-        Some(btree) => {
-            let before_triggers = get_triggers_including_temp(
-                resolver,
-                namespace,
-                TriggerEvent::Update,
-                TriggerTime::Before,
-                Some(UpdatedColumns::SetClauses(&set_clauses)),
-                &btree,
-                connection,
-            );
-            columns_modified_by_triggers(
-                &before_triggers,
-                &btree,
-                resolver.catalog.dialect.as_ref(),
-            )?
-        }
-        None => ColumnMask::default(),
-    };
     let indexes_to_update = collect_indexes_to_update(
         &table,
         &table_name,
         namespace,
         columns,
         &set_clauses,
-        &columns_modified_by_triggers,
         &mut read_scope_tables,
         resolver,
     )?;
@@ -549,12 +529,10 @@ fn prepare_update_plan(
         from_tables,
         or_conflict,
         set_clauses,
-        set_value_sources,
         where_clause,
         returning: (!result_columns.is_empty()).then_some(result_columns),
         contains_constant_false_condition: false,
         indexes_to_update,
-        columns_modified_by_triggers,
         write_set_plan,
         cdc_update_alter_statement: None,
         non_from_clause_subqueries,
@@ -804,7 +782,7 @@ fn bind_update_clauses(
         on_queries,
         set_clauses,
         set_queries,
-        where_queries: query.subqueries.into_inner(),
+        where_queries,
         set_aggregates,
         returning,
     })
@@ -1016,14 +994,20 @@ fn collect_update_set_clauses(
                     col.ensure_not_generated("UPDATE", col_name.as_str())?;
                     col.ensure_update_value_allowed(&expr, col_name.as_str())?;
                     if matches!(expr.as_ref(), Expr::Default) {
-                        expr = column_default_expr(col, table.is_strict(), resolver)?;
+                        expr = column_default_expr(col, resolver)?;
                     }
                     *idx
                 }
-                None => match rowid_name_column_index(table, &ident) {
+                None => match rowid_name_column_index(&*resolver.catalog.dialect, table, &ident) {
                     Some(idx) => idx,
                     None => {
-                        crate::bail_parse_error!("no such column: {}.{}", table_name, col_name)
+                        return Err(resolver.catalog.dialect.refusal_error(
+                            Refusal::MissingUpdateColumn {
+                                table,
+                                written_table: table_name,
+                                column: col_name.as_str(),
+                            },
+                        ))
                     }
                 },
             };
@@ -1035,11 +1019,12 @@ fn collect_update_set_clauses(
     Ok(set_clauses)
 }
 
-pub(crate) fn rowid_name_column_index(table: &Table, name: &str) -> Option<usize> {
-    if !ROWID_STRS
-        .iter()
-        .any(|s| crate::schema::ident::same(table.ident_rules(), s, name))
-    {
+pub(super) fn rowid_name_column_index(
+    dialect: &dyn crate::Dialect,
+    table: &Table,
+    name: &str,
+) -> Option<usize> {
+    if !crate::translate::planner::names_row_id(dialect, table.ident_rules(), name) {
         return None;
     }
     Some(
@@ -1080,17 +1065,12 @@ fn compose_update_set_clause(existing: &mut UpdateSetClause, expr: Box<Expr>) {
     existing.expr = expr;
 }
 
-/// The indexes that an UPDATE must change: the indexes that read a column
-/// that the SET clauses or the BEFORE triggers (`columns_modified_by_triggers`)
-/// change.
-#[expect(clippy::too_many_arguments)]
 fn collect_indexes_to_update(
     table: &Table,
     table_name: &str,
     namespace: NamespaceRef,
     columns: &[crate::schema::Column],
     set_clauses: &[UpdateSetClause],
-    columns_modified_by_triggers: &ColumnMask,
     read_scope_tables: &mut TableReferences,
     resolver: &Resolver,
 ) -> crate::Result<Vec<Arc<crate::schema::Index>>> {

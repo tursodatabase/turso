@@ -2,9 +2,7 @@ use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{
-        ClearBtreeCount, HaltAction, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText,
-    },
+    insn::{ClearBtreeCount, HaltAction, IntegrityCkData, RegisterOrLiteral, SorterOpenData},
 };
 use crate::HashSet;
 
@@ -756,34 +754,6 @@ fn insn_to_row(
                 0,
                 String::from(""),
             ),
-            Insn::ConvertToType {
-                reg,
-                storage_class,
-                description,
-            } => (
-                "ConvertToType",
-                *reg as i64,
-                0,
-                0,
-                Value::build_text(crate::types::StrictType::Stores(*storage_class).name()),
-                0,
-                description.clone(),
-            ),
-            Insn::TypeConversion {
-                function: _,
-                reg,
-                params_reg,
-                param_count,
-                description,
-            } => (
-                "TypeConversion",
-                *reg as i64,
-                *params_reg as i64,
-                *param_count as i64,
-                Value::build_text(""),
-                0,
-                description.clone(),
-            ),
             Insn::ArrayEncode { data } => (
                 "ArrayEncode",
                 data.reg as i64,
@@ -879,32 +849,6 @@ fn insn_to_row(
                 *src_reg as i64,
                 *field_index as i64,
                 *dest as i64,
-                Value::build_text(""),
-                0,
-                String::new(),
-            ),
-            Insn::UnionPack {
-                tag_index,
-                value_reg,
-                dest,
-            } => (
-                "UnionPack",
-                *value_reg as i64,
-                *dest as i64,
-                *tag_index as i64,
-                Value::build_text(""),
-                0,
-                String::new(),
-            ),
-            Insn::UnionTag {
-                src_reg,
-                dest,
-                tag_names: _,
-            } => (
-                "UnionTag",
-                *src_reg as i64,
-                *dest as i64,
-                0,
                 Value::build_text(""),
                 0,
                 String::new(),
@@ -1998,15 +1942,6 @@ fn insn_to_row(
                 0,
                 format!("DROP TRIGGER {trigger_name}"),
             ),
-            Insn::DropType { db, type_name } => (
-                "DropType",
-                *db as i64,
-                0,
-                0,
-                Value::build_text(type_name.clone()),
-                0,
-                format!("DROP TYPE {type_name}"),
-            ),
             Insn::AddSequence { data } => (
                 "AddSequence",
                 data.db as i64,
@@ -2145,30 +2080,11 @@ fn insn_to_row(
                     "commit inner tx; r[{status_reg}] = 0=Ok | 1=ConflictRetry"
                 ),
             ),
-            Insn::AddType { db, sql } => match sql {
-                TypeText::Literal(sql) => (
-                    "AddType",
-                    *db as i64,
-                    0,
-                    0,
-                    Value::build_text(sql.clone()),
-                    0,
-                    "ADD TYPE".to_string(),
-                ),
-                TypeText::Register(reg) => (
-                    "AddType",
-                    *db as i64,
-                    *reg as i64,
-                    0,
-                    Value::Null,
-                    0,
-                    format!("ADD TYPE r[{reg}]"),
-                ),
-            },
             Insn::CatalogApply {
                 db,
                 apply,
                 value_regs,
+                bound_expressions,
             } => (
                 "CatalogApply",
                 *db as i64,
@@ -2176,7 +2092,15 @@ fn insn_to_row(
                 0,
                 Value::build_text(format!("{apply:?}")),
                 0,
-                "apply the change to the dialect's state in the schema".to_string(),
+                match bound_expressions {
+                    crate::dialect::BoundExpressions::Keep => {
+                        "apply the change to the dialect's state in the schema".to_string()
+                    }
+                    crate::dialect::BoundExpressions::BindAgain => {
+                        "apply the change to the dialect's state in the schema; bind the stored expressions again"
+                            .to_string()
+                    }
+                },
             ),
             Insn::DropView {
                 db,
@@ -2314,15 +2238,6 @@ fn insn_to_row(
                 Value::build_text(""),
                 0,
                 format!("r[{}]=caller_parameter({})", *dest, *index),
-            ),
-            Insn::SetParam { index, src } => (
-                "SetParam",
-                usize::from(*index) as i64,
-                *src as i64,
-                0,
-                Value::build_text(""),
-                0,
-                format!("caller_parameter({})=r[{}]", *index, *src),
             ),
             Insn::ZeroOrNull { rg1, rg2, dest } => (
                 "ZeroOrNull",
@@ -2649,19 +2564,14 @@ fn insn_to_row(
                 0,
                 format!("rename_table({}, {})", data.from, data.to),
             ),
-            Insn::DropColumn {
-                db: _,
-                namespace: _,
-                table,
-                column_index,
-            } => (
+            Insn::DropColumn { data } => (
                 "DropColumn",
                 0,
                 0,
                 0,
                 Value::build_text(""),
                 0,
-                format!("drop_column({table}, {column_index})"),
+                format!("drop_column({}, {})", data.table, data.column_index),
             ),
             Insn::AddColumn { data } => (
                 "AddColumn",

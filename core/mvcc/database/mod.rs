@@ -5,7 +5,7 @@ use crate::alloc::{
 use crate::ast::SortOrder;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
-use crate::mvcc::sqlite_schema_row::{types_table_root_page, SqliteSchemaRow};
+use crate::mvcc::sqlite_schema_row::SqliteSchemaRow;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
@@ -57,7 +57,7 @@ use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap as StdHashMap};
+use std::collections::HashMap as StdHashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::Bound;
@@ -222,7 +222,6 @@ impl SortableIndexKey {
             metadata,
         };
         key.refuse_comparison_that_can_fail()?;
-        key.check_stored()?;
         Ok(key)
     }
 
@@ -241,20 +240,6 @@ impl SortableIndexKey {
                     return Err(crate::translate::collate::engine_cannot_compare());
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn check_stored(&self) -> Result<()> {
-        let key_info = &self.metadata.key_info;
-        if !key_info
-            .iter()
-            .any(|info| matches!(info.collation, CollationSeq::Type(_)))
-        {
-            return Ok(());
-        }
-        for (info, value) in key_info.iter().zip(self.key.iter()?) {
-            info.collation.check_stored(value?)?;
         }
         Ok(())
     }
@@ -466,9 +451,9 @@ impl PartialOrd for SortableIndexKey {
 
 impl Ord for SortableIndexKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // [Self::new_from_payload_in] takes only keys whose comparison
-        // cannot fail: stored values that their type orders, and keys of a
-        // dialect whose comparison the dialect calls total.
+        // [Self::new_from_payload_in] takes only keys whose comparison cannot fail:
+        // stored values that their type orders, and keys of a dialect whose
+        // comparison the dialect calls total.
         self.compare(other).expect("Failed to compare IndexKeys")
     }
 }
@@ -9895,7 +9880,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             replay_cutoff_ts: persistent_tx_ts_max,
                             max_commit_ts_seen: persistent_tx_ts_max,
                             schema_rows,
-                            type_sqls,
+                            state_table_ids: None,
                             dropped_root_pages: HashSet::default(),
                             current_schema,
                             index_infos: HashMap::default(),
@@ -10009,7 +9994,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let replay_cutoff_ts = ctx.replay_cutoff_ts;
         let cookie = ctx.cookie;
         let mut schema_rows = std::mem::take(&mut ctx.schema_rows);
-        let mut type_sqls = std::mem::take(&mut ctx.type_sqls);
         let mut dropped_root_pages = std::mem::take(&mut ctx.dropped_root_pages);
         let mut current_schema = ctx.current_schema.clone();
         let mut index_infos = std::mem::take(&mut ctx.index_infos);
@@ -10589,9 +10573,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let schema_after = schema_after
                     .expect("schema_after must exist when frame_changes_schema is true");
                 schema_rows = schema_rows_after;
-                if let Some(type_sqls_after) = type_sqls_after {
-                    type_sqls = type_sqls_after;
-                }
                 install_schema(schema_after.clone());
                 current_schema = schema_after;
                 // The frame may have decoded DROP INDEX entries using the
@@ -10603,7 +10584,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
         ctx.max_commit_ts_seen = max_commit_ts_seen;
         ctx.schema_rows = schema_rows;
-        ctx.type_sqls = type_sqls;
         ctx.dropped_root_pages = dropped_root_pages;
         ctx.current_schema = current_schema;
         ctx.index_infos = index_infos;
@@ -10681,13 +10661,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 connection.dialect().as_ref(),
             )?;
         }
-        fresh.populate_types_views_then_indices(
+        fresh.populate_views_then_indices(
             &connection.dialect(),
             &syms,
-            type_sqls,
             unbuilt,
             mv_store.is_some(),
+            // The recovery is a part of an open, and the load steps of the
+            // open run after it.
+            crate::schema::StoredExpressionBind::of_load(connection.dialect().as_ref()),
         )?;
+        fresh.check_no_pending_tables()?;
 
         Ok(Arc::new(fresh))
     }

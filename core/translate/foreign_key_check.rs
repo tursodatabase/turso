@@ -221,7 +221,6 @@ pub(crate) fn emit_check_of_child(
                     table,
                     &fk_columns[0],
                     columns.to_column_reg(item.child_pos[0]),
-                    violation,
                 )?;
                 let key_reg = program.alloc_register();
                 program.emit_insn(Insn::Copy {
@@ -261,9 +260,7 @@ pub(crate) fn emit_check_of_child(
                     });
                 }
 
-                emit_child_key_in_parent_form(
-                    program, resolver, table, fk_columns, key_start, violation,
-                )?;
+                emit_child_key_in_parent_form(program, resolver, table, fk_columns, key_start)?;
 
                 if let Some(count) = std::num::NonZeroUsize::new(key_len) {
                     program.emit_insn(Insn::Affinity {

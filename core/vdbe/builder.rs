@@ -381,7 +381,7 @@ pub struct ProgramBuilder {
     /// The mode in which the query is being executed.
     mode: BuilderQueryMode,
     pub flags: ProgramBuilderFlags,
-    /// True once any `Insn::Function` or `Insn::TypeConversion` has been
+    /// True once any `Insn::Function` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
     /// True once code that may raise an ABORT was emitted. See
@@ -969,14 +969,12 @@ impl ProgramBuilder {
             trigger,
             trigger_conflict_override: None,
             cursor_overrides: Vec::new(),
-            id_register_overrides: HashMap::default(),
             hash_build_signatures: HashMap::default(),
             hash_tables_to_keep_open: BitSet::default(),
             subquery_result_regs: HashMap::default(),
             next_cte_id: 0,
             materialized_ctes: HashMap::default(),
             next_subquery_eqp_id: 1,
-            target_union_type: None,
             has_materialized_views: false,
             required_permissions: Vec::new(),
             subprogram_depth,
@@ -1278,12 +1276,6 @@ impl ProgramBuilder {
         result
     }
 
-    /// How many expressions hold the expression that is compiled now, in
-    /// the expression that it is a part of. The top of an expression has 0.
-    pub(crate) fn depth_of_compiled_expr(&self) -> usize {
-        self.expr_depth.saturating_sub(1)
-    }
-
     /// Check if there is a constant span that is currently open.
     pub(crate) fn constant_span_is_open(&self) -> bool {
         self.constant_spans
@@ -1554,9 +1546,8 @@ impl ProgramBuilder {
             .set_readonly(self.flags.readonly() & insn.is_readonly());
         self.flags
             .set_reads_database_file(self.flags.reads_database_file() | insn.reads_database_file());
-        // Any function can raise at runtime, and so can the conversion of a
-        // type; see Self::may_abort.
-        if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
+        // Any function can raise at runtime; see Self::may_abort.
+        if matches!(insn, Insn::Function { .. }) {
             self.emitted_function_call = true;
         }
 

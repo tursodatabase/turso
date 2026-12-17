@@ -60,6 +60,7 @@ use crate::ast;
 use crate::ast::{ColumnDefinition, TableInternalId};
 use turso_ext::VTabKind;
 
+// FIXME(pg-engine-errors): SQLite's text, 42601 by the default rule; a typed Refusal replaces it.
 pub(crate) fn validate_default_expr(expr: &ast::Expr, col: &ColumnDefinition) -> Result<()> {
     let expr = translate_ident_to_string_literal(expr).unwrap_or_else(|| Box::new(expr.clone()));
     walk_expr(&expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
@@ -159,7 +160,7 @@ fn resolve_check_expr_type(
             database: _database,
             table: _table,
             is_rowid_alias: _is_rowid_alias,
-        } => resolve_column_type(columns[*column], resolver),
+        } => resolve_column_type(columns[*column]),
         ast::Expr::RowId {
             database: _database,
             table: _table,
@@ -201,7 +202,7 @@ fn resolve_check_expr_type(
             expr: _expr,
         } => {
             if let Some(ref tn) = type_name {
-                resolve_type_name(&dequote(&tn.name), resolver)
+                resolve_type_name(&dequote(&tn.name))
             } else {
                 bail_parse_error!(
                     "cannot determine type of CAST in CHECK constraint; use CAST with explicit type"
@@ -269,7 +270,7 @@ fn resolve_check_expr_type(
                 | Operator::GreaterEquals => {
                     let lty = resolve_check_expr_type(lhs, columns, resolver)?;
                     let rty = resolve_check_expr_type(rhs, columns, resolver)?;
-                    if !can_compare(&lty, &rty, resolver) {
+                    if !lty.is_compatible_with(&rty) {
                         bail_parse_error!(
                             "type mismatch in CHECK constraint: cannot compare {} with {}",
                             lty.display_name(),
@@ -464,7 +465,7 @@ fn validate_check_types_in_expr(
                 | Operator::GreaterEquals => {
                     let lty = resolve_check_expr_type(lhs, columns, resolver)?;
                     let rty = resolve_check_expr_type(rhs, columns, resolver)?;
-                    if !can_compare(&lty, &rty, resolver) {
+                    if !lty.is_compatible_with(&rty) {
                         bail_parse_error!(
                             "type mismatch in CHECK constraint: cannot compare {} with {}",
                             lty.display_name(),
@@ -492,14 +493,14 @@ fn validate_check_types_in_expr(
             let lty = resolve_check_expr_type(lhs, columns, resolver)?;
             let sty = resolve_check_expr_type(start, columns, resolver)?;
             let ety = resolve_check_expr_type(end, columns, resolver)?;
-            if !can_compare(&lty, &sty, resolver) {
+            if !lty.is_compatible_with(&sty) {
                 bail_parse_error!(
                     "type mismatch in CHECK BETWEEN: cannot compare {} with {}",
                     lty.display_name(),
                     sty.display_name()
                 );
             }
-            if !can_compare(&lty, &ety, resolver) {
+            if !lty.is_compatible_with(&ety) {
                 bail_parse_error!(
                     "type mismatch in CHECK BETWEEN: cannot compare {} with {}",
                     lty.display_name(),
@@ -515,7 +516,7 @@ fn validate_check_types_in_expr(
             let lty = resolve_check_expr_type(lhs, columns, resolver)?;
             for item in rhs {
                 let ity = resolve_check_expr_type(item, columns, resolver)?;
-                if !can_compare(&lty, &ity, resolver) {
+                if !lty.is_compatible_with(&ity) {
                     bail_parse_error!(
                         "type mismatch in CHECK IN list: cannot compare {} with {}",
                         lty.display_name(),
@@ -662,11 +663,11 @@ fn validate(
             resolver.dialect.supports_namespaces(),
             resolver.schema().ident_rules(),
             resolver.dialect.foreign_key_column_count_check(),
-            &*connection.dialect(),
             crate::schema::ColumnTyping {
                 typer: resolver.typer_if_any(),
                 search_order: resolver.search_order(),
                 usage_role: resolver.usage_role(),
+                primary_key_implies_not_null: resolver.dialect.primary_key_implies_not_null(),
             },
         )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
@@ -760,11 +761,10 @@ fn validate(
                     bail_parse_error!("AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
                 }
             }
-            table.resolve_custom_types(resolver.schema())?;
-            table.check_collates_are_allowed(resolver.schema())?;
-            for check in &table.check_constraints {
-                let bound = bind(&check.expr, SelfReference::Check)?;
-                check_check_constraint_type(&check.expr, &bound, &table, resolver)?;
+            table.resolve_array_storage()?;
+            table.check_collates_are_allowed()?;
+            if !table.has_rowid {
+                resolver.dialect.checks().check_without_rowid_table()?;
             }
             // Each UNIQUE and PRIMARY KEY constraint gets an index, so the
             // dialect checks the types of its columns as in CREATE INDEX.
@@ -773,14 +773,20 @@ fn validate(
             // code gives the errors in the same order.
             for key in table.unique_sets.iter().flat_map(|set| &set.columns) {
                 if let Some((_, column)) = table.get_column(&key.name) {
-                    check_index_key_column_type(column, &table, binder, connection.mvcc_enabled())?;
+                    check_index_key_column_type(column, binder, connection.mvcc_enabled())?;
+                }
+                if key.collation.is_some() {
+                    resolver
+                        .dialect
+                        .checks()
+                        .check_collate_clause(crate::dialect::CollatePlace::ConstraintKey)?;
                 }
             }
             // The row id of a table orders the values of its alias column
             // as the engine orders integers.
             if let Some((_, column)) = table.get_rowid_alias_column() {
+                check_index_key_column_type(column, binder, connection.mvcc_enabled())?;
                 if let Some(ty) = column.value_type() {
-                    check_index_key_column_type(column, &table, binder, connection.mvcc_enabled())?;
                     // FIXME(pg-opfamily): the tree of a table is in the
                     // order of its row ids, and no comparison function of a
                     // dialect can change that order. PostgreSQL keeps a
@@ -795,8 +801,7 @@ fn validate(
             }
             check_foreign_key_targets(&table, namespace, binder, connection)?;
         }
-        table.check_keys_are_not_lossy(resolver.schema())?;
-        table.check_stored_columns_have_no_composite_types(resolver.schema())?;
+        table.check_stored_columns_have_no_composite_types()?;
     }
     Ok(())
 }
@@ -819,17 +824,13 @@ fn check_foreign_key_targets(
             foreign_key_target_problem(fk, table, true, namespace, binder)
         })?;
         check_references_privilege(fk, namespace.database_id, binder, connection)?;
-        // PostgreSQL checks the privilege before the types. A dialect that
-        // accepts a key to a table that does not exist, as SQLite does, has no
-        // column types to check.
+        // PostgreSQL checks the privilege before the types.
         if references_new_table(fk, table, namespace) {
             check_foreign_key_column_types(typer, fk, table, table)?;
-            checks.check_foreign_key_column_types(schema, fk, table, table)?;
         } else if let Some(parent) =
             schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
         {
             check_foreign_key_column_types(typer, fk, table, &parent)?;
-            checks.check_foreign_key_column_types(schema, fk, table, &parent)?;
         }
     }
     Ok(())
@@ -1261,7 +1262,6 @@ fn derive_ctas_schema(
         let info = CtasInfo {
             plan,
             schema_sql: format!("CREATE TABLE {table_name_in_sql}({})", sql_parts.join(",")),
-            column_names: names,
             strict: false,
             dialect_text: true,
         };
@@ -1323,7 +1323,6 @@ fn derive_ctas_schema(
 
     let info = CtasInfo {
         plan,
-        column_names: names,
         schema_sql: format!(
             "CREATE TABLE {table_name_in_sql}({}){}",
             sql_parts.join(","),
@@ -1396,7 +1395,7 @@ fn typed_ctas_columns(
 
 /// The name of the registered type to declare for result column `column`, and the dimensions of
 /// the array it declares, when the dialect keeps the type of a column in CREATE TABLE AS. A type
-/// that changes the stored value is not kept: [check_ctas_column_types] asks the dialect about it.
+/// that changes the stored value is not kept.
 fn registered_type_to_declare(
     plan: &Plan,
     column: usize,
@@ -1489,11 +1488,11 @@ fn emit_ctas_insert(
         resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
-        &*connection.dialect(),
         crate::schema::ColumnTyping {
             typer: resolver.catalog.typer_if_any(),
             search_order: resolver.catalog.search_order(),
             usage_role: resolver.catalog.usage_role(),
+            primary_key_implies_not_null: resolver.catalog.dialect.primary_key_implies_not_null(),
         },
     )?);
     // SQLite applies the derived CTAS affinity in MakeRecord. This keeps each
@@ -1622,18 +1621,14 @@ pub fn translate_create_table(
         normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let mangled_tbl_name = resolver.mangle_name(namespace, &normalized_tbl_name);
 
-    // The custom types of the engine have arrays. With no custom types, the
-    // dialect decides whether a column can have an array type.
-    if !connection.experimental_custom_types_enabled() {
-        if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = &body {
-            for col in columns {
-                if col.col_type.as_ref().is_some_and(|t| t.is_array()) {
-                    resolver
-                        .catalog
-                        .dialect
-                        .checks()
-                        .check_array_column_type()?;
-                }
+    if let ast::CreateTableBody::ColumnsAndConstraints { columns, .. } = &body {
+        for col in columns {
+            if col.col_type.as_ref().is_some_and(|t| t.is_array()) {
+                resolver
+                    .catalog
+                    .dialect
+                    .checks()
+                    .check_array_column_type()?;
             }
         }
     }
@@ -1660,14 +1655,6 @@ pub fn translate_create_table(
         connection,
     )? {
         return Ok(());
-    }
-
-    // The column types are checked after the name is known to be free, so IF NOT
-    // EXISTS on an existing table succeeds whatever the SELECT returns.
-    if let Some(info) = &ctas_info {
-        if info.plan.result_value_types().is_none() {
-            check_ctas_column_types(&info.plan, &info.column_names, resolver, connection)?;
-        }
     }
 
     // Like SQLite, the body is only checked when the table is really created,
@@ -1882,6 +1869,7 @@ pub fn translate_create_table(
             root_reg,
         })
         .collect();
+    let input = statement_with_call_schemas(input, resolver)?;
     let text = if let Some(ref info) = ctas_info {
         // The dialect stores a text in its own syntax as it stores the text
         // of a CREATE TABLE statement, so that it reads the types back.
@@ -1892,7 +1880,7 @@ pub fn translate_create_table(
     } else if stored_names == StoredNames::Bound {
         TableText::Rewritten
     } else {
-        TableText::Statement(input)
+        TableText::Statement(&input)
     };
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
@@ -2015,10 +2003,10 @@ pub(crate) fn table_name_is_taken(
         )
         && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            tbl_name.name.as_str()
-        );
+        connection
+            .dialect()
+            .checks()
+            .check_reserved_object_name(tbl_name.name.as_str())?;
     }
 
     if relation_name_is_taken(resolver, namespace, normalized_tbl_name, if_not_exists)? {

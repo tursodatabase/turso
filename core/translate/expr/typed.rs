@@ -833,6 +833,65 @@ fn translate_scalar_array_op(
     Ok(())
 }
 
+/// `lhs AND rhs` or `lhs OR rhs` as a value, with the three truth values of
+/// SQL. As the BoolExpr steps of PostgreSQL, the right operand does not run
+/// when the left operand decides the result: a false left operand of `AND`,
+/// or a true left operand of `OR`.
+pub(super) fn translate_and_or(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    lhs: &ast::Expr,
+    is_and: bool,
+    rhs: &ast::Expr,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let lhs_reg = program.alloc_register();
+    let rhs_reg = program.alloc_register();
+    let decided = program.allocate_label();
+    let done = program.allocate_label();
+    translate_expr(program, referenced_tables, lhs, lhs_reg, resolver)?;
+    program.emit_insn(if is_and {
+        Insn::IfNot {
+            reg: lhs_reg,
+            target_pc: decided,
+            jump_if_null: false,
+        }
+    } else {
+        Insn::If {
+            reg: lhs_reg,
+            target_pc: decided,
+            jump_if_null: false,
+        }
+    });
+    translate_expr_no_constant_opt(
+        program,
+        referenced_tables,
+        rhs,
+        rhs_reg,
+        resolver,
+        NoConstantOptReason::RegisterReuse,
+    )?;
+    program.emit_insn(if is_and {
+        Insn::And {
+            lhs: lhs_reg,
+            rhs: rhs_reg,
+            dest: target_register,
+        }
+    } else {
+        Insn::Or {
+            lhs: lhs_reg,
+            rhs: rhs_reg,
+            dest: target_register,
+        }
+    });
+    program.emit_insn(Insn::Goto { target_pc: done });
+    program.preassign_label_to_next_insn(decided);
+    program.emit_int(i64::from(!is_and), target_register);
+    program.preassign_label_to_next_insn(done);
+    Ok(target_register)
+}
+
 /// Emits the count of rows of `count`, the expression of the clause `clause`
 /// (LIMIT or OFFSET), into `target_register`: an integer that is not
 /// negative, or NULL. The dialect refuses a wrong count.
@@ -1111,7 +1170,7 @@ pub(crate) fn with_case_test<T>(
 ///
 /// Emit this right before the instruction that raises the error, so only rows
 /// that fail the constraint run the output functions.
-pub(super) fn emit_typed_constraint_values_output(
+pub(crate) fn emit_typed_constraint_values_output(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &BTreeTable,

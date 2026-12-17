@@ -870,7 +870,6 @@ fn query_pragma(
     program: &mut ProgramBuilder,
 ) -> crate::Result<TransactionMode> {
     let database_id = namespace.database_id;
-    let schema = resolver.schema();
     let register = program.alloc_register();
     match pragma {
         PragmaName::ApplicationId => {

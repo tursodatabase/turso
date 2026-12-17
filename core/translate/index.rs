@@ -23,6 +23,7 @@ use crate::translate::{
     },
     insert::format_unique_violation_desc,
     plan::{ColumnUsedMask, IterationDirection, JoinedTable, Operation, Scan, TableReferences},
+    stored_names::statement_with_call_schemas,
 };
 use crate::type_ordering::TypeOrdering;
 use crate::util::escape_sql_string_literal;
@@ -90,19 +91,20 @@ fn validate(
             .any(|prefix| tbl_name.starts_with(prefix)))
         && !connection.is_nested_stmt()
     {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            original_idx_name
-        );
+        connection
+            .dialect()
+            .checks()
+            .check_reserved_object_name(&original_idx_name.to_string())?;
     }
     Ok(())
 }
 
-pub fn translate_create_index(
+pub(super) fn translate_create_index(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     resolver: &Resolver,
     stmt: ast::Stmt,
+    input: &str,
 ) -> crate::Result<()> {
     program.flags.set_checks_existing_rows(true);
     let written_stmt = stmt.clone();
@@ -194,6 +196,8 @@ pub fn translate_create_index(
     let Some(table) = table else {
         // The index's target table always lives in the index's own database,
         // so SQLite qualifies the missing table with that database name.
+        // FIXME(pg-engine-errors): 42P01 here also for a sequence or view;
+        // a Refusal (42809) replaces it.
         crate::bail_parse_error!("no such table: {}.{}", db_name, original_tbl_name.as_str());
     };
     let Some(tbl) = table.btree() else {
@@ -227,7 +231,12 @@ pub fn translate_create_index(
         .transpose()?;
     let mut bound_terms = Vec::new();
     for term in columns.iter().filter(|_| !connection.is_nested_stmt()) {
-        let (_, base_expr) = extract_collation(&term.expr, Some(&resolver.catalog))?;
+        let base_expr = extract_collation(
+            &term.expr,
+            Some(&resolver.catalog),
+            resolver.catalog.dialect.checks(),
+        )?
+        .1;
         // SQLite's sqlite3StringToId: a string alone names a column.
         let mut expr = match base_expr {
             Expr::Literal(ast::Literal::String(name)) => {
@@ -245,7 +254,6 @@ pub fn translate_create_index(
         )?;
         bound_terms.push(expr);
     }
-    // FIXME(pg-catalog): HACK. See refuse_timestamp_timestamptz_comparison_in_schema_expr.
     // As in PostgreSQL's DefineIndex, the WHERE clause is checked first, and
     // both are checked only when all the names are bound.
     let predicate = bound_where_clause
@@ -255,13 +263,7 @@ pub fn translate_create_index(
         .iter()
         .map(|expr| (expr, SelfReference::IndexExpression));
     for (expr, kind) in predicate.chain(terms) {
-        if resolver.typing.is_typed() {
-            crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
-        } else {
-            crate::translate::collate::refuse_timestamp_timestamptz_comparison_in_schema_expr(
-                expr, &tbl, kind, resolver,
-            )?;
-        }
+        crate::translate::collate::check_schema_expr_is_immutable(expr, kind, resolver)?;
     }
     let columns = resolver.with_schema(database_id, |schema| {
         resolve_sorted_columns_with_catalog(
@@ -282,13 +284,7 @@ pub fn translate_create_index(
         // holds a virtual generated column's expression, so it cannot tell.
         if col.expression().is_none() {
             if let Some(column) = tbl.columns().get(col.pos_in_table) {
-                check_index_key_column(
-                    column,
-                    &col.name,
-                    &tbl,
-                    resolver,
-                    program.is_mvcc_enabled(),
-                )?;
+                check_index_key_column(column, resolver, program.is_mvcc_enabled())?;
             }
         }
     }
@@ -374,6 +370,10 @@ pub fn translate_create_index(
         });
     }
 
+    // A load of the schema reads the text of an expression with the search
+    // path of no session, so the text names each function of a user with
+    // its schema.
+    let input = statement_with_call_schemas(input, resolver)?;
     resolver.catalog.dialect.catalog().emit(
         program,
         &cmd_context,
@@ -385,6 +385,7 @@ pub fn translate_create_index(
             written_table: &original_tbl_name,
             declared_table: tbl.name.as_str(),
             statement: &written_stmt,
+            input: &input,
             index: &idx,
             root_reg: root_page_reg,
         }),
@@ -450,8 +451,7 @@ pub(crate) fn check_typed_index_key(
     let Some(bound) = bound else {
         return Ok(());
     };
-    let context =
-        crate::translate::expr_context::ExprContext::over_schema_table(table, resolver, false);
+    let context = crate::translate::expr_context::ExprContext::over_schema_table(table, resolver);
     // A key with no type of a dialect is in the order of the engine's rules.
     let Some(ty) = context.dialect_type(bound)? else {
         return Ok(());
@@ -492,7 +492,6 @@ pub(super) fn check_index_key_column(
 /// gets an index. `mvcc` says that the database is in the MVCC journal mode.
 pub(super) fn check_index_key_column_type(
     column: &Column,
-    table: &BTreeTable,
     resolver: &Resolver,
     mvcc: bool,
 ) -> crate::Result<()> {
@@ -504,17 +503,7 @@ pub(super) fn check_index_key_column_type(
         resolver.typing.assert_untyped(
             "a statement with a typer makes an index key only on a column with a type of its dialect",
         );
-        // A column without a declared type holds values of any type.
-        let Some((column_type, base_type)) =
-            column_type_refs(column, table.is_strict, resolver.schema())
-        else {
-            return Ok(());
-        };
-        return resolver
-            .catalog
-            .dialect
-            .checks()
-            .check_index_key_type(&column_type, &base_type);
+        return Ok(());
     }
     // An index orders the keys of a column with a type of the dialect as
     // PostgreSQL does: with the comparison function of the default btree
@@ -859,9 +848,13 @@ pub(crate) fn emit_refill_index(
                 for i in 0..columns.len() {
                     program.emit_column_or_rowid(pseudo_cursor_id, i, key_start + i);
                 }
-                let mut info =
-                    ConstraintInfo::unique_index(tbl, idx, key_start..key_start + columns.len());
-                emit_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
+                let mut info = ConstraintInfo::unique_index(
+                    namespace.id,
+                    tbl,
+                    idx,
+                    key_start..key_start + columns.len(),
+                );
+                emit_typed_constraint_values_output(program, resolver, tbl, &mut info, &[])?;
                 Some(Box::new(info))
             } else {
                 None
@@ -1344,9 +1337,13 @@ pub(crate) fn expression_type(
 /// Extracts collation sequence from an expression if it is a Collate expression.
 /// Given the example: `col1 COLLATE NOCASE` / Expr::Collation(Expr::Id(col1), CollationSeq)
 /// returns (Some(CollationSeq), Expr::Id(col1))
+///
+/// The dialect checks the COLLATE first (`checks`), because the name is read
+/// here as the name of a collation of the engine.
 fn extract_collation<'a>(
     expr: &'a Expr,
     resolver: Option<&CatalogContext>,
+    checks: &dyn crate::dialect::DialectChecks,
 ) -> crate::Result<(Option<TextCollation>, &'a Expr)> {
     let mut current = expr;
     let mut coll = None;
@@ -1354,6 +1351,7 @@ fn extract_collation<'a>(
         current = unwrap_parens(current)?;
         match current {
             Expr::Collate(inner, seq) => {
+                checks.check_collate_clause(crate::dialect::CollatePlace::IndexKey)?;
                 if coll.is_none() {
                     let collation = match resolver {
                         Some(resolver) => resolver.resolve_collation(seq.as_str())?,

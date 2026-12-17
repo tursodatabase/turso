@@ -232,11 +232,14 @@ impl VirtualTable {
         for definition in definitions {
             // The room is reserved, so the push does not allocate.
             // The declared type of a column of a virtual table is a type
-            // that is built in, so no search order is needed.
+            // that is built in, so no search order is needed. The engine cannot
+            // check the rows that a module gives, so a PRIMARY KEY in the
+            // declaration makes no column NOT NULL.
             let typing = crate::schema::ColumnTyping {
                 typer,
                 search_order: &[],
                 usage_role: &crate::UsageRole::none(),
+                primary_key_implies_not_null: false,
             };
             let mut column = if typer.is_some() {
                 // HIDDEN is a word of the declared type that marks the

@@ -154,26 +154,16 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
 
         for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
             let reg = self.start_reg + i;
-            if let Some(source) = self
+            if self
                 .seek_def
                 .prefix
                 .get(i)
-                .and_then(|component| component.in_values.as_ref())
+                .is_some_and(|component| component.in_values.is_some())
             {
                 let cursor_id = self
                     .in_values_cursor_id
                     .expect("a seek key with an IN column needs the cursor of the IN values");
-                emit_in_seek_key(
-                    self.program,
-                    self.tables,
-                    &self.t_ctx.resolver,
-                    self.seek_index,
-                    source,
-                    cursor_id,
-                    self.loop_end,
-                    reg,
-                    i,
-                )?;
+                emit_in_seek_key(self.program, cursor_id, self.loop_end, reg);
                 continue;
             }
             match key {

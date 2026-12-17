@@ -729,7 +729,6 @@ fn finish_in_subquery_plan(
             resolver
                 .typing
                 .assert_engine_types_results(plan.select_result_columns());
-            cast_in_subquery_operands(lhs, referenced_tables, plan, resolver)?;
             None
         }
     };

@@ -303,10 +303,7 @@ impl TriggerSubprogramContext<'_> {
                 if let Some((idx, col_def)) = self.table.get_column(col.as_str()) {
                     // A rowid alias column reads the rowid parameter.
                     let column = (!col_def.is_rowid_alias()).then_some(idx);
-                    *e = parameter_from_index(
-                        param_alloc.param(row, column),
-                        Some((col_def, self.column_types[idx].as_deref())),
-                    );
+                    *e = parameter_from_index(param_alloc.param(row, column), Some(col_def));
                     return Ok(());
                 }
                 if ROWID_STRS
@@ -428,23 +425,6 @@ fn execute_trigger_commands(
     let mut body_may_abort = false;
     resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
         for command in trigger.commands.iter() {
-            if let Some((column, value)) =
-                trigger_assignment(command, resolver.catalog.dialect.as_ref())
-            {
-                // As for a SELECT, the builder records the function calls and
-                // RAISE(ABORT) expressions of the value that may abort.
-                subprogram_builder.set_may_abort(false);
-                emit_trigger_assignment(
-                    &column,
-                    value,
-                    &subprogram_ctx,
-                    resolver,
-                    &mut subprogram_builder,
-                    connection,
-                )?;
-                body_may_abort |= subprogram_builder.may_abort();
-                continue;
-            }
             let mut stmt = subprogram_ctx.trigger_cmd_to_stmt(command);
             subprogram_ctx.rewrite_row_references(&mut stmt)?;
             // The translation of an INSERT, UPDATE or DELETE sets the flag from
@@ -486,148 +466,6 @@ fn execute_trigger_commands(
         ignore_jump_target,
     )?;
     Ok(true)
-}
-
-/// The columns of `table` that the commands of `triggers` assign to NEW.
-pub(crate) fn columns_modified_by_triggers(
-    triggers: &[Arc<Trigger>],
-    table: &BTreeTable,
-    dialect: &dyn Dialect,
-) -> Result<ColumnMask> {
-    let mut columns = ColumnMask::default();
-    for command in triggers.iter().flat_map(|trigger| &trigger.commands) {
-        let Some((column, _)) = trigger_assignment(command, dialect) else {
-            continue;
-        };
-        let (index, _) = assigned_column(table, &column)?;
-        columns.set(index)?;
-    }
-    Ok(columns)
-}
-
-/// The column and the value of a trigger command that assigns to NEW: the
-/// command `SELECT f('column', value)` with no other clause, where `f` is the
-/// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
-/// None for any other command.
-pub(crate) fn trigger_assignment<'a>(
-    command: &'a ast::TriggerCmd,
-    dialect: &dyn Dialect,
-) -> Option<(ast::Name, &'a Expr)> {
-    let function = dialect.trigger_assign_function()?;
-    let ast::TriggerCmd::Select(select) = command else {
-        return None;
-    };
-    let Expr::FunctionCall {
-        name,
-        distinctness: None,
-        args,
-        order_by,
-        within_group,
-        filter_over,
-        ..
-    } = single_value_of(select)?
-    else {
-        return None;
-    };
-    if !name.as_str().eq_ignore_ascii_case(function)
-        || !order_by.is_empty()
-        || !within_group.is_empty()
-        || filter_over.filter_clause.is_some()
-        || filter_over.over_clause.is_some()
-    {
-        return None;
-    }
-    let [column, value] = args.as_slice() else {
-        return None;
-    };
-    let Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
-        return None;
-    };
-    Some((ast::Name::exact(sanitize_string(column)), value))
-}
-
-/// Emits `NEW.column := value` of a trigger body, for
-/// [execute_trigger_commands]. It computes `value` into a register of the
-/// program, as a SELECT computes a scalar subquery, so the value can have
-/// subqueries, and converts it to the type of the column. Then it copies the
-/// value into the register of the caller that holds the column. A later read
-/// of the column in the program reads that register, so it sees the new value.
-fn emit_trigger_assignment(
-    column: &ast::Name,
-    value: &ast::Expr,
-    ctx: &TriggerSubprogramContext,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
-    let (index, _) = assigned_column(&ctx.table, column)?;
-    let parameter = {
-        let mut param_alloc = ctx.param_alloc.borrow_mut();
-        if !param_alloc.has_row(TriggerRow::New) {
-            return Err(TriggerRow::New.not_available_error());
-        }
-        param_alloc.param(TriggerRow::New, Some(index))
-    };
-    let mut value = value.clone();
-    visit_expr_with_subqueries_mut(&mut value, &mut |expr: &mut ast::Expr| {
-        ctx.rewrite_row_reference(expr)
-    })?;
-    let select = ast::Select {
-        with: None,
-        body: ast::SelectBody {
-            select: ast::OneSelect::Select {
-                distinctness: None,
-                columns: vec![ast::ResultColumn::Expr(Box::new(value), None)],
-                from: None,
-                where_clause: None,
-                group_by: None,
-                window_clause: vec![],
-            },
-            compounds: vec![],
-        },
-        order_by: vec![],
-        limit: None,
-    };
-    // The statement converts the row that NEW reads to the column types
-    // before the triggers run. PostgreSQL converts an assigned value at the
-    // assignment, so NEW keeps values of the column types.
-    let value_reg = emit_converted_value(program, resolver, &ctx.table, index, |program, reg| {
-        translate_select(
-            select,
-            resolver,
-            program,
-            QueryDestination::RowValueSubqueryResult {
-                result_reg_start: reg,
-                num_regs: 1,
-                row_count_reg: None,
-            },
-            connection,
-            &BindScope::default(),
-        )
-        .map(|_| ())
-    })?;
-    // A read of NEW is a parameter, and the compiler takes a parameter as a
-    // constant. A later read sees the new value only because this program
-    // does not give the register of a constant to an equal constant, and
-    // does not move its constants to an init section (see
-    // ProgramBuilder::emit_constant_insns).
-    program.emit_insn(Insn::SetParam {
-        index: parameter,
-        src: value_reg,
-    });
-    Ok(())
-}
-
-/// The index and the definition of the column of `table` that an
-/// assignment to NEW sets.
-pub(crate) fn assigned_column<'a>(
-    table: &'a BTreeTable,
-    column: &ast::Name,
-) -> Result<(usize, &'a Column)> {
-    let Some(found) = table.get_column(column.as_str()) else {
-        bail_parse_error!("no such column: NEW.{}", column.as_str());
-    };
-    Ok(found)
 }
 
 /// Emits the Program instruction that runs a built trigger program, for
@@ -1080,13 +918,9 @@ fn populate_trigger_row_register_columns(
 
 /// Rewrite NEW/OLD references in WHEN clause expressions (uses Register expressions, not parameters)
 #[turso_macros::trace_stack]
-fn rewrite_trigger_expr_for_when_clause(
-    expr: &mut ast::Expr,
-    ctx: &TriggerContext,
-    column_types: &[Option<Box<ast::Type>>],
-) -> Result<()> {
+fn rewrite_trigger_expr_for_when_clause(expr: &mut ast::Expr, ctx: &TriggerContext) -> Result<()> {
     walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-        rewrite_trigger_expr_single_for_when_clause(e, ctx, column_types, false)?;
+        rewrite_trigger_expr_single_for_when_clause(e, ctx, false)?;
         Ok(WalkControl::Continue)
     })?;
     Ok(())
@@ -1125,7 +959,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Exists(select) | Expr::Subquery(select) => {
-            rewrite_expressions_in_select_for_when_clause(select, ctx, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(select, ctx)?;
             return Ok(());
         }
         Expr::InSelect {
@@ -1133,7 +967,7 @@ fn rewrite_trigger_expr_single_for_when_clause(
             lhs: _lhs,
             not: _not,
         } => {
-            rewrite_expressions_in_select_for_when_clause(rhs, ctx, column_types)?;
+            rewrite_expressions_in_select_for_when_clause(rhs, ctx)?;
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {

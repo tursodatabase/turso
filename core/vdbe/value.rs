@@ -138,7 +138,7 @@ impl ComparisonOp {
         rhs: V2,
         collation: &CollationSeq,
     ) -> crate::Result<bool> {
-        let order = collation.compare_operands(lhs.as_value_ref(), rhs.as_value_ref())?;
+        let order = collation.try_compare(lhs.as_value_ref(), rhs.as_value_ref())?;
         Ok(match self {
             ComparisonOp::Eq => order.is_eq(),
             ComparisonOp::Ne => order.is_ne(),

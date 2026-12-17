@@ -1159,11 +1159,7 @@ pub fn call_builtin_scalar(
                 args[1].get_value(),
             ))
         }
-        ScalarFunc::StructPack
-        | ScalarFunc::StructExtractFunc
-        | ScalarFunc::UnionValueFunc
-        | ScalarFunc::UnionTagFunc
-        | ScalarFunc::UnionExtractFunc => Err(LimboError::InternalError(format!(
+        ScalarFunc::StructPack => Err(LimboError::InternalError(format!(
             "{func} should be desugared to a dedicated instruction, not Function"
         ))),
     }
@@ -1171,6 +1167,9 @@ pub fn call_builtin_scalar(
 
 /// The stored form of a boolean: 1 or 0 for an integer or a text that is a
 /// boolean, and an error for another value.
+// FIXME(pg-engine-errors): the error text is close to PostgreSQL's wording and
+// the PostgreSQL frontend chooses its SQLSTATE from the text. A typed error
+// that the dialect words replaces the text.
 pub(crate) fn exec_boolean_to_int(value: &Value) -> crate::Result<Value> {
     Ok(match value {
         Value::Null => Value::Null,

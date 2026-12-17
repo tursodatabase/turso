@@ -254,8 +254,7 @@ pub enum Stmt {
         /// for each number of parameters.
         argument_count: usize,
         /// The expression that a call of the function computes, with the
-        /// parameters of the function as numbered parameters. The engine
-        /// checks that it can compile the expression in place of a call.
+        /// parameters of the function as numbered parameters.
         body: Box<Expr>,
         /// The declared types of the parameters and of the result, with
         /// which the engine binds and types the body when it creates the
@@ -2049,7 +2048,7 @@ pub struct CreatePolicy {
     /// `WITH CHECK`: which new rows the policy lets the roles write
     pub check_expr: Option<Box<Expr>>,
     /// `using_expr` as the statement wrote it, in the SQL of the frontend
-    /// that parsed it, for catalogs that show the condition in that SQL
+    /// that parsed it, for a catalog that stores the condition as that SQL
     pub using_sql: Option<String>,
     /// `check_expr` as the statement wrote it, like `using_sql`
     pub check_sql: Option<String>,

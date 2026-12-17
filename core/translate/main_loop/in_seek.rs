@@ -32,17 +32,7 @@ pub(super) fn emit_in_seek_start(
     program.preassign_label_to_next_insn(outer_loop_start);
     let next_value = program.allocate_label();
     let seek_reg = program.alloc_register();
-    emit_in_seek_key(
-        program,
-        table_references,
-        resolver,
-        index,
-        source,
-        source_cursor_id,
-        next_value,
-        seek_reg,
-        0,
-    )?;
+    emit_in_seek_key(program, source_cursor_id, next_value, seek_reg);
     if index.is_none() {
         program.emit_insn(Insn::SeekRowid {
             cursor_id: table_cursor_id.expect("a rowid IN search must have a table cursor"),

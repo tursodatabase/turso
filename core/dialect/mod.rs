@@ -275,14 +275,15 @@ pub trait Dialect: Send + Sync + 'static {
 
     fn format_error(&self, error: LimboError) -> LimboError;
 
-    /// Parse the first statement in `sql` into the engine AST.
+    /// Parse the first statement in `sql`, text of a user or of the frontend
+    /// in the syntax of the dialect, into the engine AST.
     ///
     /// Returns the parsed command, if any, and the number of input bytes
     /// consumed. The engine uses the same method for initial preparation and
     /// re-preparation, so dialect-specific SQL remains valid after schema or
-    /// connection compilation state changes. Implementations must accept the
-    /// canonical SQLite text produced by the engine AST formatter because
-    /// engine-generated and AST-only statements use that representation.
+    /// connection compilation state changes. The SQLite text that the engine
+    /// writes does not come here: the engine parses it with
+    /// [`Dialect::parse_internal`].
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)>;
 
     /// Parse the first statement in SQL that core keeps: the stored
@@ -305,13 +306,23 @@ pub trait Dialect: Send + Sync + 'static {
     fn get_internal_dialect(&self) -> Arc<dyn Dialect>;
 
     /// Parse a `sqlite_schema` `type='table'` row's SQL into a table
-    /// definition.
+    /// definition, with the types of `schema`.
     ///
-    /// Rows written by internal engine paths (sequence backing tables,
-    /// `sqlite_sequence`) are plain SQLite text and carry no frontend
-    /// marker, so every implementation must fall back to SQLite parsing
-    /// for text it does not recognize as its own.
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable>;
+    /// Part of the workaround at [POSTGRES_TABLE_SQL_PREFIX]: rows written by
+    /// internal engine paths (sequence backing tables, `sqlite_sequence`)
+    /// are plain SQLite text without the marker, so the PostgreSQL frontend
+    /// reads text without its marker as SQLite text. All text of the SQLite
+    /// dialect is SQLite text.
+    ///
+    /// Part of the workaround at [StoredTable::Wait]: the PostgreSQL frontend gives
+    /// [StoredTable::Wait] for a table that it cannot build before its state
+    /// is loaded, and calls [crate::SchemaLoad::load_pending_tables] in a
+    /// later load step. It decides from what the table is, not from an
+    /// attempt to parse it. The SQLite dialect never gives `Wait`.
+    // FIXME(pg-stored-text): the SQLite fallback is deleted with
+    // [POSTGRES_TABLE_SQL_PREFIX].
+    // FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+    fn parse_table_sql(&self, schema: &Schema, sql: &str, root_page: i64) -> Result<StoredTable>;
 
     /// Decode a storage-backed table's persisted SQL into its `CREATE TABLE`
     /// AST.
@@ -319,19 +330,27 @@ pub trait Dialect: Send + Sync + 'static {
     /// Unlike [`Dialect::parse`], this method receives SQL read from
     /// `sqlite_schema` and must recognize the representation produced by
     /// [`Dialect::format_table_sql`] and
-    /// [`Dialect::format_rewritten_table_sql`]. Internal engine tables use
-    /// plain SQLite text, so implementations must retain the same SQLite
-    /// fallback required by [`Dialect::parse_table_sql`].
+    /// [`Dialect::format_rewritten_table_sql`].
+    ///
+    /// Part of the workaround at [POSTGRES_TABLE_SQL_PREFIX]: internal engine
+    /// tables use plain SQLite text, so the PostgreSQL frontend reads text
+    /// without its marker as SQLite text, as in [`Dialect::parse_table_sql`].
+    // FIXME(pg-stored-text): the SQLite fallback is deleted with
+    // [POSTGRES_TABLE_SQL_PREFIX].
     fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt>;
 
     /// Recover SQL that can be prepared to recreate a persisted table.
     ///
-    /// Dialects that wrap original frontend DDL in their stored representation
-    /// must unwrap it here so replay preserves that DDL. The returned statement
-    /// must create the table in the connection's main schema, even when the
-    /// persisted statement originally qualified the source database. Unmarked
-    /// internal engine tables must retain the SQLite fallback used by the
-    /// schema parsing methods.
+    /// The returned statement must create the table in the connection's main
+    /// schema, even when the persisted statement originally qualified the
+    /// source database. The PostgreSQL frontend removes its marker here, so
+    /// replay preserves the DDL of the user.
+    ///
+    /// Part of the workaround at [POSTGRES_TABLE_SQL_PREFIX]: the PostgreSQL
+    /// frontend reads text without its marker (an internal engine table) as
+    /// SQLite text, as the SQLite dialect does.
+    // FIXME(pg-stored-text): the SQLite fallback is deleted with
+    // [POSTGRES_TABLE_SQL_PREFIX].
     fn table_sql_for_replay(&self, sql: &str) -> Result<String>;
 
     /// Produce the SQL text to store in `sqlite_schema` for a
@@ -339,9 +358,14 @@ pub trait Dialect: Send + Sync + 'static {
     ///
     /// `input` is the original statement text as the user wrote it, in the
     /// frontend's dialect; `tbl_name` and `body` are the translated AST.
-    /// The SQLite dialect formats canonical SQLite text from the AST; a
-    /// frontend dialect typically stores `input` with a marker it can
-    /// recognize in [`Dialect::parse_table_sql`].
+    /// The SQLite dialect formats canonical SQLite text from the AST. The
+    /// PostgreSQL frontend stores `input`, with the name of `tbl_name`.
+    ///
+    /// Part of the workaround at [POSTGRES_TABLE_SQL_PREFIX]: the PostgreSQL
+    /// frontend puts that marker before `input`, because the row has no other
+    /// sign that its text is PostgreSQL text.
+    // FIXME(pg-stored-text): the marker is deleted with
+    // [POSTGRES_TABLE_SQL_PREFIX].
     fn format_table_sql(
         &self,
         input: &str,
@@ -355,11 +379,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// in the expressions of the statement that the schema stores: a
     /// DEFAULT, a CHECK constraint, a key and the predicate of an index, and
     /// a condition of a policy. A call of `statement` that is not in `calls`
-    /// stays as it is. The stored text of a table is made from the result
-    /// ([`Dialect::format_table_sql`]), and it is read with the search path
-    /// of no session. The stored conditions of a policy are the conditions
-    /// of the result, and each statement that applies the policy reads them
-    /// with its own search path.
+    /// stays as it is. The stored text of a table is made
+    /// from the result ([`Dialect::format_table_sql`],
+    /// [`TableChange::Alter`]), and it is read with the search path of no
+    /// session, as is the stored text of an index
+    /// ([`Dialect::format_index_sql`]). The stored conditions of a policy are the conditions of the
+    /// result, and each statement that applies the policy reads them with
+    /// its own search path.
     ///
     /// The engine calls this only with calls for which the typer of the
     /// dialect gave a schema ([`DialectTyper::written_name_schema`]), so a
@@ -370,14 +396,104 @@ pub trait Dialect: Send + Sync + 'static {
         calls: &[CallSchema],
     ) -> Result<String>;
 
-    /// Produce stored SQL after the engine rewrites a `CREATE TABLE` AST.
+    /// The text to store for `stmt`, a `CREATE TABLE` whose syntax tree the
+    /// engine changed, so that the text of no statement says what the table
+    /// holds. The engine changes a tree in two cases: it bound names in a
+    /// `CREATE TABLE` ([`crate::dialect::TableText::Rewritten`]), and it
+    /// changed stored text that [`Dialect::rewrite_stored_table_sql`] left to
+    /// it ([`StoredRewrite::ByEngine`]).
     ///
-    /// Schema rewrites cannot reuse the original frontend text because it no
-    /// longer describes the rewritten table. SQLite formats the rewritten AST
-    /// with [`format_rewritten_table_sql`]. A dialect that needs syntax beyond
-    /// a marker around canonical SQL renders its native table definition from
-    /// the rewritten AST.
+    /// The text is the text of the engine, which SQLite prints with
+    /// [`format_rewritten_table_sql`]. A dialect that stores a table of a user
+    /// in its own syntax has no text for the tree, and refuses it.
     fn format_rewritten_table_sql(&self, stmt: &Stmt) -> Result<String>;
+
+    /// Changes `sql`, the stored text of a table, as `change` says. `sql` is
+    /// the `sql` column of a row of the schema table, or the same text that a
+    /// table of the schema holds ([`BTreeTable::dialect_sql`]).
+    ///
+    /// Stored text has two kinds, and the dialect says which kind `sql` is:
+    ///
+    /// - The dialect wrote `sql` in its own syntax. The dialect makes the new
+    ///   text from that syntax and gives [`StoredRewrite::Text`], or
+    ///   [`StoredRewrite::Unchanged`] when `change` does not touch the table.
+    ///   The syntax tree of the engine, and its printer, have no part in it.
+    /// - `sql` is text of the engine: the dialect stores its tables as the
+    ///   engine prints them, or the engine made the table for itself. The
+    ///   dialect gives [`StoredRewrite::ByEngine`].
+    ///
+    /// A dialect that stores the tables of users in its own syntax gives
+    /// [`StoredRewrite::ByEngine`] only for a table that the engine made. Text
+    /// of a table of a user that the dialect does not recognize as its own is
+    /// an error of the kind [`crate::LimboError::Corrupt`]: the engine must
+    /// not change such a row as if it were its own.
+    ///
+    /// The engine reads the text of [`StoredRewrite::Text`] with
+    /// [`Dialect::parse_table_sql`] and the schema of the statement before a
+    /// row stores it. Text that the dialect cannot read fails the statement.
+    fn rewrite_stored_table_sql(
+        &self,
+        sql: &str,
+        change: &TableChange<'_>,
+    ) -> Result<StoredRewrite>;
+
+    /// The text to store in the schema table for a new index. `engine_sql`
+    /// is the statement as the engine prints it, with the names that the
+    /// row stores: the index is `idx_name` and the table is `tbl_name`. The
+    /// SQLite dialect stores `engine_sql`. A dialect with expressions that
+    /// the parser of the engine does not read stores the text of its own
+    /// statement, `index.input`, with the same two names and a marker that
+    /// [`Dialect::parse_index_sql`] recognizes.
+    fn format_index_sql(
+        &self,
+        index: &CreateIndex<'_>,
+        engine_sql: String,
+        idx_name: &ast::Name,
+        tbl_name: &ast::Name,
+    ) -> Result<String>;
+
+    /// Parses `sql`, the stored text of an index, into its `CREATE INDEX`
+    /// statement. `sql` is what [`Dialect::format_index_sql`] gave, or text
+    /// of the engine for an index that the engine made for itself.
+    fn parse_index_sql(&self, sql: &str) -> Result<Option<Cmd>>;
+
+    /// Changes `sql`, the stored text of an index, for `change`, a rename of
+    /// a table or of a column. As for the text of a table
+    /// ([`Dialect::rewrite_stored_table_sql`]), the dialect gives
+    /// [`StoredRewrite::ByEngine`] for text of the engine, and the new text
+    /// or [`StoredRewrite::Unchanged`] for text that it wrote in its own
+    /// syntax ([`Dialect::format_index_sql`]).
+    fn rewrite_stored_index_sql(
+        &self,
+        sql: &str,
+        change: &TableChange<'_>,
+    ) -> Result<StoredRewrite>;
+
+    /// The tables of the dialect whose rows give the state that it reads a
+    /// stored table with. The SQLite dialect has no such table. Today the
+    /// load reads these tables after the other tables, which is why
+    /// [`StoredTable::Wait`] exists (a workaround).
+    // FIXME(pg-schema-load): in the fixed load order (see [StoredTable::Wait])
+    // the load reads these tables first.
+    fn schema_state_tables(&self) -> &'static [&'static str];
+
+    /// Workaround for the order of the schema load. The state of the dialect
+    /// comes from statements that the load steps of the catalog
+    /// ([`Catalog::load_steps`]) run after the tables are read, and the
+    /// recovery of the logical log of MVCC can run no statement. So the
+    /// recovery reads the stored tables of each transaction that it replays
+    /// with a copy of the state of the connection, and first calls this to
+    /// change the copy for `rows`: the rows of
+    /// [`Dialect::schema_state_tables`] that the transaction wrote or
+    /// deleted, in the order of the transaction. Only the PostgreSQL
+    /// frontend has such rows; the SQLite dialect asserts that `rows` is
+    /// empty.
+    // FIXME(pg-schema-load): in the fixed load order (see [StoredTable::Wait])
+    // every load, the recovery too, reads all rows of the state tables before
+    // the tables, and gives them to a method of the dialect that builds the
+    // state. That method replaces this one, and the copy of the state of the
+    // connection in `build_schema_from_rows` is deleted.
+    fn apply_schema_state_rows(&self, schema: &mut Schema, rows: &[SchemaStateRow]) -> Result<()>;
 
     /// Starts the schema a database of this dialect has before its objects
     /// are read from the file. [`crate::schema::builtin::schema_builder`] has
@@ -406,21 +522,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// before extension functions; engine-generated helper statements
     /// always resolve with SQLite semantics instead.
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>>;
-
-    /// Whether `func` is stable: while one statement runs, every call of
-    /// `func` with the same arguments returns the same value, and a call has
-    /// no side effects. The value can differ from one statement to the next.
-    /// Examples are a function that returns the time at which the statement
-    /// started and a function that reads a session setting.
-    ///
-    /// A function that is not stable is volatile: two calls in one statement
-    /// can return different values, as for a random number or a clock that
-    /// is read at each call.
-    ///
-    /// The engine asks only about a function that is not deterministic. It
-    /// can compute a stable call once and use the value in several places,
-    /// or compute the call several times where one value is expected.
-    fn is_stable_function(&self, func: &Func) -> bool;
 
     /// Whether `word` is a keyword of the dialect that stands for a value
     /// in an expression. The value is fixed while a statement runs and can
@@ -496,13 +597,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// comma: the condition only sees `b` and `c`.
     fn join_condition_reads_only_tables_since_comma(&self) -> bool;
 
-    /// Whether a qualified name such as `x.y`, where no table in scope is
-    /// named `x`, is reported as a missing table instead of a missing column.
-    ///
-    /// SQLite reports "no such column: x.y" (lookupName). PostgreSQL reports
-    /// a missing FROM-clause entry for `x`, which is an undefined table.
-    fn unknown_qualifier_is_missing_table(&self) -> bool;
-
     /// Whether RETURNING names the row that the statement wrote by the table
     /// name of the target, instead of through the FROM entry of the target.
     ///
@@ -517,7 +611,8 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// The name that a result column without a name takes from a scalar
     /// subquery in `expr`, the bound expression of the column. None leaves
-    /// the column without a name. `first_column_name` gives the name of the
+    /// the column without a name, which a dialect that types must not do.
+    /// `first_column_name` gives the name of the
     /// first result column of the subquery with an id.
     ///
     /// SQLite gives each result column a name in its parser: the text of an
@@ -546,6 +641,46 @@ pub trait Dialect: Send + Sync + 'static {
     /// statement uses it, so a database can hold a DEFAULT that names no
     /// function and must still open.
     fn binds_names_at_create(&self) -> bool;
+
+    /// Workaround for the order of the schema load. The load reads the
+    /// schema rows before the load steps of the catalog
+    /// ([`Catalog::load_steps`]) read the state of the dialect, and an
+    /// expression that the schema stores (a DEFAULT, a CHECK constraint, a
+    /// generated column, an index expression) of the PostgreSQL frontend can
+    /// name a function, a type or a relation of a user from that state. When
+    /// this gives true, the load binds such expressions in a last load step,
+    /// after the load steps of the catalog, and not when it reads the schema
+    /// rows. The loads are the open of a database, a reload of the schema,
+    /// and the recovery of an MVCC log at an open, which runs before the
+    /// load steps of the open. True for the PostgreSQL frontend, false for
+    /// SQLite.
+    // FIXME(pg-schema-load): in the fixed load order (see [StoredTable::Wait])
+    // the bind of the stored expressions is the last step of every load. Then
+    // this method, `StoredExpressionBind` and the load step
+    // `StoredExpressions` are deleted.
+    fn binds_stored_expressions_after_load_steps(&self) -> bool;
+
+    /// The error of a statement that changed the schema, when an expression
+    /// that the schema stores cannot be bound afterwards as a load of the
+    /// schema binds it ([`Schema::bind_schema_expressions`]). `cause` is
+    /// the failure of that bind, and `malformed` is the error that a load
+    /// of such a schema gives. The statement fails with the result, and
+    /// its change is not stored.
+    ///
+    /// SQLite gives `malformed`.
+    fn stored_expression_bind_failure(
+        &self,
+        cause: &LimboError,
+        malformed: LimboError,
+    ) -> LimboError;
+
+    /// The names that read the row id of a table that has no column with the
+    /// name. SQLite has three (lookupName in resolve.c).
+    fn row_id_names(&self) -> &'static [&'static str];
+
+    /// The error of a statement that every dialect refuses for the reason
+    /// `refusal`. SQLite gives [Refusal::sqlite_error].
+    fn refusal_error(&self, refusal: Refusal<'_>) -> LimboError;
 
     /// The name that a message gives the relation `name` of `namespace`.
     fn relation_name_in_messages(
@@ -737,6 +872,17 @@ pub trait Dialect: Send + Sync + 'static {
     /// the keys were created.
     fn foreign_key_order(&self) -> ForeignKeyOrder;
 
+    /// When an UPDATE of a row changes a key of the row that a foreign key
+    /// references. Only a changed key runs the ON UPDATE action of the
+    /// foreign key and the checks of its child rows.
+    ///
+    /// SQLite compares the old and the new value of each key column with the
+    /// comparison of the column (`old.k IS new.k`). PostgreSQL compares the
+    /// stored bytes of the two values (`datum_image_eq` in `ri_KeysEqual`),
+    /// so that a new value that is equal to the old one but has other bytes,
+    /// such as the numeric 1.00 for 1.0, reaches the child rows.
+    fn referenced_key_change(&self) -> ReferencedKeyChange;
+
     /// Whether a new connection checks foreign keys. The connection can
     /// change it later with [crate::Connection::set_foreign_keys_enabled].
     ///
@@ -774,13 +920,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// the table has pending trigger events.
     fn table_removal_runs_foreign_key_actions(&self) -> bool;
 
-    /// How a foreign key compares a value of a child key column with a value
-    /// of the parent key column that it references, when the two columns
-    /// have different types (see [ForeignKeyComparisonLookup]). The schema
-    /// keeps the lookup and calls it when it resolves a foreign key. SQLite
-    /// compares the stored values of every key.
-    fn foreign_key_comparison_lookup(&self) -> ForeignKeyComparisonLookup;
-
     /// Which UPDATE checks a child key that it assigns without changing it
     /// (see [UnchangedChildKeyCheck]).
     fn unchanged_child_key_check(&self) -> UnchangedChildKeyCheck;
@@ -791,6 +930,26 @@ pub trait Dialect: Send + Sync + 'static {
     /// PostgreSQL raises an error so that the result does not depend on the
     /// order of the proposed rows. SQLite updates the row again.
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool;
+
+    /// How `argument` names a sequence. `argument` is the first argument of
+    /// a call of `nextval`, `currval` or `setval` in an expression as a
+    /// statement wrote it or as the schema stores it. None when it is not a
+    /// constant that names a sequence.
+    ///
+    /// In SQLite it is a string with the name. In PostgreSQL it is a string
+    /// with the name, also when the string is cast to regclass, and the oid
+    /// of the relation in a stored definition.
+    fn sequence_named_by<'a>(&self, argument: &'a ast::Expr) -> Option<SequenceArgument<'a>>;
+
+    /// Which operands of `a AND b` and `a OR b` run when the expression is
+    /// computed as a value.
+    ///
+    /// SQLite computes both operands, so an error of the right operand
+    /// shows when the left operand alone decides the result:
+    /// `0 AND abs(-9223372036854775807 - 1)` fails with "integer overflow".
+    /// PostgreSQL does not run the right operand then (the BoolExpr steps of
+    /// its executor): `false AND 1 / 0 = 1` is false.
+    fn boolean_value_evaluation(&self) -> BooleanEvaluation;
 
     /// How the counts of LIMIT and OFFSET are computed.
     ///
@@ -905,6 +1064,15 @@ pub trait Dialect: Send + Sync + 'static {
     ///   EXPR_KIND_UPDATE_SOURCE).
     fn update_from_set_computes_aggregates(&self) -> bool;
 
+    /// The order in which UPDATE binds its SET values, its RETURNING list
+    /// and its WHERE clause, after FROM. The order decides which use of a
+    /// parameter gives the parameter its type, and which error a statement
+    /// with several errors reports.
+    /// - SQLite binds SET, then RETURNING, then WHERE.
+    /// - PostgreSQL binds WHERE, then RETURNING, then SET
+    ///   (transformUpdateStmt).
+    fn update_clause_order(&self) -> [UpdateClause; 3];
+
     /// Whether a HAVING clause makes the query an aggregate query when the
     /// query has no GROUP BY and no aggregate in its result columns.
     /// - In SQLite it does not. A query is an aggregate query when it has a
@@ -936,12 +1104,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// `SELECT abs(-9223372036854775808) FROM t` returns no rows when t is empty.
     /// PostgreSQL evaluates constants when it plans the statement and raises the error.
     fn evaluates_failing_constants_when_reached(&self) -> bool;
-
-    /// FIXME(pg-catalog): This hand-codes prorettype of the pg_proc entries mod(smallint, smallint), mod(integer, integer) and mod(bigint, bigint), which return their argument type. A lookup in a pg_proc table replaces this.
-    /// Whether `mod` of two integers returns an integer.
-    ///
-    /// PostgreSQL returns an integer. SQLite always returns a REAL.
-    fn mod_of_integers_is_integer(&self) -> bool;
 
     /// Whether `sum()` and `avg()` count their infinite inputs apart from
     /// the total of the finite ones.
@@ -981,6 +1143,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// SQLite does. PostgreSQL gives a key that is not given the column
     /// DEFAULT, and rejects a NULL key.
     fn generates_integer_primary_keys(&self) -> bool;
+
+    /// Whether each column of a PRIMARY KEY is NOT NULL.
+    ///
+    /// In PostgreSQL it is. In SQLite the kind of the table decides: a key
+    /// column of a STRICT table or of a WITHOUT ROWID table is NOT NULL, and
+    /// each other key column accepts NULL, except the rowid alias
+    /// ([Dialect::generates_integer_primary_keys]).
+    fn primary_key_implies_not_null(&self) -> bool;
 
     /// Whether the triggers that a statement fires at the same time run in
     /// the order of their names.
@@ -1029,27 +1199,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// and has generated columns.
     fn converts_values_before_not_null(&self) -> bool;
 
-    /// The function that stands for an assignment to NEW: the command
-    /// `SELECT f('column', value)` of a BEFORE trigger sets the column of NEW
-    /// to the value, where `f` is this function. None when the dialect has no
-    /// such function, as SQLite has none.
-    ///
-    /// Only tests use this, until tursopg runs the PL/pgSQL trigger functions
-    /// that assign to NEW.
-    fn trigger_assign_function(&self) -> Option<&'static str>;
-
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck;
-}
-
-/// The message of the default [Dialect::undefined_operator_error].
-pub fn undefined_operator_message(op: &str, operand_types: &[String]) -> String {
-    match operand_types {
-        [operand] => format!("operator does not exist: {op} {operand}"),
-        [left, right] => format!("operator does not exist: {left} {op} {right}"),
-        _ => unreachable!("an operator has one or two operands"),
-    }
 }
 
 /// The parts of the query of EXISTS that can make EXISTS evaluate its result
@@ -1152,7 +1304,9 @@ pub enum ResultAliases {
     /// Only as a term that is only a name, with a COLLATE counted as a part
     /// of the term. A subquery in the clause cannot name them. In ORDER BY it
     /// is an error when result columns with different expressions have the
-    /// name. This is PostgreSQL's findTargetlistEntrySQL92 (parse_clause.c).
+    /// name. The term is then that result column, and not a copy of its
+    /// value: a subquery in it is evaluated one time for each row. This is
+    /// PostgreSQL's findTargetlistEntrySQL92 (parse_clause.c).
     WholeTerm,
     /// Anywhere in the clause, the subqueries in it included. In ORDER BY,
     /// SQLite ignores a COLLATE around a name (resolveOrderGroupBy), and the
@@ -1230,6 +1384,7 @@ pub enum RowCountEvaluation {
     /// gives each count the type that the code reads.
     DialectCode,
 }
+
 /// Which UPDATE of a child row checks the foreign key of the row when the
 /// UPDATE assigns the child key columns, and the new child key is equal to
 /// the old one.
@@ -1471,35 +1626,6 @@ pub fn identity_table_sql_marker(
     format!("{IDENTITY_TABLE_SQL_MARKER} {} */ ", columns.join(" "))
 }
 
-/// Splits the identity comment off the start of `sql`, returning the column
-/// positions and kinds it lists and the rest of the text.
-pub fn split_identity_table_sql_marker(
-    sql: &str,
-) -> crate::Result<(Vec<(usize, IdentityKind)>, &str)> {
-    let Some(marked) = sql.strip_prefix(IDENTITY_TABLE_SQL_MARKER) else {
-        return Ok((Vec::new(), sql));
-    };
-    let corrupt =
-        || crate::LimboError::Corrupt(format!("malformed identity marker in table SQL: {sql}"));
-    let (list, rest) = marked.split_once(" */ ").ok_or_else(corrupt)?;
-    let columns = list
-        .split_whitespace()
-        .map(|entry| {
-            let (position, kind) = entry.split_once(':').ok_or_else(corrupt)?;
-            let kind = match kind {
-                "always" => IdentityKind::Always,
-                "default" => IdentityKind::ByDefault,
-                _ => return Err(corrupt()),
-            };
-            Ok((position.parse::<usize>().map_err(|_| corrupt())?, kind))
-        })
-        .collect::<crate::Result<Vec<_>>>()?;
-    if columns.is_empty() {
-        return Err(corrupt());
-    }
-    Ok((columns, rest))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1509,34 +1635,10 @@ mod tests {
         let marker =
             identity_table_sql_marker([(0, IdentityKind::Always), (2, IdentityKind::ByDefault)]);
         assert_eq!(marker, "/* turso_identity 0:always 2:default */ ");
-
-        let sql = format!("{marker}CREATE TABLE t (a, b, c)");
-        let (columns, rest) = split_identity_table_sql_marker(&sql).unwrap();
-        assert_eq!(
-            columns,
-            [(0, IdentityKind::Always), (2, IdentityKind::ByDefault)]
-        );
-        assert_eq!(rest, "CREATE TABLE t (a, b, c)");
     }
 
     #[test]
     fn identity_marker_is_absent_without_identity_columns() {
         assert_eq!(identity_table_sql_marker([]), "");
-        let (columns, rest) = split_identity_table_sql_marker("CREATE TABLE t (a)").unwrap();
-        assert!(columns.is_empty());
-        assert_eq!(rest, "CREATE TABLE t (a)");
-    }
-
-    #[test]
-    fn malformed_identity_marker_is_corruption() {
-        for sql in [
-            "/* turso_identity */ CREATE TABLE t (a)",
-            "/* turso_identity 0 */ CREATE TABLE t (a)",
-            "/* turso_identity 0:sometimes */ CREATE TABLE t (a)",
-            "/* turso_identity x:always */ CREATE TABLE t (a)",
-            "/* turso_identity 0:always CREATE TABLE t (a)",
-        ] {
-            assert!(split_identity_table_sql_marker(sql).is_err(), "{sql}");
-        }
     }
 }

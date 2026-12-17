@@ -293,10 +293,7 @@ impl Connection {
         let syms = self.syms.read();
         let qualifiers = self.qualifiers(&schema);
         let AnalyzedStatement {
-            stmt,
-            resolver,
-            parameters,
-            ..
+            stmt, parameters, ..
         } = analyze_top_level(
             &schema,
             self,
@@ -306,30 +303,26 @@ impl Connection {
             QueryMode::Normal,
             crate::statement::StatementOrigin::Root,
         )?;
-        let returning = |output: &subquery::BoundReturning, tables: &plan::TableReferences| {
-            output
-                .columns
+        // A typer gives each result column its type when binding completes
+        // the result list. A statement of a dialect that does not type has
+        // no types.
+        let types = |columns: &[plan::ResultSetColumn]| -> Vec<Option<ast::DialectType>> {
+            columns
                 .iter()
-                .map(|column| expr::expr_dialect_type(&column.expr, Some(tables), &resolver))
+                .map(|column| column.value_type.map(|value_type| value_type.ty))
                 .collect()
         };
-        let columns = match stmt {
+        let columns = match &stmt {
             Statement::Query(BoundStatement::Select(query)) => {
-                plan::query_dialect_column_types(&query.plan, &resolver)?
-                    .into_iter()
-                    .collect()
+                types(plan::naming_select(&query.plan).0)
             }
-            Statement::Query(BoundStatement::Insert(insert)) => {
-                returning(&insert.returning, &insert.table_references)
-            }
+            Statement::Query(BoundStatement::Insert(insert)) => types(&insert.returning.columns),
             Statement::Query(BoundStatement::Update(update)) => update
                 .returning
                 .as_ref()
-                .map(|(tables, output)| returning(output, tables))
+                .map(|(_, output)| types(&output.columns))
                 .unwrap_or_default(),
-            Statement::Query(BoundStatement::Delete(delete)) => {
-                returning(&delete.returning, &delete.tables)
-            }
+            Statement::Query(BoundStatement::Delete(delete)) => types(&delete.returning.columns),
             Statement::Other { .. } => bail_parse_error!("expected a query"),
         };
         Ok((columns, parameters.count()))
@@ -552,7 +545,7 @@ pub fn translate_inner(
     // Subqueries are numbered per program, and a trigger body or foreign-key
     // action is compiled into a program of its own with the resolver of the
     // statement that fires it. So the same number can name a subquery of
-    // each, and the statement's row-value and IN subqueries are set aside while
+    // each, and the statement's row-value subqueries are set aside while
     // another statement is compiled. Only such a subprogram has a caller. The
     // resolver of each other statement is new and has nothing to set aside,
     // and a set-aside for it allocates an empty layer for each prepare.
@@ -931,7 +924,7 @@ fn translate_other_statement(
             translate_tx_commit(name, resolver.schema(), resolver, program)?
         }
         ast::Stmt::CreateIndex { .. } => {
-            translate_create_index(program, connection, resolver, *stmt)?;
+            translate_create_index(program, connection, resolver, *stmt, input)?;
         }
         ast::Stmt::CreateTable {
             temporary,
@@ -1137,7 +1130,7 @@ fn translate_other_statement(
             schema::translate_drop_schema(&name, resolver, connection, program)?;
         }
         ast::Stmt::CreatePolicy(policy) => {
-            row_security::translate_create_policy(&policy, resolver, program, connection)?;
+            row_security::translate_create_policy(&policy, input, resolver, program, connection)?;
         }
         ast::Stmt::DropPolicy {
             if_exists,

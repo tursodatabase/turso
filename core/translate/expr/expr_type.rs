@@ -378,7 +378,7 @@ pub(crate) fn type_of_for_tests(expr: &ast::Expr, typer: &ExprTyper) -> ExprType
         Expr::Cast {
             expr: _expr,
             type_name: Some(type_name),
-        } => cast_type(type_name, typer.schema()),
+        } => cast_type(type_name),
         Expr::Binary(lhs, op, rhs) => match op {
             Operator::Equals
             | Operator::NotEquals
@@ -477,7 +477,6 @@ pub(crate) fn compound_column_type<'p>(
     common_of_types(
         arms.into_iter()
             .map(|select| select_column_type(select, column, resolver)),
-        resolver.schema(),
     )
 }
 
@@ -647,8 +646,8 @@ pub fn first_and_third_arguments(
 }
 
 /// The type of a value that comes from one of several expressions, such as the
-/// branches of a CASE or the arguments of COALESCE, under SQLite's rules. The
-/// PostgreSQL frontend will choose its own common type through the dialect.
+/// branches of a CASE or the arguments of COALESCE, under SQLite's rules. A
+/// dialect that types gives the common type in its typer.
 ///
 /// NULLs don't count. An array wins over anything else, as main has always decoded
 /// such a value as an array. Two arrays give an array of the common type of

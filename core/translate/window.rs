@@ -1137,7 +1137,8 @@ fn emit_frame_offset(
                 unreachable!("RANGE offsets require exactly one ORDER BY expression");
             };
             let context = ExprContext::new(Some(&plan.table_references), resolver);
-            check_range_offset_type(order_expr, is_constant.then_some(expr), &context.type_env())?
+            check_range_offset_type(order_expr, is_constant.then_some(expr), &context.type_env())?;
+            false
         }
         crate::ast::FrameMode::Rows | crate::ast::FrameMode::Groups => true,
     };
@@ -1860,7 +1861,6 @@ impl EmitWindow {
                         registers
                             .end_offset_reg
                             .expect("bounded RANGE end has an offset register"),
-                        FrameBoundPosition::End,
                         cursors.csr_end,
                         label_done,
                         &t_ctx.resolver,
@@ -1964,7 +1964,6 @@ impl EmitWindow {
                         RangeCmp::Ge,
                         cursors.csr_current,
                         registers.end_offset_reg.expect("checked above"),
-                        FrameBoundPosition::End,
                         cursors.csr_end,
                         label_done,
                         &t_ctx.resolver,
@@ -2683,7 +2682,6 @@ fn emit_window_range_test(
     op: RangeCmp,
     csr1: CursorID,
     offset_reg: usize,
-    offset_bound: FrameBoundPosition,
     csr2: CursorID,
     target_pc: BranchOffset,
     resolver: &Resolver,
@@ -2723,23 +2721,7 @@ fn emit_window_range_test(
     } else {
         (op, false)
     };
-    let offset_expr = frame_offset_expr(&window.frame, offset_bound);
     let context = ExprContext::new(Some(&plan.table_references), resolver);
-    let env = context.type_env();
-    // The offset is added with the ORDER BY value's own `+` or `-`, chosen by
-    // the value's type as in any other arithmetic: numeric adds exactly.
-    // None means SQLite's operator runs.
-    let operator = if subtract {
-        crate::ast::Operator::Subtract
-    } else {
-        crate::ast::Operator::Add
-    };
-    let arithmetic = Expr::Binary(
-        Box::new(order_expr.clone()),
-        operator,
-        Box::new(offset_expr.clone()),
-    );
-    let type_arithmetic = custom_operator_call(&arithmetic, &env)?;
     let collation = context.expr_collation(order_expr)?;
     let big_null = matches!(
         (sort_order, nulls_order),
@@ -2783,25 +2765,21 @@ fn emit_window_range_test(
         });
     }
 
-    // For SQLite's operator, text and blobs sort at or above the empty
-    // string, so only numeric values fall through to Add/Subtract. NULL
-    // arithmetic remains NULL. A type's own operator always runs: numeric
-    // and date values are texts, and their `+` and `-` read them.
+    // Text and blobs sort at or above the empty string, so only numeric
+    // values fall through to Add/Subtract. NULL arithmetic remains NULL.
     let label_after_arithmetic = program.allocate_label();
-    if type_arithmetic.is_none() {
-        let reg_empty = program.alloc_register();
-        program.emit_insn(Insn::String8 {
-            value: String::new(),
-            dest: reg_empty,
-        });
-        program.emit_insn(Insn::Ge {
-            lhs: reg1,
-            rhs: reg_empty,
-            target_pc: label_after_arithmetic,
-            flags: crate::vdbe::insn::CmpInsFlags::default(),
-            collation: CollationSeq::for_internal_values(),
-        });
-    }
+    let reg_empty = program.alloc_register();
+    program.emit_insn(Insn::String8 {
+        value: String::new(),
+        dest: reg_empty,
+    });
+    program.emit_insn(Insn::Ge {
+        lhs: reg1,
+        rhs: reg_empty,
+        target_pc: label_after_arithmetic,
+        flags: crate::vdbe::insn::CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
 
     // SQLite performs this comparison before arithmetic in the two cases
     // where overflow to +/-infinity cannot change a successful result.
@@ -2816,9 +2794,7 @@ fn emit_window_range_test(
             collation.clone(),
         );
     }
-    if let Some(call) = &type_arithmetic {
-        emit_operator_call_on_registers(program, call, &[reg1, offset_reg], reg1, resolver)?;
-    } else if subtract {
+    if subtract {
         program.emit_insn(Insn::Subtract {
             lhs: reg1,
             rhs: offset_reg,
@@ -2982,7 +2958,6 @@ fn emit_window_op(
                             RangeCmp::Le,
                             cursors.csr_current,
                             reg,
-                            FrameBoundPosition::Start,
                             cursor_for_op,
                             label_done,
                             &t_ctx.resolver,
@@ -2994,7 +2969,6 @@ fn emit_window_op(
                             RangeCmp::Ge,
                             cursor_for_op,
                             reg,
-                            FrameBoundPosition::Start,
                             cursors.csr_current,
                             label_done,
                             &t_ctx.resolver,
@@ -3007,7 +2981,6 @@ fn emit_window_op(
                     RangeCmp::Gt,
                     cursor_for_op,
                     reg,
-                    FrameBoundPosition::End,
                     cursors.csr_current,
                     label_done,
                     &t_ctx.resolver,

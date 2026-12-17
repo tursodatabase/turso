@@ -400,7 +400,6 @@ impl MakeFromBtreeState {
             unbuilt: None,
             read_tx_active: false,
             sequence_sources: vec![],
-            type_sqls: vec![],
         }
     }
 
@@ -530,6 +529,7 @@ pub struct Sequence {
 pub type SequencesByNamespace = std::vec::Vec<(NamespaceId, HashMap<String, Arc<Sequence>>)>;
 
 impl Sequence {
+    // FIXME(pg-engine-errors): 22023 from the texts below; a typed Refusal replaces it.
     pub fn new(
         name: String,
         start: Option<i64>,
@@ -1263,7 +1263,7 @@ impl Schema {
     }
 
     /// Puts `indexes` in the namespace as the indexes of `table_name`.
-    pub fn insert_indices(
+    pub(crate) fn insert_indices(
         &mut self,
         namespace: NamespaceId,
         table_name: String,
@@ -1278,7 +1278,7 @@ impl Schema {
         self.namespace(namespace).triggers.values().flatten()
     }
 
-    pub fn triggers_mut(
+    pub(crate) fn triggers_mut(
         &mut self,
         namespace: NamespaceId,
     ) -> impl Iterator<Item = &mut Arc<Trigger>> {
@@ -1288,13 +1288,17 @@ impl Schema {
             .flatten()
     }
 
-    pub fn trigger_mut(&mut self, namespace: NamespaceId, name: &str) -> Option<&mut Arc<Trigger>> {
+    pub(crate) fn trigger_mut(
+        &mut self,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Option<&mut Arc<Trigger>> {
         self.triggers_mut(namespace)
             .find(|trigger| trigger.name == name)
     }
 
     /// Takes every trigger of `table_name` out of the namespace.
-    pub fn take_triggers(
+    pub(crate) fn take_triggers(
         &mut self,
         namespace: NamespaceId,
         table_name: &str,
@@ -1304,7 +1308,7 @@ impl Schema {
     }
 
     /// Replaces the triggers of `table_name` with `triggers`.
-    pub fn insert_triggers(
+    pub(crate) fn insert_triggers(
         &mut self,
         namespace: NamespaceId,
         table_name: String,
@@ -1316,7 +1320,7 @@ impl Schema {
     }
 
     /// Adds `triggers` after the triggers `table_name` already has.
-    pub fn append_triggers(
+    pub(crate) fn append_triggers(
         &mut self,
         namespace: NamespaceId,
         table_name: String,
@@ -1339,7 +1343,7 @@ impl Schema {
     }
 
     /// The sequences of every namespace that has any, by namespace and normalized name.
-    pub fn sequences_by_namespace(&self) -> SequencesByNamespace {
+    pub(crate) fn sequences_by_namespace(&self) -> SequencesByNamespace {
         self.namespaces
             .iter()
             .filter(|(_, objects)| !objects.sequences.is_empty())
@@ -1348,14 +1352,14 @@ impl Schema {
     }
 
     /// Replaces the sequences of each namespace in `sequences`.
-    pub fn set_sequences_by_namespace(&mut self, sequences: SequencesByNamespace) {
+    fn set_sequences_by_namespace(&mut self, sequences: SequencesByNamespace) {
         for (namespace, sequences) in sequences {
             self.add_namespace_of_object(namespace);
             self.namespace_mut(namespace).sequences = sequences;
         }
     }
 
-    pub fn add_sequence(&mut self, namespace: NamespaceId, sequence: Sequence) {
+    pub(crate) fn add_sequence(&mut self, namespace: NamespaceId, sequence: Sequence) {
         let name = normalize_ident(self.ident_rules, &sequence.name);
         self.namespace_mut(namespace)
             .sequences
@@ -1377,13 +1381,17 @@ impl Schema {
     }
 
     /// Takes the sequence named `name` out of the namespace.
-    pub fn take_sequence(&mut self, namespace: NamespaceId, name: &str) -> Option<Arc<Sequence>> {
+    pub(crate) fn take_sequence(
+        &mut self,
+        namespace: NamespaceId,
+        name: &str,
+    ) -> Option<Arc<Sequence>> {
         let name = normalize_ident(self.ident_rules, name);
         self.namespace_mut(namespace).sequences.remove(&name)
     }
 
     /// Puts `sequence` in the namespace under `name`.
-    pub fn insert_sequence(
+    pub(crate) fn insert_sequence(
         &mut self,
         namespace: NamespaceId,
         name: String,
@@ -2200,11 +2208,11 @@ impl Schema {
                 }
 
                 MakeFromBtreePhase::PopulatingSequencesRewind => {
-                    // Either no sources left → load the types, or pop the
-                    // next source and rewind its cursor.
+                    // Either no sources left → build the indexes, or pop
+                    // the next source and rewind its cursor.
                     if state.sequence_sources.is_empty() {
                         state.cursor = None;
-                        state.phase = MakeFromBtreePhase::LoadingTypesStart;
+                        state.phase = MakeFromBtreePhase::BuildingIndexes;
                         continue;
                     }
                     // Drop any cursor from a previous source before opening
@@ -2270,9 +2278,12 @@ impl Schema {
                         .unbuilt
                         .take()
                         .expect("unbuilt must be initialized in Init phase");
-                    let type_sqls = std::mem::replace(&mut state.type_sqls, vec![]);
-                    self.populate_types_views_then_indices(
-                        dialect, syms, &type_sqls, unbuilt, false,
+                    self.populate_views_then_indices(
+                        dialect,
+                        syms,
+                        unbuilt,
+                        false,
+                        StoredExpressionBind::of_load(&**dialect),
                     )?;
 
                     state.phase = MakeFromBtreePhase::Done;
@@ -2654,6 +2665,7 @@ impl Schema {
                 has_generated_columns,
                 logical_to_physical_map,
                 schema_order: None,
+                dialect_sql: None,
                 column_dependencies: Default::default(),
             })));
 
@@ -2816,17 +2828,77 @@ impl Schema {
                 automatic_indices,
                 mvcc_enabled,
             )?;
-            return self.bind_schema_expressions(dialect, syms, None);
+        } else {
+            self.populate_views(&**dialect, views)?;
+            self.populate_indices(
+                &**dialect,
+                syms,
+                from_sql_indexes,
+                automatic_indices,
+                mvcc_enabled,
+            )?;
         }
-        self.populate_views(&**dialect, views)?;
-        self.populate_indices(
-            &**dialect,
-            syms,
-            from_sql_indexes,
-            automatic_indices,
-            mvcc_enabled,
-        )?;
-        self.bind_schema_expressions(dialect, syms, None)
+        match bind {
+            StoredExpressionBind::Now => {
+                self.bind_schema_expressions(dialect, syms, None, StoredBindFailure::OfLoad)
+            }
+            StoredExpressionBind::InStatement => {
+                self.bind_schema_expressions(dialect, syms, None, StoredBindFailure::OfStatement)
+            }
+            StoredExpressionBind::InLastLoadStep => Ok(()),
+        }
+    }
+
+    /// Part of the workaround at [StoredTable::Wait]: whether tables were put aside.
+    // FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+    fn has_pending_tables(&self) -> bool {
+        self.pending_tables.is_some()
+    }
+
+    /// Part of the workaround at [StoredTable::Wait]: fails when a table was put aside. A
+    /// caller that reads schema rows outside of a load calls it, because no
+    /// later load step builds the table there, and the schema would miss it.
+    // FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+    pub(crate) fn check_no_pending_tables(&self) -> Result<()> {
+        match &self.pending_tables {
+            None => Ok(()),
+            Some(pending) => Err(LimboError::InternalError(format!(
+                "the dialect loaded no state for the tables that wait for it: {pending:?}"
+            ))),
+        }
+    }
+
+    /// Part of the workaround at [StoredTable::Wait]: adds the tables that were put aside,
+    /// then builds the views and indexes put aside with them. The PostgreSQL
+    /// frontend calls it, through [crate::SchemaLoad::load_pending_tables],
+    /// after it put its state in the schema. An error of the parse here is
+    /// the error of the load.
+    // FIXME(pg-schema-load): deleted with [StoredTable::Wait].
+    fn load_pending_tables(
+        &mut self,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+    ) -> Result<()> {
+        let Some(PendingTables { tables, unbuilt }) = self.pending_tables.take() else {
+            return Ok(());
+        };
+        // The loader builds the views and indexes of the schema rows before
+        // the steps of the dialect run.
+        let (mut unbuilt, mvcc_enabled, bind) =
+            unbuilt.expect("the views and indexes wait when the dialect loads its state");
+        for table in tables {
+            let parsed = dialect
+                .parse_table_sql(self, &table.sql, table.root_page)?
+                .into_table();
+            self.add_stored_table(
+                parsed,
+                &table.name,
+                table.root_page,
+                Some(table.schema_order),
+                &mut unbuilt,
+            )?;
+        }
+        self.populate_views_then_indices(dialect, syms, unbuilt, mvcc_enabled, bind)
     }
 
     /// Changes the B-tree table `table_name` and its indexes with `change`,
@@ -2835,7 +2907,8 @@ impl Schema {
     /// this method, so a statement never sees a schema expression of the
     /// table that is not bound, or that is bound to the old columns. RENAME
     /// TO does not use it: a bound expression names its table as SELF_TABLE,
-    /// so a new table name does not change it.
+    /// so a new table name does not change it. When an expression cannot be
+    /// bound, the statement fails ([StoredBindFailure::OfStatement]).
     pub fn alter_table<T>(
         &mut self,
         namespace: NamespaceId,
@@ -2859,21 +2932,51 @@ impl Schema {
             .of_table_mut(&table_name)
             .unwrap_or_default();
         let result = change(btree, indexes)?;
-        for check in &mut btree.check_constraints {
-            check.bound = None;
-        }
-        for column in &mut btree.columns {
-            if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
-                &mut column.generated_type
-            {
-                *bound = None;
+        forget_bound_expressions(btree, indexes);
+        self.bind_schema_expressions(
+            dialect,
+            syms,
+            Some((namespace, &table_name)),
+            StoredBindFailure::OfStatement,
+        )?;
+        Ok(result)
+    }
+
+    /// Binds again each CHECK constraint, DEFAULT, generated column and
+    /// index expression of each table. A dialect asks for this after a
+    /// change of its own state that the bound forms read
+    /// ([`crate::dialect::BoundExpressions::BindAgain`]). The pass is the
+    /// one of a schema load, over each table: the schema has no record of
+    /// which expression reads which part of the state of the dialect.
+    pub(crate) fn bind_schema_expressions_again(
+        &mut self,
+        dialect: &Arc<dyn crate::dialect::Dialect>,
+        syms: &SymbolTable,
+    ) -> Result<()> {
+        for objects in self.namespaces.values_mut() {
+            for (name, table) in &mut objects.tables {
+                let indexes = objects.indexes.of_table_mut(name).unwrap_or_default();
+                // A table without a stored expression stays shared with
+                // the other schemas that hold it.
+                let has_expressions = table.btree().is_some_and(|btree| {
+                    !btree.check_constraints.is_empty()
+                        || btree.has_generated_columns()
+                        || btree.columns().iter().any(|c| c.default.is_some())
+                }) || indexes.iter().any(|index| index.has_expressions());
+                if !has_expressions {
+                    continue;
+                }
+                let Table::BTree(btree) = Arc::make_mut(table) else {
+                    unreachable!("only a B-tree table has stored expressions or indexes");
+                };
+                let btree = Arc::make_mut(btree);
+                for column in &mut btree.columns {
+                    column.default_bound = None;
+                }
+                forget_bound_expressions(btree, indexes);
             }
         }
-        for index in indexes {
-            Arc::make_mut(index).bound = None;
-        }
-        self.bind_schema_expressions(dialect, syms, Some((namespace, &table_name)))?;
-        Ok(result)
+        self.bind_schema_expressions(dialect, syms, None, StoredBindFailure::OfStatement)
     }
 
     /// Binds each generated column, CHECK constraint, column DEFAULT, index
@@ -2884,12 +2987,14 @@ impl Schema {
     /// an error. Each other error fails the pass with SQLite's "malformed
     /// database schema" message, because SQLite does not load such a schema.
     /// When `only` names a table, the pass looks only at that table and its
-    /// indexes, so one ALTER TABLE does not walk the whole schema.
-    pub fn bind_schema_expressions(
+    /// indexes, so one ALTER TABLE does not walk the whole schema. `failure`
+    /// says who gets the error.
+    fn bind_schema_expressions(
         &mut self,
         dialect: &Arc<dyn crate::dialect::Dialect>,
         syms: &SymbolTable,
         only: Option<(NamespaceId, &str)>,
+        failure: StoredBindFailure,
     ) -> Result<()> {
         type Checks = Vec<Option<Expr>>;
         // The position of each generated column, and its bound expression.
@@ -2923,11 +3028,8 @@ impl Schema {
                     database_id: crate::MAIN_DB_ID,
                     id,
                 };
-                bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver).map_err(
-                    |err| {
-                        LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
-                    },
-                )?;
+                bind_stored_self_reference(&mut expr, table, namespace, kind, &resolver)
+                    .map_err(|err| malformed(name, err))?;
                 Ok(expr)
             };
             let bind_generated = |expr: &Expr,
@@ -2964,9 +3066,7 @@ impl Schema {
                     column,
                     &resolver,
                 )
-                .map_err(|err| {
-                    LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
-                })?;
+                .map_err(|err| malformed(name, err))?;
                 Ok(expr)
             };
             let binds_defaults = resolver.catalog.dialect.binds_names_at_create();
@@ -3585,6 +3685,108 @@ impl Schema {
         Ok(())
     }
 
+    /// Adds the table of a `sqlite_schema` row, which the dialect parsed.
+    /// `schema_order` is the place of the row in the order of the tables,
+    /// when the row waited (see [StoredTable::Wait]), and None when the
+    /// table is added at the place of its row.
+    fn add_stored_table(
+        &mut self,
+        mut table: BTreeTable,
+        name: &str,
+        root_page: i64,
+        schema_order: Option<NonZeroU64>,
+        unbuilt: &mut UnbuiltViewsAndIndexes,
+    ) -> Result<()> {
+        let (namespace, table_name_len) = {
+            let stored_name = table.name.key();
+            let (namespace, table_name) = self.demangle_name(&stored_name);
+            (namespace, table_name.len())
+        };
+        if !namespace.is_root() {
+            // The written name ends with the name of the table, in
+            // the case that CREATE TABLE wrote.
+            let written = table.name.as_str();
+            table.name = Ident::with_rules(
+                written[written.len() - table_name_len..].to_string(),
+                self.ident_rules,
+            );
+            self.add_namespace_of_object(namespace);
+        }
+        let table_name = table.name.key();
+        // Detect sequence-backing tables by name prefix.
+        // Just add the table (for B-tree access); sequences are created by
+        // AddSequence at CREATE time or initialize_sequences at open time.
+        if table_name.starts_with(SEQ_BACKING_TABLE_PREFIX) {
+            self.add_btree_table(NamespaceId::ROOT, Arc::new(table))?;
+            return Ok(());
+        }
+
+        // Check if this is a DBSP state table
+        if let Some(suffix) = table_name.strip_prefix(DBSP_TABLE_PREFIX) {
+            // Extract version and view name from __turso_internal_dbsp_state_v<version>_<viewname>
+
+            // Parse version and view name (format: "<version>_<viewname>")
+            if let Some(underscore_pos) = suffix.find('_') {
+                let version_str = &suffix[..underscore_pos];
+                let view_name = &suffix[underscore_pos + 1..];
+
+                // Record the root regardless of version. A mismatched
+                // version still owns a real btree that integrity_check
+                // and DROP VIEW must be able to find; incompatibility
+                // is tracked separately (dbsp_storage_version_mismatch)
+                // and still makes populate_views refuse to
+                // wire the view up for live maintenance.
+                if let Ok(stored_version) = version_str.parse::<u32>() {
+                    unbuilt
+                        .views
+                        .dbsp_state_roots
+                        .insert(view_name.to_string(), root_page);
+                    if stored_version != DBSP_CIRCUIT_VERSION {
+                        tracing::warn!(
+                            "Skipping materialized view '{}' - has version {} but current version is {}. DROP and recreate the view to use it.",
+                            view_name,
+                            stored_version,
+                            DBSP_CIRCUIT_VERSION
+                        );
+                    }
+                }
+            }
+        }
+
+        table.resolve_array_storage()?;
+        let has_autoinc = table.has_autoincrement;
+        let tbl_name = name.to_string();
+        // The rows of `sqlite_schema` come in the order in which
+        // the tables were created, when the schema is loaded and
+        // when a statement creates a table.
+        let schema_order = match schema_order {
+            Some(schema_order) => schema_order,
+            None => {
+                self.last_table_schema_order += 1;
+                NonZeroU64::new(self.last_table_schema_order)
+                    .expect("the order of a table is above zero")
+            }
+        };
+        table.schema_order = Some(schema_order);
+        self.add_btree_table(namespace, Arc::new(table))?;
+
+        // Create the hidden sequence object owned by this
+        // AUTOINCREMENT table. The `__turso_internal_autoincrement_`
+        // prefix is a sequence namespace marker, not a table name;
+        // the physical table is the corresponding
+        // `__turso_internal_seq_<sequence-name>` backing table.
+        if has_autoinc {
+            let seq_name = autoincrement_sequence_name(&tbl_name);
+            let key = normalize_ident(self.ident_rules, &seq_name);
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                self.namespace_mut(NamespaceId::ROOT).sequences.entry(key)
+            {
+                e.insert(Arc::new(Sequence::autoincrement(seq_name)));
+            }
+        }
+        Ok(())
+    }
+
     /// Compute all resolved FKs *referencing* `table_name` (arg: `table_name` is the parent).
     /// Each item contains the child table, normalized columns/positions, and the parent lookup
     /// strategy (rowid vs. UNIQUE index or PK).
@@ -3938,7 +4140,6 @@ impl Schema {
                             parent_column.key_collation(typer, crate::dialect::KeyNeed::Order)?
                         },
                     },
-                    child_collation: None,
                     comparison_affinity: Affinity::Blob,
                     comparison: typed_key_column_comparison(
                         typer,
@@ -3959,17 +4160,11 @@ impl Schema {
                             parent_column.collation()
                         },
                     },
-                    child_collation: Some(child_column.collation()),
                     comparison_affinity: crate::translate::expr::do_comparison_affinity(
                         parent_column.affinity(),
                         child_column.affinity(),
                     ),
-                    comparison: self.key_column_comparison(
-                        child,
-                        child_column,
-                        parent_tbl,
-                        parent_column,
-                    ),
+                    comparison: ForeignKeyComparison::StoredValues,
                 },
                 (Some(_), None) | (None, Some(_)) => unreachable!(
                     "a foreign key between a column with a type of a dialect and a column with none"
@@ -4248,6 +4443,25 @@ crate::alloc::impl_try_clone_via_clone!(
 // fallible impls when their fields become allocator-aware.
 crate::alloc::impl_try_clone_via_clone!(Column, IndexColumn, CheckConstraint, UniqueSetColumn);
 
+/// Forgets the bound form of each CHECK constraint and generated column of
+/// `btree`, and of each index of `indexes`, the indexes of `btree`.
+/// [Schema::bind_schema_expressions] binds them again.
+fn forget_bound_expressions(btree: &mut BTreeTable, indexes: &mut [Arc<Index>]) {
+    for check in &mut btree.check_constraints {
+        check.bound = None;
+    }
+    for column in &mut btree.columns {
+        if let GeneratedType::Virtual { bound, .. } | GeneratedType::Stored { bound, .. } =
+            &mut column.generated_type
+        {
+            *bound = None;
+        }
+    }
+    for index in indexes {
+        Arc::make_mut(index).bound = None;
+    }
+}
+
 impl Schema {
     #[turso_macros::allocation_site(crate::alloc::SchemaAllocationSite::MakeMut)]
     pub(crate) fn try_make_mut(schema: &mut Arc<Self>) -> Result<&mut Self, TryReserveError> {
@@ -4312,6 +4526,7 @@ impl TryClone for BTreeTable {
             has_generated_columns: self.has_generated_columns,
             logical_to_physical_map: self.logical_to_physical_map.try_clone()?,
             schema_order: self.schema_order,
+            dialect_sql: self.dialect_sql.clone(),
             column_dependencies: Default::default(),
         })
     }
@@ -4326,7 +4541,6 @@ impl TryClone for FromClauseSubquery {
             plan: self.plan.clone(),
             columns: self.columns.try_clone()?,
             column_types: self.column_types.clone(),
-            dialect_column_types: self.dialect_column_types.clone(),
             renamed_columns: self.renamed_columns.clone(),
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
             result_columns_start_reg: self.result_columns_start_reg,
@@ -5064,6 +5278,22 @@ pub struct BTreeTable {
     /// table (see [Schema::resolved_fks_referencing]). `None` for a table that
     /// has no row in `sqlite_schema`.
     pub schema_order: Option<NonZeroU64>,
+    /// Workaround for core, which can print a table only as SQLite text
+    /// ([`BTreeTable::to_sql_as`]). The PostgreSQL frontend stores a table as
+    /// PostgreSQL text, so `ALTER TABLE` changes the old text, and the table
+    /// keeps that text here. The frontend sets it when it reads the row
+    /// ([`crate::dialect::Dialect::parse_table_sql`]), and each `ALTER TABLE`
+    /// gives it the text that the statement stores. `None` for a table whose
+    /// stored text is the text of the engine. The SQLite dialect never sets
+    /// it.
+    // FIXME(pg-stored-text): the PostgreSQL frontend keeps the text in its own
+    // schema state, next to the row of the class, and changes it at each
+    // ALTER TABLE. This needs the fixed load order of FIXME(pg-schema-load)
+    // first, so that the frontend sees the text when it loads its state. Then
+    // this field, `stored_sql_as`, `rewrite_dialect_sql` and the `dialect_sql`
+    // fields of `DropColumnData`, `AddColumnData` and `AddConstraintData` are
+    // deleted.
+    pub dialect_sql: Option<Arc<str>>,
     column_dependencies: ResetOnClone<OnceLock<GeneratedColGraph>>,
 }
 
@@ -5155,6 +5385,7 @@ impl BTreeTable {
             has_generated_columns,
             logical_to_physical_map,
             schema_order: None,
+            dialect_sql: None,
             column_dependencies: Default::default(),
         }
     }
@@ -5200,16 +5431,11 @@ impl BTreeTable {
     /// against the type's declared `value` input type (or base if not declared).
     /// For UPDATE, `only_columns` limits which columns are checked — non-SET
     /// columns hold encoded values and must be skipped (set to ANY).
-    pub fn input_type_check_table_ref(
+    pub(crate) fn input_type_check_table_ref(
         table: &Arc<BTreeTable>,
-        schema: &Schema,
         only_columns: Option<&ColumnMask>,
     ) -> Result<Arc<BTreeTable>> {
-        let has_custom = table
-            .columns
-            .iter()
-            .any(|c| schema.column_has_custom_type(c, table.is_strict));
-        if !has_custom {
+        if !table.columns.iter().any(Column::is_engine_array) {
             return Ok(Arc::clone(table));
         }
         let mut modified = (**table).clone();
@@ -5265,23 +5491,6 @@ impl BTreeTable {
             }
         }
         Ok(())
-    }
-
-    /// Whether `column` is part of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
-    /// table.
-    pub(crate) fn is_key_column(&self, column: &Column) -> bool {
-        let name = column.name.as_str();
-        let unique_columns = self
-            .unique_sets
-            .iter()
-            .flat_map(|set| set.columns.iter().map(|key| key.name.as_str()));
-        let foreign_columns = self
-            .foreign_keys
-            .iter()
-            .flat_map(|fk| fk.child_columns.iter().map(String::as_str));
-        unique_columns
-            .chain(foreign_columns)
-            .any(|key| crate::schema::ident::same(self.name.rules(), key, name))
     }
 
     /// Renames a column inside the UNIQUE, PRIMARY KEY and FOREIGN KEY lists.
@@ -5431,13 +5640,13 @@ impl BTreeTable {
                     root_page,
                     supports_namespaces,
                     dialect.ident_rules(),
-                    dialect,
                     // A stored definition names each type that is not built
                     // in with its namespace.
                     ColumnTyping {
                         typer: dialect.typer(None),
                         search_order: &[],
                         usage_role: &crate::UsageRole::none(),
+                        primary_key_implies_not_null: dialect.primary_key_implies_not_null(),
                     },
                 )
             }
@@ -5460,7 +5669,6 @@ impl BTreeTable {
         root_page: i64,
         supports_namespaces: bool,
         rules: &'static dyn IdentRules,
-        dialect: &(impl crate::dialect::Dialect + ?Sized),
         typing: ColumnTyping<'_>,
     ) -> Result<BTreeTable> {
         // CREATE TABLE refused a stored table whose foreign key columns do
@@ -5472,7 +5680,6 @@ impl BTreeTable {
             supports_namespaces,
             rules,
             ForeignKeyColumnCountCheck::WhenParsed,
-            dialect,
             typing,
         )
     }
@@ -5484,6 +5691,40 @@ impl BTreeTable {
     /// `CREATE TABLE t (x)`, whereas sqlite stores it with the original extra whitespace.
     pub fn to_sql(&self) -> String {
         self.to_sql_as(&self.name.key())
+    }
+
+    /// The text that the row of the table stores: the text that the dialect
+    /// wrote, or else the text that the engine prints for the table under
+    /// `name` ([`BTreeTable::to_sql_as`]).
+    pub(crate) fn stored_sql_as(&self, name: &str) -> String {
+        match &self.dialect_sql {
+            Some(sql) => sql.to_string(),
+            None => self.to_sql_as(name),
+        }
+    }
+
+    /// Part of the workaround at [`BTreeTable::dialect_sql`]: changes the
+    /// stored text of the table as `change` says, when `dialect` wrote the
+    /// text. The table of a statement that alters it gets the text that the
+    /// statement stores, and the table of the schema gets the same text when
+    /// the statement runs.
+    // FIXME(pg-stored-text): deleted with [`BTreeTable::dialect_sql`].
+    pub(crate) fn rewrite_dialect_sql(
+        &mut self,
+        dialect: &dyn crate::dialect::Dialect,
+        change: &crate::dialect::TableChange<'_>,
+    ) -> Result<()> {
+        let Some(sql) = &self.dialect_sql else {
+            return Ok(());
+        };
+        match dialect.rewrite_stored_table_sql(sql, change)? {
+            crate::dialect::StoredRewrite::Text(sql) => self.dialect_sql = Some(sql.into()),
+            crate::dialect::StoredRewrite::Unchanged => {}
+            crate::dialect::StoredRewrite::ByEngine => crate::turso_assert_unreachable!(
+                "the dialect wrote the text that a table holds as the text of the dialect"
+            ),
+        }
+        Ok(())
     }
 
     /// The `CREATE TABLE` text of the table under `name`: the mangled name
@@ -6242,9 +6483,6 @@ pub struct FromClauseSubquery {
     /// Computing it on each reference would walk every nested subquery again,
     /// which takes exponential time in the nesting depth.
     pub(crate) column_types: Vec<ExprType>,
-    /// The type the dialect assigns to each column, computed once when the
-    /// subquery is planned, for the same reason as `column_types`.
-    pub(crate) dialect_column_types: Vec<Option<crate::ast::DialectType>>,
     /// The columns whose name is not the name that the query gave them. It
     /// is empty for a parenthesized join, whose `parenthesized_join_columns`
     /// keep the names.
@@ -6515,7 +6753,6 @@ fn constraint_column_collation(expr: &Expr) -> Result<(&Expr, Option<TextCollati
 /// a foreign key may name the mangled name of a table of one.
 /// `fk_column_count_check` says when a foreign key whose column lists differ
 /// in length is refused.
-#[expect(clippy::too_many_arguments)]
 pub fn create_table(
     tbl_name: &str,
     body: &CreateTableBody,
@@ -6523,7 +6760,6 @@ pub fn create_table(
     supports_namespaces: bool,
     rules: &'static dyn IdentRules,
     fk_column_count_check: ForeignKeyColumnCountCheck,
-    dialect: &(impl crate::dialect::Dialect + ?Sized),
     typing: ColumnTyping<'_>,
 ) -> Result<BTreeTable> {
     trace!("Creating table {}", tbl_name);
@@ -6808,6 +7044,8 @@ pub fn create_table(
                         );
                     }
                     if default.is_some() {
+                        // FIXME(pg-engine-errors): 42601 by the default rule;
+                        // a typed Refusal replaces it.
                         bail_parse_error!(
                             "generated column \"{}\" cannot have a DEFAULT value",
                             name
@@ -7392,15 +7630,6 @@ impl ResolvedFkRef {
         self.columns.iter().map(|column| &column.parent)
     }
 
-    /// Whether a search of child rows converts the parent key to the stored
-    /// form of the child key columns (see
-    /// [ForeignKeyColumn::key_to_child_form]).
-    pub(crate) fn converts_key_to_child_form(&self) -> bool {
-        self.columns
-            .iter()
-            .any(|column| column.key_to_child_form().is_some())
-    }
-
     /// Returns if any referenced parent column can change when these column positions are updated.
     pub fn parent_key_may_change(
         &self,
@@ -7544,7 +7773,7 @@ fn primary_key_is_row_id(
         Some(value_type) => typer
             .expect("a column with a type of a dialect has the typer of the dialect")
             .primary_key_is_row_id(value_type),
-        None => Ok(can_be_rowid_alias),
+        None => Ok(written_type.is_some_and(is_rowid_alias_type)),
     }
 }
 
@@ -7757,12 +7986,10 @@ impl Column {
     }
 
     /// The column that `value` defines. `typing` gives the column its type
-    /// when the dialect types. `can_be_rowid_alias` is the answer of the
-    /// dialect for the written type of a column that gets no such type.
+    /// when the dialect types.
     pub fn from_definition(
         value: &ColumnDefinition,
         flags: FromDefinitionFlags,
-        can_be_rowid_alias: bool,
         typing: ColumnTyping<'_>,
     ) -> Result<Self> {
         let name = value.col_name.as_str();
@@ -7841,7 +8068,6 @@ impl Column {
             Some(_) => type_from_name(&ty_str).0,
             None => Type::Null,
         };
-
         let ty_params: std::vec::Vec<Box<crate::ast::Expr>> = match &value.col_type {
             Some(ast::Type {
                 size: Some(ast::TypeSize::MaxSize(ref expr)),
@@ -7932,6 +8158,7 @@ impl Column {
     /// `verb_phrase` should describe the operation, e.g. "INSERT into" or "UPDATE".
     pub fn ensure_not_generated(&self, verb_phrase: &str, col_name: &str) -> Result<()> {
         if !matches!(self.generated_type, GeneratedType::NotGenerated) {
+            // FIXME(pg-engine-errors): 428C9 from this text; a typed Refusal replaces it.
             bail_parse_error!("cannot {} generated column \"{}\"", verb_phrase, col_name);
         }
         Ok(())
@@ -7940,6 +8167,7 @@ impl Column {
     /// Returns an error if this is a `GENERATED ALWAYS AS IDENTITY` column.
     pub fn ensure_insert_value_allowed(&self) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) {
+            // FIXME(pg-engine-errors): 428C9 from this text; a typed Refusal replaces it.
             bail_parse_error!(
                 "cannot insert a non-DEFAULT value into column \"{}\"",
                 self.name.as_str()
@@ -7952,6 +8180,7 @@ impl Column {
     pub fn ensure_update_value_allowed(&self, value: &ast::Expr, col_name: &str) -> Result<()> {
         if self.identity == Some(ast::IdentityKind::Always) && !matches!(value, ast::Expr::Default)
         {
+            // FIXME(pg-engine-errors): 428C9 from this text; a typed Refusal replaces it.
             bail_parse_error!("column \"{}\" can only be updated to DEFAULT", col_name);
         }
         Ok(())
@@ -8350,6 +8579,7 @@ pub fn sqlite_schema_table() -> Result<BTreeTable> {
         has_generated_columns: false,
         logical_to_physical_map,
         schema_order: None,
+        dialect_sql: None,
         column_dependencies: Default::default(),
     })
 }
@@ -8529,7 +8759,7 @@ impl Index {
         table: &BTreeTable,
         schema: &Schema,
     ) -> Result<Index> {
-        let cmd = crate::dialect::parse_statement(dialect, sql)?;
+        let cmd = dialect.parse_index_sql(sql)?;
         match cmd {
             Some(Cmd::Stmt(Stmt::CreateIndex {
                 idx_name,
@@ -8638,7 +8868,7 @@ impl Index {
 
     /// Whether the index has an expression that [Schema::bind_schema_expressions]
     /// binds.
-    fn has_expressions(&self) -> bool {
+    pub fn has_expressions(&self) -> bool {
         self.where_clause.is_some() || self.columns.iter().any(|c| c.expression().is_some())
     }
 
@@ -9155,6 +9385,7 @@ mod tests {
             has_generated_columns: false,
             logical_to_physical_map,
             schema_order: None,
+            dialect_sql: None,
             column_dependencies: Default::default(),
         };
 

@@ -1440,7 +1440,7 @@ fn native_module_creation_and_reload_receive_sql_arguments_as_core_values() {
     ))
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect, true).unwrap();
+    let mut schema = <dyn Dialect>::new_schema(&SqliteDialect).unwrap();
     schema
         .handle_schema_row(
             "table",

@@ -106,10 +106,17 @@ impl Dialect for TestDialect {
         }
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<StoredTable> {
         self.parse_calls.fetch_add(1, Ordering::SeqCst);
         let sql = sql.strip_prefix("/* test */ ").unwrap_or(sql);
-        turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
+        Ok(turso_core::dialect::StoredTable::Table(Box::new(
+            turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)?,
+        )))
     }
 
     fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
@@ -234,9 +241,9 @@ impl Dialect for TestDialect {
                 Operator::Add,
                 Box::new(call_again("test_fork")),
             ),
-            _ => return Ok(SqlFunctionLookup::None),
+            _ => return Ok(None),
         };
-        Ok(SqlFunctionLookup::Found(SqlFunction {
+        Ok(Some(SqlFunction {
             qualified_name: name.to_string(),
             return_type: turso_core::ast::Type {
                 namespace: None,
@@ -294,9 +301,16 @@ impl Dialect for StrictTestDialect {
         SqliteDialect.parse_internal(sql)
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<StoredTable> {
         let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
-        turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
+        Ok(turso_core::dialect::StoredTable::Table(Box::new(
+            turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)?,
+        )))
     }
 
     fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
@@ -667,8 +681,15 @@ impl Dialect for NoFunctionsDialect {
         SqliteDialect.parse_internal(sql)
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<StoredTable> {
+        Ok(turso_core::dialect::StoredTable::Table(Box::new(
+            turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)?,
+        )))
     }
 
     fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
@@ -719,8 +740,15 @@ impl Dialect for ShoutingUpperDialect {
         SqliteDialect.parse_internal(sql)
     }
 
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)
+    fn parse_table_sql(
+        &self,
+        _schema: &turso_core::schema::Schema,
+        sql: &str,
+        root_page: i64,
+    ) -> Result<StoredTable> {
+        Ok(turso_core::dialect::StoredTable::Table(Box::new(
+            turso_core::schema::BTreeTable::from_stored_sql(self, sql, root_page, false)?,
+        )))
     }
 
     fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
@@ -1482,7 +1510,7 @@ fn test_sql_is_create_virtual_table() {
 
 #[test]
 fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
-    let schema = <dyn Dialect>::new_schema(&NamespacesAndOwnBuilderDialect, false).unwrap();
+    let schema = <dyn Dialect>::new_schema(&NamespacesAndOwnBuilderDialect).unwrap();
     assert!(schema.supports_namespaces());
 }
 
@@ -1717,10 +1745,10 @@ fn function_statements() -> [turso_core::ast::Stmt; 2] {
             or_replace: false,
             name: name.clone(),
             argument_count: 0,
-            types: None,
             body: Box::new(turso_core::ast::Expr::Literal(
                 turso_core::ast::Literal::Numeric("42".to_string()),
             )),
+            types: None,
             sql: "CREATE FUNCTION answer() RETURNS int AS 'SELECT 42'".to_string(),
         },
         Stmt::DropFunction {
@@ -1777,8 +1805,8 @@ fn a_printed_create_function_has_the_parameters_and_the_body() {
         or_replace: true,
         name: QualifiedName::single(Name::exact("plus".to_string())),
         argument_count: 2,
-        types: None,
         body: Box::new(Expr::Binary(parameter(1), Operator::Add, parameter(2))),
+        types: None,
         sql: "CREATE OR REPLACE FUNCTION plus(a int, b int) RETURNS int AS 'SELECT a + b'"
             .to_string(),
     };
@@ -1788,54 +1816,6 @@ fn a_printed_create_function_has_the_parameters_and_the_body() {
         plus.to_string(),
         "CREATE OR REPLACE FUNCTION plus (?1, ?2) RETURN ?1 + ?2"
     );
-}
-
-/// The engine compiles the body of a function in place of a call, so it
-/// refuses a CREATE FUNCTION whose body it cannot compile that way. The
-/// catalog does not get the function.
-#[test]
-fn create_function_with_a_body_that_calls_an_aggregate_is_refused() {
-    use turso_core::ast::{Expr, FunctionTail, Literal, Name, QualifiedName, Stmt};
-    let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let dialect = Arc::new(DialectWithCatalog {
-        catalog: NotesCommands {
-            commands: commands.clone(),
-        },
-        namespaces: false,
-    });
-    let db = Database::open_file(Arc::new(MemoryIO::new()), ":memory:", dialect).unwrap();
-    let conn = db
-        .connect(ConnectOpts::new(SessionRole::Superuser))
-        .unwrap();
-
-    let err = conn
-        .prepare_ast_stmt(Stmt::CreateFunction {
-            or_replace: false,
-            name: QualifiedName::single(Name::exact("total".to_string())),
-            argument_count: 0,
-            types: None,
-            body: Box::new(Expr::FunctionCall {
-                name: Name::exact("sum".to_string()),
-                distinctness: None,
-                args: vec![Box::new(Expr::Literal(Literal::Numeric("1".to_string())))],
-                order_by: Vec::new(),
-                within_group: Vec::new(),
-                filter_over: FunctionTail {
-                    filter_clause: None,
-                    over_clause: None,
-                },
-                schema_expr: Default::default(),
-            }),
-            sql: "CREATE FUNCTION total() RETURNS int AS 'SELECT sum(1)'".to_string(),
-        })
-        .unwrap_err();
-
-    assert!(
-        err.to_string()
-            .contains("an aggregate or window function in the body of function total"),
-        "{err}"
-    );
-    assert!(commands.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1928,23 +1908,6 @@ fn first_column(conn: &Arc<Connection>, sql: &str) -> Vec<Value> {
         .unwrap()
         .into_iter()
         .map(|mut row| row.remove(0))
-        .collect()
-}
-
-fn integers(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<i64>> {
-    conn.prepare(sql)
-        .unwrap()
-        .run_collect_rows()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|value| match value {
-                    Value::Blob(bytes) => i64::from_be_bytes(bytes.as_slice().try_into().unwrap()),
-                    other => other.as_int().unwrap(),
-                })
-                .collect()
-        })
         .collect()
 }
 
@@ -3069,9 +3032,22 @@ mod typing {
     #[derive(Default)]
     pub(super) struct TypingDialect {
         typer: MockTyper,
+        /// Each column of a PRIMARY KEY is NOT NULL, and INSERT generates
+        /// no key.
+        keys_are_not_null: bool,
     }
 
     impl TypingDialect {
+        /// The dialect with the rule of PostgreSQL for a PRIMARY KEY: each
+        /// of its columns is NOT NULL, and a key that the statement does not
+        /// give is the DEFAULT of its column.
+        pub(super) fn with_keys_that_are_not_null() -> Self {
+            Self {
+                keys_are_not_null: true,
+                ..Self::default()
+            }
+        }
+
         /// Takes the log of the hooks that name binding called since the
         /// last call.
         pub(super) fn take_log(&self) -> Vec<String> {
@@ -3114,9 +3090,23 @@ mod typing {
             "typing-test"
         }
 
+        // As PostgreSQL: typer_runs_boolean_logic counts the calls of the
+        // right operand.
+        fn boolean_value_evaluation(&self) -> turso_core::dialect::BooleanEvaluation {
+            turso_core::dialect::BooleanEvaluation::StopWhenDecided
+        }
+
         // The code of the typer tests each count (NodeCode::RowCount).
         fn row_count_evaluation(&self) -> turso_core::dialect::RowCountEvaluation {
             turso_core::dialect::RowCountEvaluation::DialectCode
+        }
+
+        fn plain_with_query_sees_itself_and_later_queries(&self) -> bool {
+            false
+        }
+
+        fn compound_order_by_terms(&self) -> turso_core::dialect::CompoundOrderByTerms {
+            turso_core::dialect::CompoundOrderByTerms::FirstArmName
         }
 
         fn typer<'a>(
@@ -3150,6 +3140,14 @@ mod typing {
             true
         }
 
+        fn primary_key_implies_not_null(&self) -> bool {
+            self.keys_are_not_null
+        }
+
+        fn generates_integer_primary_keys(&self) -> bool {
+            !self.keys_are_not_null
+        }
+
         // The table of a stored definition gets its column types from this
         // dialect, and not from the dialect that the other methods forward
         // to. A table of the engine keeps the types of the engine: the
@@ -3157,14 +3155,21 @@ mod typing {
         // the name is read before the choice, because a table of this
         // dialect can have what the engine does not know, such as a
         // collation of the typer.
-        fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
+        fn parse_table_sql(
+            &self,
+            schema: &turso_core::schema::Schema,
+            sql: &str,
+            root_page: i64,
+        ) -> Result<StoredTable> {
             let Stmt::CreateTable { tbl_name, .. } = SqliteDialect.parse_table_sql_ast(sql)? else {
                 unreachable!("parse_table_sql_ast gives only CREATE TABLE");
             };
             if turso_core::schema::is_system_table(tbl_name.name.as_str()) {
-                return SqliteDialect.parse_table_sql(sql, root_page);
+                return SqliteDialect.parse_table_sql(schema, sql, root_page);
             }
-            BTreeTable::from_stored_sql(self, sql, root_page, false)
+            Ok(StoredTable::Table(Box::new(BTreeTable::from_stored_sql(
+                self, sql, root_page, false,
+            )?)))
         }
 
         fn checks(&self) -> &dyn DialectChecks {
@@ -3174,8 +3179,36 @@ mod typing {
 
     #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
     impl DialectChecks for TypingDialect {
-        // The typer gives a column its array type.
-        fn check_array_column_type(&self) -> Result<()> {
+        // As PostgreSQL: an aggregate is an error, and the engine cannot run
+        // the other three as the dialect needs.
+        fn check_recursive_term(&self, term: RecursiveTerm) -> Result<()> {
+            let not_supported = |what: &str| Err(LimboError::NotSupported(what.to_string()));
+            if term.set_operation {
+                return not_supported("a recursive query whose recursive term is a set operation");
+            }
+            if term.aggregates {
+                return Err(LimboError::ParseError(
+                    "aggregate functions are not allowed in a recursive query's recursive term"
+                        .to_string(),
+                ));
+            }
+            if term.distinct {
+                return not_supported("DISTINCT in the recursive term of a recursive query");
+            }
+            if term.group_by || term.window {
+                return not_supported(
+                    "GROUP BY or a window function in the recursive term of a recursive query",
+                );
+            }
+            Ok(())
+        }
+
+        // As SQLite, this dialect accepts a column that a query that groups
+        // reads outside of an aggregate and of the GROUP BY expressions.
+        fn check_ungrouped_columns<'a>(
+            &self,
+            _first_ungrouped: &dyn Fn() -> Result<Option<UngroupedColumn<'a>>>,
+        ) -> Result<()> {
             Ok(())
         }
 
@@ -3196,6 +3229,65 @@ mod typing {
                 return Err(LimboError::ParseError(format!("{kind:?} is not immutable")));
             }
             Ok(())
+        }
+
+        // The typer gives a column its array type.
+        fn check_array_column_type(&self) -> Result<()> {
+            Ok(())
+        }
+
+        // The typer gives a column its type, and refuses a type that it
+        // does not have.
+        fn check_column_type(
+            &self,
+            _column: &ast::ColumnDefinition,
+            _table_name: &str,
+            _is_strict: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        // The typer gives no type to the state of a sequence.
+        fn check_reads_sequence_as_relation(&self) -> Result<()> {
+            Err(LimboError::NotSupported(
+                "reading a sequence as a relation is not supported".to_string(),
+            ))
+        }
+
+        // The order of a type of this dialect is not the engine's order of
+        // its stored values.
+        fn check_without_rowid_table(&self) -> Result<()> {
+            Err(LimboError::NotSupported(
+                "a WITHOUT ROWID table".to_string(),
+            ))
+        }
+
+        // The collations of this dialect are not the collations of the
+        // engine, so the engine must not read the name of a COLLATE.
+        fn check_collate_clause(&self, place: CollatePlace) -> Result<()> {
+            Err(LimboError::NotSupported(
+                match place {
+                    CollatePlace::IndexKey => "COLLATE in an index key",
+                    CollatePlace::ConstraintKey => "COLLATE in the key of a constraint",
+                    CollatePlace::CompoundOrderBy => "COLLATE in the ORDER BY of a set operation",
+                }
+                .to_string(),
+            ))
+        }
+
+        // As PostgreSQL, this dialect refuses a USING name that one side of
+        // the join has two times.
+        fn check_join_using_column(
+            &self,
+            column: &str,
+            side_with_name_twice: &dyn Fn() -> Option<turso_core::dialect::JoinSide>,
+        ) -> Result<()> {
+            match side_with_name_twice() {
+                None => Ok(()),
+                Some(side) => Err(LimboError::ParseError(format!(
+                    "USING column {column} is two times on the {side:?} side"
+                ))),
+            }
         }
     }
 
@@ -6579,6 +6671,46 @@ fn typer_runs_coalesce_greatest_and_least() {
     );
 }
 
+/// The engine computes AND, OR, NOT and the tests of a boolean on the stored
+/// form of a boolean, with the three truth values of SQL. The right operand
+/// of AND and OR does not run when the left operand decides the result.
+#[test]
+fn typer_runs_boolean_logic() {
+    let (dialect, _db, conn) = typed_table_db("typer_runs_boolean_logic.db");
+    // The operand of each test is true, false, and NULL.
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT is_true(b = 'x'), is_not_true(b = 'x'), is_false(b = 'x'), \
+             is_not_false(b = 'x'), is_unknown(b = 'x'), is_not_unknown(b = 'x') FROM t"
+        ),
+        ["1|0|0|1|0|1", "0|1|1|0|0|1", "0|1|0|1|1|0"]
+    );
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT NOT b = 'x', b = 'x' AND a < 3, b = 'x' OR a < 3, b = 'x' AND a < 1, \
+             b = 'x' OR a < 4 FROM t"
+        ),
+        ["0|1|1|0|1", "1|0|1|0|1", "NULL|0|NULL|0|1"]
+    );
+    assert_eq!(
+        typed_rows(&conn, "SELECT b IS NULL, b IS NOT NULL, a IS NULL FROM t"),
+        ["0|1|0", "0|1|0", "1|0|0"]
+    );
+    dialect.reset_calls();
+    assert_eq!(
+        typed_rows(
+            &conn,
+            "SELECT a = 1 AND tick(a) = 1, a = 1 OR tick(a) = 2 FROM t"
+        ),
+        ["1|1", "0|1", "0|0"]
+    );
+    // AND runs its right operand for the first row, and OR for the two
+    // other rows.
+    assert_eq!(dialect.calls("tick"), 3);
+}
+
 /// A statement reads the value of a parameter in the stored form of the type
 /// that the typer gave the parameter.
 #[test]
@@ -8865,6 +8997,22 @@ fn typer_refuses_index_keys_that_the_engine_cannot_compare() {
     }
     mvcc.execute("CREATE INDEX k_a ON k (a)").unwrap();
     mvcc.execute("INSERT INTO k VALUES (1, 1, 'x')").unwrap();
+    // The engine reads a COLLATE of a key with its own rule.
+    assert_not_supported(
+        &conn,
+        "CREATE TABLE k (a INTEGER, UNIQUE (a COLLATE nocase))",
+        "COLLATE in the key of a constraint",
+    );
+    for sql in [
+        "CREATE INDEX t_bc ON t (b COLLATE nocase)",
+        "CREATE INDEX t_bc ON t ((b || 'x') COLLATE nocase)",
+        // The collation of the dialect is no collation of the engine, and
+        // the engine does not look the name up.
+        "CREATE INDEX t_bc ON t (b COLLATE exact)",
+        "CREATE INDEX t_bc ON t (((b COLLATE exact)))",
+    ] {
+        assert_not_supported(&conn, sql, "COLLATE in an index key");
+    }
     // A type with no order has the error of the dialect.
     for sql in [
         "CREATE TABLE k (p PAIR PRIMARY KEY)",
