@@ -73,7 +73,7 @@ impl BloomFilter {
 
     /// Inserts a Value into the bloom filter.
     /// Safety NOTE: does not accept NULL values.
-    pub fn insert_value(&mut self, value: &Value) {
+    pub(super) fn insert_value(&mut self, value: &Value) {
         if !matches!(value, Value::Null) {
             let mut hasher = rapidhash::fast::RapidHasher::default();
             hash_value(&mut hasher, &value.as_ref());
@@ -84,7 +84,7 @@ impl BloomFilter {
     }
 
     /// Checks if a Value might be in the bloom filter.
-    pub fn contains_value(&self, value: &Value) -> bool {
+    pub(super) fn contains_value(&self, value: &Value) -> bool {
         if matches!(value, Value::Null) {
             return false;
         }
@@ -97,7 +97,7 @@ impl BloomFilter {
     /// Inserts multiple owned Values as a composite key into the bloom filter.
     /// This is because bloom filters only support a single value insertion, so to handle multi
     /// join-key situations we hash the composite key into a single u64 and then insert that
-    pub fn insert_values(&mut self, values: &[&Value]) {
+    pub(super) fn insert_values(&mut self, values: &[&Value]) {
         let mut hasher = rapidhash::fast::RapidHasher::default();
         for value in values {
             hash_value(&mut hasher, &value.as_ref());
@@ -108,7 +108,7 @@ impl BloomFilter {
     }
 
     /// Checks if multiple owned Values as a composite key might be in the bloom filter.
-    pub fn contains_values(&self, values: &[&Value]) -> bool {
+    pub(super) fn contains_values(&self, values: &[&Value]) -> bool {
         let mut hasher = rapidhash::fast::RapidHasher::default();
         for value in values {
             if matches!(value, Value::Null) {
