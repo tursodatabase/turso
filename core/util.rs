@@ -787,6 +787,12 @@ fn exprs_match(
                     .zip(args2)
                     .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
         }
+        // Two typed nodes are the same expression when they are the same
+        // node. Typed nodes have no spelling that varies: the dialect wrote
+        // them from the catalog.
+        (Expr::Typed(typed1), Expr::Typed(typed2)) => {
+            typed_nodes_match(typed1, typed2, operands_can_swap, self_table)
+        }
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
             op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table)
@@ -948,6 +954,28 @@ fn exprs_match(
             expr1 == expr2
         }
     }
+}
+
+/// Whether the typed nodes `typed1` and `typed2` are the same node and their
+/// sub-expressions match as [exprs_match] says.
+fn typed_nodes_match(
+    typed1: &ast::Typed,
+    typed2: &ast::Typed,
+    operands_can_swap: bool,
+    self_table: Option<TableInternalId>,
+) -> bool {
+    if !typed1.same_apart_from_children(typed2) {
+        return false;
+    }
+    let mut children1 = Vec::new();
+    typed1.for_each_child(&mut |child| children1.push(child));
+    let mut children2 = Vec::new();
+    typed2.for_each_child(&mut |child| children2.push(child));
+    children1.len() == children2.len()
+        && children1
+            .into_iter()
+            .zip(children2)
+            .all(|(child1, child2)| exprs_match(child1, child2, operands_can_swap, self_table))
 }
 
 /// The table that a column of `table` in the first expression of

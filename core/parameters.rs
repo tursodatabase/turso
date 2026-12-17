@@ -38,6 +38,10 @@ pub struct Parameters {
     /// parameter, because most statements have none, and the two maps take
     /// 64 bytes.
     names: Option<Box<ParameterNames>>,
+    /// The type that a dialect that types gave each parameter, by index
+    /// from 0 (the ParameterDescription message in PostgreSQL). None in a
+    /// dialect that does not type.
+    dialect_types: Option<Vec<crate::ast::DialectType>>,
 }
 
 /// The names of the named parameters of a statement, in both directions.
@@ -95,7 +99,20 @@ impl Parameters {
             list: vec![],
             present: HashMap::default(),
             names: None,
+            dialect_types: None,
         }
+    }
+
+    /// The type that the typer of the dialect gave each parameter, by index
+    /// from 0. None when the statement was translated by a dialect that does
+    /// not type.
+    pub fn dialect_types(&self) -> Option<&[crate::ast::DialectType]> {
+        self.dialect_types.as_deref()
+    }
+
+    #[allow(dead_code, reason = "the typed code of the translator calls it")]
+    pub(crate) fn set_dialect_types(&mut self, types: Vec<crate::ast::DialectType>) {
+        self.dialect_types = Some(types);
     }
 
     pub fn count(&self) -> usize {
