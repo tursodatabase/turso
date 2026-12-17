@@ -253,7 +253,7 @@ fn test_alter_table_preserves_catalog_names_after_reopen(db: TempDatabase) {
         io,
         path.to_str().unwrap(),
         turso_core::OpenFlags::default(),
-        turso_core::DatabaseOpts::new().with_custom_types(true),
+        turso_core::DatabaseOpts::new(),
     )
     .unwrap();
     let conn = turso_pg::Connection::connect(&db).unwrap();

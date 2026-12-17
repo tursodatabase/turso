@@ -41,16 +41,6 @@ fn error_of(result: turso_core::Result<impl Sized>) -> String {
 }
 
 #[test]
-fn the_custom_types_flag_is_refused() {
-    let error = error_of(open(
-        ":memory:",
-        DatabaseOpts::new().with_custom_types(true),
-        Arc::new(SqliteDialect),
-    ));
-    assert!(error.contains("custom types were removed"), "{error}");
-}
-
-#[test]
 fn custom_type_features_are_refused() {
     let db = open(":memory:", DatabaseOpts::new(), Arc::new(SqliteDialect)).unwrap();
     let conn = db

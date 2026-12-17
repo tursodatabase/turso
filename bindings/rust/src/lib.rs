@@ -174,7 +174,6 @@ pub struct Builder {
     read_only: bool,
     enable_encryption: bool,
     enable_attach: bool,
-    enable_custom_types: bool,
     enable_index_method: bool,
     enable_materialized_views: bool,
     enable_vacuum: bool,
@@ -195,7 +194,6 @@ impl Builder {
             read_only: false,
             enable_encryption: false,
             enable_attach: false,
-            enable_custom_types: false,
             enable_index_method: false,
             enable_materialized_views: false,
             enable_vacuum: false,
@@ -231,11 +229,6 @@ impl Builder {
 
     /// Kept for backwards compatibility. Strict tables are now always enabled.
     pub fn experimental_strict(self, _strict_enabled: bool) -> Self {
-        self
-    }
-
-    pub fn experimental_custom_types(mut self, custom_types_enabled: bool) -> Self {
-        self.enable_custom_types = custom_types_enabled;
         self
     }
 
@@ -303,9 +296,6 @@ impl Builder {
         }
         if self.enable_attach {
             features.push("attach");
-        }
-        if self.enable_custom_types {
-            features.push("custom_types");
         }
         if self.enable_index_method {
             features.push("index_method");

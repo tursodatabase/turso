@@ -139,7 +139,6 @@ pub struct Builder {
     // expose the same SQL surface as their local-only counterparts.
     // The sync encryption opt-in also enables core encryption.
     enable_attach: bool,
-    enable_custom_types: bool,
     enable_index_method: bool,
     enable_materialized_views: bool,
     enable_vacuum: bool,
@@ -167,7 +166,6 @@ impl Builder {
             pull_bytes_threshold: None,
             pull_parallel_requests: None,
             enable_attach: false,
-            enable_custom_types: false,
             enable_index_method: false,
             enable_materialized_views: false,
             enable_vacuum: false,
@@ -182,13 +180,6 @@ impl Builder {
     /// Mirrors the local [`crate::Builder::experimental_attach`] method.
     pub fn experimental_attach(mut self, enable: bool) -> Self {
         self.enable_attach = enable;
-        self
-    }
-
-    /// Enable the experimental `custom_types` engine feature for the synced
-    /// database. Mirrors the local [`crate::Builder::experimental_custom_types`].
-    pub fn experimental_custom_types(mut self, enable: bool) -> Self {
-        self.enable_custom_types = enable;
         self
     }
 
@@ -391,9 +382,6 @@ impl Builder {
         }
         if self.enable_attach {
             features.push("attach");
-        }
-        if self.enable_custom_types {
-            features.push("custom_types");
         }
         if self.enable_index_method {
             features.push("index_method");
@@ -1558,7 +1546,6 @@ mod tests {
         assert_eq!(
             Builder::new_remote(":memory:")
                 .experimental_attach(true)
-                .experimental_custom_types(true)
                 .experimental_index_method(true)
                 .experimental_materialized_views(true)
                 .experimental_vacuum(true)
@@ -1567,9 +1554,7 @@ mod tests {
                 .experimental_without_rowid(true)
                 .experimental_features_string()
                 .as_deref(),
-            Some(
-                "attach,custom_types,index_method,views,vacuum,autovacuum,multiprocess_wal,without_rowid"
-            )
+            Some("attach,index_method,views,vacuum,autovacuum,multiprocess_wal,without_rowid")
         );
     }
 
