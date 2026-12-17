@@ -150,7 +150,11 @@ pub(super) fn link_window_function(
         _ => return Ok(()),
     };
     let Some(over_clause) = filter_over.over_clause.as_deref() else {
-        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+        crate::bail_error!(
+            MisusedWindowFunction,
+            "misuse of window function {}()",
+            name.as_str()
+        );
     };
     if !order_by.is_empty() {
         crate::bail_parse_error!(
@@ -162,7 +166,11 @@ pub(super) fn link_window_function(
         crate::bail_parse_error!("DISTINCT is not supported for window functions");
     }
     if windows.is_none() {
-        crate::bail_parse_error!("misuse of window function {}()", name.as_str());
+        crate::bail_error!(
+            MisusedWindowFunction,
+            "misuse of window function {}()",
+            name.as_str()
+        );
     }
     if matches!(func, AccumulatorFunc::Agg(AggFunc::External(_))) {
         crate::bail_parse_error!(

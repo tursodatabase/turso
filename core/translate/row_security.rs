@@ -948,10 +948,16 @@ fn check_policy_function(name: &str, arg_count: usize, resolver: &Resolver) -> R
     match resolver.resolve_function(name, arg_count)? {
         None => bail_error!(UndefinedFunction, "function {name} does not exist"),
         Some(func) if func.is_aggregate() => {
-            bail_parse_error!("aggregate functions are not allowed in policy expressions")
+            bail_error!(
+                MisusedAggregate,
+                "aggregate functions are not allowed in policy expressions"
+            )
         }
         Some(Func::Window(_)) => {
-            bail_parse_error!("window functions are not allowed in policy expressions")
+            bail_error!(
+                MisusedWindowFunction,
+                "window functions are not allowed in policy expressions"
+            )
         }
         Some(_) => Ok(()),
     }

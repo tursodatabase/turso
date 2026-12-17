@@ -331,7 +331,7 @@ fn translate_expr_by_kind(
                 else {
                     unreachable!("an aggregate of an enclosing query is a function call");
                 };
-                crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str());
+                crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str());
             };
             program.emit_insn(Insn::Copy {
                 src_reg: cached,
@@ -1392,14 +1392,22 @@ fn translate_function_call_expr(
         // An aggregate that no query computes, as SQLite's TK_AGG_FUNCTION
         // with no AggInfo (expr.c).
         func if func.is_aggregate() && filter_over.over_clause.is_none() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str())
         }
         func if func.is_aggregate() => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         Func::Agg(_) => unreachable!("is_aggregate() is true for every built-in aggregate"),
         Func::Window(_) => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         Func::External(_) | Func::Dialect(_) => {
             let argument_types: Vec<String> = match &func_ctx.func {
@@ -2312,13 +2320,21 @@ fn translate_function_call_star_expr(
     // Check if this function supports the (*) syntax by verifying it can be called with 0 args
     let args = match &func {
         Func::Agg(_) if filter_over.over_clause.is_none() => {
-            crate::bail_parse_error!("misuse of aggregate: {}()", name.as_str())
+            crate::bail_error!(MisusedAggregate, "misuse of aggregate: {}()", name.as_str())
         }
         Func::Agg(_) => {
-            crate::bail_parse_error!("misuse of window function {}(*)", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}(*)",
+                name.as_str()
+            )
         }
         Func::Window(_) => {
-            crate::bail_parse_error!("misuse of window function {}()", name.as_str())
+            crate::bail_error!(
+                MisusedWindowFunction,
+                "misuse of window function {}()",
+                name.as_str()
+            )
         }
         // For functions that need star expansion (json_object, jsonb_object),
         // expand the * to all columns from the referenced tables as key-value pairs

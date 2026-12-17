@@ -253,6 +253,10 @@ pub enum LimboError {
     /// The search path has no namespace to create an object in.
     #[error("no schema has been selected to create in")]
     NoSchemaToCreateIn,
+    /// A column name without its table, or a name in ORDER BY, can mean more
+    /// than one column.
+    #[error("{0}")]
+    AmbiguousColumn(String),
     /// A statement creates a table, a view, an index or a sequence whose name
     /// another one has.
     #[error("{0}")]
@@ -265,6 +269,16 @@ pub enum LimboError {
     /// other duplicates, such as a type, an enum label or a trigger.
     #[error("{0}")]
     DuplicateObject(String),
+    /// An aggregate function in a place that cannot have one.
+    #[error("{0}")]
+    MisusedAggregate(String),
+    /// A window function in a place that cannot have one.
+    #[error("{0}")]
+    MisusedWindowFunction(String),
+    /// A clause refers to a column that exists, but not for that clause, such
+    /// as ORDER BY with a position after the last result column.
+    #[error("{0}")]
+    InvalidColumnReference(String),
     /// No cast between two types exists.
     #[error("{0}")]
     UndefinedCast(String),
@@ -833,10 +847,14 @@ impl LimboError {
                 | Self::UndefinedObject { .. }
                 | Self::UndefinedCast(_)
                 | Self::NoSchemaToCreateIn
+                | Self::AmbiguousColumn(_)
                 | Self::DuplicateTable(_)
                 | Self::DuplicateColumn(_)
                 | Self::DuplicateSchema(_)
                 | Self::DuplicateObject(_)
+                | Self::MisusedAggregate(_)
+                | Self::MisusedWindowFunction(_)
+                | Self::InvalidColumnReference(_)
                 | Self::InvalidFunctionType { .. }
                 | Self::NotSupported(_)
                 | Self::DependentObjects(_)

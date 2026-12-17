@@ -1163,7 +1163,8 @@ fn check_update_from_column_ambiguity(
             let db_name = connection
                 .namespace_name(table.namespace.database_id)
                 .unwrap_or_else(|| "main".to_string());
-            bail_parse_error!(
+            bail_error!(
+                AmbiguousColumn,
                 "ambiguous column name: {db_name}.{}._ROWID_",
                 table.identifier
             );
@@ -1212,7 +1213,11 @@ fn check_update_from_column_ambiguity(
                 }
             }
             if found_count > 1 {
-                bail_parse_error!("ambiguous column name: {}", using_col.as_str());
+                bail_error!(
+                    AmbiguousColumn,
+                    "ambiguous column name: {}",
+                    using_col.as_str()
+                );
             }
         }
     }
