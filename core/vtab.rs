@@ -1007,6 +1007,7 @@ pub fn column_definition(name: &str, declared_type: &str) -> ast::ColumnDefiniti
     ast::ColumnDefinition {
         col_name: ast::Name::exact(name.to_string()),
         col_type: (!declared_type.is_empty()).then(|| ast::Type {
+            namespace: None,
             name: declared_type.to_string(),
             size: None,
             array_dimensions: 0,

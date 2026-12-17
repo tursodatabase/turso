@@ -484,6 +484,7 @@ impl Dialect for PostgresDialect {
         Ok(
             crate::operators::common_type_name(construct, &inputs())?.map(|name| {
                 turso_core::ast::Type {
+                    namespace: None,
                     name: name.to_string(),
                     size: None,
                     array_dimensions: 0,

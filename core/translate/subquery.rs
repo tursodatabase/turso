@@ -630,6 +630,7 @@ fn finish_row_value_subquery_plan(
                     Box::new(ast::Expr::cast(
                         ast::Expr::Literal(ast::Literal::Numeric("0".to_string())),
                         Some(ast::Type {
+                            namespace: None,
                             name: "NUMERIC".to_string(),
                             size: None,
                             array_dimensions: 0,

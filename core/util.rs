@@ -3196,6 +3196,7 @@ pub mod tests {
         let cast1 = Expr::Cast {
             expr: Box::new(Expr::Literal(Literal::Numeric("123".to_string()))),
             type_name: Some(Type {
+                namespace: None,
                 name: "INTEGER".to_string(),
                 size: None,
                 array_dimensions: 0,
@@ -3205,6 +3206,7 @@ pub mod tests {
         let cast2 = Expr::Cast {
             expr: Box::new(Expr::Literal(Literal::Numeric("123".to_string()))),
             type_name: Some(Type {
+                namespace: None,
                 name: "integer".to_string(),
                 size: None,
                 array_dimensions: 0,

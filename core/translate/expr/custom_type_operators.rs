@@ -1055,6 +1055,7 @@ fn call_for(
         )));
     };
     let result = ast::Type {
+        namespace: None,
         name: result.to_string(),
         size: None,
         array_dimensions: 0,

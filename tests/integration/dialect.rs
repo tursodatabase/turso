@@ -312,6 +312,7 @@ impl Dialect for TestDialect {
         Ok(SqlFunctionLookup::Found(SqlFunction {
             qualified_name: name.to_string(),
             return_type: turso_core::ast::Type {
+                namespace: None,
                 name: "INTEGER".to_string(),
                 size: None,
                 array_dimensions: 0,
@@ -1048,6 +1049,7 @@ impl Dialect for NoMinusForTextDialect {
             )
         });
         Ok(has_integer.then(|| turso_core::ast::Type {
+            namespace: None,
             name: "REAL".to_string(),
             size: None,
             array_dimensions: 0,
@@ -1083,6 +1085,7 @@ impl Dialect for NoMinusForTextDialect {
             "lower" if args.iter().any(is_integer) => Ok(FunctionChoice::Chosen(ChosenFunction {
                 function: None,
                 cast_args: vec![Some(turso_core::ast::Type {
+                    namespace: None,
                     name: "REAL".to_string(),
                     size: None,
                     array_dimensions: 0,
@@ -1093,6 +1096,7 @@ impl Dialect for NoMinusForTextDialect {
                 function: Some("typeof".to_string()),
                 cast_args: vec![],
                 cast_result: Some(turso_core::ast::Type {
+                    namespace: None,
                     name: "BLOB".to_string(),
                     size: None,
                     array_dimensions: 0,
@@ -1102,6 +1106,7 @@ impl Dialect for NoMinusForTextDialect {
                 function: None,
                 cast_args: vec![],
                 cast_result: Some(turso_core::ast::Type {
+                    namespace: None,
                     name: "REAL".to_string(),
                     size: None,
                     array_dimensions: 0,
@@ -1155,6 +1160,7 @@ impl Dialect for NoMinusForTextDialect {
             )
         });
         let integer = turso_core::ast::Type {
+            namespace: None,
             name: "INTEGER".to_string(),
             size: None,
             array_dimensions: 0,
@@ -3116,6 +3122,7 @@ fn a_declared_parameter_of_an_unregistered_type_is_refused() {
         **parameter = ast::Expr::Parameter(ast::Parameter::declared(
             std::num::NonZeroU32::new(1).unwrap(),
             ast::Type {
+                namespace: None,
                 name: name.to_string(),
                 size: None,
                 array_dimensions: 0,

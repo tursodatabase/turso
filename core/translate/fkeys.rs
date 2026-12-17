@@ -2909,6 +2909,7 @@ fn emit_child_value_cast(
 /// The type named `name`, without type modifiers, as a CAST names it.
 fn cast_type(name: &str) -> ast::Type {
     ast::Type {
+        namespace: None,
         name: name.to_string(),
         size: None,
         array_dimensions: 0,

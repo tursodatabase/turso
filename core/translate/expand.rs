@@ -1736,6 +1736,7 @@ fn parse_sequence_table(
             Box::new(ast::Expr::Cast {
                 expr: Box::new(expr),
                 type_name: Some(ast::Type {
+                    namespace: None,
                     name: type_name.to_string(),
                     size: None,
                     array_dimensions: 0,

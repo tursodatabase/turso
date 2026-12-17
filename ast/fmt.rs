@@ -2580,6 +2580,10 @@ impl WriteSql for CommonTableExpr {
 impl_display_for_write_sql!(Type);
 impl WriteSql for Type {
     fn write_sql<C: ToSqlContext>(&self, s: &mut SqlWriter<'_>, context: &C) -> fmt::Result {
+        if let Some(namespace) = &self.namespace {
+            s.text(namespace)?;
+            s.punct(".")?;
+        }
         s.text(&self.name)?;
         if let Some(ref size) = self.size {
             s.punct("(")?;

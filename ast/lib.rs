@@ -2929,6 +2929,10 @@ pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Type {
+    /// The schema that the name of the type names, as in `s.mood`. None
+    /// when the name has no schema. Only a dialect whose types live in
+    /// schemas fills it, and the engine does not read it.
+    pub namespace: Option<String>,
     /// type name
     pub name: String, // TODO Validate: Ids+
     /// type size

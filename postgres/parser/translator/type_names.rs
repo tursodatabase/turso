@@ -274,6 +274,7 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
 
     check_array_dimensions(written.dimensions)?;
     Ok(ast::Type {
+        namespace: None,
         name: name.to_string(),
         size: None,
         array_dimensions: written.dimensions,

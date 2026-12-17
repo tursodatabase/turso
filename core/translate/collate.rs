@@ -1390,6 +1390,7 @@ fn check_comparable(
 fn dialect_casts_to_compare(dialect: &dyn Dialect, x: &TypeDef, y: &TypeDef) -> bool {
     let operand = |ty: &TypeDef| {
         OperandType::Registered(crate::ast::Type {
+            namespace: None,
             name: ty.stored_name().to_string(),
             size: None,
             array_dimensions: 0,
@@ -1983,6 +1984,7 @@ mod tests {
 
         // CAST(column AS TEXT)
         let cast_ty = Some(crate::ast::Type {
+            namespace: None,
             name: "TEXT".to_string(),
             size: None,
             array_dimensions: 0,

@@ -125,6 +125,7 @@ pub(crate) fn argument_type(
 /// The type to cast an argument to, `None` for a type that has no name here.
 fn cast_type(oid: i64) -> Option<ast::Type> {
     Some(ast::Type {
+        namespace: None,
         name: pg_type_name(oid)?.to_string(),
         size: None,
         array_dimensions: 0,

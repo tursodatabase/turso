@@ -1405,6 +1405,7 @@ fn derive_ctas_schema(
             None
         } else {
             Some(ast::Type {
+                namespace: None,
                 name: ty,
                 size: None,
                 array_dimensions,
