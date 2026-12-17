@@ -18,6 +18,7 @@ use crate::{
 };
 use either::Either;
 use rustc_hash::FxHashMap as HashMap;
+use std::fmt::Write;
 use std::future::Future;
 use turso_macros::match_ignore_ascii_case;
 
@@ -444,12 +445,13 @@ pub fn try_capture_parameters(pattern: &Expr, query: &Expr) -> Option<HashMap<i3
 pub fn count_fts_column_args(expr: &Expr) -> usize {
     match expr {
         Expr::FunctionCall { name, args, .. } => {
-            let name_lower = name.as_str().to_lowercase();
-            match name_lower.as_str() {
-                "fts_match" | "fts_score" => args.len().saturating_sub(1),
-                "fts_highlight" => args.len().saturating_sub(3),
+            // Function names compare without ASCII case, as in SQLite, and
+            // the match makes no lowercase copy of the name.
+            match_ignore_ascii_case!(match name.as_str().as_bytes() {
+                b"fts_match" | b"fts_score" => args.len().saturating_sub(1),
+                b"fts_highlight" => args.len().saturating_sub(3),
                 _ => 0,
-            }
+            })
         }
         _ => 0,
     }
@@ -563,15 +565,17 @@ pub fn try_capture_parameters_column_agnostic(
         captured.extend(result);
     }
 
-    let fields = (0..num_column_args)
-        .filter(|&i| matched_pattern_indices.get(i))
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    captured.insert(
-        FTS_FIELD_PARAMETER,
-        Expr::Literal(Literal::String(format!("'{fields}'"))),
-    );
+    // The quoted list of the matched column positions, such as '0,2', made
+    // in one String.
+    let mut fields = String::from("'");
+    for i in (0..num_column_args).filter(|&i| matched_pattern_indices.get(i)) {
+        if fields.len() > 1 {
+            fields.push(',');
+        }
+        write!(fields, "{i}").expect("a write to a String does not fail");
+    }
+    fields.push('\'');
+    captured.insert(FTS_FIELD_PARAMETER, Expr::Literal(Literal::String(fields)));
 
     Some(captured)
 }
