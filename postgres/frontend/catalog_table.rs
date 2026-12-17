@@ -59,7 +59,7 @@ use turso_ext::{
 };
 use turso_pg_catalog::errcodes::ERRCODE_READ_ONLY_SQL_TRANSACTION;
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgConstraint,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgClass, PgConstraint,
     PgDepend, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgPolicy, PgSequence,
     PgType, RowObject, RowSink,
 };
@@ -87,8 +87,17 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 11]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 12]> = LazyLock::new(|| {
     [
+        // The statements that create, rename and drop a relation, those
+        // that change its owner, its privileges or its row-level security,
+        // and those that change the columns or the constraints of a table
+        // write it, and the load of the schema state reads it.
+        Catalog {
+            hides_builtin_row: Some(crate::classes::hides_builtin_row),
+            hides_stored_row: Some(crate::classes::hides_stored_row),
+            ..Catalog::of::<PgClass>()
+        },
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
         Catalog::of::<PgNamespace>(),
@@ -211,6 +220,14 @@ pub(crate) struct Catalog {
     /// `n` key columns are equal to the parameters. Position 0 reads all
     /// rows.
     select_sql: Vec<String>,
+    /// Whether a statement does not see a built-in row, for a catalog with
+    /// built-in rows of objects that tursopg does not have. The function
+    /// gets the schema of the connection and the values of the row.
+    hides_builtin_row: Option<fn(&Schema, &[Value]) -> bool>,
+    /// Whether a statement does not see a stored row, for a catalog with
+    /// stored rows that a statement must not see. The function gets the
+    /// schema of the connection and the values of the row.
+    hides_stored_row: Option<fn(&Schema, &[Value]) -> bool>,
 }
 
 impl Catalog {
@@ -275,6 +292,8 @@ impl Catalog {
             deletable: Vec::new(),
             create_sql,
             select_sql,
+            hides_builtin_row: None,
+            hides_stored_row: None,
         };
         // A tombstone names a built-in row by its key, so a catalog without
         // a key has none.
@@ -962,7 +981,7 @@ impl CatalogCursor {
     /// it returned I/O continues the read of the stored row.
     fn advance(&mut self) -> IOResultOr<bool> {
         let deleted = &self.deleted;
-        if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
+        while let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             if self.builtin_rows.is_empty() {
                 self.row.clear();
                 self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
@@ -974,7 +993,13 @@ impl CatalogCursor {
                 self.builtin_rows[index] = Some(row);
             }
             self.current = Current::Builtin(index);
-            return Ok(IOResult::Done(true));
+            let hidden = self
+                .catalog
+                .hides_builtin_row
+                .is_some_and(|hides| hides(&self.conn.current_schema(), self.values()));
+            if !hidden {
+                return Ok(IOResult::Done(true));
+            }
         }
         let Some(position) = self.active else {
             self.current = Current::Done;
@@ -984,30 +1009,39 @@ impl CatalogCursor {
         let statement = self.statements[position]
             .as_mut()
             .expect("the statement of the filter is prepared");
-        match statement.step()? {
-            StepResult::Row => {
-                let row = statement.row().expect("a step that returns a row has one");
-                let mut values: Vec<Value> = row.get_values().cloned().collect();
-                let rowid = values
-                    .pop()
-                    .and_then(|rowid| rowid.as_int())
-                    .ok_or_else(|| {
-                        LimboError::Corrupt(format!(
-                            "a row of {} has no integer rowid",
-                            self.catalog.name()
-                        ))
-                    })?;
-                self.row = values;
-                self.current = Current::Stored(rowid);
-                Ok(IOResult::Done(true))
+        loop {
+            match statement.step()? {
+                StepResult::Row => {
+                    let row = statement.row().expect("a step that returns a row has one");
+                    let mut values: Vec<Value> = row.get_values().cloned().collect();
+                    let rowid = values
+                        .pop()
+                        .and_then(|rowid| rowid.as_int())
+                        .ok_or_else(|| {
+                            LimboError::Corrupt(format!(
+                                "a row of {} has no integer rowid",
+                                self.catalog.name()
+                            ))
+                        })?;
+                    let hidden = self
+                        .catalog
+                        .hides_stored_row
+                        .is_some_and(|hides| hides(&self.conn.current_schema(), &values));
+                    if hidden {
+                        continue;
+                    }
+                    self.row = values;
+                    self.current = Current::Stored(rowid);
+                    return Ok(IOResult::Done(true));
+                }
+                StepResult::Done => {
+                    self.active = None;
+                    self.current = Current::Done;
+                    self.row.clear();
+                    return Ok(IOResult::Done(false));
+                }
+                waiting => return Ok(IOResult::IO(completions_of(statement, waiting)?)),
             }
-            StepResult::Done => {
-                self.active = None;
-                self.current = Current::Done;
-                self.row.clear();
-                Ok(IOResult::Done(false))
-            }
-            waiting => Ok(IOResult::IO(completions_of(statement, waiting)?)),
         }
     }
 }

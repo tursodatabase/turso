@@ -52,6 +52,18 @@ pub(crate) fn namespace_oid(namespace: NamespaceId) -> i64 {
     i64::from(namespace.as_u32())
 }
 
+/// The namespace whose schema has the oid `oid`, the inverse of
+/// [`namespace_oid`]. None when `oid` is not the oid of a schema.
+pub(crate) fn namespace_of_oid(oid: i64) -> Option<NamespaceId> {
+    if oid == i64::from(crate::procs::PG_CATALOG) {
+        return Some(NamespaceId::ROOT);
+    }
+    u32::try_from(oid)
+        .ok()
+        .map(NamespaceId::new)
+        .filter(|namespace| !namespace.is_root())
+}
+
 /// The query that reads the `(id, name)` of each schema that a statement
 /// created from the stored table of `pg_namespace`, and then the oid of
 /// each built-in schema that a statement dropped, with NULL as its name.

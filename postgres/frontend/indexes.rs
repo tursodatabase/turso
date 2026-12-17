@@ -31,7 +31,7 @@ use turso_pg_catalog::{CatalogTable, PgIndex};
 
 use crate::catalog_table::catalog;
 use crate::catalog_writer::{emit_oid_reference, CatalogWriter, Duplicates};
-use crate::pg_type::{int2vector_value, oidvector_value};
+use crate::pg_type::{int2vector_value, oidvector_value, vector_text};
 
 const INDEXRELID_COLUMN: usize = 0;
 const INDRELID_COLUMN: usize = 1;
@@ -107,29 +107,58 @@ pub(crate) fn index_expression(stored: &str) -> Option<IndexExpression> {
     })
 }
 
-/// The query that reads the index and the table of each row of the stored
-/// table of `pg_index`, or None when the database has no such table.
+/// What the load of the schema state reads of the key of an index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IndexKey {
+    /// `indisprimary`: whether the index is of a PRIMARY KEY constraint.
+    pub(crate) primary: bool,
+    /// The position in the table of each key column, None for an
+    /// expression: `indkey`.
+    pub(crate) positions: Vec<Option<usize>>,
+}
+
+/// The query that reads the index, the table and the key of each row of
+/// the stored table of `pg_index`, or None when the database has no such
+/// table.
 pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
     schema
         .has_table(turso_core::NamespaceId::ROOT, PgIndex::NAME)
-        .then(|| format!("SELECT indexrelid, indrelid FROM {}", PgIndex::NAME))
+        .then(|| {
+            format!(
+                "SELECT indexrelid, indrelid, indisprimary, indkey FROM {}",
+                PgIndex::NAME
+            )
+        })
 }
 
-/// The oid of the index and the oid of its table of `row`, a row that
-/// [`schema_state_query`] read. Stored rows are input from disk, so an
+/// The oid of the index, the oid of its table and its key of `row`, a row
+/// that [`schema_state_query`] read. Stored rows are input from disk, so an
 /// invalid row is corruption.
-pub(crate) fn index_and_table(row: &[Value]) -> Result<(i64, i64)> {
-    match row {
-        [Value::Numeric(Numeric::Integer(index)), Value::Numeric(Numeric::Integer(table))]
-            if *index > 0 && *table > 0 =>
-        {
-            Ok((*index, *table))
-        }
-        _ => Err(LimboError::Corrupt(format!(
-            "{} has an invalid row: {row:?}",
-            PgIndex::NAME
-        ))),
+pub(crate) fn index_table_and_key(row: &[Value]) -> Result<(i64, i64, IndexKey)> {
+    let corrupt = || LimboError::Corrupt(format!("{} has an invalid row: {row:?}", PgIndex::NAME));
+    let [Value::Numeric(Numeric::Integer(index)), Value::Numeric(Numeric::Integer(table)), Value::Numeric(Numeric::Integer(primary @ (0 | 1))), Value::Blob(indkey)] =
+        row
+    else {
+        return Err(corrupt());
+    };
+    if *index <= 0 || *table <= 0 {
+        return Err(corrupt());
     }
+    // The text of an int2vector has its numbers with a space between them.
+    let positions = vector_text(indkey)
+        .ok_or_else(corrupt)?
+        .split_whitespace()
+        .map(|number| match number.parse::<usize>() {
+            Ok(0) => Ok(None),
+            Ok(number) => Ok(Some(number - 1)),
+            Err(_) => Err(corrupt()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let key = IndexKey {
+        primary: *primary == 1,
+        positions,
+    };
+    Ok((*index, *table, key))
 }
 
 /// Emits the insert of the row of the index `index`. `oid_reg` holds the
@@ -301,15 +330,30 @@ mod tests {
 
     #[test]
     fn an_invalid_row_is_corruption() {
-        let valid = [Value::from_i64(16390), Value::from_i64(16384)];
-        assert_eq!(index_and_table(&valid).unwrap(), (16390, 16384));
+        let row = |index: i64, table: Value, primary: i64, indkey: Value| {
+            vec![
+                Value::from_i64(index),
+                table,
+                Value::from_i64(primary),
+                indkey,
+            ]
+        };
+        let indkey = || int2vector_value(&[2, 0]);
+        let valid = row(16390, Value::from_i64(16384), 1, indkey());
+        let key = IndexKey {
+            primary: true,
+            positions: vec![Some(1), None],
+        };
+        assert_eq!(index_table_and_key(&valid).unwrap(), (16390, 16384, key));
         for invalid in [
-            vec![Value::from_i64(0), Value::from_i64(16384)],
-            vec![Value::from_i64(16390), Value::Null],
+            row(0, Value::from_i64(16384), 0, indkey()),
+            row(16390, Value::Null, 0, indkey()),
+            row(16390, Value::from_i64(16384), 2, indkey()),
+            row(16390, Value::from_i64(16384), 0, Value::from_text("2 0")),
             vec![Value::from_i64(16390)],
         ] {
             assert!(matches!(
-                index_and_table(&invalid),
+                index_table_and_key(&invalid),
                 Err(LimboError::Corrupt(_))
             ));
         }
