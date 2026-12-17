@@ -1,7 +1,8 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
 //! relation catalog of [`crate::classes`] with the policies of
-//! [`crate::policies`], the column defaults of [`crate::attrdefs`], the
+//! [`crate::policies`] and the owners of the sequences of
+//! [`crate::depends`], the column defaults of [`crate::attrdefs`], the
 //! constraints of [`crate::constraints`], the roles of [`crate::roles`]
 //! with their memberships of [`crate::auth_members`], the functions of
 //! [`crate::function_catalog`] and the privileges on schemas of
@@ -19,6 +20,7 @@ use crate::attrdefs::{self, ColumnDefaults};
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
 use crate::constraints::{self, ConstraintCatalog};
+use crate::depends;
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::indexes;
 use crate::namespace::{self, acl::NamespaceAcls};
@@ -81,6 +83,8 @@ enum Table {
     Indexes,
     /// `pg_policy`, for the policies of each table.
     Policies,
+    /// `pg_depend`, for the column that owns each sequence.
+    Depends,
     /// `pg_attrdef`, for the oid of each column default.
     Defaults,
     /// `pg_constraint`, for the constraints of each table.
@@ -92,10 +96,11 @@ enum Table {
 }
 
 impl Table {
-    const ALL: [Table; 9] = [
+    const ALL: [Table; 10] = [
         Table::Classes,
         Table::Indexes,
         Table::Policies,
+        Table::Depends,
         Table::Defaults,
         Table::Constraints,
         Table::Roles,
@@ -111,6 +116,7 @@ impl Table {
             Table::Classes => classes::schema_state_query(schema)?,
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
+            Table::Depends => depends::schema_state_query(schema),
             Table::Defaults => attrdefs::schema_state_query(schema),
             Table::Constraints => constraints::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
@@ -156,6 +162,7 @@ impl LoadStep for SchemaStateRows {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
             Table::Indexes => self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
+            Table::Depends => self.classes.set_sequence_owners(rows)?,
             Table::Defaults => self.defaults = ColumnDefaults::from_rows(rows)?,
             Table::Constraints => self.constraints = ConstraintCatalog::from_rows(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,

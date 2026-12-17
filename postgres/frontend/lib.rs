@@ -12,6 +12,7 @@ mod classes;
 mod constraints;
 mod copy;
 mod deparse;
+mod depends;
 mod descriptions;
 mod enum_labels;
 mod error;
