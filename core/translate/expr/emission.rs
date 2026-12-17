@@ -128,7 +128,7 @@ pub fn process_returning_clause(
     resolver: &Resolver,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
-    // plan_subqueries_from_returning bound the names, so they are not bound
+    // bind_returning bound the names, so they are not bound
     // here again.
     crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
         |rc| match rc {
@@ -207,7 +207,7 @@ pub fn process_returning_clause(
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                unreachable!("plan_subqueries_from_returning refuses TABLE.* in RETURNING")
+                unreachable!("bind_returning refuses TABLE.* in RETURNING")
             }
         }
     }

@@ -57,7 +57,7 @@ use crate::{
             ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
             OuterQueryReference, ResultSetColumn, SubqueryOrigin, TableReferences,
         },
-        subquery::{emit_non_from_clause_subquery, plan_bound_update_subqueries},
+        subquery::{emit_non_from_clause_subquery, plan_clause_subqueries},
     },
     util::{exprs_are_equivalent_as_written, normalize_ident},
     vdbe::{
@@ -225,7 +225,7 @@ pub fn resolve_upsert_target(
             Some(&mut tables),
             &scope,
             resolver,
-            program,
+            &mut program.binding(),
             connection,
         )?;
         bound.push(expr);
@@ -415,12 +415,12 @@ pub fn bind_do_update(
                 Some(&mut tables),
                 &set_scope,
                 resolver,
-                program,
+                &mut program.binding(),
                 connection,
             )
         })?;
     }
-    plan_bound_update_subqueries(
+    plan_clause_subqueries(
         program,
         &mut subqueries,
         &mut tables,
@@ -436,10 +436,10 @@ pub fn bind_do_update(
             Some(&mut tables),
             &where_scope,
             resolver,
-            program,
+            &mut program.binding(),
             connection,
         )?;
-        plan_bound_update_subqueries(
+        plan_clause_subqueries(
             program,
             &mut subqueries,
             &mut tables,

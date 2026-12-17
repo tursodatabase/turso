@@ -6,6 +6,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
+use crate::translate::bind::BindContext;
 use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::expr::custom_type_operators::argument_types;
@@ -437,12 +438,12 @@ pub fn bind_and_rewrite_expr(
 
 /// Like [bind_and_rewrite_expr], and also binds each subquery expression and
 /// adds the subquery to `scope.subqueries`.
-pub fn bind_names_and_subqueries(
+pub(in crate::translate) fn bind_names_and_subqueries(
     top_level_expr: &mut ast::Expr,
     referenced_tables: Option<&mut TableReferences>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     bind_names(
@@ -450,7 +451,7 @@ pub fn bind_names_and_subqueries(
         referenced_tables,
         scope,
         resolver,
-        Some((program, connection)),
+        Some((binder, connection)),
     )
 }
 
@@ -610,11 +611,11 @@ fn bind_names(
     referenced_tables: Option<&mut TableReferences>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    planning: Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+    subquery_context: Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
 ) -> Result<()> {
     let mut binding = NameBinding {
         tables: referenced_tables,
-        planning,
+        subquery_context,
         error: None,
         inlined_call: false,
         has_call_of_sql_function: false,
@@ -843,9 +844,9 @@ pub(crate) fn column_dialect_type(
 
 /// The state of one [bind_names] call. The function calls in the expression
 /// bind their parts with nested walks, which share it.
-struct NameBinding<'t, 'p, 'c> {
+struct NameBinding<'t, 'p, 'b> {
     tables: Option<&'t mut TableReferences>,
-    planning: Option<(&'p mut ProgramBuilder, &'c Arc<crate::Connection>)>,
+    subquery_context: Option<(&'p mut BindContext<'b>, &'p Arc<crate::Connection>)>,
     /// The last error, as SQLite's pParse->zErrMsg: each sqlite3ErrorMsg
     /// replaces the message before it.
     error: Option<LimboError>,
@@ -1480,7 +1481,7 @@ fn bind_node(
     }
     let NameBinding {
         tables: referenced_tables,
-        planning,
+        subquery_context,
         ..
     } = binding;
     match expr {
@@ -1491,7 +1492,7 @@ fn bind_node(
             return Ok(WalkControl::SkipChildren)
         }
         Expr::Subquery(_) | Expr::Exists(_) | Expr::InSelect { .. } | Expr::InTable { .. } => {
-            let Some((program, connection)) = planning.as_mut() else {
+            let Some((binder, connection)) = subquery_context.as_mut() else {
                 crate::turso_assert_unreachable!("subquery reached a binder that cannot plan it");
             };
             bind_subquery(
@@ -1499,12 +1500,19 @@ fn bind_node(
                 referenced_tables.as_deref_mut(),
                 scope,
                 resolver,
-                program,
+                binder,
                 connection,
             )?;
         }
         Expr::Id(_) => {
-            return bind_id(expr, referenced_tables, planning, excluded, scope, resolver);
+            return bind_id(
+                expr,
+                referenced_tables,
+                subquery_context,
+                excluded,
+                scope,
+                resolver,
+            );
         }
         Expr::Qualified(..) => {
             return bind_qualified(expr, referenced_tables, excluded, scope, resolver);
@@ -1547,7 +1555,7 @@ fn check_declared_parameter_type(
 fn bind_id(
     expr: &mut Expr,
     referenced_tables: &mut Option<&mut TableReferences>,
-    planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+    subquery_context: &mut Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
     excluded: &[TableInternalId],
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
@@ -1629,7 +1637,7 @@ fn bind_id(
             0,
             Some(referenced_tables),
             resolver,
-            planning,
+            subquery_context,
         )?;
         return Ok(WalkControl::SkipChildren);
     }
@@ -1660,7 +1668,7 @@ fn bind_id(
                 depth,
                 Some(referenced_tables),
                 resolver,
-                planning,
+                subquery_context,
             )?;
             // Like SQLite's resolveAlias with incrAggFunctionDepth,
             // the query of the alias computes the aggregates of
@@ -2452,13 +2460,13 @@ fn bind_subquery(
     referenced_tables: Option<&mut TableReferences>,
     scope: &BindScope<'_>,
     resolver: &Resolver<'_>,
-    program: &mut ProgramBuilder,
+    binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let query = scope
         .query
         .expect("a clause that binds subqueries belongs to a query");
-    let subquery_id = program.table_reference_counter.next();
+    let subquery_id = binder.table_reference_counter.next();
     // Like SQLite, a subquery in LIMIT or OFFSET cannot name the tables of the
     // queries around it.
     let outer_query_refs = match referenced_tables.as_deref() {
@@ -2543,14 +2551,14 @@ fn bind_subquery(
     } else {
         crate::translate::plan::QueryDestination::Unset
     };
-    let plan = crate::translate::select::bind_select_plan_from_arms(
+    let plan = crate::translate::select::bind_select_arms(
         select.body.select,
         select.body.compounds,
         select.with,
         select.order_by,
         select.limit,
         resolver,
-        program,
+        binder,
         &outer_query_refs,
         &BindScope {
             subquery_reads_aggregate: Some(&reads),
@@ -2641,13 +2649,13 @@ fn copy_subqueries_of_alias_value(
     depth: usize,
     mut referenced_tables: Option<&mut TableReferences>,
     resolver: &Resolver<'_>,
-    planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+    subquery_context: &mut Option<(&mut BindContext<'_>, &Arc<crate::Connection>)>,
 ) -> Result<()> {
     walk_expr_mut(value, &mut |expr: &mut Expr| -> Result<WalkControl> {
         let Expr::SubqueryResult { subquery_id, .. } = expr else {
             return Ok(WalkControl::Continue);
         };
-        let (program, _) = planning
+        let (binder, _) = subquery_context
             .as_mut()
             .expect("a clause that names an alias with a subquery binds subqueries");
         let mut copy = alias_scope
@@ -2659,7 +2667,7 @@ fn copy_subqueries_of_alias_value(
             .find(|subquery| subquery.internal_id == *subquery_id)
             .expect("an alias's subquery is in the list of the alias's query")
             .clone();
-        let copy_id = program.table_reference_counter.next();
+        let copy_id = binder.table_reference_counter.next();
         if let Some(columns) = resolver
             .row_value_subqueries
             .get(*subquery_id)

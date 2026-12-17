@@ -16,9 +16,7 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::parse_where;
 use crate::translate::stmt_journal::table_has_fks;
-use crate::translate::subquery::{
-    plan_subqueries_from_returning, plan_subqueries_from_select_plan,
-};
+use crate::translate::subquery::{plan_select_arm, plan_subqueries_from_returning};
 use crate::translate::{roles, row_security};
 use crate::util::normalize_ident;
 use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
@@ -126,7 +124,7 @@ pub fn plan_delete(
     program.begin_write_on_database(database_id, resolver)?;
 
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], program))
+        .map(|with| CteScope::new(with, None, &[], &mut program.binding()))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -416,7 +414,7 @@ fn filter_deleted_rows(
     // The WHERE subqueries read their policy values before the target
     // does. A policy can observe the order through nextval().
     let (tables, predicates) = if let Some(rowset) = &mut plan.rowset_plan {
-        plan_subqueries_from_select_plan(program, rowset, resolver)?;
+        plan_select_arm(program, rowset, resolver)?;
         (&mut rowset.table_references, &mut rowset.where_clause)
     } else {
         (&mut plan.table_references, &mut plan.where_clause)
@@ -487,7 +485,7 @@ pub fn prepare_delete_plan(
         },
         &mut where_predicates,
         resolver,
-        program,
+        &mut program.binding(),
         connection,
     )?;
     let where_subqueries = where_query.subqueries.into_inner();
@@ -776,6 +774,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
         estimated_cost: None,
         simple_aggregate: None,
         codegen_error: None,
+        bound_clauses: None,
     };
     plan.rowset_plan = Some(rowset_plan);
 }

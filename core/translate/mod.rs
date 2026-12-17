@@ -10,6 +10,7 @@
 pub(crate) mod aggregation;
 pub(crate) mod alter;
 pub(crate) mod analyze;
+pub(crate) mod bind;
 pub(crate) mod catalog;
 pub(crate) mod collate;
 mod compound_select;
@@ -1228,21 +1229,94 @@ mod tests {
     use crate::Database;
 
     #[test]
-    fn view_expansion_restores_context_after_errors() {
+    fn bind_nested_select_before_planning() {
+        let (db, conn) = open_database();
+        let schema = db.schema.lock().clone();
+        let qualifiers = conn.qualifiers(&schema);
+        let syms = SymbolTable::new();
+        let resolver = new_resolver(
+            &schema,
+            &conn,
+            &qualifiers,
+            &syms,
+            crate::statement::StatementOrigin::Root,
+        );
+        let select = |expr| ast::Select {
+            with: None,
+            body: ast::SelectBody {
+                select: ast::OneSelect::Select {
+                    distinctness: None,
+                    columns: vec![ast::ResultColumn::Expr(Box::new(expr), None)],
+                    from: None,
+                    where_clause: None,
+                    group_by: None,
+                    window_clause: vec![],
+                },
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        };
+        let query = select(ast::Expr::Subquery(Box::new(select(text("x")))));
+        let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
+        let mut next_cte = 0;
+        let mut binder = bind::BindContext::new(schema.ident_rules(), &mut ids, &mut next_cte);
+        let mut bound = select::bind_select(
+            query,
+            &resolver,
+            &mut binder,
+            &[],
+            &BindScope::default(),
+            plan::QueryDestination::ResultRows,
+            &conn,
+        )
+        .unwrap();
+
+        let plan::Plan::Select(outer) = &bound else {
+            unreachable!()
+        };
+        assert!(outer.bound_clauses.is_some());
+        let plan::SubqueryState::Unevaluated { plan: Some(inner) } =
+            &outer.non_from_clause_subqueries[0].state
+        else {
+            unreachable!()
+        };
+        assert!(matches!(inner.as_ref(), plan::Plan::Select(arm) if arm.bound_clauses.is_some()));
         let mut program = ProgramBuilder::new(
             QueryMode::Normal,
-            crate::schema::ident::SqliteIdentRules::get(),
+            schema.ident_rules(),
             None,
             ProgramBuilderOpts::new(0, 0, 0),
         );
+        let first_register = program.peek_next_register();
+        subquery::plan_bound_query(&mut program, &mut bound, &resolver).unwrap();
+        let plan::Plan::Select(outer) = &bound else {
+            unreachable!()
+        };
+        assert!(outer.bound_clauses.is_none());
+        assert!(
+            matches!(outer.result_columns[0].expr, ast::Expr::SubqueryResult {
+            query_type: ast::SubqueryType::RowValue { result_reg_start, .. }, ..
+        } if result_reg_start == first_register)
+        );
+    }
 
-        let result = program.with_view_expansion(0, "v", |program| {
+    #[test]
+    fn view_expansion_restores_context_after_errors() {
+        let mut ids = crate::vdbe::builder::TableRefIdCounter::new();
+        let mut next_cte = 0;
+        let mut binder = bind::BindContext::new(
+            crate::schema::ident::SqliteIdentRules::get(),
+            &mut ids,
+            &mut next_cte,
+        );
+        let result = binder.with_view_expansion(0, "v", |binder| {
             // The same view name in another schema is not a circular reference.
-            program.with_view_expansion(1, "v", |_| Ok(()))?;
+            binder.with_view_expansion(1, "v", |_| Ok(()))?;
 
             // An indirect circular reference must unwind both expansion scopes.
-            program.with_view_expansion(0, "nested", |program| {
-                program.with_view_expansion(0, "v", |_| -> crate::Result<()> {
+            binder.with_view_expansion(0, "nested", |binder| {
+                binder.with_view_expansion(0, "v", |_| -> crate::Result<()> {
                     panic!("a circular view must not be expanded")
                 })?;
                 Ok(())
@@ -1255,9 +1329,9 @@ mod tests {
         );
 
         // Both names can be expanded again after the failed expansion.
-        program
-            .with_view_expansion(0, "v", |program| {
-                program.with_view_expansion(0, "nested", |_| Ok(()))
+        binder
+            .with_view_expansion(0, "v", |binder| {
+                binder.with_view_expansion(0, "nested", |_| Ok(()))
             })
             .unwrap();
     }

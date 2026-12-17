@@ -181,9 +181,8 @@ pub struct Resolver<'a> {
     /// shared state, a self-referential `ON DELETE CASCADE` could fail to see
     /// that its own action program is already being built.
     pub(super) fk_action_compile_stack: FkActionCompileStack,
-    /// Number of queries that the planner plans one inside the other: subqueries,
-    /// the bodies of CTEs and views, and the subquery of each window. Forks
-    /// share it, because they plan parts of the same statement.
+    /// Number of active SELECT scopes, including the outermost query.
+    /// Forks share it because they bind parts of the same statement.
     query_nesting_depth: Rc<Cell<usize>>,
     /// The statement is compiled for a role that is not a superuser, which may
     /// not use a sequence or a PRAGMA anywhere, including inside a view.
@@ -541,13 +540,10 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Counts one more level of nested query until the returned guard is
-    /// dropped. The planner and the code generator recurse one time for each
-    /// level, so the depth is bounded by [ast::MAX_QUERY_DEPTH], as in
-    /// the parser.
-    pub(crate) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
+    /// Counts a SELECT until the binder leaves its scope.
+    pub(super) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
         let depth = self.query_nesting_depth.get();
-        if depth > ast::MAX_QUERY_DEPTH {
+        if self.remaining_query_depth() == 0 {
             return Err(query_nested_too_deeply_error());
         }
         self.query_nesting_depth.set(depth + 1);
@@ -556,6 +552,11 @@ impl<'a> Resolver<'a> {
             depth: &self.query_nesting_depth,
             required_permissions: &self.required_permissions,
         })
+    }
+
+    /// The outermost SELECT opens a scope but does not count as nesting.
+    pub(super) fn remaining_query_depth(&self) -> usize {
+        ast::MAX_QUERY_DEPTH + 1 - self.query_nesting_depth.get()
     }
 
     pub fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
@@ -920,8 +921,8 @@ impl<'a> Resolver<'a> {
 }
 
 /// Decrements the depth that [Resolver::enter_nested_query] counted, when the
-/// planner leaves the nested query.
-pub(crate) struct NestedQueryGuard<'r> {
+/// binder leaves the nested query.
+pub(super) struct NestedQueryGuard<'r> {
     depth: &'r Cell<usize>,
     required_permissions: &'r RequiredPermissions,
 }
@@ -935,7 +936,7 @@ impl Drop for NestedQueryGuard<'_> {
 
 #[cold]
 #[inline(never)]
-fn query_nested_too_deeply_error() -> LimboError {
+pub(super) fn query_nested_too_deeply_error() -> LimboError {
     LimboError::ParseError(ast::query_nested_too_deeply_message())
 }
 

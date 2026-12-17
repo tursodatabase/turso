@@ -40,7 +40,7 @@ use super::planner::{append_vtab_predicates_to_where_clause, bind_join_condition
 use super::select::first_aggregate_without_over_clause;
 use super::subquery::{
     assign_select_subquery_eval_phases, mark_shared_cte_materialization_requirements,
-    plan_bound_update_subqueries, plan_from_clause_subqueries, plan_subqueries_from_returning,
+    plan_clause_subqueries, plan_from_clause_subqueries, plan_subqueries_from_returning,
 };
 /*
 * Update is simple. By default we scan the table, and for each row, we check the WHERE
@@ -202,7 +202,7 @@ fn prepare_and_optimize_update_plan(
     let cte_scope = body
         .with
         .take()
-        .map(|with| CteScope::new(with, None, &[], program))
+        .map(|with| CteScope::new(with, None, &[], &mut program.binding()))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -341,7 +341,7 @@ fn prepare_update_plan(
     parse_from(
         body.from.take(),
         resolver,
-        program,
+        &mut program.binding(),
         scope,
         &mut where_clause,
         &mut vtab_predicates,
@@ -361,7 +361,7 @@ fn prepare_update_plan(
         &[],
         &where_scope,
         resolver,
-        program,
+        &mut program.binding(),
         connection,
     )?;
     row_security::filter_rows(&[Command::Select], &mut from_tables, resolver)?;
@@ -410,7 +410,7 @@ fn prepare_update_plan(
     // At this point where_clause only contains items collected from the FROM clause's JOIN ON conditions.
     // Subqueries within those conditions are not allowed to reference the UPDATE target table, so we do a subquery
     // planning pass here before extending the table scope with the target table.
-    plan_bound_update_subqueries(
+    plan_clause_subqueries(
         program,
         &mut select_subqueries,
         &mut from_tables,
@@ -452,13 +452,13 @@ fn prepare_update_plan(
                 Some(&mut read_scope_tables),
                 &set_scope,
                 resolver,
-                program,
+                &mut program.binding(),
                 connection,
             )
         })?;
     }
     let set_aggregates = query.aggregates.take();
-    plan_bound_update_subqueries(
+    plan_clause_subqueries(
         program,
         if is_update_from {
             &mut select_subqueries
@@ -519,7 +519,7 @@ fn prepare_update_plan(
         &where_scope,
         &mut where_clause,
         resolver,
-        program,
+        &mut program.binding(),
         connection,
     )?;
     append_vtab_predicates_to_where_clause(
@@ -528,10 +528,10 @@ fn prepare_update_plan(
         &where_scope,
         &mut where_clause,
         resolver,
-        program,
+        &mut program.binding(),
         connection,
     )?;
-    plan_bound_update_subqueries(
+    plan_clause_subqueries(
         program,
         if is_update_from {
             &mut select_subqueries

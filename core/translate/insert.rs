@@ -46,7 +46,7 @@ use crate::{
             NonFromClauseSubquery, Operation, QueryDestination, ResultSetColumn, TableReferences,
         },
         planner::ROWID_STRS,
-        select::translate_insert_source_select,
+        select::{bind_query, compile_query},
         stmt_journal::{any_index_or_ipk_has_replace, set_insert_stmt_journal_flags},
         subquery::{
             emit_non_from_clause_subqueries_for_eval_at, emit_non_from_clause_subquery,
@@ -271,7 +271,7 @@ pub fn translate_insert(
     // A WITH clause of the source puts its CTEs on top of them, as SQLite's
     // sqlite3WithPush does, so a CTE of the source can hide one of the INSERT.
     let cte_scope = with
-        .map(|with| CteScope::new(with, None, &[], program))
+        .map(|with| CteScope::new(with, None, &[], &mut program.binding()))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
@@ -4203,15 +4203,19 @@ fn emit_insert_select_coroutine(
         coroutine_implementation_start: halt_label,
     };
     let (num_result_cols, value_sources) = program.nested(|program| {
-        translate_insert_source_select(
+        let mut query = bind_query(
             select,
             resolver,
-            program,
+            &mut program.binding(),
             query_destination,
             connection,
-            value_columns,
             scope,
-        )
+            true,
+        )?;
+        let sources =
+            super::select::insert_value_sources(&mut query.plan, value_columns, resolver)?;
+        let count = compile_query(query, resolver, program, connection)?;
+        Ok::<_, crate::LimboError>((count, sources))
     })?;
 
     program.emit_insn(Insn::EndCoroutine { yield_reg });
