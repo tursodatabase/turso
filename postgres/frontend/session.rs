@@ -114,7 +114,13 @@ pub fn open_database_with_typing(
         Some(vfs) => turso_core::Database::io_for_vfs(vfs)?,
         None => turso_core::Database::io_for_path(path)?,
     };
-    let db = open_with_typing(io.clone(), path, flags, opts, typing)?;
+    let db = open_with_dialect(
+        io.clone(),
+        path,
+        flags,
+        opts,
+        PostgresDialect::with_typing(typing),
+    )?;
     Ok((io, db))
 }
 
@@ -126,15 +132,15 @@ pub fn open_database_with_io(
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
 ) -> crate::Result<Arc<turso_core::Database>> {
-    open_with_typing(io, path, flags, opts, TypingMode::default())
+    open_with_dialect(io, path, flags, opts, PostgresDialect::default())
 }
 
-fn open_with_typing(
+pub(crate) fn open_with_dialect(
     io: Arc<dyn turso_core::IO>,
     path: &str,
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
-    typing: TypingMode,
+    dialect: impl Dialect,
 ) -> crate::Result<Arc<turso_core::Database>> {
     let is_empty =
         turso_core::is_memory_like(path) || io.open_file(path, flags, true)?.size()? == 0;
@@ -143,7 +149,7 @@ fn open_with_typing(
     }
     let file = io.open_file(path, flags, true)?;
     let db_file = Arc::new(turso_core::storage::database::DatabaseFile::new(file));
-    let options = turso_core::OpenOptions::new(Arc::new(PostgresDialect::with_typing(typing)))
+    let options = turso_core::OpenOptions::new(Arc::new(dialect))
         .storage(db_file)
         .flags(flags)
         .db_opts(opts.with_mvcc(true));
