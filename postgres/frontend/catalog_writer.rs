@@ -191,7 +191,8 @@ impl CatalogWriter {
     /// The registers of a new row whose rowid is the next oid of the
     /// database. The rowid of a catalog table is the oid of the object that
     /// the row describes, so every catalog takes its oids here, from the one
-    /// counter of [`crate::oids`].
+    /// counter of [`crate::oids`]. The insert of the row puts the oid in the
+    /// column `oid` of a catalog whose `oid` is not the rowid.
     pub(crate) fn alloc_row_with_oid(
         &self,
         program: &mut ProgramBuilder,
